@@ -7,9 +7,7 @@
 - 架构以 v9 为准；
 - 执行以落地方案为准。
 
-**修订记录（2026-11-15，第二轮 Human 决定）：** 不做兼容，"删除"指该阶段结束时代码已不存在；阶段按 v9 新的划分重排（会话目录从 P3 提前到 P2，P3 只做汇聚转发；原"收尾"的项目并入 P1 或 P5）；团队模板不改，第 2.4 节改为团队模板依赖的 CLI 接口清单；`hooks/mod.rs` 不新增 `change` 事件；修正特性字符串的计数（删除 16 个、移进 `hello` 5 个）。
-
-**修订记录（2026-11-19）：** 对齐 v9 的 C7 需求生命周期、按需恢复和业务语义合同；修正 Hosted 已有共享、节点令牌不代替全部游标语义、生产者 stale 仍须保留等描述。方法分类与历史代码区域计数不重新伪装成净删除实测；净值由原型确定的搬移/保留项重算。当前只有平台开发者一个用户，不增加业务协议兼容层。
+2026-11-19 修订。清单保留源码基线上的方法、帧和模块位置，并按新的工作台、目标 daemon 与机内数据源拓扑更新迁移责任。统计为原盘点，净值在 P0/P1 重算。
 
 **基线：** Open 主干 `158d7351`。所有位置都用 `git show origin/main:<文件>` 读取，行号是该版本的行号；不含测试代码。
 
@@ -34,7 +32,7 @@
   - 8 个历史和内容读取中：`session.narrative` 改为轮次节点加实时流；`round.trunk.*` 3 个改为不可变节点（含内联缩略图，有大小上限）；`blob.*`、`git.diff`、`session.forkExport` 4 个保留，不走同步；
   - 10 个流式方法中，PTY 的 4 个合并为 1 条流，上传的 4 个可选合并为 1 条流，2 个保留；
   - 2 个连接方法中，`connection.identity` 在 P1 并入 `hello`；
-  - 77 个写操作改为意图。其中有 18 个名字可以合并（第 1.7 节），不做兼容，P0 直接定下合并后的约 59 个意图名。
+  - 77 个写操作改为意图。其中有 18 个名字可以合并（第 1.7 节），P0 核对合并语义，约 59 个是原估计。
 - 11 种推送帧：9 种删除（其中 `Notice` 是现在就可以删的死代码），2 种（PTY 输出）改为独立流。
 - 8 个 exchange 方法：删除 3 个（`protocol.identity` 在 P1，`events` 在 P5，`rpc` 在 P5 只剩写操作后并入 `call`），新增 5 个（`hello`、`sync`、`call`、`live`，以及每个终端一条的 `pty` 流）。方法数从 8 个变为 10 个，但每个方法只做一件事：原来挤在 `events` 一条流里的会话增量和终端输出各自独立。业务语义只剩 `sync` 和 `call` 两个入口。
 - 21 个特性字符串：16 个删除，进入 schema 的读形状和意图名单；5 个是流能力或传输能力，在 P1 移进 `hello`。团队模板依赖的 `session.create-id.v1`、`session.prepare.v1` 由 CLI 继续在 `genet context` 里报告（第 1.9 节）。
@@ -74,7 +72,7 @@
 | `asset.preview`、`file.read`、`shell.run`、`service.preview` | 方法分发 `serve_stream` 1096–1146；诊断用的方法名表 `support_stream_operation` 1351–1361 | 保留 | — |
 | `rtc.negotiate` | 同上 | 保留 | — |
 | 新增 `hello` | — | 数据面版本、每族的 schema 描述、流能力 | P0 定义，P1 实现 |
-| 新增 `sync`、`call` | — | v7 第 10.2 节的帧；意图信封 | P0 定义，P1 实现 |
+| 新增 `sync`、`call` | — | 以 v9 第 4、6 节的范围恢复与动作合同为准 | P0 定义，P1 实现 |
 | 新增 `pty` | 替代 `forward_fanout` 487–591 中的终端部分 | 每个终端一条双向流 | P5 |
 
 ### 1.2 状态读取 → 节点或视图（26 个）
@@ -235,7 +233,7 @@
 
 删除 16 个，移进 `hello` 5 个（`session.file-upload.v1` 随上传流是否合并一起决定）。
 
-团队模板通过 `genet context` 的 `daemon.features` 判断 `session.create-id.v1` 和 `session.prepare.v1`（`tasks.py:106-108`、`team.py:724-726`、`team.py:1248-1252`）。P5 删除 daemon 的特性表之后，CLI 从会话族的意图名单推导出这两个名字，继续放在 `daemon.features` 里，团队模板不用改（v9 第 4.5 节）。
+团队模板通过 `genet context` 的 `daemon.features` 判断 `session.create-id.v1` 和 `session.prepare.v1`（`tasks.py:106-108`、`team.py:724-726`、`team.py:1248-1252`）。P5 删除 daemon 的特性表之后，CLI 从会话族的意图名单推导出这两个名字，继续放在 `daemon.features` 里，团队模板不用改（v9 第 4.4 节）。
 
 ### 1.10 版本与握手
 
@@ -282,7 +280,7 @@
 | `protocol/summary-directory.ts` | 全文件 | 654 | 删除 | P2 | `useView("sessions.recent")` |
 | `protocol/summary-directory-cache.ts` | 全文件 | 142 | 删除 | P2 | 副本端的节点缓存 |
 | `protocol/session-pages.ts` | 全文件 | 54 | 删除 | P2 | 视图窗口 |
-| `protocol/machine-connections.ts` | `retain` 109–180 | 72 | 删除（目录来源保留连接的规则） | P3 | 订阅持有链路；连接池只管直连 |
+| `protocol/machine-connections.ts` | `retain` 109–180 | 72 涉及 | 保留按目标共享连接、来源身份、租约和预算，接入统一范围需求 | P3 | `watch/drop` 驱动需求，现有连接池管理载体 |
 | `protocol/client.ts` | `followCatalog` 875–893、`repairCatalog` 899–943、`receiveCatalog` 944–1017 | 143 | 删除 | P2 | `sync` |
 |  | `runEvents` 1499–1555、`receiveEvent` 1556–1602、`fillGap` 1608–1649 | 151 | 删除 | P5 | 轮次节点与 `live` 流 |
 |  | `protocolIdentityOn` 1467–1498 | 32 | 删除 | P1 | `hello` |
@@ -328,7 +326,7 @@
 | `hooks/mod.rs` | `tick_project` 219–284、`registered_hooks` 285–333、`run_timer` 922–953 | 约 150 | 替换：登记扫描搬进文件型数据源；hook 仍然只有 `timer` 事件 | P4 | 文件型数据源 |
 | `cli_front/query.rs` | `parse_session` 477–747、`execute` 837–1408 中的读取分支、`command_schema` 1711–2382 | 约 1,500 涉及 | 替换：读命令改为视图上的薄封装；schema 由 schema 定义生成 | P1 起随族 | 生成的 CLI |
 | `cli_front/rpc_wire.rs` | 事件流消费（363 附近） | — | 替换为 `sync` | P5 | — |
-| `cli_front/target.rs`、`rpc.rs` | 直连路径每次建链；Hosted 已有 `shared` 池 | — | 替换：统一为需求驱动的 daemon 链路池，沿用已有共享收益 | P2 | 链路池 |
+| `cli_front/target.rs`、`rpc.rs` | 直连路径每次建链；Hosted 已有 `shared` 池 | — | 沿用现有目标拨号与 Hosted 链路复用 | P2 | 链路池 |
 | 加密、传输、会话执行、adapter、PTY 主机、文件、Git | `dataplane/frame.rs`、`handshake.rs`、`authenticated_channel.rs`、`rtc*.rs`，`transport/*`，`session/manager.rs` 的执行部分，`adapter/*`，`pty.rs`、`pty_host.rs`，`files.rs`，`git.rs` | — | 保留 | — | — |
 
 **daemon 原盘点估计：** 删除约 1,600–2,000 行、搬移约 1,300 行。2026-11-19 明确保留统一恢复和生产者有效性语义，具体净删除/搬移在 P1/P2 重算；不能为达到行数目标删除这些责任。CLI 的替换在生成代码到位后另行统计。
@@ -344,22 +342,22 @@
 | `ServerFrame` 1396–1480 | 删除（PTY 改为流） | P2–P5 |
 | `ErrorCode` 1366、`ProtocolError` 1384 | 保留，增加 v7 的 6 个码 | P0 |
 
-**合计：** 删除约 500–700 行；新增 sync 帧和 schema 描述，计入 v9 第 9.4 节的预算。
+**合计：** 删除约 500–700 行；新增 sync 帧和 schema 描述，计入 v9 第 9 节的预算。
 
 ### 2.4 团队模板：不改，只核对它依赖的 CLI 接口
 
-团队模板（`apps/daemon/builtin-skills/genehub/references/team-template/tools`，主干 7,988 行）一行不改。它只通过 `genet` CLI 使用平台，下表是它依赖的接口，也是 v9 第 11.3 节 CLI 合同测试的最小清单。
+团队模板（`apps/daemon/builtin-skills/genehub/references/team-template/tools`，主干 7,988 行）一行不改。其平台调用通过 `genet` CLI，下表是它依赖的接口，也是 v9 第 11 节 CLI 合同测试的最小清单。
 
 | 团队模板的调用 | 位置 | 依赖的输出 | 背后的变化 | 阶段 |
 | --- | --- | --- | --- | --- |
-| `session list --workspace … --machine M --since <cursor\|start>` | `team.py:817-849` `_sync_pull` | `sessions`（每行含 `id`、`workspaceId`、`status`）、`removed`、`cursor`、`reset`、`complete` | 读本机的 M 副本；`cursor` 编码范围/代际/续接位置；变化和删除语义保留，无法识别或过期时 `reset: true` | P2 |
-| `session get/rounds/narrative --machine M` | `team.py` `session_summary`、`session_history` 等 | 现有字段 | 摘要读副本（P2）；轮次和正文读不可变节点（P5） | P2、P5 |
+| `session list --workspace … --machine M --since <cursor\|start>` | `team.py:817-849` `_sync_pull` | `sessions`（每行含 `id`、`workspaceId`、`status`）、`removed`、`cursor`、`reset`、`complete` | 向 M 的 daemon 读取本机投影；`cursor` 编码范围/代际/续接位置；变化和删除语义保留，无法识别或过期时 `reset: true` | P2 |
+| `session get/rounds/narrative --machine M` | `team.py` `session_summary`、`session_history` 等 | 现有字段 | 摘要读目标投影（P2）；轮次和正文读不可变节点（P5） | P2、P5 |
 | `context --machine M` 的 `daemon.features` | `team.py:724-726`、`team.py:1248-1252`、`tasks.py:106-108` | 包含 `session.create-id.v1`、`session.prepare.v1` | 由 CLI 从意图名单推导 | P1 起 |
-| `shell --machine M --workspace W -- …` | `team.py:477`、`install_remote.py:56` | 现有帧和退出码 | 复用机器间长链路 | P2 |
+| `shell --machine M --workspace W -- …` | `team.py:477`、`install_remote.py:56` | 现有帧和退出码 | 保留目标拨号和调用 | P2 |
 | `session send/interrupt/describe/archive`、`space open`、`workspace open/remove` | 多处 | 现有字段和退出码 | 改走 `call` 意图 | 随族 |
-| `agent list`、`workspace list`、`process list`、`machine show`、`hook list` | 多处 | 现有字段 | 读副本 | P2、P4 |
+| `agent list`、`workspace list`、`process list`、`machine show`、`hook list` | 多处 | 现有字段 | 读目标投影 | P2、P4 |
 
-`_sync_*`、`reconcile`、watchdog、收件箱、看板查询都保持原样；它们背后的 CLI 读取变成本机副本读取。团队以后是否删掉自造的增量同步，由团队自己决定。dev-3 合并主干时，团队模板如果有变化，按落地方案第 3.3 节重新核对本表。
+`_sync_*`、`reconcile`、watchdog、收件箱、看板查询都保持原样；CLI 使用目标 daemon 的投影及统一读取语义。团队以后是否删掉自造的增量同步，由团队自己决定。dev-3 合并主干时，团队模板如果有变化，按落地方案第 3.3 节重新核对本表。
 
 ## 3. 合计
 
@@ -370,10 +368,10 @@
 | CLI | 400–800 | 400–800（生成代码到位后再统计） |
 | 协议包 | 400–700 | 500–700 |
 | 团队模板 | 800–1,200 | 0（不改） |
-| **合计删除** | **4,400–6,900** | **约 4,530–5,530** |
+| **原删除估计** | **4,400–6,900** | **约 4,530–5,530** |
 | 搬移 | 1,500–2,500 | 约 1,300（daemon） |
 
-新增代码的预算见 v9 第 9.4 节，去掉应用子树和变化触发 hook 之后上限约 8,600 行。上述行数是原盘点估计，保留恢复语义后的净值待重算；新增贴近预算上限时可能净增，收益主要在最终机制与重复工作减少（第 0 节）；不做兼容之后，每个阶段结束时该族的旧代码已经删除。
+新增代码的预算见 v9 第 9 节，拓扑收窄后由 P0 重算预算。上述行数是原盘点估计，保留恢复语义后的净值待重算；新增贴近预算上限时可能净增，收益主要在最终机制与重复工作减少（第 0 节）；阶段验收要求同一族切换后删除旧路径。
 
 ## 4. 重现方法
 
@@ -385,14 +383,14 @@
 
 P0 的状态面盘点脚本（落地方案第 8 节）会把这些规则固化下来。之后以脚本输出为准，替代本文的人工表格。
 
-## 5. 需求与恢复的迁移责任（2026-11-19，待实施）
+## 5. 新拓扑的迁移责任
 
-| 位置 | 迁移后必须承担的责任 | 阶段与验收 |
-| --- | --- | --- |
-| 工作台节点/视图 hooks、CLI、副本和转发 | 申请/释放规范化范围，需求共享向上游传递，未核对缓存不标最新 | P1 核心原型，P2 CLI/团队，P3 汇聚；v9 第 11.5 节 |
-| 数据源端口与文件/Git/进程观察者 | C1–C6 加 C7 需求释放；无需求停止昂贵观察和派生，业务执行不暂停 | P0 定合同，随族迁移；旧 host 发现延迟单列 |
-| 视图、变更记录和删除记录 | 范围、代际、分页边界及历史过期；保留现有语义，休眠后不遗漏删除或成员移出 | P1/P2 的 M1、M2 原型；原有专用实现替换为一份统一机制 |
-| 摘要投影与动作处理器 | 完整值变化有版本；生产者有效性、写后读取、结果未知与原动作核对 | P0 定语义，P1/P2 故障验证；团队模板不改 |
-| 轮次节点与 live 流 | 运行中条目的可读检查点、快照/流交接，避免重复叠加或缺前缀 | P0 定形，P5 验收 M3，不引入可靠历史重放 |
+| 组件 | 变更与验证 |
+| --- | --- |
+| 工作台的连接和来源 store | 沿用多目标连接、身份与租约。对页面订阅范围维护来源缓存和覆盖状态。P2 接目录，P3 验证多对多、同名和授权撤销 |
+| daemon 的目录、Store 与数据源 | 复用文件发现、会话投影、游标和删除语义。共享范围投影、增量发布和 hash 恢复。P1 验证算法，P2 删除目录专用实现 |
+| 同机实例运行时 | P1 复核 host 加载、生命周期锁、会话与 hook 所有者。R2 根据并行收益决定是否产品化。确认接管边界后才移动执行职责 |
+| CLI 与团队 | 保持目标路由、命令与业务行为，向目标 daemon 使用相同投影。验证写后读、删除/游标、生产者停更、丢回执及未修改模板 |
+| 轮次节点和实时流 | P5 验证运行中检查点与交接位置，恢复后不漏数据、不重复显示 |
 
-需求/休眠是框架职责，不为每个族增加新的独立轮询、缓存和恢复层。相关指标与原型门槛见落地方案第 4.4 节；复查证据见[复查记录](sync-kernel-review-20261119.md)。
+相关指标见落地方案第 4.4 节。复查结果见[复查记录](sync-kernel-review-20261119.md)。
