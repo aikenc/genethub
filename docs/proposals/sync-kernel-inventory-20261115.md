@@ -1,6 +1,6 @@
 # 同步内核 v9 明细清单：可简化的协议与模块
 
-状态：待评审；只是清单，尚未实施。日期：2026-11-15。
+状态：待评审；只是清单，尚未实施。初稿日期：2026-11-15；本次修订：2026-11-19。
 
 **本文是 [v9](sync-kernel-v9-20261115.md) 第 8 节的明细展开**，把"可以简化"落到具体的协议项、文件、函数和行号上。执行顺序和门槛见[落地与迭代打磨方案](sync-kernel-landing-20261115.md)。和这两份文档冲突时：
 - 数字和位置以本文为准，本文是逐项实测的结果；
@@ -8,6 +8,8 @@
 - 执行以落地方案为准。
 
 **修订记录（2026-11-15，第二轮 Human 决定）：** 不做兼容，"删除"指该阶段结束时代码已不存在；阶段按 v9 新的划分重排（会话目录从 P3 提前到 P2，P3 只做汇聚转发；原"收尾"的项目并入 P1 或 P5）；团队模板不改，第 2.4 节改为团队模板依赖的 CLI 接口清单；`hooks/mod.rs` 不新增 `change` 事件；修正特性字符串的计数（删除 16 个、移进 `hello` 5 个）。
+
+**修订记录（2026-11-19）：** 对齐 v9 的 C7 需求生命周期、按需恢复和业务语义合同；修正 Hosted 已有共享、节点令牌不代替全部游标语义、生产者 stale 仍须保留等描述。方法分类与历史代码区域计数不重新伪装成净删除实测；净值由原型确定的搬移/保留项重算。当前只有平台开发者一个用户，不增加业务协议兼容层。
 
 **基线：** Open 主干 `158d7351`。所有位置都用 `git show origin/main:<文件>` 读取，行号是该版本的行号；不含测试代码。
 
@@ -68,7 +70,7 @@
 | `protocol.identity` | `handle_protocol_identity` 1147–1180 | 删除，并入 `hello` | P1 |
 | `rpc` | `handle_rpc` 1181–1322；业务分发在 `router.rs` 466–2701（195 个分支） | 删除。读取随族改走 `sync`；P5 时只剩写操作，并入 `call` | 随族，P5 结束 |
 | `events` | `handle_events` 1568–1609；副作用 `apply_side_effect` 1456–1567（目录订阅、失步） | 删除：状态改走 `sync`，逐字增量改走 `live` | P5 |
-| 新增 `live` | — | 实时补充流：有人观看某个会话时打开，只推 `ItemDelta`；不保证可靠，断开或有缺口时重新 `get` 轮次节点 | P5 |
+| 新增 `live` | — | 实时补充流：有人观看某个会话时打开，只推 `ItemDelta`；不做历史重放，按 v9 第 4.3 节的运行中检查点与快照/流交接合同恢复 | P5 |
 | `asset.preview`、`file.read`、`shell.run`、`service.preview` | 方法分发 `serve_stream` 1096–1146；诊断用的方法名表 `support_stream_operation` 1351–1361 | 保留 | — |
 | `rtc.negotiate` | 同上 | 保留 | — |
 | 新增 `hello` | — | 数据面版本、每族的 schema 描述、流能力 | P0 定义，P1 实现 |
@@ -84,7 +86,7 @@
 | `workspace.list` | 视图 `m/<机器>/ws/`（子节点 `ws/<id>/meta`） | P2 | `router.rs:2188` | `app/WorkbenchApp.tsx`×1、`preview/AssetPreviewPage.tsx`×1、`protocol/summary-directory.ts`×1、`session/store.ts`×2 | `query.rs` |
 | `session.list` | 视图 `sessions.recent` 与 `m/<机器>/ws/<id>/session/` | P2 | `router.rs:796` | `session/store.ts`×1、`workspace/AgentDetails.tsx`×1 | `query.rs` |
 | `session.page` | 同上（有界窗口取代分页） | P2 | `router.rs:813` | `protocol/session-pages.ts`×1、`session/store.ts`×2 | `query.rs` |
-| `session.changes` | 同上（令牌续接取代 `since` 游标） | P2 | `router.rs:831` | — | `query.rs` |
+| `session.changes` | 同上（统一范围续接取代专用 RPC；保留有界变化/删除记录） | P2 | `router.rs:831` | — | `query.rs` |
 | `catalog.sync` | 同上（订阅取代目录同步） | P2 | `router.rs:525` | `protocol/client.ts`×2 | — |
 | `session.get` | `m/<机器>/ws/<工作区>/session/<会话>/summary`、`…/state` | P2 | `router.rs:843` | `session/store.ts`×1 | `converse.rs`、`query.rs` |
 | `session.drafts` | `m/<机器>/ws/<工作区>/session/<会话>/drafts` | P2 | `router.rs:874` | `session/store.ts`×2 | — |
@@ -162,7 +164,7 @@
 
 | 族 | 方法 | 数量 | 阶段 |
 | --- | --- | --- | --- |
-| 会话属性（改为对 `m/<机器>/ws/<工作区>/session/<会话>` 的意图，`ifToken` 取会话摘要令牌） | `session.setModel`、`session.setMode`、`session.setEffort`、`session.setFast`、`session.setRuntimeAxis`、`session.rename`、`session.label`、`session.describe`、`session.archive`、`session.delete`、`session.drafts.replace`、`session.previewAnnotations.upsert`、`session.previewAnnotations.remove` | 13 | P2（属性与草稿、批注） |
+| 会话属性（改为对 `m/<机器>/ws/<工作区>/session/<会话>` 的意图，`ifToken` 取该动作保护的目标节点令牌；草稿/批注不共用摘要令牌） | `session.setModel`、`session.setMode`、`session.setEffort`、`session.setFast`、`session.setRuntimeAxis`、`session.rename`、`session.label`、`session.describe`、`session.archive`、`session.delete`、`session.drafts.replace`、`session.previewAnnotations.upsert`、`session.previewAnnotations.remove` | 13 | P2（属性与草稿、批注） |
 | 会话执行 | `session.create`、`session.createRouted`、`session.send`、`session.interrupt`、`session.close`、`session.respondPermission`、`session.ask`、`session.switchAgent`、`session.route`、`session.fork`、`session.forkRouted`、`session.forkImport`、`session.forkImportRouted`、`session.import` | 14 | P5 |
 | 工作区与 Space | `workspace.open`、`workspace.addRoot`、`workspace.create`、`workspace.rename`、`workspace.remove`、`workspace.terminate`、`workspace.resume`、`agentSpace.configure`、`agentSpace.changePlan`、`directory.mkdir` | 10 | P2（工作区）、P4（Space 配置） |
 | Agent 与 Provider | `agent.refresh`、`agent.action`、`agent.reload`、`agent.reset`、`agent.test`、`agent.requestAnswer`、`provider.operation`、`settings.setProvider`、`settings.setAgentPreferences`、`settings.forgetProvider` | 10 | P4 |
@@ -192,7 +194,7 @@
 | 帧（线上名） | daemon 发送位置 | 工作台接收位置 | 动作 | 阶段 |
 | --- | --- | --- | --- | --- |
 | `Catalog`（`catalog`） | `endpoint.rs:1476`（`apply_side_effect`） | `client.ts:1558` → `receiveCatalog` 944–1017 | 删除，改为视图订阅 | P2 |
-| `Event`（`event`） | 构造函数 `rpc.rs:1478`，经 `handle_events` 发出 | `client.ts:1559` → `receiveEvent` 1556–1602、`fillGap` 1608–1649 | 删除：已完成的条目进轮次节点，逐字增量走 `live` 流；`fillGap` 不再需要 | P5 |
+| `Event`（`event`） | 构造函数 `rpc.rs:1478`，经 `handle_events` 发出 | `client.ts:1559` → `receiveEvent` 1556–1602、`fillGap` 1608–1649 | 删除：已完成的条目进轮次节点，逐字增量走 `live` 流；旧 `fillGap` 实现删除，快照/流交接语义由新合同保证 | P5 |
 | `Desync`（`desync`） | `endpoint.rs:1551` | `client.ts:1597` | 删除，由令牌续接处理 | P5 |
 | `AgentsChanged`（`agents`） | `lib.rs:305` | `client.ts:1587` | 删除，改为 Agent 节点 | P4 |
 | `AgentRequestOpened`（`agentRequest`） | `lib.rs:263`、`279` | `client.ts:1590` | 删除，改为请求节点 | P4 |
@@ -262,7 +264,7 @@
 
 | 流 | 用途 | 合同 |
 | --- | --- | --- |
-| `live` | 有人观看会话时的逐字输出 | 无人观看不推送；不保证可靠；断开或有缺口时重新 `get` 轮次节点；`ItemDelta` 契约不变 |
+| `live` | 有人观看会话时的逐字输出 | 无人观看不推送；不做历史重放；按运行中检查点与快照/流交接合同恢复；`ItemDelta` 契约不变 |
 | `pty` | 终端的输入、输出、窗口大小 | 每个终端一条，用 credit 做背压；慢的观看者只拖慢自己的流；终端是否存在、是否已退出的状态作为节点 |
 | `shell.run` | 一次性命令 | 保持现状 |
 | `asset.preview`、`file.read`、`blob.get` | 大内容读取：预览、下载、工具输出全文 | 保持现状，不做续传扩展；不走同步 |
@@ -318,18 +320,18 @@
 | `processes.rs` | 推送 123 附近；按请求收集 | — | 搬移为观察者数据源 | P4 | 进程节点 |
 | `updates.rs` | 推送 686 附近 | — | 搬移为数据源 | P4 | 更新节点 |
 | `session/catalog.rs` | 全文件（目录投影、订阅总线） | 392 | 删除 | P2 | 会话目录数据源加视图 |
-| `session/store.rs` | `catalog_changes` 2261–2336（`since` 游标） | 76 | 删除 | P2 | 令牌 |
+| `session/store.rs` | `catalog_changes` 2261–2336（`since` 游标） | 76 涉及 | 删除旧专用入口；变化/删除记录与分页语义搬入统一范围恢复 | P2 | 范围检查点加节点令牌 |
 |  | `sweep_catalog` 2637–2900、`sweep_home` 2901–3053、`reconcile_catalog` 2415–2461 | 465 | 删除全局 sweep，按 home 的有界重列搬进数据源 | P2 | C2 重列 |
 |  | `scan_metadata` 3108–3243、`load_catalog` 2503–2636、指纹相关 | 约 270 | 搬移 | P2 | 文件型数据源的 C4 降级实现 |
-| `session/coordination.rs` | 全文件 | 156 | 替换为会话族的节点投影，删除两秒缓存和过期判定 | P2 | 会话摘要节点 |
+| `session/coordination.rs` | 全文件 | 156 | 替换为会话族的节点投影，删除重复缓存实现；保留源代际与生产者过期保护 | P2 | 会话摘要节点 |
 | `workspace.rs` | `scan_spaces` 341 起、`scan_tree` 519、`scanned_workspace` 545–623、`refresh_descriptor` 744–785 | 约 520 | 搬移为 Space 数据源 | P2/P4 | 监听加有界重列 |
 | `hooks/mod.rs` | `tick_project` 219–284、`registered_hooks` 285–333、`run_timer` 922–953 | 约 150 | 替换：登记扫描搬进文件型数据源；hook 仍然只有 `timer` 事件 | P4 | 文件型数据源 |
 | `cli_front/query.rs` | `parse_session` 477–747、`execute` 837–1408 中的读取分支、`command_schema` 1711–2382 | 约 1,500 涉及 | 替换：读命令改为视图上的薄封装；schema 由 schema 定义生成 | P1 起随族 | 生成的 CLI |
 | `cli_front/rpc_wire.rs` | 事件流消费（363 附近） | — | 替换为 `sync` | P5 | — |
-| `cli_front/target.rs`、`rpc.rs` | 每次调用建立远端链路 | — | 替换：复用 daemon 的机器间链路池 | P2 | 链路池 |
+| `cli_front/target.rs`、`rpc.rs` | 直连路径每次建链；Hosted 已有 `shared` 池 | — | 替换：统一为需求驱动的 daemon 链路池，沿用已有共享收益 | P2 | 链路池 |
 | 加密、传输、会话执行、adapter、PTY 主机、文件、Git | `dataplane/frame.rs`、`handshake.rs`、`authenticated_channel.rs`、`rtc*.rs`，`transport/*`，`session/manager.rs` 的执行部分，`adapter/*`，`pty.rs`、`pty_host.rs`，`files.rs`，`git.rs` | — | 保留 | — | — |
 
-**daemon 合计：** 删除约 1,600–2,000 行；搬移约 1,300 行；CLI 的替换在生成代码到位后另行统计。
+**daemon 原盘点估计：** 删除约 1,600–2,000 行、搬移约 1,300 行。2026-11-19 明确保留统一恢复和生产者有效性语义，具体净删除/搬移在 P1/P2 重算；不能为达到行数目标删除这些责任。CLI 的替换在生成代码到位后另行统计。
 
 ### 2.3 协议包（`packages/proto/src/rpc.rs`，1,501 行）
 
@@ -350,7 +352,7 @@
 
 | 团队模板的调用 | 位置 | 依赖的输出 | 背后的变化 | 阶段 |
 | --- | --- | --- | --- | --- |
-| `session list --workspace … --machine M --since <cursor\|start>` | `team.py:817-849` `_sync_pull` | `sessions`（每行含 `id`、`workspaceId`、`status`）、`removed`、`cursor`、`reset`、`complete` | 读本机的 M 副本；`cursor` 是视图令牌的不透明编码；无法识别的旧游标返回 `reset: true` | P2 |
+| `session list --workspace … --machine M --since <cursor\|start>` | `team.py:817-849` `_sync_pull` | `sessions`（每行含 `id`、`workspaceId`、`status`）、`removed`、`cursor`、`reset`、`complete` | 读本机的 M 副本；`cursor` 编码范围/代际/续接位置；变化和删除语义保留，无法识别或过期时 `reset: true` | P2 |
 | `session get/rounds/narrative --machine M` | `team.py` `session_summary`、`session_history` 等 | 现有字段 | 摘要读副本（P2）；轮次和正文读不可变节点（P5） | P2、P5 |
 | `context --machine M` 的 `daemon.features` | `team.py:724-726`、`team.py:1248-1252`、`tasks.py:106-108` | 包含 `session.create-id.v1`、`session.prepare.v1` | 由 CLI 从意图名单推导 | P1 起 |
 | `shell --machine M --workspace W -- …` | `team.py:477`、`install_remote.py:56` | 现有帧和退出码 | 复用机器间长链路 | P2 |
@@ -371,7 +373,7 @@
 | **合计删除** | **4,400–6,900** | **约 4,530–5,530** |
 | 搬移 | 1,500–2,500 | 约 1,300（daemon） |
 
-新增代码的预算见 v9 第 9.4 节，去掉应用子树和变化触发 hook 之后上限约 8,600 行。v9 第 9.5 节的结论不变：行数大致持平，收益主要在机制数（第 0 节）；不做兼容之后，每个阶段结束时该族的旧代码已经删除。
+新增代码的预算见 v9 第 9.4 节，去掉应用子树和变化触发 hook 之后上限约 8,600 行。上述行数是原盘点估计，保留恢复语义后的净值待重算；新增贴近预算上限时可能净增，收益主要在最终机制与重复工作减少（第 0 节）；不做兼容之后，每个阶段结束时该族的旧代码已经删除。
 
 ## 4. 重现方法
 
@@ -382,3 +384,15 @@
 - 函数行号：按函数声明的起始行，到下一个同级声明的前一行。
 
 P0 的状态面盘点脚本（落地方案第 8 节）会把这些规则固化下来。之后以脚本输出为准，替代本文的人工表格。
+
+## 5. 需求与恢复的迁移责任（2026-11-19，待实施）
+
+| 位置 | 迁移后必须承担的责任 | 阶段与验收 |
+| --- | --- | --- |
+| 工作台节点/视图 hooks、CLI、副本和转发 | 申请/释放规范化范围，需求共享向上游传递，未核对缓存不标最新 | P1 核心原型，P2 CLI/团队，P3 汇聚；v9 第 11.5 节 |
+| 数据源端口与文件/Git/进程观察者 | C1–C6 加 C7 需求释放；无需求停止昂贵观察和派生，业务执行不暂停 | P0 定合同，随族迁移；旧 host 发现延迟单列 |
+| 视图、变更记录和删除记录 | 范围、代际、分页边界及历史过期；保留现有语义，休眠后不遗漏删除或成员移出 | P1/P2 的 M1、M2 原型；原有专用实现替换为一份统一机制 |
+| 摘要投影与动作处理器 | 完整值变化有版本；生产者有效性、写后读取、结果未知与原动作核对 | P0 定语义，P1/P2 故障验证；团队模板不改 |
+| 轮次节点与 live 流 | 运行中条目的可读检查点、快照/流交接，避免重复叠加或缺前缀 | P0 定形，P5 验收 M3，不引入可靠历史重放 |
+
+需求/休眠是框架职责，不为每个族增加新的独立轮询、缓存和恢复层。相关指标与原型门槛见落地方案第 4.4 节；复查证据见[复查记录](sync-kernel-review-20261119.md)。
