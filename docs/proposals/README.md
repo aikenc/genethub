@@ -12,6 +12,7 @@
 | [同步内核 v9](sync-kernel-v9-20261115.md) | 工作台与目标 daemon 多对多、同机实例和文件所有权、范围 hash |
 | [同步内核 v9 明细清单](sync-kernel-inventory-20261115.md) | RPC、帧、特性和各模块的迁移与删除责任 |
 | [同步内核落地方案](sync-kernel-landing-20261115.md) | dev-3 的实施、原型、回归与发布边界 |
+| [同步内核原型与模块复查](sync-kernel-prototypes/README.md) | 同机 WASI 隔离、目录恢复对照、实时流接续与实测限制 |
 | [架构复查](sync-kernel-review-20261119.md) | 源码依据、用户影响与阶段通过条件 |
 | [同步内核 v8](sync-kernel-v8-20261115.md) | v9 引用的数据源可靠性合同、首期内核删减、存活方向；执行分区降为由实测触发的后续项 |
 | [同步内核 v7](sync-kernel-v7-20261108.md) | v8 引用的节点树、令牌与协议设计 |

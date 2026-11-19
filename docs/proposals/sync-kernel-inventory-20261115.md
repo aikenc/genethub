@@ -31,11 +31,11 @@
   - 6 个按需计算的读取保留为只读调用；
   - 8 个历史和内容读取中：`session.narrative` 改为轮次节点加实时流；`round.trunk.*` 3 个改为不可变节点（含内联缩略图，有大小上限）；`blob.*`、`git.diff`、`session.forkExport` 4 个保留，不走同步；
   - 10 个流式方法中，PTY 的 4 个合并为 1 条流，上传的 4 个可选合并为 1 条流，2 个保留；
-  - 2 个连接方法中，`connection.identity` 在 P1 并入 `hello`；
+  - 2 个连接方法中，`connection.identity` 保留；
   - 77 个写操作改为意图。其中有 18 个名字可以合并（第 1.7 节），P0 核对合并语义，约 59 个是原估计。
 - 11 种推送帧：9 种删除（其中 `Notice` 是现在就可以删的死代码），2 种（PTY 输出）改为独立流。
-- 8 个 exchange 方法：删除 3 个（`protocol.identity` 在 P1，`events` 在 P5，`rpc` 在 P5 只剩写操作后并入 `call`），新增 5 个（`hello`、`sync`、`call`、`live`，以及每个终端一条的 `pty` 流）。方法数从 8 个变为 10 个，但每个方法只做一件事：原来挤在 `events` 一条流里的会话增量和终端输出各自独立。业务语义只剩 `sync` 和 `call` 两个入口。
-- 21 个特性字符串：16 个删除，进入 schema 的读形状和意图名单；5 个是流能力或传输能力，在 P1 移进 `hello`。团队模板依赖的 `session.create-id.v1`、`session.prepare.v1` 由 CLI 继续在 `genet context` 里报告（第 1.9 节）。
+- 原有 8 个 exchange 方法是历史盘点。保留身份握手，新增状态和动作调用。最终方法数按保留的诊断、内容读取与迁移结果复算。
+- 原有 21 个特性字符串。每族切换时核对哪些由 schema 取代。现有流和传输能力继续由现有握手报告，团队依赖的能力名继续通过 CLI 报告。
 
 **框架边界（v9 第 4.3 节，2026-11-15 Human 决定）：**
 - 同步框架只承载会收敛的状态和小的不可变内容；
@@ -47,10 +47,10 @@
 **修正 v9 第 8 节（早先版本）：**
 - 方法共 131 个，早先版本漏掉了 `subscribe` 和 `unsubscribe`（`rpc.rs` 里没有带点号的名字）。
 - "32 个状态读取"细分为 26 个可订阅，加 6 个按需计算。
-- 特性字符串早先写的是"删除 14 个、保留 7 个"，逐项核对第 1.9 节的表是删除 16 个、移进 `hello` 5 个。
+- 特性字符串的旧删除数视为历史估计。现有传输与流能力继续保留。
 
 **模块：** 第 2 节逐文件、逐函数列出动作和行号。两处早先的估计已修正：
-- 工作台 `protocol/client.ts`：早先估计删除 600–900 行。实测这个文件没有按 RPC 写的包装（调用方直接 `client.call({type})`），可删除的部分是目录订阅 143 行、事件流 151 行、协议身份 32 行，**约 330 行**。
+- 工作台 `protocol/client.ts`：早先估计删除 600–900 行。实测这个文件没有按 RPC 写的包装（调用方直接 `client.call({type})`），目录订阅约 143 行、事件流约 151 行属于迁移范围。协议身份保留。
 - daemon `router.rs` 读取分支：实测 **约 340 行**。这些分支很薄，读取逻辑在 `session/manager.rs` 等处，迁移时是搬进数据源，不是删除。
 
 团队模板不改之后，合计删除估计为**约 4,530–5,530 行**（第 3 节），v9 第 8.5 节已同步。
@@ -65,13 +65,13 @@
 
 | 方法 | 处理位置 | 动作 | 阶段 |
 | --- | --- | --- | --- |
-| `protocol.identity` | `handle_protocol_identity` 1147–1180 | 删除，并入 `hello` | P1 |
-| `rpc` | `handle_rpc` 1181–1322；业务分发在 `router.rs` 466–2701（195 个分支） | 删除。读取随族改走 `sync`；P5 时只剩写操作，并入 `call` | 随族，P5 结束 |
+| `protocol.identity` | `handle_protocol_identity` 1147–1180 | 保留 | — |
+| `rpc` | `handle_rpc` 1181–1322；业务分发在 `router.rs` 466–2701（195 个分支） | 可订阅读取随族改走 `sync`。保留调用和动作均迁移后才删除 | 随族，最早 P5 结束 |
 | `events` | `handle_events` 1568–1609；副作用 `apply_side_effect` 1456–1567（目录订阅、失步） | 删除：状态改走 `sync`，逐字增量改走 `live` | P5 |
 | 新增 `live` | — | 实时补充流：有人观看某个会话时打开，只推 `ItemDelta`；不做历史重放，按 v9 第 4.3 节的运行中检查点与快照/流交接合同恢复 | P5 |
 | `asset.preview`、`file.read`、`shell.run`、`service.preview` | 方法分发 `serve_stream` 1096–1146；诊断用的方法名表 `support_stream_operation` 1351–1361 | 保留 | — |
 | `rtc.negotiate` | 同上 | 保留 | — |
-| 新增 `hello` | — | 数据面版本、每族的 schema 描述、流能力 | P0 定义，P1 实现 |
+| 同步能力描述 | — | P0 定义，沿用现有认证和两层版本 | P0/P1 |
 | 新增 `sync`、`call` | — | 以 v9 第 4、6 节的范围恢复与动作合同为准 | P0 定义，P1 实现 |
 | 新增 `pty` | 替代 `forward_fanout` 487–591 中的终端部分 | 每个终端一条双向流 | P5 |
 
@@ -110,7 +110,7 @@
 
 ### 1.3 保留为只读调用（6 个）
 
-这几项是按需计算，结果不需要订阅，改为 `call` 的只读意图，不进节点。
+这几项是按需计算，结果不需要订阅，由支持的只读调用承接，无需物化为订阅节点。
 
 | 方法 | 原因 | daemon 处理 | 工作台调用方 | CLI |
 | --- | --- | --- | --- | --- |
@@ -150,7 +150,7 @@
 | `session.artifact.abort` | 同上 | P0 定 | `router.rs:1236` | `preview/sessionArtifactUpload.ts`×1 | — |
 | `agent.logs` | 保留 | — | `router.rs:617` | `session/store.ts`×1 | `converse.rs` |
 | `log.tail` | 保留 | — | `router.rs:1931` | `session/store.ts`×1 | — |
-| `connection.identity` | 并入 `hello` | P1 | `router.rs:481` | `protocol/client.ts`×3 | `rpc_wire.rs` |
+| `connection.identity` | 保留 | — | `router.rs:481` | `protocol/client.ts`×3 | `rpc_wire.rs` |
 | `client.debug` | 保留 | — | `router.rs:472` | `client-debug/index.ts`×2 | `client.rs` |
 
 ### 1.6 写操作 → 意图（77 个）
@@ -193,7 +193,7 @@
 | --- | --- | --- | --- | --- |
 | `Catalog`（`catalog`） | `endpoint.rs:1476`（`apply_side_effect`） | `client.ts:1558` → `receiveCatalog` 944–1017 | 删除，改为视图订阅 | P2 |
 | `Event`（`event`） | 构造函数 `rpc.rs:1478`，经 `handle_events` 发出 | `client.ts:1559` → `receiveEvent` 1556–1602、`fillGap` 1608–1649 | 删除：已完成的条目进轮次节点，逐字增量走 `live` 流；旧 `fillGap` 实现删除，快照/流交接语义由新合同保证 | P5 |
-| `Desync`（`desync`） | `endpoint.rs:1551` | `client.ts:1597` | 删除，由令牌续接处理 | P5 |
+| `Desync`（`desync`） | `endpoint.rs:1551` | `client.ts:1597` | 待正文检查点、流位置、有界恢复通过后删除 | P5 |
 | `AgentsChanged`（`agents`） | `lib.rs:305` | `client.ts:1587` | 删除，改为 Agent 节点 | P4 |
 | `AgentRequestOpened`（`agentRequest`） | `lib.rs:263`、`279` | `client.ts:1590` | 删除，改为请求节点 | P4 |
 | `AgentRequestClosed`（`agentRequestClosed`） | `lib.rs:269`、`284` | `client.ts:1593` | 同上 | P4 |
@@ -225,13 +225,13 @@
 | `session.prepare.v1` | 0 | 团队模板 `tasks.py`、`team.py`；`cli_front/query.rs` | 删除，进入意图名单 | P5 |
 | `session.switch-agent.v1` | 0 | — | 删除，进入意图名单 | P5 |
 | `agent-tag-routing.v1` | 1 | — | 删除，进入意图名单 | P5 |
-| `fabric.channels.v1` | 1 | — | 保留，移进 `hello` 的传输能力 | P1 |
-| `asset.preview.image.v1` | 3 | — | 保留，移进 `hello` 的流能力 | P1 |
-| `asset.preview.machine-file.v1` | 4 | — | 同上 | P1 |
-| `service.preview.v1` | 1 | — | 同上 | P1 |
-| `session.file-upload.v1` | 2 | — | 同上，随上传流是否合并一起决定 | P0 定 |
+| `fabric.channels.v1` | 1 | — | 保留，沿用现有传输协商 | — |
+| `asset.preview.image.v1` | 3 | — | 保留，沿用现有流协商 | — |
+| `asset.preview.machine-file.v1` | 4 | — | 同上 | — |
+| `service.preview.v1` | 1 | — | 同上 | — |
+| `session.file-upload.v1` | 2 | — | 沿用现有流协商，只有上传流另行迁移时调整 | — |
 
-删除 16 个，移进 `hello` 5 个（`session.file-upload.v1` 随上传流是否合并一起决定）。
+各族删除数以实际替换和调用者检查为准。五个传输或流能力继续由现有握手报告。
 
 团队模板通过 `genet context` 的 `daemon.features` 判断 `session.create-id.v1` 和 `session.prepare.v1`（`tasks.py:106-108`、`team.py:724-726`、`team.py:1248-1252`）。P5 删除 daemon 的特性表之后，CLI 从会话族的意图名单推导出这两个名字，继续放在 `daemon.features` 里，团队模板不用改（v9 第 4.4 节）。
 
@@ -239,12 +239,12 @@
 
 | 项 | 位置 | 动作 | 阶段 |
 | --- | --- | --- | --- |
-| `WEB_PROTOCOL_VERSION = 4` | `packages/identity/src/lib.rs:26` | 删除，由 `hello` 的数据面版本取代 | P1 |
-| `DATA_PLANE_VERSION = 4` | 同上 `:32` | 保留；每个改变线上协议的阶段提升一次，版本不同就显示"需升级"（v9 第 12 节） | 随阶段 |
-| `protocol.identity` 方法 | 同上 `:36`；`endpoint.rs:1147` | 并入 `hello` | P1 |
-| `connection.identity` 请求 | `router.rs:481` | 并入 `hello` | P1 |
-| `HelloResult.features` | `packages/proto/src/domain.rs:1612` | 改为 schema 描述加流能力 | P0 |
-| 工作台版本适配器 | `protocol/versions/v4.ts`（26 行） | 删除；不做兼容，不需要版本适配 | P1 |
+| `WEB_PROTOCOL_VERSION = 4` | `packages/identity/src/lib.rs:26` | 保留业务协议版本 | — |
+| `DATA_PLANE_VERSION = 4` | 同上 `:32` | 保留载体版本。仅载体变更时按现有合同评估 | 随阶段 |
+| `protocol.identity` 方法 | 同上 `:36`；`endpoint.rs:1147` | 保留 | — |
+| `connection.identity` 请求 | `router.rs:481` | 保留 | — |
+| `HelloResult.features` | `packages/proto/src/domain.rs:1612` | 沿用。P0 定同步能力的描述位置 | P0 |
+| 工作台版本适配器 | `protocol/versions/v4.ts`（26 行） | 保留入口，业务版本与制品分类决定后续迁移 | — |
 
 ### 1.11 跨仓库与生成物的依赖
 
@@ -283,7 +283,7 @@
 | `protocol/machine-connections.ts` | `retain` 109–180 | 72 涉及 | 保留按目标共享连接、来源身份、租约和预算，接入统一范围需求 | P3 | `watch/drop` 驱动需求，现有连接池管理载体 |
 | `protocol/client.ts` | `followCatalog` 875–893、`repairCatalog` 899–943、`receiveCatalog` 944–1017 | 143 | 删除 | P2 | `sync` |
 |  | `runEvents` 1499–1555、`receiveEvent` 1556–1602、`fillGap` 1608–1649 | 151 | 删除 | P5 | 轮次节点与 `live` 流 |
-|  | `protocolIdentityOn` 1467–1498 | 32 | 删除 | P1 | `hello` |
+|  | `protocolIdentityOn` 1467–1498 | 32 | 保留 | — | 业务协议身份 |
 |  | 拨号、握手、心跳、RTC、重连（1031–2060） | — | 保留 | — | — |
 | `session/store.ts` | `refreshCatalog` 3195–3242、`loadWorkspaces` 3244–3283、`loadSessions` 3721–3775、`readSessionPages` 3779–3872、epoch 记录 3715–3720 | 243 | 删除 | P2 | `useView` |
 |  | `refreshSessions` 1128–1143、`refreshWorkspaces` 1144–1149、`loadMoreSessions` 1111–1116、`loadMoreSessionList` 1117–1127 | 39 | 删除 | P2 | 视图窗口 |
@@ -299,9 +299,9 @@
 | `app/MachineDirectoryLists.tsx` | 30 秒刷新与前台刷新 105–110 | 6 | 删除 | P2 | 订阅 |
 | `app/WorkbenchApp.tsx` | 配对期间每 2 秒刷新 Hub，533–539 | 7 | 删除 | P4 | Hub 节点 |
 | 15 个特性字符串的 48 处判断 | 见第 1.9 节 | — | 删除 14 个特性对应的判断 | 随族 | schema 协商 |
-| `protocol/versions/v4.ts` | 全文件 | 26 | 删除 | P1 | — |
+| `protocol/versions/v4.ts` | 全文件 | 26 | 保留 | — | 业务版本与制品分类决定后续迁移 |
 
-**工作台合计：** 删除约 2,030 行，实测函数行数之和。`attach` 的替换按一半计入；48 处特性判断不计入。
+**工作台原盘点：** 估计删除约 2,030 行。`attach` 的替换按一半计入，48 处特性判断未计入。保留身份、版本入口后的净删除量由 P0 重算。
 
 ### 2.2 daemon（`apps/daemon/src`）
 
@@ -311,8 +311,8 @@
 |  | 77 个写分支 | — | 替换，改为意图处理器注册 | 随族 | `call` |
 | `dataplane/endpoint.rs` | `apply_side_effect` 1456–1567 | 112 | 删除 | P2/P5 | `sync` 订阅表 |
 |  | `handle_events` 1568–1609 | 42 | 删除 | P5 | `sync` |
-|  | `handle_protocol_identity` 1147–1180 | 34 | 删除 | P1 | `hello` |
-|  | `handle_rpc` 1181–1322 | 142 | 删除 | P5 | `call` |
+|  | `handle_protocol_identity` 1147–1180 | 34 | 保留 | — | 业务协议身份 |
+|  | `handle_rpc` 1181–1322 | 142 | 保留调用与动作均迁移后删除 | 最早 P5 结束 | `call` 与 P0 确定的保留接口 |
 |  | `forward_fanout` 487–591 | 105 | 替换：终端部分改为 `pty` 流，机器状态部分删除 | P4/P5 | `pty` 流、节点 |
 | `lib.rs` | Agent 帧推送循环 251–310 | 约 60 | 删除 | P4 | Agent 数据源 |
 | `processes.rs` | 推送 123 附近；按请求收集 | — | 搬移为观察者数据源 | P4 | 进程节点 |
@@ -352,7 +352,7 @@
 | --- | --- | --- | --- | --- |
 | `session list --workspace … --machine M --since <cursor\|start>` | `team.py:817-849` `_sync_pull` | `sessions`（每行含 `id`、`workspaceId`、`status`）、`removed`、`cursor`、`reset`、`complete` | 向 M 的 daemon 读取本机投影；`cursor` 编码范围/代际/续接位置；变化和删除语义保留，无法识别或过期时 `reset: true` | P2 |
 | `session get/rounds/narrative --machine M` | `team.py` `session_summary`、`session_history` 等 | 现有字段 | 摘要读目标投影（P2）；轮次和正文读不可变节点（P5） | P2、P5 |
-| `context --machine M` 的 `daemon.features` | `team.py:724-726`、`team.py:1248-1252`、`tasks.py:106-108` | 包含 `session.create-id.v1`、`session.prepare.v1` | 由 CLI 从意图名单推导 | P1 起 |
+| `context --machine M` 的 `daemon.features` | `team.py:724-726`、`team.py:1248-1252`、`tasks.py:106-108` | 包含 `session.create-id.v1`、`session.prepare.v1` | 由 CLI 持续报告。仅当目标会话族切换后再改用意图名单推导 | P5 |
 | `shell --machine M --workspace W -- …` | `team.py:477`、`install_remote.py:56` | 现有帧和退出码 | 保留目标拨号和调用 | P2 |
 | `session send/interrupt/describe/archive`、`space open`、`workspace open/remove` | 多处 | 现有字段和退出码 | 改走 `call` 意图 | 随族 |
 | `agent list`、`workspace list`、`process list`、`machine show`、`hook list` | 多处 | 现有字段 | 读目标投影 | P2、P4 |

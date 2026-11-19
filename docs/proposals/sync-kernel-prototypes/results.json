@@ -1,0 +1,275 @@
+{
+  "environment": {
+    "system": "Linux",
+    "architecture": "x86_64",
+    "affinity_cpus": 96,
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "temporary_filesystem": "overlayfs"
+  },
+  "instance": {
+    "host_sha256": "eb970fe10a89402db87050328d7cb2e6a1050efe3a7e8156b6991fa93365274e",
+    "idle": {
+      "samples_ms": [
+        0.181,
+        0.077,
+        0.07,
+        0.034,
+        0.039,
+        0.047,
+        0.034
+      ],
+      "median_ms": 0.047,
+      "max_ms": 0.181
+    },
+    "same_loop": {
+      "samples_ms": [
+        220.219,
+        220.215,
+        220.227,
+        220.195,
+        220.127,
+        220.167,
+        220.103
+      ],
+      "median_ms": 220.195,
+      "max_ms": 220.227
+    },
+    "separate_hosts": {
+      "samples_ms": [
+        0.081,
+        0.107,
+        0.183,
+        0.152,
+        0.183,
+        0.187,
+        0.143
+      ],
+      "median_ms": 0.152,
+      "max_ms": 0.187
+    },
+    "after_background_kill": {
+      "samples_ms": [
+        0.189,
+        0.073,
+        0.068,
+        0.091,
+        0.056,
+        0.072,
+        0.058
+      ],
+      "median_ms": 0.072,
+      "max_ms": 0.189
+    },
+    "ownership": [
+      "contender blocked",
+      "owner killed before commit",
+      "takeover committed",
+      "lost reply reused durable result"
+    ]
+  },
+  "instance_one_cpu": {
+    "host_sha256": "eb970fe10a89402db87050328d7cb2e6a1050efe3a7e8156b6991fa93365274e",
+    "idle": {
+      "samples_ms": [
+        0.198,
+        0.032,
+        0.018,
+        0.017,
+        0.017,
+        0.017,
+        0.016
+      ],
+      "median_ms": 0.017,
+      "max_ms": 0.198
+    },
+    "same_loop": {
+      "samples_ms": [
+        207.504,
+        220.189,
+        220.261,
+        220.204,
+        220.28,
+        220.198,
+        220.18
+      ],
+      "median_ms": 220.198,
+      "max_ms": 220.28
+    },
+    "separate_hosts": {
+      "samples_ms": [
+        13.062,
+        0.092,
+        0.102,
+        0.095,
+        0.096,
+        0.113,
+        0.106
+      ],
+      "median_ms": 0.102,
+      "max_ms": 13.062
+    },
+    "after_background_kill": {
+      "samples_ms": [
+        0.129,
+        0.027,
+        0.026,
+        0.024,
+        0.027,
+        0.023,
+        0.023
+      ],
+      "median_ms": 0.026,
+      "max_ms": 0.129
+    },
+    "ownership": [
+      "contender blocked",
+      "owner killed before commit",
+      "takeover committed",
+      "lost reply reused durable result"
+    ]
+  },
+  "directory": {
+    "large_scope_20000": {
+      "unchanged": {
+        "flat": {
+          "bytes": 1520003,
+          "rows_compared": 20000
+        },
+        "valid_cursor": {
+          "bytes": 24,
+          "eligible_known_changes": 0
+        },
+        "bucket_hash": {
+          "bytes": 79,
+          "rows_compared": 0,
+          "changed_rows_sent": 0
+        },
+        "incremental_hash_ms": 0.044
+      },
+      "one_update": {
+        "flat": {
+          "bytes": 1520045,
+          "rows_compared": 20000
+        },
+        "valid_cursor": {
+          "bytes": 66,
+          "eligible_known_changes": 1
+        },
+        "bucket_hash": {
+          "bytes": 20552,
+          "rows_compared": 156,
+          "changed_rows_sent": 1
+        },
+        "incremental_hash_ms": 0.153
+      },
+      "update_and_delete": {
+        "flat": {
+          "bytes": 1520059,
+          "rows_compared": 20000
+        },
+        "valid_cursor": {
+          "bytes": 80,
+          "eligible_known_changes": 2
+        },
+        "bucket_hash": {
+          "bytes": 32430,
+          "rows_compared": 312,
+          "changed_rows_sent": 2
+        },
+        "incremental_hash_ms": 0.214
+      },
+      "distributed_128": {
+        "flat": {
+          "bytes": 1521794,
+          "rows_compared": 20000
+        },
+        "valid_cursor": {
+          "bytes": 1815,
+          "eligible_known_changes": 128
+        },
+        "bucket_hash": {
+          "bytes": 1531351,
+          "rows_compared": 20000,
+          "changed_rows_sent": 128
+        },
+        "incremental_hash_ms": 9.564
+      }
+    },
+    "preview_scope_500": {
+      "unchanged": {
+        "flat": {
+          "bytes": 38003,
+          "rows_compared": 500
+        },
+        "valid_cursor": {
+          "bytes": 24,
+          "eligible_known_changes": 0
+        },
+        "bucket_hash": {
+          "bytes": 79,
+          "rows_compared": 0,
+          "changed_rows_sent": 0
+        },
+        "incremental_hash_ms": 0.048
+      },
+      "one_update": {
+        "flat": {
+          "bytes": 38045,
+          "rows_compared": 500
+        },
+        "valid_cursor": {
+          "bytes": 66,
+          "eligible_known_changes": 1
+        },
+        "bucket_hash": {
+          "bytes": 8924,
+          "rows_compared": 3,
+          "changed_rows_sent": 1
+        },
+        "incremental_hash_ms": 0.055
+      },
+      "update_and_delete": {
+        "flat": {
+          "bytes": 38059,
+          "rows_compared": 500
+        },
+        "valid_cursor": {
+          "bytes": 80,
+          "eligible_known_changes": 2
+        },
+        "bucket_hash": {
+          "bytes": 9174,
+          "rows_compared": 6,
+          "changed_rows_sent": 2
+        },
+        "incremental_hash_ms": 0.046
+      },
+      "distributed_128": {
+        "flat": {
+          "bytes": 39794,
+          "rows_compared": 500
+        },
+        "valid_cursor": {
+          "bytes": 1815,
+          "eligible_known_changes": 128
+        },
+        "bucket_hash": {
+          "bytes": 49351,
+          "rows_compared": 500,
+          "changed_rows_sent": 128
+        },
+        "incremental_hash_ms": 0.649
+      }
+    },
+    "expired_file_observation": {
+      "entries_statted": 19999,
+      "contents_read": 1,
+      "elapsed_ms": 89.98
+    }
+  },
+  "live": {
+    "snapshot_cuts": 6,
+    "overlapping_replay": "deduplicated",
+    "missing_prefix_reordered_generation_or_conflict": "re-read"
+  }
+}

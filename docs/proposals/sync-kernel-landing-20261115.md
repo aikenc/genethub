@@ -2,7 +2,7 @@
 
 状态：待评审；只是执行方案，尚未实施。初稿日期：2026-11-15；本次修订：2026-11-19。
 
-本轮按 GeneHub 现有连接、存储和 Wasm 运行边界调整范围。P1 验证多个前端、多个目标和同机多个实例。P2 迁移本机状态投影，P3 验收多来源工作台。团队 CLI 继续向目标发请求。迁移仍由 dev-3 开发、自测并接受独立巡查，按族切换和删除旧路径。
+本轮按 GeneHub 现有连接、存储和 Wasm 运行边界调整范围。P1 验证多个前端、多个目标和同机多个实例。初步实验和限制见[实验记录](sync-kernel-prototypes/README.md)。P2 迁移本机状态投影，P3 验收多来源工作台。团队 CLI 继续向目标发请求。迁移仍由 dev-3 开发、自测并接受独立巡查，按族切换和删除旧路径。
 
 **适用范围：** 把[同步内核 v9](sync-kernel-v9-20261115.md) 从提案推进到主干。本文说明谁做什么、每个阶段做到什么程度算完成、自测与巡查循环，以及协议结构的目标形态。架构以 v9 为准，本文不改。
 
@@ -295,7 +295,8 @@ Carrier       loopback WS / Fabric / RTC
 ### 9.2 目标形态
 
 ```text
-hello   连接时交换：数据面版本 + 每族的 schema 描述（schema 哈希、节点种类、意图名单）+ 流能力
+握手    沿用载体认证、protocol.identity 与 connection.identity
+能力    P0 定义同步 schema、订阅范围和动作形状的载体
 sync    有界订阅与快照恢复：get/watch/drop/ops/unknown（以 v9 第 4、6 节为准）
 call    一种信封：{key, name, args, ifToken, opId} → 结果或错误
         P0 定义明确错误，区分冲突、预算、未知、拒绝及版本不匹配
@@ -306,22 +307,22 @@ call    一种信封：{key, name, args, ifToken, opId} → 结果或错误
 
 | 维度 | 现在 | 目标 |
 | --- | --- | --- |
-| 业务入口 | `rpc` 131 种变体，加 `events` 11 种帧 | `sync` 加 `call`；写操作是各族 schema 里声明的意图名，合并同义名后约 59 个 |
-| 能力协商 | 2 个版本号、2 次身份确认、21 个特性字符串 | `hello` 里的数据面版本和每族 schema 描述；版本不同就显示"需升级" |
+| 业务入口 | `rpc` 131 种变体，加 `events` 11 种帧 | 状态订阅走 `sync`，动作走 `call`。P0 定保留的一次性读取、诊断和内容接口。写操作合并同义名后约 59 个 |
+| 能力协商 | 2 个版本号、2 次身份确认、21 个特性字符串 | 分别保留数据面和业务版本。新同步能力按目标启用，版本不匹配按现有入口报升级或不可用 |
 | 推送 | 共用一条事件流 | 状态和小的不可变内容走 `sync`；逐字输出只在有人观看时走 `live`；每个终端一条 `pty` 流 |
 | 类型来源 | Rust 枚举生成 TS，CLI schema 手写 | 一份 schema 同时生成 Rust、TS 和 CLI 的输入输出 |
-| 逻辑连接续传 | 约 60 秒内接回流表和订阅 | 在线推变化，恢复靠范围检查点、代际与层级 hash 核对；写入靠处理器持久 id 和原回执核对，`opId` 仅关联；`live` 按快照/流交接合同恢复。保留现有逻辑流续传合同 |
+| 逻辑连接续传 | 约 60 秒内接回流表和订阅 | 在线推变化，有效游标优先，冷恢复用范围 hash 或有界快照；写入靠处理器持久 id 和原回执核对，`opId` 仅关联；`live` 按快照/流交接合同恢复。保留现有逻辑流续传合同 |
 
 ### 9.3 每个阶段的协议增删
 
 | 阶段 | 新增 | 同阶段删除 |
 | --- | --- | --- |
-| P0 | `sync`、`call`、`hello` 的定义 | `Notice` 帧 |
-| P1 | `hello`、`sync`、`call` 方法；5 个流与传输能力（`fabric.channels.v1`、`asset.preview.*`、`service.preview.v1`、`session.file-upload.v1`）移进 `hello` 的描述 | `protocol.identity` 方法、`connection.identity` 请求、`WEB_PROTOCOL_VERSION`、工作台 `versions/v4.ts` |
+| P0 | `sync`、`call` 及能力描述。列明一次性读取、内容调用、诊断的归宿 | `Notice` 帧确认无调用后删除 |
+| P1 | `sync`、`call` 原型及能力描述，沿用身份、版本层级和现有流能力 | 无握手或版本适配器删除 |
 | P2 | 会话目录族的 schema | `catalog.sync`、`session.page`、`session.changes`、旧专用游标实现（保留统一恢复的变化/删除记录）、`Catalog` 帧；特性字符串 `catalog.sync.v1`、`session.page.v1`、`session.active-page.v1`、`session.changes.v1`、`session.summary.v1`、`session.previewAnnotations.v1`、`workspace.terminate.v1` |
 | P3 | 工作台使用统一订阅管理多个目标，保留按来源路由和共享租约 | 对每族重复建立的刷新与恢复路径 |
 | P4 | 低频族的 schema | 5 种推送帧；对应的读取 RPC；`access.status.v1`、`process.services.v1`、`provider.configuration.v1`、`preview.feedback.v1` |
-| P5 | `pty` 流；轮次节点与 `live` 流 | `events` 方法本身（`Event`、`Desync`、`PtyOutput`、`PtyClosed`）；`round.trunk.*`；`subscribe/unsubscribe`；会话族剩余的特性字符串；`rpc` 只剩写操作，改名并入 `call` |
+| P5 | `pty` 流；轮次节点与 `live` 流 | `events` 方法本身（`Event`、`Desync`、`PtyOutput`、`PtyClosed`）；`round.trunk.*`；`subscribe/unsubscribe`；会话族剩余的特性字符串；`rpc` 须等所有仍依赖它的保留读取、诊断和动作完成迁移后再删 |
 
 团队模板依赖的两个名字 `session.create-id.v1`、`session.prepare.v1`，daemon 的特性表删除后，由 CLI 从意图名单推导，继续出现在 `genet context` 的 `daemon.features` 里（v9 第 4.4 节）。
 
@@ -352,7 +353,7 @@ call    一种信封：{key, name, args, ifToken, opId} → 结果或错误
 2. Human 启动巡查会话。
 3. E0：建立 dev-3 环境和资源配额；观察 Skill 初版。
 4. P0：规范、覆盖检查、CLI 合同测试、盘点脚本、architecture.md 修订、两处文档更正。
-5. P2 的进入条件：P1 原型通过，同机实例边界及 M1/M2 核心模型均已核对；E0/E1 基线及第 4.4 节预算齐全；观察 Skill 可用；回退演练通过（允许可见中断，原任务、回执与持久事实可核对并恢复，不重复副作用）；边界核验通过。
+5. P2 的进入条件：P1 原型通过，同机实例边界及 M1/M2 核心模型均已核对；E0/E1 基线及第 4.4 节预算齐全；观察 Skill 可用；回退演练通过（按首个严格不兼容阶段的发布分类执行，允许可见中断，原任务、回执与持久事实可核对并恢复，不重复副作用）；边界核验通过。
 
 **待决事项：**
 1. 第 5.1 节的阈值，在 E1 用 dev-3 自己的基线校准。
