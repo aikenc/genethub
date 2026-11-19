@@ -35,6 +35,7 @@ pub struct AppState {
     machine_state_write: Mutex<()>,
     pub registry: Arc<Registry>,
     pub(crate) agent_sync: crate::dataplane::sync::Projection,
+    pub(crate) settings_sync: crate::dataplane::sync::Projection,
     pub speech: Arc<crate::speech::SpeechBroker>,
     pub sessions: SessionManager,
     pub workspaces: Workspaces,
@@ -186,7 +187,8 @@ impl AppState {
             machine,
             machine_state_write: Mutex::new(()),
             registry,
-            agent_sync: crate::dataplane::sync::Projection::default(),
+            agent_sync: Default::default(),
+            settings_sync: Default::default(),
             speech: Arc::new(crate::speech::SpeechBroker::new()),
             sessions,
             workspaces,
@@ -391,6 +393,7 @@ impl AppState {
         }
         crate::config::restrict_to_owner(&self.paths.config_file())?;
         self.agent_sync.invalidate();
+        self.settings_sync.invalidate();
         Ok(self.settings().await)
     }
 
@@ -425,6 +428,7 @@ impl AppState {
             config.save(&self.paths.config_file())?;
         }
         crate::config::restrict_to_owner(&self.paths.config_file())?;
+        self.settings_sync.invalidate();
         Ok(self.speech_capabilities().await)
     }
 
@@ -471,6 +475,7 @@ impl AppState {
             config.save(&self.paths.config_file())?;
         }
         crate::config::restrict_to_owner(&self.paths.config_file())?;
+        self.settings_sync.invalidate();
         Ok(self.settings().await)
     }
 
@@ -623,6 +628,7 @@ impl AppState {
         // The settings that come back are asked again with the new details,
         // which is what puts the models on screen right after saving a key.
         self.agent_sync.invalidate();
+        self.settings_sync.invalidate();
         Ok(self.settings().await)
     }
 
@@ -643,6 +649,7 @@ impl AppState {
         }
         self.models.write().await.remove(provider_id);
         self.agent_sync.invalidate();
+        self.settings_sync.invalidate();
         Ok(self.settings().await)
     }
 

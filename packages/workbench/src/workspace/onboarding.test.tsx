@@ -60,6 +60,7 @@ function stubClient(answers: Partial<Record<Request["type"], (payload: never) =>
     onNotice: () => () => {},
     onUpdateDownload: () => () => {},
     onBackgroundProcesses: () => () => {},
+    onSettings: () => () => {},
     onAgents: () => () => {},
     onAgentRequest: () => () => {},
     onAgentRequestClosed: () => () => {},

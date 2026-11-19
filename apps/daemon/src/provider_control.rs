@@ -548,6 +548,8 @@ pub(crate) async fn execute(
                         .insert(draft.provider_id.clone(), entry);
                     next.save(&state.paths.config_file())?;
                     *config = next;
+                    state.agent_sync.invalidate();
+                    state.settings_sync.invalidate();
                     record.receipt.state = "saved".into();
                     record.receipt.updated_at_ms = now();
                     save(&path, record)?;

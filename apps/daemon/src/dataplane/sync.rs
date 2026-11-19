@@ -189,10 +189,25 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             )
             .await
         }
+        "settings" if request.known_items.is_none() && !has_query => {
+            handle_projection(
+                stream,
+                services,
+                &services.state.settings_sync,
+                request,
+                || async {
+                    Ok(Objects::from([(
+                        "result".into(),
+                        serde_json::to_value(services.state.settings().await)?,
+                    )]))
+                },
+            )
+            .await
+        }
         "directory" if request.known.is_none() && !has_query => {
             handle_directory(stream, services, request).await
         }
-        "workspace-list" | "settings" | "session-pages" | "session-list" | "session-changes"
+        "workspace-list" | "session-pages" | "session-list" | "session-changes"
             if !request.watch && request.known.is_none() && request.known_items.is_none() =>
         {
             handle_read_view(stream, services, request).await
@@ -247,7 +262,6 @@ async fn handle_read_view(
     let state = &services.state;
     let query = match (request.scope.as_str(), request.query) {
         ("workspace-list", None) => Ok(genehub_proto::Request::WorkspaceList),
-        ("settings", None) => Ok(genehub_proto::Request::SettingsGet),
         ("session-pages", Some(query)) => serde_json::from_value::<PagesQuery>(query).map(|q| {
             genehub_proto::Request::SessionPage {
                 requests: q.requests,
@@ -281,7 +295,6 @@ async fn handle_read_view(
     let handled = crate::router::handle(state, services.access.transport, &caller, query).await;
     let value = match handled.reply {
         Ok(genehub_proto::Reply::Workspaces(rows)) => serde_json::to_value(rows)?,
-        Ok(genehub_proto::Reply::Settings(settings)) => serde_json::to_value(settings)?,
         Ok(genehub_proto::Reply::SessionPages(pages)) => serde_json::to_value(pages)?,
         Ok(genehub_proto::Reply::Sessions(sessions)) => serde_json::to_value(sessions)?,
         Ok(genehub_proto::Reply::SessionChanges(changes)) => serde_json::to_value(changes)?,

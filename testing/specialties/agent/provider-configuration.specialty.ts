@@ -3,7 +3,7 @@ import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { connectProductClient, daemonEndpoint, waitForDaemonEndpoint, defineSpecialty, openProviderSession, openWorkbenchPage, parseJson,
   runGenet, runGenetAsync, startMockLlm, type CaseContext } from "../../framework/public.ts";
-import type { ProviderOperationCommand } from "@genehub/proto";
+import type { ProviderOperationCommand, Settings } from "@genehub/proto";
 
 type Opened = Awaited<ReturnType<typeof openProviderSession>>;
 async function snapshot(s: Opened, client = s.client) {
@@ -109,14 +109,22 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.authoriz
 
 defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.endpoint-and-failure",
   title: "Changing provider endpoint cannot carry the old key; a saved provider with failed authentication is not ready",
-  oracle: "an existing provider at another endpoint requires a fresh key; omission causes no config write or request to the new host; a directly submitted new key reaches only the new endpoint, and an injected HTTP 401 is a durable authenticationFailed receipt, distinct from saved",
+  oracle: "an existing provider at another endpoint requires a fresh key; omission causes no config write or request to the new host; a directly submitted new key reaches only the new endpoint, and an injected HTTP 401 is a durable authenticationFailed receipt, distinct from saved; a second authenticated client receives the committed provider through its settings subscription without receiving the credential",
   catches: ["old credential forwarded to a new endpoint", "saved reported as verified", "authentication failure lost on restart"],
 }, async t => {
   const s = await openProviderSession(t, "openai");
   const old = await startMockLlm();
+  let reader: Awaited<ReturnType<CaseContext["flows"]["main"]["pairDevice"]>> | undefined;
+  let stopSettings = () => {};
   try {
     const oldKey = "old-" + randomBytes(16).toString("hex");
     await s.client.call({ type: "settings.setProvider", payload: { providerId: "fixture-provider", apiKey: oldKey, baseUrl: old.origin, label: "Old", dialect: "openai", models: ["mock-llm"] } });
+    reader = await t.flows.main.pairDevice(s.client, s.daemon, "provider-settings-observer");
+    const settings: Settings[] = [];
+    stopSettings = reader.client.onSettings(value => settings.push(value));
+    const providerAt = (origin: string) => settings.some(value => value.providers.some(provider =>
+      provider.id === "fixture-provider" && provider.baseUrl === origin && provider.hasApiKey));
+    await t.tools.waitUntil(() => providerAt(old.origin), 10_000);
     await prepare(t, s);
     const prepared = await operation(s, { type: "get", actionId: s.actionId });
     t.assertions.assert(prepared.replacesEndpoint && prepared.keyRequired, "endpoint change offered the old credential");
@@ -126,12 +134,14 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.endpoint
     s.mock.script({ status: 401 });
     const saved = await operation(s, { type: "submit", actionId: s.actionId, approved: true, apiKey: newKey });
     t.assertions.assert(saved.state === "saved" && saved.validation.status === "authenticationFailed", "failed credential was reported ready");
+    await t.tools.waitUntil(() => providerAt(s.mock.origin), 10_000);
+    t.assertions.assert(!JSON.stringify(settings).includes(newKey), "credential reached the settings view");
     t.assertions.assert(s.mock.calls.every(call => call.authorizationSha256 === createHash("sha256").update("Bearer " + newKey).digest("hex")), "new endpoint received another credential");
     t.assertions.assert(!JSON.stringify(saved).includes(newKey), "failure receipt includes credential");
     s.mock.script({ text: "ok" });
     const retried = await operation(s, { type: "verify", actionId: s.actionId });
     t.assertions.assert(retried.validation.status === "ready", "explicit verification retry did not update receipt");
-  } finally { await old.stop(); await s.dispose(); }
+  } finally { stopSettings(); reader?.client.close(); await old.stop(); await s.dispose(); }
 });
 
 defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.crash",

@@ -1018,6 +1018,9 @@ return create<WorkbenchState>((set, get) => ({
         }
       }
     }));
+    attachedListeners.push(client.onSettings(settings => {
+      if (get().client === client) set({ settings });
+    }));
     attachedListeners.push(client.onUpdateDownload((download) => { if (get().client === client) set({ download }); }));
     attachedListeners.push(client.onBackgroundProcesses(() => {
       if (get().client === client) void get().refreshBackgroundProcesses();
@@ -1059,6 +1062,7 @@ return create<WorkbenchState>((set, get) => ({
       const mayLand = () => get().client === client && get().draft === initial.draft &&
         get().activeSessionId === initial.activeSessionId && get().activeTabId === initial.activeTabId;
       await refreshCatalog(client, get, set, mayLand);
+
       // Workbench routing becomes ready as soon as its catalog loads.
       // Hub metadata can arrive independently.
       await get().refreshHub().catch((error: unknown) => unattended(client, get, set)(error));
@@ -2687,7 +2691,6 @@ return create<WorkbenchState>((set, get) => ({
     const receipt = reply.data;
     if (receipt.state === "saved") {
       set({ notice: receipt.validation.status === "ready" ? "模型服务已保存，认证与模型调用已验证。" : `模型服务已保存；${receipt.validation.detail}` });
-      void get().loadSettings();
     }
     return receipt;
   },
@@ -3217,7 +3220,8 @@ async function refreshCatalog(
   const listedAgents = listedAgentsResult.reply;
   if (sourceState(client).client !== client) return;
   if (listedAgents?.type === "agents") set({ agents: listedAgents.data });
-  if (settingsResult.reply?.type === "settings") set({ settings: settingsResult.reply.data });
+  const loadedSettings = settingsResult.reply?.type === "settings" ? settingsResult.reply.data : null;
+  if (loadedSettings) set(state => ({ settings: state.settings ?? loadedSettings }));
   // A project with no saved conversation needs an Agent before it can land on
   // its draft. A named session already opened above without waiting for this.
   if (mayLand()) await land(get);

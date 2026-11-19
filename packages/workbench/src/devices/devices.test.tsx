@@ -71,6 +71,7 @@ function stubClient() {
     onNotice: () => () => {},
     onUpdateDownload: () => () => {},
     onBackgroundProcesses: () => () => {},
+    onSettings: () => () => {},
     onAgents: () => () => {},
     onAgentRequest: () => () => {},
     onAgentRequestClosed: () => () => {},

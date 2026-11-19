@@ -17,6 +17,7 @@ import type {
   ServerFrame,
   SupportDiagnostics,
   SyncRead,
+  Settings,
   SyncBatch,
   UpdateDownload,
 } from "@genehub/proto";
@@ -453,6 +454,13 @@ export class Client {
   onPty(listener: (ptyId: string, data: string | null) => void): () => void {
     this.ptyListeners.add(listener);
     return () => this.ptyListeners.delete(listener);
+  }
+
+  onSettings(listener: (settings: Settings) => void): () => void {
+    return this.followSync("settings", objects => {
+      const reply = readViewReply("settings", objects);
+      if (reply.type === "settings") listener(reply.data);
+    });
   }
 
   onUpdateDownload(listener: (download: UpdateDownload) => void): () => void {
