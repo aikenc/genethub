@@ -242,16 +242,10 @@ impl Daemon {
     }
 }
 
-/// Tells every connected client when an Agent's state changes, and hands an
-/// Agent-level request to the clients allowed to answer it. Bursts (a job
-/// streaming its log) collapse into one list push per interval.
+/// Coalesces Agent source invalidations and forwards Agent-level requests.
 async fn push_agent_changes(state: Shared) {
     use adapter::script::RegistryEvent;
-    use sha2::{Digest, Sha256};
     let mut events = state.registry.subscribe();
-    // Keep one fixed-size fingerprint, not another full catalog per peer.
-    // Request open/close events below retain their independent delivery.
-    let mut last_snapshot: Option<[u8; 32]> = None;
     loop {
         let event = match events.recv().await {
             Ok(event) => event,
@@ -288,21 +282,7 @@ async fn push_agent_changes(state: Shared) {
                         RegistryEvent::Changed => {}
                     }
                 }
-                let agents = router::agent_infos(&state, false).await;
-                // Registry changes can yield the same public snapshot again.
-                // Repeated full catalogs compete with RPCs on every peer.
-                if let Ok(encoded) = serde_json::to_vec(&agents) {
-                    let fingerprint: [u8; 32] = Sha256::digest(&encoded).into();
-                    if last_snapshot == Some(fingerprint) {
-                        continue;
-                    }
-                    last_snapshot = Some(fingerprint);
-                } else {
-                    // Fingerprinting must not suppress the normal publication
-                    // path if serialization is unavailable.
-                    last_snapshot = None;
-                }
-                state.push(genehub_proto::ServerFrame::AgentsChanged { agents });
+                state.agent_sync.invalidate();
             }
         }
     }

@@ -3,6 +3,7 @@
 mod authenticated_channel;
 pub mod client;
 pub mod endpoint;
+pub(crate) mod sync;
 pub mod exec;
 pub mod file_read;
 pub mod frame;

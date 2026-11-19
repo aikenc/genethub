@@ -11,7 +11,7 @@ use crate::dataplane::client::ClientEndpoint;
 use futures_util::{SinkExt, StreamExt};
 use genehub_proto::{
     HelloResult, HubTicket, PeerAuth, PeerHello, PeerWelcome, ProtocolError, Reply, Request,
-    SequencedEvent, ServerFrame, ShellFrame, ShellRunRequest,
+    SequencedEvent, ServerFrame, ShellFrame, ShellRunRequest, SyncBatch, SyncOp, SyncRead,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, Mutex};
@@ -301,6 +301,9 @@ impl Rpc {
             Err(RpcError::Remote(error)) => return Err(ConnectError::Rejected(error)),
             Err(RpcError::Transport(message)) => return Err(ConnectError::Unavailable(message)),
         };
+        if !web_protocol_supported(hello.web_protocol) {
+            return Err(web_protocol_mismatch("the remote daemon", hello.web_protocol));
+        }
         Ok(Self {
             endpoint: data,
             tasks: Mutex::new(Vec::new()),
@@ -727,15 +730,69 @@ fn take_json_frame<T: serde::de::DeserializeOwned>(buffered: &mut Vec<u8>) -> Op
 }
 
 async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, RpcError> {
-    let body = serde_json::to_vec(&request)
-        .map_err(|error| RpcError::Transport(format!("encode request: {error}")))?;
+    let view = match &request {
+        Request::AgentList => Some(("agents", None)),
+        Request::WorkspaceList => Some(("workspace-list", None)),
+        Request::SettingsGet => Some(("settings", None)),
+        Request::SessionPage {
+            requests,
+            include_archived,
+        } => Some((
+            "session-pages",
+            Some(serde_json::json!({
+                "requests": requests, "includeArchived": include_archived,
+            })),
+        )),
+        Request::SessionList {
+            workspace_id,
+            include_archived,
+            lean,
+        } => Some((
+            "session-list",
+            Some(serde_json::json!({
+                "workspaceId": workspace_id, "includeArchived": include_archived, "lean": lean,
+            })),
+        )),
+        Request::SessionChanges {
+            workspace_ids,
+            since,
+            include_archived,
+            lean,
+            limit,
+        } => Some((
+            "session-changes",
+            Some(serde_json::json!({
+                "workspaceIds": workspace_ids, "since": since, "includeArchived": include_archived, "lean": lean, "limit": limit,
+            })),
+        )),
+        _ => None,
+    };
+    let (method, body) = match &view {
+        Some((scope, query)) => (
+            genehub_proto::SYNC_METHOD,
+            serde_json::to_vec(&SyncRead {
+                scope: (*scope).into(),
+                query: query.clone(),
+                watch: false,
+                known: None,
+                known_items: None,
+            }),
+        ),
+        None => ("rpc", serde_json::to_vec(&request)),
+    };
+    let body = body.map_err(|error| RpcError::Transport(format!("encode request: {error}")))?;
     let response = tokio::time::timeout(
         CALL_TIMEOUT,
-        endpoint.exchange(
-            "rpc",
+        endpoint.exchange_bounded(
+            method,
             Value::Null,
             body,
             Some(CALL_TIMEOUT.as_millis() as u32),
+            if view.is_some() {
+                genehub_proto::MAX_SYNC_MESSAGE_BYTES + 4
+            } else {
+                64 * 1024 * 1024
+            },
         ),
     )
     .await
@@ -750,8 +807,59 @@ async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, 
             response.head.status
         )));
     }
+    if let Some((scope, _)) = view {
+        return decode_sync_view(scope, &response.body)
+            .map_err(|error| RpcError::Transport(format!("decode sync view {scope}: {error:#}")));
+    }
     serde_json::from_slice(&response.body)
         .map_err(|error| RpcError::Transport(format!("decode reply: {error}")))
+}
+
+fn decode_sync_view(scope: &str, body: &[u8]) -> anyhow::Result<Reply> {
+    let (prefix, payload) = body
+        .split_at_checked(4)
+        .ok_or_else(|| anyhow::anyhow!("missing length prefix"))?;
+    anyhow::ensure!(
+        u32::from_be_bytes(prefix.try_into()?) as usize == payload.len(),
+        "invalid snapshot length"
+    );
+    let batch: SyncBatch = serde_json::from_slice(payload)?;
+    anyhow::ensure!(batch.reset && batch.complete, "incomplete agent snapshot");
+    let mut objects = std::collections::HashMap::new();
+    for op in batch.ops {
+        let SyncOp::Put { key, value } = op else {
+            anyhow::bail!("unexpected removal in agent snapshot");
+        };
+        objects.insert(key, value);
+    }
+    if scope != "agents" {
+        let result = objects
+            .remove("result")
+            .ok_or_else(|| anyhow::anyhow!("missing view result"))?;
+        return match scope {
+            "workspace-list" => Ok(Reply::Workspaces(serde_json::from_value(result)?)),
+            "settings" => Ok(Reply::Settings(serde_json::from_value(result)?)),
+            "session-pages" => Ok(Reply::SessionPages(serde_json::from_value(result)?)),
+            "session-list" => Ok(Reply::Sessions(serde_json::from_value(result)?)),
+            "session-changes" => Ok(Reply::SessionChanges(serde_json::from_value(result)?)),
+            _ => anyhow::bail!("unrecognized state view"),
+        };
+    }
+    let order: Vec<String> = serde_json::from_value(
+        objects
+            .remove("order")
+            .ok_or_else(|| anyhow::anyhow!("missing agent order"))?,
+    )?;
+    let agents = order
+        .into_iter()
+        .map(|id| {
+            let value = objects
+                .remove(&format!("agent/{id}"))
+                .ok_or_else(|| anyhow::anyhow!("missing agent {id}"))?;
+            Ok(serde_json::from_value(value)?)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(Reply::Agents(agents))
 }
 
 async fn timeout_send<S>(socket: &mut S, message: Message) -> Result<(), ConnectError>
@@ -790,25 +898,19 @@ fn verify_local_identity(
     Ok(())
 }
 
-/// Eight retained WebProtocol generations, matching the Web adjacent-adapter window.
-const RETAINED_WEB_PROTOCOLS: u32 = 8;
-
 fn web_protocol_supported(version: u32) -> bool {
-    let latest = genehub_proto::WEB_PROTOCOL_VERSION;
-    let oldest = latest.saturating_sub(RETAINED_WEB_PROTOCOLS - 1).max(1);
-    version >= oldest && version <= latest
+    version == genehub_proto::WEB_PROTOCOL_VERSION
 }
 
 fn web_protocol_mismatch(peer: &str, advertised: u32) -> ConnectError {
     let latest = genehub_proto::WEB_PROTOCOL_VERSION;
     if advertised > latest {
         ConnectError::Protocol(format!(
-            "{peer} uses WebProtocol v{advertised}; this CLI only supports up to v{latest}. Upgrade the CLI."
+            "{peer} uses WebProtocol v{advertised}; this CLI requires v{latest}. Upgrade the CLI."
         ))
     } else {
-        let oldest = latest.saturating_sub(RETAINED_WEB_PROTOCOLS - 1).max(1);
         ConnectError::Protocol(format!(
-            "{peer} uses WebProtocol v{advertised}, which is outside this CLI's {RETAINED_WEB_PROTOCOLS}-generation window (v{oldest}–v{latest}). Upgrade the App."
+            "{peer} uses WebProtocol v{advertised}; this CLI requires v{latest}. Upgrade the App."
         ))
     }
 }
@@ -897,7 +999,7 @@ mod tests {
     }
 
     #[test]
-    fn advertised_web_protocol_must_stay_inside_the_retained_window() {
+    fn advertised_web_protocol_must_match() {
         let (admission, hello) = local_contract();
         verify_local_identity(&hello, &admission).unwrap();
         let mut unsupported = hello.clone();
@@ -905,6 +1007,8 @@ mod tests {
         let error = verify_local_identity(&unsupported, &admission).unwrap_err();
         assert!(error.to_string().contains("WebProtocol"), "{error}");
         assert!(!error.to_string().contains("speaks data plane"), "{error}");
+        unsupported.web_protocol = genehub_proto::WEB_PROTOCOL_VERSION - 1;
+        assert!(verify_local_identity(&unsupported, &admission).is_err());
 
         let machine = PairedMachine {
             machine_id: hello.machine_id.clone(),

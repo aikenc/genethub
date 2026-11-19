@@ -1,0 +1,107 @@
+import type {
+  AgentInfo, CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace,
+  CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncRead, Request, Reply, Settings, SessionPageResult, WorkspaceInfo, SessionSummary, SessionChangesResult,
+} from "@genehub/proto";
+import { DataPlaneError } from "../dataplane";
+
+export function agentsFromSync(objects: ReadonlyMap<string, unknown>): AgentInfo[] {
+  const order = objects.get("order");
+  if (!Array.isArray(order)) throw new DataPlaneError("invalid agent view order");
+  return order.map((id: unknown) => {
+    if (typeof id !== "string") throw new DataPlaneError("invalid agent view key");
+    const agent = objects.get(`agent/${id}`) as AgentInfo | undefined;
+    if (!agent || agent.id !== id) throw new DataPlaneError("agent view has a missing row");
+    return agent;
+  });
+}
+
+export function directorySyncHints(known: { sessions: CatalogKnownSession[]; workspaces: CatalogKnownWorkspace[] }): Record<string, string> {
+  const items: Record<string, string> = {};
+  for (const row of known.sessions) {
+    items[JSON.stringify(["session", row.workspaceId, row.id])] = `${row.etag}:${row.active ? 1 : 0}`;
+  }
+  for (const row of known.workspaces) {
+    items[JSON.stringify(["workspace", row.id])] = row.etag;
+  }
+  return items;
+}
+
+export function directoryBatchFromSync(message: SyncBatch, initial: boolean, first: boolean, previous?: number): CatalogBatch {
+  const revision = Number(message.version);
+  if (message.reset || !Number.isSafeInteger(revision) || revision < 0 ||
+      (previous !== undefined && revision !== previous + (initial ? 0 : 1))) {
+    throw new DataPlaneError("directory sync version discontinuity");
+  }
+  const batch: CatalogBatch = {
+    revision, previousRevision: initial ? revision : previous!, first, complete: message.complete,
+    snapshot: initial, resetRequired: false, sessions: [], removedSessions: [], active: [], inactive: [],
+    workspaces: [], removedWorkspaces: [], scopeErrors: null,
+  };
+  for (const operation of message.ops) {
+    if (!operation || typeof operation.key !== "string") throw new DataPlaneError("invalid directory sync key");
+    const parts: unknown = JSON.parse(operation.key);
+    if (!Array.isArray(parts) || !parts.every(part => typeof part === "string")) throw new DataPlaneError("invalid directory sync key");
+    const [kind, a, b] = parts as string[];
+    if (operation.op === "put") {
+      if (kind === "session" && a && b && parts.length === 3) {
+        const row = operation.value as CatalogSessionRow;
+        if (row?.summary?.id !== b || row.summary.workspaceId !== a) throw new DataPlaneError("invalid directory session");
+        batch.sessions.push(row);
+        continue;
+      }
+      if (kind === "workspace" && a && parts.length === 2) {
+        const row = operation.value as CatalogWorkspaceRow;
+        if (row?.workspace?.id !== a) throw new DataPlaneError("invalid directory workspace");
+        batch.workspaces.push(row);
+        continue;
+      }
+      if (kind === "active" && a && b && parts.length === 3 && typeof operation.value === "boolean") {
+        (operation.value ? batch.active : batch.inactive).push({ workspaceId: a, id: b });
+        continue;
+      }
+      if (kind === "errors" && parts.length === 1 && Array.isArray(operation.value)) {
+        batch.scopeErrors = operation.value as CatalogScopeError[];
+        continue;
+      }
+    }
+    if (operation.op === "remove") {
+      if (kind === "session" && a && b && parts.length === 3) {
+        batch.removedSessions.push({ workspaceId: a, id: b });
+        continue;
+      }
+      if (kind === "workspace" && a && parts.length === 2) {
+        batch.removedWorkspaces.push(a);
+        continue;
+      }
+    }
+    throw new DataPlaneError("invalid directory sync operation");
+  }
+  return batch;
+}
+
+export function syncReadForRequest(request: Request): SyncRead | undefined {
+  const read = { watch: false, known: null };
+  switch (request.type) {
+    case "agent.list": return { ...read, scope: "agents" };
+    case "workspace.list": return { ...read, scope: "workspace-list" };
+    case "settings.get": return { ...read, scope: "settings" };
+    case "session.page": return { ...read, scope: "session-pages", query: request.payload };
+    case "session.list": return { ...read, scope: "session-list", query: request.payload };
+    case "session.changes": return { ...read, scope: "session-changes", query: request.payload };
+    default: return undefined;
+  }
+}
+
+export function readViewReply(scope: string, objects: ReadonlyMap<string, unknown>): Reply {
+  if (scope === "agents") return { type: "agents", data: agentsFromSync(objects) };
+  if (!objects.has("result")) throw new DataPlaneError("state view result missing");
+  const value = objects.get("result");
+  switch (scope) {
+    case "workspace-list": return { type: "workspaces", data: value as WorkspaceInfo[] };
+    case "settings": return { type: "settings", data: value as Settings };
+    case "session-pages": return { type: "sessionPages", data: value as SessionPageResult[] };
+    case "session-list": return { type: "sessions", data: value as SessionSummary[] };
+    case "session-changes": return { type: "sessionChanges", data: value as SessionChangesResult };
+    default: throw new DataPlaneError("unrecognized state view");
+  }
+}

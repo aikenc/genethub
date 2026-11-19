@@ -16,6 +16,8 @@ import type {
   SequencedEvent,
   ServerFrame,
   SupportDiagnostics,
+  SyncRead,
+  SyncBatch,
   UpdateDownload,
 } from "@genehub/proto";
 
@@ -39,6 +41,8 @@ import {
   type RtcPhase,
 } from "../dataplane";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
+import { applySyncBatch, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES, readMessages } from "./sync";
+import { agentsFromSync, directoryBatchFromSync, directorySyncHints, readViewReply, syncReadForRequest } from "./sync-views";
 import {
   WEB_PROTOCOL_VERSION,
   UnsupportedBusinessProtocolError,
@@ -268,12 +272,8 @@ export interface CatalogHandlers {
 }
 interface CatalogSubscription extends Recovery {
   handlers: CatalogHandlers;
-  requestId: string;
-  revision: number;
-  first: boolean;
-  finish?: () => void;
+  stream: DataStream | null;
   reject?: (error: unknown) => void;
-  progress?: () => void;
   resolveReady: () => void;
   rejectReady: (error: unknown) => void;
 }
@@ -331,10 +331,9 @@ export class Client {
   private readonly stateListeners = new Set<(state: ConnectionState) => void>();
   private readonly rtcListeners = new Set<(state: RtcState) => void>();
   private readonly ptyListeners = new Set<(ptyId: string, data: string | null) => void>();
-  private readonly noticeListeners = new Set<(level: string, message: string) => void>();
-  private readonly downloadListeners = new Set<(download: UpdateDownload) => void>();
   private readonly processListeners = new Set<(processes: BackgroundProcess[]) => void>();
   private readonly agentsListeners = new Set<(agents: AgentInfo[]) => void>();
+  private stopAgentsSync: (() => void) | undefined;
   private readonly agentRequestListeners = new Set<(request: AgentUserRequest) => void>();
   private readonly agentRequestClosedListeners = new Set<(agentId: string, requestId: string) => void>();
   private state: ConnectionState = "connecting";
@@ -456,14 +455,8 @@ export class Client {
     return () => this.ptyListeners.delete(listener);
   }
 
-  onNotice(listener: (level: string, message: string) => void): () => void {
-    this.noticeListeners.add(listener);
-    return () => this.noticeListeners.delete(listener);
-  }
-
   onUpdateDownload(listener: (download: UpdateDownload) => void): () => void {
-    this.downloadListeners.add(listener);
-    return () => this.downloadListeners.delete(listener);
+    return this.followSync("update", objects => listener(objects.get("download") as UpdateDownload));
   }
 
   onBackgroundProcesses(listener: (processes: BackgroundProcess[]) => void): () => void {
@@ -473,7 +466,70 @@ export class Client {
 
   onAgents(listener: (agents: AgentInfo[]) => void): () => void {
     this.agentsListeners.add(listener);
-    return () => this.agentsListeners.delete(listener);
+    this.stopAgentsSync ??= this.followSync("agents", objects => {
+      const agents = agentsFromSync(objects);
+      for (const notify of this.agentsListeners) this.callListener(() => notify(agents));
+    });
+    return () => {
+      this.agentsListeners.delete(listener);
+      if (this.agentsListeners.size === 0) {
+        this.stopAgentsSync?.();
+        this.stopAgentsSync = undefined;
+      }
+    };
+  }
+
+  /** Watch one source-owned view. Closing the stream releases the source. */
+  followSync(scope: string, onChange: (objects: ReadonlyMap<string, unknown>) => void): () => void {
+    let cache = new Map<string, unknown>();
+    let known: string | null = null;
+    let stream: DataStream | null = null;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const stopStream = () => {
+      const active = stream;
+      stream = null;
+      active?.reset(DataReset.Cancelled);
+      clearTimeout(retry);
+    };
+    const connect = () => {
+      if (stream || this.stopped || this.connectionState !== "ready" || !this.identity) return;
+      const request: SyncRead = { scope, watch: true, known };
+      const body = encoder.encode(JSON.stringify(request));
+      const active = this.requireReadyEndpoint().open({
+        version: DATA_PLANE_VERSION, method: "sync", metadata: null, bodyLength: body.byteLength,
+      });
+      stream = active;
+      let initial = true;
+      const consume = async () => {
+        for await (const { batch } of this.readSync(active, body)) {
+          if (stream !== active) return;
+          if (!batch.complete) throw new DataPlaneError("unexpected partial state view");
+          if (initial && !batch.reset && (known === null || batch.version !== known || batch.ops.length)) {
+            throw new DataPlaneError("sync confirmation has no matching cached version");
+          }
+          if (!initial && batch.baseVersion !== known) {
+            throw new DataPlaneError("sync patch base does not match the last applied version");
+          }
+          cache = applySyncBatch(cache, batch);
+          known = batch.version;
+          initial = false;
+          this.callListener(() => onChange(cache));
+        }
+        if (stream === active) throw new DataPlaneError("sync stream ended");
+      };
+      void consume().catch((error: unknown) => {
+        if (stream !== active) return;
+        stopStream();
+        this.report(error);
+        if (!(error instanceof ProtocolError_)) retry = setTimeout(connect, 500);
+      });
+    };
+    const unbind = this.onStateChange(state => {
+      if (state === "ready") connect();
+      else stopStream();
+    });
+    connect();
+    return () => { unbind(); stopStream(); };
   }
 
   onAgentRequest(listener: (request: AgentUserRequest) => void): () => void {
@@ -521,6 +577,7 @@ export class Client {
     this.clearTimers();
     if (this.catalog) {
       if (this.catalog.retry) clearTimeout(this.catalog.retry);
+      this.catalog.stream?.reset(DataReset.Cancelled);
       this.catalog.reject?.(new Error("directory connection closed"));
       this.catalog.rejectReady(new Error("directory connection closed"));
       this.callListener(() => this.catalog?.handlers.onUnavailable());
@@ -870,25 +927,27 @@ export class Client {
     });
   }
 
-  /** One directory topic on the primary control peer. Row ownership stays in
-   * MachineSummaryDirectory; the Client owns only subscription recovery. */
+  /** One directory scope on each control peer. The directory owns cached rows. */
   followCatalog(handlers: CatalogHandlers): {ready: Promise<void>; stop(): void} {
-    if (!this.identity?.features?.includes("catalog.sync.v1")) throw new Error("请更新此机器以增量同步目录。");
     if (this.catalog) throw new Error("this client already has a directory consumer");
-    let resolveReady!: () => void, rejectReady!: (error: unknown) => void;
-    const ready = new Promise<void>((resolve,reject) => {resolveReady=resolve; rejectReady=reject;});
-    const subscription: CatalogSubscription = {handlers, requestId:"", revision:0, first:false,
-      resync:null, needsResync:true, initializing:false, retry:null, retryDelay:250, resolveReady,rejectReady};
+    let resolveReady!: () => void;
+    let rejectReady!: (error: unknown) => void;
+    const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+    const subscription: CatalogSubscription = {
+      handlers, stream: null, resync: null, needsResync: true, initializing: false,
+      retry: null, retryDelay: 250, resolveReady, rejectReady,
+    };
     this.catalog = subscription;
     void this.repairCatalog();
-    return {ready, stop: () => {
+    return { ready, stop: () => {
       if (this.catalog !== subscription) return;
       this.catalog = null;
       if (subscription.retry) clearTimeout(subscription.retry);
-      subscription.reject?.(new DOMException("Cancelled", "AbortError"));
-      subscription.rejectReady(new DOMException("Cancelled", "AbortError"));
-      if (!this.stopped && this.state === "ready") void this.call({type:"catalog.sync",payload:{subscriptionId:subscription.requestId || diagnosticId("catalog"),enabled:false,knownSessions:[],knownWorkspaces:[]}}).catch(() => {});
-    }};
+      const cancelled = new DOMException("Cancelled", "AbortError");
+      subscription.stream?.reset(DataReset.Cancelled);
+      subscription.reject?.(cancelled);
+      subscription.rejectReady(cancelled);
+    } };
   }
 
   async refreshCatalog(): Promise<void> {
@@ -903,66 +962,97 @@ export class Client {
     if (subscription.resync || this.state !== "ready") return;
     if (subscription.retry) clearTimeout(subscription.retry);
     subscription.retry = null;
+    subscription.needsResync = false;
+    subscription.initializing = true;
+    subscription.stream?.reset(DataReset.Cancelled);
+    subscription.stream = null;
+    this.callListener(() => subscription.handlers.onUnavailable());
+    const requestId = diagnosticId("catalog");
     const repair = (async () => {
-      subscription.needsResync = false; subscription.initializing = true; subscription.first = false;
-      subscription.requestId = diagnosticId("catalog");
-      this.callListener(() => subscription.handlers.onUnavailable());
-      const epoch = this.connectionEpoch;
-      const complete = new Promise<void>((resolve,reject) => { subscription.finish=resolve; subscription.reject=reject; });
-      // Install the rejection handler before issuing the RPC: events can arrive
-      // before its acknowledgement, and closing the peer cancels this handoff.
+      let finish!: () => void;
+      const complete = new Promise<void>((resolve, reject) => { finish = resolve; subscription.reject = reject; });
       void complete.catch(() => {});
-      const timer = setTimeout(() => subscription.reject?.(new ClientRequestTimeoutError("directory snapshot exceeded total budget")), 180_000);
+      const deadline = setTimeout(() => subscription.reject?.(new ClientRequestTimeoutError("directory snapshot exceeded total budget")), 180_000);
       let stalled: ReturnType<typeof setTimeout>;
-      subscription.progress=() => {
+      const progress = () => {
         clearTimeout(stalled);
-        stalled=setTimeout(() => subscription.reject?.(new ClientRequestTimeoutError("directory snapshot stopped making progress")),45_000);
+        stalled = setTimeout(() => subscription.reject?.(new ClientRequestTimeoutError("directory snapshot stopped making progress")), 45_000);
       };
-      subscription.progress();
+      progress();
       try {
-        const known = subscription.handlers.known();
-        const reply = await this.call({type:"catalog.sync",payload:{subscriptionId:subscription.requestId, enabled:true, knownSessions:known.sessions, knownWorkspaces:known.workspaces}}, {timeoutMs:45_000});
-        if (this.catalog !== subscription || epoch !== this.connectionEpoch || reply?.type !== "ack") throw new Error("directory owner changed during sync");
+        const request: SyncRead = { scope: "directory", watch: true, known: null,
+          knownItems: directorySyncHints(subscription.handlers.known()) };
+        const body = encoder.encode(JSON.stringify(request));
+        if (body.byteLength > MAX_SYNC_MESSAGE_BYTES) throw new ClientRequestTooLargeError();
+        const stream = this.requireReadyEndpoint().open({
+          version: DATA_PLANE_VERSION, method: "sync", metadata: null, bodyLength: body.byteLength,
+        });
+        subscription.stream = stream;
+        this.diagnostic("operation", { operation: "catalog.sync", requestId, phase: "start", requestBytes: body.byteLength });
+        void this.readDirectory(stream, body, requestId, subscription, progress, finish).catch((error: unknown) => {
+          if (subscription.stream !== stream || this.catalog !== subscription) return;
+          subscription.stream = null;
+          stream.reset(DataReset.Cancelled);
+          if (subscription.initializing) subscription.reject?.(error);
+          else {
+            this.callListener(() => subscription.handlers.onUnavailable(error));
+            void this.repairCatalog();
+          }
+        });
         await complete;
         subscription.retryDelay = 250;
+        this.diagnostic("operation", { operation: "catalog.sync", requestId, phase: "finish", outcome: "ok" });
       } catch (error) {
         if (this.catalog !== subscription || this.stopped) return;
+        subscription.stream?.reset(DataReset.Cancelled);
+        subscription.stream = null;
         subscription.initializing = false;
-        subscription.needsResync = !(error instanceof ClientRequestTooLargeError) && !String(error).includes("directory capacity") && !this.failure;
+        const refused = error instanceof ProtocolError_ &&
+          ["unauthenticated", "unauthorized", "forbidden", "badRequest", "notFound"].includes(error.detail.code);
+        subscription.needsResync = !refused && !(error instanceof ClientRequestTooLargeError) &&
+          !String(error).includes("directory capacity") && !this.failure;
         if (!subscription.needsResync) subscription.rejectReady(error);
+        this.diagnostic("operation", { operation: "catalog.sync", requestId, phase: "finish", outcome: "error" });
         this.callListener(() => subscription.handlers.onUnavailable(error));
-      } finally { clearTimeout(timer); clearTimeout(stalled!); subscription.progress=undefined; subscription.finish=undefined; subscription.reject=undefined; }
+      } finally {
+        clearTimeout(deadline);
+        clearTimeout(stalled!);
+        subscription.reject = undefined;
+      }
     })();
     subscription.resync = repair;
     try { await repair; }
     finally {
       if (subscription.resync === repair) subscription.resync = null;
-      if (subscription.needsResync) this.retryRecovery(subscription, () => this.catalog === subscription, () => {void this.repairCatalog();});
+      if (subscription.needsResync) this.retryRecovery(subscription, () => this.catalog === subscription, () => { void this.repairCatalog(); });
     }
   }
 
-  private receiveCatalog(batch: CatalogBatch, requestId: string): void {
-    const subscription = this.catalog;
-    if (!subscription || requestId !== subscription.requestId) return;
-    if (this.options.onDiagnostic) this.diagnostic("operation", {operation:"catalog.receive",phase:"finish",outcome:"ok",
-      snapshot:batch.snapshot,complete:batch.complete,resetRequired:batch.resetRequired,revision:batch.revision,previousRevision:batch.previousRevision,
-      summaryRows:batch.sessions.length,workspaceRows:batch.workspaces.length,removedRows:batch.removedSessions.length,
-      responseBytes:encoder.encode(JSON.stringify(batch)).byteLength});
-    if (batch.resetRequired) {void this.repairCatalog(); return;}
-    if (batch.snapshot) {
-      if (!subscription.initializing) return;
-      subscription.progress?.();
-      if (batch.first) {subscription.revision=batch.revision; subscription.first=true;}
-      if (!subscription.first || batch.revision !== subscription.revision) { subscription.reject?.(new Error("directory snapshot boundary changed")); return; }
+  private async readDirectory(
+    stream: DataStream, body: Uint8Array, requestId: string, subscription: CatalogSubscription,
+    progress: () => void, finish: () => void,
+  ): Promise<void> {
+    let initial = true;
+    let first = true;
+    let revision: number | undefined;
+    for await (const { batch: message, bytes } of this.readSync(stream, body)) {
+      if (this.catalog !== subscription || subscription.stream !== stream) return;
+      const batch = directoryBatchFromSync(message, initial, first, revision);
+      revision = batch.revision;
+      first = message.complete;
+      if (initial) progress();
+      this.diagnostic("operation", { operation: "catalog.receive", requestId, phase: "finish", outcome: "ok",
+        snapshot: batch.snapshot, complete: batch.complete, resetRequired: false, revision: batch.revision, previousRevision: batch.previousRevision,
+        summaryRows: batch.sessions.length, workspaceRows: batch.workspaces.length, removedRows: batch.removedSessions.length, responseBytes: bytes });
       this.callListener(() => subscription.handlers.onBatch(batch));
-      if (batch.complete) { subscription.initializing=false; subscription.finish?.(); subscription.resolveReady(); }
-    } else {
-      if (subscription.initializing) return; // The following snapshot covers this earlier queued delta.
-      if (batch.revision <= subscription.revision) return;
-      if (batch.previousRevision !== subscription.revision) {void this.repairCatalog(); return;}
-      subscription.revision = batch.revision;
-      this.callListener(() => subscription.handlers.onBatch(batch));
+      if (initial && batch.complete) {
+        initial = false;
+        subscription.initializing = false;
+        finish();
+        subscription.resolveReady();
+      }
     }
+    throw new DataPlaneError("directory sync stream ended");
   }
 
   async subscribe(
@@ -1288,6 +1378,9 @@ export class Client {
     if (identity?.type !== "hello") {
       throw new PeerAuthenticationError("the encrypted peer identity was not returned");
     }
+    if (identity.data.webProtocol !== this.businessCodec.version) {
+      throw new UnsupportedBusinessProtocolError(identity.data.webProtocol, this.businessCodec.version);
+    }
     this.verifyIdentity(identity.data);
     if (!this.isCurrentEpoch(epoch) || this.endpoint !== endpoint) return;
     // Session sequences restart with the daemon, not with a carrier or RTC path.
@@ -1423,6 +1516,19 @@ export class Client {
       });
   }
 
+  private async *readSync(stream: DataStream, body: Uint8Array): AsyncGenerator<{ batch: SyncBatch; bytes: number }> {
+    await stream.write(body);
+    await stream.finish();
+    const head = await stream.responseHead;
+    if (head.error) throw new ProtocolError_(head.error);
+    if (head.status !== 200 || asRecord(head.metadata).codec !== "json-u32be") {
+      throw new DataPlaneError("invalid sync response");
+    }
+    for await (const bytes of readMessages(stream.body(), MAX_SYNC_MESSAGE_BYTES)) {
+      yield { batch: decodeSyncBatch(bytes), bytes: bytes.byteLength };
+    }
+  }
+
   private async rpc(
     endpoint: DataEndpoint,
     request: Request,
@@ -1430,15 +1536,25 @@ export class Client {
     requestId = diagnosticId("internal"),
   ): Promise<Reply | undefined> {
     const budget = timeoutMs ?? this.options.requestTimeoutMs ?? 60_000;
-    const body = this.businessCodec.encodeRequest(request);
+    const view = syncReadForRequest(request);
+    const body = view ? encoder.encode(JSON.stringify(view)) : this.businessCodec.encodeRequest(request);
     const stream = endpoint.open({
       version: DATA_PLANE_VERSION,
-      method: "rpc",
+      method: view ? "sync" : "rpc",
       metadata: { diagnosticId: requestId, operation: request.type },
       bodyLength: body.byteLength,
       timeoutMs: budget,
     });
     const operation = (async () => {
+      if (view) {
+        let snapshot: SyncBatch | undefined;
+        for await (const { batch } of this.readSync(stream, body)) {
+          if (snapshot) throw new DataPlaneError("multiple batches in a one-shot state view");
+          snapshot = batch;
+        }
+        if (!snapshot?.reset || !snapshot.complete) throw new DataPlaneError("sync snapshot did not provide a base");
+        return readViewReply(view.scope, applySyncBatch(new Map(), snapshot));
+      }
       if (body.byteLength > 0) await stream.write(body);
       await stream.finish();
       const head = await stream.responseHead;
@@ -1475,7 +1591,6 @@ export class Client {
     const operation = (async () => {
       await stream.finish();
       const head = await stream.responseHead;
-      if (head.status === 404) return 3;
       if (head.error) throw new ProtocolError_(head.error);
       if (head.status !== 200) {
         throw new PeerAuthenticationError(`protocol.identity failed (${head.status})`);
@@ -1525,37 +1640,14 @@ export class Client {
     endpoint: DataEndpoint,
     epoch: symbol,
   ): Promise<void> {
-    let buffered = new Uint8Array();
-    for await (const chunk of stream.body()) {
+    for await (const message of readMessages(stream.body(), MAX_EVENT_BYTES)) {
       if (this.endpoint !== endpoint || this.epoch !== epoch) return;
-      const joined = new Uint8Array(buffered.byteLength + chunk.byteLength);
-      joined.set(buffered);
-      joined.set(chunk, buffered.byteLength);
-      buffered = joined;
-      while (buffered.byteLength >= 4) {
-        const length = new DataView(
-          buffered.buffer,
-          buffered.byteOffset,
-          buffered.byteLength,
-        ).getUint32(0, false);
-        if (length === 0 || length > MAX_EVENT_BYTES) {
-          throw new DataPlaneError("invalid event message length");
-        }
-        if (buffered.byteLength < 4 + length) break;
-        const frame = this.businessCodec.decodeServerFrame(buffered.slice(4, 4 + length));
-        buffered = buffered.slice(4 + length);
-        this.receiveEvent(frame);
-      }
-      if (buffered.byteLength > MAX_EVENT_BYTES + 4) {
-        throw new DataPlaneError("event stream buffer is too large");
-      }
+      this.receiveEvent(this.businessCodec.decodeServerFrame(message));
     }
-    if (buffered.byteLength !== 0) throw new DataPlaneError("truncated event message");
   }
 
   private receiveEvent(frame: ServerFrame): void {
     switch (frame.type) {
-      case "catalog": this.receiveCatalog(frame.batch, frame.subscriptionId); return;
       case "event": {
         const sessionId = sessionOf(frame.topic);
         const subscription = this.subscriptions.get(sessionId);
@@ -1574,18 +1666,9 @@ export class Client {
       case "ptyClosed":
         for (const listener of this.ptyListeners) this.callListener(() => listener(frame.ptyId, null));
         return;
-      case "notice":
-        for (const listener of this.noticeListeners) this.callListener(() => listener(frame.level, frame.message));
-        return;
       case "processes":
         for (const listener of this.processListeners)
           this.callListener(() => listener(frame.processes));
-        return;
-      case "updateDownload":
-        for (const listener of this.downloadListeners) this.callListener(() => listener(frame.download));
-        return;
-      case "agents":
-        for (const listener of this.agentsListeners) this.callListener(() => listener(frame.agents));
         return;
       case "agentRequest":
         for (const listener of this.agentRequestListeners) this.callListener(() => listener(frame.request));
@@ -1676,10 +1759,7 @@ export class Client {
 
   private canStartCall(pending: PendingCall): boolean {
     const request = pending.request;
-    if (request.type === "catalog.sync") {
-      if ([...this.active].some(other => other.request.type === "catalog.sync")) return false;
-      for (const queued of this.queue) {if (queued === pending) break; if (queued.request.type === "catalog.sync") return false;}
-    }
+
     if (request.type === "subscribe" || request.type === "unsubscribe") {
       const sessionId = request.payload.sessionId;
       const sameSession = (other: PendingCall) => {
@@ -2176,6 +2256,9 @@ export class Client {
     if (this.state === state) return;
     this.state = state;
     if (state !== "ready" && this.catalog) {
+      const active = this.catalog.stream;
+      this.catalog.stream = null;
+      active?.reset(DataReset.Cancelled);
       this.catalog.reject?.(new Error("directory connection interrupted"));
       this.callListener(() => this.catalog?.handlers.onUnavailable());
     }

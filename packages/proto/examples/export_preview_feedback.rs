@@ -15,7 +15,6 @@ fn main() -> Result<(), ts_rs::ExportError> {
     ExchangeRequestHead::export_all_to(directory)?;
     ExchangeResponseHead::export_all_to(directory)?;
     InviteAuth::export_all_to(directory)?;
-    NoticeLevel::export_all_to(directory)?;
     PeerAuth::export_all_to(directory)?;
     PeerHello::export_all_to(directory)?;
     PeerWelcome::export_all_to(directory)?;

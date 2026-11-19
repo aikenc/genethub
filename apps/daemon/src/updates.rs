@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
-use genehub_proto::{ServerFrame, UpdateDownload, UpdateStatus};
+use genehub_proto::{UpdateDownload, UpdateStatus};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 #[cfg(target_family = "wasm")]
@@ -428,6 +428,7 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// and the shell's CSP lists loopback and nothing else. It also means the phone
 /// that started a download can watch it finish.
 pub struct Downloader {
+    pub(crate) projection: crate::dataplane::sync::Projection,
     dir: PathBuf,
     state: Mutex<UpdateDownload>,
     /// Aborted only by finishing. Kept so a second request can tell a running
@@ -438,6 +439,7 @@ pub struct Downloader {
 impl Downloader {
     pub fn new(dir: PathBuf) -> Self {
         Downloader {
+            projection: Default::default(),
             dir,
             state: Mutex::new(UpdateDownload::Idle),
             running: Mutex::new(None),
@@ -449,7 +451,7 @@ impl Downloader {
     }
 
     /// Drops the answer without dropping the file. See `Request::UpdateDismiss`.
-    pub fn dismiss(&self, state: &Shared) -> UpdateDownload {
+    pub fn dismiss(&self) -> UpdateDownload {
         let mut current = self.state.lock().expect("download state");
         // A fetch in flight is not something a toast can cancel: the request is
         // "stop telling me", and the honest way to stop telling someone about a
@@ -459,7 +461,7 @@ impl Downloader {
         }
         *current = UpdateDownload::Idle;
         drop(current);
-        publish(state, UpdateDownload::Idle);
+        self.projection.invalidate();
         UpdateDownload::Idle
     }
 
@@ -496,7 +498,7 @@ impl Downloader {
         };
         *current = begun.clone();
         drop(current);
-        publish(state, begun.clone());
+        self.projection.invalidate();
 
         let handle = tokio::spawn({
             let state = state.clone();
@@ -518,9 +520,9 @@ impl Downloader {
                         }
                     }
                 };
-                *state.updates.state.lock().expect("download state") = settled.clone();
+                *state.updates.state.lock().expect("download state") = settled;
                 *state.updates.running.lock().expect("download task") = None;
-                publish(&state, settled);
+                state.updates.projection.invalidate();
             }
         });
         *self.running.lock().expect("download task") = Some(handle);
@@ -621,8 +623,8 @@ async fn fetch_installer(
                 received,
                 total,
             };
-            *state.updates.state.lock().expect("download state") = progress.clone();
-            publish(state, progress);
+            *state.updates.state.lock().expect("download state") = progress;
+            state.updates.projection.invalidate();
         }
     }
 
@@ -680,10 +682,6 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 fn integrity_path(path: &Path) -> PathBuf {
     with_suffix(path, ".integrity.json")
-}
-
-fn publish(state: &Shared, download: UpdateDownload) {
-    state.push(ServerFrame::UpdateDownloadChanged { download });
 }
 
 #[cfg(test)]

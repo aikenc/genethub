@@ -377,14 +377,7 @@ interface WorkbenchState {
   /** A check is in flight. Shared, for the same reason `update` is. */
   updating: boolean;
   appUpdating: boolean;
-  /**
-   * How far the machine has got fetching the installer.
-   *
-   * Owned by the machine, not by us: this is the one piece of state here that
-   * keeps moving after the panel that started it is closed, and two windows
-   * watching the same download have to agree. What arrives is either the answer
-   * to `update.downloadState` or a push, and both write the same field.
-   */
+  /** Machine-owned progress shared by all open Workbench windows. */
   download: UpdateDownload;
 
   attach(client: Client): Promise<void>;
@@ -1025,7 +1018,6 @@ return create<WorkbenchState>((set, get) => ({
         }
       }
     }));
-    attachedListeners.push(client.onNotice((_level, message) => { if (get().client === client) set({ notice: message }); }));
     attachedListeners.push(client.onUpdateDownload((download) => { if (get().client === client) set({ download }); }));
     attachedListeners.push(client.onBackgroundProcesses(() => {
       if (get().client === client) void get().refreshBackgroundProcesses();
@@ -1067,18 +1059,9 @@ return create<WorkbenchState>((set, get) => ({
       const mayLand = () => get().client === client && get().draft === initial.draft &&
         get().activeSessionId === initial.activeSessionId && get().activeTabId === initial.activeTabId;
       await refreshCatalog(client, get, set, mayLand);
-      // The catalog is the page's route authority. Load the route facts before
-      // optional Hub and update state so the initial page either has a project
-      // or reports that its directory could not be read.
-      await (async () => {
-        await get().refreshHub();
-        // Asked on connect, unlike the update check itself. A download that was
-        // running when the window closed is still running, and the prompt to
-        // install it has to come back with the window rather than wait for
-        // someone to go looking in settings for a file they already have.
-        const download = await client.call({ type: "update.downloadState" });
-        if (get().client === client && download?.type === "updateDownload") set({ download: download.data });
-      })().catch((error: unknown) => unattended(client, get, set)(error));
+      // Workbench routing becomes ready as soon as its catalog loads.
+      // Hub metadata can arrive independently.
+      await get().refreshHub().catch((error: unknown) => unattended(client, get, set)(error));
     } catch (error) {
       // A connection can disappear halfway through being asked things: the tab
       // is closing, or the daemon restarted and the shell has already pointed

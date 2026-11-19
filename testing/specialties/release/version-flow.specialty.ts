@@ -1067,11 +1067,13 @@ defineSpecialty(
           `a 404 manifest reported no problem: ${JSON.stringify(check.data)}`,
         );
         t.assertions.assert(check.data.newer === false, "a missing manifest looked newer");
-        const state = await handle.client.call({ type: "update.downloadState" });
-        t.assertions.assert(
-          state?.type === "updateDownload",
-          "the daemon stopped serving after the 404",
-        );
+        let state: unknown;
+        const stop = handle.client.onUpdateDownload(download => { state = download; });
+        try {
+          await t.tools.waitUntil(() => state !== undefined, 5_000);
+        } finally {
+          stop();
+        }
       } finally {
         await stopReleaseDaemon(handle);
       }

@@ -25,11 +25,6 @@ pub enum SideEffect {
     Unsubscribe {
         session_id: String,
     },
-    Catalog {
-        subscription_id: String,
-        initial: Vec<genehub_proto::CatalogBatch>,
-        receiver: Option<broadcast::Receiver<Arc<genehub_proto::CatalogBatch>>>,
-    },
 }
 
 pub struct Handled {
@@ -421,7 +416,9 @@ fn agent_failure(state: &Shared, agent_id: &str, error: anyhow::Error) -> Handle
 pub(crate) async fn agent_infos(state: &Shared, refresh: bool) -> Vec<genehub_proto::AgentInfo> {
     let providers = state.providers().await;
     let mut agents = if refresh {
-        state.registry.refresh(&providers).await
+        let result = state.registry.refresh(&providers).await;
+        state.agent_sync.invalidate();
+        result
     } else {
         state.registry.list(&providers).await
     };
@@ -442,6 +439,46 @@ pub(crate) async fn agent_infos(state: &Shared, refresh: bool) -> Vec<genehub_pr
         }
     }
     agents
+}
+
+pub(crate) async fn session_pages(
+    state: &Shared,
+    requests: Vec<genehub_proto::SessionPageRequest>,
+    include_archived: bool,
+) -> Result<Vec<genehub_proto::SessionPageResult>, ProtocolError> {
+    let mut scopes = std::collections::HashSet::new();
+    if requests.is_empty()
+        || requests.len() > 10
+        || requests
+            .iter()
+            .any(|r| r.limit == 0 || r.limit > 100 || !scopes.insert(r.workspace_id.clone()))
+        || requests.iter().map(|r| r.limit as u64).sum::<u64>() > 100
+        || (requests.len() > 1 && requests.iter().any(|r| r.workspace_id.is_none()))
+    {
+        return Err(ProtocolError {
+            code: ErrorCode::BadRequest,
+            message:
+                "page requests must be unique, bounded to 100 rows, and global scope must be alone"
+                    .into(),
+        });
+    }
+    let mut pages = Vec::with_capacity(requests.len());
+    for request in requests {
+        match state.sessions.page(&request, include_archived).await {
+            Ok(page) => pages.push(page),
+            Err(error) => pages.push(genehub_proto::SessionPageResult {
+                etag: None,
+                not_modified: None,
+                catalog_etags: None,
+                catalog_revision: None,
+                workspace_id: request.workspace_id,
+                sessions: Vec::new(),
+                next_cursor: None,
+                error: Some(format!("{error:#}")),
+            }),
+        }
+    }
+    Ok(pages)
 }
 
 async fn dispatch(
@@ -522,17 +559,7 @@ async fn dispatch(
                 ].into_iter().chain(crate::file_access::machine_files_supported().then(|| "asset.preview.machine-file.v1".to_string())).collect()),
                 isolation: Some(crate::isolation::report()),
             }))
-        }).await,        Request::CatalogSync { subscription_id, enabled, known_sessions, known_workspaces } => {
-            if subscription_id.is_empty() || subscription_id.len() > 200 { return Handled::err(ErrorCode::BadRequest, "invalid directory subscription id"); }
-            if !enabled {
-                Handled {reply: Ok(Reply::Ack), effect: SideEffect::Catalog {subscription_id, initial: Vec::new(), receiver: None}}
-            } else {
-                match state.sessions.catalog_sync(&state.workspaces, known_sessions, known_workspaces).await {
-                    Ok((_, initial, receiver)) => Handled {reply: Ok(Reply::Ack), effect: SideEffect::Catalog {subscription_id, initial, receiver: Some(receiver)}},
-                    Err(error) => failed(error),
-                }
-            }
-        },
+        }).await,
         Request::Subscribe {
             session_id,
             since_seq,
@@ -811,23 +838,11 @@ async fn dispatch(
         }).await,
 
         Request::SessionPage { requests, include_archived } => Box::pin(async move {
-            let mut scopes = std::collections::HashSet::new();
-            if requests.is_empty() || requests.len() > 10
-                || requests.iter().any(|r| r.limit == 0 || r.limit > 100 || !scopes.insert(r.workspace_id.clone()))
-                || requests.iter().map(|r| r.limit as u64).sum::<u64>() > 100
-                || (requests.len() > 1 && requests.iter().any(|r| r.workspace_id.is_none())) {
-                return Handled::err(ErrorCode::BadRequest, "page requests must be unique, bounded to 100 rows, and global scope must be alone");
+            match session_pages(state, requests, include_archived).await {
+                Ok(pages) => Handled::ok(Reply::SessionPages(pages)),
+                Err(error) => Handled::err(error.code, error.message),
             }
-            let mut pages = Vec::new();
-            for request in requests {
-                match state.sessions.page(&request, include_archived).await {
-                    Ok(page) => pages.push(page),
-                    Err(error) => pages.push(genehub_proto::SessionPageResult { etag: None, not_modified: None, catalog_etags: None, catalog_revision: None, workspace_id: request.workspace_id, sessions: Vec::new(), next_cursor: None, error: Some(format!("{error:#}")) }),
-                }
-            }
-            Handled::ok(Reply::SessionPages(pages))
         }).await,
-
         Request::SessionChanges { workspace_ids, since, include_archived, lean, limit } => Box::pin(async move {
             let unique: std::collections::HashSet<_> = workspace_ids.iter().collect();
             if workspace_ids.is_empty() || workspace_ids.len() > 100 || unique.len() != workspace_ids.len()
@@ -1989,12 +2004,8 @@ async fn dispatch(
             }
         }).await,
 
-        Request::UpdateDownloadState => Box::pin(async move {
-            Handled::ok(Reply::UpdateDownload(state.updates.state()))
-        }).await,
-
         Request::UpdateDismiss => Box::pin(async move {
-            Handled::ok(Reply::UpdateDownload(state.updates.dismiss(state)))
+            Handled::ok(Reply::UpdateDownload(state.updates.dismiss()))
         }).await,
 
         Request::SettingsForgetProvider { provider_id } => Box::pin(async move {

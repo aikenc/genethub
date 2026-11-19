@@ -17,6 +17,7 @@ pub mod event;
 pub mod remote_desktop;
 pub mod rpc;
 pub mod speech;
+pub mod sync;
 pub use remote_desktop::*;
 pub mod timeline;
 
@@ -25,6 +26,7 @@ pub use domain::*;
 pub use event::*;
 pub use rpc::*;
 pub use speech::*;
+pub use sync::*;
 pub use timeline::*;
 
 /// Preserve an explicitly supplied JSON null, distinct from an omitted field.
@@ -53,6 +55,13 @@ mod tests {
         let encoded = serde_json::to_string(&value).expect("serialize");
         let decoded: T = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(value, decoded, "round trip changed the value: {encoded}");
+    }
+
+    #[test]
+    fn removed_state_paths_are_rejected_on_the_wire() {
+        for kind in ["agent.list", "catalog.sync", "update.downloadState", "workspace.list", "settings.get", "session.page", "session.list", "session.changes"] {
+            assert!(serde_json::from_value::<Request>(json!({"type": kind})).is_err());
+        }
     }
 
     #[test]
@@ -92,7 +101,6 @@ mod tests {
     fn every_request_variant_parses_from_its_wire_name() {
         let cases = [
             json!({"type": "session.send", "payload": {"sessionId": "s", "text": "go"}}),
-            json!({"type": "agent.list"}),
             json!({"type": "git.commit", "payload": {"workspaceId": "w", "message": "m"}}),
             json!({"type": "pty.resize", "payload": {"ptyId": "p", "cols": 80, "rows": 24}}),
             json!({"type": "workspace.rename", "payload": {"workspaceId": "w", "name": "demo"}}),

@@ -20,8 +20,7 @@ use crate::remote::SharedRemote;
 use crate::session::{SessionManager, Store, WorkspaceHomes};
 use crate::workspace::Workspaces;
 
-/// Agent, request, process and download frames per burst. A list push already
-/// coalesces Agent changes, so this only has to absorb several families at once.
+/// Machine-event frames per burst.
 const MACHINE_EVENT_CAPACITY: usize = 256;
 
 pub struct AppState {
@@ -35,6 +34,7 @@ pub struct AppState {
     /// each other's fields from independently loaded snapshots.
     machine_state_write: Mutex<()>,
     pub registry: Arc<Registry>,
+    pub(crate) agent_sync: crate::dataplane::sync::Projection,
     pub speech: Arc<crate::speech::SpeechBroker>,
     pub sessions: SessionManager,
     pub workspaces: Workspaces,
@@ -186,6 +186,7 @@ impl AppState {
             machine,
             machine_state_write: Mutex::new(()),
             registry,
+            agent_sync: crate::dataplane::sync::Projection::default(),
             speech: Arc::new(crate::speech::SpeechBroker::new()),
             sessions,
             workspaces,
@@ -389,6 +390,7 @@ impl AppState {
             config.save(&self.paths.config_file())?;
         }
         crate::config::restrict_to_owner(&self.paths.config_file())?;
+        self.agent_sync.invalidate();
         Ok(self.settings().await)
     }
 
@@ -620,6 +622,7 @@ impl AppState {
         crate::config::restrict_to_owner(&self.paths.config_file())?;
         // The settings that come back are asked again with the new details,
         // which is what puts the models on screen right after saving a key.
+        self.agent_sync.invalidate();
         Ok(self.settings().await)
     }
 
@@ -629,6 +632,7 @@ impl AppState {
         {
             let mut config = self.config.write().await;
             let Some(entry) = config.agents.providers.get(provider_id) else {
+                drop(config);
                 return Ok(self.settings().await);
             };
             if !crate::provider::resolve(provider_id, entry).custom {
@@ -638,6 +642,7 @@ impl AppState {
             config.save(&self.paths.config_file())?;
         }
         self.models.write().await.remove(provider_id);
+        self.agent_sync.invalidate();
         Ok(self.settings().await)
     }
 
@@ -659,12 +664,7 @@ impl AppState {
         Ok(path)
     }
 
-    /// Says something to every client that happens to be connected.
-    ///
-    /// Dropped silently when nobody is listening, which is the ordinary case for
-    /// a daemon nobody has open. What this carries is a state the client can ask
-    /// for again (`update.downloadState`), so a missed frame costs a stale
-    /// screen until the next one, never a lost fact.
+    /// Broadcasts a transient machine event to connected peers.
     pub fn push(&self, frame: ServerFrame) {
         let _ = self.machine_events.send(frame);
     }

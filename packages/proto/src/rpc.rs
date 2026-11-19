@@ -58,20 +58,10 @@ pub enum Request {
     },
     #[serde(rename = "unsubscribe", rename_all = "camelCase")]
     Unsubscribe { session_id: String },
-    /// One directory consumer on this authenticated control peer. Cached rows
-    /// are conditional read hints, never execution or authorization state.
-    #[serde(rename = "catalog.sync", rename_all = "camelCase")]
-    CatalogSync {
-        subscription_id: String,
-        enabled: bool,
-        #[serde(default)]
-        known_sessions: Vec<CatalogKnownSession>,
-        #[serde(default)]
-        known_workspaces: Vec<CatalogKnownWorkspace>,
-    },
-
     // -- agents ------------------------------------------------------------
-    #[serde(rename = "agent.list")]
+    /// Client operation encoded as a one-shot state exchange.
+    #[serde(rename = "agent.list", skip_deserializing)]
+    #[ts(rename = "agent.list")]
     AgentList,
     /// Re-probe the machine. Used after the user installs an agent so they do
     /// not have to restart anything.
@@ -203,7 +193,8 @@ pub enum Request {
     /// child's own scheduling boundary.
     #[serde(rename = "agentSpace.children", rename_all = "camelCase")]
     AgentSpaceChildren { workspace_id: String },
-    #[serde(rename = "session.list", rename_all = "camelCase")]
+    #[serde(rename = "session.list", rename_all = "camelCase", skip_deserializing)]
+    #[ts(rename = "session.list", rename_all = "camelCase")]
     SessionList {
         #[serde(default)]
         workspace_id: Option<String>,
@@ -212,7 +203,8 @@ pub enum Request {
         lean: bool,
     },
     /// Bounded summary pages; existing session.list remains complete.
-    #[serde(rename = "session.page", rename_all = "camelCase")]
+    #[serde(rename = "session.page", rename_all = "camelCase", skip_deserializing)]
+    #[ts(rename = "session.page", rename_all = "camelCase")]
     SessionPage {
         requests: Vec<SessionPageRequest>,
         #[serde(default)]
@@ -221,7 +213,8 @@ pub enum Request {
     /// Sessions in these projects that changed after `since`, an opaque cursor
     /// from an earlier reply. Without one, or when the daemon cannot continue
     /// it, the reply pages through the whole scope.
-    #[serde(rename = "session.changes", rename_all = "camelCase")]
+    #[serde(rename = "session.changes", rename_all = "camelCase", skip_deserializing)]
+    #[ts(rename = "session.changes", rename_all = "camelCase")]
     SessionChanges {
         workspace_ids: Vec<String>,
         #[serde(default)]
@@ -577,7 +570,8 @@ pub enum Request {
     },
 
     // -- settings ----------------------------------------------------------
-    #[serde(rename = "settings.get")]
+    #[serde(rename = "settings.get", skip_deserializing)]
+    #[ts(rename = "settings.get")]
     SettingsGet,
     /// Stores a provider credential on the machine.
     ///
@@ -725,8 +719,6 @@ pub enum Request {
     #[serde(rename = "update.download")]
     UpdateDownload,
     /// How far a fetch got, for a client that arrived after it started.
-    #[serde(rename = "update.downloadState")]
-    UpdateDownloadState,
     /// Forgets a finished or failed fetch, so the prompt stops asking.
     ///
     /// The file stays on disk: "稍后" means later, not never, and re-downloading
@@ -817,7 +809,8 @@ pub enum Request {
     DeviceRemoteDetach,
 
     // -- workspaces --------------------------------------------------------
-    #[serde(rename = "workspace.list")]
+    #[serde(rename = "workspace.list", skip_deserializing)]
+    #[ts(rename = "workspace.list")]
     WorkspaceList,
     #[serde(rename = "workspace.open", rename_all = "camelCase")]
     WorkspaceOpen { root: String },
@@ -1394,11 +1387,6 @@ pub struct ProtocolError {
 // 构造/匹配点,线格式不变但收益不抵 churn,放行 clippy。
 #[allow(clippy::large_enum_variant)]
 pub enum ServerFrame {
-    #[serde(rename = "catalog", rename_all = "camelCase")]
-    Catalog {
-        subscription_id: String,
-        batch: CatalogBatch,
-    },
     /// A session event push. `topic` is `session:<id>`.
     #[serde(rename = "event", rename_all = "camelCase")]
     Event {
@@ -1415,21 +1403,6 @@ pub enum ServerFrame {
         #[ts(optional)]
         exit_code: Option<i32>,
     },
-    /// Unsolicited notice, e.g. the machine was revoked by the Hub.
-    #[serde(rename = "notice", rename_all = "camelCase")]
-    Notice { level: NoticeLevel, message: String },
-    /// How far the installer fetch has got.
-    ///
-    /// Pushed to every client rather than answered to the one that asked: a
-    /// download started from the settings page has to keep reporting itself
-    /// after that page is closed, and a second window must not show a stale
-    /// "下载中" forever.
-    #[serde(rename = "updateDownload", rename_all = "camelCase")]
-    UpdateDownloadChanged { download: UpdateDownload },
-    /// Every Agent's current state, pushed whenever any of them changes: a
-    /// script reported a new state, a job made progress, a request opened.
-    #[serde(rename = "agents", rename_all = "camelCase")]
-    AgentsChanged { agents: Vec<AgentInfo> },
     /// An Agent-level user request a person has to answer. Pushed only to
     /// clients holding `settings`; never part of any timeline.
     #[serde(rename = "agentRequest", rename_all = "camelCase")]
@@ -1464,14 +1437,6 @@ pub enum ServerFrame {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub enum NoticeLevel {
-    Info,
-    Warning,
-    Error,
-}
 
 impl ServerFrame {
     pub fn event(session_id: &str, event: SequencedEvent) -> Self {

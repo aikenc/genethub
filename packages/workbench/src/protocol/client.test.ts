@@ -99,7 +99,7 @@ describe("the logical peer connection", () => {
     expect(client.identity).toMatchObject({
       machineId: "m_local",
       fingerprint: "FP-LOCAL",
-      webProtocol: 4,
+      webProtocol: 5,
     });
     const types = queue.latest().sent.map((message) => message.type);
     expect(types.indexOf("protocol.identity")).toBeGreaterThanOrEqual(0);
@@ -187,11 +187,11 @@ describe("the logical peer connection", () => {
     client.close();
   });
 
-  it("fail-closes when protocol.identity reports a version with no adapter", async () => {
+  it("fail-closes when protocol.identity reports an older generation", async () => {
     const proof = localProof();
     const queue = socketQueue({
       secret: proof.proof,
-      identity: { ...localIdentity, webProtocol: 5 },
+      identity: { ...localIdentity, webProtocol: 4 },
     });
     const client = new Client({
       url: "ws://127.0.0.1:42123/ws",
@@ -205,7 +205,7 @@ describe("the logical peer connection", () => {
     queue.latest().acceptHandshake();
     await waitFor(() => client.connectionState === "closed");
 
-    expect(client.failure?.message).toContain("请刷新网页");
+    expect(client.failure?.message).toContain("相同版本");
   });
 
   it("skips protocol.identity on the invite/claim path", async () => {

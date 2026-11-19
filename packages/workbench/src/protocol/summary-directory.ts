@@ -2,7 +2,7 @@ import type { CatalogScopeError, CatalogBatch, SessionSummary, WorkspaceInfo } f
 import type { Endpoint, Target } from "./target";
 import { type Client, type ClientOptions } from "./client";
 import { MachineConnections, accessDenied, type MachineRetireReason } from "./machine-connections";
-import { readActivitySessions, readSessionPage } from "./session-pages";
+import { readSessionPage } from "./session-pages";
 import { directoryCacheEpoch, onDirectoryCachesCleared, readDirectoryCache, writeDirectoryCache, removeDirectoryCache } from "./summary-directory-cache";
 
 export interface SummarySource { targets():Promise<Target[]>; openTarget(id:string,options?:{remember?:boolean}):Promise<Endpoint>; }
@@ -86,7 +86,7 @@ const SOURCE_TIMEOUT_MS = 45_000;
 // unreachable; an explicit or preferred refresh always retries it.
 const RETRY_BACKOFF_MS = [60_000, 120_000, 300_000];
 
-/** A bounded, read-only compatibility directory; business data stays on its source. */
+/** The bounded directory view for each authenticated source. */
 export class MachineSummaryDirectory {
   private connections: MachineConnections;
   private ownsConnections: boolean;
@@ -393,7 +393,7 @@ export class MachineSummaryDirectory {
       target.deviceHandle ??= client.identity?.machineId;
       target.fingerprint ??= client.identity?.fingerprint;
       const row = this.rows.find(row => row.target.id === target.id);
-      if (follow && row && this.canPublish(row) && client.identity?.features?.includes("catalog.sync.v1")) {
+      if (follow && row && this.canPublish(row)) {
         // A page read still answers from the source if the directory topic is recovering.
         try { await this.follow(target, client, false); }
         catch (error) { if (accessDenied(error)) throw error; }
@@ -443,6 +443,11 @@ export class MachineSummaryDirectory {
       onUnavailable: error => {
         const row = current(), owner = this.watches.get(target.id);
         if (!row || !this.canPublish(row) || owner && owner.client !== client) return;
+        if (error && accessDenied(error)) {
+          this.deny(row);
+          this.emit();
+          return;
+        }
         row.activityComplete=false; row.catalogGeneration=(row.catalogGeneration ?? 0)+1;
         row.refreshing=!error && client.connectionState === "ready"; row.cached=Boolean(row.updatedAt);
         if (error && client.connectionState === "ready") row.state=classify(error);
@@ -502,15 +507,14 @@ export class MachineSummaryDirectory {
       const known=view && view.ids.every(id => row?.sessions.some(s => s.id === id)) ? view.etag : undefined;
       const page=await readSessionPage(client,workspaceId,cursor,limit,this.includeArchived,false,known);
       if (!row || !this.canPublish(row)) throw new DOMException("Cancelled","AbortError");
-      if (client.identity?.features?.includes("catalog.sync.v1") && page.catalogRevision !== undefined && page.catalogRevision > (row.catalogRevision ?? -1)) {
+      if (page.catalogRevision !== undefined && page.catalogRevision > (row.catalogRevision ?? -1)) {
         await new Promise<void>(resolve => {
           let stop=()=>{};
           const timer=setTimeout(() => {stop();resolve();},3000);
           stop=this.subscribe(() => {if ((row.catalogRevision ?? -1) >= page.catalogRevision! || generation !== row.catalogGeneration) {clearTimeout(timer);queueMicrotask(() => stop());resolve();}});
         });
       }
-      if (client.identity?.features?.includes("catalog.sync.v1") &&
-          (generation !== row.catalogGeneration || page.catalogRevision !== row.catalogRevision)) continue;
+      if (generation !== row.catalogGeneration || page.catalogRevision !== row.catalogRevision) continue;
       row.sessionEtags={...row.sessionEtags,...Object.fromEntries(Object.entries(page.catalogEtags ?? {}).filter((entry): entry is [string,string] => typeof entry[1] === "string"))};
       row.sessions=[...new Map([...row.sessions,...page.sessions].map(s => [s.id,s])).values()];
       if (page.etag) row.pageViews={...row.pageViews,[query]:{etag:page.etag,ids:page.notModified ? view!.ids : page.sessions.map(s => s.id)}};
@@ -588,48 +592,13 @@ export class MachineSummaryDirectory {
     if (signal.aborted) cancel();
     const timer = setTimeout(() => reading.abort(Object.assign(new Error("summary source timed out"), { code: "timeout" })), SOURCE_TIMEOUT_MS);
     const operation = this.useSource(target, async client => {
-      if (client.identity?.features?.includes("catalog.sync.v1")) {
-        await this.follow(target,client,force);
-        const row = this.rows.find(row => row.target.id === target.id)!;
-        return {sessions:row.sessions, workspaces:row.workspaces, activeSessions:row.activeSessions,
-          activityComplete:row.activityComplete, projectPages:row.projectPages, nextCursor:row.nextCursor,
-          sessionTotal:row.sessions.length, workspaceTotal:row.workspaces.length, version:client.identity.daemonVersion};
-      }
-      const previous = this.rows.find(row => row.target.id === target.id);
-      const prefix = async (workspaceId: string | null, count: number) => {
-        let cursor: string | null = null;
-        const sessions: SessionSummary[] = [];
-        do {
-          reading.signal.throwIfAborted();
-          const page = await readSessionPage(client,workspaceId,cursor,Math.min(100,Math.max(1,count - sessions.length)),this.includeArchived);
-          sessions.push(...page.sessions);
-          if (page.nextCursor && page.nextCursor === cursor) throw new Error("history cursor did not advance");
-          cursor = page.nextCursor;
-        } while (cursor && sessions.length < count);
-        return {sessions,nextCursor:cursor};
+      await this.follow(target, client, force);
+      const row = this.rows.find(row => row.target.id === target.id)!;
+      return {
+        sessions: row.sessions, workspaces: row.workspaces, activeSessions: row.activeSessions,
+        activityComplete: row.activityComplete, projectPages: row.projectPages, nextCursor: row.nextCursor,
+        sessionTotal: row.sessions.length, workspaceTotal: row.workspaces.length, version: client.identity?.daemonVersion,
       };
-      const [page, workspaces, activeSessions] = await Promise.all([
-        prefix(null,Math.max(100,previous?.sessionTotal ?? 0)), client.call({ type: "workspace.list" }, { timeoutMs: 10_000 }),
-        client.identity?.features?.includes("session.active-page.v1") ? readActivitySessions(client, null, reading.signal) : Promise.resolve(undefined),
-      ]);
-      if (workspaces?.type !== "workspaces") throw new Error("invalid source summary");
-      // The newest machine-wide page may contain only busy child Spaces.
-      // Fetch root conversation previews separately so opening a project always
-      // shows its user-facing conversations, without reading its whole history.
-      const roots = workspaces.data.filter(w => previous?.projectPages?.[w.id] || !w.agentSpace?.parentWorkspaceId &&
-        workspaces.data.some(child => child.agentSpace?.parentWorkspaceId === w.id)).slice(0, 32);
-      const projectPages: NonNullable<MachineSummary["projectPages"]> = {};
-      const previews: SessionSummary[] = [];
-      for (const root of roots) {
-        const count = Math.max(5,previous?.sessions.filter(s => s.workspaceId === root.id).length ?? 0);
-        const result = await prefix(root.id,count);
-        projectPages[root.id] = {nextCursor:result.nextCursor};
-        previews.push(...result.sessions);
-      }
-      return { activeSessions, activityComplete: activeSessions !== undefined,
-        sessions: [...new Map([...page.sessions, ...previews].map(s => [s.id,s])).values()], workspaces: workspaces.data,
-        sessionTotal: page.sessions.length, workspaceTotal: workspaces.data.length, nextCursor: page.nextCursor,
-        version: client.identity?.daemonVersion, projectPages };
     }, reading.signal, displace, false);
     // Cancellation discards this reader, never a client that other views use.
     const stopped = new Promise<never>((_, reject) => {

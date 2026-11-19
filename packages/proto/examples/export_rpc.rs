@@ -129,7 +129,6 @@ fn main() -> Result<(), ts_rs::ExportError> {
     DirectoryEntry::export_all_to(dir)?;
     ErrorCode::export_all_to(dir)?;
     ProtocolError::export_all_to(dir)?;
-    NoticeLevel::export_all_to(dir)?;
     SpeechRuntimeStatus::export_all_to(dir)?;
     SpeechRuntimeDescriptor::export_all_to(dir)?;
     SpeechSettings::export_all_to(dir)?;
@@ -172,6 +171,8 @@ fn main() -> Result<(), ts_rs::ExportError> {
     TodoStatus::export_all_to(dir)?;
     TimelineItem::export_all_to(dir)?;
     ServerFrame::export_all_to(dir)?;
+    SyncRead::export_all_to(dir)?;
+    SyncBatch::export_all_to(dir)?;
     ShellRunRequest::export_all_to(dir)?;
     Ok(())
 }

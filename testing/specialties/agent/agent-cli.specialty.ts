@@ -161,10 +161,11 @@ const canonical = (value: unknown): string => JSON.stringify(value, (_key, item:
 cliCase(
   "read-verbs",
   "agent list / show / logs print the daemon's view without icons, and logs honours its line bounds",
-  "`genet agent list` and `show <id>` exit 0 with one genet.cli/v1 envelope whose Agents match agent.list from the product client field for field except that no `icon` survives (one is present on the client side); `logs <id> --lines 1` is the last line of `--lines 500`, no request returns more than 500 lines, and `--lines` without a whole number exits 2 invalidArgs",
+  "`genet agent list` and `show <id>` exit 0 with one genet.cli/v1 envelope whose Agents match the one-shot product client read field for field except that no `icon` survives (one is present on the client side); `logs <id> --lines 1` is the last line of `--lines 500`, no request returns more than 500 lines, and `--lines` without a whole number exits 2 invalidArgs",
   [
     "the CLI prints base64 icons into a terminal",
     "show/list drift from what the daemon reports",
+    "a live Agent job change appears only on a new read",
     "--lines ignored or not a tail",
     "logs returns more than its documented maximum",
     "a malformed --lines reaches the daemon instead of exiting 2",
@@ -177,12 +178,19 @@ cliCase(
       // before it asks, and a person cancels.
       const pushes = t.flows.branches.recordAgentPushes(opened.client);
       try {
+        await t.tools.waitUntil(
+          () => pushes.lists.some(rows => rows.some(row => row.id === agent.agentId)),
+          10_000,
+        );
         const ran = await t.flows.branches.agentControl(opened.client, { type: "agent.action", payload: { agentId: agent.agentId, actionId: "login" } });
         t.assertions.assert(ran.ok, `login action: ${ran.ok ? "" : ran.error}`);
         await t.tools.waitUntil(() => pushes.requests.some((item) => item.agentId === agent.agentId), 15_000);
         const request = pushes.requests.find((item) => item.agentId === agent.agentId)!;
         await t.flows.branches.answerAgentRequest(opened.client, { agentId: agent.agentId, requestId: request.id, outcome: { type: "canceled" } });
-        await t.flows.branches.waitForAgent(opened.client, agent.agentId, (info) => info.job?.done === true, { what: "job finished" });
+        await t.tools.waitUntil(
+          () => pushes.lists.some(rows => rows.some(row => row.id === agent.agentId && row.job?.done)),
+          15_000,
+        );
       } finally {
         pushes.stop();
       }

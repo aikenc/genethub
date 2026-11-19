@@ -1,0 +1,568 @@
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
+
+use anyhow::Result;
+use genehub_proto::{ErrorCode, ExchangeResponseHead, SyncBatch, SyncEdit, SyncOp, SyncRead};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::{watch, Mutex};
+
+use super::endpoint::{send_error, PeerServices, ServerStream};
+use crate::authz::{Principal, StreamMethod};
+use crate::state::Shared;
+
+type Objects = BTreeMap<String, Value>;
+
+#[derive(Default)]
+pub(crate) struct Projection {
+    invalidation: watch::Sender<u64>,
+    current: Mutex<Option<(u64, Arc<Snapshot>)>>,
+}
+
+impl Projection {
+    pub(crate) fn invalidate(&self) {
+        self.invalidation.send_modify(|version| *version += 1);
+    }
+
+    async fn snapshot(&self, read: impl Future<Output = Result<Objects>>) -> Result<Arc<Snapshot>> {
+        let mut current = self.current.lock().await;
+        let generation = *self.invalidation.borrow();
+        if let Some((cached_generation, view)) = current.as_ref() {
+            if *cached_generation == generation {
+                return Ok(view.clone());
+            }
+        }
+        let objects = read.await?;
+        let version = format!("{:x}", Sha256::digest(serde_json::to_vec(&objects)?));
+        let view = Arc::new(Snapshot { objects, version });
+        *current = Some((generation, view.clone()));
+        Ok(view)
+    }
+}
+
+struct Snapshot {
+    objects: Objects,
+    version: String,
+}
+
+impl Snapshot {
+    fn batch(&self, base: Option<&Self>, known: Option<&str>) -> SyncBatch {
+        let reset = base.is_none() && known != Some(self.version.as_str());
+        let mut ops = Vec::new();
+        if reset || base.is_some_and(|previous| previous.version != self.version) {
+            for (key, value) in &self.objects {
+                let old = base.and_then(|previous| previous.objects.get(key));
+                if old != Some(value) {
+                    ops.push(object_update(key, old, value));
+                }
+            }
+            if let Some(previous) = base {
+                ops.extend(
+                    previous
+                        .objects
+                        .keys()
+                        .filter(|key| !self.objects.contains_key(*key))
+                        .cloned()
+                        .map(|key| SyncOp::Remove { key }),
+                );
+            }
+        }
+        SyncBatch {
+            complete: true,
+            version: self.version.clone(),
+            base_version: base.map(|view| view.version.clone()),
+            reset,
+            ops,
+        }
+    }
+}
+
+fn object_update(key: &str, old: Option<&Value>, value: &Value) -> SyncOp {
+    if let (Some(Value::Object(old)), Value::Object(next)) = (old, value) {
+        let mut edits = Vec::new();
+        if diff_fields(old, next, &mut Vec::new(), &mut edits) && !edits.is_empty() {
+            let patch = SyncOp::Patch {
+                key: key.into(),
+                edits,
+            };
+            // A smaller patch than the value alone also covers its envelope.
+            if serde_json::to_vec(&patch).is_ok_and(|bytes| {
+                serde_json::to_vec(value).is_ok_and(|full| bytes.len() < full.len())
+            }) {
+                return patch;
+            }
+        }
+    }
+    SyncOp::Put {
+        key: key.into(),
+        value: value.clone(),
+    }
+}
+
+fn diff_fields(
+    before: &serde_json::Map<String, Value>,
+    after: &serde_json::Map<String, Value>,
+    path: &mut Vec<String>,
+    edits: &mut Vec<SyncEdit>,
+) -> bool {
+    if path.len() >= 16 {
+        return false;
+    }
+    for key in before.keys().filter(|key| !after.contains_key(*key)) {
+        path.push(key.clone());
+        edits.push(SyncEdit::Remove { path: path.clone() });
+        path.pop();
+        if edits.len() > 64 {
+            return false;
+        }
+    }
+    for (key, value) in after {
+        let previous = before.get(key);
+        if previous == Some(value) {
+            continue;
+        }
+        path.push(key.clone());
+        if let (Some(Value::Object(old)), Value::Object(next)) = (previous, value) {
+            if !diff_fields(old, next, path, edits) {
+                return false;
+            }
+        } else {
+            edits.push(SyncEdit::Put {
+                path: path.clone(),
+                value: value.clone(),
+            });
+        }
+        path.pop();
+        if edits.len() > 64 {
+            return false;
+        }
+    }
+    true
+}
+
+async fn agents(state: &Shared) -> Result<Objects> {
+    let agents = crate::router::agent_infos(state, false).await;
+    let order: Vec<_> = agents.iter().map(|agent| agent.id.clone()).collect();
+    let mut objects = Objects::new();
+    objects.insert("order".into(), serde_json::to_value(order)?);
+    for agent in agents {
+        objects.insert(format!("agent/{}", agent.id), serde_json::to_value(agent)?);
+    }
+    Ok(objects)
+}
+
+pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
+    let body = stream
+        .read_body(genehub_proto::MAX_SYNC_MESSAGE_BYTES)
+        .await?;
+    let request: SyncRead = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return send_error(stream, 400, ErrorCode::BadRequest, "invalid sync request").await
+        }
+    };
+    let has_query = request.query.is_some();
+    match request.scope.as_str() {
+        "agents" if request.known_items.is_none() && !has_query => {
+            handle_projection(
+                stream,
+                services,
+                &services.state.agent_sync,
+                request,
+                || agents(&services.state),
+            )
+            .await
+        }
+        "update" if request.known_items.is_none() && !has_query => {
+            handle_projection(
+                stream,
+                services,
+                &services.state.updates.projection,
+                request,
+                || async {
+                    Ok(Objects::from([(
+                        "download".into(),
+                        serde_json::to_value(services.state.updates.state())?,
+                    )]))
+                },
+            )
+            .await
+        }
+        "directory" if request.known.is_none() && !has_query => {
+            handle_directory(stream, services, request).await
+        }
+        "workspace-list" | "settings" | "session-pages" | "session-list" | "session-changes"
+            if !request.watch && request.known.is_none() && request.known_items.is_none() =>
+        {
+            handle_read_view(stream, services, request).await
+        }
+        "agents" | "update" | "directory" | "workspace-list" | "settings" | "session-pages"
+        | "session-list" | "session-changes" => {
+            send_error(
+                stream,
+                400,
+                ErrorCode::BadRequest,
+                "invalid recovery hints for this scope",
+            )
+            .await
+        }
+        _ => send_error(stream, 404, ErrorCode::NotFound, "unknown sync scope").await,
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PagesQuery {
+    requests: Vec<genehub_proto::SessionPageRequest>,
+    #[serde(default)]
+    include_archived: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SessionsQuery {
+    workspace_id: Option<String>,
+    #[serde(default)]
+    include_archived: bool,
+    lean: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SessionChangesQuery {
+    workspace_ids: Vec<String>,
+    since: Option<String>,
+    #[serde(default)]
+    include_archived: bool,
+    lean: bool,
+    limit: u32,
+}
+
+async fn handle_read_view(
+    stream: &mut ServerStream,
+    services: &PeerServices,
+    request: SyncRead,
+) -> Result<()> {
+    let state = &services.state;
+    let query = match (request.scope.as_str(), request.query) {
+        ("workspace-list", None) => Ok(genehub_proto::Request::WorkspaceList),
+        ("settings", None) => Ok(genehub_proto::Request::SettingsGet),
+        ("session-pages", Some(query)) => serde_json::from_value::<PagesQuery>(query).map(|q| {
+            genehub_proto::Request::SessionPage {
+                requests: q.requests,
+                include_archived: q.include_archived,
+            }
+        }),
+        ("session-list", Some(query)) => serde_json::from_value::<SessionsQuery>(query).map(|q| {
+            genehub_proto::Request::SessionList {
+                workspace_id: q.workspace_id,
+                include_archived: q.include_archived,
+                lean: q.lean,
+            }
+        }),
+        ("session-changes", Some(query)) => serde_json::from_value::<SessionChangesQuery>(query)
+            .map(|q| genehub_proto::Request::SessionChanges {
+                workspace_ids: q.workspace_ids,
+                since: q.since,
+                include_archived: q.include_archived,
+                lean: q.lean,
+                limit: q.limit,
+            }),
+        _ => return send_error(stream, 400, ErrorCode::BadRequest, "invalid view arguments").await,
+    };
+    let query = match query {
+        Ok(query) => query,
+        Err(_) => {
+            return send_error(stream, 400, ErrorCode::BadRequest, "invalid view query").await
+        }
+    };
+    let caller = Principal::of(state, &services.access);
+    let handled = crate::router::handle(state, services.access.transport, &caller, query).await;
+    let value = match handled.reply {
+        Ok(genehub_proto::Reply::Workspaces(rows)) => serde_json::to_value(rows)?,
+        Ok(genehub_proto::Reply::Settings(settings)) => serde_json::to_value(settings)?,
+        Ok(genehub_proto::Reply::SessionPages(pages)) => serde_json::to_value(pages)?,
+        Ok(genehub_proto::Reply::Sessions(sessions)) => serde_json::to_value(sessions)?,
+        Ok(genehub_proto::Reply::SessionChanges(changes)) => serde_json::to_value(changes)?,
+        Ok(_) => anyhow::bail!("view returned an unexpected result"),
+        Err(error) => return send_error(stream, 400, error.code, error.message).await,
+    };
+    if !Principal::of(state, &services.access).permits_stream(StreamMethod::Sync) {
+        return send_error(
+            stream,
+            403,
+            ErrorCode::Forbidden,
+            "sync authorization revoked",
+        )
+        .await;
+    }
+    let version = format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?));
+    respond(stream).await?;
+    write_batch(
+        stream,
+        &SyncBatch {
+            version,
+            base_version: None,
+            reset: true,
+            complete: true,
+            ops: vec![SyncOp::Put {
+                key: "result".into(),
+                value,
+            }],
+        },
+    )
+    .await?;
+    stream.finish().await
+}
+
+async fn handle_projection<Read, Reading>(
+    stream: &mut ServerStream,
+    services: &PeerServices,
+    source: &Projection,
+    request: SyncRead,
+    read: Read,
+) -> Result<()>
+where
+    Read: Fn() -> Reading,
+    Reading: Future<Output = Result<Objects>>,
+{
+    let state = &services.state;
+    let mut changes = source.invalidation.subscribe();
+    // Subscribe before the initial read. A change during the read remains
+    // pending on this receiver and the next publication will include it.
+    changes.borrow_and_update();
+    let mut current = source.snapshot(read()).await?;
+    if !Principal::of(state, &services.access).permits_stream(StreamMethod::Sync) {
+        return send_error(
+            stream,
+            403,
+            ErrorCode::Forbidden,
+            "sync authorization revoked",
+        )
+        .await;
+    }
+    respond(stream).await?;
+    write_batch(stream, &current.batch(None, request.known.as_deref())).await?;
+    // The data-plane runtime aborts this handler on reset or peer teardown.
+    while request.watch && changes.changed().await.is_ok() {
+        if !Principal::of(state, &services.access).permits_stream(StreamMethod::Sync) {
+            break;
+        }
+        let next = source.snapshot(read()).await?;
+        if !Principal::of(state, &services.access).permits_stream(StreamMethod::Sync) {
+            break;
+        }
+        if next.version != current.version {
+            write_batch(stream, &next.batch(Some(&current), None)).await?;
+            current = next;
+        }
+    }
+    stream.finish().await
+}
+
+async fn write_batch(stream: &mut ServerStream, batch: &SyncBatch) -> Result<()> {
+    let body = serde_json::to_vec(batch)?;
+    anyhow::ensure!(
+        body.len() <= genehub_proto::MAX_SYNC_MESSAGE_BYTES,
+        "sync scope exceeds message budget"
+    );
+    stream.write(&((body.len() as u32).to_be_bytes())).await?;
+    stream.write(&body).await
+}
+
+async fn respond(stream: &mut ServerStream) -> Result<()> {
+    stream
+        .respond(&ExchangeResponseHead {
+            status: 200,
+            metadata: json!({"codec": "json-u32be"}),
+            body_length: None,
+            error: None,
+        })
+        .await
+}
+
+fn directory_key(parts: &[&str]) -> String {
+    // A JSON tuple is unambiguous even when an identifier contains separators.
+    json!(parts).to_string()
+}
+
+fn read_directory_hints(
+    request: SyncRead,
+) -> Result<(
+    Vec<genehub_proto::CatalogKnownSession>,
+    Vec<genehub_proto::CatalogKnownWorkspace>,
+)> {
+    use genehub_proto::{CatalogKnownSession, CatalogKnownWorkspace};
+    let mut sessions = Vec::new();
+    let mut workspaces = Vec::new();
+    for (key, version) in request.known_items.unwrap_or_default() {
+        let parts: Vec<String> = serde_json::from_str(&key)?;
+        let parts: Vec<_> = parts.iter().map(String::as_str).collect();
+        match parts.as_slice() {
+            ["session", workspace_id, id] => {
+                let (etag, active) = version
+                    .split_once(':')
+                    .ok_or_else(|| anyhow::anyhow!("invalid session cache hint"))?;
+                anyhow::ensure!(matches!(active, "0" | "1"), "invalid session activity hint");
+                sessions.push(CatalogKnownSession {
+                    workspace_id: (*workspace_id).into(),
+                    id: (*id).into(),
+                    etag: etag.into(),
+                    active: active == "1",
+                });
+            }
+            ["workspace", id] => workspaces.push(CatalogKnownWorkspace {
+                id: (*id).into(),
+                etag: version,
+            }),
+            _ => anyhow::bail!("unknown directory cache key"),
+        }
+    }
+    Ok((sessions, workspaces))
+}
+
+async fn handle_directory(
+    stream: &mut ServerStream,
+    services: &PeerServices,
+    request: SyncRead,
+) -> Result<()> {
+    let watch = request.watch;
+    let (sessions, workspaces) = match read_directory_hints(request) {
+        Ok(value) => value,
+        Err(error) => {
+            return send_error(stream, 400, ErrorCode::BadRequest, error.to_string()).await
+        }
+    };
+    let state = &services.state;
+    let (_, snapshot, mut updates) = match state
+        .sessions
+        .catalog_sync(&state.workspaces, sessions, workspaces)
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => return send_error(stream, 503, ErrorCode::Internal, error.to_string()).await,
+    };
+    if !Principal::of(state, &services.access).permits_stream(StreamMethod::Sync) {
+        return send_error(
+            stream,
+            403,
+            ErrorCode::Forbidden,
+            "sync authorization revoked",
+        )
+        .await;
+    }
+    respond(stream).await?;
+    for batch in snapshot {
+        write_directory_batch(stream, &batch).await?;
+    }
+    if watch {
+        loop {
+            match updates.recv().await {
+                Ok(batch) if !batch.reset_required => {
+                    if !Principal::of(state, &services.access).permits_stream(StreamMethod::Sync) {
+                        break;
+                    }
+                    write_directory_batch(stream, &batch).await?;
+                }
+                _ => break,
+            }
+        }
+    }
+    stream.finish().await
+}
+
+async fn write_directory_batch(
+    stream: &mut ServerStream,
+    batch: &genehub_proto::CatalogBatch,
+) -> Result<()> {
+    let mut ops = Vec::new();
+    let mut put = |parts: &[&str], value: Value| {
+        ops.push(SyncOp::Put {
+            key: directory_key(parts),
+            value,
+        })
+    };
+    for row in &batch.sessions {
+        put(
+            &["session", &row.summary.workspace_id, &row.summary.id],
+            serde_json::to_value(row)?,
+        );
+    }
+    for row in &batch.workspaces {
+        put(
+            &["workspace", &row.workspace.id],
+            serde_json::to_value(row)?,
+        );
+    }
+    for (references, value) in [(&batch.active, true), (&batch.inactive, false)] {
+        for row in references {
+            put(&["active", &row.workspace_id, &row.id], Value::Bool(value));
+        }
+    }
+    if let Some(errors) = &batch.scope_errors {
+        put(&["errors"], serde_json::to_value(errors)?);
+    }
+    for row in &batch.removed_sessions {
+        ops.push(SyncOp::Remove {
+            key: directory_key(&["session", &row.workspace_id, &row.id]),
+        });
+    }
+    for id in &batch.removed_workspaces {
+        ops.push(SyncOp::Remove {
+            key: directory_key(&["workspace", id]),
+        });
+    }
+    write_batch(
+        stream,
+        &SyncBatch {
+            version: batch.revision.to_string(),
+            base_version: None,
+            reset: false,
+            complete: batch.complete,
+            ops,
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_edits_nested_fields_without_resending_unchanged_values() {
+        let unchanged = "x".repeat(4096);
+        let before = json!({"icon": unchanged, "job": {"done": false, "error": "pending"}});
+        let after = json!({"icon": unchanged, "job": {"done": true}});
+        let update = object_update("agent/a", Some(&before), &after);
+        assert_eq!(
+            update,
+            SyncOp::Patch {
+                key: "agent/a".into(),
+                edits: vec![
+                    SyncEdit::Remove {
+                        path: vec!["job".into(), "error".into()]
+                    },
+                    SyncEdit::Put {
+                        path: vec!["job".into(), "done".into()],
+                        value: Value::Bool(true)
+                    },
+                ],
+            }
+        );
+        assert!(serde_json::to_vec(&update).unwrap().len() < 256);
+    }
+
+    #[test]
+    fn tiny_objects_and_initial_reads_are_replacements() {
+        let before = json!({"n": 0});
+        let after = json!({"n": 1});
+        let replacement = SyncOp::Put {
+            key: "small".into(),
+            value: after.clone(),
+        };
+        assert_eq!(object_update("small", None, &after), replacement);
+        assert_eq!(object_update("small", Some(&before), &after), replacement);
+    }
+}

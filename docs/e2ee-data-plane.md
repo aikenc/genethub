@@ -1,22 +1,17 @@
-# E2EE Data Plane v3
+# E2EE Data Plane
 
-> 状态：MVP 已实现并通过全量验证，作为 validated candidate 提交。Asset Preview 的产品契约见 [轻量 Asset Preview](./assets-quick-preview.md)，Relay 信任边界见 [安全模型](./security-model.md)。
+> 状态：本文记录数据面 v4 和 dev-3 业务协议 v5 的同步切换。Asset Preview 的产品契约见 [轻量 Asset Preview](./assets-quick-preview.md)，Relay 信任边界见 [安全模型](./security-model.md)。
 
 ## 1. 结论
 
-GeneHub 现在只有一套当前数据面协议：**protocol v3**。它把业务语义与物理连接分开，并在一个已认证的 peer link 内复用有界 logical streams。
+dev-3 使用数据面 v4 和业务协议 v5。已认证的 peer link 复用有界 logical streams。
 
-版本拆成两层，数字目前都是 3，但含义不同：
-
-- `DATA_PLANE_VERSION = 3`：carrier / handshake / frame。`PeerHello.version` 与 record 必须匹配。
-- `PROTOCOL_VERSION = 3`：业务 JSON（`Request` / `Reply` / `ServerFrame`），与 carrier 独立。
-- E2EE 之后、第一条业务 RPC 之前，新客户端调用精简 carrier method `protocol.identity`，得到 `{ protocolVersion }`。它不是 `Request` 变体。
-- 旧客户端可以跳过 `protocol.identity` 直接发 `connection.identity`。新客户端若收到 404，假定业务协议为 v3。
-- 邀请 / claim 路径不调用 `protocol.identity`。
-- Web 保留最多 8 代相邻适配器；当前仅 v3 直通，没有空的 v3→v4 适配器。
+- `DATA_PLANE_VERSION = 4` 定义 carrier、握手和 frame。双方的 `PeerHello.version` 与 record 必须匹配。
+- `WEB_PROTOCOL_VERSION = 5` 定义业务交换。E2EE 建立后，工作台通过独立的 `protocol.identity` 读取 `{ webProtocol }`。邀请和 claim 走各自的准入流。
+- 业务协议严格匹配。Agent 清单和目录使用单独的 `sync` logical stream；连接身份和其他未迁移命令仍使用各自现有交换。
 
 ```text
-业务层             RPC / events / asset.preview / shell.run / rtc.negotiate
+业务层             sync / RPC / events / asset.preview / shell.run / rtc.negotiate
                          │
 语义层             Exchange request/response + 长事件流
                          │
@@ -50,7 +45,7 @@ Web/Desktop ── loopback WebSocket /ws ── daemon
                  E2EE DataEndpoint
 ```
 
-loopback admission 使用 owner-only、短期、单次核销的 proof；本地连接仍完成双向证明和 v3 framing。RTC 对 loopback 没有收益，因此状态显示“本机直连，无需 RTC”。
+loopback admission 使用 owner-only、短期、单次核销的 proof；本地连接仍完成双向证明和 v4 framing。RTC 对 loopback 没有收益，因此状态显示“本机直连，无需 RTC”。
 
 ### 2.2 托管或自建跨设备
 
@@ -68,7 +63,7 @@ browser Fabric endpoint ─┐
 
 Fabric v2 只负责 endpoint admission、opaque route、outer stream 和转发。新 endpoint 双方协商
 `transport-flow` 时，每条 TCP/WebSocket 腿使用自己的 socket 背压；任一旧端存在时才回退 outer
-stream credit。每个 routed peer carrier 再承载 protocol-v3 logical streams。这样 Relay 不需要知道
+stream credit。每个 routed peer carrier 再承载 protocol-v4 logical streams。这样 Relay 不需要知道
 method、workspace、path、MIME、status 或业务 body。
 
 这里的“短连接”指 logical stream，不是每个请求重建 TCP、WebSocket 或 PeerConnection。建立新请求只分配 stream id 和有界状态。
@@ -77,9 +72,9 @@ method、workspace、path、MIME、status 或业务 body。
 
 ```text
 browser ── encrypted rtc.negotiate Exchange over baseline ── daemon
-browser ═════ ordered reliable DataChannel genehub-data-v3 ═════ daemon
+browser ═════ ordered reliable DataChannel genehub-data-v4 ═════ daemon
                        fresh short-lived PSK handshake
-                       same v3 DataEndpoint and Exchange
+                       same v4 DataEndpoint and Exchange
 ```
 
 MVP 使用一次非 trickle SDP offer/answer：双方等 ICE gathering 完成后，通过已经 E2EE 的 `rtc.negotiate` exchange 交换 SDP。默认只配置 Cloudflare STUN，不配置 TURN，所以部分 NAT/企业网络下会失败。
@@ -153,7 +148,7 @@ MVP 是**每个已认证 peer link 一套 E2EE session**，不是每条 logical 
 
 ## 4. Data frame 与流控
 
-解密后的 v3 frame 有固定 16-byte header：
+解密后的 v4 frame 有固定 16-byte header：
 
 ```text
 version:u8 | kind:u8 | flags:u16 | streamId:u32 | value:u32 | length:u32 | payload
@@ -207,40 +202,41 @@ DATA* response body
 FIN
 ```
 
-head 是最多 8 KiB 的 UTF-8 JSON；body 是原始 bytes，不做 base64。method、metadata 和 body 都处于 E2EE record 内。MVP 注册的方法是：
+head 是最多 8 KiB 的 UTF-8 JSON，body 使用原始 bytes。method、metadata 和 body 都处于 E2EE record 内。与同步有关的交换如下。
 
-- `protocol.identity`：返回 `{ protocolVersion }` 的精简 carrier method，不是业务 `Request`。
+- `protocol.identity` 返回 `{ webProtocol }`。
+- `sync` 读取或订阅有界状态。请求指定范围与可选缓存版本。响应沿流发送带长度前缀的对象差异，终止流释放订阅。
 - `rpc`：现有业务 `Request/Reply` schema 作为 exchange body；它已不再是连接层 envelope，也没有全连接 request id、pending sequence 或 authenticated wrapper。
 - `events`：一个长期 response body，消息使用 `u32be length + JSON`。
 - `asset.preview`：文件系统 Preview，见下文档。
 - `shell.run`：在 workspace 内执行一条命令。request body 是命令的 stdin（可以为空），response body 是 `u32be length + JSON` 的 `ShellFrame` 序列（`stdout` / `stderr` / 末帧 `exit`）。stdin 随请求一次给全而不是边打边送：命令必须等输入齐了再启动，否则先读的那一方会读到一个提前到来的 EOF；要让输入取决于命令的输出，那是终端而不是这里。
 - `rtc.negotiate`：E2EE SDP 协商。
 
-保留 `Request/Reply` 作为业务 schema 是刻意的最小迁移，不是 legacy transport fallback。连接层、加密、关联、并发、背压和取消已经全部由 v3 stream 承担。
+连接会复用同一流机制来承载 `sync`、命令、事件和内容。正式内容读取包括 `asset.preview` 与 `file.read`，后者承载跨机文件下载。
 
 ## 6. 版本切换与删除项
 
-这是一次 clean cutover：
+以下记录原数据面切换时的删除项。
 
 - 删除旧 Web connection-wide JSON envelope、request id、authenticated wrapper 和全连接 send/receive sequence。
 - 删除 daemon legacy session/uplink transport。
 - 删除 Relay `/forward/client`、`/forward/daemon`、legacy authority、wire codec 和测试。
 - 删除 Cloud legacy channel/uplink admission API 与数据路径。
-- 删除 `file.read` / `FileContent`；用户可见读取改为 `asset.preview`。
-- CLI、测试工具、self-hosted journey 全部迁到 v3。
+- 移除旧 RPC 的 `file.read` / `FileContent`。现在的 `file.read` 是独立内容流。
+- CLI、测试工具与 self-hosted journey 统一使用已认证的数据流。
 
 没有 runtime dual stack、解析失败后尝试旧协议、旧 endpoint 或兼容 feature flag。版本不匹配在固定 handshake 位置直接关闭；MVP 不虚构尚未实现的结构化 `upgradeRequired` response。
 
 WebSocket baseline 与 RTC direct 是同一当前协议的两个 carrier。RTC 不可用时使用 WebSocket，不属于协议降级。
 
-## 7. MVP 验收
+## 7. 数据面验收合同
 
-- Web、daemon、CLI、Relay、Cloud Control 使用同一 v3/Fabric 契约，跨语言 frame golden vector 一致。
+- Web、daemon、CLI、Relay、Cloud Control 使用同一数据面与 Fabric 契约，跨语言 frame golden vector 一致。
 - 同一 peer 的两个大/小 exchange 能公平推进；无效序号、长度、credit、stream transition 均 fail-close 或 reset。
 - handler/Preview IO 不运行在 carrier reader；队列、stream、RTC peer 和文件大小均有硬上限。
 - RTC 开关和六态状态可见；支持网络可 direct，不支持或失败时基线仍可用。
 - Relay 代码不 import 业务 schema，数据路径不做 JSON parse/stringify，不依赖数据库。
-- 旧 forwarding endpoint、wire、daemon transport、Web envelope 和 `file.read` 不存在运行路径。
+- 旧 forwarding endpoint、wire、daemon transport、Web envelope 只保留在历史记录中。
 - 完整 self-hosted 真实进程旅程能够让两台独立配对客户端通过同一个 Preview URL locator 读取完全相同的文件 bytes。
 
 ## 8. 明确留到后续

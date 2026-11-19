@@ -2598,9 +2598,6 @@ describe("landing from a bookmark", () => {
         if (request.type === "session.list") {
           return { type: "sessions", data: [older, newer] };
         }
-        if (request.type === "update.downloadState") {
-          return { type: "updateDownload", data: { state: "idle" } };
-        }
         return undefined;
       },
       subscribe: async () => ({
@@ -2655,9 +2652,6 @@ describe("landing from a bookmark", () => {
         }
         if (request.type === "session.list") {
           return { type: "sessions", data: [talk] };
-        }
-        if (request.type === "update.downloadState") {
-          return { type: "updateDownload", data: { state: "idle" } };
         }
         return undefined;
       },
@@ -2714,9 +2708,6 @@ describe("landing from a bookmark", () => {
         }
         if (request.type === "session.list") {
           return { type: "sessions", data: [first, second] };
-        }
-        if (request.type === "update.downloadState") {
-          return { type: "updateDownload", data: { state: "idle" } };
         }
         return undefined;
       },
@@ -2805,9 +2796,6 @@ function catalogClient(
       }
       if (request.type === "session.list") {
         return { type: "sessions", data: sessions };
-      }
-      if (request.type === "update.downloadState") {
-        return { type: "updateDownload", data: { state: "idle" } };
       }
       return undefined;
     },

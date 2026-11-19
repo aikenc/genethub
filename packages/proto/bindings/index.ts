@@ -1047,8 +1047,6 @@ inputModalities?: Array<string>,
  */
 supportsFast: boolean, };
 
-export type NoticeLevel = "info" | "warning" | "error";
-
 /**
  * How a peer proves possession of an end-to-end secret during carrier setup.
  *
@@ -1280,7 +1278,7 @@ expandLastRound: boolean,
 /**
  * Optional UI history window. Does not alter Agent context or replay semantics.
  */
-recentRounds?: number, } } | { "type": "unsubscribe", "payload": { sessionId: string, } } | { "type": "catalog.sync", "payload": { subscriptionId: string, enabled: boolean, knownSessions: Array<CatalogKnownSession>, knownWorkspaces: Array<CatalogKnownWorkspace>, } } | { "type": "agent.list" } | { "type": "agent.refresh" } | { "type": "agent.action", "payload": { agentId: string, actionId: string, } } | { "type": "agent.reload", "payload": { agentId: string, } } | { "type": "agent.reset", "payload": { agentId: string, } } | { "type": "agent.test", "payload": { agentId: string, live: boolean, } } | { "type": "agent.logs", "payload": { agentId: string, lines?: number, } } | { "type": "agent.requests" } | { "type": "agent.requestAnswer", "payload": { agentId: string, requestId: string, outcome: AgentRequestOutcome, } } | { "type": "session.create", "payload": { 
+recentRounds?: number, } } | { "type": "unsubscribe", "payload": { sessionId: string, } } | { "type": "agent.list" } | { "type": "agent.refresh" } | { "type": "agent.action", "payload": { agentId: string, actionId: string, } } | { "type": "agent.reload", "payload": { agentId: string, } } | { "type": "agent.reset", "payload": { agentId: string, } } | { "type": "agent.test", "payload": { agentId: string, live: boolean, } } | { "type": "agent.logs", "payload": { agentId: string, lines?: number, } } | { "type": "agent.requests" } | { "type": "agent.requestAnswer", "payload": { agentId: string, requestId: string, outcome: AgentRequestOutcome, } } | { "type": "session.create", "payload": { 
 /**
  * Stable creation operation, scoped to the durable workspace.
  */
@@ -1394,7 +1392,7 @@ workspaceId?: string, } } | { "type": "speech.runtime.probe" } | { "type": "spee
  * Omitted means the daemon's own log, which is what an error is about
  * almost every time.
  */
-name: string | null, } } | { "type": "diagnostics.snapshot" } | { "type": "update.check" } | { "type": "update.appCheck" } | { "type": "update.download" } | { "type": "update.downloadState" } | { "type": "update.dismiss" } | { "type": "hub.status" } | { "type": "hub.pair", "payload": { hubUrl: string, displayName: string | null, } } | { "type": "hub.trial", "payload": { hubUrl: string, displayName: string | null, } } | { "type": "hub.claimLink" } | { "type": "hub.machines" } | { "type": "hub.connect", "payload": { machineId: string, } } | { "type": "hub.unpair" } | { "type": "device.list" } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": { code: string, deviceName: string, } } | { "type": "device.revoke", "payload": { deviceId: string, } } | { "type": "device.remoteAttach", "payload": { relayUrl: string, joinToken: string | null, 
+name: string | null, } } | { "type": "diagnostics.snapshot" } | { "type": "update.check" } | { "type": "update.appCheck" } | { "type": "update.download" } | { "type": "update.dismiss" } | { "type": "hub.status" } | { "type": "hub.pair", "payload": { hubUrl: string, displayName: string | null, } } | { "type": "hub.trial", "payload": { hubUrl: string, displayName: string | null, } } | { "type": "hub.claimLink" } | { "type": "hub.machines" } | { "type": "hub.connect", "payload": { machineId: string, } } | { "type": "hub.unpair" } | { "type": "device.list" } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": { code: string, deviceName: string, } } | { "type": "device.revoke", "payload": { deviceId: string, } } | { "type": "device.remoteAttach", "payload": { relayUrl: string, joinToken: string | null, 
 /**
  * Independent node uplinks, 1..4. Omission preserves one-channel access.
  */
@@ -1515,7 +1513,7 @@ export type SequencedEvent = { seq: number, sessionId: string, event: SessionEve
 /**
  * Anything the daemon sends to a client.
  */
-export type ServerFrame = { "type": "catalog", subscriptionId: string, batch: CatalogBatch, } | { "type": "event", topic: string, payload: SequencedEvent, } | { "type": "pty", ptyId: string, data: string, } | { "type": "ptyClosed", ptyId: string, exitCode?: number, } | { "type": "notice", level: NoticeLevel, message: string, } | { "type": "updateDownload", download: UpdateDownload, } | { "type": "agents", agents: Array<AgentInfo>, } | { "type": "agentRequest", request: AgentUserRequest, } | { "type": "agentRequestClosed", agentId: string, requestId: string, } | { "type": "processes", processes: Array<BackgroundProcess>, } | { "type": "desync", sessionId: string, missed: number, };
+export type ServerFrame = { "type": "event", topic: string, payload: SequencedEvent, } | { "type": "pty", ptyId: string, data: string, } | { "type": "ptyClosed", ptyId: string, exitCode?: number, } | { "type": "agentRequest", request: AgentUserRequest, } | { "type": "agentRequestClosed", agentId: string, requestId: string, } | { "type": "processes", processes: Array<BackgroundProcess>, } | { "type": "desync", sessionId: string, missed: number, };
 
 /**
  * One complete runtime destination for changing the Agent behind an existing
@@ -2074,6 +2072,19 @@ count: number, };
  * not have a field in the schema.
  */
 export type SupportDiagnostics = { version: number, capturedAt: string, daemonVersion: string, os: string, arch: string, uptimeSeconds: number, hubState: string, remoteState: string, events: Array<SupportDiagnosticEvent>, droppedEvents: number, };
+
+/**
+ * Each stream starts with a snapshot, an equal-version confirmation, or a
+ * repair of the advertised cached keys. A message with complete=false has
+ * more parts. Field edits on updates require the last applied base_version.
+ */
+export type SyncBatch = { version: string, baseVersion?: string, reset: boolean, complete: boolean, ops: Array<SyncOp>, };
+
+export type SyncEdit = { "op": "put", path: Array<string>, value: unknown, } | { "op": "remove", path: Array<string>, };
+
+export type SyncOp = { "op": "put", key: string, value: unknown, } | { "op": "remove", key: string, } | { "op": "patch", key: string, edits: Array<SyncEdit>, };
+
+export type SyncRead = { scope: string, query?: unknown, watch: boolean, known: string | null, knownItems?: { [key in string]?: string }, };
 
 /**
  * One entry in a session's timeline.

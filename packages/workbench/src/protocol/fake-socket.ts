@@ -6,6 +6,7 @@ import type {
   Request,
   SequencedEvent,
   ServerFrame,
+  SyncRead,
 } from "@genehub/proto";
 
 import {
@@ -133,6 +134,19 @@ export class FakeSocket implements WebSocketLike {
 
   /** Answers an RPC captured by `lastOf`. */
   reply(id: string, payload: Reply | undefined): void {
+    const stream = this.streams.get(id);
+    if (stream?.requestHead.method === "sync" && payload) {
+      const ops = payload.type === "agents" ? [
+        { op: "put", key: "order", value: payload.data.map(agent => agent.id) },
+        ...payload.data.map(agent => ({ op: "put", key: `agent/${agent.id}`, value: agent })),
+      ] : "data" in payload ? [{ op: "put", key: "result", value: payload.data }] : [];
+      const batch = new TextEncoder().encode(JSON.stringify({ reset: true, complete: true, version: "test", ops }));
+      const packet = new Uint8Array(4 + batch.byteLength);
+      new DataView(packet.buffer).setUint32(0, batch.byteLength, false);
+      packet.set(batch, 4);
+      this.background(this.respond(id, { status: 200, metadata: { codec: "json-u32be" } }, packet));
+      return;
+    }
     const bytes = payload === undefined
       ? new Uint8Array()
       : new TextEncoder().encode(JSON.stringify(payload));
@@ -277,6 +291,16 @@ export class FakeSocket implements WebSocketLike {
           }),
         ),
       );
+      return;
+    }
+    if (method === "sync") {
+      const request = JSON.parse(new TextDecoder().decode(body)) as SyncRead;
+      const types: Record<string, string> = { agents: "agent.list", "workspace-list": "workspace.list", settings: "settings.get", "session-pages": "session.page", "session-list": "session.list", "session-changes": "session.changes" };
+      this.sent.push({
+        id, type: request.watch ? method : types[request.scope] ?? method,
+        payload: request.query && typeof request.query === "object" ? request.query as Record<string, unknown> : { ...request },
+      });
+      this.streams.set(id, stream);
       return;
     }
     if (method === "rpc") {
