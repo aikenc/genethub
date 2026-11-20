@@ -1,5 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import type { WebSocketLike } from "@genehub/workbench/client";
+import { WebSocket } from "ws";
 
 import { defineSpecialty, type CaseContext } from "../../framework/public.ts";
 
@@ -160,4 +162,81 @@ stateCase("parallel-read-snapshot-consistent", "Parallel clients read one conver
   await opened.client.call({ type: "session.rename", payload: { sessionId: id, title: "converged" } });
   const replies = await Promise.all(Array.from({ length: 8 }, () => opened.client.call({ type: "session.get", payload: { sessionId: id } })));
   t.assertions.assert(replies.every((reply) => reply?.type === "snapshot" && reply.data.summary.id === id && reply.data.summary.title === "converged"), `snapshots diverged: ${JSON.stringify(replies)}`);
+});
+
+defineSpecialty({
+  id: "specialty.daemon.state-machine.creation-receipt-after-route-change",
+  title: "A lost Session creation reply can be checked after its route is disabled",
+  oracle: "After a lost authenticated response, replaying the original ID and payload with the Agent route disabled returns the committed Session. Different parameters and a new ID are refused and do not create Sessions.",
+  catches: ["a lost reply duplicates a durable Session", "replaying a committed operation checks current routing", "a changed payload reuses the same operation ID"],
+  tags: ["core", "daemon", "state-machine-depth"], llm: { default: "none" },
+  expectedDurationMs: 15_000, timeoutMs: 90_000,
+  resources: { environments: 1, cpu: 1, memoryMb: 1024, io: 1, browser: 0 },
+  requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
+  surfaces: ["daemon", "workbench-client", "tcp"],
+  productInterfaces: ["session.create", "session.list", "settings.setAgentPreferences"],
+}, async t => {
+  const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+  try {
+    let socket: WebSocket | undefined;
+    const initiator = await t.flows.main.openSecondClient(opened, "creation-lost-reply", {
+      socketFactory(url) {
+        socket = new WebSocket(url);
+        return socket as unknown as WebSocketLike;
+      },
+    });
+    const request = {
+      type: "session.create" as const,
+      payload: {
+        workspaceId: opened.workspaceId, creationId: "creation-receipt-once",
+        agentId: "genet", modelId: "deepseek/deepseek-v4-flash", modeId: null,
+        cwd: null, title: "Durable receipt can be rediscovered",
+      },
+    };
+    try {
+      if (!socket) throw Error("missing authenticated caller socket");
+      socket.pause();
+      let replyConsumed = false;
+      const creation = initiator.call(request).then(reply => { replyConsumed = true; return reply; });
+      void creation.catch(() => {});
+      let committedId = "";
+      await t.tools.waitUntil(async () => {
+        const rows = await sessions(opened, true);
+        committedId = rows.find(row => row.title === request.payload.title)?.id ?? "";
+        return Boolean(committedId);
+      }, 10_000);
+      t.assertions.assert(!replyConsumed, "fault missed the action response");
+      initiator.close();
+      await Promise.allSettled([creation]);
+      const before = await opened.client.call({ type: "settings.get" });
+      if (before?.type !== "settings") throw Error("missing Agent preferences");
+      const settings = await opened.client.call({
+        type: "settings.setAgentPreferences",
+        payload: { preferences: {
+          runtimes: {}, ...before.data.agentPreferences,
+          disabledAgentIds: [...(before.data.agentPreferences?.disabledAgentIds ?? []), "genet"],
+        } },
+      });
+      t.assertions.assert(settings?.type === "settings", "could not disable the original route");
+      const retried = await opened.client.call(request);
+      t.assertions.assert(retried?.type === "session" && retried.data.id === committedId,
+        "a confirmed commit could not be retrieved after its route was disabled");
+      for (const change of [{ title: "different payload" }, { creationId: "new-action-on-disabled-route" }]) {
+        let denied = false;
+        try { await opened.client.call({ ...request, payload: { ...request.payload, ...change } }); }
+        catch { denied = true; }
+        t.assertions.assert(denied, "reused parameters or a new disabled action was accepted");
+      }
+      const after = await sessions(opened, true);
+      t.assertions.assert(after.length === 1 && after[0]?.id === committedId,
+        "creation retry or failure produced an extra durable Session");
+    } finally {
+      socket?.resume();
+      initiator.close();
+    }
+  } finally {
+    opened.client.close();
+    opened.daemon.stop();
+    await opened.mock.stop();
+  }
 });

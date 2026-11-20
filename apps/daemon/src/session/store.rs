@@ -1521,15 +1521,12 @@ impl Store {
         self.raw_session_dir(workspace_id, session_id)
     }
 
-    /// Reserve an operation's deterministic SID before it can receive input.
-    /// The existing per-session writer lock excludes other daemon writers;
-    /// the caller serializes local creation. Intent survives every later crash.
-    pub(super) fn reserve_creation(
+    fn creation_intent(
         &self,
         workspace_id: &str,
         operation: &str,
         parameters: &Value,
-    ) -> Result<(String, Option<SessionMeta>)> {
+    ) -> Result<(String, PathBuf, Value)> {
         if operation.is_empty()
             || operation.len() > 128
             || !operation
@@ -1545,35 +1542,70 @@ impl Store {
         let hash = format!("{:x}", digest);
         let sid = format!("s_{}", &hash[..32]);
         let dir = self.session_dir(workspace_id, &sid)?;
-        let intent = dir.join("creation.json");
         let expected = serde_json::json!({"operation": operation, "parameters": parameters});
-        if intent.exists() {
-            let found: Value = serde_json::from_slice(&fs::read(&intent)?)?;
-            if found != expected {
-                anyhow::bail!("creationId already belongs to different parameters");
-            }
-            if dir.join("meta.json").exists() {
-                let meta = self.load_meta(workspace_id, &sid)?;
-                if !meta.openable() {
-                    anyhow::bail!("creation was written by a newer session format");
-                }
+        Ok((sid, dir, expected))
+    }
+
+    fn check_creation_intent(path: &Path, expected: &Value) -> Result<bool> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let found: Value = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(&found == expected, "creationId already belongs to different parameters");
+        Ok(true)
+    }
+
+    fn read_committed_creation(
+        &self,
+        workspace_id: &str,
+        sid: &str,
+        dir: &Path,
+    ) -> Result<Option<SessionMeta>> {
+        if !dir.join("meta.json").try_exists()? {
+            return Ok(None);
+        }
+        let meta = self.load_meta(workspace_id, sid)?;
+        anyhow::ensure!(meta.openable(), "creation was written by a newer session format");
+        Ok(Some(meta))
+    }
+
+    pub(super) fn committed_creation(
+        &self,
+        workspace_id: &str,
+        operation: &str,
+        parameters: &Value,
+    ) -> Result<Option<SessionMeta>> {
+        let (sid, dir, expected) = self.creation_intent(workspace_id, operation, parameters)?;
+        if !Self::check_creation_intent(&dir.join("creation.json"), &expected)? {
+            return Ok(None);
+        }
+        self.read_committed_creation(workspace_id, &sid, &dir)
+    }
+
+    /// Reserve an operation's deterministic SID before it can receive input.
+    /// The existing per-session writer lock excludes other daemon writers;
+    /// the caller serializes local creation. Intent survives every later crash.
+    pub(super) fn reserve_creation(
+        &self,
+        workspace_id: &str,
+        operation: &str,
+        parameters: &Value,
+    ) -> Result<(String, Option<SessionMeta>)> {
+        let (sid, dir, expected) = self.creation_intent(workspace_id, operation, parameters)?;
+        let intent = dir.join("creation.json");
+        if Self::check_creation_intent(&intent, &expected)? {
+            if let Some(meta) = self.read_committed_creation(workspace_id, &sid, &dir)? {
                 return Ok((sid, Some(meta)));
             }
         }
         self.prepare_write(workspace_id, &sid, &dir)?;
-        // Recheck after obtaining the physical writer lock.
-        if intent.exists() {
-            let found: Value = serde_json::from_slice(&fs::read(&intent)?)?;
-            if found != expected {
-                anyhow::bail!("creationId already belongs to different parameters");
-            }
-        } else {
+        if !Self::check_creation_intent(&intent, &expected)? {
             crate::config::save_private(&intent, &serde_json::to_vec(&expected)?)?;
         }
-        if dir.join("meta.json").exists() {
-            return Ok((sid.clone(), Some(self.load_meta(workspace_id, &sid)?)));
-        }
-        Ok((sid, None))
+        let meta = self.read_committed_creation(workspace_id, &sid, &dir)?;
+        Ok((sid, meta))
     }
 
     /// Where the workspace itself lives, for mapping absolute tool paths back

@@ -694,6 +694,21 @@ impl SessionManager {
         .await
     }
 
+    /// A committed creation is a read even if its former execution route was
+    /// disabled. Do not claim a writer lock or reapply the creation.
+    pub(crate) async fn creation_receipt(
+        &self,
+        workspace_id: &str,
+        operation: &str,
+        parameters: &serde_json::Value,
+    ) -> Result<Option<SessionSummary>> {
+        let meta = self.store.committed_creation(workspace_id, operation, parameters)?;
+        match meta {
+            Some(meta) => Ok(Some(self.project_meta(&meta).await)),
+            None => Ok(None),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_durable(
         &self,

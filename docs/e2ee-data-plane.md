@@ -1,13 +1,13 @@
 # E2EE Data Plane
 
-> 状态：本文记录数据面 v4 和 dev-3 业务协议 v5 的同步切换。Asset Preview 的产品契约见 [轻量 Asset Preview](./assets-quick-preview.md)，Relay 信任边界见 [安全模型](./security-model.md)。
+> 本文记录数据面 v4 和 dev-3 的同步协议。其他边界见[轻量 Asset Preview](./assets-quick-preview.md)及[安全模型](./security-model.md)。
 
 ## 1. 结论
 
-dev-3 使用数据面 v4 和业务协议 v7。已认证的 peer link 复用有界 logical streams。
+dev-3 使用数据面 v4 和业务协议 v10。已认证的 peer link 复用有界 logical streams。
 
 - `DATA_PLANE_VERSION = 4` 定义 carrier、握手和 frame。双方的 `PeerHello.version` 与 record 必须匹配。
-- `WEB_PROTOCOL_VERSION = 9` 定义业务交换。E2EE 建立后，工作台通过独立的 `protocol.identity` 读取 `{ webProtocol }`。邀请和 claim 走各自的准入流。
+- `WEB_PROTOCOL_VERSION = 10` 定义业务交换。E2EE 建立后，工作台通过独立的 `protocol.identity` 读取 `{ webProtocol }`。邀请和 claim 走各自的准入流。
 - 业务协议严格匹配。目录、机器状态、文件树和 Git 状态走 `sync`。动作、身份读数和显式命令走 `call`。`protocol.identity` 仍负责协商业务版本。
 
 ```text

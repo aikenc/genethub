@@ -111,6 +111,7 @@ fn guard_field(operation: &str) -> Option<&'static str> {
 
 fn id_field(operation: &str) -> Option<&'static str> {
     match operation {
+        "session.create" | "session.createRouted" => Some("creationId"),
         "session.send" => Some("messageId"),
         "agentSpace.configure" => Some("actionId"),
         _ => None,
@@ -181,6 +182,20 @@ mod tests {
                 serde_json::to_value(decoded).unwrap(),
                 serde_json::to_value(request).unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn creation_ids_are_operation_ids_for_both_creation_requests() {
+        for payload in [
+            json!({"type":"session.create","payload":{"workspaceId":"w","creationId":"once","agentId":"genet"}}),
+            json!({"type":"session.createRouted","payload":{"workspaceId":"w","creationId":"once","tags":["code"]}}),
+        ] {
+            let request: Request = serde_json::from_value(payload).unwrap();
+            let call = Call::encode(request.clone()).unwrap();
+            assert_eq!(call.op_id.as_deref(), Some("once"));
+            assert!(call.args.as_ref().unwrap().get("creationId").is_none());
+            assert_eq!(serde_json::to_value(call.decode().unwrap()).unwrap(), serde_json::to_value(request).unwrap());
         }
     }
 

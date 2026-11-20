@@ -674,6 +674,17 @@ async fn dispatch(
                 Err(error) => return failed(error),
             };
             let parameters = serde_json::json!({"kind":"concrete","cwd":cwd,"agentId":agent_id,"modelId":model_id,"effortId":effort_id,"fast":fast,"modeId":mode_id,"runtime":runtime_values,"title":title});
+            if let Some(operation) = creation_id.as_deref() {
+                match state.sessions.creation_receipt(&workspace_id, operation, &parameters).await {
+                    Ok(Some(summary)) => {
+                        return Handled::ok(Reply::Session(
+                            mark_if_started_by_a_session(state, caller, summary).await,
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(error) => return failed(error),
+                }
+            }
             let start_in = match cwd {
                 // Any of the workspace's folders, not only the first: a
                 // multi-folder workspace is one project, and a task started in
@@ -745,6 +756,17 @@ async fn dispatch(
                 Err(error) => return failed(error),
             };
             let parameters = serde_json::json!({"kind":"routed","cwd":cwd,"tags":tags,"mediaTags":media_tags,"title":title});
+            if let Some(operation) = creation_id.as_deref() {
+                match state.sessions.creation_receipt(&workspace_id, operation, &parameters).await {
+                    Ok(Some(summary)) => {
+                        return Handled::ok(Reply::Session(
+                            mark_if_started_by_a_session(state, caller, summary).await,
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(error) => return failed(error),
+                }
+            }
             let start_in = match cwd {
                 Some(cwd) => {
                     let candidate = std::path::Path::new(&cwd);

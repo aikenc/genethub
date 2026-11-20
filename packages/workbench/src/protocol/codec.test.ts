@@ -29,6 +29,18 @@ describe("WebProtocol", () => {
     });
   });
 
+  it("uses the same durable identifier field for both forms of Session creation", () => {
+    const codec = protocolCodec(WEB_PROTOCOL_VERSION);
+    for (const request of [
+      { type: "session.create" as const, payload: { creationId: "once", workspaceId: "w", agentId: "a", modelId: null, modeId: null, title: null, cwd: null } },
+      { type: "session.createRouted" as const, payload: { creationId: "once", workspaceId: "w", tags: ["code"], mediaTags: [], title: null, cwd: null } },
+    ]) {
+      const call = JSON.parse(new TextDecoder().decode(codec.encodeRequest(request)));
+      expect(call).toMatchObject({ key: '["workspace","w"]', name: request.type, opId: "once" });
+      expect(call.args).not.toHaveProperty("creationId");
+    }
+  });
+
   it("requires the same protocol generation", () => {
     expect(() => protocolCodec(WEB_PROTOCOL_VERSION - 1)).toThrow(UnsupportedBusinessProtocolError);
     expect(() => protocolCodec(WEB_PROTOCOL_VERSION + 1)).toThrow(UnsupportedBusinessProtocolError);

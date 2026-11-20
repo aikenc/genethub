@@ -1,6 +1,6 @@
 import type { Call, Reply, Request } from "@genehub/proto";
 
-export const WEB_PROTOCOL_VERSION = 9;
+export const WEB_PROTOCOL_VERSION = 10;
 export const CALL_METHOD = "call";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -40,6 +40,7 @@ const conditional = new Set<string>([
 ]);
 
 function idField(name: string): string | undefined {
+  if (name === "session.create" || name === "session.createRouted") return "creationId";
   if (name === "session.send") return "messageId";
   if (name === "agentSpace.configure") return "actionId";
   return undefined;
