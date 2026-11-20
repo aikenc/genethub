@@ -96,11 +96,7 @@ impl Daemon {
             .scan_spaces(&state.paths.root.join("spaces"), true)
             .await;
         let pty = transport::local::pty_fanout(pty_rx);
-        // Terminal output only. What the machine volunteers (download
-        // progress, Agents, processes) has its own `machine_events` channel,
-        // so a burst of output cannot push it out of a slow client's queue.
         let _ = state.fanout.set(pty.clone());
-        state.processes.announce_to(state.machine_events.clone());
         let listener = transport::local::serve(state.clone(), pty.clone()).await?;
         state.publish_endpoint(listener.port)?;
 

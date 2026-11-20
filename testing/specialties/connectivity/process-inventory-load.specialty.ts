@@ -1,23 +1,28 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { BackgroundProcess } from "@genehub/proto";
 import { defineSpecialty } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.process-inventory.concurrent-live-descendants",
   title: "Concurrent process observers preserve actual live ownership across a hundred projects",
-  oracle: "Eight real built-in Agents leave real OS descendants alive; concurrent global and scoped inventories retain each original PID/session/workspace while conversation reads complete, and public cleanup removes only those descendants before another native turn succeeds.",
+  oracle: "Eight real built-in Agents leave real OS descendants alive; concurrent global and scoped inventories retain each original PID/session/workspace while conversation reads complete, and the subscribed inventory shows creation and cleanup without polling before another native turn succeeds.",
   catches: ["empty process inventory makes catalog load falsely easy", "process ownership rescans unrelated projects for every observer", "scoped inventories borrow another project's processes", "retained inventory survives successful cleanup"],
   tags: ["core", "processes", "session-catalog", "process-inventory-load"],
   llm: { default: "mock" }, expectedDurationMs: 60000, timeoutMs: 240000,
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   resources: { environments: 1, cpu: 4, memoryMb: 4096, io: 2, browser: 0 },
   surfaces: ["daemon", "agent", "filesystem", "workbench-client"],
-  productInterfaces: ["workspace.open", "session.create", "session.send", "session.list", "process.list", "process.workspaceList", "process.killAll"],
+  productInterfaces: ["workspace.open", "session.create", "session.send", "session.list", "process.list", "process.workspaceList", "process.killAll", "Client.onBackgroundProcesses"],
 }, async t => {
   const o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   const projects = [{ id: o.workspaceId, root: t.env.workspace }];
   const owners: Array<{ id: string; workspace: string; pid: number; events: Array<{ type?: string; raw: unknown }> }> = [];
+  let watched: BackgroundProcess[] | undefined;
+  const unwatch = o.client.onBackgroundProcesses(rows => { watched = rows; });
   try {
+    await t.tools.waitUntil(() => watched !== undefined, 10000);
+    t.assertions.assert(watched!.length === 0, "initial process snapshot was not empty");
     await t.flows.main.configureMockProvider(o.client, o.mock);
     for (let i = 1; i < 100; i++) {
       const root = join(t.env.root, "inventory-project-" + i); mkdirSync(root);
@@ -38,6 +43,9 @@ defineSpecialty({
       process.kill(pid, 0);
       owners.push({ id, workspace: project.id, pid, events });
     }
+    const isOwner = (row: BackgroundProcess, owner: (typeof owners)[number]) =>
+      row.pid === owner.pid && row.sessionId === owner.id && row.workspaceId === owner.workspace;
+    await t.tools.waitUntil(() => owners.every(owner => watched?.some(row => isOwner(row, owner))), 15000);
     const samples: number[] = [];
     // An existing registry directory with no registered applications must
     // still preserve actual Agent descendants without a second OS census.
@@ -56,11 +64,12 @@ defineSpecialty({
       await new Promise(resolve => setTimeout(resolve, 500));
     }
     for (const owner of owners) await o.client.call({ type: "process.killAll", payload: { sessionId: owner.id } });
+    await t.tools.waitUntil(() => !watched!.some(row => owners.some(owner => isOwner(row, owner))), 15000);
     const after = await o.client.call({ type: "process.list" });
     t.assertions.assert(after?.type === "processes" && !after.data.some(p => owners.some(owner => owner.pid === p.pid)), "completed cleanup reused an old in-flight inventory");
     o.mock.script({ text: "Continued after cleanup." });
     await t.flows.main.sendPrompt(o.client, owners[0]!.id, "Record one more observation after the background waiter ended.");
     await t.tools.waitUntil(() => owners[0]!.events.filter(e => e.type === "turnCompleted").length === 2, 15000);
-    t.note(JSON.stringify({ projects: projects.length, nativeOwners: owners.length, actualDescendants: owners.length, processObservers: 28, catalogReaders: 10, rounds: samples.length, batchMs: samples, cleanupFresh: true, agentContinued: true }));
-  } finally { o.client.close(); o.daemon.stop(); await o.mock.stop(); }
+    t.note(JSON.stringify({ projects: projects.length, nativeOwners: owners.length, actualDescendants: owners.length, processObservers: 28, catalogReaders: 10, rounds: samples.length, batchMs: samples, subscriptionCreateAndCleanup: true, cleanupFresh: true, agentContinued: true }));
+  } finally { unwatch(); o.client.close(); o.daemon.stop(); await o.mock.stop(); }
 });

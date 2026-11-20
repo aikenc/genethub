@@ -960,9 +960,11 @@ pub enum Request {
     /// Not scoped to one session: the count belongs on screen wherever the
     /// person is, and a process forgotten by the conversation they have since
     /// navigated away from is the one most worth showing.
-    #[serde(rename = "process.list")]
+    #[serde(rename = "process.list", skip_deserializing)]
+    #[ts(rename = "process.list")]
     ProcessList,
-    #[serde(rename = "process.workspaceList", rename_all = "camelCase")]
+    #[serde(rename = "process.workspaceList", rename_all = "camelCase", skip_deserializing)]
+    #[ts(rename = "process.workspaceList", rename_all = "camelCase")]
     ProcessWorkspaceList { workspace_id: String },
     /// Authenticated application shutdown; never signals a caller-supplied PID.
     #[serde(rename = "process.serviceStop", rename_all = "camelCase")]
@@ -1403,15 +1405,6 @@ pub enum ServerFrame {
         #[ts(optional)]
         exit_code: Option<i32>,
     },
-    /// What is still running now that a turn has ended.
-    ///
-    /// Sampled at the end of a turn because that is the moment the question
-    /// becomes answerable: while the agent is working, everything it has
-    /// started is supposed to be running. Pushed rather than answered so the
-    /// count can sit on screen without the client polling the operating
-    /// system through us.
-    #[serde(rename = "processes", rename_all = "camelCase")]
-    BackgroundProcesses { processes: Vec<BackgroundProcess> },
     /// This connection fell behind and events for a session were dropped.
     ///
     /// Addressed to the client rather than to the person: a hole in a timeline is

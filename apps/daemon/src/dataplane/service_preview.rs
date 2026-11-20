@@ -491,6 +491,7 @@ async fn read_process_snapshot(
             }),
         );
     }
+    completed.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
     let roots: Vec<u32> = completed.iter().filter(|r| r.3).map(|r| r.2.pid).collect();
     let trees = crate::processes::registered_trees(&roots).await;
     for (workspace_id, entry_path, run, reachable) in completed {
@@ -562,5 +563,6 @@ pub(crate) async fn stop_registered(
         anyhow::Ok(())
     })
     .await??;
+    state.processes.projection.invalidate();
     Ok(())
 }

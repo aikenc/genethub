@@ -535,7 +535,6 @@ async fn dispatch(
                     "fabric.channels.v1".to_string(),
                     "asset.preview.image.v1".to_string(),
                     "service.preview.v1".to_string(),
-                    "process.services.v1".to_string(),
                     "session.input.v1".to_string(),
                     "session.create-id.v1".to_string(),
                     "session.page.v1".to_string(),

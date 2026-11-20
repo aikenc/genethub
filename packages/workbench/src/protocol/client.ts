@@ -43,7 +43,7 @@ import {
 } from "../dataplane";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncBatch, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES, readMessages } from "./sync";
-import { agentRequestsFromSync, agentsFromSync, directoryBatchFromSync, directorySyncHints, readViewReply, syncReadForRequest } from "./sync-views";
+import { agentRequestsFromSync, agentsFromSync, directoryBatchFromSync, directorySyncHints, processesFromSync, readViewReply, syncReadForRequest } from "./sync-views";
 import {
   WEB_PROTOCOL_VERSION,
   UnsupportedBusinessProtocolError,
@@ -332,7 +332,6 @@ export class Client {
   private readonly stateListeners = new Set<(state: ConnectionState) => void>();
   private readonly rtcListeners = new Set<(state: RtcState) => void>();
   private readonly ptyListeners = new Set<(ptyId: string, data: string | null) => void>();
-  private readonly processListeners = new Set<(processes: BackgroundProcess[]) => void>();
   private readonly agentsListeners = new Set<(agents: AgentInfo[]) => void>();
   private stopAgentsSync: (() => void) | undefined;
   private state: ConnectionState = "connecting";
@@ -466,8 +465,7 @@ export class Client {
   }
 
   onBackgroundProcesses(listener: (processes: BackgroundProcess[]) => void): () => void {
-    this.processListeners.add(listener);
-    return () => this.processListeners.delete(listener);
+    return this.followSync("processes", objects => listener(processesFromSync(objects)));
   }
 
   onAgents(listener: (agents: AgentInfo[]) => void): () => void {
@@ -1666,10 +1664,6 @@ export class Client {
         return;
       case "ptyClosed":
         for (const listener of this.ptyListeners) this.callListener(() => listener(frame.ptyId, null));
-        return;
-      case "processes":
-        for (const listener of this.processListeners)
-          this.callListener(() => listener(frame.processes));
         return;
       case "desync":
         void this.fillGap(frame.sessionId);

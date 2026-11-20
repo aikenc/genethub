@@ -15,7 +15,15 @@ export function ProcessesPanel({ sessionId }: { sessionId?: string }) {
   const [servicesOnly, setServicesOnly] = useState(false);
   useEffect(() => {
     setSelected(null);
-    if (client && connection === "ready") void refreshBackgroundProcesses();
+  }, [client, activeWorkspaceId]);
+  useEffect(() => {
+    // External registrations can change while this panel is closed.
+    if (client && connection === "ready") {
+      setProblem("");
+      void refreshBackgroundProcesses().catch(error => setProblem(
+        error instanceof Error ? error.message : "操作失败，请刷新后重试",
+      ));
+    }
   }, [client, connection, activeWorkspaceId, refreshBackgroundProcesses]);
   const processes = backgroundProcesses.filter(p =>
     (!sessionId || p.sessionId === sessionId) &&
@@ -25,7 +33,7 @@ export function ProcessesPanel({ sessionId }: { sessionId?: string }) {
   const workspaceName = workspaces.find(w => w.id === activeWorkspaceId)?.name ?? "此电脑";
   const act = async (action: () => Promise<unknown>) => {
     setBusy(true); setProblem("");
-    try { await action(); await refreshBackgroundProcesses(); setSelected(null); }
+    try { await action(); setSelected(null); }
     catch (e) { setProblem(e instanceof Error ? e.message : "操作失败，请刷新后重试"); }
     finally { setBusy(false); }
   };

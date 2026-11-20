@@ -20,9 +20,6 @@ use crate::remote::SharedRemote;
 use crate::session::{SessionManager, Store, WorkspaceHomes};
 use crate::workspace::Workspaces;
 
-/// Machine-event frames per burst.
-const MACHINE_EVENT_CAPACITY: usize = 256;
-
 pub struct AppState {
     pub(crate) logical_connections: Arc<crate::dataplane::logical_registry::Registry>,
     pub client_debug: crate::client_debug::Broker,
@@ -67,13 +64,8 @@ pub struct AppState {
     ///
     /// Set from outside because it is created with the listener, after this
     /// state exists. Only terminal frames travel here: a burst of output may
-    /// outrun a slow client, and that must cost that client some output, never
-    /// the machine state below.
+    /// outrun a slow client without affecting its state subscriptions.
     pub fanout: std::sync::OnceLock<broadcast::Sender<ServerFrame>>,
-    /// What the machine volunteers to whoever is watching, rather than to
-    /// whoever asked: Agents, their requests, background processes, download
-    /// progress. Low volume, so terminal output can never evict it.
-    pub machine_events: broadcast::Sender<ServerFrame>,
     /// What each provider answered when asked for its models. See `discover`.
     models: RwLock<std::collections::HashMap<String, Discovery>>,
     /// Raised when a local client asks the daemon to stop.
@@ -205,7 +197,6 @@ impl AppState {
             remote: std::sync::OnceLock::new(),
             updates: crate::updates::Downloader::new(updates_dir),
             fanout: std::sync::OnceLock::new(),
-            machine_events: broadcast::channel(MACHINE_EVENT_CAPACITY).0,
             models: RwLock::new(std::collections::HashMap::new()),
             shutdown: Arc::new(tokio::sync::Notify::new()),
             reload: Arc::new(tokio::sync::Notify::new()),
@@ -671,10 +662,6 @@ impl AppState {
         Ok(path)
     }
 
-    /// Broadcasts a transient machine event to connected peers.
-    pub fn push(&self, frame: ServerFrame) {
-        let _ = self.machine_events.send(frame);
-    }
 }
 
 fn validate_agent_preferences(preferences: &AgentSelectionPreferences) -> Result<()> {

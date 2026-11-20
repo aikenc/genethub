@@ -3,7 +3,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::Result;
-use genehub_proto::{ErrorCode, ExchangeResponseHead, SyncBatch, SyncEdit, SyncOp, SyncRead};
+use genehub_proto::{
+    BackgroundProcess, ErrorCode, ExchangeResponseHead, SyncBatch, SyncEdit, SyncOp, SyncRead,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Mutex};
@@ -33,9 +35,7 @@ impl Projection {
                 return Ok(view.clone());
             }
         }
-        let objects = read.await?;
-        let version = format!("{:x}", Sha256::digest(serde_json::to_vec(&objects)?));
-        let view = Arc::new(Snapshot { objects, version });
+        let view = Arc::new(Snapshot::new(read.await?)?);
         *current = Some((generation, view.clone()));
         Ok(view)
     }
@@ -47,6 +47,11 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    fn new(objects: Objects) -> Result<Self> {
+        let version = format!("{:x}", Sha256::digest(serde_json::to_vec(&objects)?));
+        Ok(Self { objects, version })
+    }
+
     fn batch(&self, base: Option<&Self>, known: Option<&str>) -> SyncBatch {
         let reset = base.is_none() && known != Some(self.version.as_str());
         let mut ops = Vec::new();
@@ -164,6 +169,25 @@ fn agent_requests(state: &Shared) -> Result<Objects> {
     Ok(objects)
 }
 
+fn process_objects(rows: Vec<BackgroundProcess>) -> Result<Objects> {
+    let mut objects = Objects::new();
+    let mut order = Vec::with_capacity(rows.len());
+    for row in rows {
+        let key = json!([
+            row.workspace_id,
+            row.session_id,
+            row.pid,
+            row.service.as_ref().map(|service| &service.run_id),
+            row.service.as_ref().map(|service| &service.entry_path),
+        ])
+        .to_string();
+        order.push(key.clone());
+        objects.insert(key, serde_json::to_value(row)?);
+    }
+    objects.insert("order".into(), serde_json::to_value(order)?);
+    Ok(objects)
+}
+
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     let body = stream
         .read_body(genehub_proto::MAX_SYNC_MESSAGE_BYTES)
@@ -208,6 +232,21 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             )
             .await
         }
+        "processes" if request.watch && request.known_items.is_none() && !has_query => {
+            let source = &services.state.processes.projection;
+            // While nobody is watching, the OS and external registrations
+            // can change without any daemon event. Resample on first demand.
+            if source.invalidation.receiver_count() == 0 {
+                source.invalidate();
+            }
+            let caller = Principal::of(&services.state, &services.access);
+            handle_projection(stream, services, source, request, || async {
+                let rows = super::service_preview::process_snapshot(&services.state, &caller, None)
+                    .await?;
+                process_objects(rows)
+            })
+            .await
+        }
         "update" if request.known_items.is_none() && !has_query => {
             handle_projection(
                 stream,
@@ -241,13 +280,13 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         "directory" if request.known.is_none() && !has_query => {
             handle_directory(stream, services, request).await
         }
-        "workspace-list" | "session-pages" | "session-list" | "session-changes"
+        "workspace-list" | "session-pages" | "session-list" | "session-changes" | "processes"
             if !request.watch && request.known.is_none() && request.known_items.is_none() =>
         {
             handle_read_view(stream, services, request).await
         }
         "agents" | "agent-requests" | "update" | "directory" | "workspace-list" | "settings"
-        | "session-pages" | "session-list" | "session-changes" => {
+        | "session-pages" | "session-list" | "session-changes" | "processes" => {
             send_error(
                 stream,
                 400,
@@ -258,6 +297,12 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         }
         _ => send_error(stream, 404, ErrorCode::NotFound, "unknown sync scope").await,
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProcessQuery {
+    workspace_id: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -295,6 +340,12 @@ async fn handle_read_view(
 ) -> Result<()> {
     let state = &services.state;
     let query = match (request.scope.as_str(), request.query) {
+        ("processes", None) => Ok(genehub_proto::Request::ProcessList),
+        ("processes", Some(query)) => serde_json::from_value::<ProcessQuery>(query).map(|q| {
+            genehub_proto::Request::ProcessWorkspaceList {
+                workspace_id: q.workspace_id,
+            }
+        }),
         ("workspace-list", None) => Ok(genehub_proto::Request::WorkspaceList),
         ("session-pages", Some(query)) => serde_json::from_value::<PagesQuery>(query).map(|q| {
             genehub_proto::Request::SessionPage {
@@ -327,11 +378,18 @@ async fn handle_read_view(
     };
     let caller = Principal::of(state, &services.access);
     let handled = crate::router::handle(state, services.access.transport, &caller, query).await;
-    let value = match handled.reply {
-        Ok(genehub_proto::Reply::Workspaces(rows)) => serde_json::to_value(rows)?,
-        Ok(genehub_proto::Reply::SessionPages(pages)) => serde_json::to_value(pages)?,
-        Ok(genehub_proto::Reply::Sessions(sessions)) => serde_json::to_value(sessions)?,
-        Ok(genehub_proto::Reply::SessionChanges(changes)) => serde_json::to_value(changes)?,
+    fn result(value: impl serde::Serialize) -> Result<Objects> {
+        Ok(Objects::from([(
+            "result".into(),
+            serde_json::to_value(value)?,
+        )]))
+    }
+    let objects = match handled.reply {
+        Ok(genehub_proto::Reply::Processes(rows)) => process_objects(rows)?,
+        Ok(genehub_proto::Reply::Workspaces(rows)) => result(rows)?,
+        Ok(genehub_proto::Reply::SessionPages(pages)) => result(pages)?,
+        Ok(genehub_proto::Reply::Sessions(sessions)) => result(sessions)?,
+        Ok(genehub_proto::Reply::SessionChanges(changes)) => result(changes)?,
         Ok(_) => anyhow::bail!("view returned an unexpected result"),
         Err(error) => return send_error(stream, 400, error.code, error.message).await,
     };
@@ -344,22 +402,9 @@ async fn handle_read_view(
         )
         .await;
     }
-    let version = format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?));
+    let snapshot = Snapshot::new(objects)?;
     respond(stream).await?;
-    write_batch(
-        stream,
-        &SyncBatch {
-            version,
-            base_version: None,
-            reset: true,
-            complete: true,
-            ops: vec![SyncOp::Put {
-                key: "result".into(),
-                value,
-            }],
-        },
-    )
-    .await?;
+    write_batch(stream, &snapshot.batch(None, None)).await?;
     stream.finish().await
 }
 

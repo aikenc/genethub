@@ -226,32 +226,6 @@ async fn what_an_agent_leaves_running_can_be_found_and_ended() {
     );
 }
 
-/// The count reaches the screen without anybody asking for it.
-///
-/// This is the half that makes a badge possible: a client that had to poll for
-/// this would either poll constantly or show a number that is usually wrong.
-#[tokio::test]
-async fn the_end_of_a_turn_is_said_out_loud() {
-    let (sender, mut listener) = tokio::sync::broadcast::channel(4);
-    let processes = Processes::new();
-    processes.announce_to(sender);
-
-    processes.announce_now().await;
-
-    match listener.try_recv().expect("a frame was pushed") {
-        genehub_proto::ServerFrame::BackgroundProcesses { processes } => {
-            assert!(processes.is_empty())
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-}
-
-/// Saying nothing is better than blocking when nobody is connected.
-#[tokio::test]
-async fn nothing_is_said_before_there_is_anywhere_to_say_it() {
-    Processes::new().announce_now().await;
-}
-
 /// The pid check is the whole of the authorization, so it gets its own test:
 /// a session may not end a process that is not its own, even one that exists.
 #[cfg(unix)]

@@ -7771,7 +7771,7 @@ async fn pump_events(
             // The end of a turn is when "what is still running" starts to mean
             // something. Until then everything the agent started is running
             // because the agent is still working.
-            processes.announce_now().await;
+            processes.projection.invalidate();
         }
     }
     flush_reasoning_blobs(&blob_sender, &mut raw_thinking);

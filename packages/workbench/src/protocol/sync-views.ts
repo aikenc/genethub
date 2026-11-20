@@ -1,5 +1,5 @@
 import type {
-  AgentInfo, AgentUserRequest, CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace,
+  AgentInfo, AgentUserRequest, BackgroundProcess, CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace,
   CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncRead, Request, Reply, Settings, SessionPageResult, WorkspaceInfo, SessionSummary, SessionChangesResult,
 } from "@genehub/proto";
 import { DataPlaneError } from "../dataplane";
@@ -25,6 +25,24 @@ export function agentRequestsFromSync(objects: ReadonlyMap<string, unknown>): Ag
       throw new DataPlaneError("Agent request view has a missing row");
     }
     return request;
+  });
+}
+
+export function processObjectKey(process: BackgroundProcess): string {
+  return JSON.stringify([
+    process.workspaceId ?? null, process.sessionId, process.pid,
+    process.service?.runId ?? null, process.service?.entryPath ?? null,
+  ]);
+}
+
+export function processesFromSync(objects: ReadonlyMap<string, unknown>): BackgroundProcess[] {
+  const order = objects.get("order");
+  if (!Array.isArray(order)) throw new DataPlaneError("invalid process view order");
+  return order.map((key: unknown) => {
+    if (typeof key !== "string") throw new DataPlaneError("invalid process view key");
+    const process = objects.get(key) as BackgroundProcess | undefined;
+    if (!process || processObjectKey(process) !== key) throw new DataPlaneError("process view has a missing row");
+    return process;
   });
 }
 
@@ -98,6 +116,8 @@ export function syncReadForRequest(request: Request): SyncRead | undefined {
     case "agent.list": return { ...read, scope: "agents" };
     case "agent.requests": return { ...read, scope: "agent-requests" };
     case "workspace.list": return { ...read, scope: "workspace-list" };
+    case "process.list": return { ...read, scope: "processes" };
+    case "process.workspaceList": return { ...read, scope: "processes", query: request.payload };
     case "settings.get": return { ...read, scope: "settings" };
     case "session.page": return { ...read, scope: "session-pages", query: request.payload };
     case "session.list": return { ...read, scope: "session-list", query: request.payload };
@@ -109,6 +129,7 @@ export function syncReadForRequest(request: Request): SyncRead | undefined {
 export function readViewReply(scope: string, objects: ReadonlyMap<string, unknown>): Reply {
   if (scope === "agents") return { type: "agents", data: agentsFromSync(objects) };
   if (scope === "agent-requests") return { type: "agentRequests", data: agentRequestsFromSync(objects) };
+  if (scope === "processes") return { type: "processes", data: processesFromSync(objects) };
   if (!objects.has("result")) throw new DataPlaneError("state view result missing");
   const value = objects.get("result");
   switch (scope) {

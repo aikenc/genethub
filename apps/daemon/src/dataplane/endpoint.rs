@@ -460,62 +460,40 @@ const TERMINAL_GAP_NOTICE: &str = "\r\n[终端输出过快，部分输出没有�
 /// Terminals are capped per machine; this only bounds ids whose close was lost.
 const MAX_GAP_TRACKED_TERMINALS: usize = 64;
 
-/// Forwards what the machine volunteers to one full peer.
-///
-/// Machine state and terminal output come from separate broadcasts. A missed
-/// machine frame is a fact the client cannot tell it lacks, so losing one still
-/// ends the endpoint and the reconnect reads everything again. Falling behind
-/// terminal output only costs this peer some bytes: it keeps its connection,
-/// and every terminal it was showing gets a visible gap notice instead.
-async fn forward_fanout(
-    mut machine: broadcast::Receiver<ServerFrame>,
-    mut terminals: Option<broadcast::Receiver<ServerFrame>>,
+/// Forwards terminal bytes and reports gaps to the peer that fell behind.
+async fn forward_terminals(
+    mut terminals: broadcast::Receiver<ServerFrame>,
     events: mpsc::Sender<ServerFrame>,
-    on_terminal_gap: impl Fn(u64),
+    on_gap: impl Fn(u64),
 ) {
-    let mut shown = BTreeSet::new();
+    let mut shown = BTreeSet::<String>::new();
     loop {
-        let frame = tokio::select! {
-            received = machine.recv() => match received {
-                Ok(frame) => frame,
-                Err(_) => return,
-            },
-            received = async { terminals.as_mut().unwrap().recv().await }, if terminals.is_some() => {
-                match received {
-                    Ok(frame) => {
-                        match &frame {
-                            ServerFrame::PtyOutput { pty_id, .. }
-                                if shown.len() < MAX_GAP_TRACKED_TERMINALS =>
-                            {
-                                shown.insert(pty_id.clone());
-                            }
-                            ServerFrame::PtyClosed { pty_id, .. } => {
-                                shown.remove(pty_id);
-                            }
-                            _ => {}
-                        }
-                        frame
-                    }
-                    Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        on_terminal_gap(missed);
-                        for pty_id in &shown {
-                            let notice = ServerFrame::PtyOutput {
-                                pty_id: pty_id.clone(),
-                                data: TERMINAL_GAP_NOTICE.to_owned(),
-                            };
-                            if events.send(notice).await.is_err() {
-                                return;
-                            }
-                        }
-                        continue;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        terminals = None;
-                        continue;
+        let frame = match terminals.recv().await {
+            Ok(frame) => frame,
+            Err(broadcast::error::RecvError::Closed) => return,
+            Err(broadcast::error::RecvError::Lagged(missed)) => {
+                on_gap(missed);
+                for pty_id in &shown {
+                    let notice = ServerFrame::PtyOutput {
+                        pty_id: pty_id.clone(),
+                        data: TERMINAL_GAP_NOTICE.to_owned(),
+                    };
+                    if events.send(notice).await.is_err() {
+                        return;
                     }
                 }
+                continue;
             }
         };
+        match &frame {
+            ServerFrame::PtyOutput { pty_id, .. } if shown.len() < MAX_GAP_TRACKED_TERMINALS => {
+                shown.insert(pty_id.clone());
+            }
+            ServerFrame::PtyClosed { pty_id, .. } => {
+                shown.remove(pty_id);
+            }
+            _ => {}
+        }
         if events.send(frame).await.is_err() {
             return;
         }
@@ -625,21 +603,24 @@ pub(crate) async fn serve_streams(
         "online",
         Some(carrier_kind.as_str()),
     );
-    let fanout_task = watcher.is_full().then(|| {
-        let machine = state.machine_events.subscribe();
-        let terminals = state.fanout.get().map(|fanout| fanout.subscribe());
-        let events = services.event_sender.clone();
-        let diagnostics = state.diagnostics.clone();
-        let carrier = carrier_kind.as_str();
-        tokio::spawn(forward_fanout(machine, terminals, events, move |missed| {
-            diagnostics.record("dataplane", "terminal.fanout", "lagged", Some(carrier));
-            tracing::warn!(
-                missed,
-                carrier,
-                "a peer fell behind terminal output; it keeps its connection and sees a gap notice"
-            );
-        }))
-    });
+    let fanout_task = state
+        .fanout
+        .get()
+        .filter(|_| watcher.is_full())
+        .map(|fanout| {
+            let terminals = fanout.subscribe();
+            let events = services.event_sender.clone();
+            let diagnostics = state.diagnostics.clone();
+            let carrier = carrier_kind.as_str();
+            tokio::spawn(forward_terminals(terminals, events, move |missed| {
+                diagnostics.record("dataplane", "terminal.fanout", "lagged", Some(carrier));
+                tracing::warn!(
+                    missed,
+                    carrier,
+                    "a peer fell behind terminal output; it keeps its connection and sees a gap notice"
+                );
+            }))
+        });
 
     if let Some(device_id) = &access.device_id {
         state.devices.mark_connected(device_id);
@@ -1678,19 +1659,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_peer_behind_terminal_output_keeps_its_connection_and_sees_a_gap() {
-        let (machine_tx, machine_rx) = broadcast::channel(8);
         let (terminal_tx, terminal_rx) = broadcast::channel(4);
         let (events_tx, mut events_rx) = mpsc::channel(1);
         let missed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let counted = missed.clone();
-        let forwarder = tokio::spawn(forward_fanout(
-            machine_rx,
-            Some(terminal_rx),
-            events_tx,
-            move |count| {
-                counted.fetch_add(count, std::sync::atomic::Ordering::SeqCst);
-            },
-        ));
+        let forwarder = tokio::spawn(forward_terminals(terminal_rx, events_tx, move |count| {
+            counted.fetch_add(count, std::sync::atomic::Ordering::SeqCst);
+        }));
 
         terminal_tx.send(terminal("pty_a", "first")).unwrap();
         settle().await;
@@ -1724,14 +1699,6 @@ mod tests {
         assert!(received.iter().all(|(pty_id, _)| pty_id == "pty_a"));
         assert_eq!(missed.load(std::sync::atomic::Ordering::SeqCst), 6);
 
-        // Still forwarding: machine state and later output keep arriving.
-        machine_tx
-            .send(ServerFrame::BackgroundProcesses { processes: Vec::new() })
-            .unwrap();
-        assert!(matches!(
-            events_rx.recv().await.unwrap(),
-            ServerFrame::BackgroundProcesses { .. }
-        ));
         terminal_tx.send(terminal("pty_a", "after")).unwrap();
         assert_eq!(terminal_text(events_rx.recv().await.unwrap()).1, "after");
         assert!(!forwarder.is_finished());
@@ -1740,15 +1707,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_closed_terminal_gets_no_gap_notice() {
-        let (_machine_tx, machine_rx) = broadcast::channel(8);
         let (terminal_tx, terminal_rx) = broadcast::channel(2);
         let (events_tx, mut events_rx) = mpsc::channel(1);
-        let forwarder = tokio::spawn(forward_fanout(
-            machine_rx,
-            Some(terminal_rx),
-            events_tx,
-            |_| {},
-        ));
+        let forwarder = tokio::spawn(forward_terminals(terminal_rx, events_tx, |_| {}));
         terminal_tx.send(terminal("pty_gone", "bye")).unwrap();
         terminal_tx
             .send(ServerFrame::PtyClosed {
@@ -1786,50 +1747,5 @@ mod tests {
             ]
         );
         forwarder.abort();
-    }
-
-    #[tokio::test]
-    async fn a_peer_behind_machine_state_still_ends_for_a_full_reread() {
-        let (machine_tx, machine_rx) = broadcast::channel(2);
-        let (events_tx, mut events_rx) = mpsc::channel(1);
-        let forwarder = tokio::spawn(forward_fanout(machine_rx, None, events_tx, |_| {}));
-        let update = || ServerFrame::BackgroundProcesses { processes: Vec::new() };
-        machine_tx.send(update()).unwrap();
-        settle().await;
-        machine_tx.send(update()).unwrap();
-        settle().await;
-        for _ in 0..5 {
-            machine_tx.send(update()).unwrap();
-        }
-        while events_rx.recv().await.is_some() {}
-        tokio::time::timeout(std::time::Duration::from_secs(5), forwarder)
-            .await
-            .expect("a lost machine frame must end the forwarder")
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn terminal_output_cannot_evict_machine_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let (state, _pty_rx) = crate::AppState::build(crate::config::Paths::new(dir.path()))
-            .await
-            .unwrap();
-        let (terminal_tx, mut terminal_rx) = broadcast::channel(2);
-        let _ = state.fanout.set(terminal_tx.clone());
-        let mut machine = state.machine_events.subscribe();
-        state.push(ServerFrame::BackgroundProcesses { processes: Vec::new() });
-        for index in 0..8 {
-            terminal_tx
-                .send(terminal("pty_a", &index.to_string()))
-                .unwrap();
-        }
-        assert!(matches!(machine.try_recv(), Ok(ServerFrame::BackgroundProcesses { .. })));
-        assert!(matches!(
-            terminal_rx.try_recv(),
-            Err(broadcast::error::TryRecvError::Lagged(_))
-        ));
-        while let Ok(frame) = terminal_rx.try_recv() {
-            assert!(matches!(frame, ServerFrame::PtyOutput { .. }));
-        }
     }
 }

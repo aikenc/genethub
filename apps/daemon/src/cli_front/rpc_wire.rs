@@ -734,6 +734,7 @@ async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, 
         Request::AgentList => Some(("agents", None)),
         Request::WorkspaceList => Some(("workspace-list", None)),
         Request::SettingsGet => Some(("settings", None)),
+        Request::ProcessList => Some(("processes", None)),
         Request::SessionPage {
             requests,
             include_archived,
@@ -824,13 +825,29 @@ fn decode_sync_view(scope: &str, body: &[u8]) -> anyhow::Result<Reply> {
         "invalid snapshot length"
     );
     let batch: SyncBatch = serde_json::from_slice(payload)?;
-    anyhow::ensure!(batch.reset && batch.complete, "incomplete agent snapshot");
+    anyhow::ensure!(batch.reset && batch.complete, "incomplete sync snapshot");
     let mut objects = std::collections::HashMap::new();
     for op in batch.ops {
         let SyncOp::Put { key, value } = op else {
-            anyhow::bail!("unexpected removal in agent snapshot");
+            anyhow::bail!("unexpected operation in sync snapshot");
         };
         objects.insert(key, value);
+    }
+    if scope == "processes" {
+        let order = objects
+            .remove("order")
+            .ok_or_else(|| anyhow::anyhow!("missing process order"))?;
+        let order: Vec<String> = serde_json::from_value(order)?;
+        let rows = order
+            .into_iter()
+            .map(|key| {
+                let value = objects
+                    .remove(&key)
+                    .ok_or_else(|| anyhow::anyhow!("missing process row"))?;
+                Ok(serde_json::from_value(value)?)
+            })
+            .collect::<anyhow::Result<_>>()?;
+        return Ok(Reply::Processes(rows));
     }
     if scope != "agents" {
         let result = objects

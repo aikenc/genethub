@@ -85,42 +85,12 @@ pub struct Processes {
     /// they leave. Full preview discovery is distinct from a restricted view.
     pub(crate) snapshot_reads:
         crate::blocking::InFlightReads<(Option<String>, bool), Vec<BackgroundProcess>>,
-    /// Set once the transport exists, which is after this does.
-    announce: std::sync::OnceLock<tokio::sync::broadcast::Sender<genehub_proto::ServerFrame>>,
+    pub(crate) projection: crate::dataplane::sync::Projection,
 }
 
 impl Processes {
     pub fn new() -> Arc<Self> {
         Arc::new(Processes::default())
-    }
-
-    /// Where to say what is running.
-    pub fn announce_to(&self, fanout: tokio::sync::broadcast::Sender<genehub_proto::ServerFrame>) {
-        let _ = self.announce.set(fanout);
-    }
-
-    /// Tells every connected client what is still running.
-    ///
-    /// Said at the end of a turn, because that is when the answer changes
-    /// meaning: while the agent is working, everything it started is supposed
-    /// to be running, and only afterwards is anything still going a thing
-    /// somebody might want to know about.
-    pub async fn announce_now(&self) {
-        let Some(fanout) = self.announce.get() else {
-            return;
-        };
-        let processes = self.list().await;
-        if !processes.is_empty() {
-            // At info, because this is the whole question the feature exists to
-            // answer, and after release the log is where we find out whether
-            // agents leave things running rarely or constantly.
-            tracing::info!(
-                count = processes.len(),
-                oldest_seconds = processes.first().map(|first| first.running_for_seconds),
-                "a turn ended with processes still running"
-            );
-        }
-        let _ = fanout.send(genehub_proto::ServerFrame::BackgroundProcesses { processes });
     }
 
     /// Records that this session's agent is running as `pid`.
@@ -147,7 +117,9 @@ impl Processes {
     /// has detached on its own, and either way is no longer anybody's to
     /// report.
     pub async fn forget(&self, session_id: &str) {
-        self.agents.write().await.remove(session_id);
+        if self.agents.write().await.remove(session_id).is_some() {
+            self.projection.invalidate();
+        }
     }
 
     pub(crate) async fn prepare_cleanup(&self, session_id: &str) -> CleanupReceipt {
@@ -268,6 +240,7 @@ impl Processes {
                 .running_for_seconds
                 .cmp(&left.running_for_seconds)
                 .then(left.pid.cmp(&right.pid))
+                .then(left.session_id.cmp(&right.session_id))
         });
         found
     }
@@ -310,7 +283,9 @@ impl Processes {
             .filter(|p| ids.contains(&p.pid))
             .cloned()
             .collect();
-        if terminate_snapshot(&owned).await {
+        let stopped = terminate_snapshot(&owned).await;
+        self.projection.invalidate();
+        if stopped {
             Stopped::Yes
         } else {
             Stopped::Unknown
@@ -331,6 +306,7 @@ impl Processes {
         // Agent's group must not take the Agent down before its own abort
         // protocol runs.
         terminate_snapshot(&owned).await;
+        self.projection.invalidate();
         let after = census()
             .await
             .ok_or_else(|| anyhow::anyhow!("process cleanup could not be verified"))?;
@@ -425,7 +401,9 @@ impl Processes {
         };
         let claimed = claimed_by(&census, agent, agent.watched_at.elapsed().as_secs());
         let owned: Vec<Row> = claimed.into_iter().cloned().collect();
-        if terminate_snapshot(&owned).await {
+        let stopped = terminate_snapshot(&owned).await;
+        self.projection.invalidate();
+        if stopped {
             owned.len()
         } else {
             0

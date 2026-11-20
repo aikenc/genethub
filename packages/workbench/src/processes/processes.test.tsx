@@ -92,6 +92,7 @@ describe("the background process panel", () => {
       // The session travels with the pid: the daemon refuses a pid that is not
       // that session's, and it can only check that if it is told both.
       expect((kill as { payload: unknown }).payload).toEqual({ sessionId: "s_one", pid: 4242 });
+      expect(calls.map(call => call.type)).toEqual(["process.list", "process.kill"]);
     });
   });
 
@@ -110,12 +111,18 @@ describe("the background process panel", () => {
     });
   });
 
-  it("says nothing is left rather than showing an empty box", async () => {
-    const { client } = stubDaemon({ "process.list": () => ({ type: "processes", data: [] }) });
+  it("does one fresh inventory read when the user clicks refresh", async () => {
+    let rows: BackgroundProcess[] = [];
+    const { client, calls } = stubDaemon({ "process.list": () => ({ type: "processes", data: rows }) });
     useWorkbench.setState({ client });
 
     render(<ProcessesPanel />);
     expect(await screen.findByText("暂无可显示的运行；程序启动后可刷新。")).toBeInTheDocument();
+    expect(calls).toEqual([{ type: "process.list" }]);
+    rows = [server];
+    await userEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(await screen.findByText(server.command)).toBeInTheDocument();
+    expect(calls.map(call => call.type)).toEqual(["process.list", "process.list"]);
   });
 });
 

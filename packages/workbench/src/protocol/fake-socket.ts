@@ -24,6 +24,7 @@ import {
 } from "../dataplane";
 import { WEB_PROTOCOL_VERSION } from "./codec";
 import type { WebSocketLike } from "./client";
+import { processObjectKey } from "./sync-views";
 
 interface Sent {
   id: string;
@@ -139,6 +140,9 @@ export class FakeSocket implements WebSocketLike {
       const ops = payload.type === "agents" ? [
         { op: "put", key: "order", value: payload.data.map(agent => agent.id) },
         ...payload.data.map(agent => ({ op: "put", key: `agent/${agent.id}`, value: agent })),
+      ] : payload.type === "processes" ? [
+        { op: "put", key: "order", value: payload.data.map(processObjectKey) },
+        ...payload.data.map(process => ({ op: "put", key: processObjectKey(process), value: process })),
       ] : "data" in payload ? [{ op: "put", key: "result", value: payload.data }] : [];
       const batch = new TextEncoder().encode(JSON.stringify({ reset: true, complete: true, version: "test", ops }));
       const packet = new Uint8Array(4 + batch.byteLength);
@@ -297,7 +301,9 @@ export class FakeSocket implements WebSocketLike {
       const request = JSON.parse(new TextDecoder().decode(body)) as SyncRead;
       const types: Record<string, string> = { agents: "agent.list", "workspace-list": "workspace.list", settings: "settings.get", "session-pages": "session.page", "session-list": "session.list", "session-changes": "session.changes" };
       this.sent.push({
-        id, type: request.watch ? method : types[request.scope] ?? method,
+        id, type: request.watch ? method : request.scope === "processes"
+          ? request.query ? "process.workspaceList" : "process.list"
+          : types[request.scope] ?? method,
         payload: request.query && typeof request.query === "object" ? request.query as Record<string, unknown> : { ...request },
       });
       this.streams.set(id, stream);

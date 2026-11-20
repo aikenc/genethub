@@ -1018,8 +1018,8 @@ return create<WorkbenchState>((set, get) => ({
       if (get().client === client) set({ settings });
     }));
     attachedListeners.push(client.onUpdateDownload((download) => { if (get().client === client) set({ download }); }));
-    attachedListeners.push(client.onBackgroundProcesses(() => {
-      if (get().client === client) void get().refreshBackgroundProcesses();
+    attachedListeners.push(client.onBackgroundProcesses(processes => {
+      if (get().client === client) set({ backgroundProcesses: processes });
     }));
     attachedListeners.push(client.onAgents((agents) => {
       if (get().client !== client) return;
@@ -2994,22 +2994,19 @@ return create<WorkbenchState>((set, get) => ({
 
   async refreshBackgroundProcesses() {
     const client = require_(get().client);
-    const reply = await client
-      .call(get().activeWorkspaceId && client.identity?.features?.includes("process.services.v1")
-        ? { type: "process.workspaceList", payload: {workspaceId: get().activeWorkspaceId!} }
-        : { type: "process.list" })
-      .catch(unattended(client, get, set));
-    if (reply?.type === "processes") set({ backgroundProcesses: reply.data });
+    const previous = get().backgroundProcesses;
+    const reply = await client.call({ type: "process.list" });
+    if (reply?.type === "processes" && get().client === client && get().backgroundProcesses === previous) {
+      set({ backgroundProcesses: reply.data });
+    }
   },
 
   async killBackgroundProcess(sessionId, pid) {
     await require_(get().client).call({ type: "process.kill", payload: { sessionId, pid } });
-    await get().refreshBackgroundProcesses();
   },
 
   async killBackgroundProcesses(sessionId) {
     await require_(get().client).call({ type: "process.killAll", payload: { sessionId } });
-    await get().refreshBackgroundProcesses();
   },
 
   async revokeDevice(deviceId) {
