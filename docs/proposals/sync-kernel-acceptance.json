@@ -1,0 +1,26 @@
+{
+  "schema": "genehub.sync-kernel-acceptance.v1",
+  "requirements": [
+    {"id":"P0-retirement","reference":"v9 §8–9 / 落地 §8–9","description":"旧线协议、迁移后的读取与能力开关不能回流，输出实际机制盘点","check":"static"},
+    {"id":"P0-baseline","reference":"落地 §3.2、§4.4、§6.3","description":"固定改造前同负载基线、分阶段可比的预算和复杂度口径","check":"unwired"},
+    {"id":"P1-state-contract","reference":"v9 §4.1、§6、§11","description":"有界快照、发布边界、实体删除、外部写入、源重启及缓存恢复","check":"cases","cases":["specialty.contracts.daemon-baseline","specialty.daemon.cached-catalog.background-reconciliation","specialty.page-experience.catalog-cache.browser-restart","specialty.connectivity.retired-directory-page-recovery"]},
+    {"id":"P1-wasm-comparison","reference":"v9 §6、§10 / 落地 §4.4","description":"真实 Wasm 对比恢复方案的磁盘、计算、传输和延迟，并记录选择依据","check":"unwired"},
+    {"id":"P2-directory-live","reference":"v9 §4.1、§10 / 落地 §4.1","description":"目录变更复用通用字段补丁和发布版本，同一来源避免重复读取","check":"unwired"},
+    {"id":"P2-directory-views","reference":"落地 §4.1、§4.4","description":"首批历史优先、预览批量补齐、现有订阅保持活跃、来源失败退避","check":"cases","cases":["specialty.connectivity.directory-confirmation-before-history","specialty.connectivity.background-refresh-keeps-live-subscriptions","specialty.connectivity.unreachable-source-backoff"]},
+    {"id":"P2-cli-team","reference":"v9 §4.4、§11","description":"CLI 分页、增量游标、生产者状态和现有团队跨机回执继续按合同工作","check":"cases","cases":["specialty.cli.usability.paged-history-summary","specialty.daemon.fs-change-discovery.scale-steady-state","specialty.daemon.team-remote-dispatch","specialty.daemon.timer-hooks.shared-project-execution"]},
+    {"id":"P3-multisource","reference":"v9 §5.1、§10–11 / 落地 §4.2","description":"双前端、授权独立、15 来源两万会话、连接预算及 200 会话压力用例","check":"cases","cases":["specialty.page-experience.beta-shaped-sync","specialty.page-experience.beta-shaped-directory-fleet","specialty.team-summary.ten-machines-two-hundred-members","specialty.page-experience.team-summary.390"]},
+    {"id":"P3-demand","reference":"v9 §5.3、§11 / 落地 §4.4","description":"需求释放、唤醒核对和共享观察者无重复建链","check":"cases","cases":["specialty.page-experience.session-consumer-lifecycle","specialty.connectivity.directory-subscription-outlives-idle-lease","specialty.connectivity.background-refresh-keeps-live-subscriptions"]},
+    {"id":"P3-cost","reference":"v9 §9、§11 / 落地 §4.4","description":"同负载测量冷暖两端 CPU、内存、磁盘、双向网络、建链和尾延迟","check":"unwired"},
+    {"id":"P4-low-frequency","reference":"v9 §8、§10 / 落地 §4.3","description":"配置、设备、Agent、进程、更新、Space、hook 与权限走新状态协议","check":"cases","cases":["specialty.agent.provider-configuration.browser","specialty.contracts.cloud-capability-settings-bridge","specialty.wasm.speech.capabilities-do-not-hang","specialty.agent-space.composition-boundary","specialty.process-inventory.concurrent-live-descendants","specialty.daemon.timer-hooks.reads-the-directory-fresh","specialty.release.live-update-full-chain","specialty.page-experience.preview-sharing","specialty.connectivity.hosted-wake","specialty.cli.usability.discovery-contracts"]},
+    {"id":"P4-action-contract","reference":"v9 §4.2、§8 / 落地 §9","description":"定义各持久动作条件版本及幂等覆盖，验证并发冲突、丢回执与写后读","check":"unwired"},
+    {"id":"P5-files","reference":"v9 §7、§10–11 / 落地 §4.3","description":"文件树、Git、外部编辑、Unicode 和独立内容下载","check":"cases","cases":["journey.workspace.browse-and-edit","journey.session.git-commit","specialty.filesystem.unicode-roundtrip","specialty.connectivity.file-download"]},
+    {"id":"P5-streams","reference":"v9 §4.3、§10–11","description":"轮次、断线检查点、PTY 慢消费者与其他流隔离","check":"cases","cases":["specialty.agent.history-window-thousand-rounds","journey.session.drop-mid-turn-survives","journey.session.gap-older-than-window","specialty.multichannel.pty-flood-observer-isolation","specialty.multichannel.pty-retains-session","specialty.page-experience.preview-annotation"]},
+    {"id":"R1-abi","reference":"v9 §7、§10、§12 / 落地 §3.2","description":"原生 Host 与 Guest 的 ABI 边界、旧版组件隔离和版本互斥","check":"cases","cases":["specialty.release.live-update-rejects-foreign-abi","specialty.release.app-upgrade-fences-foreign-abi-component","specialty.release.high-water-survives-restart"]},
+    {"id":"R1-paired-rollback","reference":"v9 §10–12 / 落地 §3.2","description":"真实 Host 与 Guest 成对更新/回退，两套匹配组合及相互不匹配拒绝","check":"unwired"},
+    {"id":"R2-decision","reference":"v9 §5.2、§7、§10 / 落地 §4.2","description":"实测决定是否产品化同机实例；触发时验收同逻辑身份故障接管及无重复动作","check":"unwired"},
+    {"id":"E1-team-baseline","reference":"落地 §5.4、§6","description":"未改模板的真实团队至少 24 小时、派单及回传指标和质量卡","check":"unwired"},
+    {"id":"E0-boundary","reference":"落地 §2、§5–7","description":"dev-3 观察与边界校验、红线/警告与独立巡查回执","check":"unwired"},
+    {"id":"E0-physical","reference":"落地 §2、§3.2 / v9 §11–12","description":"同制品真机接入、重连及跨机 shell/file download，绑定目标身份及回执","check":"unwired"},
+    {"id":"Delivery-dev3","reference":"落地 §2–4 / dev-experience 合同","description":"同一双仓提交和制品正在运行，共享入口 liveness 通过，已有完整交付回执","check":"delivery"}
+  ]
+}

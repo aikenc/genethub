@@ -69,7 +69,7 @@ jobs:
         run: node --test scripts/ci-classify.test.mjs scripts/ci-native-fingerprint.test.mjs scripts/ci-wit-digest.test.mjs scripts/product-version.test.mjs scripts/app-release-identity.test.mjs scripts/channel.test.mjs packages/workbench/build-stamp.test.mjs
       - name: Retired sync protocol must stay retired
         run: |
-          node --test scripts/ci-sync-contract.test.mjs
+          node --test scripts/ci-sync-contract.test.mjs scripts/sync-kernel-completion.test.mjs
           node scripts/ci-sync-contract.mjs
       - id: filter
         shell: bash
