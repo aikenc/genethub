@@ -9,9 +9,8 @@
 //!
 //! * **The directory is the registry** (`file`): nothing is registered, and
 //!   the daemon keeps no authoritative state. A tick reuses what
-//!   `<project>/.genethub/hooks/` said until a stamp there changes, looking
-//!   again every few seconds; every run reads its file again just before it
-//!   starts.
+//!   `<project>/.genethub/hooks/` said until a filesystem notification or
+//!   a reconciliation; every run reads its file again just before it starts.
 //! * **A hook cannot hurt the daemon or a Session**: it runs as its own
 //!   process group, ended on timeout, never twice at once, and at most
 //!   [`MAX_CONCURRENT`] at a time. A failure is recorded and shown by
@@ -89,34 +88,13 @@ const SETTLE: Duration = Duration::from_secs(2);
 const STDERR_TAIL: usize = 2048;
 /// How often the set of projects is re-read.
 const ROSTER_EVERY: Duration = Duration::from_secs(5);
-/// How often a project's hooks directory is looked at: a stat of 450
-/// directories every second is most of a tick, and a hook written by a
-/// deployment still has to start within a few seconds.
-const HOOKS_CADENCE: crate::fs_stamp::Cadence = crate::fs_stamp::Cadence {
-    hot: Duration::from_secs(1),
-    cold: Duration::from_secs(5),
-    hot_for: Duration::from_secs(10),
-};
+/// Periodic reconciliation covers an event lost by the underlying filesystem.
+const HOOK_RECONCILIATION: Duration = Duration::from_secs(120);
 
-/// What one project's hooks directory said when it was last looked at.
 struct Registered {
-    directory: Option<crate::fs_stamp::Stamp>,
-    files: Vec<(PathBuf, Option<crate::fs_stamp::Stamp>)>,
+    observer: Option<crate::fs_observe::FileObservation>,
+    reconcile_at: std::time::Instant,
     entries: Vec<file::Entry>,
-    watch: crate::fs_stamp::Watch,
-}
-
-impl Registered {
-    /// Whether anything the last snapshot depended on looks different.
-    fn stale(&self, directory: Option<&crate::fs_stamp::Stamp>) -> bool {
-        use crate::fs_stamp::{settled, Stamp};
-        directory != self.directory.as_ref()
-            || !settled(self.directory.as_ref())
-            || self
-                .files
-                .iter()
-                .any(|(path, stamp)| !settled(stamp.as_ref()) || Stamp::read_link(path) != *stamp)
-    }
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -222,8 +200,9 @@ impl Hooks {
         project_root: &Path,
         python: Option<&Path>,
         state: Weak<crate::state::AppState>,
+        notifications: bool,
     ) {
-        let Some(entries) = self.registered_hooks(workspace_id, project_root) else {
+        let Some(entries) = self.registered_hooks(workspace_id, project_root, notifications) else {
             return;
         };
         let now = Instant::now();
@@ -280,62 +259,66 @@ impl Hooks {
         }
     }
 
-    /// The hooks one project's files declare, looked at again only when due.
-    /// `None` when the project has none.
+    /// The hooks a project declares, held until its source changes.
     fn registered_hooks(
         &self,
         workspace_id: &str,
         project_root: &Path,
+        notifications: bool,
     ) -> Option<Vec<file::Entry>> {
         let now = std::time::Instant::now();
         let key = (workspace_id.to_string(), project_root.to_path_buf());
-        let mut registered = self.registered.lock().expect("never poisoned");
         let directory = hooks_dir(project_root);
-        let known = registered.get(&key);
-        if known.is_some_and(|known| !known.watch.due(now)) {
-            let entries = &known?.entries;
-            return (!entries.is_empty()).then(|| entries.clone());
-        }
-        let stamp = crate::fs_stamp::Stamp::read(&directory);
-        let changed = known.is_none_or(|known| known.stale(stamp.as_ref()));
-        let cadence = HOOKS_CADENCE;
-        if changed {
-            let (entries, files) = match stamp {
-                Some(stamp) if stamp.is_dir() => file::snapshot_stamped(&directory),
-                _ => (Vec::new(), Vec::new()),
-            };
-            let present: HashSet<String> = entries.iter().map(|e| e.id().to_string()).collect();
-            let watch = match registered.remove(&key) {
-                Some(mut known) => {
-                    known.watch.looked(stamp.as_ref(), true, now, cadence);
-                    known.watch
+        let mut registered = self.registered.lock().expect("never poisoned");
+        let mut changed = false;
+        let known = registered.entry(key).or_insert_with(|| {
+            changed = true;
+            Registered {
+                observer: None,
+                reconcile_at: now,
+                entries: Vec::new(),
+            }
+        });
+        if let Some(observer) = known.observer.as_mut().filter(|_| notifications) {
+            match observer.take() {
+                Ok(dirty) => changed |= dirty,
+                Err(error) => {
+                    tracing::warn!(%error, "renewing hook registration observation failed");
+                    known.observer = None;
+                    changed = true;
                 }
-                None => crate::fs_stamp::Watch::first(&directory, stamp.as_ref(), now, cadence),
-            };
-            registered.insert(
-                key.clone(),
-                Registered {
-                    directory: stamp,
-                    files,
-                    entries,
-                    watch,
-                },
-            );
-            drop(registered);
-            self.forget_project(workspace_id, project_root, &present);
-            registered = self.registered.lock().expect("never poisoned");
-        } else if let Some(known) = registered.get_mut(&key) {
-            known.watch.looked(stamp.as_ref(), false, now, cadence);
+            }
         }
-        let entries = &registered.get(&key)?.entries;
-        (!entries.is_empty()).then(|| entries.clone())
+        if changed || known.reconcile_at <= now {
+            if known.observer.is_none() {
+                known.observer = match crate::fs_observe::FileObservation::open(&directory, false) {
+                    Ok(observer) => Some(observer),
+                    Err(error) => {
+                        tracing::warn!(%error, "observing hook registration failed");
+                        None
+                    }
+                };
+            }
+            known.entries = file::snapshot(&directory);
+            known.reconcile_at = now + HOOK_RECONCILIATION;
+            let entries = known.entries.clone();
+            drop(registered);
+            let present = entries.iter().map(|entry| entry.id().to_owned()).collect();
+            self.forget_project(workspace_id, project_root, &present);
+            return (!entries.is_empty()).then_some(entries);
+        }
+        (!known.entries.is_empty()).then(|| known.entries.clone())
     }
 
-    fn forget_registrations_except(&self, workspace_ids: &HashSet<String>) {
+    fn retain_registrations(&self, roster: &[(String, PathBuf)]) {
+        let keys: HashSet<_> = roster
+            .iter()
+            .map(|(id, root)| (id.as_str(), root.as_path()))
+            .collect();
         self.registered
             .lock()
             .expect("never poisoned")
-            .retain(|(workspace, _), _| workspace_ids.contains(workspace));
+            .retain(|(id, root), _| keys.contains(&(id.as_str(), root.as_path())));
     }
 
     /// Drops run records for hooks of this project that no longer have a file.
@@ -429,7 +412,7 @@ impl Hooks {
                 _ => {
                     return Err(std::io::Error::other(
                         "invalid hook execution timestamps; inspect the lock file",
-                    ))
+                    ));
                 }
             };
             let now = now_ms();
@@ -630,7 +613,7 @@ impl Hooks {
                 return Outcome::failed(format!(
                     "could not start `{program}` in {}: {error}",
                     cwd.display()
-                ))
+                ));
             }
         };
         if let Some(mut sink) = child.stdin() {
@@ -924,29 +907,30 @@ pub async fn run_timer(state: Shared) {
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut roster: Vec<(String, PathBuf)> = Vec::new();
     let mut refreshed: Option<Instant> = None;
+    let mut generation = crate::fs_observe::shallow_generation();
     loop {
         ticks.tick().await;
         if refreshed.is_none_or(|at| at.elapsed() >= ROSTER_EVERY) {
-            roster = state
-                .workspaces
-                .list()
-                .await
-                .into_iter()
-                .filter(|workspace| workspace.terminated_at_ms.is_none())
-                .map(|workspace| (workspace.id, PathBuf::from(workspace.root)))
-                .collect();
+            roster = state.workspaces.hook_roster().await;
             refreshed = Some(Instant::now());
             let ids: HashSet<String> = roster.iter().map(|(id, _)| id.clone()).collect();
             state.hooks.forget_projects_except(&ids);
-            state.hooks.forget_registrations_except(&ids);
+            state.hooks.retain_registrations(&roster);
         }
+        let current = crate::fs_observe::shallow_generation();
+        let notifications = current != generation;
+        generation = current;
         let python = state.registry.python();
         let mut budget = crate::blocking::WorkBudget::new();
         for (id, root) in &roster {
             budget.checkpoint().await;
-            state
-                .hooks
-                .tick_project(id, root, python.as_deref(), Arc::downgrade(&state));
+            state.hooks.tick_project(
+                id,
+                root,
+                python.as_deref(),
+                Arc::downgrade(&state),
+                notifications,
+            );
         }
     }
 }
@@ -960,7 +944,7 @@ mod tests {
     fn come_due(hooks: &Hooks) {
         let now = std::time::Instant::now();
         for known in hooks.registered.lock().unwrap().values_mut() {
-            known.watch.hurry(now);
+            known.reconcile_at = now;
         }
     }
 
@@ -972,30 +956,26 @@ mod tests {
     }
 
     #[test]
-    fn a_tick_reuses_the_registry_until_it_is_due_and_then_sees_edits() {
+    fn the_hook_registry_reconciles_when_due() {
         let root = tempfile::tempdir().unwrap();
         let hooks = Hooks::new(None);
-        assert!(hooks.registered_hooks("w", root.path()).is_none());
+        assert!(hooks.registered_hooks("w", root.path(), true).is_none());
 
         let directory = hooks_dir(root.path());
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("team.genet.json"), HOOK).unwrap();
-        assert!(
-            hooks.registered_hooks("w", root.path()).is_none(),
-            "a project without hooks is not looked at again on every tick"
-        );
         come_due(&hooks);
-        let entries = hooks.registered_hooks("w", root.path()).unwrap();
+        let entries = hooks.registered_hooks("w", root.path(), true).unwrap();
         assert_eq!(enabled(&entries), vec![true]);
 
         let disabled = HOOK.replace("\"exec\"", "\"enabled\":false,\"exec\"");
         std::fs::write(directory.join("team.genet.json"), disabled).unwrap();
         come_due(&hooks);
-        let entries = hooks.registered_hooks("w", root.path()).unwrap();
+        let entries = hooks.registered_hooks("w", root.path(), true).unwrap();
         assert_eq!(enabled(&entries), vec![false], "an in-place edit is seen");
 
         std::fs::remove_file(directory.join("team.genet.json")).unwrap();
         come_due(&hooks);
-        assert!(hooks.registered_hooks("w", root.path()).is_none());
+        assert!(hooks.registered_hooks("w", root.path(), true).is_none());
     }
 }

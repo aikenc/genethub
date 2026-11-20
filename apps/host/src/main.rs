@@ -14,6 +14,7 @@ mod derived;
 mod error;
 mod file_lock;
 mod fs_perms;
+mod fs_watch;
 mod guest_paths;
 mod http_hooks;
 mod image_cache;

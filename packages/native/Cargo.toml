@@ -11,5 +11,8 @@ path = "src/lib.rs"
 [dependencies]
 anyhow.workspace = true
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+notify = "8.2"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

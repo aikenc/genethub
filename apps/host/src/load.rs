@@ -407,6 +407,9 @@ fn build_instance(
     )
     .anyhow()
     .context("fs-perms linker")?;
+    crate::bindings::genehub::host::fs_watch::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+        .anyhow()
+        .context("fs-watch linker")?;
     crate::bindings::genehub::host::pty::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
         .anyhow()
         .context("pty linker")?;

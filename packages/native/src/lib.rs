@@ -15,6 +15,9 @@
 pub mod isolation;
 
 #[cfg(not(target_family = "wasm"))]
+pub mod fs_watch;
+
+#[cfg(not(target_family = "wasm"))]
 pub mod locate;
 
 #[cfg(all(unix, not(target_family = "wasm")))]

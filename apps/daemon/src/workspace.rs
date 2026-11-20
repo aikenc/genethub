@@ -402,7 +402,14 @@ impl Workspaces {
             discovered.last = clean.then_some((discovery.roots, discovery.problems));
         }
         *self.discovery.lock().expect("never poisoned") = discovered;
-        let projects = self.list().await;
+        let projects: Vec<_> = self
+            .entries
+            .read()
+            .await
+            .values()
+            .filter(|entry| !entry.removed)
+            .map(describe)
+            .collect();
         let mut directories = HashSet::new();
         let now = std::time::Instant::now();
         for project in &projects {
@@ -726,6 +733,24 @@ impl Workspaces {
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    /// The timer only needs identity and whether the project may run.
+    pub(crate) async fn hook_roster(&self) -> Vec<(String, PathBuf)> {
+        let entries = self.entries.read().await;
+        let config = self.config.read().await;
+        let terminations = self.terminations.lock().expect("never poisoned");
+        entries
+            .values()
+            .filter(|entry| {
+                !entry.removed
+                    && (terminations.is_empty()
+                        || !lineage(&config, &entry.id)
+                            .iter()
+                            .any(|(_, root)| terminations.contains_key(root)))
+            })
+            .map(|entry| (entry.id.clone(), entry.root.clone()))
+            .collect()
     }
 
     fn descriptor_dir(info: &WorkspaceInfo) -> PathBuf {
@@ -1693,6 +1718,9 @@ fn apply_termination(
     config: &Config,
     terminations: &HashMap<PathBuf, i64>,
 ) {
+    if terminations.is_empty() {
+        return;
+    }
     info.terminated_at_ms = terminated_by(&lineage(config, &info.id), |root| {
         terminations.get(root).copied()
     })

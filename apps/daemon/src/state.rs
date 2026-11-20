@@ -34,7 +34,7 @@ pub struct AppState {
     pub(crate) agent_sync: crate::dataplane::sync::Projection,
     pub(crate) settings_sync: crate::dataplane::sync::Projection,
     pub(crate) hub_sync: crate::dataplane::sync::Projection,
-    pub(crate) workspace_views: crate::dataplane::workspace_views::WorkspaceViews,
+    pub(crate) workspace_views: Arc<crate::dataplane::workspace_views::WorkspaceViews>,
     pub speech: Arc<crate::speech::SpeechBroker>,
     pub sessions: SessionManager,
     pub workspaces: Workspaces,

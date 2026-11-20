@@ -67,6 +67,15 @@ async fn read_bounded(
     }
 }
 
+/// Worktrees and submodules put Git metadata beside the checkout.
+pub(crate) fn linked_git_dir(root: &Path) -> Option<std::path::PathBuf> {
+    use std::io::Read;
+    let file = std::fs::File::open(root.join(".git")).ok()?;
+    let mut value = String::new();
+    file.take(4096).read_to_string(&mut value).ok()?;
+    root.join(value.trim().strip_prefix("gitdir: ")?.trim()).canonicalize().ok()
+}
+
 pub async fn status(root: &Path) -> Result<GitStatus> {
     let branch = git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
         .await
@@ -74,7 +83,7 @@ pub async fn status(root: &Path) -> Result<GitStatus> {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty() && value != "HEAD");
 
-    let raw = git(root, &["status", "--porcelain=v1", "-z"]).await?;
+    let raw = git(root, &["--no-optional-locks", "status", "--porcelain=v1", "-z"]).await?;
     let changes = parse_status(&raw);
     Ok(GitStatus {
         branch,

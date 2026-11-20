@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import type { FileNode } from "@genehub/proto";
@@ -8,8 +8,8 @@ defineJourney(
   {
     id: "journey.workspace.browse-and-edit",
     title: "Files can be browsed and edited through the workspace",
-    oracle: "file.tree shows src/ and file.write changes disk; the shallow scope emits changes from both a write call and an external edit",
-    catches: ["tree from memory", "write ignored"],
+    oracle: "file.tree shows src/ and file.write changes disk; the shallow scope promptly emits external edits and recovers after the watched directory is replaced",
+    catches: ["tree from memory", "write ignored", "native watch still attached to the replaced directory"],
     tags: ["core", "workspace", "filesystem", "parity"],
     expectedDurationMs: 20_000,
     timeoutMs: 60_000,
@@ -54,8 +54,17 @@ defineJourney(
       t.assertions.fileEquals(opened.workspaceRoot, "src/main.rs", 'fn main() { println!("edited"); }');
       const bytes = Buffer.byteLength('fn main() { println!("edited"); }');
       await t.tools.waitUntil(() => directory?.children?.some(node => node.name === "main.rs" && node.size === bytes) ?? false, 10000);
+      const externalAt = performance.now();
       writeFileSync(path.join(t.env.workspace, "src/external.rs"), "pub fn fresh() {}");
-      await t.tools.waitUntil(() => directory?.children?.some(node => node.name === "external.rs") ?? false, 12000);
+      await t.tools.waitUntil(() => directory?.children?.some(node => node.name === "external.rs") ?? false, 3000);
+      t.note(JSON.stringify({ externalChangeMs: Math.round(performance.now() - externalAt) }));
+      t.assertions.assert(!observationError, "workspace file observation reported an error");
+      renameSync(path.join(t.env.workspace, "src"), path.join(t.env.workspace, "old-src"));
+      await t.tools.waitUntil(() => typeof observationError === "string", 3000);
+      observationError = undefined;
+      mkdirSync(path.join(t.env.workspace, "src"));
+      writeFileSync(path.join(t.env.workspace, "src/new.rs"), "fn replacement() {}");
+      await t.tools.waitUntil(() => directory?.children?.some(node => node.name === "new.rs") ?? false, 3000);
       const lastSeen = directory;
       stop();
       writeFileSync(path.join(t.env.workspace, "src/while-closed.rs"), "fn closed() {}");
@@ -67,7 +76,7 @@ defineJourney(
       );
       await t.tools.waitUntil(() => resumed?.children?.some(node => node.name === "while-closed.rs") ?? false, 10000);
       t.assertions.assert(directory === lastSeen, "closed observation received a later update");
-      t.assertions.assert(!observationError, "workspace file observation reported an error");
+      t.assertions.assert(!observationError, "reopened file observation reported an error");
     } finally {
       stopResumed?.();
       stop();

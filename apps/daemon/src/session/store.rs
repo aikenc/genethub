@@ -1087,6 +1087,7 @@ struct HomeSweep {
     seen: HomeSeen,
     listing: crate::fs_stamp::Watch,
     tombstones: crate::fs_stamp::Watch,
+    metadata_due: Option<std::time::Instant>,
     validated: Option<std::time::Instant>,
 }
 
@@ -1176,10 +1177,12 @@ impl PageCatalog {
     /// it, so a sweep need not discover it, but it stays hot for a while.
     fn wrote(&mut self, path: &Path) {
         let now = std::time::Instant::now();
-        self.watches
+        let watch = self
+            .watches
             .entry(path.to_path_buf())
-            .or_insert_with(|| crate::fs_stamp::Watch::now(now))
-            .wrote(now, CATALOG_CADENCE);
+            .or_insert_with(|| crate::fs_stamp::Watch::now(now));
+        watch.wrote(now, CATALOG_CADENCE);
+        let due = watch.next_due();
         let id = path
             .parent()
             .and_then(Path::file_name)
@@ -1191,6 +1194,7 @@ impl PageCatalog {
                 .and_then(|sessions| self.homes.get_mut(sessions)),
         ) {
             home.seen.sessions.insert(id);
+            home.metadata_due = Some(home.metadata_due.map_or(due, |known| known.min(due)));
             home.listing.wrote(now, HOME_CADENCE);
         }
     }
@@ -1252,6 +1256,7 @@ impl PageCatalog {
                 observation_revision,
                 listing: Watch::now(now),
                 tombstones: Watch::now(now),
+                metadata_due: None,
                 seen: seen.clone(),
                 validated: None,
             });
@@ -1346,6 +1351,18 @@ impl PageCatalog {
                     self.watches.remove(&path);
                 }
             }
+        }
+        if let Some(home) = self.homes.get_mut(&sessions) {
+            home.metadata_due = home
+                .seen
+                .sessions
+                .difference(&home.seen.deleted)
+                .map(|id| {
+                    self.watches
+                        .get(&sessions.join(id).join("meta.json"))
+                        .map_or(now, crate::fs_stamp::Watch::next_due)
+                })
+                .min();
         }
     }
 
@@ -2019,7 +2036,9 @@ impl Store {
                 .and_then(Path::parent)
                 .and_then(|sessions| cache.homes.get_mut(sessions))
             {
-                home.tombstones.hurry(std::time::Instant::now());
+                let now = std::time::Instant::now();
+                home.tombstones.hurry(now);
+                home.metadata_due = Some(now);
             }
         }
         self.catalog_wake.notify_one();
@@ -2590,13 +2609,15 @@ impl Store {
         cache.watches.clear();
         cache.homes.clear();
         for (sessions, seen) in std::mem::take(&mut scan.homes) {
+            let mut metadata_due: Option<std::time::Instant> = None;
             for id in seen.sessions.difference(&seen.deleted) {
                 let path = sessions.join(id).join("meta.json");
                 let stamp = scan.files.get(&path).and_then(|file| file.stamp);
-                cache.watches.insert(
-                    path.clone(),
-                    crate::fs_stamp::Watch::first(&path, stamp.as_ref(), now, CATALOG_CADENCE),
-                );
+                let watch =
+                    crate::fs_stamp::Watch::first(&path, stamp.as_ref(), now, CATALOG_CADENCE);
+                let due = watch.next_due();
+                metadata_due = Some(metadata_due.map_or(due, |known| known.min(due)));
+                cache.watches.insert(path, watch);
             }
             let tombstones = sessions.with_file_name(TOMBSTONES_DIR);
             cache.homes.insert(
@@ -2616,6 +2637,7 @@ impl Store {
                         HOME_CADENCE,
                     ),
                     seen,
+                    metadata_due,
                     validated: None,
                 },
             );
@@ -2667,18 +2689,7 @@ impl Store {
                     home.seen.owners == home_owners(&projects)
                         && !home.listing.due(started)
                         && !home.tombstones.due(started)
-                        && home
-                            .seen
-                            .sessions
-                            .iter()
-                            .filter(|id| !home.seen.deleted.contains(*id))
-                            .all(|id| {
-                                let path = sessions.join(id).join("meta.json");
-                                cache
-                                    .watches
-                                    .get(&path)
-                                    .is_some_and(|watch| !watch.due(started))
-                            })
+                        && home.metadata_due.is_none_or(|due| due > started)
                 }) {
                     continue;
                 }

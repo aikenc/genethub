@@ -63,10 +63,6 @@ impl Stamp {
                 .is_ok_and(|age| age >= SETTLE)
         })
     }
-
-    pub fn is_dir(&self) -> bool {
-        self.dir
-    }
 }
 
 pub fn settled(stamp: Option<&Stamp>) -> bool {
@@ -142,7 +138,6 @@ impl Watch {
         self.due = self.due.min(now);
     }
 
-    #[cfg(test)]
     pub fn next_due(&self) -> Instant {
         self.due
     }

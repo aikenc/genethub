@@ -239,6 +239,18 @@ interface image-preview {
   resize: func(bytes: list<u8>, edge: u16) -> result<job, string>;
 }
 
+/// Dirty notifications for native filesystem changes. The consumer reads current
+/// state to recover from coalescing or overflow.
+interface fs-watch {
+  resource watch {
+    /// 0 unchanged, 1 dirty, 2 renew the watch, 3 registration failed.
+    changed: func() -> u8;
+  }
+
+  observe: func(path: string, recursive: bool) -> result<watch, string>;
+  shallow-generation: func() -> u64;
+}
+
 /// The one v2 artifact. A single component carries both entries; the shell
 /// picks one per OS process (`genehub-host-dev run --entry daemon|agent`).
 world daemon {
@@ -247,6 +259,7 @@ world daemon {
   import rtc;
   import file-lock;
   import fs-perms;
+  import fs-watch;
   import isolation;
   import component-update;
   import image-preview;

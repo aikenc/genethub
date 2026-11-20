@@ -588,16 +588,21 @@ async fn handle_workspace_view(
         _ => anyhow::bail!("unexpected workspace view result"),
     };
     if request.watch {
-        let Some(source) = state.workspace_views.observe(view.clone()) else {
-            return send_error(
+        let source = match state.workspace_views.observe(state, view.clone()).await {
+            Ok(Some(source)) => source,
+            Ok(None) => return send_error(
                 stream,
                 429,
                 ErrorCode::BadRequest,
                 "workspace observation budget is full",
             )
-            .await;
+            .await,
+            Err(error) => return send_error(
+                stream, 400, ErrorCode::BadRequest, error.to_string(),
+            )
+            .await,
         };
-        return handle_projection(stream, services, &source, request, || async {
+        return handle_projection(stream, services, &source.source, request, || async {
             match read().await {
                 Ok(reply) => objects(reply),
                 Err(error) => Ok(Objects::from([(
