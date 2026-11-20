@@ -166,14 +166,11 @@ impl Link {
     }
 
     pub async fn machines(&self) -> Result<Vec<HubMachine>> {
-        match &*self.stage.lock().await {
-            Stage::Paired { enrollment, .. } => {
-                hub::Client::new(&enrollment.hub_url)
-                    .machines(enrollment)
-                    .await
-            }
-            _ => Ok(Vec::new()),
-        }
+        let enrollment = match &*self.stage.lock().await {
+            Stage::Paired { enrollment, .. } => enrollment.clone(),
+            _ => return Ok(Vec::new()),
+        };
+        hub::Client::new(&enrollment.hub_url).machines(&enrollment).await
     }
 
     /// A one-time address for reaching one of them.
@@ -238,6 +235,7 @@ impl Link {
             return Ok((self.status().await, Some(claim)));
         }
 
+        let mut stage = self.stage.lock().await;
         let task = tokio::spawn({
             let link = self.clone();
             let hub_url = hub_url.to_string();
@@ -247,8 +245,6 @@ impl Link {
                 link.settle(&hub_url, outcome).await;
             }
         });
-
-        let mut stage = self.stage.lock().await;
         let previous = std::mem::replace(
             &mut *stage,
             Stage::Pairing {
@@ -263,6 +259,7 @@ impl Link {
             task.abort();
         }
 
+        self.invalidate_status();
         Ok((pairing_status(hub_url, &code), claimed))
     }
 
@@ -322,6 +319,13 @@ impl Link {
                 };
             }
         }
+        self.invalidate_status();
+    }
+
+    fn invalidate_status(&self) {
+        if let Some(state) = self.state.upgrade() {
+            state.hub_sync.invalidate();
+        }
     }
 
     /// Forgets the Hub.
@@ -331,6 +335,7 @@ impl Link {
     /// keep the enrollment on disk.
     pub async fn unpair(&self) -> Result<()> {
         let previous = std::mem::replace(&mut *self.stage.lock().await, Stage::Unpaired);
+        self.invalidate_status();
         match previous {
             Stage::Paired {
                 enrollment,

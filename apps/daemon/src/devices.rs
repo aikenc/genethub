@@ -77,6 +77,7 @@ struct State {
 pub struct Devices {
     path: PathBuf,
     state: Mutex<State>,
+    pub(crate) projection: crate::dataplane::sync::Projection,
     /// Carries the id of a device that just lost its authorization, so live
     /// connections can be dropped instead of surviving until they feel like
     /// reconnecting.
@@ -139,6 +140,7 @@ impl Devices {
             }),
             revoked,
             writable,
+            projection: Default::default(),
         }
     }
 
@@ -268,6 +270,7 @@ impl Devices {
         self.persist_devices(&next)?;
         state.invites.remove(position);
         state.devices = next;
+        self.projection.invalidate();
         Ok((credential, id))
     }
 
@@ -303,6 +306,7 @@ impl Devices {
         device.last_seen_at = Some(Utc::now());
         let id = device.id.clone();
         self.persist(&state)?;
+        self.projection.invalidate();
         Ok((id, answer, key))
     }
 
@@ -321,13 +325,18 @@ impl Devices {
         self.persist_devices(&next)?;
         state.devices = next;
         drop(state);
+        self.projection.invalidate();
         let _ = self.revoked.send(device_id.to_string());
         Ok(true)
     }
 
     pub fn mark_connected(&self, device_id: &str) {
         let mut state = self.state.lock().unwrap();
-        *state.connected.entry(device_id.to_string()).or_insert(0) += 1;
+        let count = state.connected.entry(device_id.to_string()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            self.projection.invalidate();
+        }
     }
 
     pub fn mark_disconnected(&self, device_id: &str) {
@@ -336,6 +345,7 @@ impl Devices {
             *count -= 1;
             if *count == 0 {
                 state.connected.remove(device_id);
+                self.projection.invalidate();
             }
         }
     }

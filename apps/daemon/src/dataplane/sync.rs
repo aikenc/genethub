@@ -262,6 +262,38 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             )
             .await
         }
+        "hub-status" if request.known_items.is_none() && !has_query => {
+            handle_projection(
+                stream,
+                services,
+                &services.state.hub_sync,
+                request,
+                || async { result(crate::router::hub_status(&services.state).await) },
+            )
+            .await
+        }
+        "devices" if request.known_items.is_none() && !has_query => {
+            handle_projection(
+                stream,
+                services,
+                &services.state.devices.projection,
+                request,
+                || async {
+                    let (devices, remote) = crate::router::device_view(&services.state).await;
+                    let mut order = Vec::with_capacity(devices.len());
+                    let mut objects = Objects::new();
+                    for row in devices {
+                        let key = format!("device/{}", row.id);
+                        order.push(key.clone());
+                        objects.insert(key, serde_json::to_value(row)?);
+                    }
+                    objects.insert("order".into(), serde_json::to_value(order)?);
+                    objects.insert("remote".into(), serde_json::to_value(remote)?);
+                    Ok(objects)
+                },
+            )
+            .await
+        }
         "settings" if request.known_items.is_none() && !has_query => {
             handle_projection(
                 stream,
@@ -281,12 +313,14 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             handle_directory(stream, services, request).await
         }
         "workspace-list" | "session-pages" | "session-list" | "session-changes" | "processes"
+        | "hub-machines"
             if !request.watch && request.known.is_none() && request.known_items.is_none() =>
         {
             handle_read_view(stream, services, request).await
         }
         "agents" | "agent-requests" | "update" | "directory" | "workspace-list" | "settings"
-        | "session-pages" | "session-list" | "session-changes" | "processes" => {
+        | "session-pages" | "session-list" | "session-changes" | "processes" | "hub-status"
+        | "hub-machines" | "devices" => {
             send_error(
                 stream,
                 400,
@@ -333,6 +367,13 @@ struct SessionChangesQuery {
     limit: u32,
 }
 
+fn result(value: impl serde::Serialize) -> Result<Objects> {
+    Ok(Objects::from([(
+        "result".into(),
+        serde_json::to_value(value)?,
+    )]))
+}
+
 async fn handle_read_view(
     stream: &mut ServerStream,
     services: &PeerServices,
@@ -346,6 +387,7 @@ async fn handle_read_view(
                 workspace_id: q.workspace_id,
             }
         }),
+        ("hub-machines", None) => Ok(genehub_proto::Request::HubMachines),
         ("workspace-list", None) => Ok(genehub_proto::Request::WorkspaceList),
         ("session-pages", Some(query)) => serde_json::from_value::<PagesQuery>(query).map(|q| {
             genehub_proto::Request::SessionPage {
@@ -378,15 +420,10 @@ async fn handle_read_view(
     };
     let caller = Principal::of(state, &services.access);
     let handled = crate::router::handle(state, services.access.transport, &caller, query).await;
-    fn result(value: impl serde::Serialize) -> Result<Objects> {
-        Ok(Objects::from([(
-            "result".into(),
-            serde_json::to_value(value)?,
-        )]))
-    }
     let objects = match handled.reply {
         Ok(genehub_proto::Reply::Processes(rows)) => process_objects(rows)?,
         Ok(genehub_proto::Reply::Workspaces(rows)) => result(rows)?,
+        Ok(genehub_proto::Reply::HubMachines(rows)) => result(rows)?,
         Ok(genehub_proto::Reply::SessionPages(pages)) => result(pages)?,
         Ok(genehub_proto::Reply::Sessions(sessions)) => result(sessions)?,
         Ok(genehub_proto::Reply::SessionChanges(changes)) => result(changes)?,

@@ -70,6 +70,8 @@ function stubClient() {
     onStateChange: () => () => {},
     onNotice: () => () => {},
     onUpdateDownload: () => () => {},
+    onHub: () => () => {},
+    onDevices: () => () => {},
     onBackgroundProcesses: () => () => {},
     onSettings: () => () => {},
     onAgents: () => () => {},
@@ -290,7 +292,7 @@ describe("the machines this browser remembers", () => {
 describe("the devices panel", () => {
   it("shows the link next to the code, because cameras need HTTPS", async () => {
     useWorkbench.setState({
-      client: { call: async () => null } as never,
+      client: stubClient(),
       devices: [
         {
           id: "d_1",
@@ -324,7 +326,7 @@ describe("opening this machine on a phone", () => {
   it("hands over a link and a code from the devices page", async () => {
     let minted = 0;
     useWorkbench.setState({
-      client: { call: async () => null } as never,
+      client: stubClient(),
       hub: { state: "paired", hubUrl: "https://hub.example.com", machineId: "m_1", online: true },
       claimLink: async () => {
         minted += 1;
@@ -354,7 +356,7 @@ describe("opening this machine on a phone", () => {
 
   it("points at the one missing step instead of a dead button", async () => {
     useWorkbench.setState({
-      client: { call: async () => null } as never,
+      client: stubClient(),
       hub: { state: "unpaired" },
       claim: null,
     } as never);

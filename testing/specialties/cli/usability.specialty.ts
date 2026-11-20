@@ -60,6 +60,10 @@ check("discovery-contracts", "Help and schemas describe real public command beha
       const schema = (await json(opened, ["schema", name])).data.command;
       t.assertions.assert(schema.name === name, "public command is undiscoverable");
       if (name.startsWith("process.")) t.assertions.assert(schema.routable && schema.inputSchema.properties.machine, "process routing is not discoverable");
+      if (name === "process.list") {
+        const actual = await json(opened, ["process", "list"]);
+        t.assertions.assert(actual.type === name && Array.isArray(actual.data.processes), "native process inventory changed its output contract");
+      }
       if (name === "client.list") t.assertions.assert(schema.outputSchema.properties.type.const === (await json(opened, ["client", "list"])).type, "client output schema differs from its response");
       if (name === "status" || name === "daemon.status") {
         const actual = parseJson((await command(opened, name.split("."))).stdout);

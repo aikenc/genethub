@@ -729,7 +729,8 @@ pub enum Request {
 
     // -- hub ---------------------------------------------------------------
     /// Whether this machine is paired, and how far a pairing in progress got.
-    #[serde(rename = "hub.status")]
+    #[serde(rename = "hub.status", skip_deserializing)]
+    #[ts(rename = "hub.status")]
     HubStatus,
     /// Begins the device code flow. Returns as soon as there is a code to show;
     /// approval happens in a browser and completes in the background.
@@ -758,7 +759,8 @@ pub enum Request {
     /// without a browser — its uplink credential — and already may exchange it
     /// for one of the owner's device sessions (`hub.claimLink`). Reading the
     /// owner's machine list with it is therefore not a new permission.
-    #[serde(rename = "hub.machines")]
+    #[serde(rename = "hub.machines", skip_deserializing)]
+    #[ts(rename = "hub.machines")]
     HubMachines,
     /// A one-time address for reaching one of them through the forwarding
     /// layer. Called again on every reconnect, because a ticket is spent by
@@ -772,7 +774,8 @@ pub enum Request {
 
     // -- devices -----------------------------------------------------------
     /// Who is allowed to reach this machine, and whether remote access is on.
-    #[serde(rename = "device.list")]
+    #[serde(rename = "device.list", skip_deserializing)]
+    #[ts(rename = "device.list")]
     DeviceList,
     /// Mints a one-time invite to show as a link and a QR code.
     ///

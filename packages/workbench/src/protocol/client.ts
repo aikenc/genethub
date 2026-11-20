@@ -9,6 +9,7 @@ import type {
   CatalogKnownSession,
   CatalogKnownWorkspace,
   HelloResult,
+  HubStatus,
   PeerWelcome,
   ProtocolError,
   Reply,
@@ -451,6 +452,20 @@ export class Client {
   onPty(listener: (ptyId: string, data: string | null) => void): () => void {
     this.ptyListeners.add(listener);
     return () => this.ptyListeners.delete(listener);
+  }
+
+  onHub(listener: (status: HubStatus) => void): () => void {
+    return this.followSync("hub-status", objects => {
+      const reply = readViewReply("hub-status", objects);
+      if (reply.type === "hubStatus") listener(reply.data);
+    });
+  }
+
+  onDevices(listener: (view: Extract<Reply, { type: "devices" }>["data"]) => void): () => void {
+    return this.followSync("devices", objects => {
+      const reply = readViewReply("devices", objects);
+      if (reply.type === "devices") listener(reply.data);
+    });
   }
 
   onSettings(listener: (settings: Settings) => void): () => void {

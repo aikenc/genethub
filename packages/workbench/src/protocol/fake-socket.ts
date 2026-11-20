@@ -140,6 +140,10 @@ export class FakeSocket implements WebSocketLike {
       const ops = payload.type === "agents" ? [
         { op: "put", key: "order", value: payload.data.map(agent => agent.id) },
         ...payload.data.map(agent => ({ op: "put", key: `agent/${agent.id}`, value: agent })),
+      ] : payload.type === "devices" ? [
+        { op: "put", key: "order", value: payload.data.devices.map(device => `device/${device.id}`) },
+        { op: "put", key: "remote", value: payload.data.remote },
+        ...payload.data.devices.map(device => ({ op: "put", key: `device/${device.id}`, value: device })),
       ] : payload.type === "processes" ? [
         { op: "put", key: "order", value: payload.data.map(processObjectKey) },
         ...payload.data.map(process => ({ op: "put", key: processObjectKey(process), value: process })),
@@ -299,7 +303,7 @@ export class FakeSocket implements WebSocketLike {
     }
     if (method === "sync") {
       const request = JSON.parse(new TextDecoder().decode(body)) as SyncRead;
-      const types: Record<string, string> = { agents: "agent.list", "workspace-list": "workspace.list", settings: "settings.get", "session-pages": "session.page", "session-list": "session.list", "session-changes": "session.changes" };
+      const types: Record<string, string> = { agents: "agent.list", devices: "device.list", "hub-status": "hub.status", "hub-machines": "hub.machines", "workspace-list": "workspace.list", settings: "settings.get", "session-pages": "session.page", "session-list": "session.list", "session-changes": "session.changes" };
       this.sent.push({
         id, type: request.watch ? method : request.scope === "processes"
           ? request.query ? "process.workspaceList" : "process.list"

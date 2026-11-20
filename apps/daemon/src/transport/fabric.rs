@@ -242,7 +242,6 @@ impl FabricUplink {
                     .await
                 }
                 .await;
-                task_online.store(false, Ordering::Relaxed);
                 state.diagnostics.record(
                     "fabric",
                     operation,
@@ -283,7 +282,6 @@ impl FabricUplink {
                     &mut close_reason,
                 )
                 .await;
-                task_online.store(false, Ordering::Relaxed);
                 state.diagnostics.record(
                     "fabric",
                     "rendezvous.uplink",
@@ -341,7 +339,12 @@ async fn run_once(
         .await
         .context("Fabric WebSocket handshake timed out")??;
     *connected_at = Some(Instant::now());
+    let projection = match &admission_source {
+        PeerAdmissionSource::Hosted(_) => &state.hub_sync,
+        PeerAdmissionSource::DeviceRequired => &state.devices.projection,
+    };
     online.store(true, Ordering::Relaxed);
+    projection.invalidate();
     state
         .diagnostics
         .record("fabric", diagnostic_operation, "online", None);
@@ -419,6 +422,7 @@ async fn run_once(
     .await;
 
     online.store(false, Ordering::Relaxed);
+    projection.invalidate();
     peers.lock().await.clear();
     for task in tasks.0.lock().unwrap().drain(..) {
         task.abort();

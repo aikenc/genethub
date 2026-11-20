@@ -160,6 +160,7 @@ impl Remote {
             });
         }
         drop(attached);
+        state.devices.projection.invalidate();
 
         self.persist(Some(config)).await?;
         Ok(self.status().await)
@@ -172,6 +173,9 @@ impl Remote {
             for uplink in previous.uplinks {
                 uplink.stop();
             }
+        }
+        if let Some(state) = self.state.upgrade() {
+            state.devices.projection.invalidate();
         }
         self.persist(None).await?;
         Ok(self.status().await)

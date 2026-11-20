@@ -298,7 +298,6 @@ export function App({
     previousDraft.current = workbench.draft?.localId;
   }, [workbench.activeTabId, workbench.activeSessionId, workbench.draft?.localId]);
   const theme = useTheme((state) => state.resolved);
-  const pairing = workbench.hub?.state === "pairing";
   const activeTab = workbench.tabs.find(
     (tab) => tab.id === workbench.activeTabId,
   );
@@ -528,15 +527,6 @@ export function App({
     media.addEventListener?.("change", syncLimit);
     return () => media.removeEventListener?.("change", syncLimit);
   }, [workbench.client]);
-
-  useEffect(() => {
-    if (!pairing) return;
-    const timer = setInterval(
-      () => void useWorkbench.getState().refreshHub(),
-      2000,
-    );
-    return () => clearInterval(timer);
-  }, [pairing]);
 
   // Redeeming a pairing link happens before anything else and instead of
   // connecting: the invite is one-time, and the credential it returns is what

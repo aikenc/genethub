@@ -2,6 +2,7 @@ import { randomBytes, createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { WebSocket } from "ws";
+import type { HubStatus, RemoteAccess } from "@genehub/proto";
 import { Client, type WebSocketLike, type ProtocolDial } from "@genehub/workbench/client";
 import { allocatePort, defineSpecialty, startHub, startRelay, startSharedBottleneck } from "../../framework/public.ts";
 
@@ -27,7 +28,13 @@ for (const hosted of [false, true]) defineSpecialty({
   const o = await t.stage("workspace-ready", () => t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env }));
   let client: Client | undefined;
   const events: unknown[] = [];
+  let hubStatus: HubStatus | undefined;
+  let remote: RemoteAccess | undefined;
+  const unwatch = hosted
+    ? o.client.onHub(status => { hubStatus = status; })
+    : o.client.onDevices(view => { remote = view.remote; });
   try {
+    await t.tools.waitUntil(() => hosted ? hubStatus?.state === "unpaired" : remote?.online === false, 10000);
     const bytes = randomBytes(8 * 1024 * 1024); Buffer.from([137,80,78,71,13,10,26,10]).copy(bytes);
     writeFileSync(join(t.env.workspace,"automatic.png"),bytes);
     const hash = (v: Uint8Array) => createHash("sha256").update(v).digest("hex");
@@ -39,7 +46,10 @@ for (const hosted of [false, true]) defineSpecialty({
       const owner = hub.browser(); await hub.signInOwner(owner);
       const pair = await o.client.call({ type: "hub.pair", payload: { hubUrl: hub.origin, displayName: "automatic" } });
       if (pair?.type !== "hubStatus" || pair.data.state !== "pairing") throw new Error("Hosted pairing did not start");
-      await hub.approvePairing(owner,pair.data.userCode);
+      const userCode = pair.data.userCode;
+      await t.tools.waitUntil(() => hubStatus?.state === "pairing" && hubStatus.userCode === userCode, 10000);
+      await hub.approvePairing(owner, userCode);
+      await t.tools.waitUntil(() => hubStatus?.state === "paired" && hubStatus.online, 30000);
       let machineId = "";
       await t.tools.waitUntil(async () => { const me = await owner.json<{machines: Array<{id:string;online:boolean}>}>("/app/me"); machineId = me.machines.find(m=>m.online)?.id ?? ""; return !!machineId; },30000);
       type Ticket = {url:string; fabricRouteTicket:string; fabricAuthorizationExpiresAt?:string;channelCapability:string;channelSecret:string;bulk?:Ticket};
@@ -56,7 +66,7 @@ for (const hosted of [false, true]) defineSpecialty({
       const pair = await t.flows.main.pairDevice(o.client,o.daemon,"automatic"); pair.client.close(); credential = pair.credential;
       const attached = await o.client.call({type:"device.remoteAttach",payload:{relayUrl:link.urlFor(origin),joinToken:relay.joinToken,channelCount:2}});
       if (attached?.type !== "remoteAccess" || !attached.data.rendezvousUrl) throw new Error("paired attachment failed");
-      await t.tools.waitUntil(async()=>{const d=await o.client.call({type:"device.list"});return d?.type==="devices" && d.data.remote.channels?.length===2 && d.data.remote.channels.every(l=>l.online);},15000);
+      await t.tools.waitUntil(() => remote?.channels?.length === 2 && remote.channels.every(lane => lane.online), 15000);
       dial = {url:attached.data.rendezvousUrl}; redial = async()=>dial;
       revoke=async()=>{await o.client.call({type:"device.revoke",payload:{deviceId:credential!.deviceId}});};
     }
@@ -95,7 +105,14 @@ for (const hosted of [false, true]) defineSpecialty({
       await revoke();
       await t.tools.waitUntil(()=>client!.connectionState!=="ready" && body.connectionState!=="ready",8000);
       t.assertions.assert((await o.client.call({type:"workspace.list"}))?.type==="workspaces","revoking remote owners affected local authority");
-      t.note(JSON.stringify({phase:"revoked",bothOwnersRejected:true,localOwnerRetained:true}));
+      if (hosted) {
+        await o.client.call({ type: "hub.unpair" });
+        await t.tools.waitUntil(() => hubStatus?.state === "unpaired", 10000);
+      } else {
+        await o.client.call({ type: "device.remoteDetach" });
+        await t.tools.waitUntil(() => remote?.online === false && !remote.channels?.length, 10000);
+      }
+      t.note(JSON.stringify({phase:"revoked",bothOwnersRejected:true,localOwnerRetained:true,presenceUpdatedBySubscription:true}));
     });
-  } catch(error) { t.note(JSON.stringify({events,error:String(error)})); throw error; } finally {client?.close();o.client.close();await t.stage("daemon-stop", async () => o.daemon.stop());await t.stage("mock-stop", () => o.mock.stop());relay.stop();await t.stage("hub-stop", () => hub.stop());await t.stage("link-stop", () => link.stop());}
+  } catch(error) { t.note(JSON.stringify({events,error:String(error)})); throw error; } finally {unwatch();client?.close();o.client.close();await t.stage("daemon-stop", async () => o.daemon.stop());await t.stage("mock-stop", () => o.mock.stop());relay.stop();await t.stage("hub-stop", () => hub.stop());await t.stage("link-stop", () => link.stop());}
 });

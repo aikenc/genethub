@@ -33,6 +33,8 @@ function stubDaemon(answers: Partial<Record<Request["type"], (payload: never) =>
     onPty: () => () => {},
     onNotice: () => () => {},
     onUpdateDownload: () => () => {},
+    onHub: () => () => {},
+    onDevices: () => () => {},
     onBackgroundProcesses: () => () => {},
     onSettings: () => () => {},
     onAgents: () => () => {},

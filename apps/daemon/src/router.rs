@@ -1957,10 +1957,7 @@ async fn dispatch(
         }).await,
 
         Request::DiagnosticsSnapshot => Box::pin(async move {
-            let hub = match state.link.get() {
-                Some(link) => link.status().await,
-                None => genehub_proto::HubStatus::Unpaired,
-            };
+            let hub = hub_status(state).await;
             let remote = remote_status(state).await;
             Handled::ok(Reply::Diagnostics(state.diagnostics.snapshot(
                 &state.version,
@@ -2009,12 +2006,7 @@ async fn dispatch(
             }
         }).await,
 
-        Request::HubStatus => Box::pin(async move {
-            match state.link.get() {
-                Some(link) => Handled::ok(Reply::HubStatus(link.status().await)),
-                None => Handled::ok(Reply::HubStatus(genehub_proto::HubStatus::Unpaired)),
-            }
-        }).await,
+        Request::HubStatus => Box::pin(async move { Handled::ok(Reply::HubStatus(hub_status(state).await)) }).await,
 
         Request::HubPair {
             hub_url,
@@ -2110,10 +2102,8 @@ async fn dispatch(
         }).await,
 
         Request::DeviceList => Box::pin(async move {
-            Handled::ok(Reply::Devices {
-                devices: state.devices.list(),
-                remote: remote_status(state).await,
-            })
+            let (devices, remote) = device_view(state).await;
+            Handled::ok(Reply::Devices { devices, remote })
         }).await,
 
         Request::DeviceInvite(scope) => Box::pin(async move {
@@ -2719,6 +2709,19 @@ fn error_code_name(code: ErrorCode) -> &'static str {
         ErrorCode::Internal => "internal",
         ErrorCode::WebProtocol => "webProtocol",
     }
+}
+
+pub(crate) async fn hub_status(state: &Shared) -> genehub_proto::HubStatus {
+    match state.link.get() {
+        Some(link) => link.status().await,
+        None => genehub_proto::HubStatus::Unpaired,
+    }
+}
+
+pub(crate) async fn device_view(
+    state: &Shared,
+) -> (Vec<genehub_proto::DeviceInfo>, genehub_proto::RemoteAccess) {
+    (state.devices.list(), remote_status(state).await)
 }
 
 async fn remote_status(state: &Shared) -> genehub_proto::RemoteAccess {

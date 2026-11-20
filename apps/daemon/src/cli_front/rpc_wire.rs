@@ -4,6 +4,7 @@
 //! application records are `PeerHello` and `PeerWelcome`; identity and every
 //! command then use independent E2EE logical streams.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::config::Paths;
@@ -735,6 +736,9 @@ async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, 
         Request::WorkspaceList => Some(("workspace-list", None)),
         Request::SettingsGet => Some(("settings", None)),
         Request::ProcessList => Some(("processes", None)),
+        Request::HubStatus => Some(("hub-status", None)),
+        Request::HubMachines => Some(("hub-machines", None)),
+        Request::DeviceList => Some(("devices", None)),
         Request::SessionPage {
             requests,
             include_archived,
@@ -833,50 +837,35 @@ fn decode_sync_view(scope: &str, body: &[u8]) -> anyhow::Result<Reply> {
         };
         objects.insert(key, value);
     }
-    if scope == "processes" {
-        let order = objects
-            .remove("order")
-            .ok_or_else(|| anyhow::anyhow!("missing process order"))?;
-        let order: Vec<String> = serde_json::from_value(order)?;
-        let rows = order
-            .into_iter()
-            .map(|key| {
-                let value = objects
-                    .remove(&key)
-                    .ok_or_else(|| anyhow::anyhow!("missing process row"))?;
-                Ok(serde_json::from_value(value)?)
-            })
-            .collect::<anyhow::Result<_>>()?;
-        return Ok(Reply::Processes(rows));
+    fn take<T: serde::de::DeserializeOwned>(objects: &mut HashMap<String, Value>, key: &str) -> anyhow::Result<T> {
+        let value = objects.remove(key).ok_or_else(|| anyhow::anyhow!("missing sync object {key}"))?;
+        Ok(serde_json::from_value(value)?)
     }
-    if scope != "agents" {
-        let result = objects
-            .remove("result")
-            .ok_or_else(|| anyhow::anyhow!("missing view result"))?;
-        return match scope {
-            "workspace-list" => Ok(Reply::Workspaces(serde_json::from_value(result)?)),
-            "settings" => Ok(Reply::Settings(serde_json::from_value(result)?)),
-            "session-pages" => Ok(Reply::SessionPages(serde_json::from_value(result)?)),
-            "session-list" => Ok(Reply::Sessions(serde_json::from_value(result)?)),
-            "session-changes" => Ok(Reply::SessionChanges(serde_json::from_value(result)?)),
-            _ => anyhow::bail!("unrecognized state view"),
-        };
+
+    fn ordered<T: serde::de::DeserializeOwned>(
+        objects: &mut HashMap<String, Value>,
+        key_for: impl Fn(&str) -> String,
+    ) -> anyhow::Result<Vec<T>> {
+        let ids: Vec<String> = take(objects, "order")?;
+        ids.into_iter().map(|id| take(objects, &key_for(&id))).collect()
     }
-    let order: Vec<String> = serde_json::from_value(
-        objects
-            .remove("order")
-            .ok_or_else(|| anyhow::anyhow!("missing agent order"))?,
-    )?;
-    let agents = order
-        .into_iter()
-        .map(|id| {
-            let value = objects
-                .remove(&format!("agent/{id}"))
-                .ok_or_else(|| anyhow::anyhow!("missing agent {id}"))?;
-            Ok(serde_json::from_value(value)?)
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(Reply::Agents(agents))
+
+    match scope {
+        "agents" => Ok(Reply::Agents(ordered(&mut objects, |id| format!("agent/{id}"))?)),
+        "processes" => Ok(Reply::Processes(ordered(&mut objects, str::to_owned)?)),
+        "devices" => Ok(Reply::Devices {
+            devices: ordered(&mut objects, str::to_owned)?,
+            remote: take(&mut objects, "remote")?,
+        }),
+        "workspace-list" => Ok(Reply::Workspaces(take(&mut objects, "result")?)),
+        "settings" => Ok(Reply::Settings(take(&mut objects, "result")?)),
+        "hub-status" => Ok(Reply::HubStatus(take(&mut objects, "result")?)),
+        "hub-machines" => Ok(Reply::HubMachines(take(&mut objects, "result")?)),
+        "session-pages" => Ok(Reply::SessionPages(take(&mut objects, "result")?)),
+        "session-list" => Ok(Reply::Sessions(take(&mut objects, "result")?)),
+        "session-changes" => Ok(Reply::SessionChanges(take(&mut objects, "result")?)),
+        _ => anyhow::bail!("unrecognized state view"),
+    }
 }
 
 async fn timeout_send<S>(socket: &mut S, message: Message) -> Result<(), ConnectError>

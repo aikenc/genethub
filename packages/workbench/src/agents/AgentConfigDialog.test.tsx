@@ -67,6 +67,8 @@ function stub(providers: ProviderInfo[] = []) {
     onStateChange: () => () => {},
     onNotice: () => () => {},
     onUpdateDownload: () => () => {},
+    onHub: () => () => {},
+    onDevices: () => () => {},
     onBackgroundProcesses: () => () => {},
     onSettings: () => () => {},
     onAgents: () => () => {},

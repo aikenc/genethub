@@ -586,14 +586,13 @@ interface WorkbenchState {
   /** Opens a built-in Agent session whose first message carries `agentId`'s
    * logs and directory and asks it to repair the Agent under `user/`. */
   repairAgent(agentId: string): Promise<boolean>;
-  refreshHub(): Promise<void>;
   pair(hubUrl: string): Promise<void>;
   /** Pairs with an identity the Hub makes up on the spot, nobody to approve it. */
   trial(hubUrl: string): Promise<HubClaim | null>;
   /** A fresh link into this machine's identity, to open on another device. */
   claimLink(): Promise<HubClaim | null>;
   unpair(): Promise<void>;
-  refreshDevices(): Promise<void>;
+  watchDevices(): (() => void) | undefined;
   refreshBackgroundProcesses(): Promise<void>;
   killBackgroundProcess(sessionId: string, pid: number): Promise<void>;
   killBackgroundProcesses(sessionId: string): Promise<void>;
@@ -1014,6 +1013,9 @@ return create<WorkbenchState>((set, get) => ({
         }
       }
     }));
+    attachedListeners.push(client.onHub(hub => {
+      if (get().client === client) set({ hub });
+    }));
     attachedListeners.push(client.onSettings(settings => {
       if (get().client === client) set({ settings });
     }));
@@ -1047,10 +1049,6 @@ return create<WorkbenchState>((set, get) => ({
       const mayLand = () => get().client === client && get().draft === initial.draft &&
         get().activeSessionId === initial.activeSessionId && get().activeTabId === initial.activeTabId;
       await refreshCatalog(client, get, set, mayLand);
-
-      // Workbench routing becomes ready as soon as its catalog loads.
-      // Hub metadata can arrive independently.
-      await get().refreshHub().catch((error: unknown) => unattended(client, get, set)(error));
     } catch (error) {
       // A connection can disappear halfway through being asked things: the tab
       // is closing, or the daemon restarted and the shell has already pointed
@@ -2941,17 +2939,11 @@ return create<WorkbenchState>((set, get) => ({
     return sent;
   },
 
-  async refreshHub() {
-    const reply = await require_(get().client).call({ type: "hub.status" });
-    if (reply?.type === "hubStatus") set({ hub: reply.data });
-  },
-
   async pair(hubUrl) {
-    const reply = await require_(get().client).call({
+    await require_(get().client).call({
       type: "hub.pair",
       payload: { hubUrl, displayName: null },
     });
-    if (reply?.type === "hubStatus") set({ hub: reply.data });
   },
 
   async trial(hubUrl) {
@@ -2960,25 +2952,26 @@ return create<WorkbenchState>((set, get) => ({
       payload: { hubUrl, displayName: null },
     });
     if (reply?.type !== "hubClaim") return null;
-    set({ hub: reply.data.status, claim: reply.data.claim });
+    set({ claim: reply.data.claim });
     return reply.data.claim;
   },
 
   async claimLink() {
     const reply = await require_(get().client).call({ type: "hub.claimLink" });
     if (reply?.type !== "hubClaim") return null;
-    set({ hub: reply.data.status, claim: reply.data.claim });
+    set({ claim: reply.data.claim });
     return reply.data.claim;
   },
 
   async unpair() {
-    const reply = await require_(get().client).call({ type: "hub.unpair" });
-    if (reply?.type === "hubStatus") set({ hub: reply.data });
+    await require_(get().client).call({ type: "hub.unpair" });
   },
 
-  async refreshDevices() {
-    const reply = await require_(get().client).call({ type: "device.list" });
-    if (reply?.type === "devices") set({ devices: reply.data.devices, remote: reply.data.remote });
+  watchDevices() {
+    const client = get().client;
+    return client?.onDevices(view => {
+      if (get().client === client) set(view);
+    });
   },
 
   async invite() {
@@ -3010,24 +3003,21 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   async revokeDevice(deviceId) {
-    const reply = await require_(get().client).call({
+    await require_(get().client).call({
       type: "device.revoke",
       payload: { deviceId },
     });
-    if (reply?.type === "devices") set({ devices: reply.data.devices, remote: reply.data.remote });
   },
 
   async attachRelay(relayUrl, joinToken, channelCount) {
-    const reply = await require_(get().client).call({
+    await require_(get().client).call({
       type: "device.remoteAttach",
       payload: { relayUrl, joinToken: joinToken || null, ...(channelCount === undefined ? {} : { channelCount }) },
     });
-    if (reply?.type === "remoteAccess") set({ remote: reply.data });
   },
 
   async detachRelay() {
-    const reply = await require_(get().client).call({ type: "device.remoteDetach" });
-    if (reply?.type === "remoteAccess") set({ remote: reply.data });
+    await require_(get().client).call({ type: "device.remoteDetach" });
   },
 
   async answerPermission(outcome) {

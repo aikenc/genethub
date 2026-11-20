@@ -1,4 +1,5 @@
 
+import type { DeviceInfo } from "@genehub/proto";
 import { defineSpecialty, daemonEndpoint, startFaultLink, connectProductClient, type CaseContext } from "../../framework/public.ts";
 
 type Opened = Awaited<ReturnType<CaseContext["flows"]["main"]["openWorkspace"]>>;
@@ -46,10 +47,36 @@ authStateCase("reconnect-same-entry", "Reconnect preserves one device-list entry
   try { t.assertions.assert((await list(opened)).filter((item) => item.id === paired.deviceId).length === 1, "reconnect duplicated entry"); } finally { returning.close(); }
 });
 
-authStateCase("two-live-connections-one-entry", "Two live sockets for one credential share one identity", "device.list contains one authorization record and both sockets can read", ["socket mistaken for device identity", "second login invalidates first"], async (t, opened) => {
-  const first = await t.flows.main.pairDevice(opened.client, opened.daemon, "multi-socket"); const second = await t.flows.main.connectDevice(opened.daemon, first.credential, "multi-socket-2");
-  try { const replies = await Promise.all([first.client.call({ type: "workspace.list" }), second.call({ type: "workspace.list" })]); t.assertions.assert(replies.every((reply) => reply?.type === "workspaces"), "one socket could not read"); t.assertions.assert((await list(opened)).filter((item) => item.id === first.deviceId).length === 1, "two sockets made two devices"); } finally { first.client.close(); second.close(); }
-});
+authStateCase("two-live-connections-one-entry", "Two live sockets for one credential share one identity",
+  "Both sockets can read, and the subscribed authorization stays connected until the last socket closes. Revocation then removes the exact device.",
+  ["socket mistaken for device identity", "second login invalidates first", "device state requires a polling read"],
+  async (t, opened) => {
+    let view: DeviceInfo[] | undefined;
+    const unwatch = opened.client.onDevices(update => { view = update.devices; });
+    try {
+      await t.tools.waitUntil(() => view !== undefined, 10000);
+      const first = await t.flows.main.pairDevice(opened.client, opened.daemon, "multi-socket");
+      const second = await t.flows.main.connectDevice(opened.daemon, first.credential, "multi-socket-2");
+      const device = () => view?.find(item => item.id === first.deviceId);
+      try {
+        await t.tools.waitUntil(() => device()?.connected === true, 10000);
+        t.assertions.assert(view!.filter(item => item.id === first.deviceId).length === 1, "two sockets made two devices");
+        t.assertions.assert(!JSON.stringify(view).includes(first.credential.secret), "device subscription leaked the credential");
+        first.client.close();
+        const reply = await second.call({ type: "workspace.list" });
+        t.assertions.assert(reply?.type === "workspaces" && device()?.connected === true, "closing one socket took the device offline");
+      } finally {
+        first.client.close();
+        second.close();
+      }
+      await t.tools.waitUntil(() => device()?.connected === false, 10000);
+      const listed = await list(opened);
+      t.assertions.assert(listed.some(item => item.id === first.deviceId && !item.connected), "authorization was lost when sockets closed");
+      await opened.client.call({ type: "device.revoke", payload: { deviceId: first.deviceId } });
+      await t.tools.waitUntil(() => !device(), 10000);
+    } finally { unwatch(); }
+  },
+);
 
 authStateCase("independent-invites", "Two invitations can be claimed independently", "both codes mint different device ids and neither consumes the other", ["single global invite slot", "claim clears all invites"], async (t, opened) => {
   const [a, b] = await Promise.all([invite(opened), invite(opened)]); const ca = await t.flows.main.claimDeviceInvite(opened.daemon, a, "invite-a"); const cb = await t.flows.main.claimDeviceInvite(opened.daemon, b, "invite-b"); t.assertions.assert(ca.deviceId !== cb.deviceId, "independent invites shared identity");

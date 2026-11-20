@@ -61,6 +61,8 @@ function fakeClient(answers: Partial<Record<Request["type"], (request: Request) 
     },
     onNotice: () => () => {},
     onUpdateDownload: () => () => {},
+    onHub: () => () => {},
+    onDevices: () => () => {},
     onBackgroundProcesses: () => () => {},
     onSettings: () => () => {},
     onAgents: (listener: Listeners["agents"]) => {

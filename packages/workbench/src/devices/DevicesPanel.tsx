@@ -24,13 +24,11 @@ export function DevicesPanel({
   /** Only needed to open the generated link; the page works without it. */
   host?: Host;
 }) {
-  const { client, devices, remote, refreshDevices, invite, revokeDevice, attachRelay, detachRelay } =
+  const { client, devices, remote, watchDevices, invite, revokeDevice, attachRelay, detachRelay } =
     useWorkbench();
   const [machines, setMachines] = useState<PairedMachine[]>(() => listMachines());
 
-  useEffect(() => {
-    void refreshDevices();
-  }, [refreshDevices]);
+  useEffect(() => watchDevices(), [client, watchDevices]);
 
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 p-4 md:p-6">

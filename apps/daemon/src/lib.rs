@@ -103,10 +103,12 @@ impl Daemon {
         let mut link = link::Link::new(state.paths.clone(), pty.clone());
         link.attach(&state).await;
         let _ = state.link.set(link);
+        state.hub_sync.invalidate();
 
         let mut remote = remote::Remote::new(state.paths.clone(), pty);
         remote.attach(&state).await;
         let _ = state.remote.set(remote);
+        state.devices.projection.invalidate();
 
         // One per-Session dispatcher delivers chat and Human decisions. Slow
         // native handovers run independently rather than blocking other Sessions.
