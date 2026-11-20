@@ -7,6 +7,8 @@
 
 pub mod access;
 pub use access::*;
+pub mod call;
+pub use call::*;
 pub mod client_debug;
 pub use client_debug::*;
 pub mod preview_feedback;
@@ -59,8 +61,30 @@ mod tests {
 
     #[test]
     fn removed_state_paths_are_rejected_on_the_wire() {
-        for kind in ["agent.list", "agent.requests", "catalog.sync", "update.downloadState", "workspace.list", "settings.get", "session.page", "session.list", "session.changes"] {
-            assert!(serde_json::from_value::<Request>(json!({"type": kind})).is_err());
+        for request in [
+            json!({"type": "agent.list"}),
+            json!({"type": "agent.requests"}),
+            json!({"type": "catalog.sync", "payload": {"knownSessions": [], "knownWorkspaces": []}}),
+            json!({"type": "update.downloadState"}),
+            json!({"type": "workspace.list"}),
+            json!({"type": "settings.get"}),
+            json!({"type": "session.page", "payload": {"requests": []}}),
+            json!({"type": "session.list", "payload": {"lean": true}}),
+            json!({"type": "session.changes", "payload": {"workspaceIds": ["w"], "lean": true, "limit": 5}}),
+            json!({"type": "process.list"}),
+            json!({"type": "process.workspaceList", "payload": {"workspaceId": "w"}}),
+            json!({"type": "hub.status"}),
+            json!({"type": "hub.machines"}),
+            json!({"type": "device.list"}),
+            json!({"type": "access.list"}),
+            json!({"type": "fileAccess.list"}),
+            json!({"type": "provider.list"}),
+            json!({"type": "speech.capabilities"}),
+            json!({"type": "agentSpace.children", "payload": {"workspaceId": "w"}}),
+            json!({"type": "file.tree", "payload": {"workspaceId": "w", "depth": 1}}),
+            json!({"type": "git.status", "payload": {"workspaceId": "w"}}),
+        ] {
+            assert!(serde_json::from_value::<Request>(request).is_err());
         }
     }
 

@@ -2114,7 +2114,7 @@ async fn dispatch(
         }).await,
 
         // The protocol-v3 peer handshake authenticates an invitation before
-        // this RPC exists. `handle_rpc` consumes the invitation on that narrow
+        // this call exists. `handle_call` consumes the invitation on that narrow
         // bootstrap endpoint; an ordinary authenticated peer cannot claim one.
         Request::DeviceClaim { .. } => Box::pin(async move {
             Handled::err(

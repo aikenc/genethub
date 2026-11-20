@@ -8,10 +8,10 @@ dev-3 使用数据面 v4 和业务协议 v5。已认证的 peer link 复用有�
 
 - `DATA_PLANE_VERSION = 4` 定义 carrier、握手和 frame。双方的 `PeerHello.version` 与 record 必须匹配。
 - `WEB_PROTOCOL_VERSION = 5` 定义业务交换。E2EE 建立后，工作台通过独立的 `protocol.identity` 读取 `{ webProtocol }`。邀请和 claim 走各自的准入流。
-- 业务协议严格匹配。Agent 清单和目录使用单独的 `sync` logical stream；连接身份和其他未迁移命令仍使用各自现有交换。
+- 业务协议严格匹配。目录、机器状态、文件树和 Git 状态走 `sync`。动作、身份读数和显式命令走 `call`。`protocol.identity` 仍负责协商业务版本。
 
 ```text
-业务层             sync / RPC / events / asset.preview / shell.run / rtc.negotiate
+业务层             sync / call / events / asset.preview / file.read / shell.run / rtc.negotiate
                          │
 语义层             Exchange request/response + 长事件流
                          │
@@ -206,7 +206,7 @@ head 是最多 8 KiB 的 UTF-8 JSON，body 使用原始 bytes。method、metadat
 
 - `protocol.identity` 返回 `{ webProtocol }`。
 - `sync` 读取或订阅有界状态。请求指定范围与可选缓存版本。响应沿流发送带长度前缀的对象差异，终止流释放订阅。
-- `rpc`：现有业务 `Request/Reply` schema 作为 exchange body；它已不再是连接层 envelope，也没有全连接 request id、pending sequence 或 authenticated wrapper。
+- `call` 使用 `{key, name, args?, ifToken?, opId?}` 动作信封。daemon 核对目标键，再用相应的强类型处理器解析参数、检查版本和查验持久动作回执。响应保留类型化结果或错误。
 - `events`：一个长期 response body，消息使用 `u32be length + JSON`。
 - `asset.preview`：文件系统 Preview，见下文档。
 - `shell.run`：在 workspace 内执行一条命令。request body 是命令的 stdin（可以为空），response body 是 `u32be length + JSON` 的 `ShellFrame` 序列（`stdout` / `stderr` / 末帧 `exit`）。stdin 随请求一次给全而不是边打边送：命令必须等输入齐了再启动，否则先读的那一方会读到一个提前到来的 EOF；要让输入取决于命令的输出，那是终端而不是这里。

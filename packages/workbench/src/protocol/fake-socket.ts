@@ -1,11 +1,11 @@
 import type {
+  Call,
   HelloResult,
   FileNode,
   SyncOp,
   PeerHello,
   ProtocolError,
   Reply,
-  Request,
   SequencedEvent,
   ServerFrame,
   SyncRead,
@@ -24,7 +24,7 @@ import {
   type DataStream,
   type RecordCarrier,
 } from "../dataplane";
-import { WEB_PROTOCOL_VERSION } from "./codec";
+import { CALL_METHOD, WEB_PROTOCOL_VERSION, callRequest } from "./codec";
 import type { WebSocketLike } from "./client";
 import { gitChangeKey, processObjectKey } from "./sync-views";
 
@@ -333,8 +333,8 @@ export class FakeSocket implements WebSocketLike {
       this.streams.set(id, stream);
       return;
     }
-    if (method === "rpc") {
-      const request = JSON.parse(new TextDecoder().decode(body)) as Request;
+    if (method === CALL_METHOD) {
+      const request = callRequest(JSON.parse(new TextDecoder().decode(body)) as Call);
       this.sent.push({
         id,
         type: request.type,

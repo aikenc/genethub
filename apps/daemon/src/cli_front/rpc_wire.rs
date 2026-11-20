@@ -789,7 +789,10 @@ async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, 
                 known_items: None,
             }),
         ),
-        None => ("rpc", serde_json::to_vec(&request)),
+        None => (
+            genehub_proto::CALL_METHOD,
+            genehub_proto::Call::encode(request).and_then(|call| serde_json::to_vec(&call)),
+        ),
     };
     let body = body.map_err(|error| RpcError::Transport(format!("encode request: {error}")))?;
     let response = tokio::time::timeout(

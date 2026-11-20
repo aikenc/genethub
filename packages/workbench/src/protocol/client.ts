@@ -48,6 +48,7 @@ import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncBatch, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES, readMessages } from "./sync";
 import { agentRequestsFromSync, agentsFromSync, directoryBatchFromSync, directorySyncHints, fileTreeFromSync, gitStatusFromSync, processesFromSync, readObservedView, readViewReply, syncReadForRequest } from "./sync-views";
 import {
+  CALL_METHOD,
   WEB_PROTOCOL_VERSION,
   UnsupportedBusinessProtocolError,
   protocolCodec,
@@ -1579,7 +1580,7 @@ export class Client {
     const body = view ? encoder.encode(JSON.stringify(view)) : this.businessCodec.encodeRequest(request);
     const stream = endpoint.open({
       version: DATA_PLANE_VERSION,
-      method: view ? "sync" : "rpc",
+      method: view ? "sync" : CALL_METHOD,
       metadata: { diagnosticId: requestId, operation: request.type },
       bodyLength: body.byteLength,
       timeoutMs: budget,

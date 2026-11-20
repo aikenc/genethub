@@ -5,7 +5,8 @@ use std::time::Instant;
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
     ErrorCode, ExchangeRequestHead, ExchangeResponseHead, ProtocolError, ProtocolIdentity, Reply,
-    Request, ServerFrame, TransportKind, PROTOCOL_IDENTITY_METHOD, WEB_PROTOCOL_VERSION,
+    Request, ServerFrame, TransportKind, CALL_METHOD, PROTOCOL_IDENTITY_METHOD,
+    WEB_PROTOCOL_VERSION,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -258,7 +259,7 @@ impl ServerStream {
                 } = chunk;
                 drop(_connection_budget);
                 drop(_permit);
-                if self.head.method == "rpc" {
+                if self.head.method == CALL_METHOD {
                     tracing::debug!(target: "diagnostic",
                         request_id = diagnostic_id(&self.head.metadata), request_bytes = bytes.len(),
                         "RPC request chunk received");
@@ -825,7 +826,7 @@ fn dispatch(
         streams.insert(
             frame.stream_id,
             StreamState {
-                diagnostic_id: if head.method == "rpc"
+                diagnostic_id: if head.method == CALL_METHOD
                     && tracing::enabled!(target: "diagnostic", tracing::Level::DEBUG)
                 {
                     diagnostic_id(&head.metadata)
@@ -1032,7 +1033,7 @@ async fn handle_stream(mut stream: ServerStream, services: Arc<PeerServices>) ->
                 response_bytes = stream.local_bytes,
                 "data operation failed"
             );
-        } else if exchange_method == "rpc" && duration_ms >= 250 {
+        } else if exchange_method == CALL_METHOD && duration_ms >= 250 {
             tracing::debug!(
                 target: "diagnostic",
                 operation,
@@ -1042,7 +1043,7 @@ async fn handle_stream(mut stream: ServerStream, services: Arc<PeerServices>) ->
                 duration_ms,
                 request_bytes,
                 response_bytes = stream.local_bytes,
-                "RPC exchange completed"
+                "call exchange completed"
             );
         } else if exchange_method == "asset.preview" || exchange_method == "rtc.negotiate" {
             tracing::info!(
@@ -1062,10 +1063,8 @@ async fn handle_stream(mut stream: ServerStream, services: Arc<PeerServices>) ->
 }
 
 async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    if stream.head.method == "rpc" {
-        // Per-request rather than per-stream: one RPC stream carries one
-        // operation, and they do not all cost the same.
-        return handle_rpc(stream, services).await;
+    if stream.head.method == CALL_METHOD {
+        return handle_call(stream, services).await;
     }
     if stream.head.method == PROTOCOL_IDENTITY_METHOD {
         return handle_protocol_identity(stream, services).await;
@@ -1156,16 +1155,18 @@ async fn handle_protocol_identity(
     stream.finish().await
 }
 
-async fn handle_rpc(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
+async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     let body = stream.read_body(MAX_RPC_BODY_BYTES).await?;
-    let mut request: Request = match serde_json::from_slice(&body) {
+    let mut request = match serde_json::from_slice::<genehub_proto::Call>(&body)
+        .and_then(genehub_proto::Call::decode)
+    {
         Ok(request) => request,
         Err(error) => {
             return send_error(
                 stream,
                 400,
                 ErrorCode::BadRequest,
-                format!("invalid RPC operation body: {error}"),
+                format!("invalid call operation body: {error}"),
             )
             .await;
         }
@@ -1176,7 +1177,7 @@ async fn handle_rpc(stream: &mut ServerStream, services: &PeerServices) -> Resul
         operation = stream.diagnostic_operation.as_deref().unwrap_or("rpc"),
         request_id = diagnostic_id(&stream.head.metadata),
         request_bytes = body.len(),
-        "RPC request decoded"
+        "call request decoded"
     );
     if let (
         Some(invite_id),
@@ -1355,7 +1356,7 @@ async fn send_reply(stream: &mut ServerStream, reply: Reply) -> Result<()> {
     // Small RPC replies must progress even while this same peer's preview
     // is busy. Control priority applies before the physical write and still
     // uses locally owned byte permits.
-    if stream.head.method == "rpc" && body.len() <= genehub_proto::MAX_EXCHANGE_HEAD_BYTES {
+    if stream.head.method == CALL_METHOD && body.len() <= genehub_proto::MAX_EXCHANGE_HEAD_BYTES {
         stream
             .write_inner(&body, None, super::logical_connection::WriteClass::Control)
             .await?;

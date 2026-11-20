@@ -466,6 +466,13 @@ id: string, bytes: number,
  */
 at: string, };
 
+/**
+ * A call names the subject on the selected source and carries its arguments.
+ * Conditional guards and durable operation ids are interpreted by the
+ * existing authoritative handler for the named operation.
+ */
+export type Call = { key: string, name: string, args?: unknown, ifToken?: unknown, opId?: string, };
+
 export type CallerAuthority = { principalType: string, sessionId?: string, providerOperations: boolean, providerRequestCommand: string, };
 
 /**

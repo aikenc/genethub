@@ -9,6 +9,7 @@ import {
   ClientQueueFullError,
   ClientRequestTimeoutError,
   ConnectionOutcomeUnknownError,
+  WEB_PROTOCOL_VERSION,
   type ClientDiagnosticDetail,
   type ClientDiagnosticEvent,
   type ClientOptions,
@@ -99,7 +100,7 @@ describe("the logical peer connection", () => {
     expect(client.identity).toMatchObject({
       machineId: "m_local",
       fingerprint: "FP-LOCAL",
-      webProtocol: 5,
+      webProtocol: WEB_PROTOCOL_VERSION,
     });
     const types = queue.latest().sent.map((message) => message.type);
     expect(types.indexOf("protocol.identity")).toBeGreaterThanOrEqual(0);
