@@ -886,7 +886,8 @@ pub enum Request {
     },
 
     // -- files -------------------------------------------------------------
-    #[serde(rename = "file.tree", rename_all = "camelCase")]
+    #[serde(rename = "file.tree", rename_all = "camelCase", skip_deserializing)]
+    #[ts(rename = "file.tree", rename_all = "camelCase")]
     FileTree {
         workspace_id: String,
         #[serde(default)]
@@ -925,7 +926,8 @@ pub enum Request {
     },
 
     // -- git ---------------------------------------------------------------
-    #[serde(rename = "git.status", rename_all = "camelCase")]
+    #[serde(rename = "git.status", rename_all = "camelCase", skip_deserializing)]
+    #[ts(rename = "git.status", rename_all = "camelCase")]
     GitStatus { workspace_id: String },
     #[serde(rename = "git.diff", rename_all = "camelCase")]
     GitDiff {

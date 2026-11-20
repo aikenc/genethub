@@ -17,7 +17,7 @@ export function FileTree({
   checked,
   selecting = false,
   onOpen,
-  onExpand,
+  observe,
   onActivate,
   onToggle,
 }: {
@@ -26,7 +26,7 @@ export function FileTree({
   checked?: ReadonlySet<string>;
   selecting?: boolean;
   onOpen(path: string): void;
-  onExpand(path: string): void;
+  observe(path: string): (() => void) | undefined;
   /** Normal-mode focus for paste / new-folder targets (folders and files). */
   onActivate?(path: string, node: FileNode): void;
   onToggle?(path: string): void;
@@ -42,7 +42,7 @@ export function FileTree({
           checked={checked}
           selecting={selecting}
           onOpen={onOpen}
-          onExpand={onExpand}
+          observe={observe}
           onActivate={onActivate}
           onToggle={onToggle}
         />
@@ -58,7 +58,7 @@ function Node({
   checked,
   selecting,
   onOpen,
-  onExpand,
+  observe,
   onActivate,
   onToggle,
 }: {
@@ -68,25 +68,18 @@ function Node({
   checked?: ReadonlySet<string>;
   selecting: boolean;
   onOpen(path: string): void;
-  onExpand(path: string): void;
+  observe(path: string): (() => void) | undefined;
   onActivate?(path: string, node: FileNode): void;
   onToggle?(path: string): void;
 }) {
   const [open, setOpen] = useState(false);
-  // Older daemons serialized Rust None as JSON null even though the generated
-  // TypeScript contract said this optional field was absent. Normalize both:
-  // attempting null.map() here used to unmount the complete React workbench.
-  const children = node.children ?? undefined;
+  const children = node.children;
   const isChecked = checked?.has(node.path) ?? false;
   const highlighted = selecting ? isChecked : selected === node.path;
 
-  // A root refresh intentionally replaces its shallow listing. Nodes keep
-  // their React key (and therefore their open state), then refill their own
-  // subtree. Without this an open folder became an endless "载入中" row after
-  // refresh because expansion was only requested from the click handler.
   useEffect(() => {
-    if (node.isDir && open && children === undefined) onExpand(node.path);
-  }, [children, node.isDir, node.path, onExpand, open]);
+    if (node.isDir && open) return observe(node.path);
+  }, [node.isDir, node.path, observe, open]);
 
   return (
     <li role="none">
@@ -106,9 +99,7 @@ function Node({
           onClick={(event) => {
             event.stopPropagation();
             if (!node.isDir) return;
-            const next = !open;
-            setOpen(next);
-            if (next) onExpand(node.path);
+            setOpen(!open);
           }}
         >
           {node.isDir ? (open ? "▾" : "▸") : ""}
@@ -130,9 +121,7 @@ function Node({
               onOpen(node.path);
               return;
             }
-            const next = !open;
-            setOpen(next);
-            if (next) onExpand(node.path);
+            setOpen(!open);
           }}
         >
           {selecting ? (
@@ -165,7 +154,7 @@ function Node({
                 checked={checked}
                 selecting={selecting}
                 onOpen={onOpen}
-                onExpand={onExpand}
+                observe={observe}
                 onActivate={onActivate}
                 onToggle={onToggle}
               />

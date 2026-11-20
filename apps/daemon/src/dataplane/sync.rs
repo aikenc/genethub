@@ -14,7 +14,7 @@ use super::endpoint::{send_error, PeerServices, ServerStream};
 use crate::authz::{Principal, StreamMethod};
 use crate::state::Shared;
 
-type Objects = BTreeMap<String, Value>;
+pub(super) type Objects = BTreeMap<String, Value>;
 
 #[derive(Default)]
 pub(crate) struct Projection {
@@ -205,6 +205,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     };
     let has_query = request.query.is_some();
     match request.scope.as_str() {
+        "file-tree" | "git-status" => handle_workspace_view(stream, services, request).await,
         "agents" if request.known_items.is_none() && !has_query => {
             handle_projection(
                 stream,
@@ -486,6 +487,107 @@ async fn handle_read_view(
     let snapshot = Snapshot::new(objects)?;
     respond(stream).await?;
     write_batch(stream, &snapshot.batch(None, None)).await?;
+    stream.finish().await
+}
+
+async fn handle_workspace_view(
+    stream: &mut ServerStream,
+    services: &PeerServices,
+    request: SyncRead,
+) -> Result<()> {
+    use super::workspace_views::{git_objects, tree_objects, TreeQuery, View};
+
+    let view = match request.query.clone() {
+        Some(query) if request.scope == "file-tree" => serde_json::from_value::<TreeQuery>(query)
+            .map(|mut query| {
+                query.depth = Some(query.depth.unwrap_or(2).min(8));
+                View::Tree(query)
+            })
+            .map_err(|_| "invalid file tree query"),
+        Some(query) => serde_json::from_value::<WorkspaceQuery>(query)
+            .map(|query| View::Git(query.workspace_id))
+            .map_err(|_| "invalid Git status query"),
+        None => Err("workspace view needs a query"),
+    };
+    let view = match view {
+        Ok(view)
+            if request.known_items.is_none()
+                && (!request.watch
+                    || !matches!(&view, View::Tree(query) if query.depth != Some(1))) =>
+        {
+            view
+        }
+        Err(message) => return send_error(stream, 400, ErrorCode::BadRequest, message).await,
+        Ok(_) => {
+            return send_error(
+                stream,
+                400,
+                ErrorCode::BadRequest,
+                "invalid workspace observation scope",
+            )
+            .await
+        }
+    };
+    let query = || match &view {
+        View::Tree(query) => genehub_proto::Request::FileTree {
+            workspace_id: query.workspace_id.clone(),
+            path: query.path.clone(),
+            depth: query.depth,
+        },
+        View::Git(workspace) => genehub_proto::Request::GitStatus {
+            workspace_id: workspace.clone(),
+        },
+    };
+    let state = &services.state;
+    let read = || async {
+        let principal = Principal::of(state, &services.access);
+        crate::router::handle(state, services.access.transport, &principal, query())
+            .await
+            .reply
+    };
+    let objects = |reply| match reply {
+        genehub_proto::Reply::FileTree(tree) => tree_objects(tree),
+        genehub_proto::Reply::GitStatus(status) => git_objects(status),
+        _ => anyhow::bail!("unexpected workspace view result"),
+    };
+    if request.watch {
+        let Some(source) = state.workspace_views.observe(view.clone()) else {
+            return send_error(
+                stream,
+                429,
+                ErrorCode::BadRequest,
+                "workspace observation budget is full",
+            )
+            .await;
+        };
+        return handle_projection(stream, services, &source, request, || async {
+            match read().await {
+                Ok(reply) => objects(reply),
+                Err(error) => Ok(Objects::from([(
+                    "error".into(),
+                    serde_json::to_value(error)?,
+                )])),
+            }
+        })
+        .await;
+    }
+
+    let reply = match read().await {
+        Ok(reply) => reply,
+        Err(error) => return send_error(stream, 400, error.code, error.message).await,
+    };
+    if !may_publish(services) {
+        return send_error(
+            stream,
+            403,
+            ErrorCode::Forbidden,
+            "sync authorization revoked",
+        )
+        .await;
+    }
+    let snapshot = Snapshot::new(objects(reply)?)?;
+    respond(stream).await?;
+    write_batch(stream, &snapshot.batch(None, request.known.as_deref())).await?;
     stream.finish().await
 }
 

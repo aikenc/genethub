@@ -9,6 +9,8 @@ import type {
   CatalogKnownSession,
   CatalogKnownWorkspace,
   HelloResult,
+  FileNode,
+  GitStatus,
   HubStatus,
   PeerWelcome,
   ProtocolError,
@@ -44,7 +46,7 @@ import {
 } from "../dataplane";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncBatch, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES, readMessages } from "./sync";
-import { agentRequestsFromSync, agentsFromSync, directoryBatchFromSync, directorySyncHints, processesFromSync, readViewReply, syncReadForRequest } from "./sync-views";
+import { agentRequestsFromSync, agentsFromSync, directoryBatchFromSync, directorySyncHints, fileTreeFromSync, gitStatusFromSync, processesFromSync, readObservedView, readViewReply, syncReadForRequest } from "./sync-views";
 import {
   WEB_PROTOCOL_VERSION,
   UnsupportedBusinessProtocolError,
@@ -454,6 +456,24 @@ export class Client {
     return () => this.ptyListeners.delete(listener);
   }
 
+  onFileTree(
+    workspaceId: string, path: string | null,
+    onChange: (tree: FileNode) => void, onError: (problem: string) => void,
+  ): () => void {
+    return this.followSync("file-tree", objects => readObservedView(objects, fileTreeFromSync, onChange, onError), {
+      query: { workspaceId, path, depth: 1 }, onError,
+    });
+  }
+
+  onGitStatus(
+    workspaceId: string,
+    onChange: (status: GitStatus) => void, onError: (problem: string) => void,
+  ): () => void {
+    return this.followSync("git-status", objects => readObservedView(objects, gitStatusFromSync, onChange, onError), {
+      query: { workspaceId }, onError,
+    });
+  }
+
   onHub(listener: (status: HubStatus) => void): () => void {
     return this.followSync("hub-status", objects => {
       const reply = readViewReply("hub-status", objects);
@@ -499,7 +519,11 @@ export class Client {
   }
 
   /** Watch one source-owned view. Closing the stream releases the source. */
-  followSync(scope: string, onChange: (objects: ReadonlyMap<string, unknown>, initial: boolean) => void): () => void {
+  followSync(
+    scope: string,
+    onChange: (objects: ReadonlyMap<string, unknown>, initial: boolean) => void,
+    options?: { query: unknown; onError(problem: string): void },
+  ): () => void {
     let cache = new Map<string, unknown>();
     let known: string | null = null;
     let stream: DataStream | null = null;
@@ -512,7 +536,7 @@ export class Client {
     };
     const connect = () => {
       if (stream || this.stopped || this.connectionState !== "ready" || !this.identity) return;
-      const request: SyncRead = { scope, watch: true, known };
+      const request: SyncRead = { scope, watch: true, known, query: options?.query };
       const body = encoder.encode(JSON.stringify(request));
       const active = this.requireReadyEndpoint().open({
         version: DATA_PLANE_VERSION, method: "sync", metadata: null, bodyLength: body.byteLength,
@@ -540,6 +564,7 @@ export class Client {
         if (stream !== active) return;
         stopStream();
         this.report(error);
+        options?.onError(error instanceof Error ? error.message : String(error));
         if (!(error instanceof ProtocolError_)) retry = setTimeout(connect, 500);
       });
     };

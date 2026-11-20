@@ -1,4 +1,4 @@
-import type { Reply, Request } from "@genehub/proto";
+import type { FileNode, GitStatus, Reply, Request } from "@genehub/proto";
 import type { ProviderInfo } from "@genehub/proto";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -24,12 +24,32 @@ import { browserHost } from "../host";
  */
 function stubDaemon(answers: Partial<Record<Request["type"], (payload: never) => Reply>>) {
   const calls: Request[] = [];
+  const observed = new Set<() => void>();
+  const answer = (request: Request) => answers[request.type]?.((request as { payload?: never }).payload as never);
+  const observe = (request: Request, listener: (reply: Reply | undefined) => void) => {
+    calls.push(request);
+    const publish = () => listener(answer(request));
+    observed.add(publish);
+    publish();
+    return () => { observed.delete(publish); };
+  };
   const client = {
     call: async (request: Request) => {
       calls.push(request);
-      const answer = answers[request.type];
-      return answer?.((request as { payload?: never }).payload as never);
+      const result = answer(request);
+      if (request.type === "git.commit" && result?.type === "gitCommit") {
+        for (const publish of observed) publish();
+      }
+      return result;
     },
+    onFileTree: (workspaceId: string, path: string | null, listener: (data: FileNode) => void) =>
+      observe({ type: "file.tree", payload: { workspaceId, path, depth: 1 } }, reply => {
+        if (reply?.type === "fileTree") listener(reply.data);
+      }),
+    onGitStatus: (workspaceId: string, listener: (data: GitStatus) => void) =>
+      observe({ type: "git.status", payload: { workspaceId } }, reply => {
+        if (reply?.type === "gitStatus") listener(reply.data);
+      }),
     onPty: () => () => {},
     onNotice: () => () => {},
     onUpdateDownload: () => () => {},
@@ -66,9 +86,6 @@ function install(client: Client) {
     sessions: [],
     activeWorkspaceId: "w1",
     activeSessionId: null,
-    tree: null,
-    git: null,
-    diff: null,
     settings: null,
     agents: [],
   });
@@ -76,9 +93,6 @@ function install(client: Client) {
 
 beforeEach(() => {
   useWorkbench.setState({
-    tree: null,
-    git: null,
-    diff: null,
     settings: null,
     log: null,
     update: null,
@@ -299,13 +313,10 @@ describe("the files panel", () => {
                 name: "demo",
                 path: "r_demo",
                 isDir: true,
-                // This is the exact shape older Rust daemons emitted for None.
-                // Clicking it must not call null.map() and unmount the page.
                 children: [{
                   name: "docs",
                   path: "r_demo/docs",
                   isDir: true,
-                  children: null as never,
                 }],
               },
             },
@@ -398,7 +409,7 @@ describe("the changes panel", () => {
     expect(screen.getByRole("button", { name: "提交全部改动" })).toBeEnabled();
   });
 
-  it("commits, then reloads the status rather than trusting its own copy", async () => {
+  it("shows committed status from the existing subscription", async () => {
     let clean = false;
     const { client, calls } = stubDaemon({
       "git.status": () => ({
@@ -422,7 +433,7 @@ describe("the changes panel", () => {
     await userEvent.click(screen.getByRole("button", { name: "提交全部改动" }));
 
     await screen.findByText("工作区干净");
-    expect(calls.filter((call) => call.type === "git.status")).toHaveLength(2);
+    expect(calls.filter((call) => call.type === "git.status")).toHaveLength(1);
   });
 });
 

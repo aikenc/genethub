@@ -1,5 +1,5 @@
 import type {
-  AccessReport, FileAccessInfo, ProviderInfo, SpeechCapabilities, AgentInfo, AgentUserRequest, BackgroundProcess, DeviceInfo, RemoteAccess, HubStatus, HubMachine, CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace,
+  AccessReport, FileAccessInfo, FileNode, GitChange, GitStatus, ProtocolError, ProviderInfo, SpeechCapabilities, AgentInfo, AgentUserRequest, BackgroundProcess, DeviceInfo, RemoteAccess, HubStatus, HubMachine, CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace,
   CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncRead, Request, Reply, Settings, SessionPageResult, WorkspaceInfo, SessionSummary, SessionChangesResult,
 } from "@genehub/proto";
 import { DataPlaneError } from "../dataplane";
@@ -57,6 +57,49 @@ function devicesFromSync(objects: ReadonlyMap<string, unknown>): { devices: Devi
     return device;
   });
   return { devices, remote };
+}
+
+export function readObservedView<T>(
+  objects: ReadonlyMap<string, unknown>,
+  read: (objects: ReadonlyMap<string, unknown>) => T,
+  change: (value: T) => void,
+  error: (problem: string) => void,
+): void {
+  const failure = objects.get("error") as ProtocolError | undefined;
+  if (failure) error(failure.message);
+  else change(read(objects));
+}
+
+export function fileTreeFromSync(objects: ReadonlyMap<string, unknown>): FileNode {
+  const seen = new Set<string>();
+  function node(path: unknown): FileNode {
+    if (typeof path !== "string" || seen.has(path)) throw new DataPlaneError("invalid file tree path");
+    seen.add(path);
+    const value = objects.get(`node/${path}`) as FileNode | undefined;
+    if (!value || value.path !== path) throw new DataPlaneError("file tree has a missing node");
+    const children = objects.get(`children/${path}`);
+    if (children === undefined) return value;
+    if (!Array.isArray(children)) throw new DataPlaneError("invalid file tree membership");
+    return { ...value, children: children.map(node) };
+  }
+  return node(objects.get("root"));
+}
+
+export function gitChangeKey(change: GitChange): string {
+  return JSON.stringify([change.path, change.staged]);
+}
+
+export function gitStatusFromSync(objects: ReadonlyMap<string, unknown>): GitStatus {
+  const order = objects.get("order");
+  const meta = objects.get("meta") as Omit<GitStatus, "changes"> | undefined;
+  if (!Array.isArray(order) || typeof meta?.clean !== "boolean") throw new DataPlaneError("invalid git view");
+  const changes = order.map((key: unknown) => {
+    if (typeof key !== "string") throw new DataPlaneError("invalid git change key");
+    const row = objects.get(key) as GitChange | undefined;
+    if (!row || gitChangeKey(row) !== key) throw new DataPlaneError("git view has a missing change");
+    return row;
+  });
+  return { ...meta, changes };
 }
 
 export function directorySyncHints(known: { sessions: CatalogKnownSession[]; workspaces: CatalogKnownWorkspace[] }): Record<string, string> {
@@ -134,6 +177,8 @@ export function syncReadForRequest(request: Request): SyncRead | undefined {
     case "fileAccess.list": return { ...read, scope: "file-access" };
     case "speech.capabilities": return { ...read, scope: "speech-capabilities" };
     case "agentSpace.children": return { ...read, scope: "space-children", query: request.payload };
+    case "file.tree": return { ...read, scope: "file-tree", query: request.payload };
+    case "git.status": return { ...read, scope: "git-status", query: request.payload };
     case "hub.status": return { ...read, scope: "hub-status" };
     case "hub.machines": return { ...read, scope: "hub-machines" };
     case "device.list": return { ...read, scope: "devices" };
@@ -150,6 +195,8 @@ export function syncReadForRequest(request: Request): SyncRead | undefined {
 export function readViewReply(scope: string, objects: ReadonlyMap<string, unknown>): Reply {
   if (scope === "agents") return { type: "agents", data: agentsFromSync(objects) };
   if (scope === "agent-requests") return { type: "agentRequests", data: agentRequestsFromSync(objects) };
+  if (scope === "file-tree") return { type: "fileTree", data: fileTreeFromSync(objects) };
+  if (scope === "git-status") return { type: "gitStatus", data: gitStatusFromSync(objects) };
   if (scope === "devices") return { type: "devices", data: devicesFromSync(objects) };
   if (scope === "processes") return { type: "processes", data: processesFromSync(objects) };
   if (!objects.has("result")) throw new DataPlaneError("state view result missing");

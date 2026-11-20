@@ -1,10 +1,11 @@
+import type { GitStatus } from "@genehub/proto";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
   {
     id: "journey.session.git-commit",
     title: "Changes made by the agent show up in git and can be committed",
-    oracle: "git.status lists result.txt then git.commit leaves a clean tree",
+    oracle: "git.status lists result.txt, and the existing status observer reports a clean tree when git.commit completes",
     catches: ["status from memory", "commit without the file"],
     tags: ["core", "session", "filesystem", "parity"],
     llm: { default: "mock", realEligible: true },
@@ -21,7 +22,11 @@ defineJourney(
       lease: t.env,
       task: t.data.tasks.writeFile("result.txt", "DONE"),
     });
+    let observed: GitStatus | undefined;
+    let observationError: string | undefined;
+    const stop = result.client.onGitStatus(result.workspaceId, status => { observed = status; }, error => { observationError = error; });
     try {
+      await t.tools.waitUntil(() => observed?.changes.some(change => change.path === "result.txt") ?? false, 10000);
       const status = await result.client.call({
         type: "git.status",
         payload: { workspaceId: result.workspaceId },
@@ -39,12 +44,15 @@ defineJourney(
         commit?.type === "gitCommit" && commit.data.commit.length === 40,
         "git.commit did not return a SHA",
       );
+      await t.tools.waitUntil(() => observed?.clean === true, 10000);
+      t.assertions.assert(!observationError, "git observation reported an error");
       const after = await result.client.call({
         type: "git.status",
         payload: { workspaceId: result.workspaceId },
       });
       t.assertions.assert(after?.type === "gitStatus" && after.data.clean, "tree dirty after commit");
     } finally {
+      stop();
       result.client.close();
       result.daemon.stop();
       await result.mock.stop();

@@ -1,8 +1,8 @@
 import type { FileNode } from "@genehub/proto";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { warnOp } from "../session/op-log";
-import { graft, useWorkbench } from "../session/store";
+import { currentWorkspace, useWorkbench } from "../session/store";
 import { FileTree } from "./FileTree";
 
 type Clipboard = {
@@ -14,29 +14,23 @@ type SelectIntent = "copy" | "cut" | "delete";
 
 /** File-system entry point for the in-workbench Asset Preview float. */
 export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
-  const {
-    tree: sharedTree,
-    loadTree: sharedLoadTree,
-    client,
-    activeWorkspaceId: currentWorkspaceId,
-    activeSessionId,
-    openPreviewFloat,
-  } = useWorkbench();
-  const activeWorkspaceId = workspaceId ?? currentWorkspaceId;
-  const [scopedTree, setScopedTree] = useState<FileNode | null>(null);
-  const requestOwner = useRef({ client, workspaceId });
-  requestOwner.current = { client, workspaceId };
-  const tree = workspaceId ? scopedTree : sharedTree;
-  const loadTree = useCallback(async (path?: string) => {
-    if (!workspaceId) return sharedLoadTree(path);
-    if (!client) return;
-    const owner = requestOwner.current;
-    try {
-      const reply = await client.call({ type: "file.tree", payload: { workspaceId, path: path ?? null, depth: 1 } });
-      if (requestOwner.current.client !== owner.client || requestOwner.current.workspaceId !== owner.workspaceId) return;
-      if (reply?.type === "fileTree") setScopedTree((current) => path && current ? graft(current, path, reply.data) : reply.data);
-    } catch (cause) { setError(String(cause)); }
-  }, [client, workspaceId, sharedLoadTree]);
+  const { client, activeSessionId, openPreviewFloat } = useWorkbench();
+  const activeWorkspaceId = useWorkbench(state => workspaceId ?? currentWorkspace(state));
+  const [views, setViews] = useState<{
+    client: typeof client; workspace: string; scopes: ReadonlyMap<string | null, FileNode>;
+  }>();
+  const scoped = views?.client === client && views?.workspace === activeWorkspaceId ? views.scopes : undefined;
+  const tree = useMemo(() => {
+    let root = scoped?.get(null);
+    if (!root || !scoped) return null;
+    const branches = [...scoped.entries()].filter(([path]) => path !== null)
+      .sort(([a], [b]) => a!.length - b!.length);
+    for (const [path, branch] of branches) root = graft(root, path!, branch);
+    return root;
+  }, [scoped]);
+  const owner = useRef({ client, workspace: activeWorkspaceId });
+  owner.current = { client, workspace: activeWorkspaceId };
+  const [viewError, setViewError] = useState<string | null>(null);
   const [focusPath, setFocusPath] = useState<string | null>(null);
   const [focusIsDir, setFocusIsDir] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -47,46 +41,48 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const [newFolderName, setNewFolderName] = useState("新建文件夹");
   const [selectIntent, setSelectIntent] = useState<SelectIntent | null>(null);
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
-  const refreshInFlight = useRef(false);
+  const accept = useCallback((path: string | null, subtree: FileNode) => {
+    if (!activeWorkspaceId || owner.current.client !== client || owner.current.workspace !== activeWorkspaceId) return;
+    setViews(previous => {
+      const scopes = new Map(previous?.client === client && previous.workspace === activeWorkspaceId ? previous.scopes : []);
+      scopes.set(path, subtree);
+      return { client, workspace: activeWorkspaceId, scopes };
+    });
+    setViewError(null);
+  }, [client, activeWorkspaceId]);
 
-  const refresh = useCallback(async () => {
-    // Browsers commonly dispatch visibilitychange and focus together. One
-    // request is enough, and prevents an older root response racing a newer
-    // one back into the shared tree.
-    if (!client || !activeWorkspaceId || refreshInFlight.current) return;
-    refreshInFlight.current = true;
+  const observe = useCallback((path: string | null) => {
+    if (!client || !activeWorkspaceId) return;
+    const stop = client.onFileTree(activeWorkspaceId, path, subtree => accept(path, subtree), problem => {
+      if (owner.current.client === client && owner.current.workspace === activeWorkspaceId) setViewError(problem);
+    });
+    return () => {
+      stop();
+      setViews(previous => {
+        if (previous?.client !== client || previous.workspace !== activeWorkspaceId || !previous.scopes.has(path)) return previous;
+        const scopes = new Map(previous.scopes);
+        scopes.delete(path);
+        return { ...previous, scopes };
+      });
+    };
+  }, [client, activeWorkspaceId, accept]);
+
+  useEffect(() => observe(null), [observe]);
+
+  const refresh = async () => {
+    if (!client || !activeWorkspaceId || refreshing) return;
     setRefreshing(true);
     try {
-      await loadTree();
+      const reply = await client.call({
+        type: "file.tree", payload: { workspaceId: activeWorkspaceId, path: null, depth: 1 },
+      });
+      if (reply?.type === "fileTree") accept(null, reply.data);
+    } catch (cause) {
+      setViewError(String(cause));
     } finally {
-      refreshInFlight.current = false;
       setRefreshing(false);
     }
-  }, [activeWorkspaceId, client, loadTree]);
-  const expand = useCallback(
-    (path: string) => {
-      void loadTree(path);
-    },
-    [loadTree],
-  );
-
-  useEffect(() => {
-    // Mounting the pane is itself a refresh. The tree lives in the shared store,
-    // so checking only `!tree` left a reopened Files tab permanently stale.
-    void refresh();
-  }, [refresh]);
-
-  useEffect(() => {
-    const visible = () => {
-      if (document.visibilityState === "visible") void refresh();
-    };
-    window.addEventListener("focus", visible);
-    document.addEventListener("visibilitychange", visible);
-    return () => {
-      window.removeEventListener("focus", visible);
-      document.removeEventListener("visibilitychange", visible);
-    };
-  }, [refresh]);
+  };
 
   const open = (path: string) => {
     const deviceHandle = client?.identity?.machineId;
@@ -138,9 +134,6 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     setError(null);
     try {
       await action();
-      await loadTree();
-      const directory = targetDirectory();
-      if (directory) await loadTree(directory);
     } catch (failure) {
       setError(warnOp(op, failure));
     } finally {
@@ -396,6 +389,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
         </p>
       )}
       <div className="min-h-0 flex-1 overflow-y-auto p-1">
+        {viewError ? <p role="alert" className="p-2 text-xs text-danger">{viewError}</p> : null}
         {tree ? (
           <FileTree
             root={tree}
@@ -403,7 +397,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
             checked={checked}
             selecting={selecting}
             onOpen={open}
-            onExpand={expand}
+            observe={observe}
             onActivate={activate}
             onToggle={toggleChecked}
           />
@@ -450,4 +444,11 @@ function collectNamesUnder(node: FileNode | null, directory: string, taken: Set<
     return;
   }
   for (const child of node.children ?? []) collectNamesUnder(child, directory, taken);
+}
+
+
+function graft(tree: FileNode, path: string, subtree: FileNode): FileNode {
+  if (tree.path === path) return subtree;
+  if (!tree.children) return tree;
+  return { ...tree, children: tree.children.map((child) => graft(child, path, subtree)) };
 }

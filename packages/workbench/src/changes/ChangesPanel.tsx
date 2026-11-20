@@ -1,7 +1,7 @@
-import type { GitChangeKind } from "@genehub/proto";
-import { useCallback, useEffect, useRef, useState } from "react";
+import type { GitChangeKind, GitStatus } from "@genehub/proto";
+import { useEffect, useRef, useState } from "react";
 
-import { useWorkbench } from "../session/store";
+import { currentWorkspace, useWorkbench } from "../session/store";
 
 /**
  * What the agent actually changed, and a way to commit it.
@@ -11,50 +11,57 @@ import { useWorkbench } from "../session/store";
  * same reason — reviewing and recording a change belong in the same place.
  */
 export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
-  const { git: sharedGit, diff: sharedDiff, refreshGit: sharedRefresh, loadDiff: sharedLoadDiff, commit: sharedCommit, client } = useWorkbench();
-  const [localGit, setLocalGit] = useState<typeof sharedGit>(null);
-  const [localDiff, setLocalDiff] = useState<string | null>(null);
+  const client = useWorkbench(state => state.client);
+  const target = useWorkbench(state => workspaceId ?? currentWorkspace(state));
+  const [git, setGit] = useState<GitStatus | null>(null);
+  const [diff, setDiff] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const owner = useRef({ client, workspaceId });
-  owner.current = { client, workspaceId };
+  const owner = useRef({ client, target });
+  owner.current = { client, target };
   const diffSequence = useRef(0);
-  const git = workspaceId ? localGit : sharedGit;
-  const diff = workspaceId ? localDiff : sharedDiff;
-  const refreshGit = useCallback(async () => {
-    if (!workspaceId) return sharedRefresh();
-    if (!client) return;
-    try {
-      const reply = await client.call({ type: "git.status", payload: { workspaceId } });
-      if (owner.current.client !== client || owner.current.workspaceId !== workspaceId) return;
-      if (reply?.type === "gitStatus") { setLocalGit(reply.data); setError(null); }
-    } catch (cause) { setError(String(cause)); }
-  }, [client, workspaceId, sharedRefresh]);
-  const loadDiff = async (path?: string) => {
-    if (!workspaceId) return sharedLoadDiff(path);
-    if (!client) return;
-    const sequence = ++diffSequence.current;
-    try {
-      const reply = await client.call({ type: "git.diff", payload: { workspaceId, path: path ?? null } });
-      if (owner.current.client !== client || owner.current.workspaceId !== workspaceId || sequence !== diffSequence.current) return;
-      if (reply?.type === "gitDiff") setLocalDiff(reply.data.diff);
-    } catch (cause) { setError(String(cause)); }
-  };
-  const commit = async (message: string) => {
-    if (!workspaceId) return sharedCommit(message);
-    if (!client) return;
-    try {
-      await client.call({ type: "git.commit", payload: { workspaceId, message, paths: [] } });
-      setLocalDiff(null);
-      await refreshGit();
-    } catch (cause) { setError(String(cause)); throw cause; }
-  };
   const [selected, setSelected] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (client && !git) void refreshGit();
-  }, [client, git, refreshGit]);
+    setGit(null);
+    setDiff(null);
+    setSelected(null);
+    setError(null);
+    if (!client || !target) return;
+    return client.onGitStatus(target, status => {
+      setGit(status);
+      setError(null);
+    }, setError);
+  }, [client, target]);
+
+  const refreshGit = async () => {
+    if (!client || !target) return;
+    try {
+      const reply = await client.call({ type: "git.status", payload: { workspaceId: target } });
+      if (owner.current.client !== client || owner.current.target !== target) return;
+      if (reply?.type === "gitStatus") { setGit(reply.data); setError(null); }
+    } catch (cause) { setError(String(cause)); }
+  };
+
+  const loadDiff = async (path?: string) => {
+    if (!client || !target) return;
+    const sequence = ++diffSequence.current;
+    try {
+      const reply = await client.call({ type: "git.diff", payload: { workspaceId: target, path: path ?? null } });
+      if (owner.current.client !== client || owner.current.target !== target || sequence !== diffSequence.current) return;
+      if (reply?.type === "gitDiff") setDiff(reply.data.diff);
+    } catch (cause) { setError(String(cause)); }
+  };
+
+  const commit = async (message: string) => {
+    if (!client || !target) return;
+    await client.call({ type: "git.commit", payload: { workspaceId: target, message, paths: [] } });
+    if (owner.current.client === client && owner.current.target === target) {
+      diffSequence.current += 1;
+      setDiff(null);
+    }
+  };
 
   return (
     <div className="flex h-full min-h-0 flex-col md:flex-row">

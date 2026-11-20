@@ -1,5 +1,7 @@
 import type {
   HelloResult,
+  FileNode,
+  SyncOp,
   PeerHello,
   ProtocolError,
   Reply,
@@ -24,12 +26,25 @@ import {
 } from "../dataplane";
 import { WEB_PROTOCOL_VERSION } from "./codec";
 import type { WebSocketLike } from "./client";
-import { processObjectKey } from "./sync-views";
+import { gitChangeKey, processObjectKey } from "./sync-views";
 
 interface Sent {
   id: string;
   type: string;
   payload?: Record<string, unknown>;
+}
+
+function fileTreeOps(root: FileNode): SyncOp[] {
+  const ops: SyncOp[] = [{ op: "put", key: "root", value: root.path }];
+  const append = ({ children, ...node }: FileNode) => {
+    ops.push({ op: "put", key: `node/${node.path}`, value: node });
+    if (children) {
+      ops.push({ op: "put", key: `children/${node.path}`, value: children.map(child => child.path) });
+      children.forEach(append);
+    }
+  };
+  append(root);
+  return ops;
 }
 
 export const TEST_PEER_SECRET = "a".repeat(64);
@@ -140,7 +155,12 @@ export class FakeSocket implements WebSocketLike {
       const ops = payload.type === "agents" ? [
         { op: "put", key: "order", value: payload.data.map(agent => agent.id) },
         ...payload.data.map(agent => ({ op: "put", key: `agent/${agent.id}`, value: agent })),
-      ] : payload.type === "devices" ? [
+      ] : payload.type === "fileTree" ? fileTreeOps(payload.data)
+        : payload.type === "gitStatus" ? [
+          { op: "put", key: "order", value: payload.data.changes.map(gitChangeKey) },
+          { op: "put", key: "meta", value: { branch: payload.data.branch, clean: payload.data.clean } },
+          ...payload.data.changes.map(change => ({ op: "put", key: gitChangeKey(change), value: change })),
+        ] : payload.type === "devices" ? [
         { op: "put", key: "order", value: payload.data.devices.map(device => `device/${device.id}`) },
         { op: "put", key: "remote", value: payload.data.remote },
         ...payload.data.devices.map(device => ({ op: "put", key: `device/${device.id}`, value: device })),
@@ -303,7 +323,7 @@ export class FakeSocket implements WebSocketLike {
     }
     if (method === "sync") {
       const request = JSON.parse(new TextDecoder().decode(body)) as SyncRead;
-      const types: Record<string, string> = { "providers": "provider.list", "access": "access.list", "file-access": "fileAccess.list", "speech-capabilities": "speech.capabilities", "space-children": "agentSpace.children", agents: "agent.list", devices: "device.list", "hub-status": "hub.status", "hub-machines": "hub.machines", "workspace-list": "workspace.list", settings: "settings.get", "session-pages": "session.page", "session-list": "session.list", "session-changes": "session.changes" };
+      const types: Record<string, string> = { "providers": "provider.list", "access": "access.list", "file-access": "fileAccess.list", "speech-capabilities": "speech.capabilities", "space-children": "agentSpace.children", agents: "agent.list", "file-tree": "file.tree", "git-status": "git.status", devices: "device.list", "hub-status": "hub.status", "hub-machines": "hub.machines", "workspace-list": "workspace.list", settings: "settings.get", "session-pages": "session.page", "session-list": "session.list", "session-changes": "session.changes" };
       this.sent.push({
         id, type: request.watch ? method : request.scope === "processes"
           ? request.query ? "process.workspaceList" : "process.list"

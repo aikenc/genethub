@@ -1,13 +1,14 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+import type { FileNode } from "@genehub/proto";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
   {
     id: "journey.workspace.browse-and-edit",
     title: "Files can be browsed and edited through the workspace",
-    oracle: "file.tree shows src/ and file.write changes disk",
+    oracle: "file.tree shows src/ and file.write changes disk; the shallow scope emits changes from both a write call and an external edit",
     catches: ["tree from memory", "write ignored"],
     tags: ["core", "workspace", "filesystem", "parity"],
     expectedDurationMs: 20_000,
@@ -20,12 +21,23 @@ defineJourney(
     writeFileSync(path.join(t.env.workspace, "src/main.rs"), "fn main() {}");
     writeFileSync(path.join(t.env.workspace, "README.md"), "# hi");
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+    let directory: FileNode | undefined;
+    let observationError: string | undefined;
+    let resumed: FileNode | undefined;
+    let stopResumed: (() => void) | undefined;
+    const stop = opened.client.onFileTree(
+      opened.workspaceId,
+      `${opened.rootHandle}/src`,
+      node => { directory = node; },
+      message => { observationError = message; },
+    );
     try {
       const tree = await opened.client.call({
         type: "file.tree",
         payload: { workspaceId: opened.workspaceId, path: null, depth: 3 },
       });
       t.assertions.assert(tree?.type === "fileTree", `unexpected ${tree?.type}`);
+      await t.tools.waitUntil(() => directory?.children?.some(node => node.name === "main.rs") ?? false, 10000);
       const children = tree?.type === "fileTree" ? tree.data.children ?? [] : [];
       t.assertions.assert(
         children.some((node) => node.name === "src" && node.isDir),
@@ -40,7 +52,25 @@ defineJourney(
         },
       });
       t.assertions.fileEquals(opened.workspaceRoot, "src/main.rs", 'fn main() { println!("edited"); }');
+      const bytes = Buffer.byteLength('fn main() { println!("edited"); }');
+      await t.tools.waitUntil(() => directory?.children?.some(node => node.name === "main.rs" && node.size === bytes) ?? false, 10000);
+      writeFileSync(path.join(t.env.workspace, "src/external.rs"), "pub fn fresh() {}");
+      await t.tools.waitUntil(() => directory?.children?.some(node => node.name === "external.rs") ?? false, 12000);
+      const lastSeen = directory;
+      stop();
+      writeFileSync(path.join(t.env.workspace, "src/while-closed.rs"), "fn closed() {}");
+      stopResumed = opened.client.onFileTree(
+        opened.workspaceId,
+        `${opened.rootHandle}/src`,
+        node => { resumed = node; },
+        error => { observationError = error; },
+      );
+      await t.tools.waitUntil(() => resumed?.children?.some(node => node.name === "while-closed.rs") ?? false, 10000);
+      t.assertions.assert(directory === lastSeen, "closed observation received a later update");
+      t.assertions.assert(!observationError, "workspace file observation reported an error");
     } finally {
+      stopResumed?.();
+      stop();
       opened.client.close();
       opened.daemon.stop();
       await opened.mock.stop();

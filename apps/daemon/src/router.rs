@@ -2377,7 +2377,10 @@ async fn dispatch(
                 Err(error) => return failed(error),
             };
             match files::write(&target.root, &target.absolute, &content) {
-                Ok(()) => Handled::ok(Reply::Ack),
+                Ok(()) => {
+                    state.workspace_views.changed(&workspace_id);
+                    Handled::ok(Reply::Ack)
+                }
                 Err(error) => failed(error),
             }
         }).await,
@@ -2390,6 +2393,7 @@ async fn dispatch(
             match files::mkdir(&target.root, &target.absolute) {
                 Ok(()) => {
                     tracing::info!(%workspace_id, %path, "file.mkdir");
+                    state.workspace_views.changed(&workspace_id);
                     Handled::ok(Reply::Ack)
                 }
                 Err(error) => failed(error),
@@ -2424,6 +2428,7 @@ async fn dispatch(
             match files::copy_path(&source.root, &source.absolute, &destination.absolute) {
                 Ok(()) => {
                     tracing::info!(%workspace_id, %from, %to, "file.copy");
+                    state.workspace_views.changed(&workspace_id);
                     Handled::ok(Reply::Ack)
                 }
                 Err(error) => failed(error),
@@ -2458,6 +2463,7 @@ async fn dispatch(
             match files::move_path(&source.root, &source.absolute, &destination.absolute) {
                 Ok(()) => {
                     tracing::info!(%workspace_id, %from, %to, "file.move");
+                    state.workspace_views.changed(&workspace_id);
                     Handled::ok(Reply::Ack)
                 }
                 Err(error) => failed(error),
@@ -2468,17 +2474,21 @@ async fn dispatch(
             workspace_id,
             paths,
         } => Box::pin(async move {
-            for path in &paths {
-                let target = match state.workspaces.resolve(&workspace_id, path).await {
-                    Ok(target) => target,
-                    Err(error) => return failed(error),
-                };
-                if let Err(error) = files::delete_path(&target.root, &target.absolute) {
-                    return failed(error);
+            let deletion: anyhow::Result<()> = async {
+                for path in &paths {
+                    let target = state.workspaces.resolve(&workspace_id, path).await?;
+                    files::delete_path(&target.root, &target.absolute)?;
                 }
+                Ok(())
+            }.await;
+            state.workspace_views.changed(&workspace_id);
+            match deletion {
+                Ok(()) => {
+                    tracing::info!(%workspace_id, count = paths.len(), "file.delete");
+                    Handled::ok(Reply::Ack)
+                }
+                Err(error) => failed(error),
             }
-            tracing::info!(%workspace_id, count = paths.len(), "file.delete");
-            Handled::ok(Reply::Ack)
         }).await,
 
         Request::GitStatus { workspace_id } => Box::pin(async move {
@@ -2513,7 +2523,10 @@ async fn dispatch(
                 Err(error) => return failed(error),
             };
             match git::commit(&workspace.root, &message, &paths).await {
-                Ok(commit) => Handled::ok(Reply::GitCommit { commit }),
+                Ok(commit) => {
+                    state.workspace_views.changed(&workspace_id);
+                    Handled::ok(Reply::GitCommit { commit })
+                }
                 Err(error) => failed(error),
             }
         }).await,

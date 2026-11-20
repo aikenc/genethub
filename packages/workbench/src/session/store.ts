@@ -12,9 +12,7 @@ import type {
   BackgroundProcess,
   DeviceInfo,
   DeviceInvite,
-  FileNode,
   ForkTarget,
-  GitStatus,
   HubClaim,
   HubStatus,
   LogTail,
@@ -357,9 +355,6 @@ interface WorkbenchState {
    */
   backgroundProcesses: BackgroundProcess[];
   remote: RemoteAccess | null;
-  tree: FileNode | null;
-  git: GitStatus | null;
-  diff: string | null;
   settings: Settings | null;
   /** The log being read, if the log tab has been opened. */
   log: LogTail | null;
@@ -418,10 +413,6 @@ interface WorkbenchState {
     expectedRevision: number,
     operation: AgentSpaceOperation,
   ): Promise<void>;
-  loadTree(path?: string): Promise<void>;
-  refreshGit(): Promise<void>;
-  loadDiff(path?: string): Promise<void>;
-  commit(message: string, paths?: string[]): Promise<void>;
   submitProviderConfiguration(sessionId: string, actionId: string, approved: boolean, apiKey?: string): Promise<ProviderOperationReceipt | null>;
   /**
    * Fetches the end of a log file.
@@ -893,9 +884,6 @@ return create<WorkbenchState>((set, get) => ({
   claim: null,
   devices: [],
   remote: null,
-  tree: null,
-  git: null,
-  diff: null,
   settings: null,
   log: null,
   update: null,
@@ -924,7 +912,7 @@ return create<WorkbenchState>((set, get) => ({
     set({ client, connection: client.connectionState, notice: null,
       agents: [], workspaces: [], activeWorkspaceId: null, activeSessionId: null, draft: null,
       tabs: [], activeTabId: null, timeline: emptyTimeline(), sessionTimelines: {},
-      rightPanel: null, previewFloat: null, forwardDraft: null, tree: null, git: null, diff: null,
+      rightPanel: null, previewFloat: null, forwardDraft: null,
       settings: null, hub: null, devices: [], remote: null, backgroundProcesses: [],
       sessionDrafts: [], previewReview: null, completionNotice: null, subscribedSessionIds: [], subscriptionOwner: null,
       sessions: [], sessionsLoaded: false, sessionsError: false,
@@ -936,7 +924,7 @@ return create<WorkbenchState>((set, get) => ({
       if (row.state === "denied") {
         set({sessions:[],workspaces:[],activitySessions:[],activityComplete:false,sessionsLoaded:false,
           activeSessionId:null,activeWorkspaceId:null,timeline:emptyTimeline(),sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
-          draft:null,sessionDrafts:[],forwardDraft:null,tree:null,git:null,diff:null,settings:null,agents:[],agentRequests:[]});
+          draft:null,sessionDrafts:[],forwardDraft:null,settings:null,agents:[],agentRequests:[]});
         return;
       }
       set(state => {
@@ -978,7 +966,7 @@ return create<WorkbenchState>((set, get) => ({
         const denied = ["unauthorized", "unauthenticated", "forbidden"].includes(client.failure.code);
         set({ notice: client.failure.message, ...(denied ? { sessions: [], workspaces: [], activeSessionId: null,
           activeWorkspaceId: null, draft: null, tabs: [], activeTabId: null, timeline: emptyTimeline(),
-          sessionTimelines: {}, tree: null, git: null, diff: null, previewFloat: null } : {}) });
+          sessionTimelines: {}, previewFloat: null } : {}) });
       }
       // A reconnect on its own is routine and worth no words. One the far side
       // explained is not: that sentence is the only account anyone will ever
@@ -1240,9 +1228,6 @@ return create<WorkbenchState>((set, get) => ({
         subscribedSessionIds: state.subscribedSessionIds.filter(
           (id) => !removedSessionIds.has(id),
         ),
-        tree: removedWasActive ? null : state.tree,
-        git: removedWasActive ? null : state.git,
-        diff: removedWasActive ? null : state.diff,
       };
     });
     acceptWorkspaceRemoval(client, [...removedIds]);
@@ -2614,56 +2599,6 @@ return create<WorkbenchState>((set, get) => ({
     return true;
   },
 
-  /**
-   * Loads a directory's children. Passing no path loads the root.
-   *
-   * The reply is a subtree, and it is grafted onto the tree already on screen
-   * rather than replacing it — otherwise expanding a folder would collapse
-   * every other folder the user had opened.
-   */
-  async loadTree(path) {
-    const client = require_(get().client);
-    const workspaceId = currentWorkspace(get());
-    if (!workspaceId) return;
-    const reply = await client
-      .call({ type: "file.tree", payload: { workspaceId, path: path ?? null, depth: 1 } })
-      .catch(unattended(client, get, set));
-    if (reply?.type !== "fileTree") return;
-    set((state) => ({
-      tree: path && state.tree ? graft(state.tree, path, reply.data) : reply.data,
-    }));
-  },
-
-  async refreshGit() {
-    const client = require_(get().client);
-    const workspaceId = currentWorkspace(get());
-    if (!workspaceId) return;
-    const reply = await client
-      .call({ type: "git.status", payload: { workspaceId } })
-      .catch(unattended(client, get, set));
-    if (reply?.type === "gitStatus") set({ git: reply.data });
-  },
-
-  async loadDiff(path) {
-    const client = require_(get().client);
-    const workspaceId = currentWorkspace(get());
-    if (!workspaceId) return;
-    const reply = await client.call({
-      type: "git.diff",
-      payload: { workspaceId, path: path ?? null },
-    });
-    if (reply?.type === "gitDiff") set({ diff: reply.data.diff });
-  },
-
-  async commit(message, paths = []) {
-    const client = require_(get().client);
-    const workspaceId = currentWorkspace(get());
-    if (!workspaceId) return;
-    await client.call({ type: "git.commit", payload: { workspaceId, message, paths } });
-    set({ diff: null });
-    await get().refreshGit();
-  },
-
   async submitProviderConfiguration(sessionId, actionId, approved, apiKey) {
     // Do not place the credential in store, timeline, notices or logs.
     const reply = await asked(set, () => require_(get().client).call({
@@ -3933,7 +3868,7 @@ function applySessionStatus(
   });
 }
 
-function currentWorkspace(state: WorkbenchState): string | null {
+export function currentWorkspace(state: WorkbenchState): string | null {
   const session = state.sessions.find((entry) => entry.id === state.activeSessionId);
   return session?.workspaceId ?? state.activeWorkspaceId ?? state.workspaces[0]?.id ?? null;
 }
@@ -3987,13 +3922,6 @@ function omitMany<T>(record: Record<string, T>, keys: string[]): Record<string, 
 /** An evicted tab must not keep a daemon stream or a snapshot alive invisibly. */
 function discardSubscriptions(client: Client | null, tabs: WorkbenchTab[]): void {
   for (const sessionId of tabSessionIds(tabs)) void client?.unsubscribe(sessionId);
-}
-
-/** Replaces the node at `path` with a freshly loaded one, in place. */
-export function graft(tree: FileNode, path: string, subtree: FileNode): FileNode {
-  if (tree.path === path) return subtree;
-  if (!tree.children) return tree;
-  return { ...tree, children: tree.children.map((child) => graft(child, path, subtree)) };
 }
 
 function upsertBy<T>(list: T[], item: T, key: (value: T) => string): T[] {

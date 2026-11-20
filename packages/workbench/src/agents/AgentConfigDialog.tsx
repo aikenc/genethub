@@ -107,7 +107,6 @@ function ModelList({ covered }: { covered: boolean }) {
   const closeButton = useRef<HTMLButtonElement>(null);
   const agents = useWorkbench((state) => state.agents);
   const settings = useWorkbench((state) => state.settings);
-  const client = useWorkbench((state) => state.client);
   const refreshAgents = useWorkbench((state) => state.refreshAgents);
   const openAgentConfig = useWorkbench((state) => state.openAgentConfig);
   const closeAgentConfig = useWorkbench((state) => state.closeAgentConfig);
