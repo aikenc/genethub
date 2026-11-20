@@ -4,6 +4,8 @@ use ts_rs::TS;
 
 pub const SYNC_METHOD: &str = "sync";
 pub const MAX_SYNC_MESSAGE_BYTES: usize = 2_900_000;
+/// One-shot history reads can use the CLI's existing reply byte budget.
+pub const MAX_SYNC_READ_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

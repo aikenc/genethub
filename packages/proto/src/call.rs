@@ -58,6 +58,9 @@ impl Call {
     }
 
     pub fn decode(self) -> serde_json::Result<Request> {
+        if crate::session_views::is_session_view(&self.name) {
+            return Err(invalid("session views use sync"));
+        }
         if self.key != subject(self.args.as_ref()) {
             return Err(invalid("call subject does not match its arguments"));
         }

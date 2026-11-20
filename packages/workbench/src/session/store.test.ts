@@ -2823,7 +2823,7 @@ function catalogClient(
   } as unknown as Client;
 }
 
-describe("batchGet version-skew fallback", () => {
+describe("batch content reads", () => {
   const TRUNK = {
     summary: {
       index: 0,
@@ -2835,50 +2835,25 @@ describe("batchGet version-skew fallback", () => {
     batches: [],
   } as never;
 
-  function skewedClient() {
+  it("reports an unsupported batch without issuing individual fetches", async () => {
     const calls: string[] = [];
     const client = {
-      call: async (request: { type: string; payload?: unknown }) => {
+      call: async (request: { type: string }) => {
         calls.push(request.type);
-        if (request.type === "round.trunk.batchGet" || request.type === "blob.batchGet") {
-          throw new Error(
-            `invalid RPC operation body: unknown variant \`${request.type}\`, expected one of \`round.trunk.get\`, \`blob.get\``,
-          );
-        }
-        if (request.type === "round.trunk.get") return { type: "roundTrunk", data: TRUNK };
-        if (request.type === "blob.get") {
-          return { type: "blob", data: { id: "b1", kind: "toolCall", value: { n: 1 } } };
-        }
-        return undefined;
+        throw new Error("unsupported batch operation");
       },
     } as unknown as Client;
-    return { client, calls };
-  }
-
-  it("falls back to one-by-one fetches when the daemon predates batchGet", async () => {
-    const { client, calls } = skewedClient();
     useWorkbench.setState({ client });
 
-    const trunks = await useWorkbench
-      .getState()
-      .fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }]);
-    expect(trunks).toHaveLength(1);
-    expect(calls).toEqual(["round.trunk.batchGet", "round.trunk.get"]);
-    expect(
-      useWorkbench.getState().sessionTimelines["s1"]?.roundTrunks["r1:0"],
-    ).toBeDefined();
-
-    // The refusal is remembered: the next fill goes straight to single gets.
-    await useWorkbench
-      .getState()
-      .fetchBlobPayloads("s1", [{ id: "b1", kind: "toolCall" } as never]);
-    expect(calls).toEqual(["round.trunk.batchGet", "round.trunk.get", "blob.get"]);
-    expect(useWorkbench.getState().sessionTimelines["s1"]?.blobs["b1"]).toBeDefined();
-    // Expected skew is absorbed, not surfaced as an error notice.
-    expect(useWorkbench.getState().notice).toBeNull();
+    const trunks = await useWorkbench.getState().fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }]);
+    const blobs = await useWorkbench.getState().fetchBlobPayloads("s1", [{ id: "b1", kind: "toolCall" } as never]);
+    expect(trunks).toBeNull();
+    expect(blobs).toBeNull();
+    expect(calls).toEqual(["round.trunk.batchGet", "blob.batchGet"]);
+    expect(useWorkbench.getState().notice).toContain("unsupported batch operation");
   });
 
-  it("keeps using the batch RPC when the daemon answers it", async () => {
+  it("applies all returned trunks from one batch", async () => {
     const calls: string[] = [];
     const client = {
       call: async (request: { type: string }) => {
@@ -2898,7 +2873,7 @@ describe("batchGet version-skew fallback", () => {
     expect(calls).toEqual(["round.trunk.batchGet"]);
   });
 
-  it("reports real failures instead of falling back", async () => {
+  it("reports a connection failure during the batch", async () => {
     const calls: string[] = [];
     const client = {
       call: async (request: { type: string }) => {

@@ -206,6 +206,9 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     let has_query = request.query.is_some();
     match request.scope.as_str() {
         "file-tree" | "git-status" => handle_workspace_view(stream, services, request).await,
+        scope if genehub_proto::session_views::is_session_view(scope) => {
+            handle_session_view(stream, services, request).await
+        }
         "agents" if request.known_items.is_none() && !has_query => {
             handle_projection(
                 stream,
@@ -490,6 +493,40 @@ async fn handle_read_view(
     stream.finish().await
 }
 
+async fn handle_session_view(
+    stream: &mut ServerStream,
+    services: &PeerServices,
+    request: SyncRead,
+) -> Result<()> {
+    if request.watch || request.known_items.is_some() {
+        return send_error(stream, 400, ErrorCode::BadRequest, "invalid session read scope").await;
+    }
+    let query = match serde_json::from_value::<genehub_proto::Request>(json!({
+        "type": request.scope, "payload": request.query,
+    })) {
+        Ok(query) => query,
+        Err(_) => return send_error(stream, 400, ErrorCode::BadRequest, "invalid session view query").await,
+    };
+    let state = &services.state;
+    let principal = Principal::of(state, &services.access);
+    let handled = crate::router::handle(state, services.access.transport, &principal, query).await;
+    let reply = match handled.reply {
+        Ok(reply) => reply,
+        Err(error) => return super::endpoint::send_protocol_error(stream, error).await,
+    };
+    let snapshot = Snapshot::new(genehub_proto::session_views::session_view_reply(reply)?)?;
+    let body = serde_json::to_vec(&snapshot.batch(None, request.known.as_deref()))?;
+    if body.len() > genehub_proto::MAX_SYNC_READ_BYTES {
+        return send_error(stream, 413, ErrorCode::BadRequest, "session view exceeds byte budget").await;
+    }
+    if !may_publish(services) {
+        return send_error(stream, 403, ErrorCode::Forbidden, "sync authorization revoked").await;
+    }
+    respond(stream).await?;
+    write_message_body(stream, &body).await?;
+    stream.finish().await
+}
+
 async fn handle_workspace_view(
     stream: &mut ServerStream,
     services: &PeerServices,
@@ -641,8 +678,12 @@ async fn write_batch(stream: &mut ServerStream, batch: &SyncBatch) -> Result<()>
         body.len() <= genehub_proto::MAX_SYNC_MESSAGE_BYTES,
         "sync scope exceeds message budget"
     );
-    stream.write(&((body.len() as u32).to_be_bytes())).await?;
-    stream.write(&body).await
+    write_message_body(stream, &body).await
+}
+
+async fn write_message_body(stream: &mut ServerStream, body: &[u8]) -> Result<()> {
+    stream.write(&(u32::try_from(body.len())?.to_be_bytes())).await?;
+    stream.write(body).await
 }
 
 async fn respond(stream: &mut ServerStream) -> Result<()> {

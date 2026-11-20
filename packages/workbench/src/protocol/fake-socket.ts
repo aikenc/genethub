@@ -1,3 +1,4 @@
+import { isSessionRead } from "./sync-views";
 import type {
   Call,
   HelloResult,
@@ -171,7 +172,10 @@ export class FakeSocket implements WebSocketLike {
       return;
     }
     if (stream?.requestHead.method === "sync" && payload) {
-      const ops = payload.type === "agents" ? [
+      const type = this.sent.find(request => request.id === id)?.type;
+      const ops = type && isSessionRead(type) ? [
+        { op: "put", key: "result", value: payload },
+      ] : payload.type === "agents" ? [
         { op: "put", key: "order", value: payload.data.map(agent => agent.id) },
         ...payload.data.map(agent => ({ op: "put", key: `agent/${agent.id}`, value: agent })),
       ] : payload.type === "fileTree" ? fileTreeOps(payload.data)
@@ -352,7 +356,7 @@ export class FakeSocket implements WebSocketLike {
       this.sent.push({
         id, type: request.watch ? method : request.scope === "processes"
           ? request.query ? "process.workspaceList" : "process.list"
-          : types[request.scope] ?? method,
+          : isSessionRead(request.scope) ? request.scope : types[request.scope] ?? method,
         payload: request.query && typeof request.query === "object" ? request.query as Record<string, unknown> : { ...request },
       });
       this.streams.set(id, stream);

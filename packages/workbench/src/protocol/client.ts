@@ -47,7 +47,7 @@ import {
 } from "../dataplane";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncBatch, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES, readMessages } from "./sync";
-import { agentRequestsFromSync, agentsFromSync, directoryBatchFromSync, directorySyncHints, fileTreeFromSync, gitStatusFromSync, processesFromSync, readObservedView, readViewReply, syncReadForRequest } from "./sync-views";
+import { agentRequestsFromSync, agentsFromSync, directoryBatchFromSync, directorySyncHints, fileTreeFromSync, gitStatusFromSync, isSessionRead, processesFromSync, readObservedView, readViewReply, syncReadForRequest } from "./sync-views";
 import {
   CALL_METHOD,
   WEB_PROTOCOL_VERSION,
@@ -62,6 +62,7 @@ const MAX_PREVIEW_BYTES = 64 * 1024 * 1024;
 const PREVIEW_HEAD_TIMEOUT_MS = 60_000;
 const PREVIEW_STALL_TIMEOUT_MS = 60_000;
 const MAX_EVENT_BYTES = 3 * 1024 * 1024;
+const MAX_SYNC_READ_BYTES = 64 * 1024 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -1549,7 +1550,7 @@ export class Client {
       });
   }
 
-  private async *readSync(stream: DataStream, body: Uint8Array): AsyncGenerator<{ batch: SyncBatch; bytes: number }> {
+  private async *readSync(stream: DataStream, body: Uint8Array, maximum = MAX_SYNC_MESSAGE_BYTES): AsyncGenerator<{ batch: SyncBatch; bytes: number }> {
     await stream.write(body);
     await stream.finish();
     const head = await stream.responseHead;
@@ -1557,7 +1558,7 @@ export class Client {
     if (head.status !== 200 || asRecord(head.metadata).codec !== "json-u32be") {
       throw new DataPlaneError("invalid sync response");
     }
-    for await (const bytes of readMessages(stream.body(), MAX_SYNC_MESSAGE_BYTES)) {
+    for await (const bytes of readMessages(stream.body(), maximum)) {
       yield { batch: decodeSyncBatch(bytes), bytes: bytes.byteLength };
     }
   }
@@ -1586,7 +1587,8 @@ export class Client {
     const operation = (async () => {
       if (view) {
         let snapshot: SyncBatch | undefined;
-        for await (const { batch } of this.readSync(stream, body)) {
+        const maximum = isSessionRead(view.scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
+        for await (const { batch } of this.readSync(stream, body, maximum)) {
           if (snapshot) throw new DataPlaneError("multiple batches in a one-shot state view");
           snapshot = batch;
         }
@@ -1629,6 +1631,9 @@ export class Client {
     const operation = (async () => {
       await stream.finish();
       const head = await stream.responseHead;
+      if (head.status === 404) {
+        throw new PeerAuthenticationError("目标 daemon 不支持当前业务协议，请升级后重连");
+      }
       if (head.error) throw new ProtocolError_(head.error);
       if (head.status !== 200) {
         throw new PeerAuthenticationError(`protocol.identity failed (${head.status})`);

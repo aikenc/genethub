@@ -20,6 +20,7 @@ pub mod live;
 pub use live::*;
 pub mod remote_desktop;
 pub mod rpc;
+pub mod session_views;
 pub mod speech;
 pub mod sync;
 pub use remote_desktop::*;

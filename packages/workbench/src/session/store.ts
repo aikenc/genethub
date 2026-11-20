@@ -21,7 +21,6 @@ import type {
   PermissionOutcome,
   BlobPayload,
   BlobRef,
-  Reply,
   RoundTrunk,
   TrunkLocator,
   SequencedEvent,
@@ -782,6 +781,16 @@ let roundRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 let roundRefreshInFlight: Promise<void> | null = null;
 let roundRefreshAgain = false;
 
+function sameJsonFields(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (typeof left !== "object" || typeof right !== "object" || left === null || right === null ||
+      Array.isArray(left) !== Array.isArray(right)) return false;
+  const fields = Object.entries(left);
+  return fields.length === Object.keys(right).length && fields.every(([key, value]) =>
+    Object.prototype.hasOwnProperty.call(right, key) && sameJsonFields(value, (right as Record<string, unknown>)[key]),
+  );
+}
+
 async function refreshRound(get: () => WorkbenchState): Promise<void> {
   const sessionId = get().activeSessionId;
   if (!sessionId) return;
@@ -802,7 +811,7 @@ async function refreshRound(get: () => WorkbenchState): Promise<void> {
     // Unopened history stays unread. The live tail, and any trunk already on
     // screen whose summary moved, is replaced without first clearing it.
     if (!isTail && !loaded) continue;
-    if (loaded && JSON.stringify(loaded.summary) === JSON.stringify(summary)) continue;
+    if (loaded && sameJsonFields(loaded.summary, summary)) continue;
     await get().loadTrunk(round.roundId, summary.index);
   }
 }
@@ -2184,25 +2193,11 @@ return create<WorkbenchState>((set, get) => ({
   async fetchTrunkDetails(sessionId, refs) {
     if (refs.length === 0) return [];
     const client = require_(get().client);
-    const trunks = await batchOrSequentially(
-      client,
-      "roundTrunks",
-      () => client.call({ type: "round.trunk.batchGet", payload: { sessionId, refs } }),
-      async () => {
-        const oneByOne: RoundTrunk[] = [];
-        for (const ref of refs) {
-          const reply = await client.call({
-            type: "round.trunk.get",
-            payload: { sessionId, roundId: ref.roundId, trunkIndex: ref.trunkIndex },
-          });
-          if (reply?.type !== "roundTrunk") return null;
-          oneByOne.push(reply.data);
-        }
-        return oneByOne;
-      },
-      set,
+    const reply = await asked(set, () =>
+      client.call({ type: "round.trunk.batchGet", payload: { sessionId, refs } }),
     );
-    if (!trunks) return null;
+    if (reply?.type !== "roundTrunks") return null;
+    const trunks = reply.data;
     patchTimeline(sessionId, set, (timeline) => {
       const roundTrunks = { ...timeline.roundTrunks };
       // Responses align with request order; the locator's round id is what
@@ -2219,25 +2214,11 @@ return create<WorkbenchState>((set, get) => ({
   async fetchBlobPayloads(sessionId, refs) {
     if (refs.length === 0) return [];
     const client = require_(get().client);
-    const payloads = await batchOrSequentially(
-      client,
-      "blobs",
-      () => client.call({ type: "blob.batchGet", payload: { sessionId, blobs: refs } }),
-      async () => {
-        const oneByOne: BlobPayload[] = [];
-        for (const ref of refs) {
-          const reply = await client.call({
-            type: "blob.get",
-            payload: { sessionId, blob: ref },
-          });
-          if (reply?.type !== "blob") return null;
-          oneByOne.push(reply.data);
-        }
-        return oneByOne;
-      },
-      set,
+    const reply = await asked(set, () =>
+      client.call({ type: "blob.batchGet", payload: { sessionId, blobs: refs } }),
     );
-    if (!payloads) return null;
+    if (reply?.type !== "blobs") return null;
+    const payloads = reply.data;
     patchTimeline(sessionId, set, (timeline) => ({
       blobs: {
         ...timeline.blobs,
@@ -4090,47 +4071,6 @@ async function uploadChatFiles(
     path: `${bundle.workspacePath}/${file.name}`,
     bytes: files[index]!.size,
   }));
-}
-
-/**
- * `*.batchGet` is younger than some daemons this build can be pointed at —
- * browsing an older machine through a newer web is a normal thing to do. One
- * "unknown variant" refusal tells us the daemon predates batch fetches; the
- * flag makes that client go one-by-one from then on instead of paying for a
- * refused round trip on every fill iteration.
- */
-const batchGetSupport = new WeakMap<Client, boolean>();
-
-function isUnknownVariant(error: unknown): boolean {
-  return error instanceof Error && error.message.includes("unknown variant");
-}
-
-async function batchOrSequentially<T>(
-  client: Client,
-  batchType: "roundTrunks" | "blobs",
-  batch: () => Promise<Reply | undefined>,
-  sequentially: () => Promise<T[] | null>,
-  set: Setter,
-): Promise<T[] | null> {
-  if (batchGetSupport.get(client) !== false) {
-    try {
-      const reply = await batch();
-      if (reply?.type !== batchType) return null;
-      return reply.data as T[];
-    } catch (error) {
-      if (!isUnknownVariant(error)) {
-        reportError(set, error);
-        return null;
-      }
-      batchGetSupport.set(client, false);
-    }
-  }
-  try {
-    return await sequentially();
-  } catch (error) {
-    reportError(set, error);
-    return null;
-  }
 }
 
 // Capture the shared notice channel once, including notices written by the shell.

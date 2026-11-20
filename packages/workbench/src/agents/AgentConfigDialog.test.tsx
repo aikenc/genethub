@@ -62,6 +62,7 @@ const SHIPPED = [
 
 function stub(providers: ProviderInfo[] = []) {
   const calls: Request[] = [];
+  const settings = { lanEnabled: false, presets: SHIPPED, providers } as Extract<Reply, { type: "settings" }>["data"];
   const client = {
     identity: { machineId: "m_test" },
     onStateChange: () => () => {},
@@ -75,13 +76,10 @@ function stub(providers: ProviderInfo[] = []) {
     onAgentRequests: () => () => {},
     call: async (request: Request): Promise<Reply | undefined> => {
       calls.push(request);
-      if (request.type === "settings.get") {
-        return { type: "settings", data: { lanEnabled: false, presets: SHIPPED, providers } } as Reply;
-      }
       return undefined;
     },
   } as unknown as Client;
-  return { client, calls };
+  return { client, calls, settings };
 }
 
 function provider(over: Partial<ProviderInfo> & { id: string }): ProviderInfo {
@@ -97,8 +95,8 @@ function provider(over: Partial<ProviderInfo> & { id: string }): ProviderInfo {
 }
 
 function open(agents: AgentInfo[], target?: string | null, providers: ProviderInfo[] = []) {
-  const { client, calls } = stub(providers);
-  useWorkbench.setState({ client, agents, settings: null, agentConfig: null });
+  const { client, calls, settings } = stub(providers);
+  useWorkbench.setState({ client, agents, settings, agentConfig: null });
   useWorkbench.getState().openAgentConfig(target);
   render(<AgentConfigDialog />);
   return calls;

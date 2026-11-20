@@ -1,4 +1,5 @@
 import type { SessionSnapshot } from "@genehub/proto";
+import { isDeepStrictEqual } from "node:util";
 import { defineSpecialty } from "../../framework/public.ts";
 
 for (const count of [13, 1003]) defineSpecialty({
@@ -41,7 +42,10 @@ for (const count of [13, 1003]) defineSpecialty({
       const preview = window.summary.messagePreview;
       await reader.call({type:"session.rename",payload:{sessionId,title:"Renamed without new content"}});
       const renamed = await reader.call({type:"session.get",payload:{sessionId,recentRounds:10}});
-      t.assertions.assert(renamed?.type === "snapshot" && JSON.stringify(renamed.data.summary.messagePreview) === JSON.stringify(preview), "rename changed the content cursor");
+      t.assertions.assert(renamed?.type === "snapshot"
+        && renamed.data.summary.title === "Renamed without new content"
+        && preview !== undefined
+        && isDeepStrictEqual(renamed.data.summary.messagePreview, preview), "rename did not update the title while preserving the content cursor and preview fields");
       await t.flows.main.sendPrompt(opened.client,sessionId,"Request arriving while reading history");
       await t.tools.waitUntil(() => log.filter(e => e.type === "turnCompleted").length === count+1,45000);
       const earlier = await reader.call({type:"session.get",payload:{sessionId,recentRounds:10,beforeItemId:window.historyBefore!}});

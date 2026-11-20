@@ -811,6 +811,10 @@ async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, 
         )),
         _ => None,
     };
+    let call = genehub_proto::Call::encode(request)
+        .map_err(|error| RpcError::Transport(format!("encode request: {error}")))?;
+    let session_view = genehub_proto::session_views::is_session_view(&call.name);
+    let view = view.or_else(|| session_view.then(|| (call.name.as_str(), call.args.clone())));
     let (method, body) = match &view {
         Some((scope, query)) => (
             genehub_proto::SYNC_METHOD,
@@ -824,7 +828,7 @@ async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, 
         ),
         None => (
             genehub_proto::CALL_METHOD,
-            genehub_proto::Call::encode(request).and_then(|call| serde_json::to_vec(&call)),
+            serde_json::to_vec(&call),
         ),
     };
     let body = body.map_err(|error| RpcError::Transport(format!("encode request: {error}")))?;
@@ -835,7 +839,9 @@ async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, 
             Value::Null,
             body,
             Some(CALL_TIMEOUT.as_millis() as u32),
-            if view.is_some() {
+            if session_view {
+                genehub_proto::MAX_SYNC_READ_BYTES + 4
+            } else if view.is_some() {
                 genehub_proto::MAX_SYNC_MESSAGE_BYTES + 4
             } else {
                 64 * 1024 * 1024
@@ -892,6 +898,9 @@ fn decode_sync_view(scope: &str, body: &[u8]) -> anyhow::Result<Reply> {
         ids.into_iter().map(|id| take(objects, &key_for(&id))).collect()
     }
 
+    if genehub_proto::session_views::is_session_view(scope) {
+        return Ok(genehub_proto::session_views::decode_session_view(objects)?);
+    }
     match scope {
         "agents" => Ok(Reply::Agents(ordered(&mut objects, |id| format!("agent/{id}"))?)),
         "processes" => Ok(Reply::Processes(ordered(&mut objects, str::to_owned)?)),

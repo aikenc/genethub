@@ -1,4 +1,4 @@
-import type { FileNode, GitStatus, Reply, Request } from "@genehub/proto";
+import type { FileNode, GitStatus, Reply, Request, Settings } from "@genehub/proto";
 import type { ProviderInfo } from "@genehub/proto";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -25,7 +25,12 @@ import { browserHost } from "../host";
 function stubDaemon(answers: Partial<Record<Request["type"], (payload: never) => Reply>>) {
   const calls: Request[] = [];
   const observed = new Set<() => void>();
-  const answer = (request: Request) => answers[request.type]?.((request as { payload?: never }).payload as never);
+  const answer = (request: Request): Reply | undefined => {
+    const handler = answers[request.type];
+    if (handler) return handler((request as { payload?: never }).payload as never);
+    if (request.type === "access.list") return { type: "access", data: { platform: "linux", items: [], checkedAt: "2026-11-20T00:00:00Z" } };
+    return undefined;
+  };
   const observe = (request: Request, listener: (reply: Reply | undefined) => void) => {
     calls.push(request);
     const publish = () => listener(answer(request));
@@ -56,7 +61,11 @@ function stubDaemon(answers: Partial<Record<Request["type"], (payload: never) =>
     onHub: () => () => {},
     onDevices: () => () => {},
     onBackgroundProcesses: () => () => {},
-    onSettings: () => () => {},
+    onSettings: (listener: (data: Settings) => void) => {
+      const reply = answer({ type: "settings.get" });
+      if (reply?.type === "settings") listener(reply.data);
+      return () => {};
+    },
     onAgents: () => () => {},
     onAgentRequests: () => () => {},
     onStateChange: () => () => {},
@@ -89,6 +98,7 @@ function install(client: Client) {
     settings: null,
     agents: [],
   });
+  client.onSettings(settings => useWorkbench.setState({ settings }))();
 }
 
 beforeEach(() => {

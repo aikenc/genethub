@@ -166,6 +166,23 @@ export function directoryBatchFromSync(message: SyncBatch, initial: boolean, fir
   return batch;
 }
 
+export function isSessionRead(scope: string): boolean {
+  switch (scope) {
+    case "session.get":
+    case "session.drafts":
+    case "session.previewAnnotations.get":
+    case "session.components":
+    case "session.inspect":
+    case "session.narrative":
+    case "session.rounds":
+    case "session.context":
+    case "round.trunk.list":
+    case "round.trunk.get":
+    case "round.trunk.batchGet": return true;
+    default: return false;
+  }
+}
+
 export function syncReadForRequest(request: Request): SyncRead | undefined {
   const read = { watch: false, known: null };
   switch (request.type) {
@@ -188,7 +205,10 @@ export function syncReadForRequest(request: Request): SyncRead | undefined {
     case "session.page": return { ...read, scope: "session-pages", query: request.payload };
     case "session.list": return { ...read, scope: "session-list", query: request.payload };
     case "session.changes": return { ...read, scope: "session-changes", query: request.payload };
-    default: return undefined;
+    default:
+      return "payload" in request && isSessionRead(request.type)
+        ? { ...read, scope: request.type, query: request.payload }
+        : undefined;
   }
 }
 
@@ -201,6 +221,22 @@ export function readViewReply(scope: string, objects: ReadonlyMap<string, unknow
   if (scope === "processes") return { type: "processes", data: processesFromSync(objects) };
   if (!objects.has("result")) throw new DataPlaneError("state view result missing");
   const value = objects.get("result");
+  if (isSessionRead(scope)) {
+    const reply = value as Reply;
+    const layout = objects.get("layout") as Record<string, string[]> | undefined;
+    if (!layout) return reply;
+    if (!("data" in reply) || typeof reply.data !== "object" || reply.data === null) {
+      throw new DataPlaneError("invalid session view metadata");
+    }
+    const data = { ...reply.data };
+    for (const [field, keys] of Object.entries(layout)) {
+      if (!Array.isArray(keys) || keys.some(key => !objects.has(key))) {
+        throw new DataPlaneError("invalid session row order");
+      }
+      Object.defineProperty(data, field, { value: keys.map(key => objects.get(key)), enumerable: true });
+    }
+    return { ...reply, data } as Reply;
+  }
   switch (scope) {
     case "workspace-list": return { type: "workspaces", data: value as WorkspaceInfo[] };
     case "providers": return { type: "providers", data: value as ProviderInfo[] };
