@@ -21,7 +21,11 @@ function stubDaemon(answers: Partial<Record<Request["type"], (payload: never) =>
     onUpdateDownload: () => () => {},
     onHub: () => () => {},
     onDevices: () => () => {},
-    onBackgroundProcesses: () => () => {},
+    onBackgroundProcesses: (listen: (rows: BackgroundProcess[]) => void) => {
+      const snapshot = answers["process.list"]?.(undefined as never);
+      if (snapshot?.type === "processes") listen(snapshot.data);
+      return () => {};
+    },
     onSettings: () => () => {},
     onAgents: () => () => {},
     onAgentRequests: () => () => {},
@@ -94,7 +98,7 @@ describe("the background process panel", () => {
       // The session travels with the pid: the daemon refuses a pid that is not
       // that session's, and it can only check that if it is told both.
       expect((kill as { payload: unknown }).payload).toEqual({ sessionId: "s_one", pid: 4242 });
-      expect(calls.map(call => call.type)).toEqual(["process.list", "process.kill"]);
+      expect(calls.map(call => call.type)).toEqual(["process.kill"]);
     });
   });
 
@@ -120,11 +124,11 @@ describe("the background process panel", () => {
 
     render(<ProcessesPanel />);
     expect(await screen.findByText("暂无可显示的运行；程序启动后可刷新。")).toBeInTheDocument();
-    expect(calls).toEqual([{ type: "process.list" }]);
+    expect(calls).toEqual([]);
     rows = [server];
     await userEvent.click(screen.getByRole("button", { name: "刷新" }));
     expect(await screen.findByText(server.command)).toBeInTheDocument();
-    expect(calls.map(call => call.type)).toEqual(["process.list", "process.list"]);
+    expect(calls.map(call => call.type)).toEqual(["process.list"]);
   });
 });
 

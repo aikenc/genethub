@@ -21,6 +21,9 @@ pub mod poll;
 pub mod process;
 
 #[cfg(target_family = "wasm")]
+pub mod process_exit;
+
+#[cfg(target_family = "wasm")]
 pub mod pty;
 
 #[cfg(target_family = "wasm")]

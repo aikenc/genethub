@@ -1016,9 +1016,6 @@ return create<WorkbenchState>((set, get) => ({
       if (get().client === client) set({ settings });
     }));
     attachedListeners.push(client.onUpdateDownload((download) => { if (get().client === client) set({ download }); }));
-    attachedListeners.push(client.onBackgroundProcesses(processes => {
-      if (get().client === client) set({ backgroundProcesses: processes });
-    }));
     attachedListeners.push(client.onAgents((agents) => {
       if (get().client !== client) return;
       agentsEpoch++;

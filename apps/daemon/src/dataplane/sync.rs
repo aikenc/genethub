@@ -242,16 +242,21 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             .await
         }
         "processes" if request.watch && request.known_items.is_none() && !has_query => {
-            let source = &services.state.processes.projection;
+            let processes = &services.state.processes;
+            let source = &processes.projection;
+            let caller = Principal::of(&services.state, &services.access);
+            let observation = processes.observation.open(
+                processes, caller.is_full(), &services.state.paths.root.join("service-previews"),
+            );
             // While nobody is watching, the OS and external registrations
             // can change without any daemon event. Resample on first demand.
             if source.invalidation.receiver_count() == 0 {
                 source.invalidate();
             }
-            let caller = Principal::of(&services.state, &services.access);
             handle_projection(stream, services, source, request, || async {
                 let rows = super::service_preview::process_snapshot(&services.state, &caller, None)
                     .await?;
+                observation.published(&rows);
                 process_objects(rows)
             })
             .await

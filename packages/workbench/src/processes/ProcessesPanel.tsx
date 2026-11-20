@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { BackgroundProcess } from "@genehub/proto";
 import { useWorkbench } from "../session/store";
+import { useProcessObservation } from "./useProcessObservation";
 
 const keyOf = (p: BackgroundProcess) => `${p.workspaceId ?? ""}:${p.sessionId}:${p.pid}:${p.service?.runId ?? ""}`;
 
@@ -9,6 +10,7 @@ export function ProcessesPanel({ sessionId }: { sessionId?: string }) {
   const { backgroundProcesses, refreshBackgroundProcesses, killBackgroundProcess,
     killBackgroundProcesses, sessions, workspaces, activeWorkspaceId, client, connection,
     openPreviewFloat } = useWorkbench();
+  useProcessObservation();
   const [selected, setSelected] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
@@ -16,15 +18,6 @@ export function ProcessesPanel({ sessionId }: { sessionId?: string }) {
   useEffect(() => {
     setSelected(null);
   }, [client, activeWorkspaceId]);
-  useEffect(() => {
-    // External registrations can change while this panel is closed.
-    if (client && connection === "ready") {
-      setProblem("");
-      void refreshBackgroundProcesses().catch(error => setProblem(
-        error instanceof Error ? error.message : "操作失败，请刷新后重试",
-      ));
-    }
-  }, [client, connection, activeWorkspaceId, refreshBackgroundProcesses]);
   const processes = backgroundProcesses.filter(p =>
     (!sessionId || p.sessionId === sessionId) &&
     (!activeWorkspaceId || (p.workspaceId ?? sessions.find(s => s.id === p.sessionId)?.workspaceId) === activeWorkspaceId));

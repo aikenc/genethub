@@ -23,6 +23,7 @@ mod isolation;
 mod keys;
 mod load;
 mod process;
+mod process_exit;
 mod pty;
 mod rtc;
 mod store;

@@ -7,6 +7,7 @@ wasmtime::component::bindgen!({
     imports: { default: async },
     exports: { default: async },
     with: {
+        "genehub:host/process-exit.watch": genet_native::process_exit::ProcessExit,
         "genehub:host/process.child": crate::process::ChildHandle,
         "genehub:host/pty.session": crate::pty::PtySession,
         "genehub:host/rtc.session": crate::rtc::RtcSession,

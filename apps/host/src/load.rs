@@ -395,6 +395,9 @@ fn build_instance(
     })
     .anyhow()
     .context("process linker")?;
+    crate::bindings::genehub::host::process_exit::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+        .anyhow()
+        .context("process-exit linker")?;
     crate::bindings::genehub::host::file_lock::add_to_linker::<_, HasSelf<_>>(
         &mut linker,
         |state| state,

@@ -1015,7 +1015,7 @@ export function App({
                 {workbench.connection === "closed" ? "已断开" : "连接中…"}
               </span>
             )}
-            <BackgroundBadge />
+            <BackgroundBadge enabled={section === "sessions" && showChat} />
           </header>}
           {!(showChat && starting) && <PreviewEntryStrip workspace={entryWorkspace} session={showChat && !starting ? session : undefined} />}
           {!hasEntryStrip && showChat && !starting && session && <SessionCoordination key={`${sourceMachineId}:${session.id}`} session={session} />}

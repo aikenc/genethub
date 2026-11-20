@@ -6,8 +6,8 @@ import { defineSpecialty } from "../../framework/public.ts";
 defineSpecialty({
   id: "specialty.process-inventory.concurrent-live-descendants",
   title: "Concurrent process observers preserve actual live ownership across a hundred projects",
-  oracle: "Eight real built-in Agents leave real OS descendants alive; concurrent global and scoped inventories retain each original PID/session/workspace while conversation reads complete, and the subscribed inventory shows creation and cleanup without polling before another native turn succeeds.",
-  catches: ["empty process inventory makes catalog load falsely easy", "process ownership rescans unrelated projects for every observer", "scoped inventories borrow another project's processes", "retained inventory survives successful cleanup"],
+  oracle: "Eight real built-in Agents leave real OS descendants alive; concurrent global and scoped inventories retain each original PID/session/workspace while conversation reads complete, and the subscribed inventory shows creation and native exit without a fresh client request before another native turn succeeds.",
+  catches: ["empty process inventory makes catalog load falsely easy", "process ownership rescans unrelated projects for every observer", "scoped inventories borrow another project's processes", "retained inventory survives an externally exited descendant or successful cleanup"],
   tags: ["core", "processes", "session-catalog", "process-inventory-load"],
   llm: { default: "mock" }, expectedDurationMs: 60000, timeoutMs: 240000,
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
@@ -63,6 +63,11 @@ defineSpecialty({
       t.assertions.assert(samples.at(-1)! < 5000, "concurrent process/catalog batch exceeded five seconds: " + samples.at(-1));
       await new Promise(resolve => setTimeout(resolve, 500));
     }
+    const independent = owners.at(-1)!;
+    const exitAt = performance.now();
+    process.kill(independent.pid, "SIGTERM");
+    await t.tools.waitUntil(() => !watched!.some(row => isOwner(row, independent)), 4000);
+    t.note(JSON.stringify({ nativeExitMs: Math.round(performance.now() - exitAt) }));
     for (const owner of owners) await o.client.call({ type: "process.killAll", payload: { sessionId: owner.id } });
     await t.tools.waitUntil(() => !watched!.some(row => owners.some(owner => isOwner(row, owner))), 15000);
     const after = await o.client.call({ type: "process.list" });

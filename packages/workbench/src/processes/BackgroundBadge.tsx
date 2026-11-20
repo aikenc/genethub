@@ -1,6 +1,7 @@
 import { useState } from "react";
 
 import { useWorkbench } from "../session/store";
+import { useProcessObservation } from "./useProcessObservation";
 import { SessionProcessesDialog } from "./SessionProcessesDialog";
 
 /**
@@ -10,13 +11,14 @@ import { SessionProcessesDialog } from "./SessionProcessesDialog";
  * this is that it is not zero. A permanent indicator saying nothing is wrong
  * is one people stop reading, and then it is not an indicator.
  */
-export function BackgroundBadge() {
+export function BackgroundBadge({ enabled = true }: { enabled?: boolean }) {
   const { backgroundProcesses, activeSessionId } = useWorkbench();
+  useProcessObservation(enabled && Boolean(activeSessionId));
   const [open, setOpen] = useState(false);
   const count = activeSessionId
     ? backgroundProcesses.filter((process) => process.sessionId === activeSessionId).length
     : 0;
-  if (count === 0 || !activeSessionId) return null;
+  if (!enabled || count === 0 || !activeSessionId) return null;
 
   return (
     <>

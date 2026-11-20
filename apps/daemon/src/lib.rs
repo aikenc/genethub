@@ -49,6 +49,7 @@ pub use genet_frontdoor::fs_lock;
 pub use genet_frontdoor::lifecycle;
 pub mod logs;
 pub mod process;
+mod process_observation;
 pub mod processes;
 pub mod provider;
 pub(crate) mod provider_control;

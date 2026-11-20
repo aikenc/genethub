@@ -354,6 +354,9 @@ export class Client {
   private readonly stateListeners = new Set<(state: ConnectionState) => void>();
   private readonly rtcListeners = new Set<(state: RtcState) => void>();
   private readonly ptyListeners = new Set<(ptyId: string, data: string | null) => void>();
+  private readonly processListeners = new Set<(rows: BackgroundProcess[]) => void>();
+  private stopProcessesSync: (() => void) | undefined;
+  private lastProcesses: BackgroundProcess[] | undefined;
   private readonly agentsListeners = new Set<(agents: AgentInfo[]) => void>();
   private stopAgentsSync: (() => void) | undefined;
   private state: ConnectionState = "connecting";
@@ -519,7 +522,22 @@ export class Client {
   }
 
   onBackgroundProcesses(listener: (processes: BackgroundProcess[]) => void): () => void {
-    return this.followSync("processes", objects => listener(processesFromSync(objects)));
+    this.processListeners.add(listener);
+    const last = this.lastProcesses;
+    if (last) this.callListener(() => listener(last));
+    this.stopProcessesSync ??= this.followSync("processes", objects => {
+      const rows = processesFromSync(objects);
+      this.lastProcesses = rows;
+      for (const receive of this.processListeners) this.callListener(() => receive(rows));
+    });
+    return () => {
+      this.processListeners.delete(listener);
+      if (this.processListeners.size === 0) {
+        this.stopProcessesSync?.();
+        this.stopProcessesSync = undefined;
+        this.lastProcesses = undefined;
+      }
+    };
   }
 
   onAgents(listener: (agents: AgentInfo[]) => void): () => void {

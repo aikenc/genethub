@@ -86,6 +86,7 @@ pub struct Processes {
     pub(crate) snapshot_reads:
         crate::blocking::InFlightReads<(Option<String>, bool), Vec<BackgroundProcess>>,
     pub(crate) projection: crate::dataplane::sync::Projection,
+    pub(crate) observation: crate::process_observation::ObservedProcesses,
 }
 
 impl Processes {
@@ -484,6 +485,7 @@ fn claimed_by(census: &[Row], agent: Agent, watched_for: u64) -> Vec<&Row> {
 /// Through `ps` rather than `/proc`, because the answer is needed on macOS as
 /// well and one implementation that is exercised on both beats two of which
 /// only one is ever run by a test. The fields chosen are the portable ones:
+/// `stat` excludes exited children that are still awaiting reap,
 /// `etime` rather than `lstart`, and `args` last because it is the only one
 /// that contains spaces.
 async fn census() -> Option<Vec<Row>> {
@@ -492,7 +494,7 @@ async fn census() -> Option<Vec<Row>> {
     }
     let mut command = crate::os_process::Command::new("ps");
     command
-        .args(["-eo", "pid=,ppid=,pgid=,etime=,args="])
+        .args(["-eo", "pid=,ppid=,pgid=,stat=,etime=,args="])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -539,6 +541,10 @@ fn parse_row(line: &str) -> Option<Row> {
     let pid = take_field(&mut rest)?.parse().ok()?;
     let parent = take_field(&mut rest)?.parse().ok()?;
     let group = take_field(&mut rest)?.parse().ok()?;
+    let state = take_field(&mut rest)?;
+    if state.starts_with('Z') {
+        return None;
+    }
     let elapsed = parse_elapsed(take_field(&mut rest)?)?;
     let command = rest.trim().to_string();
     if command.is_empty() {

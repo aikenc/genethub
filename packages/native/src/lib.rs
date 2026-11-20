@@ -22,3 +22,6 @@ pub mod locate;
 
 #[cfg(all(unix, not(target_family = "wasm")))]
 pub mod process_group;
+
+#[cfg(all(not(target_family = "wasm"), any(target_os = "linux", target_os = "macos", windows)))]
+pub mod process_exit;
