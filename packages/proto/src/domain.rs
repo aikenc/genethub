@@ -205,7 +205,7 @@ pub struct AgentInfo {
     #[ts(optional)]
     pub job: Option<AgentJobInfo>,
     /// Ids and titles of Agent-level user requests waiting for a person. The
-    /// full request travels only on `ServerFrame::AgentRequestOpened`.
+    /// full request is available in the Agent requests sync scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub pending_requests: Option<Vec<AgentRequestSummary>>,

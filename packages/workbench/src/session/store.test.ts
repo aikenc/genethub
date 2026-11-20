@@ -2426,8 +2426,7 @@ describe("returning after a disconnection", () => {
       onBackgroundProcesses: () => {},
       onSettings: () => () => {},
       onAgents: () => {},
-      onAgentRequest: () => {},
-      onAgentRequestClosed: () => {},
+      onAgentRequests: () => {},
       call: async () => undefined,
       lastCloseReason: close,
       failure: undefined,
@@ -2580,8 +2579,7 @@ describe("landing from a bookmark", () => {
       onBackgroundProcesses: () => {},
       onSettings: () => () => {},
       onAgents: () => {},
-      onAgentRequest: () => {},
-      onAgentRequestClosed: () => {},
+      onAgentRequests: () => {},
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2636,8 +2634,7 @@ describe("landing from a bookmark", () => {
       onBackgroundProcesses: () => {},
       onSettings: () => () => {},
       onAgents: () => {},
-      onAgentRequest: () => {},
-      onAgentRequestClosed: () => {},
+      onAgentRequests: () => {},
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2693,8 +2690,7 @@ describe("landing from a bookmark", () => {
       onBackgroundProcesses: () => {},
       onSettings: () => () => {},
       onAgents: () => {},
-      onAgentRequest: () => {},
-      onAgentRequestClosed: () => {},
+      onAgentRequests: () => {},
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2793,8 +2789,7 @@ function catalogClient(
     onBackgroundProcesses: () => {},
     onSettings: () => () => {},
     onAgents: () => {},
-    onAgentRequest: () => {},
-    onAgentRequestClosed: () => {},
+    onAgentRequests: () => {},
     call: async (request: { type: string }) => {
       if (request.type === "workspace.list") {
         return { type: "workspaces", data: workspaces };

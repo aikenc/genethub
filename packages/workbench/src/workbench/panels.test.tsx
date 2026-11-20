@@ -36,8 +36,7 @@ function stubDaemon(answers: Partial<Record<Request["type"], (payload: never) =>
     onBackgroundProcesses: () => () => {},
     onSettings: () => () => {},
     onAgents: () => () => {},
-    onAgentRequest: () => () => {},
-    onAgentRequestClosed: () => () => {},
+    onAgentRequests: () => () => {},
     onStateChange: () => () => {},
     identity: {
       daemonVersion: "test",

@@ -62,8 +62,7 @@ function stubClient(answers: Partial<Record<Request["type"], (payload: never) =>
     onBackgroundProcesses: () => () => {},
     onSettings: () => () => {},
     onAgents: () => () => {},
-    onAgentRequest: () => () => {},
-    onAgentRequestClosed: () => () => {},
+    onAgentRequests: () => () => {},
     onStateChange: (listener: (state: string) => void) => {
       onState = listener;
       return () => {};

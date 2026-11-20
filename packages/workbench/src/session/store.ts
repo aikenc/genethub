@@ -571,7 +571,6 @@ interface WorkbenchState {
   /** Answers or cancels an Agent-level user request. Only a person reaches this. */
   answerAgentRequest(agentId: string, requestId: string, outcome: AgentRequestOutcome): Promise<boolean>;
   /** Replaces the pending requests with what the daemon holds now. */
-  refreshAgentRequests(): Promise<void>;
   /** Sets a request aside on this window only; another device may answer it. */
   hideAgentRequest(agentId: string, requestId: string): void;
   showAgentRequest(agentId: string, requestId: string): void;
@@ -1000,9 +999,6 @@ return create<WorkbenchState>((set, get) => ({
       // what became of it. Only these lines' own sentences are withdrawn;
       // anything said since stands.
       if (connection === "ready") {
-        // Requests closed and Agent state pushed while the socket was down
-        // were never heard here; ask again rather than show a dead request.
-        void get().refreshAgentRequests();
         // The first connect loads Agents with everything else below.
         if (wasReady) void get().refreshAgents();
         wasReady = true;
@@ -1029,32 +1025,21 @@ return create<WorkbenchState>((set, get) => ({
       if (get().client !== client) return;
       agentsEpoch++;
       set({ agents });
-      // Request pushes dropped under load still show in each Agent's
-      // `pendingRequests`; a mismatch means this window missed some.
-      const pending = new Set(
-        agents.flatMap((agent) => (agent.pendingRequests ?? []).map((entry) => agentRequestKey(agent.id, entry.id))),
-      );
-      const shown = new Set(get().agentRequests.map((entry) => agentRequestKey(entry.agentId, entry.id)));
-      if (pending.size !== shown.size || [...pending].some((key) => !shown.has(key))) {
-        void get().refreshAgentRequests();
-      }
     }));
-    attachedListeners.push(client.onAgentRequest((request) => {
+    attachedListeners.push(client.onAgentRequests((requests, initial) => {
       if (get().client !== client) return;
-      agentRequestsEpoch++;
-      set((state) => ({ agentRequests: withAgentRequest(state.agentRequests, request) }));
+      set(state => {
+        const live = new Set(requests.map(request => agentRequestKey(request.agentId, request.id)));
+        const hidden = new Set(state.hiddenAgentRequests.filter(key => live.has(key)));
+        if (initial) {
+          const previous = new Set(state.agentRequests.map(request =>
+            agentRequestKey(request.agentId, request.id)));
+          // Requests discovered on connect stay on their Agent cards.
+          for (const key of live) if (!previous.has(key)) hidden.add(key);
+        }
+        return { agentRequests: requests, hiddenAgentRequests: [...hidden] };
+      });
     }));
-    attachedListeners.push(client.onAgentRequestClosed((agentId, requestId) => {
-      if (get().client !== client) return;
-      agentRequestsEpoch++;
-      const key = agentRequestKey(agentId, requestId);
-      set((state) => ({
-        agentRequests: withoutAgentRequest(state.agentRequests, agentId, requestId),
-        hiddenAgentRequests: state.hiddenAgentRequests.filter((entry) => entry !== key),
-      }));
-    }));
-    // Requests opened before this window connected.
-    void get().refreshAgentRequests();
     try {
       const initial = get();
       // Catalog hydration can finish after someone has already picked an expert.
@@ -2867,42 +2852,7 @@ return create<WorkbenchState>((set, get) => ({
       });
       return true;
     });
-    if (!answered) {
-      // Most often the request already closed elsewhere: drop what the
-      // daemon no longer holds instead of leaving it on screen.
-      await get().refreshAgentRequests();
-      return false;
-    }
-    set((state) => ({ agentRequests: withoutAgentRequest(state.agentRequests, agentId, requestId) }));
-    return true;
-  },
-
-  async refreshAgentRequests() {
-    const client = get().client;
-    if (!client) return;
-    // Older daemons, and clients that may not change settings, refuse this;
-    // then there is nothing this window may show.
-    const epoch = agentRequestsEpoch;
-    const reply = await client.call({ type: "agent.requests" }).catch(() => undefined);
-    if (get().client !== client || reply?.type !== "agentRequests") return;
-    // A push that arrived meanwhile is newer than this reply: ask again
-    // rather than bring back a request that just closed.
-    if (epoch !== agentRequestsEpoch) {
-      void get().refreshAgentRequests();
-      return;
-    }
-    const live = new Set(reply.data.map((entry) => agentRequestKey(entry.agentId, entry.id)));
-    set((state) => {
-      // A request is durable: it is still there after a restart, a reload, a
-      // reconnect. Finding one that way is not the person doing something, so
-      // it must not take the screen — it waits behind its Agent's card
-      // ("查看请求"). Only a request pushed live, as the answer to something
-      // being done now, opens by itself.
-      const known = new Set(state.agentRequests.map((entry) => agentRequestKey(entry.agentId, entry.id)));
-      const hidden = new Set([...state.hiddenAgentRequests].filter((key) => live.has(key)));
-      for (const key of live) if (!known.has(key)) hidden.add(key);
-      return { agentRequests: reply.data, hiddenAgentRequests: [...hidden] };
-    });
+    return answered === true;
   },
 
   hideAgentRequest(agentId, requestId) {
@@ -4111,30 +4061,12 @@ async function asked<T>(set: Setter, run: () => Promise<T>): Promise<T | undefin
   }
 }
 
-function withAgentRequest(requests: AgentUserRequest[], request: AgentUserRequest): AgentUserRequest[] {
-  const index = requests.findIndex(
-    (entry) => entry.agentId === request.agentId && entry.id === request.id,
-  );
-  if (index < 0) return [...requests, request];
-  return requests.map((entry, at) => (at === index ? request : entry));
-}
-
-function withoutAgentRequest(
-  requests: AgentUserRequest[],
-  agentId: string,
-  requestId: string,
-): AgentUserRequest[] {
-  const next = requests.filter((entry) => !(entry.agentId === agentId && entry.id === requestId));
-  return next.length === requests.length ? requests : next;
-}
-
 export function agentRequestKey(agentId: string, requestId: string): string {
   return `${agentId}\u0000${requestId}`;
 }
 
 /** A newer `agents` push wins over a reply to a call made before it. */
 let agentsEpoch = 0;
-let agentRequestsEpoch = 0;
 
 function adoptAgents(set: Setter, epoch: number, agents: AgentInfo[]): void {
   if (epoch === agentsEpoch) set({ agents });

@@ -160,7 +160,7 @@ actions?: Array<AgentActionInfo>,
 job?: AgentJobInfo, 
 /**
  * Ids and titles of Agent-level user requests waiting for a person. The
- * full request travels only on `ServerFrame::AgentRequestOpened`.
+ * full request is available in the Agent requests sync scope.
  */
 pendingRequests?: Array<AgentRequestSummary>, 
 /**
@@ -1513,7 +1513,7 @@ export type SequencedEvent = { seq: number, sessionId: string, event: SessionEve
 /**
  * Anything the daemon sends to a client.
  */
-export type ServerFrame = { "type": "event", topic: string, payload: SequencedEvent, } | { "type": "pty", ptyId: string, data: string, } | { "type": "ptyClosed", ptyId: string, exitCode?: number, } | { "type": "agentRequest", request: AgentUserRequest, } | { "type": "agentRequestClosed", agentId: string, requestId: string, } | { "type": "processes", processes: Array<BackgroundProcess>, } | { "type": "desync", sessionId: string, missed: number, };
+export type ServerFrame = { "type": "event", topic: string, payload: SequencedEvent, } | { "type": "pty", ptyId: string, data: string, } | { "type": "ptyClosed", ptyId: string, exitCode?: number, } | { "type": "processes", processes: Array<BackgroundProcess>, } | { "type": "desync", sessionId: string, missed: number, };
 
 /**
  * One complete runtime destination for changing the Agent behind an existing

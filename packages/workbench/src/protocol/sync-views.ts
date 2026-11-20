@@ -1,5 +1,5 @@
 import type {
-  AgentInfo, CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace,
+  AgentInfo, AgentUserRequest, CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace,
   CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncRead, Request, Reply, Settings, SessionPageResult, WorkspaceInfo, SessionSummary, SessionChangesResult,
 } from "@genehub/proto";
 import { DataPlaneError } from "../dataplane";
@@ -12,6 +12,19 @@ export function agentsFromSync(objects: ReadonlyMap<string, unknown>): AgentInfo
     const agent = objects.get(`agent/${id}`) as AgentInfo | undefined;
     if (!agent || agent.id !== id) throw new DataPlaneError("agent view has a missing row");
     return agent;
+  });
+}
+
+export function agentRequestsFromSync(objects: ReadonlyMap<string, unknown>): AgentUserRequest[] {
+  const order = objects.get("order");
+  if (!Array.isArray(order)) throw new DataPlaneError("invalid Agent request order");
+  return order.map((key: unknown) => {
+    if (typeof key !== "string") throw new DataPlaneError("invalid Agent request key");
+    const request = objects.get(key) as AgentUserRequest | undefined;
+    if (!request || JSON.stringify([request.agentId, request.id]) !== key) {
+      throw new DataPlaneError("Agent request view has a missing row");
+    }
+    return request;
   });
 }
 
@@ -83,6 +96,7 @@ export function syncReadForRequest(request: Request): SyncRead | undefined {
   const read = { watch: false, known: null };
   switch (request.type) {
     case "agent.list": return { ...read, scope: "agents" };
+    case "agent.requests": return { ...read, scope: "agent-requests" };
     case "workspace.list": return { ...read, scope: "workspace-list" };
     case "settings.get": return { ...read, scope: "settings" };
     case "session.page": return { ...read, scope: "session-pages", query: request.payload };
@@ -94,6 +108,7 @@ export function syncReadForRequest(request: Request): SyncRead | undefined {
 
 export function readViewReply(scope: string, objects: ReadonlyMap<string, unknown>): Reply {
   if (scope === "agents") return { type: "agents", data: agentsFromSync(objects) };
+  if (scope === "agent-requests") return { type: "agentRequests", data: agentRequestsFromSync(objects) };
   if (!objects.has("result")) throw new DataPlaneError("state view result missing");
   const value = objects.get("result");
   switch (scope) {

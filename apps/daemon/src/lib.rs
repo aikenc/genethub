@@ -242,48 +242,19 @@ impl Daemon {
     }
 }
 
-/// Coalesces Agent source invalidations and forwards Agent-level requests.
+/// Coalesces bursts of Agent metadata changes before rebuilding the view.
 async fn push_agent_changes(state: Shared) {
-    use adapter::script::RegistryEvent;
     let mut events = state.registry.subscribe();
     loop {
-        let event = match events.recv().await {
-            Ok(event) => event,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => RegistryEvent::Changed,
+        match events.recv().await {
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-        };
-        match event {
-            RegistryEvent::RequestOpened(request) => {
-                state.push(genehub_proto::ServerFrame::AgentRequestOpened { request });
-            }
-            RegistryEvent::RequestClosed {
-                agent_id,
-                request_id,
-            } => {
-                state.push(genehub_proto::ServerFrame::AgentRequestClosed {
-                    agent_id,
-                    request_id,
-                });
-            }
-            RegistryEvent::Changed => {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                while let Ok(next) = events.try_recv() {
-                    match next {
-                        RegistryEvent::RequestOpened(request) => {
-                            state.push(genehub_proto::ServerFrame::AgentRequestOpened { request })
-                        }
-                        RegistryEvent::RequestClosed {
-                            agent_id,
-                            request_id,
-                        } => state.push(genehub_proto::ServerFrame::AgentRequestClosed {
-                            agent_id,
-                            request_id,
-                        }),
-                        RegistryEvent::Changed => {}
-                    }
-                }
-                state.agent_sync.invalidate();
-            }
+            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
         }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        while !matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty | tokio::sync::broadcast::error::TryRecvError::Closed)
+        ) {}
+        state.agent_sync.invalidate();
     }
 }

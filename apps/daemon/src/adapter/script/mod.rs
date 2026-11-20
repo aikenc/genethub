@@ -45,18 +45,6 @@ const IMPORT_LIST: Duration = Duration::from_secs(15);
 const IMPORT_SHOW: Duration = Duration::from_secs(120);
 const FORK: Duration = Duration::from_secs(60);
 
-/// What the registry tells everyone watching.
-#[derive(Debug, Clone)]
-pub enum RegistryEvent {
-    /// Some Agent's snapshot changed; read the list again.
-    Changed,
-    RequestOpened(AgentUserRequest),
-    RequestClosed {
-        agent_id: String,
-        request_id: String,
-    },
-}
-
 pub struct ScriptAdapter {
     id: String,
     label: String,

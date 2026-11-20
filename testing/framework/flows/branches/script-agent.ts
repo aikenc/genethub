@@ -76,10 +76,21 @@ export interface AgentPushes {
 
 export function recordAgentPushes(client: Client): AgentPushes {
   const pushes: Omit<AgentPushes, "stop"> = { lists: [], requests: [], closed: [] };
+  let previous = new Map<string, AgentUserRequest>();
   const offs = [
     client.onAgents((agents) => pushes.lists.push(agents)),
-    client.onAgentRequest((request) => pushes.requests.push(request)),
-    client.onAgentRequestClosed((agentId, requestId) => pushes.closed.push({ agentId, requestId })),
+    client.onAgentRequests(requests => {
+      const current = new Map(requests.map(request => [
+        JSON.stringify([request.agentId, request.id]), request,
+      ]));
+      for (const [key, request] of current) {
+        if (!previous.has(key)) pushes.requests.push(request);
+      }
+      for (const [key, { agentId, id }] of previous) {
+        if (!current.has(key)) pushes.closed.push({ agentId, requestId: id });
+      }
+      previous = current;
+    }),
   ];
   return { ...pushes, stop: () => offs.forEach((off) => off()) };
 }

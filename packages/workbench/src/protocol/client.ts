@@ -43,7 +43,7 @@ import {
 } from "../dataplane";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncBatch, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES, readMessages } from "./sync";
-import { agentsFromSync, directoryBatchFromSync, directorySyncHints, readViewReply, syncReadForRequest } from "./sync-views";
+import { agentRequestsFromSync, agentsFromSync, directoryBatchFromSync, directorySyncHints, readViewReply, syncReadForRequest } from "./sync-views";
 import {
   WEB_PROTOCOL_VERSION,
   UnsupportedBusinessProtocolError,
@@ -335,8 +335,6 @@ export class Client {
   private readonly processListeners = new Set<(processes: BackgroundProcess[]) => void>();
   private readonly agentsListeners = new Set<(agents: AgentInfo[]) => void>();
   private stopAgentsSync: (() => void) | undefined;
-  private readonly agentRequestListeners = new Set<(request: AgentUserRequest) => void>();
-  private readonly agentRequestClosedListeners = new Set<(agentId: string, requestId: string) => void>();
   private state: ConnectionState = "connecting";
   private stopped = false;
   private attempt = 0;
@@ -488,7 +486,7 @@ export class Client {
   }
 
   /** Watch one source-owned view. Closing the stream releases the source. */
-  followSync(scope: string, onChange: (objects: ReadonlyMap<string, unknown>) => void): () => void {
+  followSync(scope: string, onChange: (objects: ReadonlyMap<string, unknown>, initial: boolean) => void): () => void {
     let cache = new Map<string, unknown>();
     let known: string | null = null;
     let stream: DataStream | null = null;
@@ -520,8 +518,8 @@ export class Client {
           }
           cache = applySyncBatch(cache, batch);
           known = batch.version;
+          this.callListener(() => onChange(cache, initial));
           initial = false;
-          this.callListener(() => onChange(cache));
         }
         if (stream === active) throw new DataPlaneError("sync stream ended");
       };
@@ -540,14 +538,9 @@ export class Client {
     return () => { unbind(); stopStream(); };
   }
 
-  onAgentRequest(listener: (request: AgentUserRequest) => void): () => void {
-    this.agentRequestListeners.add(listener);
-    return () => this.agentRequestListeners.delete(listener);
-  }
-
-  onAgentRequestClosed(listener: (agentId: string, requestId: string) => void): () => void {
-    this.agentRequestClosedListeners.add(listener);
-    return () => this.agentRequestClosedListeners.delete(listener);
+  onAgentRequests(listener: (requests: AgentUserRequest[], initial: boolean) => void): () => void {
+    return this.followSync("agent-requests", (objects, initial) =>
+      listener(agentRequestsFromSync(objects), initial));
   }
 
   connect(): void {
@@ -1677,13 +1670,6 @@ export class Client {
       case "processes":
         for (const listener of this.processListeners)
           this.callListener(() => listener(frame.processes));
-        return;
-      case "agentRequest":
-        for (const listener of this.agentRequestListeners) this.callListener(() => listener(frame.request));
-        return;
-      case "agentRequestClosed":
-        for (const listener of this.agentRequestClosedListeners)
-          this.callListener(() => listener(frame.agentId, frame.requestId));
         return;
       case "desync":
         void this.fillGap(frame.sessionId);

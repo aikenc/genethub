@@ -23,7 +23,7 @@ use super::genet::GenetAdapter;
 use super::script::host::{AgentHost, HostEnv};
 use super::script::layout::{self, Layout};
 use super::script::runtime::Runtime;
-use super::script::{RegistryEvent, ScriptAdapter, SCRIPT_SETTLE_BUDGET};
+use super::script::{ScriptAdapter, SCRIPT_SETTLE_BUDGET};
 use super::{ImportCandidate, ImportedHistory, ProviderMap, SharedAdapter};
 
 /// How long one native adapter may take to answer `probe` + `catalog`.
@@ -57,6 +57,19 @@ struct Script {
     adapter: SharedAdapter,
 }
 
+#[derive(Default)]
+pub(crate) struct RequestProjection {
+    pub(crate) view: crate::dataplane::sync::Projection,
+    order: std::sync::atomic::AtomicU64,
+}
+
+impl RequestProjection {
+    pub(crate) fn next_order(&self) -> u64 {
+        self.order
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 pub struct Registry {
     native: Vec<SharedAdapter>,
     native_cache: RwLock<BTreeMap<String, AgentInfo>>,
@@ -66,7 +79,8 @@ pub struct Registry {
     layout: Option<Layout>,
     runtime: Option<Arc<Runtime>>,
     env: HostEnv,
-    events: broadcast::Sender<RegistryEvent>,
+    events: broadcast::Sender<()>,
+    pub(crate) request_sync: Arc<RequestProjection>,
     warmed: std::sync::atomic::AtomicBool,
 }
 
@@ -93,6 +107,7 @@ impl Registry {
                 providers: Default::default(),
             },
             events,
+            request_sync: Default::default(),
             warmed: Default::default(),
         };
         for id in layout.ids() {
@@ -124,6 +139,7 @@ impl Registry {
                 providers: Default::default(),
             },
             events,
+            request_sync: Default::default(),
             warmed: Default::default(),
         }
     }
@@ -142,6 +158,7 @@ impl Registry {
             runtime,
             self.env.clone(),
             self.events.clone(),
+            self.request_sync.clone(),
         );
         let adapter: SharedAdapter = Arc::new(ScriptAdapter::new(host.clone()));
         // Two reloads of a new id at once must not leave a second host (and
@@ -151,6 +168,7 @@ impl Registry {
             host: host.clone(),
             adapter,
         });
+        self.request_sync.view.invalidate();
         Some(entry.host.clone())
     }
 
@@ -166,7 +184,7 @@ impl Registry {
         }
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<RegistryEvent> {
+    pub fn subscribe(&self) -> broadcast::Receiver<()> {
         self.events.subscribe()
     }
 
@@ -379,10 +397,13 @@ impl Registry {
     }
 
     pub fn requests(&self) -> Vec<AgentUserRequest> {
-        self.hosts()
+        let mut requests: Vec<_> = self
+            .hosts()
             .iter()
             .flat_map(|host| host.requests())
-            .collect()
+            .collect();
+        requests.sort_unstable_by_key(|(order, _)| *order);
+        requests.into_iter().map(|(_, request)| request).collect()
     }
 
     /// Stops every script process, e.g. before the daemon reloads.

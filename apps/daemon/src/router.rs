@@ -649,15 +649,10 @@ async fn dispatch(
             }
         }).await,
 
-        // Only a person answers these, so neither verb is offered to a
-        // session-bound CLI caller. Their contents never leave this reply
-        // path and the `agentRequest` push.
-        Request::AgentRequests => Box::pin(async move {
-            if matches!(caller, crate::authz::Principal::SessionController { .. }) {
-                return Handled::err(ErrorCode::Forbidden, "Agent 级请求只给人看，不给会话里的 Agent");
-            }
-            Handled::ok(Reply::AgentRequests(state.registry.requests()))
-        }).await,
+        Request::AgentRequests => Handled::err(
+            ErrorCode::Forbidden,
+            "Agent 级请求通过工作台的待答视图读取",
+        ),
 
         Request::AgentRequestAnswer {
             agent_id,

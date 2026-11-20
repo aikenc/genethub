@@ -10,7 +10,9 @@
 //! - an in-memory snapshot of what the script last said (state, job,
 //!   requests) that every screen and the router read without waiting.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
+
+use crate::adapter::registry::RequestProjection;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -29,7 +31,6 @@ use super::layout::{self, Layout, Manifest, Resolved};
 use super::pending::{self, PendingAction, PendingActions};
 use super::rpc::{CallError, Inbound, LogRing, Peer};
 use super::runtime::Runtime;
-use super::RegistryEvent;
 use crate::adapter::SessionConfig;
 use crate::os_process::Command;
 
@@ -92,7 +93,7 @@ struct Snapshot {
     problem: Option<String>,
     starting: bool,
     job: Option<AgentJobInfo>,
-    requests: BTreeMap<String, AgentUserRequest>,
+    requests: Vec<(u64, AgentUserRequest)>,
     pending_actions: PendingActions,
     pending_load_failed: bool,
     crashes: VecDeque<Instant>,
@@ -111,6 +112,25 @@ struct Snapshot {
     runtime_failed: bool,
     /// The job a person (or a CLI caller) started with `agent.action`.
     foreground_job: Option<String>,
+}
+
+impl Snapshot {
+    fn put_request(&mut self, source: &RequestProjection, request: AgentUserRequest) {
+        if let Some((_, current)) = self
+            .requests
+            .iter_mut()
+            .find(|(_, row)| row.id == request.id)
+        {
+            *current = request;
+        } else {
+            self.requests.push((source.next_order(), request));
+        }
+    }
+
+    fn remove_request(&mut self, id: &str) -> Option<AgentUserRequest> {
+        let index = self.requests.iter().position(|(_, row)| row.id == id)?;
+        Some(self.requests.remove(index).1)
+    }
 }
 
 /// One live session as the daemon sees it.
@@ -162,7 +182,8 @@ pub struct AgentHost {
     layout: Layout,
     runtime: Arc<Runtime>,
     env: HostEnv,
-    events: broadcast::Sender<RegistryEvent>,
+    events: broadcast::Sender<()>,
+    request_sync: Arc<RequestProjection>,
     snapshot: std::sync::Mutex<Snapshot>,
     peer: std::sync::Mutex<Option<(u64, Arc<Peer>)>>,
     control: Mutex<()>,
@@ -184,7 +205,8 @@ impl AgentHost {
         layout: Layout,
         runtime: Arc<Runtime>,
         env: HostEnv,
-        events: broadcast::Sender<RegistryEvent>,
+        events: broadcast::Sender<()>,
+        request_sync: Arc<RequestProjection>,
     ) -> Arc<Self> {
         let host = Arc::new_cyclic(|me| AgentHost {
             id,
@@ -192,6 +214,7 @@ impl AgentHost {
             runtime,
             env,
             events,
+            request_sync,
             snapshot: std::sync::Mutex::new(Snapshot::default()),
             peer: std::sync::Mutex::new(None),
             control: Mutex::new(()),
@@ -213,7 +236,12 @@ impl AgentHost {
     }
 
     fn changed(&self) {
-        let _ = self.events.send(RegistryEvent::Changed);
+        let _ = self.events.send(());
+    }
+
+    fn requests_changed(&self) {
+        self.request_sync.view.invalidate();
+        self.changed();
     }
 
     fn pending_path(&self) -> std::path::PathBuf {
@@ -246,9 +274,7 @@ impl AgentHost {
                 snapshot.pending_load_failed = false;
                 for saved in actions.values() {
                     if !saved.claimed && saved.stopped {
-                        snapshot
-                            .requests
-                            .insert(saved.request.id.clone(), saved.request.clone());
+                        snapshot.put_request(&self.request_sync, saved.request.clone());
                     }
                     snapshot.foreground_job = Some(saved.job.clone());
                     snapshot.job = Some(AgentJobInfo {
@@ -398,8 +424,8 @@ impl AgentHost {
             pending_requests: Some(
                 snapshot
                     .requests
-                    .values()
-                    .map(|request| AgentRequestSummary {
+                    .iter()
+                    .map(|(_, request)| AgentRequestSummary {
                         id: request.id.clone(),
                         title: request.title.clone(),
                     })
@@ -415,9 +441,9 @@ impl AgentHost {
         }
     }
 
-    pub fn requests(&self) -> Vec<AgentUserRequest> {
+    pub fn requests(&self) -> Vec<(u64, AgentUserRequest)> {
         let snapshot = self.snapshot.lock().expect("never poisoned");
-        snapshot.requests.values().cloned().collect()
+        snapshot.requests.clone()
     }
 
     pub fn logs(&self, count: usize) -> Vec<String> {
@@ -829,7 +855,7 @@ impl AgentHost {
                 });
             }
         }
-        let closed: Vec<_> = {
+        let removed = {
             let mut snapshot = self.snapshot.lock().expect("never poisoned");
             let unconfirmed_stop = snapshot
                 .pending_actions
@@ -847,22 +873,15 @@ impl AgentHost {
                     job.message = Some("停止阶段被中断，待答记录已保留；请先核查进程".into());
                 }
             }
-            let closed: Vec<_> = snapshot
+            let count = snapshot.requests.len();
+            let snapshot = &mut *snapshot;
+            snapshot
                 .requests
-                .keys()
-                .filter(|id| !snapshot.pending_actions.contains_key(*id))
-                .cloned()
-                .collect();
-            for id in &closed {
-                snapshot.requests.remove(id);
-            }
-            closed
+                .retain(|(_, row)| snapshot.pending_actions.contains_key(&row.id));
+            count != snapshot.requests.len()
         };
-        for request_id in closed {
-            let _ = self.events.send(RegistryEvent::RequestClosed {
-                agent_id: self.id.clone(),
-                request_id,
-            });
+        if removed {
+            self.requests_changed();
         }
     }
 
@@ -1132,12 +1151,9 @@ impl AgentHost {
                     actions.remove(request_id);
                     pending::save(&self.pending_path(), &actions)?;
                     snapshot.pending_actions = actions;
-                    snapshot.requests.remove(request_id);
+                    snapshot.remove_request(request_id);
                     drop(snapshot);
-                    let _ = self.events.send(RegistryEvent::RequestClosed {
-                        agent_id: self.id.clone(),
-                        request_id: request_id.into(),
-                    });
+                    self.requests_changed();
                     self.on_job(&json!({ "job": job, "done": true, "phase": "canceled",
                         "message": "已取消旧版本待答事项；未恢复执行，已有外部结果不会撤回" }));
                     return Ok(());
@@ -1160,17 +1176,14 @@ impl AgentHost {
                 // never replayed after an uncertain dispatch.
                 pending::save(&self.pending_path(), &actions)?;
                 snapshot.pending_actions = actions;
-                snapshot.requests.remove(request_id);
+                snapshot.remove_request(request_id);
                 Some(saved)
             } else {
                 None
             }
         };
         if let Some(saved) = suspended {
-            let _ = self.events.send(RegistryEvent::RequestClosed {
-                agent_id: self.id.clone(),
-                request_id: request_id.into(),
-            });
+            self.requests_changed();
             self.on_job(
                 &json!({ "job": saved.job, "phase": "resume", "message": "已受理，正在恢复执行" }),
             );
@@ -1190,16 +1203,11 @@ impl AgentHost {
             .snapshot
             .lock()
             .expect("never poisoned")
-            .requests
-            .remove(request_id);
+            .remove_request(request_id);
         let Some(request) = request else {
             anyhow::bail!("这个请求已经结束了");
         };
-        let _ = self.events.send(RegistryEvent::RequestClosed {
-            agent_id: self.id.clone(),
-            request_id: request_id.to_string(),
-        });
-        self.changed();
+        self.requests_changed();
         let delivered = self
             .call(
                 "request.answer",
@@ -1213,10 +1221,8 @@ impl AgentHost {
             self.snapshot
                 .lock()
                 .expect("never poisoned")
-                .requests
-                .insert(request.id.clone(), request.clone());
-            let _ = self.events.send(RegistryEvent::RequestOpened(request));
-            self.changed();
+                .put_request(&self.request_sync, request);
+            self.requests_changed();
         }
         delivered.map(|_| ())
     }
@@ -1508,14 +1514,9 @@ impl AgentHost {
                     .snapshot
                     .lock()
                     .expect("never poisoned")
-                    .requests
-                    .remove(id);
+                    .remove_request(id);
                 if removed.is_some() {
-                    let _ = self.events.send(RegistryEvent::RequestClosed {
-                        agent_id: self.id.clone(),
-                        request_id: id.to_string(),
-                    });
-                    self.changed();
+                    self.requests_changed();
                 }
             }
             "session.event" => self.on_session_event(params),
@@ -1628,24 +1629,21 @@ impl AgentHost {
                 .push(format!("[daemon] 用户请求不合规，已忽略：{why}"));
             return;
         }
+        let mut snapshot = self.snapshot.lock().expect("never poisoned");
+        if snapshot.requests.len() >= OPEN_REQUESTS_LIMIT
+            && !snapshot
+                .requests
+                .iter()
+                .any(|(_, row)| row.id == request.id)
         {
-            let snapshot = self.snapshot.lock().expect("never poisoned");
-            if snapshot.requests.len() >= OPEN_REQUESTS_LIMIT
-                && !snapshot.requests.contains_key(&request.id)
-            {
-                drop(snapshot);
-                self.logs
-                    .push("[daemon] 未答复的用户请求过多，已忽略新的请求".into());
-                return;
-            }
+            drop(snapshot);
+            self.logs
+                .push("[daemon] 未答复的用户请求过多，已忽略新的请求".into());
+            return;
         }
-        self.snapshot
-            .lock()
-            .expect("never poisoned")
-            .requests
-            .insert(request.id.clone(), request.clone());
-        let _ = self.events.send(RegistryEvent::RequestOpened(request));
-        self.changed();
+        snapshot.put_request(&self.request_sync, request);
+        drop(snapshot);
+        self.requests_changed();
     }
 
     fn on_request_suspend(&self, mut params: Value, stopped: bool) -> Result<()> {
@@ -1726,9 +1724,7 @@ impl AgentHost {
             .map_err(|_| anyhow!("无法保存待答事项，未展示请求"))?;
         snapshot.pending_actions = actions;
         if stopped {
-            snapshot
-                .requests
-                .insert(saved.request.id.clone(), saved.request.clone());
+            snapshot.put_request(&self.request_sync, saved.request.clone());
         }
         snapshot.foreground_job = Some(saved.job.clone());
         drop(snapshot);
@@ -1736,9 +1732,7 @@ impl AgentHost {
             "phase": if stopped { "waiting" } else { "stopping" },
             "message": if stopped { "已停止执行，等待用户答复" } else { "待答记录已保存，正在停止执行" } }));
         if stopped {
-            let _ = self
-                .events
-                .send(RegistryEvent::RequestOpened(saved.request));
+            self.requests_changed();
         }
         Ok(())
     }

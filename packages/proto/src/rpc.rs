@@ -93,9 +93,9 @@ pub enum Request {
         #[ts(optional)]
         lines: Option<u32>,
     },
-    /// Agent-level user requests still waiting, in full. For a client that
-    /// connected after `agentRequest` was pushed.
-    #[serde(rename = "agent.requests")]
+    /// Client operation encoded as a one-shot state exchange.
+    #[serde(rename = "agent.requests", skip_deserializing)]
+    #[ts(rename = "agent.requests")]
     AgentRequests,
     /// A person's answer to an Agent-level user request.
     #[serde(rename = "agent.requestAnswer", rename_all = "camelCase")]
@@ -1402,15 +1402,6 @@ pub enum ServerFrame {
         pty_id: String,
         #[ts(optional)]
         exit_code: Option<i32>,
-    },
-    /// An Agent-level user request a person has to answer. Pushed only to
-    /// clients holding `settings`; never part of any timeline.
-    #[serde(rename = "agentRequest", rename_all = "camelCase")]
-    AgentRequestOpened { request: AgentUserRequest },
-    #[serde(rename = "agentRequestClosed", rename_all = "camelCase")]
-    AgentRequestClosed {
-        agent_id: String,
-        request_id: String,
     },
     /// What is still running now that a turn has ended.
     ///

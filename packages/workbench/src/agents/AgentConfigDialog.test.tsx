@@ -70,8 +70,7 @@ function stub(providers: ProviderInfo[] = []) {
     onBackgroundProcesses: () => () => {},
     onSettings: () => () => {},
     onAgents: () => () => {},
-    onAgentRequest: () => () => {},
-    onAgentRequestClosed: () => () => {},
+    onAgentRequests: () => () => {},
     call: async (request: Request): Promise<Reply | undefined> => {
       calls.push(request);
       if (request.type === "settings.get") {

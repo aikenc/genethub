@@ -47,8 +47,7 @@ const INSTALL: AgentUserRequest = {
 type Listeners = {
   state?: (state: string) => void;
   agents?: (agents: AgentInfo[]) => void;
-  request?: (request: AgentUserRequest) => void;
-  closed?: (agentId: string, requestId: string) => void;
+  requests?: (requests: AgentUserRequest[], initial: boolean) => void;
 };
 
 function fakeClient(answers: Partial<Record<Request["type"], (request: Request) => Reply | undefined>>) {
@@ -68,12 +67,8 @@ function fakeClient(answers: Partial<Record<Request["type"], (request: Request) 
       listeners.agents = listener;
       return () => {};
     },
-    onAgentRequest: (listener: Listeners["request"]) => {
-      listeners.request = listener;
-      return () => {};
-    },
-    onAgentRequestClosed: (listener: Listeners["closed"]) => {
-      listeners.closed = listener;
+    onAgentRequests: (listener: Listeners["requests"]) => {
+      listeners.requests = listener;
       return () => {};
     },
     call: async (request: Request) => {
@@ -99,139 +94,80 @@ beforeEach(() => {
 });
 
 describe("Agent-level user requests in the store", () => {
-  it("seeds from agent.requests and follows agentRequest / agentRequestClosed frames", async () => {
-    const { client, listeners } = fakeClient({
-      "agent.requests": () => ({ type: "agentRequests", data: [INSTALL] }),
-    });
+  it("reads and applies the ordered request view, including removals and changes", async () => {
+    const { client, listeners } = fakeClient({});
     await useWorkbench.getState().attach(client);
-    await waitFor(() => expect(useWorkbench.getState().agentRequests).toEqual([INSTALL]));
+    const duplicateId = { ...LOGIN, id: INSTALL.id };
+    listeners.requests?.([INSTALL, duplicateId], true);
+    expect(useWorkbench.getState().agentRequests).toEqual([INSTALL, duplicateId]);
 
-    listeners.request?.(LOGIN);
-    expect(useWorkbench.getState().agentRequests.map((r) => r.id)).toEqual(["r_install", "r_login"]);
+    const retried = { ...INSTALL, title: "安装 Cursor（重试）" };
+    listeners.requests?.([retried, duplicateId, LOGIN], false);
+    expect(useWorkbench.getState().agentRequests).toEqual([retried, duplicateId, LOGIN]);
 
-    // The same request opened again replaces the earlier copy in place.
-    listeners.request?.({ ...INSTALL, title: "安装 Cursor（重试）" });
-    expect(useWorkbench.getState().agentRequests.map((r) => r.title)).toEqual([
-      "安装 Cursor（重试）",
-      "登录 Codex",
-    ]);
-
-    // Ids are only unique per Agent.
-    listeners.closed?.("codex", "r_install");
-    expect(useWorkbench.getState().agentRequests).toHaveLength(2);
-    listeners.closed?.("cursor", "r_install");
-    expect(useWorkbench.getState().agentRequests.map((r) => r.id)).toEqual(["r_login"]);
+    listeners.requests?.([duplicateId, LOGIN], false);
+    expect(useWorkbench.getState().agentRequests).toEqual([duplicateId, LOGIN]);
   });
 
-  it("does not take the screen for a request that was already waiting when this window loaded", async () => {
-    const { client, listeners } = fakeClient({
-      "agent.requests": () => ({ type: "agentRequests", data: [INSTALL] }),
-    });
+  it("keeps recovered requests on their Agent cards and opens new live requests", async () => {
+    const { client, listeners } = fakeClient({});
     render(<AgentRequestDialog />);
     await useWorkbench.getState().attach(client);
-    await waitFor(() => expect(useWorkbench.getState().agentRequests).toEqual([INSTALL]));
 
-    // It is kept, and waits behind its Agent's card; nothing covers the page.
+    act(() => listeners.requests?.([INSTALL], true));
     expect(useWorkbench.getState().hiddenAgentRequests).toHaveLength(1);
     expect(screen.queryByRole("dialog")).toBeNull();
 
-    // One found only after a reconnect is a request that was waiting too.
-    listeners.state?.("reconnecting");
-    listeners.state?.("ready");
-    expect(screen.queryByRole("dialog")).toBeNull();
-
-    // A request pushed now is the answer to something just done: it opens by itself.
-    act(() => listeners.request?.(LOGIN));
-    expect(await screen.findByRole("dialog")).toBeTruthy();
+    act(() => listeners.requests?.([INSTALL, LOGIN], false));
+    expect(await screen.findByRole("dialog", { name: LOGIN.title })).toBeTruthy();
     expect(useWorkbench.getState().hiddenAgentRequests).toHaveLength(1);
   });
 
-  it("a request found on reconnect that was not there before stays out of the way too", async () => {
-    let held: AgentUserRequest[] = [];
-    const { client, listeners } = fakeClient({
-      "agent.requests": () => ({ type: "agentRequests", data: held }),
-    });
+  it("keeps a request first discovered on reconnect out of the way", async () => {
+    const { client, listeners } = fakeClient({});
     render(<AgentRequestDialog />);
     await useWorkbench.getState().attach(client);
-    held = [LOGIN];
+    act(() => listeners.requests?.([], true));
     listeners.state?.("reconnecting");
     listeners.state?.("ready");
-    await waitFor(() => expect(useWorkbench.getState().agentRequests).toEqual([LOGIN]));
+    act(() => listeners.requests?.([LOGIN], true));
+    expect(useWorkbench.getState().agentRequests).toEqual([LOGIN]);
     expect(screen.queryByRole("dialog")).toBeNull();
-    // The person can still bring it back.
-    useWorkbench.getState().showAgentRequest("codex", "r_login");
-    expect(await screen.findByRole("dialog")).toBeTruthy();
+
+    act(() => useWorkbench.getState().showAgentRequest("codex", "r_login"));
+    expect(await screen.findByRole("dialog", { name: LOGIN.title })).toBeTruthy();
   });
 
-  it("asks again when an agents frame lists requests this window never heard of", async () => {
-    let served: AgentUserRequest[] = [];
-    const { client, listeners, calls } = fakeClient({
-      "agent.requests": () => ({ type: "agentRequests", data: served }),
-    });
+  it("receives Agent metadata independently of the request view", async () => {
+    const { client, listeners, calls } = fakeClient({});
     await useWorkbench.getState().attach(client);
-    await waitFor(() => expect(calls.filter((c) => c.type === "agent.requests").length).toBeGreaterThan(0));
-    const before = calls.filter((c) => c.type === "agent.requests").length;
-
-    // In step: no extra call.
-    listeners.agents?.([{ id: "codex", label: "Codex", pendingRequests: [] }] as unknown as AgentInfo[]);
-    expect(calls.filter((c) => c.type === "agent.requests").length).toBe(before);
-
-    // The agentRequest push was dropped; the summary still names it.
-    served = [LOGIN];
-    listeners.agents?.([
-      { id: "codex", label: "Codex", pendingRequests: [{ id: "r_login", title: LOGIN.title }] },
-    ] as unknown as AgentInfo[]);
-    await waitFor(() => expect(useWorkbench.getState().agentRequests).toEqual([LOGIN]));
-  });
-
-  it("does not bring back a request that closed while agent.requests was in flight", async () => {
-    let release: () => void = () => {};
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    let first = true;
-    const { client, listeners } = fakeClient({
-      "agent.requests": () => {
-        if (!first) return { type: "agentRequests", data: [] };
-        first = false;
-        return gate.then(() => ({ type: "agentRequests", data: [LOGIN] })) as unknown as Reply;
-      },
-    });
-    await useWorkbench.getState().attach(client);
-    listeners.closed?.("codex", "r_login");
-    release();
-    await waitFor(() => expect(useWorkbench.getState().agentRequests).toEqual([]));
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(useWorkbench.getState().agentRequests).toEqual([]);
-  });
-
-  it("applies the agents frame and survives a daemon that refuses agent.requests", async () => {
-    const { client, listeners } = fakeClient({
-      "agent.requests": () => {
-        throw new Error("unknown variant `agent.requests`");
-      },
-    });
-    await useWorkbench.getState().attach(client);
-    const agents = [{ id: "codex", label: "Codex" }] as unknown as AgentInfo[];
+    const count = calls.length;
+    const agents = [{ id: "codex", label: "Codex", pendingRequests: [{ id: LOGIN.id, title: LOGIN.title }] }] as unknown as AgentInfo[];
     listeners.agents?.(agents);
     expect(useWorkbench.getState().agents).toBe(agents);
     expect(useWorkbench.getState().agentRequests).toEqual([]);
-    expect(useWorkbench.getState().notice).toBeNull();
+    expect(calls).toHaveLength(count);
+    listeners.requests?.([LOGIN], false);
+    expect(useWorkbench.getState().agentRequests).toEqual([LOGIN]);
   });
 
-  it("removes an answered request locally, and keeps it when the answer fails", async () => {
+  it("keeps a failed answer retryable until the source closes the request", async () => {
     let fail = true;
-    const { client, calls } = fakeClient({
+    const { client, calls, listeners } = fakeClient({
       "agent.requestAnswer": () => {
         if (fail) throw new Error("连接断开");
         return { type: "ack" };
       },
     });
-    useWorkbench.setState({ client, agentRequests: [LOGIN] });
+    await useWorkbench.getState().attach(client);
+    listeners.requests?.([LOGIN], false);
 
     expect(await useWorkbench.getState().answerAgentRequest("codex", "r_login", { type: "canceled" })).toBe(false);
     expect(useWorkbench.getState().agentRequests).toEqual([LOGIN]);
 
     fail = false;
     expect(await useWorkbench.getState().answerAgentRequest("codex", "r_login", { type: "canceled" })).toBe(true);
+    listeners.requests?.([], false);
     expect(useWorkbench.getState().agentRequests).toEqual([]);
     expect(calls.at(-1)).toEqual({
       type: "agent.requestAnswer",
@@ -254,37 +190,33 @@ describe("Agent-level user requests in the store", () => {
     expect(calls.map((call) => call.type)).toEqual(["agent.reset", "agent.reload"]);
   });
 
-  it("drops a request closed while the socket was down once it is back", async () => {
-    let held: AgentUserRequest[] = [INSTALL, LOGIN];
-    const { client, listeners } = fakeClient({
-      "agent.requests": () => ({ type: "agentRequests", data: held }),
-    });
+  it("drops requests closed while away and preserves user decisions for live requests", async () => {
+    const { client, listeners } = fakeClient({});
     await useWorkbench.getState().attach(client);
-    await waitFor(() => expect(useWorkbench.getState().agentRequests).toHaveLength(2));
+    listeners.requests?.([INSTALL, LOGIN], true);
+    expect(useWorkbench.getState().agentRequests).toHaveLength(2);
     useWorkbench.getState().hideAgentRequest("codex", "r_login");
 
-    // The close frame for r_install went out while this window was away.
-    held = [LOGIN];
     listeners.state?.("reconnecting");
     listeners.state?.("ready");
-    await waitFor(() => expect(useWorkbench.getState().agentRequests).toEqual([LOGIN]));
+    listeners.requests?.([LOGIN], true);
+    expect(useWorkbench.getState().agentRequests).toEqual([LOGIN]);
     expect(useWorkbench.getState().hiddenAgentRequests).toHaveLength(1);
 
-    held = [];
-    listeners.state?.("ready");
-    await waitFor(() => expect(useWorkbench.getState().agentRequests).toEqual([]));
+    listeners.requests?.([], false);
+    expect(useWorkbench.getState().agentRequests).toEqual([]);
     expect(useWorkbench.getState().hiddenAgentRequests).toEqual([]);
   });
 
-  it("drops a request the daemon no longer holds when answering it fails", async () => {
-    const { client } = fakeClient({
-      "agent.requestAnswer": () => {
-        throw new Error("no such request");
-      },
-      "agent.requests": () => ({ type: "agentRequests", data: [] }),
+  it("drops a request the daemon closed even if a late answer fails", async () => {
+    const { client, listeners } = fakeClient({
+      "agent.requestAnswer": () => { throw new Error("no such request"); },
     });
-    useWorkbench.setState({ client, agentRequests: [LOGIN] });
-    expect(await useWorkbench.getState().answerAgentRequest("codex", "r_login", { type: "canceled" })).toBe(false);
+    await useWorkbench.getState().attach(client);
+    listeners.requests?.([LOGIN], false);
+    const answering = useWorkbench.getState().answerAgentRequest("codex", "r_login", { type: "canceled" });
+    listeners.requests?.([], false);
+    expect(await answering).toBe(false);
     expect(useWorkbench.getState().agentRequests).toEqual([]);
   });
 
@@ -503,12 +435,10 @@ describe("AgentRequestCard", () => {
 
 describe("AgentRequestDialog", () => {
   it("shows the oldest pending request and goes away once it is answered", async () => {
-    const { client, calls } = fakeClient({ "agent.requestAnswer": () => ({ type: "ack" }) });
-    useWorkbench.setState({
-      client,
-      agents: [{ id: "cursor", label: "Cursor" }] as unknown as AgentInfo[],
-      agentRequests: [INSTALL, LOGIN],
-    });
+    const { client, calls, listeners } = fakeClient({ "agent.requestAnswer": () => ({ type: "ack" }) });
+    await useWorkbench.getState().attach(client);
+    useWorkbench.setState({ agents: [{ id: "cursor", label: "Cursor" }] as unknown as AgentInfo[] });
+    listeners.requests?.([INSTALL, LOGIN], false);
     render(<AgentRequestDialog />);
     expect(screen.getByRole("dialog", { name: "安装 Cursor" })).toBeInTheDocument();
 
@@ -523,6 +453,7 @@ describe("AgentRequestDialog", () => {
         outcome: { type: "answered", optionId: "install", answers: [] },
       },
     });
+    act(() => listeners.requests?.([LOGIN], false));
     await waitFor(() => expect(screen.getByRole("dialog", { name: "登录 Codex" })).toBeInTheDocument());
   });
 

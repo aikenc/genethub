@@ -59,7 +59,7 @@ mod tests {
 
     #[test]
     fn removed_state_paths_are_rejected_on_the_wire() {
-        for kind in ["agent.list", "catalog.sync", "update.downloadState", "workspace.list", "settings.get", "session.page", "session.list", "session.changes"] {
+        for kind in ["agent.list", "agent.requests", "catalog.sync", "update.downloadState", "workspace.list", "settings.get", "session.page", "session.list", "session.changes"] {
             assert!(serde_json::from_value::<Request>(json!({"type": kind})).is_err());
         }
     }

@@ -152,6 +152,18 @@ async fn agents(state: &Shared) -> Result<Objects> {
     Ok(objects)
 }
 
+fn agent_requests(state: &Shared) -> Result<Objects> {
+    let mut objects = Objects::new();
+    let mut order = Vec::new();
+    for request in state.registry.requests() {
+        let key = serde_json::to_string(&(&request.agent_id, &request.id))?;
+        order.push(key.clone());
+        objects.insert(key, serde_json::to_value(request)?);
+    }
+    objects.insert("order".into(), serde_json::to_value(order)?);
+    Ok(objects)
+}
+
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     let body = stream
         .read_body(genehub_proto::MAX_SYNC_MESSAGE_BYTES)
@@ -171,6 +183,28 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 &services.state.agent_sync,
                 request,
                 || agents(&services.state),
+            )
+            .await
+        }
+        "agent-requests" if request.known_items.is_none() && !has_query => {
+            if matches!(
+                Principal::of(&services.state, &services.access),
+                Principal::SessionController { .. }
+            ) {
+                return send_error(
+                    stream,
+                    403,
+                    ErrorCode::Forbidden,
+                    "Agent requests require a human connection",
+                )
+                .await;
+            }
+            handle_projection(
+                stream,
+                services,
+                &services.state.registry.request_sync.view,
+                request,
+                || async { agent_requests(&services.state) },
             )
             .await
         }
@@ -212,8 +246,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         {
             handle_read_view(stream, services, request).await
         }
-        "agents" | "update" | "directory" | "workspace-list" | "settings" | "session-pages"
-        | "session-list" | "session-changes" => {
+        "agents" | "agent-requests" | "update" | "directory" | "workspace-list" | "settings"
+        | "session-pages" | "session-list" | "session-changes" => {
             send_error(
                 stream,
                 400,
