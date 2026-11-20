@@ -3,7 +3,6 @@ import { useMemo } from "react";
 import { useWorkbench } from "../session/store";
 import { hasCurrentWork, pendingOwners, sessionAttention } from "../session/attention";
 
-type Client = NonNullable<ReturnType<typeof useWorkbench.getState>["client"]>;
 type Activity = { count: number; recent: number; pending: number; running: boolean; ownRunning: boolean; teamRunning: boolean; tasks: boolean; blocked: boolean; label: string };
 const noSessions: Activity = { count: 0, recent: 0, pending: 0, running: false, ownRunning: false, teamRunning: false, tasks: false, blocked: false, label: "" };
 const aggregates = new WeakMap<SessionSummary[], Map<string, Activity>>();
@@ -35,11 +34,6 @@ function summarize(sessions: SessionSummary[]) {
   }
   aggregates.set(sessions, agents);
   return agents;
-}
-
-export async function refreshAgentActivities(client: Client) {
-  const wb = useWorkbench.getState();
-  if (wb.client === client && wb.connection === "ready" && !client.identity?.features?.includes("catalog.sync.v1")) await wb.refreshSessions();
 }
 
 export function useAgentActivities() {

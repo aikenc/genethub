@@ -49,8 +49,7 @@ import {
 } from "../location/locator";
 import type { AddressScope } from "../location/workbench";
 import type { Client, ConnectionState } from "../protocol/client";
-import { readActivitySessions } from "../protocol/session-pages";
-import { acceptSessionSummary, acceptWorkspaceRemoval, observeCatalogSource, readCatalogSource } from "../protocol/summary-directory";
+import { acceptSessionSummary, acceptWorkspaceRemoval, observeCatalogSource, readCatalogSource, type MachineSummary } from "../protocol/summary-directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
 import { uploadSessionArtifact } from "../preview/sessionArtifactUpload";
@@ -622,36 +621,6 @@ function endsATurn(type: SequencedEvent["event"]["type"]): boolean {
   return type === "turnCompleted" || type === "turnFailed" || type === "turnCanceled";
 }
 
-/**
- * A background Session may finish while this browser has no live subscription
- * to it. PM bootstrap can change the AgentSpace catalog during that turn, so a
- * transition observed by the cheap Session poll is the one useful signal to
- * refresh the more expensive Workspace catalog. Stable idle Sessions must not
- * turn the two-second poll into a Workspace poll as well.
- */
-function polledTurnFinished(
-  previous: SessionSummary[],
-  current: SessionSummary[],
-): boolean {
-  const currentById = new Map(current.map((session) => [session.id, session]));
-  if (
-    previous.some((session) => {
-      if (session.status !== "running" && session.status !== "waiting") return false;
-      const next = currentById.get(session.id);
-      return !next || (next.status !== "running" && next.status !== "waiting");
-    })
-  ) {
-    return true;
-  }
-  if (previous.length === 0) return false;
-  const previousById = new Map(previous.map((session) => [session.id, session]));
-  return current.some((next) => {
-    if (next.status === "running" || next.status === "waiting") return false;
-    const prev = previousById.get(next.id);
-    return !prev || next.updatedAtMs > prev.updatedAtMs;
-  });
-}
-
 function shouldExpandLastRound(summary: SessionSummary | undefined): boolean {
   if (!summary || summary.status === "running" || summary.status === "waiting") return true;
   return !summary.latestReply || hasUnreadReply(useWorkbench.getState().client?.identity?.machineId ?? "", summary);
@@ -841,33 +810,7 @@ return create<WorkbenchState>((set, get) => ({
       activitySessions: [], activityComplete: false, sessionsComplete: false, sessionGlobalView: false, sessionExpandedSpaces: [], sessionPages: {},
       sessionsCheckedAtMs: 0, sessionsFailedAtMs: 0, sessionObservations: {},
       agentRequests: [], hiddenAgentRequests: [], repairingAgentIds: [], agentConfig: null });
-    attachedListeners.push(observeCatalogSource(client, row => {
-      if (get().client !== client || row.catalogRevision === undefined && row.state !== "denied") return;
-      if (row.state === "denied") {
-        get().pauseSessionBody();
-        set({sessions:[],workspaces:[],activitySessions:[],activityComplete:false,sessionsLoaded:false,
-          activeSessionId:null,activeWorkspaceId:null,timeline:emptyTimeline(),sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
-          draft:null,sessionDrafts:[],previewReview:null,forwardDraft:null,settings:null,agents:[],agentRequests:[]});
-        return;
-      }
-      set(state => {
-        const detail = state.sessions.find(s => s.id === state.activeSessionId);
-        // The directory owns the source facts: its confirmation time and its failure.
-        const failed = ["offline","timeout","unavailable","rateLimited"].includes(row.state);
-        // An unavailable directory repeats its last snapshot. It must not undo
-        // a newer body snapshot/event that this same machine already answered.
-        const checkedAt = row.updatedAt ? Date.parse(row.updatedAt) : 0;
-        const observed = row.cached || row.refreshing || failed
-          ? state.sessions.filter(s => (state.sessionObservations[s.id] ?? 0) > checkedAt) : [];
-        const sessions = [...new Map([...row.sessions,...observed].map(s => [s.id,s])).values()];
-        if (detail && !sessions.some(s => s.id === detail.id)) sessions.push(detail);
-        return {sessions,workspaces:row.workspaces,
-          activitySessions:reconcileObservedActivity(row.activeSessions ?? [],observed,sessions),activityComplete:Boolean(row.activityComplete),
-          sessionsLoaded:Boolean(row.cached) || !row.refreshing,sessionsComplete:!row.nextCursor,sessionsError:failed,
-          ...(failed ? {sessionsFailedAtMs:Date.parse(row.observedAt) || Date.now()} : {}),
-          sessionsCheckedAtMs:row.updatedAt ? Date.parse(row.updatedAt) : state.sessionsCheckedAtMs};
-      });
-    }));
+    attachedListeners.push(observeCatalogSource(client, row => adoptCatalog(client, row, get, set)));
     let wasReady = false;
     let logicalOwner = client.logicalConnectionId;
     attachedListeners.push(client.onStateChange((connection) => {
@@ -877,7 +820,6 @@ return create<WorkbenchState>((set, get) => ({
       if (connection === "ready" && client.logicalConnectionId) {
         if (logicalOwner && logicalOwner !== client.logicalConnectionId) {
           invalidateSessionSummaries(client);
-          if (!client.identity?.features?.includes("catalog.sync.v1")) void get().refreshWorkspaces();
         }
         logicalOwner = client.logicalConnectionId;
       }
@@ -1005,23 +947,22 @@ return create<WorkbenchState>((set, get) => ({
   async refreshSessions() {
     const client = get().client;
     if (!client) return;
-    const previous = get().sessions;
-    const sessions = await loadSessions(client, set).catch((error: unknown) => {
+    const work = get().sessionGlobalView
+      ? readSessionPages(client, set, true)
+      : readCatalogSource(client).then(row => adoptCatalog(client, row, get, set));
+    await work.catch((error: unknown) => {
       if (get().client !== client) return;
       reportError(set, error);
       if (error instanceof ClientRequestTimeoutError) {
         sessionListTimeoutNotice = { client, message: error.message };
       }
     });
-    if (get().client === client && sessions && polledTurnFinished(previous, sessions)) {
-      await loadWorkspaces(client, set).catch(unattended(client, get, set));
-    }
   },
 
   async refreshWorkspaces() {
     const client = get().client;
     if (!client) return;
-    await loadWorkspaces(client, set).catch(unattended(client, get, set));
+    await readCatalogSource(client).then(row => adoptCatalog(client, row, get, set)).catch(unattended(client, get, set));
   },
 
   pauseSessionBody() {
@@ -1054,13 +995,6 @@ return create<WorkbenchState>((set, get) => ({
       previewReview: null,
       timeline: emptyTimeline(),
     }));
-    const catalog = await client.call({ type: "workspace.list" }).catch(() => null);
-    if (get().client === client && catalog?.type === "workspaces" && catalog.data.length > 0) {
-      set({
-        workspaces: upsertBy(catalog.data, opened, (w) => w.id),
-      });
-    }
-    await loadSessions(client, set);
     get().newSession(opened.id, null, { addressScope: "workspace" });
   },
 
@@ -1092,7 +1026,6 @@ return create<WorkbenchState>((set, get) => ({
 
   async terminateWorkspace(workspaceId, resume = false) {
     const client = require_(get().client);
-    if (!client.identity?.features?.includes("workspace.terminate.v1")) throw new Error("请先更新这台机器，再终止或恢复项目。");
     const reply = await client.call({ type: resume ? "workspace.resume" : "workspace.terminate", payload: { workspaceId } });
     if (reply?.type !== "workspaces") throw new Error(resume ? "未收到恢复结果" : "未收到终止结果");
     if (get().client !== client) throw new Error("设备已切换");
@@ -1109,8 +1042,7 @@ return create<WorkbenchState>((set, get) => ({
     // and partial removals while background clients query the same team.
     const catalog = { data: get().workspaces };
     const summary = { data: get().sessions };
-    const terminate = client.identity?.features?.includes("workspace.terminate.v1") ? { terminate: true } : {};
-    const reply = await client.call({ type: "workspace.remove", payload: { workspaceId, ...terminate } });
+    const reply = await client.call({ type: "workspace.remove", payload: { workspaceId, terminate: true } });
     if (reply?.type !== "workspaces") throw new Error("未收到移除结果");
     if (get().client !== client) throw new Error("设备已切换");
     const remaining = reply.data;
@@ -1360,10 +1292,6 @@ return create<WorkbenchState>((set, get) => ({
         applySessionStatus(sessionId, event.event, set);
         if (endsATurn(event.event.type) && get().agents.some((agent) => !canStartAgent(agent))) {
           void get().refreshAgents();
-        }
-        if (!client.identity?.features?.includes("catalog.sync.v1")) {
-          if (endsATurn(event.event.type)) void get().refreshWorkspaces();
-          if (endsATurn(event.event.type) || event.event.type === "permissionRequested" || event.event.type === "permissionResolved") void get().refreshSessions();
         }
         set((state) => {
           const timeline = applySequenced(
@@ -2848,9 +2776,7 @@ async function attachMachine(client: Client): Promise<void> {
   if (activeStore !== store) activeStore.getState().pauseSessionBody();
   showStore(store);
   if (store.getState().client !== client) await store.getInitialState().attach(client);
-  else if (!client.identity?.features?.includes("catalog.sync.v1")) {
-    await Promise.all([store.getState().refreshWorkspaces(), store.getState().refreshSessions()]);
-  }
+
 }
 function detachMachine(client: Client): void {
   const store = storesByClient.get(client);
@@ -2888,6 +2814,34 @@ type Setter = (
     | ((state: WorkbenchState) => Partial<WorkbenchState>),
 ) => void;
 
+function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchState, set: Setter): void {
+  if (get().client !== client || row.catalogRevision === undefined && row.state !== "denied") return;
+  if (row.state === "denied") {
+    get().pauseSessionBody();
+    set({sessions:[],workspaces:[],activitySessions:[],activityComplete:false,sessionsLoaded:false,
+      activeSessionId:null,activeWorkspaceId:null,timeline:emptyTimeline(),sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
+      draft:null,sessionDrafts:[],previewReview:null,forwardDraft:null,settings:null,agents:[],agentRequests:[]});
+    return;
+  }
+  set(state => {
+    const detail = state.sessions.find(s => s.id === state.activeSessionId);
+    // The directory owns the source facts: its confirmation time and its failure.
+    const failed = ["offline","timeout","unavailable","rateLimited"].includes(row.state);
+    // An unavailable directory repeats its last snapshot. It must not undo
+    // a newer body snapshot/event that this same machine already answered.
+    const checkedAt = row.updatedAt ? Date.parse(row.updatedAt) : 0;
+    const observed = row.cached || row.refreshing || failed
+      ? state.sessions.filter(s => (state.sessionObservations[s.id] ?? 0) > checkedAt) : [];
+    const sessions = [...new Map([...row.sessions,...observed].map(s => [s.id,s])).values()];
+    if (detail && !sessions.some(s => s.id === detail.id)) sessions.push(detail);
+    return {sessions,workspaces:row.workspaces,
+      activitySessions:reconcileObservedActivity(row.activeSessions ?? [],observed,sessions),activityComplete:Boolean(row.activityComplete),
+      sessionsLoaded:Boolean(row.cached) || !row.refreshing,sessionsComplete:!row.nextCursor,sessionsError:failed,
+      ...(failed ? {sessionsFailedAtMs:Date.parse(row.observedAt) || Date.now()} : {}),
+      sessionsCheckedAtMs:row.updatedAt ? Date.parse(row.updatedAt) : state.sessionsCheckedAtMs};
+  });
+}
+
 async function refreshCatalog(
   client: Client,
   get: () => WorkbenchState,
@@ -2908,11 +2862,12 @@ async function refreshCatalog(
     (reply) => ({ reply } as const),
     (error: unknown) => ({ error } as const),
   );
-  const workspaces = await loadWorkspaces(client, set);
+  const row = await readCatalogSource(client);
   if (sourceState(client).client !== client) return;
+  adoptCatalog(client, row, get, set);
+  const { workspaces, sessions } = row;
   const first = workspaces[0];
   if (first) {
-    const sessions = await loadSessions(client, set);
     // Which project to open on. The newest conversation anywhere, rather than
     // whichever workspace the daemon listed first: "coming back means
     // continuing the last thing" is the whole point of landing somewhere, and
@@ -2935,38 +2890,6 @@ async function refreshCatalog(
   // A project with no saved conversation needs an Agent before it can land on
   // its draft. A named session already opened above without waiting for this.
   if (mayLand()) await land(get);
-}
-
-const workspaceSummaryLoads = new WeakMap<Client, { epoch: number; promise: Promise<WorkspaceInfo[]> }>();
-async function loadWorkspaces(client: Client, set: Setter): Promise<WorkspaceInfo[]> {
-  if (client.identity?.features?.includes("catalog.sync.v1")) {
-    const row=await readCatalogSource(client); return row.workspaces;
-  }
-  const epoch = sessionEpoch(client);
-  const existing = workspaceSummaryLoads.get(client);
-  if (existing?.epoch === epoch) return existing.promise;
-  const before = new Map(sourceState(client).workspaces.map(workspace => [workspace.id, workspace]));
-  const promise = (async () => {
-    const reply = await client.call({ type: "workspace.list" });
-    if (sourceState(client).client !== client || epoch !== sessionEpoch(client)) return [];
-    if (reply?.type !== "workspaces") throw new Error("项目列表暂不可用，请重新连接后再试。");
-    set(state => {
-      const current = new Map(state.workspaces.map(workspace => [workspace.id, workspace]));
-      const ids = new Set(reply.data.map(workspace => workspace.id));
-      const workspaces = reply.data.filter(workspace => !before.has(workspace.id) || current.has(workspace.id)).map(workspace => {
-        const previous = before.get(workspace.id), live = current.get(workspace.id);
-        if (!live || live === previous) return workspace;
-        const old = new Map(Object.entries(previous ?? {}));
-        return { ...workspace, ...Object.fromEntries(Object.entries(live).filter(([key, value]) => old.get(key) !== value)) };
-      });
-      workspaces.push(...state.workspaces.filter(workspace => !before.has(workspace.id) && !ids.has(workspace.id)));
-      return { workspaces };
-    });
-    return sourceState(client).workspaces;
-  })();
-  workspaceSummaryLoads.set(client, { epoch, promise });
-  try { return await promise; }
-  finally { if (workspaceSummaryLoads.get(client)?.promise === promise) workspaceSummaryLoads.delete(client); }
 }
 
 /**
@@ -3042,7 +2965,7 @@ async function applyLanding(
     // Compact bookmarks may name a child/history session outside loaded pages.
     // Resolve only that addressed Space, through bounded metadata pages. Never
     // turn initial navigation into a machine-wide full-history read.
-    if (!sessionId && client && workspaceId && client.identity?.features?.includes("session.page.v1")) {
+    if (!sessionId && client && workspaceId) {
       let cursor: string | null = null;
       const matches = new Set<string>(), visited = new Set<string>();
       do {
@@ -3414,60 +3337,6 @@ const sessionEpoch = (client: Client) => sessionSummaryEpochs.get(client) ?? 0;
 function invalidateSessionSummaries(client: Client): void {
   sessionSummaryEpochs.set(client, sessionEpoch(client) + 1);
 }
-const sessionSummaryLoads = new WeakMap<Client, { epoch: number; promise: Promise<SessionSummary[]> }>();
-async function loadSessions(client: Client, set: Setter): Promise<SessionSummary[]> {
-  if (client.identity?.features?.includes("catalog.sync.v1")) {
-    const row=await readCatalogSource(client); return row.sessions;
-  }
-  if (client.identity?.features?.includes("session.active-page.v1")) {
-    try { const activitySessions = await readActivitySessions(client); if (sourceState(client).client === client) set({activitySessions,activityComplete:true}); }
-    catch { if (sourceState(client).client === client) set({activityComplete:false}); }
-  }
-  if (client.identity?.features?.includes("session.page.v1")) return readSessionPages(client, set, sourceState(client).sessionGlobalView);
-  const epoch = sessionEpoch(client);
-  const existing = sessionSummaryLoads.get(client);
-  if (existing?.epoch === epoch) return existing.promise;
-  const before = new Map(sourceState(client).sessions.map(session => [session.id, session]));
-  const promise = (async () => {
-    try {
-      const reply = await client.call({ type: "session.list", payload: { workspaceId: null, includeArchived: true, lean: true } });
-      if (sourceState(client).client !== client || epoch !== sessionEpoch(client)) return [];
-      if (reply?.type !== "sessions") throw new Error("会话摘要暂不可用");
-      initializeReplyReads(client.identity?.machineId ?? "", reply.data);
-      const timeout = sessionListTimeoutNotice;
-      set(state => {
-        const current = new Map(state.sessions.map(session => [session.id, session]));
-        const ids = new Set(reply.data.map(session => session.id));
-        const sessions = reply.data.filter(session => !before.has(session.id) || current.has(session.id)).map(session => {
-          const previous = before.get(session.id);
-          const live = current.get(session.id);
-          if (!live || live === previous) return session;
-          // Preserve only fields changed while this request was in flight.
-          // Status/title/permission events cannot be undone by a slow list.
-          const old = new Map(Object.entries(previous ?? {}));
-          const newer = Object.fromEntries(Object.entries(live).filter(([key, value]) => old.get(key) !== value));
-          return { ...session, ...newer };
-        });
-        sessions.push(...state.sessions.filter(session => !before.has(session.id) && !ids.has(session.id)));
-        const resolved = timeout?.client === client;
-        if (resolved && sessionListTimeoutNotice === timeout) sessionListTimeoutNotice = null;
-        return {
-          sessions, sessionsLoaded: true, sessionsComplete: true, sessionsError: false, sessionsCheckedAtMs: Date.now(),
-          sessionObservations: Object.fromEntries(sessions.map(session => [session.id, state.sessionObservations[session.id] ?? 0])),
-          ...(resolved && state.notice === timeout.message ? { notice: null } : {}),
-        };
-      });
-      return sourceState(client).sessions;
-    } catch (error) {
-      if (sourceState(client).client === client && epoch === sessionEpoch(client)) set({ sessionsError: true, sessionsFailedAtMs: Date.now() });
-      throw error;
-    }
-  })();
-  sessionSummaryLoads.set(client, { epoch, promise });
-  try { return await promise; }
-  finally { if (sessionSummaryLoads.get(client)?.promise === promise) sessionSummaryLoads.delete(client); }
-}
-
 // Every page reader shares this queue, including user expansion and history.
 // Results share the original ID store; absence from a page never means deletion.
 const sessionGlobalUsers = new WeakMap<Client, Set<string>>();

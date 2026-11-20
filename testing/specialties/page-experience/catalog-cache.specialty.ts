@@ -29,7 +29,6 @@ defineSpecialty({
       const id=await t.flows.main.createBuiltinSession(o.client,o.workspaceId);ids.push(id);
       await o.client.call({type:"session.rename",payload:{sessionId:id,title:`缓存会话${n}`}});
     }
-    t.assertions.assert(o.client.identity?.features?.includes("catalog.sync.v1")===true,"directory artifact is missing");
     const machine=o.client.identity!;
     const paired=await t.flows.main.pairDevice(o.client,o.daemon,"cached-browser");
     paired.client.close();

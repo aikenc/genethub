@@ -35,7 +35,6 @@ defineSpecialty({...base,
     writeFileSync(join(home,"coordination-source.json"),JSON.stringify({version:1,source:"test"}));
     writeFileSync(join(home,"session-coordination.json"),JSON.stringify({version:1,source:"test",revision:1,updatedAtMs:Date.now(),receivedAtMs:Date.now(),
       sessions:Object.fromEntries(ids.map(id=>[id,{source:"test",active:true,pending:1,ready:0,unknown:0,updatedAtMs:Date.now()}]))}));
-    t.assertions.assert(o.client.identity?.features?.includes("catalog.sync.v1") === true,"new directory artifact is not active");
     // These rows were written externally after the initial projection existed.
     // Establish the expected read set before testing the handoff protocol.
     await t.tools.waitUntil(async () => {
@@ -104,7 +103,6 @@ defineSpecialty({...base,
     const document=JSON.stringify({version:1,source:"q",revision:1,updatedAtMs:Date.now(),receivedAtMs:Date.now(),sessions:projection});
     t.assertions.assert(Buffer.byteLength(document)<=524288,"legitimate coordination fixture exceeds its public file budget");
     writeFileSync(join(home,"session-coordination.json"),document);
-    t.assertions.assert(o.client.identity?.features?.includes("catalog.sync.v1")===true,"directory topic artifact missing");
     // File enumeration may overlap fixture creation. Observe the complete
     // read set through bounded public pages before measuring the snapshot.
     await t.tools.waitUntil(async()=>{

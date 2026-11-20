@@ -8,6 +8,14 @@ import { agentRepairPrompt, useWorkbench } from "../session/store";
 
 import { AgentRequestCard, AgentRequestDialog } from "./AgentRequestDialog";
 
+
+vi.mock("../protocol/summary-directory", async (original) => {
+  const actual = await original<typeof import("../protocol/summary-directory")>();
+  const { fixtureCatalogSource } = await import("../protocol/fake-socket");
+  return { ...actual, readCatalogSource: (client: Client) => typeof client.followCatalog === "function"
+    ? actual.readCatalogSource(client) : fixtureCatalogSource(client) };
+});
+
 const LOGIN: AgentUserRequest = {
   agentId: "codex",
   id: "r_login",

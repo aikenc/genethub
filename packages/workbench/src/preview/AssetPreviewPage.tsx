@@ -225,7 +225,7 @@ export function AssetPreviewPage({
           const reply = await active.call({type: "workspace.list"}).catch(() => null);
           if (!cancelled && reply?.type === "workspaces") setFolders(reply.data.find(w => w.id === source.workspaceHandle)?.folders ?? []);
         }
-        if (active.identity?.features?.includes("preview.feedback.v1")) {
+        if (active.identity) {
           // Feedback metadata is optional. A workspace-scoped peer can read
           // the file without access to the machine-wide feedback namespace.
           const info = await previewFeedback(active, isAbsoluteFilePath(source.path) ? "" : source.workspaceHandle, { kind: "source", path: source.path }).catch(() => null);
@@ -306,7 +306,7 @@ export function AssetPreviewPage({
   );
 
   const feedbackClient = state.kind === "ready" ? state.client : null;
-  const fileFeedbackEnabled = !!feedbackClient?.identity?.features?.includes("preview.feedback.v1");
+  const fileFeedbackEnabled = Boolean(feedbackClient?.identity);
   const [openFileFeedback, setOpenFileFeedback] = useState<(() => void) | null>(null);
   const bindFileFeedback = useCallback((open: (() => void) | null) => {
     setOpenFileFeedback(() => open);

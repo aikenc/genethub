@@ -1,3 +1,4 @@
+import type { Client } from "../protocol/client";
 import type {
   AgentInfo,
   AgentSelectionPreferences,
@@ -16,6 +17,14 @@ import { rememberMachine } from "../devices/machines";
 import { browserHost, desktopHost, type Endpoint, type Host } from "../host";
 import { socketQueue, TEST_PEER_SECRET } from "../protocol/fake-socket";
 import { useWorkbench } from "../session/store";
+
+
+vi.mock("../protocol/summary-directory", async (original) => {
+  const actual = await original<typeof import("../protocol/summary-directory")>();
+  const { fixtureCatalogSource } = await import("../protocol/fake-socket");
+  return { ...actual, readCatalogSource: (client: Client) => typeof client.followCatalog === "function"
+    ? actual.readCatalogSource(client) : fixtureCatalogSource(client) };
+});
 
 /**
  * The target switcher: which machine the workbench is pointed at.

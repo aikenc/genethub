@@ -6,7 +6,7 @@ export function useCompleteSessionList(enabled: boolean) {
   const client = useWorkbench(state => state.client);
   const owner = useId();
   useEffect(() => {
-    if (!client?.identity?.features?.includes("session.page.v1")) return;
+    if (!client) return;
     useWorkbench.getState().setSessionGlobalView(enabled, owner);
     return () => {
       if (useWorkbench.getState().client === client) useWorkbench.getState().setSessionGlobalView(false, owner);

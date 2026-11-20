@@ -999,19 +999,6 @@ async fn execute(
             lean,
         } => {
             let rpc = connect_selected(selection).await?;
-            if !rpc
-                .hello()
-                .features
-                .iter()
-                .flatten()
-                .any(|f| f == "session.changes.v1")
-            {
-                return Err(CliFailure::business(
-                    "upgradeRequired",
-                    "target needs session.changes.v1 for --since; read with --limit pages instead",
-                    None,
-                ));
-            }
             // A cursor this target cannot have issued restarts the scope
             // instead of failing the caller's sync.
             let (since, foreign) = match since {
@@ -1060,35 +1047,8 @@ async fn execute(
                 ));
             }
             let rpc = connect_selected(selection).await?;
-            if active
-                && !rpc
-                    .hello()
-                    .features
-                    .iter()
-                    .flatten()
-                    .any(|f| f == "session.active-page.v1")
-            {
-                return Err(CliFailure::business(
-                    "upgradeRequired",
-                    "target needs session.active-page.v1 for complete activity",
-                    None,
-                ));
-            }
             let mut sessions = Vec::new();
             if let Some(limit) = limit {
-                if !rpc
-                    .hello()
-                    .features
-                    .iter()
-                    .flatten()
-                    .any(|f| f == "session.page.v1")
-                {
-                    return Err(CliFailure::business(
-                        "upgradeRequired",
-                        "target needs session.page.v1 for bounded reads",
-                        None,
-                    ));
-                }
                 let cursor = cursor
                     .as_deref()
                     .map(|raw| decode_page_cursor(raw, rpc.hello()))
@@ -1135,14 +1095,7 @@ async fn execute(
                     json!({"workspaceId": workspace_id, "sessions": page.sessions,
                     "nextCursor": next, "complete": next.is_none(), "machineId": rpc.hello().machine_id}),
                 ));
-            } else if (lean || active)
-                && rpc
-                    .hello()
-                    .features
-                    .iter()
-                    .flatten()
-                    .any(|f| f == "session.page.v1")
-            {
+            } else if lean || active {
                 let mut cursor = None;
                 let mut seen = std::collections::HashSet::new();
                 let mut restarts = 0;
@@ -1226,15 +1179,6 @@ async fn execute(
         }
         Query::SessionGet { session_id } => {
             let rpc = connect_selected(selection).await?;
-            if !rpc
-                .hello()
-                .features
-                .iter()
-                .flatten()
-                .any(|f| f == "session.summary.v1")
-            {
-                return Err(CliFailure::business("upgradeRequired", "target needs session.summary.v1; session get returns status, not history; upgrade the target", None));
-            }
             let reply = rpc
                 .call(Request::SessionGet {
                     session_id,
@@ -1833,14 +1777,14 @@ fn command_schema(name: &str) -> Value {
                     "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 100,
                         "description": "--limit; one summary page, default 50; does not auto-follow nextCursor; excludes label/source filters"},
                     "cursor": {"type": ["string", "null"], "description": "--cursor; opaque nextCursor from the same machine and query; page size defaults to 50"},
-                    "since": {"type": ["string", "null"], "description": "--since start|<cursor>; with one or more --workspace, returns sessions changed since the cursor plus removed, cursor, complete and reset; repeat with the returned cursor until complete; reset means the reply restarts the whole scope; needs session.changes.v1"},
+                    "since": {"type": ["string", "null"], "description": "--since start|<cursor>; with one or more --workspace, returns sessions changed since the cursor plus removed, cursor, complete and reset; repeat with the returned cursor until complete; reset means the reply restarts the whole scope"},
                     "labels": {"type": "array", "items": {"type": "string", "minLength": 1},
                         "description": "--label, repeatable; AND filter on complete --active queries only, without --limit/--cursor; for history filter each page locally"},
                     "sourceKind": {"enum": ["human", "system", null],
                         "description": "--source-kind; human/system filter on complete --active queries only, without --limit/--cursor; for history filter each page locally"},
                     "includeArchived": {"type": "boolean", "description": "--include-archived; include archived sessions"},
                     "lean": {"type": "boolean", "description": "--lean; legacy field projection, not a query scope; use with explicit --limit, --active or --since; bare --lean is refused to prevent old scripts mistaking one page for all history"},
-                    "active": {"type": "boolean", "description": "--active; complete current work via session.active-page.v1; combine --include-archived for archived obligations"},
+                    "active": {"type": "boolean", "description": "--active; complete current work; combine --include-archived for archived obligations"},
                 }),
                 &[],
             ),
@@ -1850,7 +1794,7 @@ fn command_schema(name: &str) -> Value {
             true,
             object_input(
                 json!({"sessionId": {"type": "string", "minLength": 1},
-                    "summaryOnly": {"type": "boolean", "description": "Compatibility alias; session get always returns data.summary from metadata/current state, without history; requires session.summary.v1"}}),
+                    "summaryOnly": {"type": "boolean", "description": "Compatibility alias; session get always returns data.summary from metadata/current state, without history"}}),
                 &["sessionId"],
             ),
         ),

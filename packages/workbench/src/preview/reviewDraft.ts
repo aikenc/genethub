@@ -1,6 +1,5 @@
 import type { PreviewAnnotation, PreviewReviewDraft } from "@genehub/proto";
 
-export const PREVIEW_ANNOTATIONS_FEATURE = "session.previewAnnotations.v1";
 
 /** Keeps the composed user message under the daemon's durable input limit. */
 export const PREVIEW_REVIEW_MESSAGE_LIMIT = 48 * 1024;

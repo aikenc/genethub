@@ -1026,6 +1026,7 @@ export class Client {
     return { ready, stop: () => {
       if (this.catalog !== subscription) return;
       this.catalog = null;
+      this.diagnostic("operation", { operation: "catalog.sync", phase: "stop" });
       if (subscription.retry) clearTimeout(subscription.retry);
       const cancelled = new DOMException("Cancelled", "AbortError");
       subscription.stream?.reset(DataReset.Cancelled);

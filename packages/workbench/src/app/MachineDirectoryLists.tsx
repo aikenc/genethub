@@ -103,10 +103,25 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     initialized.current = true; void refresh();
   }, [client, connection, refresh]);
   useEffect(() => {
-    const visible = () => { if (document.visibilityState === "visible") void refresh(); };
-    document.addEventListener("visibilitychange", visible);
+    let suspendedAfter: ReturnType<typeof setTimeout> | undefined;
+    const visibilityChanged = () => {
+      clearTimeout(suspendedAfter);
+      if (document.visibilityState === "visible") {
+        void refresh();
+      } else {
+        suspendedAfter = setTimeout(() => {
+          pendingRefresh.current = null;
+          source.current?.suspend();
+        }, 10_000);
+      }
+    };
+    document.addEventListener("visibilitychange", visibilityChanged);
     const timer = setInterval(() => { if (document.visibilityState === "visible" && initialized.current) void refresh(); }, 30_000);
-    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", visible); };
+    return () => {
+      clearTimeout(suspendedAfter);
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", visibilityChanged);
+    };
   }, [refresh]);
   useEffect(() => { setSelection(new Set()); setConfirming(false); }, [machineId, query, filter, projectFilter, section, includeArchived]);
   const sources = useMemo(() => directory.sources.map(row => {
@@ -241,7 +256,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
           if (!fresh(row)) throw new Error("状态未确认，请先刷新");
           await connections.use(row.target, async target => {
             const state = workbenchForClient(target);
-            const terminable = Boolean(target.identity?.features?.includes("workspace.terminate.v1"));
+            const terminable = Boolean(target.identity);
             if (section === "projects" && action !== "apply") {
               if (!terminable) throw new Error("请先更新这台机器，再终止或恢复项目");
               const resume = action === "resume";

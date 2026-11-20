@@ -8,6 +8,14 @@ import { resolveComposerPhase } from "./Composer";
 import { defaultAgent, useWorkbench } from "./store";
 import { emptyTimeline } from "./timeline";
 
+
+vi.mock("../protocol/summary-directory", async (original) => {
+  const actual = await original<typeof import("../protocol/summary-directory")>();
+  const { fixtureCatalogSource } = await import("../protocol/fake-socket");
+  return { ...actual, readCatalogSource: (client: Client) => typeof client.followCatalog === "function"
+    ? actual.readCatalogSource(client) : fixtureCatalogSource(client) };
+});
+
 /**
  * The daemon pushes `titleChanged` when a session is named: first from the
  * user's first message, then again if an Agent extracts a better title. A
@@ -601,7 +609,7 @@ describe("live session status in the sidebar", () => {
     expect(useWorkbench.getState().sessions[0]?.status).toBe("waiting");
   });
 
-  it("refreshes the AgentSpace tree when a polled background turn finishes", async () => {
+  it("adopts the updated AgentSpace tree from the directory source", async () => {
     const running: SessionSummary = { ...SESSION, status: "running" };
     const root: WorkspaceInfo = {
       id: "w1",
@@ -653,28 +661,11 @@ describe("live session status in the sidebar", () => {
 
     await useWorkbench.getState().refreshSessions();
 
-    expect(calls).toEqual(["session.list", "workspace.list"]);
+    expect(calls).toEqual(["workspace.list", "session.list"]);
     expect(useWorkbench.getState().workspaces.map(({ id }) => id)).toEqual(["w1", "w2"]);
   });
 
-  it("does not turn stable Session polling into AgentSpace polling", async () => {
-    const idle: SessionSummary = { ...SESSION, status: "idle" };
-    const calls: string[] = [];
-    const client = {
-      call: async (request: { type: string }) => {
-        calls.push(request.type);
-        if (request.type === "session.list") {
-          return { type: "sessions", data: [idle] };
-        }
-        return undefined;
-      },
-    } as unknown as Client;
-    useWorkbench.setState({ client, sessions: [idle] });
 
-    await useWorkbench.getState().refreshSessions();
-
-    expect(calls).toEqual(["session.list"]);
-  });
 });
 
 describe("Human interaction acknowledgement", () => {

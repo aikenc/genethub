@@ -114,7 +114,7 @@ defineSpecialty({
 defineSpecialty({
   id: "specialty.connectivity.directory-confirmation-before-history",
   title: "A source is confirmed when its catalog snapshot completes, not after every project preview",
-  oracle: "One real daemon with twelve opened projects is forced to resynchronise; when the directory first republishes the source as current, fewer than twelve project-preview pages have finished; all twelve previews are still repaired afterwards",
+  oracle: "One real daemon with twelve opened projects is forced to resynchronise; when the directory first republishes the source as current, only its first history request has finished. All twelve project previews are repaired in two bounded per-source requests",
   catches: ["source confirmation waits for sequential history previews", "decoupling confirmation drops project previews"],
   tags: ["connectivity", "team-summary"], llm: { default: "none" },
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 1, browser: 0 },
@@ -151,10 +151,11 @@ defineSpecialty({
       else if (resyncing && pagesAtConfirm === undefined && !row.refreshing && (row.state === "ready" || row.state === "partial")) pagesAtConfirm = pages - baseline;
     });
     await directory.refresh(undefined, undefined, undefined, true);
-    await t.tools.waitUntil(() => projects.every(id => directory!.value.sources[0]?.projectPages?.[id]) && pages - baseline >= projects.length, 20000);
+    await t.tools.waitUntil(() => projects.every(id => directory!.value.sources[0]?.projectPages?.[id] && !directory!.value.sources[0]?.projectPages?.[id]?.error) && pages - baseline >= 3, 20000);
     t.note(JSON.stringify({ projects: projects.length, resyncing, pagesAtConfirm, pagesAfter: pages - baseline }));
     t.assertions.assert(resyncing && pagesAtConfirm !== undefined, "forced resynchronisation was not observable");
-    t.assertions.assert(pagesAtConfirm! < projects.length, "source confirmation waited for every project preview");
+    t.assertions.assert(pagesAtConfirm === 1, "source confirmation waited for project preview transport");
+    t.assertions.assert(pages - baseline === 3, "project preview repair exceeded two bounded batches");
   } finally {
     stop(); directory?.close(); pool?.close(); await closeNodes(nodes, extra);
   }

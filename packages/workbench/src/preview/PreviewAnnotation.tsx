@@ -21,7 +21,6 @@ import {
 } from "../session/Markdown";
 import {
   defaultImageRect,
-  PREVIEW_ANNOTATIONS_FEATURE,
   rectFromDisplayBox,
   type NaturalRect,
 } from "./reviewDraft";
@@ -76,7 +75,7 @@ export function PreviewReviewChrome({
   children: ReactNode;
 }) {
   const supported = kind === "markdown" || kind === "html" || kind === "image";
-  const available = enabled && supported && (!!fileFeedback || !!client.identity?.features?.includes(PREVIEW_ANNOTATIONS_FEATURE));
+  const available = enabled && supported && (!!fileFeedback || !!client.identity);
   const [draft, setDraft] = useState<PreviewReviewDraft>(emptyDraft);
   const [active, setActive] = useState(false);
   const [pending, setPending] = useState<Pending | null>(null);

@@ -452,7 +452,7 @@ export function PreviewFloat({
             >
               <MinimizeIcon />
             </button>
-            {copyLinkMode && client?.identity?.features?.includes("preview.feedback.v1") ? <PreviewShareButton client={client} source={externalSource} resources={meta?.resourcePaths} quick label="在浏览器打开预览" /> : <button
+            {copyLinkMode && client?.identity ? <PreviewShareButton client={client} source={externalSource} resources={meta?.resourcePaths} quick label="在浏览器打开预览" /> : <button
                 type="button"
                 aria-label={copyLinkMode ? "复制预览链接" : "新窗口打开"}
                 title={

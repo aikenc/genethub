@@ -26,7 +26,8 @@ import {
   type RecordCarrier,
 } from "../dataplane";
 import { CALL_METHOD, WEB_PROTOCOL_VERSION, callRequest } from "./codec";
-import type { WebSocketLike } from "./client";
+import type { Client, WebSocketLike } from "./client";
+import type { MachineSummary } from "./summary-directory";
 import { gitChangeKey, processObjectKey } from "./sync-views";
 
 interface Sent {
@@ -472,4 +473,22 @@ function immediateBytes(data: string | ArrayBuffer | ArrayBufferView | Blob): Ui
     );
   }
   throw new TypeError("FakeSocket only accepts synchronously readable WebSocket messages");
+}
+
+/** Unit-only projection for narrow store clients that do not construct a carrier. */
+export async function fixtureCatalogSource(client: Client): Promise<MachineSummary> {
+  const [projects, history] = await Promise.all([
+    client.call({ type: "workspace.list" }),
+    client.call({ type: "session.list", payload: { workspaceId: null, includeArchived: true, lean: true } }),
+  ]);
+  const workspaces = projects?.type === "workspaces" ? projects.data : [];
+  const sessions = history?.type === "sessions" ? history.data : [];
+  const id = client.identity?.machineId ?? "test-machine";
+  const at = new Date().toISOString();
+  return {
+    target: { id, label: "Fixture", kind: "local" },
+    state: "ready", stateSource: "daemon", activityComplete: true,
+    observedAt: at, updatedAt: at, catalogRevision: 1,
+    sessions, workspaces, sessionTotal: sessions.length, workspaceTotal: workspaces.length,
+  };
 }

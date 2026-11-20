@@ -109,7 +109,7 @@ Hub 查询失败会返回非零退出码和 `complete: false` 的已知条目，
   断开而停止。
 - 无人值守时，权限请求默认被拒，除非显式 `--auto-approve`；Agent 提问总会停下等待回答
   （`session respond`）。不要为了让任务继续而默认加 `--auto-approve`，先确认任务范围。
-- 用 `--no-wait` 派发后，用 `session get <id>` 查原任务状态；目录用现有活动查询。轻量模式要求目标声明 `session.summary.v1`，不支持就明确要求升级，不回退读取完整历史；不要把派发成功当成完成。
+- 用 `--no-wait` 派发后，用 `session get <id>` 查原任务状态；目录用现有活动查询。`session get` 读取目标当前的状态摘要。需要正文时单独读指定会话；派发成功只说明请求已被接收。
 - 把任务派给持有该资源（代码、许可、GPU、外设）的机器，不要把工作区搬到别处。
 - 其他可路由的只读命令：`workspace list/show`、`session get/inspect/narrative/rounds/context`。
 

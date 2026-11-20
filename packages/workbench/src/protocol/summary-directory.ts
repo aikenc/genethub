@@ -1,8 +1,8 @@
-import type { CatalogScopeError, CatalogBatch, SessionSummary, WorkspaceInfo } from "@genehub/proto";
+import type { CatalogScopeError, CatalogBatch, SessionPageRequest, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Endpoint, Target } from "./target";
 import { type Client, type ClientOptions } from "./client";
 import { MachineConnections, accessDenied, type MachineRetireReason } from "./machine-connections";
-import { readSessionPage } from "./session-pages";
+import { readSessionPages } from "./session-pages";
 import { directoryCacheEpoch, onDirectoryCachesCleared, readDirectoryCache, writeDirectoryCache, removeDirectoryCache } from "./summary-directory-cache";
 
 export interface SummarySource { targets():Promise<Target[]>; openTarget(id:string,options?:{remember?:boolean}):Promise<Endpoint>; }
@@ -282,6 +282,27 @@ export class MachineSummaryDirectory {
     } finally { signal?.removeEventListener("abort", abort); if (this.controller === controller) this.controller = null; }
   }
 
+  /** Drop demand without discarding the last confirmed view. */
+  suspend(): void {
+    if (this.disposed) return;
+    this.generation++;
+    this.controller?.abort();
+    this.controller = null;
+    for (const watch of this.watches.values()) {
+      watch.stop();
+      clientSources.delete(watch.client);
+    }
+    this.watches.clear();
+    for (const row of this.rows) {
+      row.catalogGeneration = (row.catalogGeneration ?? 0) + 1;
+      row.refreshing = false;
+      row.cached = Boolean(row.updatedAt);
+      row.activityComplete = false;
+      if (machineReady(row)) row.state = "deferred";
+    }
+    this.emit();
+  }
+
   close(): void {
     this.disposed = true; this.observer = null; this.observers.clear(); this.rows = []; this.generation++; this.controller?.abort(); this.controller = null;
     if (this.persistTimer) clearTimeout(this.persistTimer);
@@ -499,27 +520,60 @@ export class MachineSummaryDirectory {
     row.updatedAt=new Date().toISOString(); this.dirtyCache.add(row.target.id);
   }
 
-  private async currentPage(target: Target, client: Client, workspaceId: string | null, cursor: string | null, limit: number) {
-    for (let attempt=0; attempt<3; attempt++) {
-      const row = this.rows.find(row => row.target.id === target.id), generation=row?.catalogGeneration;
-      const query=JSON.stringify([workspaceId,cursor,limit,this.includeArchived]);
-      const view=row?.pageViews?.[query];
-      const known=view && view.ids.every(id => row?.sessions.some(s => s.id === id)) ? view.etag : undefined;
-      const page=await readSessionPage(client,workspaceId,cursor,limit,this.includeArchived,false,known);
-      if (!row || !this.canPublish(row)) throw new DOMException("Cancelled","AbortError");
-      if (page.catalogRevision !== undefined && page.catalogRevision > (row.catalogRevision ?? -1)) {
+  private async currentPage(target: Target, client: Client, workspaceId: string | null, cursor: string | null, limit: number, wanted?: () => boolean) {
+    const [page] = await this.currentPages(target, client, [{ workspaceId, cursor, limit }], wanted);
+    if (!page || page.error) throw new Error(page?.error ?? "目标机器没有返回会话页。");
+    return page;
+  }
+
+  private async currentPages(target: Target, client: Client, requests: SessionPageRequest[], wanted: () => boolean = () => true) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const row = this.rows.find(row => row.target.id === target.id);
+      if (!row || !this.canPublish(row) || !wanted()) throw new DOMException("Cancelled", "AbortError");
+      const generation = row.catalogGeneration;
+      const views = requests.map(({ workspaceId, cursor, limit }) => {
+        const key = JSON.stringify([workspaceId, cursor, limit, this.includeArchived]);
+        const cached = row.pageViews?.[key];
+        const known = cached?.ids.every(id => row.sessions.some(s => s.id === id)) ? cached : undefined;
+        return { key, known };
+      });
+      const pages = await readSessionPages(client, requests.map((request, index) => {
+        const view = views[index]?.known;
+        return view ? { ...request, ifNoneMatch: view.etag } : request;
+      }), this.includeArchived);
+      if (!this.canPublish(row)) throw new DOMException("Cancelled", "AbortError");
+      const revision = Math.max(-1, ...pages.map(page => page.catalogRevision ?? -1));
+      if (revision > (row.catalogRevision ?? -1)) {
         await new Promise<void>(resolve => {
-          let stop=()=>{};
-          const timer=setTimeout(() => {stop();resolve();},3000);
-          stop=this.subscribe(() => {if ((row.catalogRevision ?? -1) >= page.catalogRevision! || generation !== row.catalogGeneration) {clearTimeout(timer);queueMicrotask(() => stop());resolve();}});
+          let stop = () => {};
+          const timer = setTimeout(() => { stop(); resolve(); }, 3000);
+          stop = this.subscribe(() => {
+            if ((row.catalogRevision ?? -1) >= revision || generation !== row.catalogGeneration) {
+              clearTimeout(timer); queueMicrotask(() => stop()); resolve();
+            }
+          });
         });
       }
-      if (generation !== row.catalogGeneration || page.catalogRevision !== row.catalogRevision) continue;
-      row.sessionEtags={...row.sessionEtags,...Object.fromEntries(Object.entries(page.catalogEtags ?? {}).filter((entry): entry is [string,string] => typeof entry[1] === "string"))};
-      row.sessions=[...new Map([...row.sessions,...page.sessions].map(s => [s.id,s])).values()];
-      if (page.etag) row.pageViews={...row.pageViews,[query]:{etag:page.etag,ids:page.notModified ? view!.ids : page.sessions.map(s => s.id)}};
+      if (!wanted()) throw new DOMException("Cancelled", "AbortError");
+      if (generation !== row.catalogGeneration ||
+          pages.some(page => !page.error && page.catalogRevision !== row.catalogRevision)) continue;
+
+      const sessions = new Map(row.sessions.map(session => [session.id, session]));
+      const tags = { ...row.sessionEtags };
+      const pageViews = { ...row.pageViews };
+      for (const [index, page] of pages.entries()) {
+        if (page.error) continue;
+        for (const [id, tag] of Object.entries(page.catalogEtags ?? {})) if (typeof tag === "string") tags[id] = tag;
+        for (const session of page.sessions) sessions.set(session.id, session);
+        const { key, known } = views[index]!;
+        if (page.notModified && !known) throw new Error("会话页缺少已确认的缓存。");
+        if (page.etag) pageViews[key] = { etag: page.etag, ids: page.notModified ? known!.ids : page.sessions.map(s => s.id) };
+      }
+      row.sessionEtags = tags;
+      row.sessions = [...sessions.values()];
+      row.pageViews = pageViews;
       this.dirtyCache.add(row.target.id);
-      return page;
+      return pages;
     }
     throw new Error("目录正在变化，请重试此页。");
   }
@@ -551,7 +605,7 @@ export class MachineSummaryDirectory {
       let head = true;
       if (!row.catalogErrors?.length) {
         try {
-          const page=await this.currentPage(target,client,null,null,100);
+          const page=await this.currentPage(target,client,null,null,100,live);
           if (page.catalogRevision !== row.catalogRevision) throw new Error("目录已更新，请重试此页。");
           if (live()) row.nextCursor=page.nextCursor;
         } catch (error) {
@@ -566,20 +620,27 @@ export class MachineSummaryDirectory {
       this.emit(); confirmed();
       const bad = new Set(row.catalogErrors?.map(e => e.workspaceId));
       const scopes=row.workspaces.filter(w => !bad.has(w.id) && (row.catalogErrors?.length || row.projectPages?.[w.id] || !w.agentSpace?.parentWorkspaceId && row.workspaces.some(c => c.agentSpace?.parentWorkspaceId === w.id))).slice(0,32);
-      for (const workspace of scopes) {
+      // First history stays independent. Project previews share bounded batches
+      // of at most 10 scopes and 100 rows, so each group needs a single RTT.
+      for (let offset = 0; offset < scopes.length; offset += 10) {
         if (!live()) return;
-        // One project's slow or failed preview belongs to that project, not to the source.
-        let entry: {nextCursor: string | null; error?: string | null};
+        const group = scopes.slice(offset, offset + 10);
         try {
-          const page=await this.currentPage(target,client,workspace.id,null,row.projectPages?.[workspace.id] ? 10 : 5);
-          if (page.catalogRevision !== row.catalogRevision) throw new Error("目录已更新，请重试此页。");
-          entry={nextCursor:page.nextCursor,error:page.error};
+          const pages = await this.currentPages(target, client, group.map(workspace => ({
+            workspaceId: workspace.id, cursor: null, limit: row.projectPages?.[workspace.id] ? 10 : 5,
+          })), live);
+          if (!live()) return;
+          row.projectPages = { ...row.projectPages, ...Object.fromEntries(pages.map(page => [
+            page.workspaceId!, { nextCursor: page.nextCursor, error: page.error },
+          ])) };
         } catch (error) {
           if (accessDenied(error) || (error as Error)?.name === "AbortError") throw error;
-          entry={nextCursor:row.projectPages?.[workspace.id]?.nextCursor ?? null,error:error instanceof Error ? error.message : String(error)};
+          if (!live()) return;
+          const message = error instanceof Error ? error.message : String(error);
+          row.projectPages = { ...row.projectPages, ...Object.fromEntries(group.map(workspace => [
+            workspace.id, { nextCursor: row.projectPages?.[workspace.id]?.nextCursor ?? null, error: message },
+          ])) };
         }
-        if (!live()) return;
-        row.projectPages={...row.projectPages,[workspace.id]:entry};
         this.emit();
       }
     })().catch(fail).finally(() => confirmed());

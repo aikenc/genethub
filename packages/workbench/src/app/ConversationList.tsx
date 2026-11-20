@@ -66,7 +66,7 @@ function ConversationListContent({ host, endpoint, open, hidden, onNavigate, onO
   }, []);
   // A changed query is a new selection scope: hidden rows cannot stay selected.
   useEffect(() => { setConfirmArchive(false); }, [selectionScope]);
-  const paged = Boolean(wb.client?.identity?.features?.includes("session.page.v1"));
+  const paged = Boolean(wb.client);
   const completeView = Boolean(query.trim() || agentId || state !== "all" || wb.includeArchived
     || ownership !== defaultConversationFilter.ownership);
   useCompleteSessionList(completeView);

@@ -842,8 +842,7 @@ pub enum Request {
     },
     /// Stops every session of a project and its members and keeps them
     /// stopped: until `workspace.resume`, the daemon starts no Agent turn,
-    /// session or timer hook there, whoever asks. Requires
-    /// `workspace.terminate.v1`.
+    /// session or timer hook there, whoever asks.
     #[serde(rename = "workspace.terminate", rename_all = "camelCase")]
     WorkspaceTerminate { workspace_id: String },
     /// Lifts `workspace.terminate`. Nothing restarts by itself: a session

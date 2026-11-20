@@ -1,16 +1,23 @@
-import type { SessionSummary } from "@genehub/proto";
+import type { SessionPageRequest, SessionSummary } from "@genehub/proto";
 import type { Client } from "./client";
 
-/** Bounded summary reads. Older daemons must upgrade; never fall back to a full scan. */
+/** A bounded group of pages from one authenticated source. */
+export async function readSessionPages(client: Client, requests: SessionPageRequest[], includeArchived: boolean) {
+  const reply = await client.call({
+    type: "session.page", payload: { requests, includeArchived },
+  }, { timeoutMs: 30_000 });
+  if (reply?.type !== "sessionPages" || reply.data.length !== requests.length ||
+      reply.data.some((page, index) => page.workspaceId !== requests[index]!.workspaceId)) {
+    throw new Error("目标机器没有返回所需的会话页。");
+  }
+  return reply.data;
+}
+
 export async function readSessionPage(client: Client, workspaceId: string | null = null, cursor: string | null = null, limit = 100, includeArchived = false, activeOnly = false, ifNoneMatch?: string) {
-  if (!client.identity?.features?.includes("session.page.v1")) throw new Error("请更新此机器以读取分页会话。");
-  if (activeOnly && !client.identity?.features?.includes("session.active-page.v1")) throw new Error("请更新此机器以完整读取活动会话。");
-  const reply = await client.call({ type: "session.page", payload: {
-    requests: [{ workspaceId, cursor, limit, ...(activeOnly ? {activeOnly: true} : {}), ...(ifNoneMatch ? {ifNoneMatch} : {}) }], includeArchived,
-  } }, { timeoutMs: 30_000 });
-  if (reply?.type !== "sessionPages" || reply.data.length !== 1 || reply.data[0]?.workspaceId !== workspaceId) throw new Error("目标机器没有返回会话页。");
-  const page = reply.data[0];
-  if (page.error) throw new Error(page.error);
+  const [page] = await readSessionPages(client, [{
+    workspaceId, cursor, limit, ...(activeOnly ? { activeOnly: true } : {}), ...(ifNoneMatch ? { ifNoneMatch } : {}),
+  }], includeArchived);
+  if (!page || page.error) throw new Error(page?.error ?? "目标机器没有返回会话页。");
   return page;
 }
 
