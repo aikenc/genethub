@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
@@ -17,7 +17,7 @@ pub use super::authenticated_channel::{carrier_channels, Carrier};
 use crate::authz::{Principal, StreamMethod};
 use crate::channel_auth::SessionKey;
 use crate::dataplane::frame::{Frame, Kind, HEADER_BYTES, MAX_PAYLOAD_BYTES};
-use crate::router::{self, SideEffect};
+use crate::router;
 use crate::state::Shared;
 
 const WRITER_COMMAND_QUEUE: usize = 1024;
@@ -26,12 +26,6 @@ const EVENT_QUEUE: usize = 256;
 pub(crate) const SEND_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const RECEIVE_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RPC_BODY_BYTES: usize = 3 * 1024 * 1024;
-// One logical peer may follow many sessions at once: a single browser window
-// can open a transcript per visible session, and the team view follows every
-// member's session. The previous cap of 64 was silently enforced — a 65th
-// subscribe was answered successfully and then dropped, so the client waited
-// forever for events that never came.
-const MAX_SUBSCRIPTIONS: usize = 512;
 
 pub const RESET_CANCELLED: u32 = 1;
 pub const RESET_PROTOCOL: u32 = 2;
@@ -450,12 +444,6 @@ impl ServerStream {
     }
 }
 
-#[derive(Default)]
-struct SubscriptionTasks {
-    stopped: bool,
-    tasks: HashMap<String, tokio::task::JoinHandle<()>>,
-}
-
 /// Written into each terminal a peer was showing when it fell behind.
 const TERMINAL_GAP_NOTICE: &str = "\r\n[终端输出过快，部分输出没有送达本窗口]\r\n";
 /// Terminals are capped per machine; this only bounds ids whose close was lost.
@@ -506,7 +494,6 @@ pub(crate) struct PeerServices {
     pub(crate) access: PeerAccess,
     event_sender: mpsc::Sender<ServerFrame>,
     event_receiver: tokio::sync::Mutex<Option<mpsc::Receiver<ServerFrame>>>,
-    subscriptions: Mutex<SubscriptionTasks>,
     pub(crate) carrier_kind: CarrierKind,
 }
 
@@ -534,18 +521,6 @@ impl Drop for PeerRuntime {
         // This also runs when the serve future is cancelled (e.g. RTC teardown),
         // not just on the normal/error return paths below. No await in teardown.
         self.handlers.abort_all();
-        let mut subscriptions = self
-            .services
-            .subscriptions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // abort() does not preempt a handler currently being polled elsewhere.
-        // Fence its final registration under this same lock before draining.
-        subscriptions.stopped = true;
-        for (_, task) in subscriptions.tasks.drain() {
-            task.abort();
-        }
-        drop(subscriptions);
         if let Some(task) = &self.fanout_task {
             task.abort();
         }
@@ -602,7 +577,6 @@ pub(crate) async fn serve_streams(
         access: access.clone(),
         event_sender,
         event_receiver: tokio::sync::Mutex::new(Some(event_receiver)),
-        subscriptions: Mutex::new(SubscriptionTasks::default()),
         carrier_kind,
     });
 
@@ -1107,6 +1081,7 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
     }
     match method {
         StreamMethod::Events => handle_events(stream, services).await,
+        StreamMethod::Live => super::live::handle(stream, services).await,
         StreamMethod::Sync => super::sync::handle(stream, services).await,
         StreamMethod::ProtocolIdentity => handle_protocol_identity(stream, services).await,
         StreamMethod::AssetPreview => crate::dataplane::preview::handle(stream, services).await,
@@ -1273,14 +1248,7 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
     .instrument(span)
     .await;
     match handled.reply {
-        Ok(reply) => {
-            // Admission must succeed before the caller receives its acknowledgement.
-            if let Err(reason) = apply_side_effect(services, handled.effect) {
-                return send_error(stream, 409, ErrorCode::Conflict, reason).await;
-            }
-            send_reply(stream, reply).await?;
-            Ok(())
-        }
+        Ok(reply) => send_reply(stream, reply).await,
         Err(error) => send_protocol_error(stream, error).await,
     }
 }
@@ -1366,7 +1334,10 @@ async fn send_reply(stream: &mut ServerStream, reply: Reply) -> Result<()> {
     stream.finish().await
 }
 
-async fn send_protocol_error(stream: &mut ServerStream, error: ProtocolError) -> Result<()> {
+pub(super) async fn send_protocol_error(
+    stream: &mut ServerStream,
+    error: ProtocolError,
+) -> Result<()> {
     let status = match error.code {
         ErrorCode::BadRequest => 400,
         ErrorCode::Unauthorized => 401,
@@ -1410,65 +1381,6 @@ pub(crate) async fn send_error(
 
 /// A subscribe for a session this peer already follows is always allowed; a
 /// new one is refused once the peer has used its whole allowance.
-fn subscription_capacity_refused(
-    subscriptions: &SubscriptionTasks,
-    session_id: &str,
-    limit: usize,
-) -> bool {
-    !subscriptions.tasks.contains_key(session_id) && subscriptions.tasks.len() >= limit
-}
-
-fn apply_side_effect(services: &PeerServices, effect: SideEffect) -> Result<(), &'static str> {
-    let mut subscriptions = services.subscriptions.lock().unwrap();
-    if subscriptions.stopped {
-        return Err("this connection is closing");
-    }
-    match effect {
-        SideEffect::None => {}
-        SideEffect::Unsubscribe { session_id } => {
-            if let Some(task) = subscriptions.tasks.remove(&session_id) {
-                task.abort();
-            }
-        }
-        SideEffect::Subscribe {
-            session_id,
-            mut receiver,
-        } => {
-            if subscription_capacity_refused(&subscriptions, &session_id, MAX_SUBSCRIPTIONS) {
-                services.state.diagnostics.record(
-                    "dataplane",
-                    "subscription",
-                    "refused",
-                    Some("subscription-limit"),
-                );
-                return Err("subscription capacity exhausted; close another session and retry");
-            }
-            if let Some(previous) = subscriptions.tasks.remove(&session_id) {
-                previous.abort();
-            }
-            let events = services.event_sender.clone();
-            let topic = session_id.clone();
-            let task = tokio::spawn(async move {
-                loop {
-                    let frame = match receiver.recv().await {
-                        Ok(event) => ServerFrame::event(&topic, event),
-                        Err(broadcast::error::RecvError::Lagged(missed)) => ServerFrame::Desync {
-                            session_id: topic.clone(),
-                            missed,
-                        },
-                        Err(broadcast::error::RecvError::Closed) => return,
-                    };
-                    if events.send(frame).await.is_err() {
-                        return;
-                    }
-                }
-            });
-            subscriptions.tasks.insert(session_id, task);
-        }
-    }
-    Ok(())
-}
-
 async fn handle_events(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     let body = stream.read_body(0).await?;
     if !body.is_empty() {
@@ -1585,25 +1497,6 @@ fn enqueue_writer(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn a_new_subscription_is_refused_only_at_the_limit() {
-        let mut subscriptions = SubscriptionTasks {
-            stopped: false,
-            tasks: HashMap::new(),
-        };
-        assert!(!subscription_capacity_refused(&subscriptions, "s1", 2));
-        subscriptions
-            .tasks
-            .insert("s1".into(), tokio::spawn(async {}));
-        assert!(!subscription_capacity_refused(&subscriptions, "s2", 2));
-        subscriptions
-            .tasks
-            .insert("s2".into(), tokio::spawn(async {}));
-        // At the limit: a new session is refused, an existing one is not.
-        assert!(subscription_capacity_refused(&subscriptions, "s3", 2));
-        assert!(!subscription_capacity_refused(&subscriptions, "s1", 2));
-    }
 
     #[test]
     fn writer_queue_rotates_streams_without_business_priorities() {

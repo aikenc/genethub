@@ -12,7 +12,8 @@ use crate::dataplane::client::ClientEndpoint;
 use futures_util::{SinkExt, StreamExt};
 use genehub_proto::{
     HelloResult, HubTicket, PeerAuth, PeerHello, PeerWelcome, ProtocolError, Reply, Request,
-    SequencedEvent, ServerFrame, ShellFrame, ShellRunRequest, SyncBatch, SyncOp, SyncRead,
+    LiveFrame, LiveOpen, SequencedEvent, ShellFrame, ShellRunRequest, SyncBatch, SyncOp, SyncRead,
+    LIVE_METHOD,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, Mutex};
@@ -84,15 +85,25 @@ impl std::error::Error for ConnectError {}
 
 pub struct Rpc {
     endpoint: ClientEndpoint,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
     // This monitor owns the Fabric pump until the endpoint has sent CLOSE.
     // Dropping its handle detaches it; aborting it on normal RPC drop would
     // tear down the carrier before the local stream cancellation is observed.
     transport_monitor: tokio::task::JoinHandle<()>,
     hello: HelloResult,
-    /// Absent until someone asks to watch. A one-shot command opens no event
-    /// stream, and the daemon allows one per peer.
-    events: Mutex<Option<mpsc::UnboundedReceiver<Payload>>>,
+    events: Mutex<Option<LiveSubscription>>,
+}
+
+struct LiveSubscription {
+    session_id: String,
+    events: mpsc::Receiver<Payload>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LiveSubscription {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
 }
 
 impl Rpc {
@@ -222,7 +233,7 @@ impl Rpc {
         verify_local_identity(&hello, &admission)?;
         Ok(Self {
             endpoint: data,
-            tasks: Mutex::new(vec![writer, reader]),
+            tasks: vec![writer, reader],
             transport_monitor: endpoint_monitor,
             hello,
             events: Mutex::new(None),
@@ -307,7 +318,7 @@ impl Rpc {
         }
         Ok(Self {
             endpoint: data,
-            tasks: Mutex::new(Vec::new()),
+            tasks: Vec::new(),
             transport_monitor: monitor,
             hello,
             events: Mutex::new(None),
@@ -325,66 +336,68 @@ impl Rpc {
     }
 
     pub async fn call(&self, request: Request) -> Result<Reply, RpcError> {
-        rpc_call(&self.endpoint, request).await
+        match request {
+            Request::Subscribe { session_id, since_seq, expand_last_round, recent_rounds } => {
+                self.follow_live(LiveOpen { session_id, since_seq, expand_last_round, recent_rounds }).await
+            }
+            Request::Unsubscribe { session_id } => {
+                let mut events = self.events.lock().await;
+                if events.as_ref().is_some_and(|open| open.session_id == session_id) {
+                    events.take();
+                }
+                Ok(Reply::Ack)
+            }
+            request => rpc_call(&self.endpoint, request).await,
+        }
     }
 
-    /// Starts receiving this peer's event frames.
-    ///
-    /// Opened before subscribing, never after: the daemon starts queueing a
-    /// session's events the moment it accepts the subscription, and a stream
-    /// opened afterwards would be a race whose loser is a missing turn.
-    pub async fn watch_events(&self) -> Result<(), RpcError> {
-        let mut events = self.events.lock().await;
-        if events.is_some() {
-            return Ok(());
+    async fn follow_live(&self, open: LiveOpen) -> Result<Reply, RpcError> {
+        let body = serde_json::to_vec(&open)
+            .map_err(|error| RpcError::Transport(format!("encode live scope: {error}")))?;
+        let session_id = open.session_id;
+        let (mut stream, mut buffered, first) = tokio::time::timeout(CALL_TIMEOUT, async {
+            let mut stream = self.endpoint.open_stream(LIVE_METHOD, Value::Null, body, None).await
+                .map_err(|error| RpcError::Transport(format!("open live stream: {error:#}")))?;
+            let head = stream.response_head().await
+                .map_err(|error| RpcError::Transport(format!("live stream head: {error:#}")))?;
+            if let Some(error) = head.error {
+                return Err(RpcError::Remote(error));
+            }
+            if head.status != 200 || head.metadata["codec"] != "json-u32be" {
+                return Err(RpcError::Transport(format!("invalid live head ({})", head.status)));
+            }
+            let mut buffered = Vec::new();
+            let first = live_frame(&mut stream, &mut buffered).await
+                .map_err(|error| RpcError::Transport(format!("read live checkpoint: {error:#}")))?;
+            Ok((stream, buffered, first))
+        }).await.map_err(|_| RpcError::Transport("timed out waiting for the live checkpoint".into()))??;
+        let Some(LiveFrame::Checkpoint { snapshot, replayed, reset }) = first else {
+            return Err(RpcError::Transport("live stream did not send a checkpoint".into()));
+        };
+        if snapshot.summary.id != session_id {
+            return Err(RpcError::Transport("live checkpoint names another session".into()));
         }
-        let mut stream = self
-            .endpoint
-            .open_stream("events", Value::Null, Vec::new(), None)
-            .await
-            .map_err(|error| RpcError::Transport(format!("open the event stream: {error:#}")))?;
-        let head = stream
-            .response_head()
-            .await
-            .map_err(|error| RpcError::Transport(format!("event stream head: {error:#}")))?;
-        if let Some(error) = head.error {
-            return Err(RpcError::Remote(error));
-        }
-        if head.status != 200 {
-            return Err(RpcError::Transport(format!(
-                "the daemon answered the event stream with status {}",
-                head.status
-            )));
-        }
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::channel(256);
+        let source = session_id.clone();
         let reader = tokio::spawn(async move {
-            let mut buffered = Vec::<u8>::new();
-            while let Some(Ok(chunk)) = stream.next_chunk().await {
-                buffered.extend_from_slice(&chunk);
-                while let Some(frame) = take_frame(&mut buffered) {
-                    // Only session traffic. A terminal belongs to whoever is
-                    // watching one, and this client is not.
-                    if let ServerFrame::Event { payload, .. } = frame {
-                        if sender.send(Payload::Event(payload)).is_err() {
-                            return;
-                        }
-                    } else if let ServerFrame::Desync { session_id, missed } = frame {
-                        if sender.send(Payload::Desync { session_id, missed }).is_err() {
-                            return;
-                        }
-                    }
+            while let Ok(Some(frame)) = live_frame(&mut stream, &mut buffered).await {
+                let payload = match frame {
+                    LiveFrame::Event { event } if event.session_id == source => Payload::Event(event),
+                    LiveFrame::Gap { missed } => Payload::Desync { session_id: source.clone(), missed },
+                    _ => break,
+                };
+                if sender.send(payload).await.is_err() {
+                    break;
                 }
             }
         });
-        *events = Some(receiver);
-        self.tasks.lock().await.push(reader);
-        Ok(())
+        *self.events.lock().await = Some(LiveSubscription { session_id, events: receiver, reader });
+        Ok(Reply::Subscribed { snapshot: *snapshot, replayed, reset })
     }
 
     /// The next session frame, or `None` once the stream is over.
     pub async fn next_event(&self) -> Option<Payload> {
-        let mut events = self.events.lock().await;
-        events.as_mut()?.recv().await
+        self.events.lock().await.as_mut()?.events.recv().await
     }
 
     /// Starts a command on the machine at the other end.
@@ -708,9 +721,29 @@ fn verify_remote_identity(
     Ok(())
 }
 
-/// Splits one `u32`-length-prefixed JSON frame off the front of the buffer.
-fn take_frame(buffered: &mut Vec<u8>) -> Option<ServerFrame> {
-    take_json_frame(buffered)
+async fn live_frame(
+    stream: &mut crate::dataplane::client::ClientStream,
+    buffered: &mut Vec<u8>,
+) -> anyhow::Result<Option<LiveFrame>> {
+    loop {
+        if let Some(prefix) = buffered.get(..4) {
+            let size = u32::from_be_bytes(prefix.try_into()?) as usize;
+            anyhow::ensure!(
+                size > 0 && size <= 3 * 1024 * 1024,
+                "invalid live frame length"
+            );
+            if let Some(bytes) = buffered.get(4..4 + size) {
+                let frame = serde_json::from_slice(bytes)?;
+                buffered.drain(..4 + size);
+                return Ok(Some(frame));
+            }
+        }
+        let Some(chunk) = stream.next_chunk().await else {
+            anyhow::ensure!(buffered.is_empty(), "incomplete live frame");
+            return Ok(None);
+        };
+        buffered.extend_from_slice(&chunk?);
+    }
 }
 
 fn take_json_frame<T: serde::de::DeserializeOwned>(buffered: &mut Vec<u8>) -> Option<T> {
@@ -941,10 +974,8 @@ fn dial_failure(port: u16) -> String {
 
 impl Drop for Rpc {
     fn drop(&mut self) {
-        if let Ok(tasks) = self.tasks.try_lock() {
-            for task in tasks.iter() {
-                task.abort();
-            }
+        for task in &self.tasks {
+            task.abort();
         }
     }
 }

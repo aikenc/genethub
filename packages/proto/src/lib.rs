@@ -16,6 +16,8 @@ pub use preview_feedback::*;
 pub mod data;
 pub mod domain;
 pub mod event;
+pub mod live;
+pub use live::*;
 pub mod remote_desktop;
 pub mod rpc;
 pub mod speech;
@@ -83,6 +85,8 @@ mod tests {
             json!({"type": "agentSpace.children", "payload": {"workspaceId": "w"}}),
             json!({"type": "file.tree", "payload": {"workspaceId": "w", "depth": 1}}),
             json!({"type": "git.status", "payload": {"workspaceId": "w"}}),
+            json!({"type": "subscribe", "payload": {"sessionId": "s", "sinceSeq": 1}}),
+            json!({"type": "unsubscribe", "payload": {"sessionId": "s"}}),
         ] {
             assert!(serde_json::from_value::<Request>(request).is_err());
         }

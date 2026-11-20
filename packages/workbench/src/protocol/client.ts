@@ -9,6 +9,7 @@ import type {
   CatalogKnownSession,
   CatalogKnownWorkspace,
   HelloResult,
+  LiveFrame,
   FileNode,
   GitStatus,
   HubStatus,
@@ -286,7 +287,6 @@ interface Subscription extends Recovery {
   seq: number;
   onEvent(event: SequencedEvent): void;
   onResync(snapshot: unknown, replayed: SequencedEvent[], reset: boolean): void;
-  resetRequired: boolean;
   expandLastRound: boolean;
   recentRounds?: number;
 }
@@ -302,10 +302,6 @@ interface PendingCall {
   queueTimer: ReturnType<typeof setTimeout> | null;
   started: boolean;
   deadline?: number;
-}
-
-function sessionOf(topic: string): string {
-  return topic.startsWith("session:") ? topic.slice("session:".length) : topic;
 }
 
 /**
@@ -332,6 +328,7 @@ export class Client {
   private readonly active = new Set<PendingCall>();
   private pendingBytes = 0;
   private readonly subscriptions = new Map<string, Subscription>();
+  private readonly liveStreams = new Map<string, DataStream>();
   private catalog: CatalogSubscription | null = null;
   private readonly stateListeners = new Set<(state: ConnectionState) => void>();
   private readonly rtcListeners = new Set<(state: RtcState) => void>();
@@ -605,6 +602,7 @@ export class Client {
   close(): void {
     if (this.stopped && this.state === "closed") return;
     this.stopped = true;
+    for (const sessionId of this.liveStreams.keys()) this.closeLive(sessionId);
     this.bulkClient?.close();
     this.bulkClient = null;
     this.bulkSubscriptions.clear();
@@ -1116,7 +1114,6 @@ export class Client {
       ...handlers,
       resync: null,
       needsResync: false,
-      resetRequired: true,
       initializing: true,
       retry: null,
       retryDelay: 250,
@@ -1129,7 +1126,7 @@ export class Client {
     const connection = this.connectionEpoch;
     const reply = await this.call({
       type: "subscribe",
-      payload: { sessionId, sinceSeq: 0, expandLastRound: subscription.expandLastRound, recentRounds: subscription.recentRounds },
+      payload: { sessionId, expandLastRound: subscription.expandLastRound, recentRounds: subscription.recentRounds },
     }).catch((error: unknown) => {
       if (this.subscriptions.get(sessionId) === subscription) this.subscriptions.delete(sessionId);
       throw error;
@@ -1138,7 +1135,7 @@ export class Client {
       if (this.subscriptions.get(sessionId) === subscription) this.subscriptions.delete(sessionId);
       throw new Error(`unexpected reply to subscribe: ${reply?.type ?? "none"}`);
     }
-    this.acceptCursor(subscription, reply.data);
+    this.acceptCheckpoint(subscription, reply.data);
     subscription.initializing = false;
     // Let the caller install the initial snapshot before delivering a repair.
     if (subscription.needsResync) this.retrySubscription(sessionId, subscription, 0);
@@ -1423,10 +1420,6 @@ export class Client {
     }
     this.verifyIdentity(identity.data);
     if (!this.isCurrentEpoch(epoch) || this.endpoint !== endpoint) return;
-    // Session sequences restart with the daemon, not with a carrier or RTC path.
-    if (this.identity && this.identity.daemonInstanceId !== identity.data.daemonInstanceId) {
-      for (const subscription of this.subscriptions.values()) subscription.resetRequired = true;
-    }
     this.identity = identity.data;
     if (!this.bulkDial && identity.data.transport === "forwarded" && this.options.credential && identity.data.dataChannelUrl && this.options.separateDataChannel !== false) {
       this.bulkDial = { url: identity.data.dataChannelUrl };
@@ -1576,6 +1569,11 @@ export class Client {
     requestId = diagnosticId("internal"),
   ): Promise<Reply | undefined> {
     const budget = timeoutMs ?? this.options.requestTimeoutMs ?? 60_000;
+    if (request.type === "subscribe") return this.openLive(endpoint, request.payload, budget);
+    if (request.type === "unsubscribe") {
+      this.closeLive(request.payload.sessionId);
+      return { type: "ack" };
+    }
     const view = syncReadForRequest(request);
     const body = view ? encoder.encode(JSON.stringify(view)) : this.businessCodec.encodeRequest(request);
     const stream = endpoint.open({
@@ -1651,6 +1649,88 @@ export class Client {
     );
   }
 
+  private closeLive(sessionId: string): void {
+    const stream = this.liveStreams.get(sessionId);
+    this.liveStreams.delete(sessionId);
+    stream?.reset(DataReset.Cancelled);
+  }
+
+  private async openLive(
+    endpoint: DataEndpoint,
+    query: Extract<Request, { type: "subscribe" }>["payload"],
+    budget: number,
+  ): Promise<Reply> {
+    const { sessionId } = query;
+    this.closeLive(sessionId);
+    const body = encoder.encode(JSON.stringify(query));
+    const stream = endpoint.open({
+      version: DATA_PLANE_VERSION, method: "live", metadata: null, bodyLength: body.byteLength,
+    });
+    this.liveStreams.set(sessionId, stream);
+    const current = () => this.liveStreams.get(sessionId) === stream && !this.stopped;
+    const operation = async (): Promise<Reply> => {
+      await stream.write(body);
+      await stream.finish();
+      const head = await stream.responseHead;
+      if (head.error) throw new ProtocolError_(head.error);
+      if (head.status !== 200 || asRecord(head.metadata).codec !== "json-u32be") {
+        throw new DataPlaneError("invalid live response");
+      }
+      const messages = readMessages(stream.body(), MAX_SYNC_MESSAGE_BYTES);
+      const first = await messages.next();
+      const checkpoint = first.done ? null : JSON.parse(decoder.decode(first.value)) as LiveFrame;
+      if (!current() || checkpoint?.type !== "checkpoint") throw new DataPlaneError("live checkpoint missing");
+      const { snapshot, replayed, reset } = checkpoint;
+
+      // The owner applies the returned checkpoint before this stream delivers
+      // any newer live event. Returning a checkpoint is the publication boundary.
+      setTimeout(() => {
+        if (current()) void this.consumeLive(sessionId, stream, messages);
+      }, 0);
+      return { type: "subscribed", data: { snapshot, replayed, reset } };
+    };
+    try {
+      return await withTimeout(operation(), budget, "live checkpoint timed out", () => stream.reset(DataReset.Timeout));
+    } catch (error) {
+      if (this.liveStreams.get(sessionId) === stream) this.closeLive(sessionId);
+      throw error;
+    }
+  }
+
+  private async consumeLive(
+    sessionId: string,
+    stream: DataStream,
+    messages: AsyncGenerator<Uint8Array>,
+  ): Promise<void> {
+    try {
+      for await (const bytes of messages) {
+        if (this.liveStreams.get(sessionId) !== stream || this.stopped) return;
+        const frame = JSON.parse(decoder.decode(bytes)) as LiveFrame;
+        if (frame.type === "gap") break;
+        if (frame.type !== "event" || frame.event.sessionId !== sessionId) throw new DataPlaneError("invalid live event");
+        this.receiveSessionEvent(sessionId, frame.event);
+      }
+    } catch (error) {
+      if (this.liveStreams.get(sessionId) === stream && !this.stopped) this.report(error);
+    } finally {
+      if (this.liveStreams.get(sessionId) === stream) {
+        this.closeLive(sessionId);
+        if (!this.stopped && this.state === "ready") void this.fillGap(sessionId);
+      }
+    }
+  }
+
+  private receiveSessionEvent(sessionId: string, event: SequencedEvent): void {
+    const subscription = this.subscriptions.get(sessionId);
+    if (!subscription || event.seq <= subscription.seq) return;
+    if (subscription.initializing || subscription.resync || subscription.needsResync || event.seq !== subscription.seq + 1) {
+      void this.fillGap(sessionId);
+      return;
+    }
+    subscription.seq = event.seq;
+    this.callListener(() => subscription.onEvent(event));
+  }
+
   private async runEvents(endpoint: DataEndpoint, epoch: symbol): Promise<void> {
     try {
       const stream = endpoint.open({
@@ -1688,33 +1768,18 @@ export class Client {
 
   private receiveEvent(frame: ServerFrame): void {
     switch (frame.type) {
-      case "event": {
-        const sessionId = sessionOf(frame.topic);
-        const subscription = this.subscriptions.get(sessionId);
-        if (!subscription || frame.payload.seq <= subscription.seq) return;
-        if (subscription.initializing || subscription.resync || subscription.needsResync || frame.payload.seq !== subscription.seq + 1) {
-          void this.fillGap(sessionId);
-          return;
-        }
-        subscription.seq = frame.payload.seq;
-        this.callListener(() => subscription.onEvent(frame.payload));
-        return;
-      }
       case "pty":
         for (const listener of this.ptyListeners) this.callListener(() => listener(frame.ptyId, frame.data));
         return;
       case "ptyClosed":
         for (const listener of this.ptyListeners) this.callListener(() => listener(frame.ptyId, null));
         return;
-      case "desync":
-        void this.fillGap(frame.sessionId);
-        return;
     }
   }
 
   private async resubscribe(): Promise<void> {
     void this.repairCatalog();
-    for (const sessionId of [...this.subscriptions.keys()]) await this.fillGap(sessionId);
+    await Promise.allSettled([...this.subscriptions.keys()].map(sessionId => this.fillGap(sessionId)));
   }
 
   private async fillGap(sessionId: string): Promise<void> {
@@ -1733,7 +1798,6 @@ export class Client {
           type: "subscribe",
           payload: {
             sessionId,
-            sinceSeq: subscription.resetRequired ? 0 : subscription.seq,
             expandLastRound: subscription.expandLastRound,
             recentRounds: subscription.recentRounds,
           },
@@ -1743,7 +1807,7 @@ export class Client {
           subscription.needsResync = true;
           return;
         }
-        this.acceptCursor(subscription, reply.data);
+        this.acceptCheckpoint(subscription, reply.data);
         subscription.retryDelay = 250;
         this.callListener(() =>
           subscription.onResync(reply.data.snapshot, reply.data.replayed, reply.data.reset),
@@ -1759,8 +1823,7 @@ export class Client {
     }
   }
 
-  private acceptCursor(subscription: Subscription, data: { snapshot: unknown; replayed: SequencedEvent[]; reset: boolean }): void {
-    subscription.resetRequired = false;
+  private acceptCheckpoint(subscription: Subscription, data: { snapshot: unknown; replayed: SequencedEvent[]; reset: boolean }): void {
     const seq = (data.snapshot as { seq?: number } | null)?.seq;
     // A daemon restart restarts its sequence. The snapshot is the boundary,
     // including when it moves backwards; replay alone cannot describe it.

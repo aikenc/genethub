@@ -39,13 +39,13 @@ pub enum Request {
     /// forwarding service cannot read a user's alias or fingerprint.
     #[serde(rename = "connection.identity")]
     ConnectionIdentity,
-    /// Subscribe to a session's events. `sinceSeq` asks for a replay of
-    /// everything after that sequence number.
-    #[serde(rename = "subscribe", rename_all = "camelCase")]
+    /// Opens a live session observation. Explicit CLI replay uses `sinceSeq`.
+    #[serde(rename = "subscribe", rename_all = "camelCase", skip_deserializing)]
+    #[ts(rename = "subscribe", rename_all = "camelCase")]
     Subscribe {
         session_id: String,
         #[serde(default)]
-        #[ts(type = "number")]
+        #[ts(type = "number", optional)]
         since_seq: Option<u64>,
         /// Prefetches the last round's trunk index and final trunk details in
         /// the subscription response.
@@ -56,7 +56,8 @@ pub enum Request {
         #[ts(optional)]
         recent_rounds: Option<u32>,
     },
-    #[serde(rename = "unsubscribe", rename_all = "camelCase")]
+    #[serde(rename = "unsubscribe", rename_all = "camelCase", skip_deserializing)]
+    #[ts(rename = "unsubscribe", rename_all = "camelCase")]
     Unsubscribe { session_id: String },
     // -- agents ------------------------------------------------------------
     /// Client operation encoded as a one-shot state exchange.
@@ -1399,12 +1400,6 @@ pub struct ProtocolError {
 // 构造/匹配点,线格式不变但收益不抵 churn,放行 clippy。
 #[allow(clippy::large_enum_variant)]
 pub enum ServerFrame {
-    /// A session event push. `topic` is `session:<id>`.
-    #[serde(rename = "event", rename_all = "camelCase")]
-    Event {
-        topic: String,
-        payload: SequencedEvent,
-    },
     /// Terminal output. Kept off the session event stream because it is high
     /// frequency and belongs straight in the terminal widget.
     #[serde(rename = "pty", rename_all = "camelCase")]
@@ -1415,30 +1410,6 @@ pub enum ServerFrame {
         #[ts(optional)]
         exit_code: Option<i32>,
     },
-    /// This connection fell behind and events for a session were dropped.
-    ///
-    /// Addressed to the client rather than to the person: a hole in a timeline is
-    /// not something to apologise for in prose, it is something to go and fetch.
-    /// The client already knows how — the same `subscribe` with its last sequence
-    /// number that it does after a reconnect.
-    #[serde(rename = "desync", rename_all = "camelCase")]
-    Desync {
-        session_id: String,
-        // JSON has one number type, and this travels as JSON: calling it a
-        // bigint on the other side would describe a value that cannot arrive.
-        #[ts(type = "number")]
-        missed: u64,
-    },
-}
-
-
-impl ServerFrame {
-    pub fn event(session_id: &str, event: SequencedEvent) -> Self {
-        ServerFrame::Event {
-            topic: format!("session:{session_id}"),
-            payload: event,
-        }
-    }
 }
 
 /// A directory can have several registrations; removing one does not revoke others.

@@ -7,6 +7,7 @@ pub(crate) mod sync;
 pub(crate) mod workspace_views;
 pub mod exec;
 pub mod file_read;
+mod live;
 pub mod frame;
 pub mod handshake;
 pub mod preview;

@@ -254,7 +254,7 @@ impl Rpc {
             Inner::Remote(_) if self.shared => Err(RpcError::Transport(
                 "a shared connection carries no event stream; connect a dedicated one".into(),
             )),
-            Inner::Remote(remote) => Ok(remote.watch_events().await?),
+            Inner::Remote(_) => Ok(()),
         }
     }
 

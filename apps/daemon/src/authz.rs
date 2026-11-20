@@ -109,8 +109,10 @@ impl Principal {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamMethod {
-    /// The peer's single fan-in of session, terminal and notice frames.
+    /// Terminal frames for this peer.
     Events,
+    /// A session checkpoint and its subsequent events.
+    Live,
     /// Source-owned state snapshots and object changes.
     Sync,
     /// Lean carrier method that returns the advertised WebProtocol.
@@ -133,6 +135,7 @@ impl StreamMethod {
     pub fn parse(method: &str) -> Option<StreamMethod> {
         match method {
             "events" => Some(StreamMethod::Events),
+            genehub_proto::LIVE_METHOD => Some(StreamMethod::Live),
             genehub_proto::SYNC_METHOD => Some(StreamMethod::Sync),
             genehub_proto::PROTOCOL_IDENTITY_METHOD => Some(StreamMethod::ProtocolIdentity),
             "asset.preview" => Some(StreamMethod::AssetPreview),

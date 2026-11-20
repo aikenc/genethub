@@ -147,16 +147,14 @@ describe("the logical peer connection", () => {
       call({ type: "subscribe", payload: { sessionId: "s1", sinceSeq: 0, expandLastRound: false, recentRounds: 1 } });
       await waitFor(() => socket.sent.some(r => r.type === "subscribe"));
       const first = socket.lastOf("subscribe");
-      call({ type: "unsubscribe", payload: { sessionId: "s1" } });
+      const cancel = call({ type: "unsubscribe", payload: { sessionId: "s1" } });
       call({ type: "subscribe", payload: { sessionId: "s1", sinceSeq: 0, expandLastRound: false, recentRounds: 1 } });
       call({ type: "subscribe", payload: { sessionId: "s2", sinceSeq: 0, expandLastRound: false, recentRounds: 1 } });
       await waitFor(() => socket.sent.some(r => r.type === "subscribe" && r.payload?.sessionId === "s2"));
       expect(socket.sent.filter(r => ["subscribe", "unsubscribe"].includes(r.type) && r.payload?.sessionId === "s1")).toEqual([first]);
       socket.reply(first.id, { type: "subscribed", data: { snapshot: null as never, replayed: [], reset: false } });
-      await waitFor(() => socket.sent.some(r => r.type === "unsubscribe"));
-      const cancel = socket.lastOf("unsubscribe");
-      expect(socket.sent.filter(r => r.type === "subscribe" && r.payload?.sessionId === "s1")).toHaveLength(1);
-      socket.reply(cancel.id, { type: "ack" });
+      await cancel;
+      expect(socket.sent.some(r => r.type === "unsubscribe")).toBe(false);
       await waitFor(() => socket.sent.filter(r => r.type === "subscribe" && r.payload?.sessionId === "s1").length === 2);
     } finally {
       client.close();

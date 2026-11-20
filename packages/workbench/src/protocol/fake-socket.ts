@@ -1,6 +1,7 @@
 import type {
   Call,
   HelloResult,
+  LiveOpen,
   FileNode,
   SyncOp,
   PeerHello,
@@ -32,6 +33,14 @@ interface Sent {
   id: string;
   type: string;
   payload?: Record<string, unknown>;
+}
+
+function lengthFrame(value: unknown): Uint8Array {
+  const body = new TextEncoder().encode(JSON.stringify(value));
+  const packet = new Uint8Array(4 + body.byteLength);
+  new DataView(packet.buffer).setUint32(0, body.byteLength, false);
+  packet.set(body, 4);
+  return packet;
 }
 
 function fileTreeOps(root: FileNode): SyncOp[] {
@@ -84,6 +93,7 @@ export class FakeSocket implements WebSocketLike {
   private hello: PeerHello | null = null;
   private endpoint: DataEndpoint | null = null;
   private events: DataStream | null = null;
+  private readonly live = new Map<string, { stream: DataStream; pending: Promise<void> }>();
   private readonly streams = new Map<string, DataStream>();
   private recordHandler: ((record: Uint8Array) => void) | null = null;
   private readonly carrierCloseHandlers = new Set<(reason?: unknown) => void>();
@@ -151,6 +161,15 @@ export class FakeSocket implements WebSocketLike {
   /** Answers an RPC captured by `lastOf`. */
   reply(id: string, payload: Reply | undefined): void {
     const stream = this.streams.get(id);
+    if (stream?.requestHead.method === "live" && payload?.type === "subscribed") {
+      const source = [...this.live.values()].find(open => open.stream === stream);
+      if (!source) throw new Error("the client has not opened the session stream");
+      this.streams.delete(id);
+      source.pending = stream.respond({ status: 200, metadata: { codec: "json-u32be" } })
+        .then(() => stream.write(lengthFrame({ type: "checkpoint", ...payload.data })));
+      this.background(source.pending);
+      return;
+    }
     if (stream?.requestHead.method === "sync" && payload) {
       const ops = payload.type === "agents" ? [
         { op: "put", key: "order", value: payload.data.map(agent => agent.id) },
@@ -212,20 +231,19 @@ export class FakeSocket implements WebSocketLike {
     );
   }
 
-  /** Pushes a session event over the long-lived encrypted event stream. */
+  /** Pushes an event on the encrypted stream for this session. */
   event(sessionId: string, event: SequencedEvent): void {
-    this.deliver({ type: "event", topic: `session:${sessionId}`, payload: event });
+    const source = this.live.get(sessionId);
+    if (!source) throw new Error("the client has not opened the session stream");
+    source.pending = source.pending.then(() => source.stream.write(lengthFrame({ type: "event", event })));
+    this.background(source.pending);
   }
 
-  /** Pushes any server event using the event stream's length-delimited codec. */
+  /** Pushes terminal bytes on the remaining transient terminal stream. */
   deliver(frame: ServerFrame): void {
     const stream = this.events;
     if (!stream) throw new Error("the client has not opened its event stream");
-    const body = new TextEncoder().encode(JSON.stringify(frame));
-    const packet = new Uint8Array(4 + body.byteLength);
-    new DataView(packet.buffer).setUint32(0, body.byteLength, false);
-    packet.set(body, 4);
-    this.background(stream.write(packet));
+    this.background(stream.write(lengthFrame(frame)));
   }
 
   /** The last business request or exchange of a given type. */
@@ -319,6 +337,13 @@ export class FakeSocket implements WebSocketLike {
           }),
         ),
       );
+      return;
+    }
+    if (method === "live") {
+      const payload = JSON.parse(new TextDecoder().decode(body)) as LiveOpen;
+      this.sent.push({ id, type: "subscribe", payload: { ...payload } });
+      this.streams.set(id, stream);
+      this.live.set(payload.sessionId, { stream, pending: Promise.resolve() });
       return;
     }
     if (method === "sync") {

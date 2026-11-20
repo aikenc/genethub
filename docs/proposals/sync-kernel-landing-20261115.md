@@ -325,7 +325,7 @@ call    一种信封：{key, name, args, ifToken, opId} → 结果或错误
 | P2 | 会话目录族的 schema | `catalog.sync`、`session.page`、`session.changes`、旧专用游标实现（保留统一恢复的变化/删除记录）、`Catalog` 帧；特性字符串 `catalog.sync.v1`、`session.page.v1`、`session.active-page.v1`、`session.changes.v1`、`session.summary.v1`、`session.previewAnnotations.v1`、`workspace.terminate.v1` |
 | P3 | 工作台使用统一订阅管理多个目标，保留按来源路由和共享租约 | 对每族重复建立的刷新与恢复路径 |
 | P4 | 低频族的 schema | 5 种推送帧；对应的读取 RPC；`access.status.v1`、`process.services.v1`、`provider.configuration.v1`、`preview.feedback.v1` |
-| P5 | `pty` 流；轮次节点与 `live` 流 | `events` 方法本身（`Event`、`Desync`、`PtyOutput`、`PtyClosed`）；`round.trunk.*`；`subscribe/unsubscribe`；会话族剩余的特性字符串；`rpc` 须等所有仍依赖它的保留读取、诊断和动作完成迁移后再删 |
+| P5 | `pty` 流；轮次节点与 `live` 流 | 旧会话事件与失步帧、网络 `subscribe/unsubscribe`；终端切换后删除整条 `events` 流；正文和轮次切换后删除常规动作通道中的同类读请求 |
 
 团队模板依赖的两个名字 `session.create-id.v1`、`session.prepare.v1`，daemon 的特性表删除后，由 CLI 从意图名单推导，继续出现在 `genet context` 的 `daemon.features` 里（v9 第 4.4 节）。
 
@@ -365,8 +365,9 @@ call    一种信封：{key, name, args, ifToken, opId} → 结果或错误
 - Provider 清单、系统权限、文件授权、语音能力和 Space 子项的网络读取改走 `sync`，保留本机 CLI 的进程内调用；移除了权限状态和 Provider 配置的旧能力判断，以及设置页与 Agent 配置页的补读。同步在接收读取和发布每批状态时统一检查连接授权。配置、文件权限、Space 子项、预览分享和真实浏览器在 Hosted 连接过期后的唤醒共 8 项通过，回执 `261120-0838-change-1518`。
 - 文件树与 Git 状态已接入按范围的对象同步。目录展开时打开浅层订阅，收起时释放；文件节点和目录成员分别发布，Git 状态按变更项发布。daemon 动作提交后使相关工作区的投影失效；外部写入由有订阅的共享视图每 4 秒核对一次。最后订阅释放后不再执行文件或 Git 读取。移除了面板焦点刷新和写后重复查询，文件预览及 Git diff 内容仍按需读取。目录修改、主动关闭重开、外部编辑、Git 提交、Unicode 与真实浏览器共 6 项通过，回执 `261120-0849-change-ef2f`。本阶段使用共享范围采样，原生观察能力仍由 R1 跟踪。
 - 工作台及跨机 CLI 的动作切到 `call`，旧网络 `rpc` 交换已删除，开发候选业务协议升为 v6，数据面沿用 v4。受条件保护的动作在原持久写入路径检查 `ifToken`；持久发送请求通过 `opId` 保留原消息身份与回执。配对、远程 CLI 输出与 shell I/O、条件写、错误类型、真实浏览器和重复消息回执共 8 项通过，回执 `261120-0855-change-1d7e`。
+- 实时会话按会话单独开流，首次观察与断线恢复都可从当前检查点接入。工作台关闭观察即取消对应流，其他会话继续消费。CLI 显式指定序号时保留有界补读语义，普通观察无需游标。移除了会话共用事件帧及网络 `subscribe/unsubscribe`。
 - 后续验收仍需覆盖代表 Beta 布局的多目标前端、下载状态、多来源独立失联、最后一位消费者释放，以及稳定的后台成本。
-- 下一批继续迁移会话正文与实时交接、终端，并收拢仍未切换的状态读取。hook 登记及 R1 的原生观察开销随文件源验收。补齐范围休眠、多目标真机与 Beta 分布验收，再核对旧路径清理和机制数量。
+- 继续迁移已存正文、轮次与终端，并收拢仍未切换的状态读取。hook 登记及 R1 的原生观察开销随文件源验收。补齐范围休眠、多目标真机与 Beta 分布验收，再核对旧路径清理和机制数量。
 
 **待决事项：**
 1. 第 5.1 节的阈值，在 E1 用 dev-3 自己的基线校准。
