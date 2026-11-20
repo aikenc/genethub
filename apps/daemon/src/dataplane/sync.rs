@@ -862,11 +862,12 @@ async fn handle_directory(
         .await;
     }
     respond(stream).await?;
+    let mut objects = DirectoryObjects::default();
     for batch in snapshot {
         if !may_publish(services) {
             return stream.finish().await;
         }
-        write_directory_batch(stream, &batch).await?;
+        write_directory_batch(stream, &batch, &mut objects).await?;
     }
     if watch {
         loop {
@@ -875,7 +876,7 @@ async fn handle_directory(
                     if !may_publish(services) {
                         break;
                     }
-                    write_directory_batch(stream, &batch).await?;
+                    write_directory_batch(stream, &batch, &mut objects).await?;
                 }
                 _ => break,
             }
@@ -884,52 +885,85 @@ async fn handle_directory(
     stream.finish().await
 }
 
+// Only objects transmitted on this stream are patch bases. Known items at
+// reconnect advertise content hashes, not the source's previous JSON values.
+// Reserve matching keys in the client, even when a value is too large to keep.
+const DIRECTORY_BASE_KEYS: usize = 512;
+const DIRECTORY_BASE_VALUE_BYTES: usize = 4096;
+
+#[derive(Default)]
+struct DirectoryObjects {
+    bases: BTreeMap<String, Option<Value>>,
+}
+
+impl DirectoryObjects {
+    fn update(&mut self, key: String, value: Value, allow_patch: bool) -> Result<SyncOp> {
+        if !self.bases.contains_key(&key) && self.bases.len() >= DIRECTORY_BASE_KEYS {
+            return Ok(SyncOp::Put { key, value });
+        }
+        let previous = if allow_patch {
+            self.bases.get(&key).and_then(Option::as_ref)
+        } else {
+            None
+        };
+        let fits = serde_json::to_vec(&value)?.len() <= DIRECTORY_BASE_VALUE_BYTES;
+        let update = object_update(&key, previous, &value);
+        self.bases.insert(key, fits.then_some(value));
+        Ok(update)
+    }
+}
+
 async fn write_directory_batch(
     stream: &mut ServerStream,
     batch: &genehub_proto::CatalogBatch,
+    objects: &mut DirectoryObjects,
 ) -> Result<()> {
     let mut ops = Vec::new();
-    let mut put = |parts: &[&str], value: Value| {
-        ops.push(SyncOp::Put {
-            key: directory_key(parts),
-            value,
-        })
+    let mut put = |parts: &[&str], value: Value| -> Result<()> {
+        let key = directory_key(parts);
+        let op = if !matches!(parts.first().copied(), Some("session" | "workspace")) {
+            SyncOp::Put { key, value }
+        } else {
+            objects.update(key, value, !batch.snapshot)?
+        };
+        ops.push(op);
+        Ok(())
     };
     for row in &batch.sessions {
         put(
             &["session", &row.summary.workspace_id, &row.summary.id],
             serde_json::to_value(row)?,
-        );
+        )?;
     }
     for row in &batch.workspaces {
         put(
             &["workspace", &row.workspace.id],
             serde_json::to_value(row)?,
-        );
+        )?;
     }
     for (references, value) in [(&batch.active, true), (&batch.inactive, false)] {
         for row in references {
-            put(&["active", &row.workspace_id, &row.id], Value::Bool(value));
+            put(&["active", &row.workspace_id, &row.id], Value::Bool(value))?;
         }
     }
     if let Some(errors) = &batch.scope_errors {
-        put(&["errors"], serde_json::to_value(errors)?);
+        put(&["errors"], serde_json::to_value(errors)?)?;
     }
     for row in &batch.removed_sessions {
-        ops.push(SyncOp::Remove {
-            key: directory_key(&["session", &row.workspace_id, &row.id]),
-        });
+        let key = directory_key(&["session", &row.workspace_id, &row.id]);
+        objects.bases.remove(&key);
+        ops.push(SyncOp::Remove { key });
     }
     for id in &batch.removed_workspaces {
-        ops.push(SyncOp::Remove {
-            key: directory_key(&["workspace", id]),
-        });
+        let key = directory_key(&["workspace", id]);
+        objects.bases.remove(&key);
+        ops.push(SyncOp::Remove { key });
     }
     write_batch(
         stream,
         &SyncBatch {
             version: batch.revision.to_string(),
-            base_version: None,
+            base_version: (!batch.snapshot).then(|| batch.previous_revision.to_string()),
             reset: false,
             complete: batch.complete,
             ops,

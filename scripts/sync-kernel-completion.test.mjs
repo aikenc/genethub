@@ -1,15 +1,28 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { checksFromPolicy, evaluateCompletion } from "./sync-kernel-completion.mjs";
 
 const candidate = { open: "a".repeat(40), cloud: "b".repeat(40), clean: true };
-const checks = checksFromPolicy({
-  schema: "genehub.sync-kernel-acceptance.v1",
-  requirements: [
-    { id: "wire", reference: "v9 §8", description: "wire contract", check: "static" },
-    { id: "runtime", reference: "v9 §11", description: "tested behavior", check: "cases", cases: ["subcase", "another"] },
-    { id: "install", reference: "v9 §12", description: "live installation", check: "delivery" },
-  ],
+const checks = [
+  { id: "wire", reference: "v9 §8", description: "wire contract", check: "static" },
+  { id: "runtime", reference: "v9 §11", description: "tested behavior", check: "cases", cases: ["subcase", "another"] },
+  { id: "install", reference: "v9 §12", description: "live installation", check: "delivery" },
+];
+
+test("v9 requires each acceptance item and fixes where static and delivery checks run", () => {
+  const policy = JSON.parse(readFileSync(new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url), "utf8"));
+  const requirements = checksFromPolicy(policy);
+  for (const item of requirements) {
+    assert.throws(
+      () => checksFromPolicy({ ...policy, requirements: requirements.filter(row => row.id !== item.id) }),
+      { message: `missing required acceptance item: ${item.id}` },
+    );
+  }
+  for (const id of ["P0-retirement", "Delivery-dev3"]) {
+    const changed = requirements.map(item => item.id === id ? { ...item, check: "cases", cases: ["subcase"] } : item);
+    assert.throws(() => checksFromPolicy({ ...policy, requirements: changed }), /must use/);
+  }
 });
 
 function run(id, caseId, guestHash = "3".repeat(64)) {

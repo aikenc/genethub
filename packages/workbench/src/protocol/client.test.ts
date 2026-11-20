@@ -21,6 +21,31 @@ import {
   type FakePeerOptions,
   type FakeSocket,
 } from "./fake-socket";
+import { directoryBatchFromSync } from "./sync-views";
+
+describe("directory state patches", () => {
+  it("applies nested edits only against the immediately preceding stream state", () => {
+    const key = JSON.stringify(["session", "w", "s"]);
+    const value = { summary: { workspaceId: "w", id: "s", title: "before", description: "obsolete" }, etag: "old", active: true };
+    const snapshot = { version: "6", reset: false, complete: true, ops: [{ op: "put" as const, key, value }] };
+    const patch = { version: "7", baseVersion: "6", reset: false, complete: true, ops: [{
+      op: "patch" as const, key, edits: [
+        { op: "put" as const, path: ["summary", "title"], value: "after" },
+        { op: "remove" as const, path: ["summary", "description"] },
+        { op: "put" as const, path: ["etag"], value: "new" },
+      ],
+    }] };
+    const bases: Parameters<typeof directoryBatchFromSync>[1] = new Map();
+    directoryBatchFromSync(snapshot, bases, true, true);
+    expect(() => directoryBatchFromSync(patch, bases, true, false, 6)).toThrow("version discontinuity");
+    expect(() => directoryBatchFromSync({ ...patch, baseVersion: "5" }, bases, false, true, 6)).toThrow("version discontinuity");
+    expect(() => directoryBatchFromSync(patch, new Map(), false, true, 6)).toThrow("requires an object base");
+    expect(directoryBatchFromSync(patch, bases, false, true, 6).sessions).toEqual([
+      { summary: { workspaceId: "w", id: "s", title: "after" }, etag: "new", active: true },
+    ]);
+    expect(value.summary.description).toBe("obsolete");
+  });
+});
 
 // Crypto still completes on real IO turns when an individual case controls its timers.
 const settle = () => yieldToIO(0);

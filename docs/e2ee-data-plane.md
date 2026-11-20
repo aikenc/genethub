@@ -7,7 +7,7 @@
 dev-3 使用数据面 v4 和业务协议 v7。已认证的 peer link 复用有界 logical streams。
 
 - `DATA_PLANE_VERSION = 4` 定义 carrier、握手和 frame。双方的 `PeerHello.version` 与 record 必须匹配。
-- `WEB_PROTOCOL_VERSION = 8` 定义业务交换。E2EE 建立后，工作台通过独立的 `protocol.identity` 读取 `{ webProtocol }`。邀请和 claim 走各自的准入流。
+- `WEB_PROTOCOL_VERSION = 9` 定义业务交换。E2EE 建立后，工作台通过独立的 `protocol.identity` 读取 `{ webProtocol }`。邀请和 claim 走各自的准入流。
 - 业务协议严格匹配。目录、机器状态、文件树和 Git 状态走 `sync`。动作、身份读数和显式命令走 `call`。`protocol.identity` 仍负责协商业务版本。
 
 ```text
@@ -199,7 +199,7 @@ FIN
 head 是最多 8 KiB 的 UTF-8 JSON，body 使用原始 bytes。method、metadata 和 body 都处于 E2EE record 内。与同步有关的交换如下。
 
 - `protocol.identity` 返回 `{ webProtocol }`。
-- `sync` 读取或订阅有界状态。请求指定范围与可选缓存版本。响应沿流发送带长度前缀的对象差异，终止流释放订阅。
+- `sync` 读取或订阅有界状态。请求指定范围与可选缓存版本。响应沿流发送带长度前缀的对象差异，终止流释放订阅。目录实时更新也用相同字段补丁，基准是同条流上已发给该消费者的对象及上一批版本。重连用已知内容版本核对，未建立补丁基准的对象发送完整值。
 - `call` 使用 `{key, name, args?, ifToken?, opId?}` 动作信封。daemon 核对目标键，再用相应的强类型处理器解析参数、检查版本和查验持久动作回执。响应保留类型化结果或错误。
 - `live` 按会话返回当前检查点及后续更新。消费者可独立关闭或恢复。
 - `pty` 按终端开双向流。请求头声明打开或接回终端。输入、输出、控制及确认各用 `u32be length + JSON` 消息。

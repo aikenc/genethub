@@ -1120,15 +1120,16 @@ export class Client {
     let initial = true;
     let first = true;
     let revision: number | undefined;
+    const bases: Parameters<typeof directoryBatchFromSync>[1] = new Map();
     for await (const { batch: message, bytes } of this.readSync(stream, body)) {
       if (this.catalog !== subscription || subscription.stream !== stream) return;
-      const batch = directoryBatchFromSync(message, initial, first, revision);
+      const batch = directoryBatchFromSync(message, bases, initial, first, revision);
       revision = batch.revision;
       first = message.complete;
       if (initial) progress();
       this.diagnostic("operation", { operation: "catalog.receive", requestId, phase: "finish", outcome: "ok",
-        snapshot: batch.snapshot, complete: batch.complete, resetRequired: false, revision: batch.revision, previousRevision: batch.previousRevision,
-        summaryRows: batch.sessions.length, workspaceRows: batch.workspaces.length, removedRows: batch.removedSessions.length, responseBytes: bytes });
+        snapshot: batch.snapshot, complete: batch.complete, revision: batch.revision, previousRevision: batch.previousRevision,
+        summaryRows: batch.sessions.length, workspaceRows: batch.workspaces.length, removedRows: batch.removedSessions.length, patchRows: message.ops.filter(op => op.op === "patch").length, responseBytes: bytes });
       this.callListener(() => subscription.handlers.onBatch(batch));
       if (initial && batch.complete) {
         initial = false;

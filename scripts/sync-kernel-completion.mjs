@@ -6,6 +6,21 @@ import { checkSyncContract, readSyncContractSources } from "./ci-sync-contract.m
 
 const policyUrl = new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url);
 const runtimeArtifacts = ["genet-local", "genehub-host-local", "genehub_guest.wasm"];
+// v9 and the landing plan define the required scope. Removing a verifier or a
+// row from the editable policy cannot reduce that scope.
+const requiredChecksByStage = {
+  P0: ["retirement", "baseline"],
+  P1: ["state-contract", "wasm-comparison"],
+  P2: ["directory-live", "directory-views", "cli-team"],
+  P3: ["multisource", "demand", "cost"],
+  P4: ["low-frequency", "action-contract"],
+  P5: ["files", "streams"],
+  R1: ["abi", "paired-rollback"],
+  R2: ["decision"],
+  E0: ["boundary", "physical"],
+  E1: ["team-baseline"],
+  Delivery: ["dev3"],
+};
 
 function readJson(file) {
   return JSON.parse(readFileSync(file, "utf8"));
@@ -25,8 +40,18 @@ export function checksFromPolicy(policy) {
     }
     ids.add(item.id);
   }
-  for (const check of ["static", "cases", "delivery"]) {
-    if (!policy.requirements.some(item => item.check === check)) throw Error(`missing acceptance boundary: ${check}`);
+  for (const [stage, names] of Object.entries(requiredChecksByStage)) {
+    for (const name of names) {
+      if (!ids.has(`${stage}-${name}`)) throw Error(`missing required acceptance item: ${stage}-${name}`);
+    }
+  }
+  const boundaries = { "P0-retirement": "static", "Delivery-dev3": "delivery" };
+  for (const item of policy.requirements) {
+    const expected = boundaries[item.id];
+    if (expected && item.check !== expected) throw Error(`acceptance boundary ${item.id} must use ${expected}`);
+    if (!expected && (item.check === "static" || item.check === "delivery")) {
+      throw Error(`acceptance item ${item.id} requires its own evidence`);
+    }
   }
   return policy.requirements;
 }
@@ -80,7 +105,9 @@ export function evaluateCompletion(checks, { candidate, staticReport, runs, deli
     const { id, reference, description } = item;
     const base = { id, reference, description };
     if (item.check === "unwired") return { ...base, state: "未接验收器" };
-    if (item.check === "static") return { ...base, state: staticReport.ok ? "通过" : "失败", findings: staticReport.findings };
+    if (item.check === "static") {
+      return { ...base, state: staticReport.ok ? "通过" : "失败", findings: staticReport.findings, inventory: staticReport.inventory };
+    }
     if (item.check === "delivery") return { ...base, ...delivery };
     if (mixed) return { ...base, state: "失败", reason: "提供的测试回执来自不同制品" };
     const missing = item.cases.filter(id => !evidence.some(run => run.cases.has(id)));

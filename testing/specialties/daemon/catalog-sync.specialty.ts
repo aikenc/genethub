@@ -17,11 +17,16 @@ const base = {
 defineSpecialty({...base,
   id:"specialty.daemon.catalog-sync.conditional-and-restart",
   title:"Directory handoff, online changes, conditional repair and a new daemon instance",
-  oracle:"13 real old activities appear without body subscriptions; an online rename changes one row, unchanged cached summaries are not retransmitted, offline rename/delete repair exactly their references, and content validation remains correct after a daemon restart",
+  oracle:"13 real old activities appear without body subscriptions; an online rename patches one row on the wire, unchanged cached summaries are not retransmitted, offline rename/delete repair exactly their references, and content validation remains correct after a daemon restart",
   catches:["subscribes every history body","online update reloads directory","cached row resurrects after deletion","new process reuses old directory sequence as proof"],
   expectedDurationMs:25000,timeoutMs:150000,
 },async t => {
-  let o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
+  const onlinePatchCounts: number[] = [];
+  let o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env,onDiagnostic({detail}) {
+    if (detail.operation === "catalog.receive" && detail.snapshot === false) {
+      onlinePatchCounts.push(Number(detail.patchRows ?? 0));
+    }
+  }});
   let stop=()=>{};
   try {
     const seed=await t.flows.main.createBuiltinSession(o.client,o.workspaceId);
@@ -56,6 +61,8 @@ defineSpecialty({...base,
     await t.tools.waitUntil(()=>frames.some(b=>!b.snapshot&&b.sessions.some(r=>r.summary.id===target&&r.summary.title==="one online change")),10000);
     const online=frames.filter(b=>!b.snapshot).flatMap(b=>b.sessions);
     t.assertions.assert(online.length===1,"one rename retransmitted unrelated summary rows");
+    t.assertions.assert(onlinePatchCounts.reduce((count, value) => count + value, 0) === 1,
+      "the retained directory object did not use exactly one online field patch");
     const cache=first.map(r=>online.find(next=>next.summary.id===r.summary.id)??r);
     stop();
     const unchanged=await follow(known(cache));
@@ -75,7 +82,7 @@ defineSpecialty({...base,
     t.assertions.assert(o.client.identity?.daemonInstanceId!==oldInstance,"cold recovery did not create another daemon instance");
     const cold=await follow(known(current));
     t.assertions.assert(cold.length===0&&!frames.some(b=>b.sessions.some(r=>r.summary.id===deleted)),"new process retransmitted unchanged content or resurrected a deleted row");
-    t.note(JSON.stringify({activities:13,onlineChangedRows:online.length,quietRepairRows:unchanged.length,closedChangedRows:changed.length,removed:removed.length,coldChangedRows:cold.length}));
+    t.note(JSON.stringify({activities:13,onlineChangedRows:online.length,onlinePatchCounts,quietRepairRows:unchanged.length,closedChangedRows:changed.length,removed:removed.length,coldChangedRows:cold.length}));
   }finally{stop();o.client.close();o.daemon.stop();await o.mock.stop();}
 });
 
@@ -159,7 +166,7 @@ defineSpecialty({...base,
         for(const row of r.data[0]!.sessions)if(ids.includes(row.id))indexed.add(row.id);cursor=r.data[0]!.nextCursor;
       }while(cursor);return indexed.size===1300;
     },12000);
-    let resets=0,snapshots=0,initialParts=0,gaps=0,lastRevision=0;const connections:Array<Record<string,unknown>>=[];
+    let invalidations=0,snapshots=0,initialParts=0,gaps=0,lastRevision=0;const connections:Array<Record<string,unknown>>=[];
     const endpoint=()=>({url:pool.browserFaults[0]!.url,credential:pool.credential});
     // Exercise the explicit live-batch (>16 parts) invalidation path. This
     // is not a claim that this fixture forced Tokio broadcast::Lagged.
@@ -168,13 +175,18 @@ defineSpecialty({...base,
     // Fabric route, rather than a paused local development peer's 15s idle
     // expiry. Production heartbeat and queue capacities remain unchanged.
     peer=new Client({...endpoint(),rtcEnabled:false,separateDataChannel:false,redial:async()=>endpoint(),socketFactory:url=>{socket=new WebSocket(url);return socket as unknown as WebSocketLike;},onDiagnostic:event=>{if(event.kind==="connection"){connections.push({state:event.detail.state,closeReason:event.detail.closeReason,errorName:event.detail.errorName});if(connections.length>15)connections.shift();}if(event.detail.operation==="catalog.receive"){
-      if(event.detail.resetRequired)resets++;
       const revision=Number(event.detail.revision),previous=Number(event.detail.previousRevision);
       if(event.detail.snapshot)lastRevision=revision;
-      else if(!event.detail.resetRequired&&revision>lastRevision){if(previous!==lastRevision)gaps++;lastRevision=revision;}
+      else if(revision>lastRevision){if(previous!==lastRevision)gaps++;lastRevision=revision;}
     }}});
     peer.connect();await t.tools.waitUntil(()=>peer!.connectionState==="ready",10000);
-    const sub=peer.followCatalog({known:()=>({sessions:[...state].map(([id,r])=>({id,workspaceId:r.workspaceId,etag:r.etag,active:r.active})),workspaces:[]}),onUnavailable:()=>{},onBatch:b=>{if(b.snapshot&&snapshots===0)initialParts++;if(b.snapshot&&b.complete)snapshots++;for(const ref of b.removedSessions)state.delete(ref.id);for(const row of b.sessions)state.set(row.summary.id,{pending:row.summary.coordination?.pending??0,etag:row.etag,workspaceId:row.summary.workspaceId,active:row.active});}});stop=sub.stop;await sub.ready;
+    const sub=peer.followCatalog({
+      known:()=>({sessions:[...state].map(([id,r])=>({id,workspaceId:r.workspaceId,etag:r.etag,active:r.active})),workspaces:[]}),
+      onUnavailable(error) {
+        if (error instanceof Error && error.message === "directory sync stream ended") invalidations++;
+      },
+      onBatch:b=>{if(b.snapshot&&snapshots===0)initialParts++;if(b.snapshot&&b.complete)snapshots++;for(const ref of b.removedSessions)state.delete(ref.id);for(const row of b.sessions)state.set(row.summary.id,{pending:row.summary.coordination?.pending??0,etag:row.etag,workspaceId:row.summary.workspaceId,active:row.active});},
+    });stop=sub.stop;await sub.ready;
     t.assertions.assert(state.size===1300&&initialParts>16,"fixture must exceed the live batch part budget");
     const logicalOwner=peer.logicalConnectionId;
     const keepAliveReads:Array<Promise<unknown>>=[];
@@ -190,8 +202,8 @@ defineSpecialty({...base,
     socket!.resume();clearInterval(keepAlive);keepAlive=undefined;
     await Promise.all(keepAliveReads);
     await t.tools.waitUntil(()=>state.size===1300&&[...state.values()].every(r=>r.pending===5),45000);
-    t.note(JSON.stringify({currentRows:state.size,finalPending:5,resets,gaps,snapshots,initialParts,connections,ownerRetained:peer.logicalConnectionId===logicalOwner,pausedMs:Math.round(performance.now()-start),foregroundMaxMs:Math.round(foregroundMax)}));
-    t.assertions.assert(resets>0&&snapshots>1&&peer.logicalConnectionId===logicalOwner,"oversized live-batch invalidation did not repair on the retained connection");
+    t.note(JSON.stringify({currentRows:state.size,finalPending:5,invalidations,gaps,snapshots,initialParts,connections,ownerRetained:peer.logicalConnectionId===logicalOwner,pausedMs:Math.round(performance.now()-start),foregroundMaxMs:Math.round(foregroundMax)}));
+    t.assertions.assert(invalidations>0&&snapshots>1&&gaps===0&&peer.logicalConnectionId===logicalOwner,"oversized live-batch invalidation did not repair on the retained connection");
     t.assertions.assert(foregroundMax<2000,"paused directory violated foreground hot-read budget");
   }finally{if(keepAlive)clearInterval(keepAlive);socket?.resume();stop();peer?.close();await pool.dispose();}
 });

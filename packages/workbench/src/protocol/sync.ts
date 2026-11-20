@@ -1,4 +1,4 @@
-import type { SyncBatch, SyncEdit } from "@genehub/proto";
+import type { SyncBatch, SyncEdit, SyncOp } from "@genehub/proto";
 import { DataPlaneError } from "../dataplane";
 
 export const MAX_SYNC_MESSAGE_BYTES = 2_900_000;
@@ -52,25 +52,34 @@ export function applySyncBatch(cache: ReadonlyMap<string, unknown>, batch: SyncB
   for (const operation of batch.ops) {
     if (!operation || typeof operation.key !== "string") throw new DataPlaneError("invalid sync key");
     switch (operation.op) {
-      case "put": next.set(operation.key, operation.value); break;
-      case "remove": next.delete(operation.key); break;
-      case "patch": {
-        if (batch.reset || batch.baseVersion == null || !Array.isArray(operation.edits) || operation.edits.length > 64) {
-          throw new DataPlaneError("invalid sync patch");
-        }
-        let value = next.get(operation.key);
-        for (const edit of operation.edits) {
-          if (!edit || !Array.isArray(edit.path) || !edit.path.length || edit.path.length > 16 ||
-              !edit.path.every(segment => typeof segment === "string")) throw new DataPlaneError("invalid sync patch path");
-          value = applyEdit(value, edit, 0);
-        }
-        next.set(operation.key, value);
+      case "put":
+      case "patch":
+        next.set(operation.key, applySyncUpdate(next.get(operation.key), operation, batch));
         break;
-      }
+      case "remove": next.delete(operation.key); break;
       default: throw new DataPlaneError("invalid sync operation");
     }
   }
   return next;
+}
+
+export function applySyncUpdate(
+  previous: unknown,
+  operation: Extract<SyncOp, { op: "put" | "patch" }>,
+  batch: Pick<SyncBatch, "reset" | "baseVersion">,
+): unknown {
+  if (operation.op === "put") return operation.value;
+  if (batch.reset || batch.baseVersion == null || !Array.isArray(operation.edits) ||
+      !operation.edits.length || operation.edits.length > 64) {
+    throw new DataPlaneError("invalid sync patch");
+  }
+  let value = previous;
+  for (const edit of operation.edits) {
+    if (!edit || !Array.isArray(edit.path) || !edit.path.length || edit.path.length > 16 ||
+        !edit.path.every(segment => typeof segment === "string")) throw new DataPlaneError("invalid sync patch path");
+    value = applyEdit(value, edit, 0);
+  }
+  return value;
 }
 
 function applyEdit(value: unknown, edit: SyncEdit, depth: number): Record<string, unknown> {
