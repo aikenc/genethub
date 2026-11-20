@@ -191,7 +191,8 @@ pub enum Request {
     /// Refused unless the Space mounts an enabled `executor`, and never
     /// reaches past a child that is itself an Executor: that subtree is the
     /// child's own scheduling boundary.
-    #[serde(rename = "agentSpace.children", rename_all = "camelCase")]
+    #[serde(rename = "agentSpace.children", rename_all = "camelCase", skip_deserializing)]
+    #[ts(rename = "agentSpace.children", rename_all = "camelCase")]
     AgentSpaceChildren { workspace_id: String },
     #[serde(rename = "session.list", rename_all = "camelCase", skip_deserializing)]
     #[ts(rename = "session.list", rename_all = "camelCase")]
@@ -561,7 +562,8 @@ pub enum Request {
     #[serde(rename = "caller.authority")]
     CallerAuthority,
     /// Non-secret provider metadata; available to session controllers.
-    #[serde(rename = "provider.list")]
+    #[serde(rename = "provider.list", skip_deserializing)]
+    #[ts(rename = "provider.list")]
     ProviderList,
     #[serde(rename = "provider.operation", rename_all = "camelCase")]
     ProviderOperation {
@@ -621,7 +623,8 @@ pub enum Request {
     // -- speech input ------------------------------------------------------
     /// Describes the stable GeneHub speech contract and this machine's
     /// readiness without contacting the provider.
-    #[serde(rename = "speech.capabilities")]
+    #[serde(rename = "speech.capabilities", skip_deserializing)]
+    #[ts(rename = "speech.capabilities")]
     SpeechCapabilities,
     /// Stores the Qwen3 prompt and project-local correction preferences.
     #[serde(rename = "speech.settings.setQwen3", rename_all = "camelCase")]
@@ -860,7 +863,8 @@ pub enum Request {
     DirectoryMkdir { parent: String, name: String },
 
     /// Effective machine directory allowlist. Paths remain on the authenticated peer.
-    #[serde(rename = "fileAccess.list")]
+    #[serde(rename = "fileAccess.list", skip_deserializing)]
+    #[ts(rename = "fileAccess.list")]
     FileAccessList,
     /// Replace only manually configured directories, with optimistic concurrency.
     #[serde(rename = "fileAccess.configure", rename_all = "camelCase")]
@@ -870,7 +874,8 @@ pub enum Request {
     },
 
     /// What this machine's operating system currently allows the daemon to do.
-    #[serde(rename = "access.list")]
+    #[serde(rename = "access.list", skip_deserializing)]
+    #[ts(rename = "access.list")]
     AccessList,
     /// Ask for the listed items (or every recommended one when `ids` is absent).
     #[serde(rename = "access.request", rename_all = "camelCase")]

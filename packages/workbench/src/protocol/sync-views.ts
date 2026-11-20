@@ -1,5 +1,5 @@
 import type {
-  AgentInfo, AgentUserRequest, BackgroundProcess, DeviceInfo, RemoteAccess, HubStatus, HubMachine, CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace,
+  AccessReport, FileAccessInfo, ProviderInfo, SpeechCapabilities, AgentInfo, AgentUserRequest, BackgroundProcess, DeviceInfo, RemoteAccess, HubStatus, HubMachine, CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace,
   CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncRead, Request, Reply, Settings, SessionPageResult, WorkspaceInfo, SessionSummary, SessionChangesResult,
 } from "@genehub/proto";
 import { DataPlaneError } from "../dataplane";
@@ -129,6 +129,11 @@ export function syncReadForRequest(request: Request): SyncRead | undefined {
     case "agent.list": return { ...read, scope: "agents" };
     case "agent.requests": return { ...read, scope: "agent-requests" };
     case "workspace.list": return { ...read, scope: "workspace-list" };
+    case "provider.list": return { ...read, scope: "providers" };
+    case "access.list": return { ...read, scope: "access" };
+    case "fileAccess.list": return { ...read, scope: "file-access" };
+    case "speech.capabilities": return { ...read, scope: "speech-capabilities" };
+    case "agentSpace.children": return { ...read, scope: "space-children", query: request.payload };
     case "hub.status": return { ...read, scope: "hub-status" };
     case "hub.machines": return { ...read, scope: "hub-machines" };
     case "device.list": return { ...read, scope: "devices" };
@@ -151,6 +156,11 @@ export function readViewReply(scope: string, objects: ReadonlyMap<string, unknow
   const value = objects.get("result");
   switch (scope) {
     case "workspace-list": return { type: "workspaces", data: value as WorkspaceInfo[] };
+    case "providers": return { type: "providers", data: value as ProviderInfo[] };
+    case "access": return { type: "access", data: value as AccessReport };
+    case "file-access": return { type: "fileAccess", data: value as FileAccessInfo };
+    case "speech-capabilities": return { type: "speechCapabilities", data: value as SpeechCapabilities };
+    case "space-children": return { type: "workspaces", data: value as WorkspaceInfo[] };
     case "hub-status": return { type: "hubStatus", data: value as HubStatus };
     case "hub-machines": return { type: "hubMachines", data: value as HubMachine[] };
     case "settings": return { type: "settings", data: value as Settings };

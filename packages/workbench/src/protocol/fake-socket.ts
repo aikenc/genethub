@@ -303,7 +303,7 @@ export class FakeSocket implements WebSocketLike {
     }
     if (method === "sync") {
       const request = JSON.parse(new TextDecoder().decode(body)) as SyncRead;
-      const types: Record<string, string> = { agents: "agent.list", devices: "device.list", "hub-status": "hub.status", "hub-machines": "hub.machines", "workspace-list": "workspace.list", settings: "settings.get", "session-pages": "session.page", "session-list": "session.list", "session-changes": "session.changes" };
+      const types: Record<string, string> = { "providers": "provider.list", "access": "access.list", "file-access": "fileAccess.list", "speech-capabilities": "speech.capabilities", "space-children": "agentSpace.children", agents: "agent.list", devices: "device.list", "hub-status": "hub.status", "hub-machines": "hub.machines", "workspace-list": "workspace.list", settings: "settings.get", "session-pages": "session.page", "session-list": "session.list", "session-changes": "session.changes" };
       this.sent.push({
         id, type: request.watch ? method : request.scope === "processes"
           ? request.query ? "process.workspaceList" : "process.list"

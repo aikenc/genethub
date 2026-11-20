@@ -422,7 +422,6 @@ interface WorkbenchState {
   refreshGit(): Promise<void>;
   loadDiff(path?: string): Promise<void>;
   commit(message: string, paths?: string[]): Promise<void>;
-  loadSettings(): Promise<void>;
   submitProviderConfiguration(sessionId: string, actionId: string, approved: boolean, apiKey?: string): Promise<ProviderOperationReceipt | null>;
   /**
    * Fetches the end of a log file.
@@ -2676,14 +2675,6 @@ return create<WorkbenchState>((set, get) => ({
       set({ notice: receipt.validation.status === "ready" ? "模型服务已保存，认证与模型调用已验证。" : `模型服务已保存；${receipt.validation.detail}` });
     }
     return receipt;
-  },
-
-  async loadSettings() {
-    const client = require_(get().client);
-    const reply = await client
-      .call({ type: "settings.get" })
-      .catch(unattended(client, get, set));
-    if (reply?.type === "settings") set({ settings: reply.data });
   },
 
   async loadLog(name) {

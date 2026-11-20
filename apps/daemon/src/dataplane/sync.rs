@@ -188,6 +188,11 @@ fn process_objects(rows: Vec<BackgroundProcess>) -> Result<Objects> {
     Ok(objects)
 }
 
+fn may_publish(services: &PeerServices) -> bool {
+    services.admission_valid()
+        && Principal::of(&services.state, &services.access).permits_stream(StreamMethod::Sync)
+}
+
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     let body = stream
         .read_body(genehub_proto::MAX_SYNC_MESSAGE_BYTES)
@@ -312,15 +317,39 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         "directory" if request.known.is_none() && !has_query => {
             handle_directory(stream, services, request).await
         }
-        "workspace-list" | "session-pages" | "session-list" | "session-changes" | "processes"
+        "workspace-list"
+        | "session-pages"
+        | "session-list"
+        | "session-changes"
+        | "processes"
         | "hub-machines"
+        | "providers"
+        | "access"
+        | "file-access"
+        | "speech-capabilities"
+        | "space-children"
             if !request.watch && request.known.is_none() && request.known_items.is_none() =>
         {
             handle_read_view(stream, services, request).await
         }
-        "agents" | "agent-requests" | "update" | "directory" | "workspace-list" | "settings"
-        | "session-pages" | "session-list" | "session-changes" | "processes" | "hub-status"
-        | "hub-machines" | "devices" => {
+        "agents"
+        | "agent-requests"
+        | "update"
+        | "directory"
+        | "workspace-list"
+        | "settings"
+        | "session-pages"
+        | "session-list"
+        | "session-changes"
+        | "processes"
+        | "hub-status"
+        | "hub-machines"
+        | "devices"
+        | "providers"
+        | "access"
+        | "file-access"
+        | "speech-capabilities"
+        | "space-children" => {
             send_error(
                 stream,
                 400,
@@ -335,7 +364,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ProcessQuery {
+struct WorkspaceQuery {
     workspace_id: String,
 }
 
@@ -382,11 +411,22 @@ async fn handle_read_view(
     let state = &services.state;
     let query = match (request.scope.as_str(), request.query) {
         ("processes", None) => Ok(genehub_proto::Request::ProcessList),
-        ("processes", Some(query)) => serde_json::from_value::<ProcessQuery>(query).map(|q| {
+        ("processes", Some(query)) => serde_json::from_value::<WorkspaceQuery>(query).map(|q| {
             genehub_proto::Request::ProcessWorkspaceList {
                 workspace_id: q.workspace_id,
             }
         }),
+        ("providers", None) => Ok(genehub_proto::Request::ProviderList),
+        ("access", None) => Ok(genehub_proto::Request::AccessList),
+        ("file-access", None) => Ok(genehub_proto::Request::FileAccessList),
+        ("speech-capabilities", None) => Ok(genehub_proto::Request::SpeechCapabilities),
+        ("space-children", Some(query)) => {
+            serde_json::from_value::<WorkspaceQuery>(query).map(|query| {
+                genehub_proto::Request::AgentSpaceChildren {
+                    workspace_id: query.workspace_id,
+                }
+            })
+        }
         ("hub-machines", None) => Ok(genehub_proto::Request::HubMachines),
         ("workspace-list", None) => Ok(genehub_proto::Request::WorkspaceList),
         ("session-pages", Some(query)) => serde_json::from_value::<PagesQuery>(query).map(|q| {
@@ -423,6 +463,10 @@ async fn handle_read_view(
     let objects = match handled.reply {
         Ok(genehub_proto::Reply::Processes(rows)) => process_objects(rows)?,
         Ok(genehub_proto::Reply::Workspaces(rows)) => result(rows)?,
+        Ok(genehub_proto::Reply::Providers(value)) => result(value)?,
+        Ok(genehub_proto::Reply::Access(value)) => result(value)?,
+        Ok(genehub_proto::Reply::FileAccess(value)) => result(value)?,
+        Ok(genehub_proto::Reply::SpeechCapabilities(value)) => result(value)?,
         Ok(genehub_proto::Reply::HubMachines(rows)) => result(rows)?,
         Ok(genehub_proto::Reply::SessionPages(pages)) => result(pages)?,
         Ok(genehub_proto::Reply::Sessions(sessions)) => result(sessions)?,
@@ -430,7 +474,7 @@ async fn handle_read_view(
         Ok(_) => anyhow::bail!("view returned an unexpected result"),
         Err(error) => return send_error(stream, 400, error.code, error.message).await,
     };
-    if !Principal::of(state, &services.access).permits_stream(StreamMethod::Sync) {
+    if !may_publish(services) {
         return send_error(
             stream,
             403,
@@ -456,13 +500,12 @@ where
     Read: Fn() -> Reading,
     Reading: Future<Output = Result<Objects>>,
 {
-    let state = &services.state;
     let mut changes = source.invalidation.subscribe();
     // Subscribe before the initial read. A change during the read remains
     // pending on this receiver and the next publication will include it.
     changes.borrow_and_update();
     let mut current = source.snapshot(read()).await?;
-    if !Principal::of(state, &services.access).permits_stream(StreamMethod::Sync) {
+    if !may_publish(services) {
         return send_error(
             stream,
             403,
@@ -475,11 +518,11 @@ where
     write_batch(stream, &current.batch(None, request.known.as_deref())).await?;
     // The data-plane runtime aborts this handler on reset or peer teardown.
     while request.watch && changes.changed().await.is_ok() {
-        if !Principal::of(state, &services.access).permits_stream(StreamMethod::Sync) {
+        if !may_publish(services) {
             break;
         }
         let next = source.snapshot(read()).await?;
-        if !Principal::of(state, &services.access).permits_stream(StreamMethod::Sync) {
+        if !may_publish(services) {
             break;
         }
         if next.version != current.version {
@@ -572,7 +615,7 @@ async fn handle_directory(
         Ok(value) => value,
         Err(error) => return send_error(stream, 503, ErrorCode::Internal, error.to_string()).await,
     };
-    if !Principal::of(state, &services.access).permits_stream(StreamMethod::Sync) {
+    if !may_publish(services) {
         return send_error(
             stream,
             403,
@@ -583,13 +626,16 @@ async fn handle_directory(
     }
     respond(stream).await?;
     for batch in snapshot {
+        if !may_publish(services) {
+            return stream.finish().await;
+        }
         write_directory_batch(stream, &batch).await?;
     }
     if watch {
         loop {
             match updates.recv().await {
                 Ok(batch) if !batch.reset_required => {
-                    if !Principal::of(state, &services.access).permits_stream(StreamMethod::Sync) {
+                    if !may_publish(services) {
                         break;
                     }
                     write_directory_batch(stream, &batch).await?;

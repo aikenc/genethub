@@ -509,6 +509,15 @@ pub(crate) struct PeerServices {
     pub(crate) carrier_kind: CarrierKind,
 }
 
+impl PeerServices {
+    pub(super) fn admission_valid(&self) -> bool {
+        match &self.access.logical_id {
+            Some(id) => self.state.logical_connections.access(id).is_ok(),
+            None => super::logical_registry::validate_access(&self.access).is_ok(),
+        }
+    }
+}
+
 /// Endpoint state has the physical carrier lifetime. Teardown fences handlers
 /// and subscriptions before releasing their queues and authentication owner.
 struct PeerRuntime {
@@ -660,7 +669,7 @@ pub(crate) async fn serve_streams(
                 }
                 _ = peer.handlers.join_next(), if !peer.handlers.is_empty() => {}
                 _ = async { peer.fanout_task.as_mut().unwrap().await }, if peer.fanout_task.is_some() => {
-                    break Err(anyhow!("machine event fanout closed or lost its delivery position"));
+                    break Err(anyhow!("terminal output dispatcher stopped"));
                 }
                 command = commands.recv() => {
                     match command {
@@ -1088,6 +1097,15 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
         )
         .await;
     }
+    if !services.admission_valid() {
+        return send_error(
+            stream,
+            401,
+            ErrorCode::Unauthorized,
+            "connection authorization expired or revoked",
+        )
+        .await;
+    }
     match method {
         StreamMethod::Events => handle_events(stream, services).await,
         StreamMethod::Sync => super::sync::handle(stream, services).await,
@@ -1205,21 +1223,7 @@ async fn handle_rpc(stream: &mut ServerStream, services: &PeerServices) -> Resul
 
     // Each endpoint owns one admission. Check its live registry entry on
     // every RPC; authorization renewal admits a fresh endpoint.
-    let admission_valid = match &services.access.logical_id {
-        Some(id) => services.state.logical_connections.access(id).is_ok(),
-        None => {
-            services
-                .access
-                .authorization_expires_at
-                .is_none_or(|at| at > Instant::now())
-                && services
-                    .access
-                    .hosted_authority
-                    .as_ref()
-                    .is_none_or(|a| a.load(std::sync::atomic::Ordering::Acquire))
-        }
-    };
-    if !admission_valid {
+    if !services.admission_valid() {
         services.state.diagnostics.record(
             "rpc",
             "authorization",

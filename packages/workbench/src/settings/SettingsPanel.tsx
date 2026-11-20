@@ -31,7 +31,6 @@ const SPEECH_ADAPTER_DOCS =
 export function SettingsPanel({ host, endpoint }: { host: Host; endpoint?: Endpoint | null }) {
   const {
     settings,
-    loadSettings,
     setSpeechQwen3,
     probeSpeechRuntime,
     hub,
@@ -44,17 +43,13 @@ export function SettingsPanel({ host, endpoint }: { host: Host; endpoint?: Endpo
     activeWorkspaceId,
   } = useWorkbench();
 
-  useEffect(() => {
-    if (client && !settings) void loadSettings();
-  }, [client, settings, loadSettings]);
-
   return (
     <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 overflow-y-auto p-4">
       <Machine identity={client?.identity ?? null} expected={endpoint?.fingerprint} />
 
       {client?.identity?.features?.includes("asset.preview.machine-file.v1") ? <FileAccessSettings client={client} /> : null}
 
-      {client?.identity?.features?.includes("access.status.v1") ? <AccessSettings client={client} /> : null}
+      {client ? <AccessSettings client={client} /> : null}
 
       <Appearance />
 

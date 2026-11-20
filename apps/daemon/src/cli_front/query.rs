@@ -844,15 +844,6 @@ async fn execute(
         Query::Context => {
             let rpc = connect_selected(selection).await?;
             let mut value = context_data(rpc.hello(), selection.machine.as_deref());
-            if !rpc.hello().features.as_ref().is_some_and(|features| {
-                features
-                    .iter()
-                    .any(|feature| feature == "provider.configuration.v1")
-            }) {
-                value["principal"] = serde_json::json!({"type":"unreported"});
-                value["authority"] = serde_json::json!({"available":false,"reason":"selected daemon does not report effective caller authority"});
-                return Ok(("context", value));
-            }
             match rpc
                 .call(Request::CallerAuthority)
                 .await

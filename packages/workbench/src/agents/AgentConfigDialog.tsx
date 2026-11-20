@@ -108,15 +108,10 @@ function ModelList({ covered }: { covered: boolean }) {
   const agents = useWorkbench((state) => state.agents);
   const settings = useWorkbench((state) => state.settings);
   const client = useWorkbench((state) => state.client);
-  const loadSettings = useWorkbench((state) => state.loadSettings);
   const refreshAgents = useWorkbench((state) => state.refreshAgents);
   const openAgentConfig = useWorkbench((state) => state.openAgentConfig);
   const closeAgentConfig = useWorkbench((state) => state.closeAgentConfig);
   const setAgentPreferences = useWorkbench((state) => state.setAgentPreferences);
-
-  useEffect(() => {
-    if (client && !settings) void loadSettings();
-  }, [client, settings, loadSettings]);
 
   // What a person sees here is the machine as it is now: opening the dialog
   // re-probes every Agent once.
