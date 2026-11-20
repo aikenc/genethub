@@ -30,6 +30,7 @@ function run(id, caseId, guestHash = "3".repeat(64)) {
     directoryName: id,
     manifest: {
       schema: "genehub.test-run.v1", runId: id, gate: "dev-feedback", status: "passed",
+      artifact: { path: "/artifacts/iterate/genet-local", hash: "1".repeat(64), kind: "genet-local" },
       endedAt: "2026-11-20T12:00:00Z",
       selected: [caseId], counts: { total: 1, passed: 1 },
       qualification: { gate: "dev-feedback", qualified: true },
@@ -39,7 +40,8 @@ function run(id, caseId, guestHash = "3".repeat(64)) {
         open: { sha: candidate.open, dirty: false },
         cloud: { sha: candidate.cloud, dirty: false },
         bundle: { files: [
-          { path: "/artifacts/genet-local", hash: "1".repeat(64) },
+          { path: "/artifacts/debug/genet-local", hash: "8".repeat(64) },
+          { path: "/artifacts/iterate/genet-local", hash: "1".repeat(64) },
           { path: "/artifacts/genehub-host-local", hash: "2".repeat(64) },
           { path: "/artifacts/genehub_guest.wasm", hash: guestHash },
         ] },
@@ -81,6 +83,14 @@ test("rejects test results assembled from two different runtime binaries", () =>
   const report = evaluate([run("one", "subcase"), run("two", "another", "4".repeat(64))]);
   assert.equal(report.ok, false);
   assert.equal(report.results[1].state, "失败");
+});
+
+test("accepts only the CLI selection attested by the run's observed bundle", () => {
+  const bad = run("one", "subcase");
+  bad.manifest.artifact.path = "/artifacts/debug/genet-local";
+  assert.equal(evaluate([bad, run("two", "another")]).ok, false);
+  bad.manifest.artifact.hash = "8".repeat(64);
+  assert.equal(evaluate([bad, run("two", "another")]).results[1].state, "失败");
 });
 
 test("unwired required rows, dirty checkout, and blocked delivery keep the overall result closed", () => {

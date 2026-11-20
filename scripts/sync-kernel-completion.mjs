@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { checkSyncContract, readSyncContractSources } from "./ci-sync-contract.mjs";
 
 const policyUrl = new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url);
-const runtimeArtifacts = ["genet-local", "genehub-host-local", "genehub_guest.wasm"];
+const runtimeArtifacts = ["genehub-host-local", "genehub_guest.wasm"];
 // v9 and the landing plan define the required scope. Removing a verifier or a
 // row from the editable policy cannot reduce that scope.
 const requiredChecksByStage = {
@@ -60,10 +60,16 @@ function matchingRevision(input, sha) {
   return input?.sha === sha && input.dirty === false;
 }
 
-function validArtifactSignature(bundle) {
+function validArtifactSignature(bundle, primary) {
+  // testctl fingerprints the CLI selected for this run as well as other
+  // artifact candidates in the build tree. Bind to its recorded selection.
+  if (primary?.kind !== "genet-local" || typeof primary.path !== "string" ||
+      basename(primary.path) !== "genet-local" || !/^[0-9a-f]{64}$/.test(primary.hash ?? "")) return null;
+  const cli = bundle?.files?.filter(file => file.path === primary.path);
+  if (cli?.length !== 1 || cli[0].hash !== primary.hash) return null;
   const hashes = runtimeArtifacts.map(name => bundle?.files?.filter(file => basename(file.path) === name));
   if (!hashes.every(files => files?.length === 1 && /^[0-9a-f]{64}$/.test(files[0].hash))) return null;
-  return hashes.map(files => files[0].hash).join("/");
+  return [primary.hash, ...hashes.map(files => files[0].hash)].join("/");
 }
 
 function acceptedEvidence(run, candidate) {
@@ -79,7 +85,7 @@ function acceptedEvidence(run, candidate) {
       !Array.isArray(manifest.unprovenArtifacts) || manifest.unprovenArtifacts.length) {
     return { reason: "测试运行未完成、未通过或输入身份未证实" };
   }
-  const signature = validArtifactSignature(inputs.bundle);
+  const signature = validArtifactSignature(inputs.bundle, manifest.artifact);
   if (!signature) return { reason: "缺少 CLI、Host 与 Guest 的制品签名" };
   const selected = manifest.selected;
   if (!Array.isArray(selected) || !selected.length || new Set(selected).size !== selected.length ||
