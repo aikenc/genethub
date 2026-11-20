@@ -773,10 +773,15 @@ impl Workspaces {
         if !force && known.is_some_and(|view| !view.watch.due(now)) {
             return;
         }
-        let stamp = std::fs::symlink_metadata(dir.join(crate::space_descriptor::FILE))
+        let metadata = std::fs::symlink_metadata(dir.join(crate::space_descriptor::FILE));
+        let missing = metadata
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        let stamp = metadata
+            .as_ref()
             .ok()
-            .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
-            .map(|meta| crate::fs_stamp::Stamp::of(&meta));
+            .filter(|meta| meta.is_file())
+            .map(crate::fs_stamp::Stamp::of);
         if stamp.is_some()
             && known.is_some_and(|view| {
                 view.stamp == stamp && crate::fs_stamp::settled(view.stamp.as_ref())
@@ -788,12 +793,19 @@ impl Workspaces {
             }
             return;
         }
-        let members = crate::space_descriptor::read(&dir)
-            .map(|descriptor| descriptor.map(|d| d.members).unwrap_or_default());
+        let members = if missing {
+            Ok(Vec::new())
+        } else {
+            crate::space_descriptor::read(&dir)
+                .map(|descriptor| descriptor.map(|d| d.members).unwrap_or_default())
+        };
         let watch = match views.remove(&dir) {
             Some(mut view) => {
+                // An ordinary project without a descriptor stays on the cold
+                // cadence. An invalid descriptor still carries its error.
+                let changed = view.stamp != stamp || view.members != members;
                 view.watch
-                    .looked(stamp.as_ref(), true, now, DESCRIPTOR_CADENCE);
+                    .looked(stamp.as_ref(), changed, now, DESCRIPTOR_CADENCE);
                 view.watch
             }
             None => crate::fs_stamp::Watch::first(&dir, stamp.as_ref(), now, DESCRIPTOR_CADENCE),
@@ -2498,6 +2510,37 @@ mod tests {
             .map(|w| w.name)
             .collect();
         assert_eq!(names, vec!["alpha".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn missing_descriptor_stays_cold_until_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaces = workspaces(dir.path()).await;
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let info = spaces.open(&root, None).await.unwrap();
+        let root = PathBuf::from(&info.root);
+        let file = root.join(crate::space_descriptor::FILE);
+        let now = std::time::Instant::now() + DESCRIPTOR_CADENCE.cold;
+        spaces.refresh_descriptor(&info, now, false);
+        {
+            let views = spaces.descriptors.lock().unwrap();
+            assert_eq!(views[&root].watch.next_due(), now + DESCRIPTOR_CADENCE.cold);
+        }
+
+        std::fs::write(&file, "broken descriptor").unwrap();
+        let now = now + DESCRIPTOR_CADENCE.cold;
+        spaces.refresh_descriptor(&info, now, false);
+        {
+            let views = spaces.descriptors.lock().unwrap();
+            assert!(views[&root].members.is_err());
+            assert_eq!(views[&root].watch.next_due(), now + DESCRIPTOR_CADENCE.hot);
+        }
+
+        std::fs::remove_file(&file).unwrap();
+        spaces.refresh_descriptor(&info, now + DESCRIPTOR_CADENCE.hot, false);
+        let views = spaces.descriptors.lock().unwrap();
+        assert_eq!(views[&root].members, Ok(Vec::new()));
     }
 
     #[tokio::test]
