@@ -164,8 +164,73 @@ impl LlmRounds {
     }
 }
 
+#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
+pub(crate) enum ObservedSessionView {
+    Drafts,
+    Annotations,
+    LatestRound,
+}
+
+#[derive(Default)]
+struct SessionProjections(
+    std::sync::Mutex<
+        std::collections::HashMap<
+            ObservedSessionView,
+            std::sync::Weak<crate::dataplane::sync::Projection>,
+        >,
+    >,
+);
+
+impl SessionProjections {
+    fn observe(&self, view: ObservedSessionView) -> Arc<crate::dataplane::sync::Projection> {
+        let mut views = self.0.lock().expect("session projections");
+        if let Some(current) = views.get(&view).and_then(std::sync::Weak::upgrade) {
+            return current;
+        }
+        let source = Arc::new(crate::dataplane::sync::Projection::default());
+        views.insert(view, Arc::downgrade(&source));
+        source
+    }
+
+    fn changed(&self, event: &SessionEvent) {
+        use ObservedSessionView::LatestRound;
+        let view = match event {
+            SessionEvent::TurnStarted { .. }
+            | SessionEvent::TurnCompleted { .. }
+            | SessionEvent::TurnFailed { .. }
+            | SessionEvent::TurnCanceled { .. } => LatestRound,
+            SessionEvent::Item { item, .. }
+                if matches!(
+                    item,
+                    TimelineItem::UserMessage { .. }
+                        | TimelineItem::AssistantMessage { .. }
+                        | TimelineItem::Reasoning { .. }
+                        | TimelineItem::ToolCall { .. }
+                ) =>
+            {
+                LatestRound
+            }
+            _ => return,
+        };
+        self.invalidate(view);
+    }
+
+    fn invalidate(&self, view: ObservedSessionView) {
+        if let Some(source) = self
+            .0
+            .lock()
+            .expect("session projections")
+            .get(&view)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            source.invalidate();
+        }
+    }
+}
+
 /// One live session.
 struct Live {
+    projections: SessionProjections,
     /// The sole execution claim. Round identity is archival and may span many
     /// of these claims. This lock never covers a call into an agent.
     execution: Mutex<Option<Execution>>,
@@ -2923,6 +2988,29 @@ impl SessionManager {
         Ok(trunk)
     }
 
+    pub(crate) async fn observe_view(
+        &self,
+        session_id: &str,
+        view: ObservedSessionView,
+    ) -> Result<Arc<crate::dataplane::sync::Projection>> {
+        Ok(self.live(session_id).await?.projections.observe(view))
+    }
+
+    pub(crate) async fn observed_latest_round(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<RoundLayer>> {
+        let live = self.live(session_id).await?;
+        let views = self.round_views(&live).await;
+        match views.last() {
+            Some(view) => self
+                .build_round_layer(&live, view, None, 20, true)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
     pub async fn round_layer(
         &self,
         session_id: &str,
@@ -4022,10 +4110,7 @@ impl SessionManager {
             self.store.save_meta(&next)?;
             *meta = next;
         }
-        live.publish(SessionEvent::DraftsChanged {
-            count: drafts.len() as u32,
-        })
-        .await;
+        live.projections.invalidate(ObservedSessionView::Drafts);
         Ok(drafts)
     }
 
@@ -4097,11 +4182,7 @@ impl SessionManager {
         };
         drop(meta);
         if changed {
-            live.publish(SessionEvent::PreviewAnnotationsChanged {
-                revision: draft.revision,
-                count: draft.annotations.len() as u32,
-            })
-            .await;
+            live.projections.invalidate(ObservedSessionView::Annotations);
         }
         Ok(draft)
     }
@@ -4136,11 +4217,7 @@ impl SessionManager {
         };
         drop(meta);
         if changed {
-            live.publish(SessionEvent::PreviewAnnotationsChanged {
-                revision: draft.revision,
-                count: draft.annotations.len() as u32,
-            })
-            .await;
+            live.projections.invalidate(ObservedSessionView::Annotations);
         }
         Ok(draft)
     }
@@ -5725,6 +5802,7 @@ impl Live {
             .is_some_and(|c| !c.completed);
         let retired = meta.execution_retired;
         Live {
+            projections: SessionProjections::default(),
             execution: Mutex::new(None),
             next_execution: AtomicU64::new(1),
             inbox_lock: Mutex::new(()),
@@ -5867,6 +5945,7 @@ impl Live {
         // A send error only means nobody is listening, which is normal when a
         // task runs with every client disconnected.
         let _ = self.events.send(sequenced.clone());
+        self.projections.changed(&sequenced.event);
         sequenced
     }
 
@@ -8101,7 +8180,6 @@ async fn apply(live: &Live, event: &SessionEvent) {
         }
         // The mutation writes metadata before publishing. Subscribers use this
         // event as invalidation; replay must not try to reconstruct payloads.
-        SessionEvent::DraftsChanged { .. } | SessionEvent::PreviewAnnotationsChanged { .. } => {}
         SessionEvent::SessionStatusChanged { status } => {
             *live.status.lock().await = *status;
         }

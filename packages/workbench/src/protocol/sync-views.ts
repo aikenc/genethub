@@ -235,6 +235,7 @@ export function readViewReply(scope: string, objects: ReadonlyMap<string, unknow
       }
       Object.defineProperty(data, field, { value: keys.map(key => objects.get(key)), enumerable: true });
     }
+    if (reply.type === "sessionDrafts") return { ...reply, data: (data as Record<string, unknown>).drafts as typeof reply.data };
     return { ...reply, data } as Reply;
   }
   switch (scope) {

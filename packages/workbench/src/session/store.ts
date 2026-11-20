@@ -21,6 +21,7 @@ import type {
   PermissionOutcome,
   BlobPayload,
   BlobRef,
+  RoundLayer,
   RoundTrunk,
   TrunkLocator,
   SequencedEvent,
@@ -50,7 +51,6 @@ import type { AddressScope } from "../location/workbench";
 import type { Client, ConnectionState } from "../protocol/client";
 import { readActivitySessions } from "../protocol/session-pages";
 import { acceptSessionSummary, acceptWorkspaceRemoval, observeCatalogSource, readCatalogSource } from "../protocol/summary-directory";
-import { PREVIEW_ANNOTATIONS_FEATURE } from "../preview/reviewDraft";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
 import { uploadSessionArtifact } from "../preview/sessionArtifactUpload";
@@ -618,48 +618,6 @@ function patchTimeline(
   });
 }
 
-function normalizeSessionDrafts(drafts: SessionDraft[]): SessionDraft[] {
-  // Peers built before attachments became wire-required omitted the field for
-  // text-only drafts. Keep that persisted data usable during rolling upgrades.
-  return drafts.map((draft) => ({ ...draft, attachments: draft.attachments ?? [] }));
-}
-
-function refreshSessionDrafts(client: Client, sessionId: string, get: () => WorkbenchState, set: Setter): void {
-  // A handful of store-level tests use the subscription-only slice of Client.
-  // Real peers always expose call; this guard keeps that deliberately narrow
-  // test double valid without making draft reads part of subscription setup.
-  if (typeof client.call !== "function") return;
-  void client.call({ type: "session.drafts", payload: { sessionId } })
-    .then((reply) => {
-      if (reply?.type === "sessionDrafts" && get().client === client && get().activeSessionId === sessionId) {
-        set({ sessionDrafts: normalizeSessionDrafts(reply.data) });
-      }
-    })
-    .catch((error) => reportError(set, error));
-}
-
-function refreshPreviewReview(client: Client, sessionId: string, get: () => WorkbenchState, set: Setter): void {
-  if (typeof client.call !== "function") return;
-  if (!client.identity?.features?.includes(PREVIEW_ANNOTATIONS_FEATURE)) {
-    if (get().client === client && get().activeSessionId === sessionId) set({ previewReview: null });
-    return;
-  }
-  void client.call({ type: "session.previewAnnotations.get", payload: { sessionId } })
-    .then((reply) => {
-      if (reply?.type === "previewAnnotations" && get().client === client && get().activeSessionId === sessionId) {
-        set({ previewReview: reply.data });
-      }
-    })
-    .catch((error) => reportError(set, error));
-}
-
-/**
- * Whether an event can have changed how the daemon grouped work into trunks.
- *
- * That grouping is the daemon's alone, so it cannot be derived from the event.
- * But most events cannot have moved it, and asking after every one would put a
- * request behind every token.
- */
 function endsATurn(type: SequencedEvent["event"]["type"]): boolean {
   return type === "turnCompleted" || type === "turnFailed" || type === "turnCanceled";
 }
@@ -692,24 +650,6 @@ function polledTurnFinished(
     const prev = previousById.get(next.id);
     return !prev || next.updatedAtMs > prev.updatedAtMs;
   });
-}
-
-function changesTheRoundLayer(event: SequencedEvent): boolean {
-  switch (event.event.type) {
-    case "turnCompleted":
-    case "turnFailed":
-    case "turnCanceled":
-      return true;
-    case "item":
-      return (
-        event.event.item.type === "userMessage" ||
-        event.event.item.type === "assistantMessage" ||
-        event.event.item.type === "reasoning" ||
-        event.event.item.type === "toolCall"
-      );
-    default:
-      return false;
-  }
 }
 
 function shouldExpandLastRound(summary: SessionSummary | undefined): boolean {
@@ -777,74 +717,47 @@ function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
   return next;
 }
 
-let roundRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-let roundRefreshInFlight: Promise<void> | null = null;
-let roundRefreshAgain = false;
-
-function sameJsonFields(left: unknown, right: unknown): boolean {
-  if (left === right) return true;
-  if (typeof left !== "object" || typeof right !== "object" || left === null || right === null ||
-      Array.isArray(left) !== Array.isArray(right)) return false;
-  const fields = Object.entries(left);
-  return fields.length === Object.keys(right).length && fields.every(([key, value]) =>
-    Object.prototype.hasOwnProperty.call(right, key) && sameJsonFields(value, (right as Record<string, unknown>)[key]),
-  );
-}
-
-async function refreshRound(get: () => WorkbenchState): Promise<void> {
-  const sessionId = get().activeSessionId;
-  if (!sessionId) return;
-  await get().loadRound("latest");
-  if (get().activeSessionId !== sessionId) return;
-  const layers = Object.values(get().timeline.roundLayers);
-  const round =
-    [...layers].reverse().find((layer) => layer.round.outcome === "running")?.round ??
-    layers.at(-1)?.round;
-  if (!round) return;
-  const trunks = get().timeline.roundLayers[round.roundId]?.trunks ?? [];
-  const tail = trunks.at(-1);
-  if (!tail) return;
-  for (const summary of trunks) {
-    if (get().activeSessionId !== sessionId) return;
-    const loaded = get().timeline.roundTrunks[`${round.roundId}:${summary.index}`];
-    const isTail = summary.index === tail.index;
-    // Unopened history stays unread. The live tail, and any trunk already on
-    // screen whose summary moved, is replaced without first clearing it.
-    if (!isTail && !loaded) continue;
-    if (loaded && sameJsonFields(loaded.summary, summary)) continue;
-    await get().loadTrunk(round.roundId, summary.index);
-  }
-}
-
-/**
- * Asks the daemon for the round layer again, at most one round trip at a time.
- *
- * The timer alone was not enough. A daemon serves one request per connection at
- * a time, so under a fast agent each 250ms window started another two requests
- * on top of ones still unanswered, and the queue on the far side reached the
- * depth at which it drops the connection — the very moment the person most
- * wants to be watching. Only the fact that another refresh is owed is kept, not
- * how many: the layer is a current value, and one later read tells us all that
- * any number of skipped reads would have.
- */
-function scheduleRoundRefresh(get: () => WorkbenchState): void {
-  if (roundRefreshInFlight) {
-    roundRefreshAgain = true;
-    return;
-  }
-  if (roundRefreshTimer) clearTimeout(roundRefreshTimer);
-  roundRefreshTimer = setTimeout(() => {
-    roundRefreshTimer = null;
-    const refresh = refreshRound(get)
-      .catch(() => undefined)
-      .finally(() => {
-        roundRefreshInFlight = null;
-        if (!roundRefreshAgain) return;
-        roundRefreshAgain = false;
-        scheduleRoundRefresh(get);
-      });
-    roundRefreshInFlight = refresh;
-  }, 250);
+function applyRoundLayer(sessionId: string, set: Setter, layer: RoundLayer): void {
+  patchTimeline(sessionId, set, (timeline) => {
+    const existing = timeline.roundLayers[layer.round.roundId];
+    const trunks = existing
+      ? [
+          ...new Map(
+            [...existing.trunks, ...layer.trunks].map((trunk) => [trunk.index, trunk]),
+          ).values(),
+        ].sort((left, right) => left.index - right.index)
+      : layer.trunks;
+    const existingFirst = existing?.trunks[0]?.index;
+    const keptOlder =
+      existingFirst !== undefined && existingFirst < (layer.trunks[0]?.index ?? 0);
+    // The list reply carries summaries only. Clearing a body whose summary
+    // just moved unmounts the open batches until the follow-up read
+    // returns, so the card jumps every few seconds and again when a round
+    // settles. Keep the body; the refresh replaces it when the summary
+    // actually changed.
+    const expanded = layer.expandedTrunk;
+    const nextRoundTrunks = expanded
+      ? {
+          ...timeline.roundTrunks,
+          [`${layer.round.roundId}:${expanded.summary.index}`]: expanded,
+        }
+      : timeline.roundTrunks;
+    return {
+      rounds: [
+        ...timeline.rounds.filter((round) => round.roundId !== layer.round.roundId),
+        layer.round,
+      ],
+      roundLayers: {
+        ...timeline.roundLayers,
+        [layer.round.roundId]: {
+          ...layer,
+          trunks,
+          nextCursor: keptOlder ? existing?.nextCursor : layer.nextCursor,
+        },
+      },
+      roundTrunks: nextRoundTrunks,
+    };
+  });
 }
 
 function createMachineStore() {
@@ -931,9 +844,10 @@ return create<WorkbenchState>((set, get) => ({
     attachedListeners.push(observeCatalogSource(client, row => {
       if (get().client !== client || row.catalogRevision === undefined && row.state !== "denied") return;
       if (row.state === "denied") {
+        get().pauseSessionBody();
         set({sessions:[],workspaces:[],activitySessions:[],activityComplete:false,sessionsLoaded:false,
           activeSessionId:null,activeWorkspaceId:null,timeline:emptyTimeline(),sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
-          draft:null,sessionDrafts:[],forwardDraft:null,settings:null,agents:[],agentRequests:[]});
+          draft:null,sessionDrafts:[],previewReview:null,forwardDraft:null,settings:null,agents:[],agentRequests:[]});
         return;
       }
       set(state => {
@@ -1390,8 +1304,7 @@ return create<WorkbenchState>((set, get) => ({
       evicted = limited.evicted;
       return {
         activeSessionId: sessionId,
-        sessionDrafts: [],
-        previewReview: null,
+        ...(warm ? {} : { sessionDrafts: [], previewReview: null }),
         forwardDraft: recalledForward(forwardKey(state, sessionId)),
         draft: null,
         // The project follows the conversation. Every workspace's sessions are
@@ -1415,33 +1328,34 @@ return create<WorkbenchState>((set, get) => ({
       if (selectedSessionLoad === selection) selectedSessionLoad = null;
       return;
     }
-    refreshSessionDrafts(client, sessionId, get, set);
-    refreshPreviewReview(client, sessionId, get, set);
-    // Cached tabs retain their local text. Only the focused conversation keeps
-    // consuming body events; selecting it again restores a bounded snapshot.
-    if (warm) {
-      // Re-selecting the current tab keeps its existing live stream.
-      scheduleRoundRefresh(get);
-      return;
-    }
+    // Warm tabs retain their existing authorized state streams.
+    if (warm) return;
 
     const loaded = await client.subscribe(
       sessionId,
       {
+        onView: reply => {
+          if (!ownsSelection()) return;
+          switch (reply.type) {
+            case "sessionDrafts": {
+              const drafts = reply.data;
+              set(state => ({
+                sessionDrafts: drafts,
+                sessions: state.sessions.map(entry => entry.id === sessionId && entry.draftCount !== drafts.length
+                  ? { ...entry, draftCount: drafts.length }
+                  : entry),
+              }));
+              break;
+            }
+            case "previewAnnotations": set({ previewReview: reply.data }); break;
+            case "roundLayer": applyRoundLayer(sessionId, set, reply.data); break;
+          }
+        },
+        onViewError: problem => { if (ownsSelection()) reportError(set, problem); },
         onEvent: (event) => {
         if (!ownsSelection()) return;
         if (event.event.type === "titleChanged") {
           applyTitle(sessionId, event.event.title, set);
-        }
-        if (event.event.type === "draftsChanged") {
-          const count = event.event.count;
-          set((state) => ({ sessions: state.sessions.map((entry) => entry.id === sessionId ? { ...entry, draftCount: count } : entry) }));
-          if (get().activeSessionId === sessionId) {
-            refreshSessionDrafts(client, sessionId, get, set);
-          }
-        }
-        if (event.event.type === "previewAnnotationsChanged" && get().activeSessionId === sessionId) {
-          refreshPreviewReview(client, sessionId, get, set);
         }
         applySessionStatus(sessionId, event.event, set);
         if (endsATurn(event.event.type) && get().agents.some((agent) => !canStartAgent(agent))) {
@@ -1461,12 +1375,6 @@ return create<WorkbenchState>((set, get) => ({
             ...(state.activeSessionId === sessionId ? { timeline } : {}),
           };
         });
-          // The round layer is not derivable from the event stream: only the
-          // daemon knows how work was grouped into trunks. Refresh it for the
-          // session on screen, which is the only one rendering rounds.
-          if (get().activeSessionId === sessionId && changesTheRoundLayer(event)) {
-            scheduleRoundRefresh(get);
-          }
         },
         onResync: (resnapshot, events, reset) => {
         if (!ownsSelection()) return;
@@ -1577,46 +1485,7 @@ return create<WorkbenchState>((set, get) => ({
       });
       if (reply?.type !== "roundLayer") return;
       const layer = reply.data;
-      patchTimeline(sessionId, set, (timeline) => {
-        const existing = timeline.roundLayers[layer.round.roundId];
-        const trunks = existing
-          ? [
-              ...new Map(
-                [...existing.trunks, ...layer.trunks].map((trunk) => [trunk.index, trunk]),
-              ).values(),
-            ].sort((left, right) => left.index - right.index)
-          : layer.trunks;
-        const existingFirst = existing?.trunks[0]?.index;
-        const keptOlder =
-          existingFirst !== undefined && existingFirst < (layer.trunks[0]?.index ?? 0);
-        // The list reply carries summaries only. Clearing a body whose summary
-        // just moved unmounts the open batches until the follow-up read
-        // returns, so the card jumps every few seconds and again when a round
-        // settles. Keep the body; the refresh replaces it when the summary
-        // actually changed.
-        const expanded = layer.expandedTrunk;
-        const nextRoundTrunks = expanded
-          ? {
-              ...timeline.roundTrunks,
-              [`${layer.round.roundId}:${expanded.summary.index}`]: expanded,
-            }
-          : timeline.roundTrunks;
-        return {
-          rounds: [
-            ...timeline.rounds.filter((round) => round.roundId !== layer.round.roundId),
-            layer.round,
-          ],
-          roundLayers: {
-            ...timeline.roundLayers,
-            [layer.round.roundId]: {
-              ...layer,
-              trunks,
-              nextCursor: keptOlder ? existing?.nextCursor : layer.nextCursor,
-            },
-          },
-          roundTrunks: nextRoundTrunks,
-        };
-      });
+      applyRoundLayer(sessionId, set, layer);
     });
   },
 
@@ -2064,7 +1933,7 @@ return create<WorkbenchState>((set, get) => ({
       const currentReply = await client.call({ type: "session.drafts", payload: { sessionId } });
       if (currentReply?.type !== "sessionDrafts") throw new Error("读取会话草稿失败");
       if (currentReply.data.length >= 5) throw new Error("每个会话最多保存 5 条草稿");
-      const next: SessionDraft[] = [...normalizeSessionDrafts(currentReply.data), {
+      const next: SessionDraft[] = [...currentReply.data, {
         id: `draft-${crypto.randomUUID()}`,
         text: draft.capsule,
         attachments: draft.attachments ?? [],
@@ -2077,7 +1946,7 @@ return create<WorkbenchState>((set, get) => ({
       }];
       const reply = await client.call({ type: "session.drafts.replace", payload: { sessionId, drafts: next } });
       if (reply?.type !== "sessionDrafts") throw new Error("保存转发草稿失败");
-      const savedDrafts = normalizeSessionDrafts(reply.data);
+      const savedDrafts = reply.data;
       set((state) => ({
         forwardDraft: null,
         ...(state.activeSessionId === sessionId ? { sessionDrafts: savedDrafts } : {}),
@@ -2087,7 +1956,7 @@ return create<WorkbenchState>((set, get) => ({
       const sourceName = (item: SessionDraft) =>
         item.forward ? [item.forward.sourceTitle || item.forward.sourceSessionId] : [];
       const previousTitle = forwardedFromNames(
-        normalizeSessionDrafts(currentReply.data).flatMap(sourceName),
+        currentReply.data.flatMap(sourceName),
       );
       const nextTitle = forwardedFromNames(savedDrafts.flatMap(sourceName));
       const currentTitle = get().sessions.find((entry) => entry.id === sessionId)?.title?.trim() || null;
@@ -2139,7 +2008,7 @@ return create<WorkbenchState>((set, get) => ({
     try {
       const reply = await require_(get().client).call({ type: "session.drafts.replace", payload: { sessionId, drafts } });
       if (reply?.type !== "sessionDrafts") throw new Error("保存会话草稿失败");
-      const savedDrafts = normalizeSessionDrafts(reply.data);
+      const savedDrafts = reply.data;
       set((state) => ({
         sessionDrafts: savedDrafts,
         sessions: state.sessions.map((entry) => entry.id === sessionId ? { ...entry, draftCount: savedDrafts.length } : entry),

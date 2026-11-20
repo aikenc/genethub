@@ -6,13 +6,13 @@ declare global { interface Window { sessionLifecycleEvidence: LifecycleEvent[] }
 defineSpecialty({
   id: "specialty.page-experience.session-consumer-lifecycle",
   title: "Real page navigation and browser visibility release body consumption without stopping tasks",
-  oracle: "Settings and drafts release body consumption, rapid A/B/A selection recovers one consumer, a real hidden browser tab stops starting catalog polls, background tasks complete once, and returning displays their output and new live events",
-  catches: ["a settings page retains the old transcript stream", "hidden page keeps polling", "late admission leaks a hidden subscription", "returning to a cached tab leaves a dead stream", "pause accidentally interrupts the source task"],
+  oracle: "Settings and drafts release body consumption, rapid A/B/A selection recovers one consumer, a real hidden browser tab stops starting catalog polls, background tasks complete once, returning displays their output and new live events, and a remote draft change arrives through the active object view",
+  catches: ["a settings page retains the old transcript stream", "hidden page keeps polling", "late admission leaks a hidden subscription", "returning to a cached tab leaves a dead stream", "pause accidentally interrupts the source task", "external draft edits need a new foreground query"],
   tags: ["page-experience", "session-lifecycle"], runner: "playwright", llm: { default: "none" },
   expectedDurationMs: 60000, timeoutMs: 180000,
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 1, browser: 1, pool: "browser" },
   surfaces: ["workbench-ui", "daemon", "agent-sdk", "browser-lifecycle"],
-  productInterfaces: ["@genehub/workbench", "session.create", "subscribe", "unsubscribe", "session.list"],
+  productInterfaces: ["@genehub/workbench", "session.create", "subscribe", "unsubscribe", "session.list", "session.drafts.replace", "sync"],
   requirements: [{ kind: "environment", env: "DISPLAY", format: "text" }],
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"], retention: true,
 }, async t => {
@@ -52,6 +52,23 @@ defineSpecialty({
     });
     await page.getByRole("heading", { name: "生命周期 A", exact: true }).waitFor();
     await t.tools.waitUntil(async () => await consumers() === 1, 15000);
+
+    const replaceDraft = async (text: string | null) => {
+      const result = await opened.client.call({ type: "session.drafts.replace", payload: {
+        sessionId: ids[0]!, drafts: text ? [{ id: "other-device-draft", text, attachments: [] }] : [],
+      } });
+      t.assertions.assert(result?.type === "sessionDrafts", "second connection could not write the durable draft");
+    };
+    const draftButton = (text: string) => page.getByRole("checkbox", { name: `选择草稿 ${text}`, exact: true });
+    await replaceDraft("远程写入草稿");
+    await draftButton("远程写入草稿").waitFor();
+    await replaceDraft("远程改写草稿");
+    await draftButton("远程改写草稿").waitFor();
+    await draftButton("远程写入草稿").waitFor({ state: "detached" });
+    await replaceDraft(null);
+    await draftButton("远程改写草稿").waitFor({ state: "detached" });
+    const draftQueries = await page.evaluate(() => window.sessionLifecycleEvidence.filter(e => e.operation === "session.drafts" && e.phase === "start").length);
+    t.assertions.assert(draftQueries === 0, "the browser queried a separate draft snapshot after opening the live scope");
 
     t.note(JSON.stringify({ phase: "rapid-selection", consumers: await consumers() }));
     const nav = page.getByRole("navigation", { name: "工作台导航" });
@@ -109,7 +126,7 @@ defineSpecialty({
       "hidden/foreground tasks did not retain two exact final bodies");
     const journal = readControlledAgentJournal(agent);
     t.assertions.assert(journal.filter(e => e.event === "prompt").length === 2 && journal.filter(e => e.event === "answered").length === 2, "visibility changes repeated or stopped source tasks");
-    t.note(JSON.stringify({ settingsConsumers: 0, draftConsumers: 0, rapidSelectionConsumers: 1, hiddenConsumers: 0, hiddenPolls, hiddenMs, restoredConsumers: await consumers(), sourceTasks: 2, exactReplies: 2,
+    t.note(JSON.stringify({ settingsConsumers: 0, draftConsumers: 0, rapidSelectionConsumers: 1, hiddenConsumers: 0, hiddenPolls, hiddenMs, restoredConsumers: await consumers(), sourceTasks: 2, exactReplies: 2, draftQueries,
       visibility: await page.evaluate(() => window.sessionLifecycleEvidence.filter(e => e.visibility).map(e => e.visibility)) }));
     await other.close();
   } finally { await browser?.close(); await link?.stop(); opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }

@@ -7,7 +7,7 @@
 dev-3 使用数据面 v4 和业务协议 v7。已认证的 peer link 复用有界 logical streams。
 
 - `DATA_PLANE_VERSION = 4` 定义 carrier、握手和 frame。双方的 `PeerHello.version` 与 record 必须匹配。
-- `WEB_PROTOCOL_VERSION = 7` 定义业务交换。E2EE 建立后，工作台通过独立的 `protocol.identity` 读取 `{ webProtocol }`。邀请和 claim 走各自的准入流。
+- `WEB_PROTOCOL_VERSION = 8` 定义业务交换。E2EE 建立后，工作台通过独立的 `protocol.identity` 读取 `{ webProtocol }`。邀请和 claim 走各自的准入流。
 - 业务协议严格匹配。目录、机器状态、文件树和 Git 状态走 `sync`。动作、身份读数和显式命令走 `call`。`protocol.identity` 仍负责协商业务版本。
 
 ```text

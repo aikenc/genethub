@@ -289,6 +289,9 @@ interface Subscription extends Recovery {
   seq: number;
   onEvent(event: SequencedEvent): void;
   onResync(snapshot: unknown, replayed: SequencedEvent[], reset: boolean): void;
+  onView?(reply: Reply): void;
+  onViewError?(problem: string): void;
+  stopViews?: () => void;
   expandLastRound: boolean;
   recentRounds?: number;
 }
@@ -581,7 +584,8 @@ export class Client {
       stream = active;
       let initial = true;
       const consume = async () => {
-        for await (const { batch } of this.readSync(active, body)) {
+        const maximum = isSessionRead(scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
+        for await (const { batch } of this.readSync(active, body, maximum)) {
           if (stream !== active) return;
           if (!batch.complete) throw new DataPlaneError("unexpected partial state view");
           if (initial && !batch.reset && (known === null || batch.version !== known || batch.ops.length)) {
@@ -663,6 +667,7 @@ export class Client {
       this.catalog = null;
     }
     for (const subscription of this.subscriptions.values()) {
+      subscription.stopViews?.();
       if (subscription.retry !== null) clearTimeout(subscription.retry);
       subscription.retry = null;
     }
@@ -1136,7 +1141,7 @@ export class Client {
 
   async subscribe(
     sessionId: string,
-    handlers: Pick<Subscription, "onEvent" | "onResync">,
+    handlers: Pick<Subscription, "onEvent" | "onResync" | "onView" | "onViewError">,
     options: { expandLastRound?: boolean; recentRounds?: number } = {},
   ): Promise<{ snapshot: unknown; replayed: SequencedEvent[]; reset: boolean }> {
     const body = this.bulkSubscriptions.has(sessionId) && this.bulkClient
@@ -1163,6 +1168,7 @@ export class Client {
     };
     const previous = this.subscriptions.get(sessionId);
     if (previous?.retry != null) clearTimeout(previous.retry);
+    previous?.stopViews?.();
     this.subscriptions.set(sessionId, subscription);
     const connection = this.connectionEpoch;
     const reply = await this.call({
@@ -1180,6 +1186,18 @@ export class Client {
     subscription.initializing = false;
     // Let the caller install the initial snapshot before delivering a repair.
     if (subscription.needsResync) this.retrySubscription(sessionId, subscription, 0);
+    if (handlers.onView) {
+      const onError = (problem: string) => handlers.onViewError?.(problem);
+      const sources = [
+        ["session.drafts", { sessionId }],
+        ["session.previewAnnotations.get", { sessionId }],
+        ["round.trunk.list", { sessionId, roundId: "latest", cursor: null, limit: 20 }],
+      ] as const;
+      const stop = sources.map(([scope, query]) => this.followSync(
+        scope, objects => handlers.onView?.(readViewReply(scope, objects)), { query, onError },
+      ));
+      subscription.stopViews = () => { for (const release of stop) release(); };
+    }
     return { snapshot: reply.data.snapshot, replayed: reply.data.replayed, reset: reply.data.reset };
   }
 
@@ -1191,6 +1209,7 @@ export class Client {
     const subscription = this.subscriptions.get(sessionId);
     if (!subscription) return;
     if (subscription?.retry != null) clearTimeout(subscription.retry);
+    subscription.stopViews?.();
     this.subscriptions.delete(sessionId);
     await this.call({ type: "unsubscribe", payload: { sessionId } });
   }

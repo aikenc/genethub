@@ -503,7 +503,7 @@ async fn handle_session_view(
     services: &PeerServices,
     request: SyncRead,
 ) -> Result<()> {
-    if request.watch || request.known_items.is_some() {
+    if request.known_items.is_some() {
         return send_error(stream, 400, ErrorCode::BadRequest, "invalid session read scope").await;
     }
     let query = match serde_json::from_value::<genehub_proto::Request>(json!({
@@ -514,6 +514,9 @@ async fn handle_session_view(
     };
     let state = &services.state;
     let principal = Principal::of(state, &services.access);
+    if request.watch {
+        return follow_session_view(stream, services, &principal, request, query).await;
+    }
     let handled = crate::router::handle(state, services.access.transport, &principal, query).await;
     let reply = match handled.reply {
         Ok(reply) => reply,
@@ -530,6 +533,67 @@ async fn handle_session_view(
     respond(stream).await?;
     write_message_body(stream, &body).await?;
     stream.finish().await
+}
+
+async fn follow_session_view(
+    stream: &mut ServerStream,
+    services: &PeerServices,
+    caller: &Principal,
+    request: SyncRead,
+    query: genehub_proto::Request,
+) -> Result<()> {
+    use crate::session::manager::ObservedSessionView;
+    use genehub_proto::{Reply, Request};
+    let (session_id, view) = match &query {
+        Request::SessionDrafts { session_id } => (session_id, ObservedSessionView::Drafts),
+        Request::SessionPreviewAnnotationsGet { session_id } => {
+            (session_id, ObservedSessionView::Annotations)
+        }
+        Request::RoundTrunkList {
+            session_id,
+            round_id,
+            cursor: None,
+            limit: Some(20),
+        } if round_id == "latest" => (session_id, ObservedSessionView::LatestRound),
+        _ => {
+            return send_error(
+                stream,
+                400,
+                ErrorCode::BadRequest,
+                "view cannot be observed",
+            )
+            .await
+        }
+    };
+    if !caller.permits(&query) || !may_publish(services) {
+        return send_error(
+            stream,
+            403,
+            ErrorCode::Forbidden,
+            "sync authorization revoked",
+        )
+        .await;
+    }
+    let sessions = &services.state.sessions;
+    let source = match sessions.observe_view(session_id, view).await {
+        Ok(source) => source,
+        Err(error) => return send_error(stream, 404, ErrorCode::NotFound, error.to_string()).await,
+    };
+    handle_projection(stream, services, &source, request, || async {
+        let reply = match view {
+            ObservedSessionView::Drafts => Reply::SessionDrafts(sessions.drafts(session_id).await?),
+            ObservedSessionView::Annotations => {
+                Reply::PreviewAnnotations(sessions.preview_annotations(session_id).await?)
+            }
+            ObservedSessionView::LatestRound => sessions
+                .observed_latest_round(session_id)
+                .await?
+                .map(Reply::RoundLayer)
+                .unwrap_or(Reply::Ack),
+        };
+        Ok(genehub_proto::session_views::session_view_reply(reply)?)
+    })
+    .await
 }
 
 async fn handle_workspace_view(
@@ -663,19 +727,34 @@ where
         )
         .await;
     }
+    let maximum = if genehub_proto::session_views::is_session_view(&request.scope) {
+        genehub_proto::MAX_SYNC_READ_BYTES
+    } else {
+        genehub_proto::MAX_SYNC_MESSAGE_BYTES
+    };
     respond(stream).await?;
-    write_batch(stream, &current.batch(None, request.known.as_deref())).await?;
+    write_bounded_batch(
+        stream,
+        &current.batch(None, request.known.as_deref()),
+        maximum,
+    )
+    .await?;
     // The data-plane runtime aborts this handler on reset or peer teardown.
     while request.watch && changes.changed().await.is_ok() {
         if !may_publish(services) {
             break;
+        }
+        if request.scope == "round.trunk.list" {
+            // Bound recompute while the visible trunk receives a burst of tool items.
+            tokio::time::sleep(std::time::Duration::from_millis(125)).await;
+            changes.borrow_and_update();
         }
         let next = source.snapshot(read()).await?;
         if !may_publish(services) {
             break;
         }
         if next.version != current.version {
-            write_batch(stream, &next.batch(Some(&current), None)).await?;
+            write_bounded_batch(stream, &next.batch(Some(&current), None), maximum).await?;
             current = next;
         }
     }
@@ -683,11 +762,16 @@ where
 }
 
 async fn write_batch(stream: &mut ServerStream, batch: &SyncBatch) -> Result<()> {
+    write_bounded_batch(stream, batch, genehub_proto::MAX_SYNC_MESSAGE_BYTES).await
+}
+
+async fn write_bounded_batch(
+    stream: &mut ServerStream,
+    batch: &SyncBatch,
+    maximum: usize,
+) -> Result<()> {
     let body = serde_json::to_vec(batch)?;
-    anyhow::ensure!(
-        body.len() <= genehub_proto::MAX_SYNC_MESSAGE_BYTES,
-        "sync scope exceeds message budget"
-    );
+    anyhow::ensure!(body.len() <= maximum, "sync scope exceeds message budget");
     write_message_body(stream, &body).await
 }
 

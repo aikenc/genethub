@@ -28,9 +28,16 @@ pub fn session_view_reply(reply: Reply) -> serde_json::Result<BTreeMap<String, V
         Reply::SessionNarrative(_) => &[("items", "id")],
         Reply::SessionRounds(_) => &[("rounds", "roundId")],
         Reply::RoundLayer(_) => &[("trunks", "index")],
+        Reply::SessionDrafts(_) => &[("drafts", "id")],
+        Reply::PreviewAnnotations(_) => &[("annotations", "id")],
         _ => &[],
     };
+    let drafts = matches!(reply, Reply::SessionDrafts(_));
     let mut result = serde_json::to_value(reply)?;
+    if drafts {
+        let values = result["data"].take();
+        result["data"] = json!({ "drafts": values });
+    }
     let mut rows = BTreeMap::new();
     let mut layout = serde_json::Map::new();
     for (field, identity) in collections {
@@ -79,6 +86,9 @@ pub fn decode_session_view(
                 .collect::<Result<Vec<_>, _>>()?;
             data.insert(field, Value::Array(values));
         }
+    }
+    if reply["type"] == "sessionDrafts" {
+        reply["data"] = reply["data"]["drafts"].take();
     }
     serde_json::from_value(reply)
 }
