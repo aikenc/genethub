@@ -276,6 +276,20 @@ P2 之后的数据都和这份基线比较。
   - 新增组件的非测试行数。
 - **用途：** CI 门禁（只对清单内的族）、观察 Skill 的 SW3、SW4、SW5，以及发布记录。一份口径三处使用。
 
+### 8.1 已接线的检查
+
+- **CI 静态检查。** 在路径分类前执行 `node scripts/ci-sync-contract.mjs`。旧 `rpc/events` 入口、`ServerFrame`、旧 PTY 和目录方法、绕过 `sync` 的迁移读操作，以及退役能力开关回流均直接失败。输出实际声明的方法数和显式能力名，便于比较复杂度；新增业务能力仍走原有评审。脚本的负例主动恢复旧声明，确认检查会失败。
+- **行为专项。** testctl 的 `sync-kernel-gate` 标签收录现有真实用例。覆盖双浏览器重连、15 来源/两万会话、前台优先、单项变更唤醒下行小于同来源冷读取、隐藏页释放、稳态不重复建链、目录预览批量读取、450 项目/2,500 会话静默 CPU、10 来源/200 会话和团队原回执。仍按各用例的断言判定。无图形会话的 Linux 槽位可用 `xvfb-run -a` 包裹执行命令。从 Space 执行：
+
+  ```bash
+  export GENEHUB_PYTHON="$(command -v python3)"
+  bash .agents/skills/genethub-dev-development/scripts/devctl.sh test-plan dev-feedback --tags sync-kernel-gate --reason sync-kernel-regression --cpu 12 --memory-mb 18432 --environments 16
+  bash .agents/skills/genethub-dev-development/scripts/devctl.sh test dev-feedback --tags sync-kernel-gate --reason sync-kernel-regression --cpu 12 --memory-mb 18432 --environments 16
+  ```
+
+- **交付。** 同一构建身份的 `devctl.sh liveness` 和 `smoke` 均通过后，才有公开体验回执。真机的安装、重连和成对回退回执仍须按目标验收。测试通过不替代这些回执。
+- **仍需可执行的规格。** 目录字段差异、冷暖回连的分项 CPU/磁盘/线字节预算，以及真实团队的连续负载，要先固定度量范围和判定阈值。现有门禁只守住已验证的行为。R2 同机多实例若触发产品化，再要求相同逻辑身份下的饱和、故障接管和无重复执行实测。
+
 ## 9. 协议结构的目标形态（补充 v9）
 
 ### 9.1 现状（主干 `158d7351`）

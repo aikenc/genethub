@@ -67,6 +67,10 @@ jobs:
       # are cheap to keep honest and expensive to discover broken.
       - name: The classifier must pass its own contract tests
         run: node --test scripts/ci-classify.test.mjs scripts/ci-native-fingerprint.test.mjs scripts/ci-wit-digest.test.mjs scripts/product-version.test.mjs scripts/app-release-identity.test.mjs scripts/channel.test.mjs packages/workbench/build-stamp.test.mjs
+      - name: Retired sync protocol must stay retired
+        run: |
+          node --test scripts/ci-sync-contract.test.mjs
+          node scripts/ci-sync-contract.mjs
       - id: filter
         shell: bash
         run: |

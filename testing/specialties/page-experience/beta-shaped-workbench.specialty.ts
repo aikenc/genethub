@@ -153,7 +153,7 @@ defineSpecialty({
   title: "Two real Workbenches recover independent sources with the Beta B and D directory layouts",
   oracle: "Two browser profiles see both authoritative sources with their sampled workspace membership and active obligations. Unchanged warm recovery confirms known content, offline edits repair by key, and one unreachable source does not block use of the other.",
   catches: ["the Beta hierarchy collapses to one workspace", "active obligations outside history disappear", "cold and warm recovery send the same directory", "a slow source blocks the current conversation", "an offline edit requires a retained browser sequence"],
-  tags: ["page-experience", "beta-shape", "catalog-sync"], runner: "playwright", llm: { default: "none" },
+  tags: ["sync-kernel-gate", "page-experience", "beta-shape", "catalog-sync"], runner: "playwright", llm: { default: "none" },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   surfaces: ["workbench-ui", "daemon", "filesystem", "tcp", "browser-storage"],
   productInterfaces: ["workspace.open", "workspace.list", "session.page", "session.rename", "session.delete", "sync", "session-coordination.json"],
@@ -288,9 +288,9 @@ defineSpecialty({
 defineSpecialty({
   id: "specialty.page-experience.beta-shaped-directory-fleet",
   title: "The Workbench directory gives priority to a foreground session across 15 Beta-shaped sources",
-  oracle: "Fifteen authenticated Wasm guests expose more than 20,000 histories. A foreground body is usable while the directory fills progressively with four connections. Retired sources display cached state, and focusing a retired source confirms its changed history without touching another source with equal local keys.",
-  catches: ["all histories are fetched to build the directory", "foreground waits for an entire fleet", "retired data is marked current", "local session keys leak between sources"],
-  tags: ["beta-shape", "catalog-sync", "team-scale"], llm: { default: "none" },
+  oracle: "Fifteen authenticated Wasm guests expose more than 20,000 histories. A foreground body is usable while the directory fills progressively with four connections. Retired sources display cached state, and focusing a retired source sends less downstream traffic than its cold read and repairs the change without crossing sources with equal keys.",
+  catches: ["all histories are fetched to build the directory", "foreground waits for an entire fleet", "retired data is marked current", "sparse wake downloads the cold directory again", "local session keys leak between sources"],
+  tags: ["sync-kernel-gate", "beta-shape", "catalog-sync", "team-scale"], llm: { default: "none" },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   surfaces: ["workbench-client", "daemon", "filesystem", "tcp"],
   productInterfaces: ["@genehub/workbench/client MachineConnections", "@genehub/workbench/client MachineSummaryDirectory", "session.get", "session.rename", "sync"],
@@ -374,6 +374,7 @@ defineSpecialty({
         && retired && !retired.refreshing && !retired.activityComplete, "connection retirement lost focus or presented unchecked data as live");
       if (!retired) throw Error("missing retired D source");
       const source = sources.find(item => item.id === retired.target.id)!;
+      const coldSourceWire = source.link.stats().forwardedBytes;
       const duplicate = source.seeded[0]!;
       const changedTitle = "Focused source history repaired after eviction";
       const changed = await source.daemon.client.call({ type: "session.rename", payload: { sessionId: duplicate.id, title: changedTitle } });
@@ -393,7 +394,11 @@ defineSpecialty({
       "a local key from one source modified another source's history");
       t.assertions.assert(wake.ms < 4000 && wake.objects === 1 && peak <= 4,
         "wake exceeded its latency or changed-object budget");
+      const wakeSourceWire = source.link.stats().forwardedBytes;
+      t.assertions.assert(wakeSourceWire[1]! > 0 && wakeSourceWire[1]! < coldSourceWire[1]!,
+        `sparse wake downstream ${wakeSourceWire[1]} B did not beat the same source's cold ${coldSourceWire[1]} B`);
       t.note(JSON.stringify({ sources: sources.length, histories, rttMs: 200, bandwidthMbpsPerLink: 5, cold: initial, wake,
+        selectedSourceWireBytes: { cold: coldSourceWire, wake: wakeSourceWire },
         peakSockets: peak, sameLocalKeyIsolated: true }));
     } finally {
       foreground.release();

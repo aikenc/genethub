@@ -8,7 +8,7 @@ defineSpecialty({
   id:"specialty.team-summary.ten-machines-two-hundred-members",title:"The real summary directory reads 200 members through at most four shared control-only owners during full body traffic",
   oracle:"Ten actual native sources and 200 once-only SDK tasks retain exact member identities; three refreshes use the directory topic plus at most one visible history page per newly connected source, reuse ready-source directories without rotating live subscriptions after the first refresh, keep at most four sockets, label evicted sources as cached rather than current, never subscribe to bodies, and keep two history reads active at most",
   catches:["one owner or query per member", "summary view accidentally loads bodies", "fresh connections on every refresh exhaust admission", "successful sources hide missing members"],
-  tags:["team-summary","team-scale"],llm:{default:"none"},stages:["fleet","load","summary"],
+  tags:["sync-kernel-gate", "team-summary","team-scale"],llm:{default:"none"},stages:["fleet","load","summary"],
   resources:{environments:1,cpu:12,memoryMb:16384,io:2,browser:0,pool:"exclusive"},expectedDurationMs:180000,timeoutMs:360000,
   surfaces:["daemon","relay","agent-sdk","workbench-client","tcp"],productInterfaces:["@genehub/workbench/client MachineSummaryDirectory"],requiredArtifacts:["genet","genehub-host-local","genehub_guest.wasm"],retention:true,
 },async t=>{

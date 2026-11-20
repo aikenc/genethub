@@ -1,0 +1,52 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { checkSyncContract, readSyncContractSources } from "./ci-sync-contract.mjs";
+
+const fixture = {
+  requests: `pub enum Request {
+    #[serde(rename = "session.page", rename_all = "camelCase", skip_deserializing)]
+    SessionPage,
+    #[serde(rename = "session.get")]
+    SessionGet,
+    #[serde(rename = "subscribe", rename_all = "camelCase", skip_deserializing)]
+    Subscribe,
+}
+`,
+  sessionViews: 'pub fn is_session_view(name: &str) -> bool {\n    matches!(name, "session.get")\n}',
+  calls: 'if crate::session_views::is_session_view(&self.name) { return Err(invalid("use sync")); }',
+  endpoint: "async fn serve_stream() {\n    if stream.head.method == CALL_METHOD {}\n}",
+  streamMethods: "pub fn parse(method: &str) {\n    match method {}\n}",
+  router: 'features: Some(vec!["fabric.channels.v1"].into_iter().collect())',
+};
+
+function rejected(field, previous, next, finding) {
+  assert.ok(fixture[field].includes(previous), "mutation target is absent");
+  const input = { ...fixture, [field]: fixture[field].replace(previous, next) };
+  const report = checkSyncContract(input);
+  assert.equal(report.ok, false);
+  assert.ok(report.findings.some(item => item.includes(finding)), JSON.stringify(report.findings));
+}
+
+test("canonical sync routes satisfy the retirement contract", () => {
+  assert.deepEqual(checkSyncContract(fixture).findings, []);
+  const report = checkSyncContract(readSyncContractSources());
+  assert.deepEqual(report.findings, []);
+  assert.ok(report.inventory.namedRequests > 0);
+});
+
+test("old transports and frames cannot return", () => {
+  rejected("streamMethods", "match method {", 'match method { "events" => Some(StreamMethod::Live),', "retired exchange events");
+  rejected("endpoint", "if stream.head.method == CALL_METHOD", 'if stream.head.method == "rpc"', "retired exchange rpc");
+  rejected("requests", "pub enum Request {", "pub enum ServerFrame {}\npub enum Request {", "legacy ServerFrame");
+});
+
+test("state reads cannot come back through the action decoder", () => {
+  rejected("requests", '"session.page", rename_all = "camelCase", skip_deserializing', '"session.page", rename_all = "camelCase"', "state read session.page");
+  rejected("calls", "crate::session_views::is_session_view(&self.name)", "false", "state read session.get");
+  rejected("requests", '"subscribe", rename_all = "camelCase", skip_deserializing', '"subscribe", rename_all = "camelCase"', "retired wire operation subscribe");
+  rejected("requests", "pub enum Request {", 'pub enum Request {\n    #[serde(rename = "pty.open")]\n    PtyOpen,', "retired request pty.open");
+});
+
+test("renumbering a retired capability still fails", () => {
+  rejected("router", "features: Some(vec![", 'features: Some(vec!["catalog.sync.v2",', "retired capability catalog.sync.v2");
+});

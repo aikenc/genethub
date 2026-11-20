@@ -10,7 +10,7 @@ defineSpecialty({
   oracle: "Two real daemon directories communicate through a real relay: a lost successful receiver stdout recovers the same session, competing writer and changed identity are rejected, target model/media are validated before a writer lock, system notices preserve pause, an unreachable ledger entry cannot block another completion and executor lock release; a >8KiB task and restored 300-reference coordination snapshot reach the real remote runtime",
   catches: ["same role short name routes to another team", "two callers write one directory", "lost reply creates duplicate session", "caller model leaks remotely", "remote notice lifts Human pause", "one offline task aborts reconciliation", "a declared remote role is rerouted by --machine or silently runs locally", "an executor accepts a role not installed for it", "remote install needs hand-written paths or scripts", "JSON business content exceeds the small command head", "Timer success hides a failed remote projection"],
   stages: ["initial-result", "resumed-result", "paused-reservation", "resumed-release"],
-  tags: ["core", "expert", "team-remote"], llm: { default: "mock" },
+  tags: ["sync-kernel-gate", "core", "expert", "team-remote"], llm: { default: "mock" },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   requirements: [{ kind: "python", env: "GENEHUB_PYTHON", minVersion: [3, 7], modules: [] }],
   productInterfaces: ["tools/team.py", "genet-cli", "@genehub/workbench/client"],

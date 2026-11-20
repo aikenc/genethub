@@ -8,7 +8,7 @@ defineSpecialty({
   title: "Real page navigation and browser visibility release body consumption without stopping tasks",
   oracle: "Settings and drafts release body consumption, rapid A/B/A selection recovers one consumer, a real hidden browser tab releases the directory after its grace period, background tasks complete once, returning displays their output and new live events, and a remote draft change arrives through the active object view",
   catches: ["a settings page retains the old transcript stream", "hidden page keeps polling", "late admission leaks a hidden subscription", "returning to a cached tab leaves a dead stream", "pause accidentally interrupts the source task", "external draft edits need a new foreground query"],
-  tags: ["page-experience", "session-lifecycle"], runner: "playwright", llm: { default: "none" },
+  tags: ["sync-kernel-gate", "page-experience", "session-lifecycle"], runner: "playwright", llm: { default: "none" },
   expectedDurationMs: 60000, timeoutMs: 180000,
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 1, browser: 1, pool: "browser" },
   surfaces: ["workbench-ui", "daemon", "agent-sdk", "browser-lifecycle"],

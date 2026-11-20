@@ -13,7 +13,7 @@ defineSpecialty({
   title: "Hundreds of projects and thousands of sessions cost nothing while unchanged, and edits still appear",
   oracle: `With ${PROJECTS} registered projects, ${SESSIONS} on-disk sessions and a team with ${SLOW_TASKS + 1} tasks, the daemon process spends at most ${QUIET_CPU_SECONDS} CPU-second in a ${QUIET_MS / 1000}s quiet window and from then on logs no slow catalog or discovery pass; one team timer tick reads sessions with one incremental call per machine instead of one summary call per task, and still retires the finished task; session list --since returns nothing when quiet and exactly the renamed session after a rename; an external atomic replace and a new external session are visible to a scoped read at once and to an unscoped read within the 30s cold period`,
   catches: ["background passes re-read every unchanged file", "timer tick reads every project's hook directory", "team tick issues one session read per pending task", "incremental reads miss own writes", "cursor returns unchanged sessions", "external edits never reach an unscoped view", "scoped reads serve a stale index"],
-  tags: ["core", "scale", "fs-change-discovery"], llm: { default: "none" },
+  tags: ["sync-kernel-gate", "core", "scale", "fs-change-discovery"], llm: { default: "none" },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   productInterfaces: ["workspace.open", "session.create", "session.rename", "session list --since", "session.page", "tools/team.py hook", "meta.json on disk"],
   surfaces: ["daemon", "tools/team.py", "genet-cli", "filesystem"],

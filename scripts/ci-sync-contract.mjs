@@ -1,0 +1,104 @@
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const sources = {
+  requests: "packages/proto/src/rpc.rs",
+  sessionViews: "packages/proto/src/session_views.rs",
+  calls: "packages/proto/src/call.rs",
+  endpoint: "apps/daemon/src/dataplane/endpoint.rs",
+  streamMethods: "apps/daemon/src/authz.rs",
+  router: "apps/daemon/src/router.rs",
+};
+
+const syncReads = [
+  "workspace.list", "session.list", "session.page", "session.changes", "session.get",
+  "session.drafts", "session.previewAnnotations.get", "agentSpace.children", "agent.list",
+  "agent.requests", "provider.list", "settings.get", "device.list", "access.list",
+  "fileAccess.list", "hub.status", "process.list", "process.workspaceList",
+  "speech.capabilities", "session.components", "session.rounds", "session.context",
+  "git.status", "file.tree", "hub.machines",
+  "session.inspect", "session.narrative", "round.trunk.list", "round.trunk.get", "round.trunk.batchGet",
+];
+
+const removedRequests = [
+  "catalog.sync", "update.downloadState", "pty.open", "pty.write", "pty.resize", "pty.close",
+];
+
+const retiredFeatures = new Set([
+  "catalog.sync", "session.page", "session.active-page", "session.changes", "session.summary",
+  "session.previewAnnotations", "workspace.terminate", "process.services", "access.status",
+  "provider.configuration", "preview.feedback",
+]);
+
+function bodyOf(source, declaration) {
+  const start = source.indexOf(declaration);
+  const end = source.indexOf("\n}", start);
+  if (start < 0 || end < 0) throw Error(`mechanism inventory cannot find ${declaration}`);
+  return source.slice(start, end);
+}
+
+export function checkSyncContract(input) {
+  const findings = [];
+  const requests = new Map();
+  const requestBody = bodyOf(input.requests, "pub enum Request {");
+  for (const [, name, args] of requestBody.matchAll(/#\[serde\(\s*rename\s*=\s*"([^"]+)"([^\]]*)\)\]/g)) {
+    requests.set(name, args);
+  }
+  const sessionViews = bodyOf(input.sessionViews, "pub fn is_session_view(");
+  const callChecksViews = /if\s+crate::session_views::is_session_view\(&self\.name\)\s*\{\s*return Err\(/.test(input.calls);
+  for (const name of syncReads) {
+    const attrs = requests.get(name);
+    if (attrs !== undefined && !attrs.includes("skip_deserializing") &&
+        !(callChecksViews && sessionViews.includes(JSON.stringify(name)))) {
+      findings.push(`state read ${name} can be decoded on call; use sync`);
+    }
+  }
+  for (const name of ["subscribe", "unsubscribe"]) {
+    if (requests.has(name) && !requests.get(name).includes("skip_deserializing")) {
+      findings.push(`retired wire operation ${name} is still deserializable`);
+    }
+  }
+  for (const name of removedRequests) {
+    if (requests.has(name)) findings.push(`retired request ${name} was restored`);
+  }
+  if (/\benum\s+ServerFrame\b/.test(input.requests)) findings.push("legacy ServerFrame was restored");
+
+  for (const dispatch of [
+    bodyOf(input.streamMethods, "pub fn parse(method: &str)"),
+    bodyOf(input.endpoint, "async fn serve_stream("),
+  ]) {
+    for (const method of ["rpc", "events"]) {
+      if (dispatch.includes(JSON.stringify(method))) findings.push(`retired exchange ${method} was restored`);
+    }
+  }
+
+  const start = input.router.indexOf("features: Some(vec![");
+  const end = input.router.indexOf(".collect())", start);
+  if (start < 0 || end < 0) throw Error("mechanism inventory cannot find the connection feature advertisement");
+  const advertised = [];
+  for (const [, feature] of input.router.slice(start, end).matchAll(/"([^"]+)"/g)) {
+    advertised.push(feature);
+    if (retiredFeatures.has(feature.replace(/\.v\d+$/, ""))) {
+      findings.push(`retired capability ${feature} was restored`);
+    }
+  }
+
+  return {
+    ok: findings.length === 0,
+    findings,
+    inventory: { namedRequests: requests.size, advertisedLiteralFeatures: advertised, guardedReadOperations: syncReads.length },
+  };
+}
+
+export function readSyncContractSources() {
+  const root = new URL("../", import.meta.url);
+  return Object.fromEntries(Object.entries(sources).map(([key, path]) =>
+    [key, readFileSync(new URL(path, root), "utf8")],
+  ));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const report = checkSyncContract(readSyncContractSources());
+  console.log(JSON.stringify(report, null, 2));
+  if (!report.ok) process.exitCode = 1;
+}
