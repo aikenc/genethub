@@ -83,7 +83,7 @@ pub struct Daemon {
 
 impl Daemon {
     pub async fn start(paths: config::Paths) -> Result<Self> {
-        let (state, pty_rx) = AppState::build(paths).await?;
+        let state = AppState::build(paths).await?;
         state
             .diagnostics
             .record("daemon", "lifecycle", "started", None);
@@ -95,17 +95,15 @@ impl Daemon {
             .workspaces
             .scan_spaces(&state.paths.root.join("spaces"), true)
             .await;
-        let pty = transport::local::pty_fanout(pty_rx);
-        let _ = state.fanout.set(pty.clone());
-        let listener = transport::local::serve(state.clone(), pty.clone()).await?;
+        let listener = transport::local::serve(state.clone()).await?;
         state.publish_endpoint(listener.port)?;
 
-        let mut link = link::Link::new(state.paths.clone(), pty.clone());
+        let mut link = link::Link::new();
         link.attach(&state).await;
         let _ = state.link.set(link);
         state.hub_sync.invalidate();
 
-        let mut remote = remote::Remote::new(state.paths.clone(), pty);
+        let mut remote = remote::Remote::new();
         remote.attach(&state).await;
         let _ = state.remote.set(remote);
         state.devices.projection.invalidate();

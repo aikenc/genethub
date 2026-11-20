@@ -8,6 +8,7 @@ pub(crate) mod workspace_views;
 pub mod exec;
 pub mod file_read;
 mod live;
+mod pty;
 pub mod frame;
 pub mod handshake;
 pub mod preview;

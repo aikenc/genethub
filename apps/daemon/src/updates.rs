@@ -706,7 +706,6 @@ mod tests {
         crate::AppState::build(crate::config::Paths::new(root))
             .await
             .unwrap()
-            .0
     }
 
     fn manifest(version: &str) -> Manifest {

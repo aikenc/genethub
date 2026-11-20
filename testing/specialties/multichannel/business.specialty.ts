@@ -219,6 +219,42 @@ defineSpecialty(meta("pty-input-resize-isolation", "Two terminals keep distinct 
     }
   });
 });
+defineSpecialty(meta("pty-flood-observer-isolation", "A slow terminal observer has its own bounded output",
+  "A 16 MiB real PTY burst continues while one attachment is backpressured; an ordinary read and a second terminal remain usable"), async t => {
+  await withWorkspace(t, async o => {
+    const link = await startFaultLink(daemonEndpoint(o.daemon).url);
+    let observer: Client | undefined;
+    const ids: string[] = [];
+    try {
+      observer = await connect(t, o, link);
+      const open = async () => {
+        const reply = await o.client.call({ type: "pty.open", payload: {workspaceId: o.workspaceId, cols: 80, rows: 24} });
+        if (reply?.type !== "pty") throw new Error("terminal failed to open");
+        ids.push(reply.data.ptyId);
+        return reply.data.ptyId;
+      };
+      const busy = await open(), quiet = await open();
+      const attached = await observer.call({type: "pty.attach", payload: {ptyId: busy}});
+      t.assertions.assert(attached?.type === "pty" && attached.data.ptyId === busy, "slow client did not attach to the busy terminal");
+      link.blackholeAfterServerBytes(1024);
+      await o.client.call({type: "pty.write", payload: {ptyId: busy, data:
+        "yes 'terminal flooding' | head -c 16777216; printf done > pty-flood-done\n"}});
+      await t.tools.waitUntil(() => link.heldBytes().server > 0, 10_000);
+      const started = performance.now();
+      await o.client.call({type: "pty.write", payload: {ptyId: quiet, data: "printf ready > pty-quiet-ready\n"}});
+      const list = await o.client.call({type: "workspace.list"}, {timeoutMs: 4000});
+      t.assertions.assert(list?.type === "workspaces", "terminal traffic held the state scope");
+      await t.tools.waitUntil(() => existsSync(join(o.workspaceRoot, "pty-quiet-ready")), 4000);
+      t.note(JSON.stringify({unrelatedScopeAndTerminalMs: Math.round(performance.now()-started)}));
+      await t.tools.waitUntil(() => existsSync(join(o.workspaceRoot, "pty-flood-done")), 20_000);
+      t.assertions.assert(readFileSync(join(o.workspaceRoot, "pty-flood-done"), "utf8") === "done", "slow observation blocked the shell");
+    } finally {
+      observer?.close();
+      await link.stop();
+      for (const ptyId of ids) await o.client.call({type: "pty.close", payload: {ptyId}}).catch(() => {});
+    }
+  });
+});
 defineSpecialty(meta("file-write-under-loss", "An interrupted file request is not replayed and a business can explicitly save again",
   "Cut a1MiB write before its JSON is complete: the old call reports unknown, no file appears, then an explicit new save writes exact bytes"), async t => {
   await withWorkspace(t, async o => {

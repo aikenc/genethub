@@ -170,7 +170,9 @@ fn main() -> Result<(), ts_rs::ExportError> {
     TodoEntry::export_all_to(dir)?;
     TodoStatus::export_all_to(dir)?;
     TimelineItem::export_all_to(dir)?;
-    ServerFrame::export_all_to(dir)?;
+    PtyAttach::export_all_to(dir)?;
+    PtyInput::export_all_to(dir)?;
+    PtyFrame::export_all_to(dir)?;
     SyncRead::export_all_to(dir)?;
     SyncBatch::export_all_to(dir)?;
     ShellRunRequest::export_all_to(dir)?;

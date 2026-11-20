@@ -5,17 +5,17 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use genehub_proto::{
-    AgentSelectionPreferences, ProviderInfo, ServerFrame, Settings, SpeechCapabilities,
+    AgentSelectionPreferences, ProviderInfo, Settings, SpeechCapabilities,
     SpeechRuntimeStatus,
 };
-use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock};
 
 use crate::adapter::registry::Registry;
 use crate::adapter::ProviderMap;
 use crate::config::{Config, MachineState, Paths, ProviderConfig};
 use crate::devices::Devices;
 use crate::link::SharedLink;
-use crate::pty::{PtyMessage, Terminals};
+use crate::pty::Terminals;
 use crate::remote::SharedRemote;
 use crate::session::{SessionManager, Store, WorkspaceHomes};
 use crate::workspace::Workspaces;
@@ -67,7 +67,6 @@ pub struct AppState {
     /// Set from outside because it is created with the listener, after this
     /// state exists. Only terminal frames travel here: a burst of output may
     /// outrun a slow client without affecting its state subscriptions.
-    pub fanout: std::sync::OnceLock<broadcast::Sender<ServerFrame>>,
     /// What each provider answered when asked for its models. See `discover`.
     models: RwLock<std::collections::HashMap<String, Discovery>>,
     /// Raised when a local client asks the daemon to stop.
@@ -122,7 +121,7 @@ async fn config_lan(config: &Arc<RwLock<Config>>) -> bool {
 }
 
 impl AppState {
-    pub async fn build(paths: Paths) -> Result<(Shared, mpsc::Receiver<PtyMessage>)> {
+    pub async fn build(paths: Paths) -> Result<Shared> {
         paths.ensure()?;
         let mut config = Config::load(&paths.config_file())?;
         config.ensure_workspace_catalog_generation(&paths.config_file())?;
@@ -171,7 +170,7 @@ impl AppState {
         }
 
         let processes = sessions.processes();
-        let (terminals, pty_rx) = Terminals::new();
+        let terminals = Terminals::new();
         let updates_dir = paths.updates_dir();
 
         let state = Arc::new(AppState {
@@ -200,7 +199,6 @@ impl AppState {
             link: std::sync::OnceLock::new(),
             remote: std::sync::OnceLock::new(),
             updates: crate::updates::Downloader::new(updates_dir),
-            fanout: std::sync::OnceLock::new(),
             models: RwLock::new(std::collections::HashMap::new()),
             shutdown: Arc::new(tokio::sync::Notify::new()),
             reload: Arc::new(tokio::sync::Notify::new()),
@@ -217,7 +215,7 @@ impl AppState {
                 }
             })
         }));
-        Ok((state, pty_rx))
+        Ok(state)
     }
 
     pub(crate) async fn mutate_machine_state<T>(
@@ -937,7 +935,7 @@ mod machine_state_tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().to_path_buf());
         let state_path = paths.state_file();
-        let (state, _) = AppState::build(paths).await.unwrap();
+        let state = AppState::build(paths).await.unwrap();
         let enrollment = Enrollment {
             hub_url: "https://hub.example".into(),
             machine_id: "mch_test".into(),
@@ -971,7 +969,7 @@ mod machine_state_tests {
     #[tokio::test]
     async fn storing_a_provider_cannot_send_its_key_over_non_loopback_http() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _) = AppState::build(Paths::new(dir.path())).await.unwrap();
+        let state = AppState::build(Paths::new(dir.path())).await.unwrap();
 
         let result = state
             .set_provider(
@@ -1011,7 +1009,7 @@ mod machine_state_tests {
             },
         );
         config.save(&paths.config_file()).unwrap();
-        let (state, _) = AppState::build(paths).await.unwrap();
+        let state = AppState::build(paths).await.unwrap();
 
         let provider = state.providers().await.remove("private").unwrap();
         assert!(provider.base_url.is_none());
@@ -1044,7 +1042,7 @@ mod machine_state_tests {
             .unwrap(),
         )
         .unwrap();
-        let (state, _) = AppState::build(paths.clone()).await.unwrap();
+        let state = AppState::build(paths.clone()).await.unwrap();
 
         let providers = state.providers().await;
         let provider = &providers["gateway"];
@@ -1153,7 +1151,7 @@ mod machine_state_tests {
     #[tokio::test]
     async fn an_unusable_capability_is_refused_before_it_is_stored() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _) = AppState::build(Paths::new(dir.path())).await.unwrap();
+        let state = AppState::build(Paths::new(dir.path())).await.unwrap();
         let result = state
             .set_provider(
                 "anthropic",

@@ -413,6 +413,13 @@ export class DataEndpoint {
     return this.streams.size;
   }
 
+  hasOpenExchange(predicate: (head: ExchangeRequestHead) => boolean): boolean {
+    for (const stream of this.streams.values()) {
+      if (predicate(stream.requestHead)) return true;
+    }
+    return false;
+  }
+
   open(head: ExchangeRequestHead): DataStream {
     if (this.state_ !== "open") throw new DataPlaneError("data endpoint is closed");
     if (this.streams.size >= (this.options.maxActiveStreams ?? 256)) {

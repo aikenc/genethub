@@ -70,7 +70,7 @@ impl Principal {
         match self {
             Self::PreviewShare { .. } => matches!(
                 method,
-                StreamMethod::Events | StreamMethod::ProtocolIdentity | StreamMethod::AssetPreview
+                StreamMethod::ProtocolIdentity | StreamMethod::AssetPreview
             ),
             Self::Pairing => method == StreamMethod::ProtocolIdentity,
             Self::RevokedDevice { .. } | Self::Unauthenticated => false,
@@ -109,8 +109,8 @@ impl Principal {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamMethod {
-    /// Terminal frames for this peer.
-    Events,
+    /// Independent terminal input and output.
+    Pty,
     /// A session checkpoint and its subsequent events.
     Live,
     /// Source-owned state snapshots and object changes.
@@ -134,7 +134,7 @@ pub enum StreamMethod {
 impl StreamMethod {
     pub fn parse(method: &str) -> Option<StreamMethod> {
         match method {
-            "events" => Some(StreamMethod::Events),
+            genehub_proto::PTY_METHOD => Some(StreamMethod::Pty),
             genehub_proto::LIVE_METHOD => Some(StreamMethod::Live),
             genehub_proto::SYNC_METHOD => Some(StreamMethod::Sync),
             genehub_proto::PROTOCOL_IDENTITY_METHOD => Some(StreamMethod::ProtocolIdentity),

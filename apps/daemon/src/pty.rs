@@ -1,5 +1,17 @@
 //! Terminal sessions.
 
+use tokio::sync::broadcast;
+
+const PTY_OUTPUT_QUEUE: usize = 128;
+
+#[derive(Clone, Debug)]
+pub enum PtyMessage {
+    Output(String),
+    Closed(Option<i32>),
+}
+
+pub type PtyReceiver = broadcast::Receiver<PtyMessage>;
+
 #[cfg(not(target_family = "wasm"))]
 #[path = "pty_host.rs"]
 mod host;
@@ -40,11 +52,10 @@ mod guest {
     use std::path::Path;
     use std::sync::Arc;
 
+    use super::{broadcast, PtyMessage, PtyReceiver, PTY_OUTPUT_QUEUE};
     use anyhow::{anyhow, Result};
     use genet_wasi::pty::Session;
-    use tokio::sync::{mpsc, Mutex};
-
-    const PTY_EVENT_QUEUE: usize = 1024;
+    use tokio::sync::Mutex;
     const MAX_TERMINALS: usize = 32;
     const MAX_DIMENSION: u16 = 1000;
     const MAX_INPUT_BYTES: usize = 1024 * 1024;
@@ -54,35 +65,28 @@ mod guest {
     /// terminals are not a busy loop.
     const POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
-    pub enum PtyMessage {
-        Output {
-            pty_id: String,
-            data: String,
-        },
-        Closed {
-            pty_id: String,
-            exit_code: Option<i32>,
-        },
+    struct Terminal {
+        session: Session,
+        output: broadcast::Sender<PtyMessage>,
     }
 
     pub struct Terminals {
-        sessions: Mutex<HashMap<String, Arc<Session>>>,
-        outbound: mpsc::Sender<PtyMessage>,
+        sessions: Mutex<HashMap<String, Arc<Terminal>>>,
     }
 
     impl Terminals {
-        pub fn new() -> (Arc<Self>, mpsc::Receiver<PtyMessage>) {
-            let (outbound, inbound) = mpsc::channel(PTY_EVENT_QUEUE);
-            (
-                Arc::new(Terminals {
-                    sessions: Mutex::new(HashMap::new()),
-                    outbound,
-                }),
-                inbound,
-            )
+        pub fn new() -> Arc<Self> {
+            Arc::new(Terminals {
+                sessions: Mutex::new(HashMap::new()),
+            })
         }
 
-        pub async fn open(&self, cwd: &Path, cols: u16, rows: u16) -> Result<String> {
+        pub async fn open(
+            self: &Arc<Self>,
+            cwd: &Path,
+            cols: u16,
+            rows: u16,
+        ) -> Result<(String, PtyReceiver)> {
             validate_dimensions(cols, rows)?;
             let mut sessions = self.sessions.lock().await;
             if sessions.len() >= MAX_TERMINALS {
@@ -90,7 +94,7 @@ mod guest {
             }
 
             let argv = vec![default_shell()];
-            let session = Arc::new(Session::open(
+            let session = Session::open(
                 &argv,
                 &cwd.to_string_lossy(),
                 // Without this many tools emit escape sequences xterm.js
@@ -98,66 +102,65 @@ mod guest {
                 &[("TERM".to_owned(), "xterm-256color".to_owned())],
                 cols,
                 rows,
-            )?);
-
+            )?;
             let id = format!("pty_{}", uuid::Uuid::new_v4().simple());
-            sessions.insert(id.clone(), session.clone());
+            let (output, receiver) = broadcast::channel(PTY_OUTPUT_QUEUE);
+            let terminal = Arc::new(Terminal {
+                session,
+                output: output.clone(),
+            });
+            sessions.insert(id.clone(), terminal.clone());
             drop(sessions);
 
-            let outbound = self.outbound.clone();
             let reader_id = id.clone();
+            let owner = Arc::downgrade(self);
             // Weak on purpose: closing a terminal is removing it from the map,
             // and that only hangs the session up if nothing else is still
             // holding it. A reader with a strong claim would keep the master
             // open and the shell would never see the hangup.
-            let reader = Arc::downgrade(&session);
-            drop(session);
+            let reader = Arc::downgrade(&terminal);
+            drop(terminal);
             tokio::spawn(async move {
+                let mut budget = crate::blocking::WorkBudget::new();
                 let exit_code = loop {
-                    let Some(session) = reader.upgrade() else {
+                    budget.checkpoint().await;
+                    let Some(terminal) = reader.upgrade() else {
                         return;
                     };
-                    match session.read(CHUNK) {
-                        Err(_) | Ok(None) => break session.exit_code(),
+                    match terminal.session.read(CHUNK) {
+                        Err(_) | Ok(None) => break terminal.session.exit_code(),
                         Ok(Some(chunk)) if chunk.is_empty() => {
-                            drop(session);
+                            drop(terminal);
                             tokio::time::sleep(POLL).await;
                         }
                         Ok(Some(chunk)) => {
                             let data = String::from_utf8_lossy(&chunk).into_owned();
-                            drop(session);
-                            // The fixed queue is the memory bound, and sending
-                            // is what applies it: dropping bytes would leave
-                            // the display corrupted with no way to recover.
-                            let message = PtyMessage::Output {
-                                pty_id: reader_id.clone(),
-                                data,
-                            };
-                            if outbound.send(message).await.is_err() {
-                                return;
-                            }
+                            drop(terminal);
+                            let _ = output.send(PtyMessage::Output(data));
                         }
                     }
                 };
-                let _ = outbound
-                    .send(PtyMessage::Closed {
-                        pty_id: reader_id,
-                        exit_code,
-                    })
-                    .await;
+                if let Some(owner) = owner.upgrade() {
+                    owner.sessions.lock().await.remove(&reader_id);
+                }
+                let _ = output.send(PtyMessage::Closed(exit_code));
             });
 
-            Ok(id)
+            Ok((id, receiver))
+        }
+
+        pub async fn observe(&self, pty_id: &str) -> Result<PtyReceiver> {
+            Ok(self.get(pty_id).await?.output.subscribe())
         }
 
         pub async fn write(&self, pty_id: &str, data: &str) -> Result<()> {
             if data.len() > MAX_INPUT_BYTES {
                 return Err(anyhow!("terminal input is too large"));
             }
-            let session = self.get(pty_id).await?;
+            let terminal = self.get(pty_id).await?;
             let mut rest = data.as_bytes();
             while !rest.is_empty() {
-                let written = session.write(rest)?;
+                let written = terminal.session.write(rest)?;
                 if written == 0 {
                     tokio::time::sleep(POLL).await;
                     continue;
@@ -169,27 +172,31 @@ mod guest {
 
         pub async fn resize(&self, pty_id: &str, cols: u16, rows: u16) -> Result<()> {
             validate_dimensions(cols, rows)?;
-            self.get(pty_id).await?.resize(cols, rows)?;
+            self.get(pty_id).await?.session.resize(cols, rows)?;
             Ok(())
         }
 
         /// Hangs the terminal up by letting go of it, and no harder than that.
         /// A command stops with everything it started; a terminal does not.
         pub async fn close(&self, pty_id: &str) -> Result<()> {
-            self.sessions.lock().await.remove(pty_id);
+            if let Some(terminal) = self.sessions.lock().await.remove(pty_id) {
+                let _ = terminal.output.send(PtyMessage::Closed(None));
+            }
             Ok(())
         }
 
         pub async fn close_all(&self) {
-            self.sessions.lock().await.clear();
+            for (_, terminal) in self.sessions.lock().await.drain() {
+                let _ = terminal.output.send(PtyMessage::Closed(None));
+            }
         }
 
-        async fn get(&self, pty_id: &str) -> Result<Arc<Session>> {
+        async fn get(&self, pty_id: &str) -> Result<Arc<Terminal>> {
             let mut sessions = self.sessions.lock().await;
             let session = sessions.get(pty_id).cloned();
             if session
                 .as_ref()
-                .is_some_and(|session| session.exit_code().is_some())
+                .is_some_and(|terminal| terminal.session.exit_code().is_some())
             {
                 sessions.remove(pty_id);
                 return Err(anyhow!("no such terminal: {pty_id}"));

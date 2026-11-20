@@ -14,9 +14,8 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use genehub_proto::ServerFrame;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 // Minted and checked in the front door, because the other end of every one of
 // these is the native `genet` binary: the two sides have to agree byte for byte
@@ -28,7 +27,6 @@ use genet_frontdoor::proof::{
 
 use super::admission::Admission;
 use crate::dataplane::{endpoint, handshake};
-use crate::pty::PtyMessage;
 use crate::router;
 use crate::state::Shared;
 
@@ -42,31 +40,7 @@ pub struct Listener {
     pub handle: tokio::task::JoinHandle<()>,
 }
 
-/// Fans PTY output out to every connected client.
-///
-/// A terminal is shared across a user's devices on purpose: picking up a
-/// running command on your phone is the point of the product.
-pub type PtyFanout = broadcast::Sender<ServerFrame>;
-
-/// Starts the pump that turns terminal output into client frames.
-pub fn pty_fanout(mut pty_rx: mpsc::Receiver<PtyMessage>) -> PtyFanout {
-    let (pty_tx, _) = broadcast::channel::<ServerFrame>(1024);
-    let fanout = pty_tx.clone();
-    tokio::spawn(async move {
-        while let Some(message) = pty_rx.recv().await {
-            let frame = match message {
-                PtyMessage::Output { pty_id, data } => ServerFrame::PtyOutput { pty_id, data },
-                PtyMessage::Closed { pty_id, exit_code } => {
-                    ServerFrame::PtyClosed { pty_id, exit_code }
-                }
-            };
-            let _ = fanout.send(frame);
-        }
-    });
-    pty_tx
-}
-
-pub async fn serve(state: Shared, pty_tx: PtyFanout) -> Result<Listener> {
+pub async fn serve(state: Shared) -> Result<Listener> {
     let (config_port, lan_enabled) = {
         let config = state.config.read().await;
         (config.port, config.lan_enabled)
@@ -83,11 +57,6 @@ pub async fn serve(state: Shared, pty_tx: PtyFanout) -> Result<Listener> {
         );
     }
     let bind: IpAddr = "127.0.0.1".parse().unwrap();
-
-    // Tests can construct AppState without going through Daemon::start. Keep
-    // the event source on Shared so every transport feeds the same data-plane
-    // event stream.
-    let _ = state.fanout.set(pty_tx);
 
     let app = Router::new()
         .route("/health", get(health))
@@ -582,10 +551,10 @@ mod tests {
     #[tokio::test]
     async fn websocket_admissions_are_single_use_short_lived_and_domain_separated() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, pty_rx) = crate::AppState::build(crate::config::Paths::new(dir.path()))
+        let state = crate::AppState::build(crate::config::Paths::new(dir.path()))
             .await
             .unwrap();
-        let listener = serve(state.clone(), pty_fanout(pty_rx)).await.unwrap();
+        let listener = serve(state.clone()).await.unwrap();
         let admission = websocket_admission(
             listener.port,
             &state.token,
@@ -712,10 +681,10 @@ mod tests {
     #[tokio::test]
     async fn a_stop_asked_for_before_anyone_is_waiting_still_arrives() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, pty_rx) = crate::AppState::build(crate::config::Paths::new(dir.path()))
+        let state = crate::AppState::build(crate::config::Paths::new(dir.path()))
             .await
             .unwrap();
-        let listener = serve(state.clone(), pty_fanout(pty_rx)).await.unwrap();
+        let listener = serve(state.clone()).await.unwrap();
 
         let challenge = "fresh-shutdown-challenge";
         let expires_at = unix_seconds().saturating_add(ADMISSION_LIFETIME_SECS);
@@ -753,10 +722,10 @@ mod tests {
     #[tokio::test]
     async fn a_wrong_shutdown_proof_is_unauthorized_and_cannot_control_the_websocket() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, pty_rx) = crate::AppState::build(crate::config::Paths::new(dir.path()))
+        let state = crate::AppState::build(crate::config::Paths::new(dir.path()))
             .await
             .unwrap();
-        let listener = serve(state.clone(), pty_fanout(pty_rx)).await.unwrap();
+        let listener = serve(state.clone()).await.unwrap();
         let challenge = "attacker-challenge";
         let expires_at = unix_seconds().saturating_add(ADMISSION_LIFETIME_SECS);
         let health_mac = health_proof(
@@ -861,12 +830,12 @@ mod tests {
     #[tokio::test]
     async fn plaintext_lan_mode_fails_closed_instead_of_exposing_the_machine_bearer() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, pty_rx) = crate::AppState::build(crate::config::Paths::new(dir.path()))
+        let state = crate::AppState::build(crate::config::Paths::new(dir.path()))
             .await
             .unwrap();
         state.config.write().await.lan_enabled = true;
 
-        let error = match serve(state, pty_fanout(pty_rx)).await {
+        let error = match serve(state).await {
             Ok(_) => panic!("plaintext LAN mode unexpectedly started"),
             Err(error) => error,
         };
@@ -876,10 +845,10 @@ mod tests {
     #[tokio::test]
     async fn health_proves_the_exact_private_endpoint_without_returning_its_bearer() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, pty_rx) = crate::AppState::build(crate::config::Paths::new(dir.path()))
+        let state = crate::AppState::build(crate::config::Paths::new(dir.path()))
             .await
             .unwrap();
-        let listener = serve(state.clone(), pty_fanout(pty_rx)).await.unwrap();
+        let listener = serve(state.clone()).await.unwrap();
         let challenge = "fresh-health-challenge";
         let response = crate::http::get(format!(
             "http://127.0.0.1:{}/health?challenge={challenge}",
@@ -917,10 +886,10 @@ mod tests {
             .expect("runtime");
         runtime.block_on(async {
             let dir = tempfile::tempdir().unwrap();
-            let (state, pty_rx) = crate::AppState::build(crate::config::Paths::new(dir.path()))
+            let state = crate::AppState::build(crate::config::Paths::new(dir.path()))
                 .await
                 .unwrap();
-            let listener = serve(state.clone(), pty_fanout(pty_rx)).await.unwrap();
+            let listener = serve(state.clone()).await.unwrap();
             let url = cli_url(
                 listener.port,
                 &state.token,
@@ -972,10 +941,10 @@ mod tests {
             .expect("runtime");
         runtime.block_on(async {
             let dir = tempfile::tempdir().unwrap();
-            let (state, pty_rx) = crate::AppState::build(crate::config::Paths::new(dir.path()))
+            let state = crate::AppState::build(crate::config::Paths::new(dir.path()))
                 .await
                 .unwrap();
-            let listener = serve(state.clone(), pty_fanout(pty_rx)).await.unwrap();
+            let listener = serve(state.clone()).await.unwrap();
             let url = cli_url(
                 listener.port,
                 &state.token,
@@ -1023,10 +992,10 @@ mod tests {
     #[tokio::test]
     async fn a_shutdown_proof_cannot_authorize_cli() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, pty_rx) = crate::AppState::build(crate::config::Paths::new(dir.path()))
+        let state = crate::AppState::build(crate::config::Paths::new(dir.path()))
             .await
             .unwrap();
-        let listener = serve(state.clone(), pty_fanout(pty_rx)).await.unwrap();
+        let listener = serve(state.clone()).await.unwrap();
         let challenge = crate::devices::random_token();
         let expires_at = unix_seconds().saturating_add(ADMISSION_LIFETIME_SECS);
         let proof = shutdown_proof(

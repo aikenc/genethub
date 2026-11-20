@@ -2531,50 +2531,6 @@ async fn dispatch(
             }
         }).await,
 
-        Request::PtyOpen {
-            workspace_id,
-            cols,
-            rows,
-        } => Box::pin(async move {
-            let workspace = match state.workspaces.get(&workspace_id).await {
-                Ok(workspace) => workspace,
-                Err(error) => return failed(error),
-            };
-            match state
-                .terminals
-                .open(
-                    &workspace.root,
-                    cols.unwrap_or(80),
-                    rows.unwrap_or(24),
-                )
-                .await
-            {
-                Ok(pty_id) => Handled::ok(Reply::Pty { pty_id }),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::PtyWrite { pty_id, data } => Box::pin(async move {
-            match state.terminals.write(&pty_id, &data).await {
-                Ok(()) => Handled::ok(Reply::Ack),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::PtyResize { pty_id, cols, rows } => Box::pin(async move {
-            match state.terminals.resize(&pty_id, cols, rows).await {
-                Ok(()) => Handled::ok(Reply::Ack),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::PtyClose { pty_id } => Box::pin(async move {
-            match state.terminals.close(&pty_id).await {
-                Ok(()) => Handled::ok(Reply::Ack),
-                Err(error) => failed(error),
-            }
-        }).await,
-
         Request::ProcessList => Box::pin(async move {
             match crate::dataplane::service_preview::process_snapshot(state, caller, None).await {
                 Ok(rows) => Handled::ok(Reply::Processes(rows)),
@@ -2702,9 +2658,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::GitStatus { .. } => Some("git.status"),
         Request::GitDiff { .. } => Some("git.diff"),
         Request::GitCommit { .. } => Some("git.commit"),
-        Request::PtyOpen { .. } => Some("pty.open"),
-        Request::PtyResize { .. } => Some("pty.resize"),
-        Request::PtyClose { .. } => Some("pty.close"),
         _ => None,
     }
 }

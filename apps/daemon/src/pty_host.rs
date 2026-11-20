@@ -12,52 +12,37 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
-use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, Mutex, OwnedSemaphorePermit, Semaphore};
 
-const PTY_EVENT_QUEUE: usize = 1024;
+use super::{PtyMessage, PtyReceiver, PTY_OUTPUT_QUEUE};
+
 const MAX_TERMINALS: usize = 32;
 const MAX_DIMENSION: u16 = 1000;
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
-
-pub enum PtyMessage {
-    Output {
-        pty_id: String,
-        data: String,
-    },
-    Closed {
-        pty_id: String,
-        exit_code: Option<i32>,
-    },
-}
 
 struct Terminal {
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
     closed: Arc<AtomicBool>,
+    output: broadcast::Sender<PtyMessage>,
     _permit: OwnedSemaphorePermit,
 }
 
 pub struct Terminals {
     sessions: Mutex<HashMap<String, Arc<Terminal>>>,
-    outbound: mpsc::Sender<PtyMessage>,
     permits: Arc<Semaphore>,
 }
 
 impl Terminals {
-    pub fn new() -> (Arc<Self>, mpsc::Receiver<PtyMessage>) {
-        let (outbound, inbound) = mpsc::channel(PTY_EVENT_QUEUE);
-        (
-            Arc::new(Terminals {
-                sessions: Mutex::new(HashMap::new()),
-                outbound,
-                permits: Arc::new(Semaphore::new(MAX_TERMINALS)),
-            }),
-            inbound,
-        )
+    pub fn new() -> Arc<Self> {
+        Arc::new(Terminals {
+            sessions: Mutex::new(HashMap::new()),
+            permits: Arc::new(Semaphore::new(MAX_TERMINALS)),
+        })
     }
 
     /// Opens a terminal running directly as the daemon OS user.
-    pub async fn open(&self, cwd: &Path, cols: u16, rows: u16) -> Result<String> {
+    pub async fn open(&self, cwd: &Path, cols: u16, rows: u16) -> Result<(String, PtyReceiver)> {
         validate_dimensions(cols, rows)?;
         self.sessions
             .lock()
@@ -93,6 +78,7 @@ impl Terminals {
         let writer = pair.master.take_writer()?;
         let reader = duplicate_pty_reader(pair.master.as_ref())?;
         let terminal_closed = Arc::new(AtomicBool::new(false));
+        let (output, receiver) = broadcast::channel(PTY_OUTPUT_QUEUE);
 
         self.sessions.lock().await.insert(
             id.clone(),
@@ -100,12 +86,12 @@ impl Terminals {
                 writer: Mutex::new(writer),
                 master: Mutex::new(pair.master),
                 closed: terminal_closed.clone(),
+                output: output.clone(),
                 _permit: permit,
             }),
         );
 
-        let output = self.outbound.clone();
-        let reader_id = id.clone();
+        let closed = output.clone();
         // Reads run on a dedicated thread: the pty reader has no async form,
         // and parking it on the runtime would stall other tasks. Polling keeps
         // the fd blocking (so writes keep their normal backpressure) while
@@ -149,9 +135,7 @@ impl Terminals {
                         Ok(0) => break,
                         Ok(count) => {
                             let data = String::from_utf8_lossy(&buffer[..count]).to_string();
-                            if !send_pty_output(&output, &reader_id, data) {
-                                break;
-                            }
+                            let _ = output.send(PtyMessage::Output(data));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(_) => break,
@@ -169,9 +153,7 @@ impl Terminals {
                         Ok(0) => break,
                         Ok(count) => {
                             let data = String::from_utf8_lossy(&buffer[..count]).to_string();
-                            if !send_pty_output(&output, &reader_id, data) {
-                                break;
-                            }
+                            let _ = output.send(PtyMessage::Output(data));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -182,8 +164,6 @@ impl Terminals {
             }
         });
 
-        let closed = self.outbound.clone();
-        let child_id = id.clone();
         // A shell can exit while this process still owns the PTY master. On
         // some platforms that means the reader does not observe EOF until the
         // master is dropped, so waiting for EOF before waiting for the child
@@ -192,15 +172,14 @@ impl Terminals {
         std::thread::spawn(move || {
             let exit_code = child.wait().ok().map(|status| status.exit_code() as i32);
             terminal_closed.store(true, Ordering::Release);
-            // Closure follows every preceding output chunk in the same bounded
-            // queue. Blocking this one waiter is bounded by the fixed queue.
-            let _ = closed.blocking_send(PtyMessage::Closed {
-                pty_id: child_id,
-                exit_code,
-            });
+            let _ = closed.send(PtyMessage::Closed(exit_code));
         });
 
-        Ok(id)
+        Ok((id, receiver))
+    }
+
+    pub async fn observe(&self, pty_id: &str) -> Result<PtyReceiver> {
+        Ok(self.get(pty_id).await?.output.subscribe())
     }
 
     pub async fn write(&self, pty_id: &str, data: &str) -> Result<()> {
@@ -238,6 +217,7 @@ impl Terminals {
     pub async fn close(&self, pty_id: &str) -> Result<()> {
         if let Some(terminal) = self.sessions.lock().await.remove(pty_id) {
             terminal.closed.store(true, Ordering::Release);
+            let _ = terminal.output.send(PtyMessage::Closed(None));
         }
         Ok(())
     }
@@ -246,6 +226,7 @@ impl Terminals {
         let mut sessions = self.sessions.lock().await;
         for terminal in sessions.values() {
             terminal.closed.store(true, Ordering::Release);
+            let _ = terminal.output.send(PtyMessage::Closed(None));
         }
         sessions.clear();
     }
@@ -288,15 +269,6 @@ fn duplicate_pty_reader(master: &dyn portable_pty::MasterPty) -> Result<Box<dyn 
     master.try_clone_reader()
 }
 
-fn send_pty_output(output: &mpsc::Sender<PtyMessage>, pty_id: &str, data: String) -> bool {
-    output
-        .blocking_send(PtyMessage::Output {
-            pty_id: pty_id.to_owned(),
-            data,
-        })
-        .is_ok()
-}
-
 fn validate_dimensions(cols: u16, rows: u16) -> Result<()> {
     if cols == 0 || rows == 0 || cols > MAX_DIMENSION || rows > MAX_DIMENSION {
         return Err(anyhow!(
@@ -316,41 +288,38 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn terminal_output_backpressures_instead_of_silently_dropping_chunks() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let sender = std::thread::spawn(move || {
-            assert!(send_pty_output(&tx, "pty_pressure", "first".into()));
-            assert!(send_pty_output(&tx, "pty_pressure", "second".into()));
-        });
-
-        let mut chunks = Vec::new();
-        for _ in 0..2 {
-            match tokio::time::timeout(Duration::from_secs(1), rx.recv())
-                .await
-                .expect("the blocked reader resumes when capacity is returned")
-                .expect("sender remains open")
-            {
-                PtyMessage::Output { data, .. } => chunks.push(data),
-                PtyMessage::Closed { .. } => panic!("unexpected close"),
-            }
+    async fn a_slow_reader_lags_only_its_terminal() {
+        let (busy, mut slow) = broadcast::channel(2);
+        let (quiet, mut independent) = broadcast::channel(2);
+        for n in 0..5 {
+            busy.send(PtyMessage::Output(n.to_string())).unwrap();
         }
-        sender.join().unwrap();
-        assert_eq!(chunks, ["first", "second"]);
+        quiet.send(PtyMessage::Output("ready".into())).unwrap();
+        assert!(matches!(
+            slow.recv().await,
+            Err(broadcast::error::RecvError::Lagged(3))
+        ));
+        assert!(
+            matches!(independent.recv().await, Ok(PtyMessage::Output(data)) if data == "ready")
+        );
+        assert!(matches!(slow.recv().await, Ok(PtyMessage::Output(data)) if data == "3"));
     }
 
-    async fn collect_output(inbound: &mut mpsc::Receiver<PtyMessage>, needle: &str) -> String {
+    async fn collect_output(inbound: &mut PtyReceiver, needle: &str) -> String {
         let mut seen = String::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(500), inbound.recv()).await {
-                Ok(Some(PtyMessage::Output { data, .. })) => {
+                Ok(Ok(PtyMessage::Output(data))) => {
                     seen.push_str(&data);
                     if seen.contains(needle) {
                         return seen;
                     }
                 }
-                Ok(Some(PtyMessage::Closed { .. })) | Ok(None) => break,
-                Err(_) => continue,
+                Ok(Ok(PtyMessage::Closed(_))) | Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    break
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) | Err(_) => continue,
             }
         }
         seen
@@ -361,17 +330,13 @@ mod tests {
     /// Interactive startup files can query the terminal and consume input sent
     /// before the prompt exists. A real person cannot press Enter before the
     /// terminal is visible; tests must honor that same boundary.
-    async fn wait_until_ready(
-        terminals: &Terminals,
-        pty_id: &str,
-        inbound: &mut mpsc::Receiver<PtyMessage>,
-    ) {
+    async fn wait_until_ready(terminals: &Terminals, pty_id: &str, inbound: &mut PtyReceiver) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut output = String::new();
         let mut answered_cursor_queries = 0usize;
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(500), inbound.recv()).await {
-                Ok(Some(PtyMessage::Output { data, .. })) => {
+                Ok(Ok(PtyMessage::Output(data))) => {
                     output.push_str(&data);
                     // Windows ConPTY asks the terminal emulator where its
                     // cursor is before cmd.exe prints the first prompt. The
@@ -386,8 +351,10 @@ mod tests {
                         return;
                     }
                 }
-                Ok(Some(PtyMessage::Closed { .. })) | Ok(None) => break,
-                Err(_) => continue,
+                Ok(Ok(PtyMessage::Closed(_))) | Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    break
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) | Err(_) => continue,
             }
         }
         panic!("the shell never printed its startup prompt; output: {output:?}");
@@ -418,8 +385,8 @@ mod tests {
     #[tokio::test]
     async fn a_terminal_echoes_what_it_is_given() {
         let dir = tempfile::tempdir().unwrap();
-        let (terminals, mut inbound) = Terminals::new();
-        let id = terminals.open(dir.path(), 80, 24).await.unwrap();
+        let terminals = Terminals::new();
+        let (id, mut inbound) = terminals.open(dir.path(), 80, 24).await.unwrap();
 
         wait_until_ready(&terminals, &id, &mut inbound).await;
         terminals.write(&id, "echo genehub-marker\r").await.unwrap();
@@ -432,8 +399,8 @@ mod tests {
     #[tokio::test]
     async fn a_closed_terminal_reports_it_and_stops_accepting_writes() {
         let dir = tempfile::tempdir().unwrap();
-        let (terminals, mut inbound) = Terminals::new();
-        let id = terminals.open(dir.path(), 80, 24).await.unwrap();
+        let terminals = Terminals::new();
+        let (id, mut inbound) = terminals.open(dir.path(), 80, 24).await.unwrap();
         wait_until_ready(&terminals, &id, &mut inbound).await;
         // xterm sends carriage return for Enter. A bare line feed is output
         // translation on a terminal, not the key that submits the command.
@@ -444,12 +411,11 @@ mod tests {
         let mut output = String::new();
         while tokio::time::Instant::now() < deadline && !closed {
             match tokio::time::timeout(Duration::from_millis(500), inbound.recv()).await {
-                Ok(Some(PtyMessage::Closed { pty_id, .. })) => {
-                    assert_eq!(pty_id, id);
+                Ok(Ok(PtyMessage::Closed(_))) => {
                     closed = true;
                 }
-                Ok(Some(PtyMessage::Output { data, .. })) => output.push_str(&data),
-                Ok(None) | Err(_) => {}
+                Ok(Ok(PtyMessage::Output(data))) => output.push_str(&data),
+                Ok(Err(_)) | Err(_) => {}
             }
         }
         assert!(
@@ -464,8 +430,8 @@ mod tests {
     #[tokio::test]
     async fn resizing_an_open_terminal_succeeds_and_an_unknown_one_fails() {
         let dir = tempfile::tempdir().unwrap();
-        let (terminals, _inbound) = Terminals::new();
-        let id = terminals.open(dir.path(), 80, 24).await.unwrap();
+        let terminals = Terminals::new();
+        let (id, _inbound) = terminals.open(dir.path(), 80, 24).await.unwrap();
         assert!(terminals.resize(&id, 120, 40).await.is_ok());
         assert!(terminals.resize("nope", 120, 40).await.is_err());
     }
@@ -473,14 +439,14 @@ mod tests {
     #[tokio::test]
     async fn terminal_dimensions_and_input_are_bounded() {
         let dir = tempfile::tempdir().unwrap();
-        let (terminals, _inbound) = Terminals::new();
+        let terminals = Terminals::new();
         assert!(terminals.open(dir.path(), 0, 24).await.is_err());
         assert!(terminals
             .open(dir.path(), 80, MAX_DIMENSION + 1)
             .await
             .is_err());
 
-        let id = terminals.open(dir.path(), 80, 24).await.unwrap();
+        let (id, _inbound) = terminals.open(dir.path(), 80, 24).await.unwrap();
         assert!(terminals
             .write(&id, &"x".repeat(MAX_INPUT_BYTES + 1))
             .await

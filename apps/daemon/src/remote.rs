@@ -11,17 +11,16 @@
 use std::sync::{Arc, Weak};
 
 use anyhow::{anyhow, Context, Result};
-use genehub_proto::{RemoteAccess, RemoteAccessChannel, ServerFrame};
-use tokio::sync::{broadcast, Mutex};
+use genehub_proto::{RemoteAccess, RemoteAccessChannel};
+use tokio::sync::Mutex;
 
-use crate::config::{MachineState, Paths, Rendezvous};
+use crate::config::{MachineState, Rendezvous};
 use crate::devices::rendezvous_id;
 use crate::state::AppState;
 use crate::transport::fabric::FabricUplink;
 
 pub struct Remote {
     attached: Mutex<Option<Attached>>,
-    pty: broadcast::Sender<ServerFrame>,
     /// Weak for the same reason the Hub link's is: the state owns this.
     state: Weak<AppState>,
 }
@@ -34,10 +33,9 @@ struct Attached {
 pub type SharedRemote = Arc<Remote>;
 
 impl Remote {
-    pub fn new(_paths: Paths, pty: broadcast::Sender<ServerFrame>) -> SharedRemote {
+    pub fn new() -> SharedRemote {
         Arc::new(Remote {
             attached: Mutex::new(None),
-            pty,
             state: Weak::new(),
         })
     }
@@ -48,7 +46,7 @@ impl Remote {
         let remote = Arc::get_mut(self).expect("attach happens before the remote is shared");
         remote.state = Arc::downgrade(state);
         if let Some(config) = state.machine.rendezvous.clone() {
-            let uplinks = dial(state, &remote.pty, &config, &state.machine);
+            let uplinks = dial(state, &config, &state.machine);
             *remote.attached.lock().await = Some(Attached { config, uplinks });
         }
     }
@@ -153,7 +151,7 @@ impl Remote {
                     uplink.stop();
                 }
             }
-            let uplinks = dial(&state, &self.pty, &config, &state.machine);
+            let uplinks = dial(&state, &config, &state.machine);
             *attached = Some(Attached {
                 config: config.clone(),
                 uplinks,
@@ -204,11 +202,9 @@ impl Remote {
 
 fn dial(
     state: &Arc<AppState>,
-    pty: &broadcast::Sender<ServerFrame>,
     config: &Rendezvous,
     machine: &MachineState,
 ) -> Vec<FabricUplink> {
-    let _ = pty;
     (0..config.channel_count.clamp(1, 4))
         .map(|lane| dial_lane(state, config, machine, lane))
         .collect()
@@ -391,9 +387,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = crate::config::Paths::new(dir.path());
         let state_path = paths.state_file();
-        let (state, _pty_rx) = crate::AppState::build(paths).await.unwrap();
-        let (pty, _) = broadcast::channel(1);
-        let mut remote = Remote::new(crate::config::Paths::new(dir.path()), pty);
+        let state = crate::AppState::build(paths).await.unwrap();
+        let mut remote = Remote::new();
         remote.attach(&state).await;
 
         for token in [

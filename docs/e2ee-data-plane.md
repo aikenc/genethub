@@ -4,14 +4,14 @@
 
 ## 1. 结论
 
-dev-3 使用数据面 v4 和业务协议 v5。已认证的 peer link 复用有界 logical streams。
+dev-3 使用数据面 v4 和业务协议 v7。已认证的 peer link 复用有界 logical streams。
 
 - `DATA_PLANE_VERSION = 4` 定义 carrier、握手和 frame。双方的 `PeerHello.version` 与 record 必须匹配。
-- `WEB_PROTOCOL_VERSION = 5` 定义业务交换。E2EE 建立后，工作台通过独立的 `protocol.identity` 读取 `{ webProtocol }`。邀请和 claim 走各自的准入流。
+- `WEB_PROTOCOL_VERSION = 7` 定义业务交换。E2EE 建立后，工作台通过独立的 `protocol.identity` 读取 `{ webProtocol }`。邀请和 claim 走各自的准入流。
 - 业务协议严格匹配。目录、机器状态、文件树和 Git 状态走 `sync`。动作、身份读数和显式命令走 `call`。`protocol.identity` 仍负责协商业务版本。
 
 ```text
-业务层             sync / call / events / asset.preview / file.read / shell.run / rtc.negotiate
+业务层             sync / call / live / pty / asset.preview / file.read / shell.run / rtc.negotiate
                          │
 语义层             Exchange request/response + 长事件流
                          │
@@ -58,7 +58,7 @@ browser Fabric endpoint ─┐
                                        ├─ RPC stream A
                                        ├─ Preview stream B
                                        ├─ RPC stream C
-                                       └─ events stream
+                                       └─ Live 或 PTY stream
 ```
 
 Fabric v2 只负责 endpoint admission、opaque route、outer stream 和转发。新 endpoint 双方协商
@@ -90,18 +90,12 @@ RTC 中断时，在途 RTC stream 明确失败；之后的新请求走仍然存�
 每个 `DataEndpoint` 是一条独立的已认证连接，不是可随意替换的同一个 socket。已打开的
 `DataStream` 固定属于创建它的 endpoint；RTC 就绪只改变普通新请求的路径选择。
 
-协议客户端在基线 endpoint 上打开 `events`，因此 `subscribe`、断档补拉所用的 `subscribe`、
-以及 `unsubscribe` 都必须绑定这个 endpoint。daemon 的订阅表属于 peer，不能在 RTC peer 上
-登记订阅，却从 Fabric peer 等待事件。即时调用与连接恢复后排队请求使用同一条归属规则；聊天
-组件仅调用公共 Client，不判断 RTC/Fabric。
+每条 `sync`、`live`、`pty` 流由一个已认证的 endpoint 持有。心跳检查当前连接；换到新 endpoint
+时先等在途写入和有限内容传输结束，再重开观察。目录核对范围缓存，会话从当前检查点恢复，终端用
+原 ID 接回运行中的 shell。连接层不会重发尚未确认的输入或动作。
 
-心跳探测事件流所在的基线 endpoint，避免健康的 RTC 掩盖基线失活。基线失败走现有重连流程，
-重新认证后由协议客户端重建订阅、采用快照并补齐事件；RTC 单独关闭不改变基线订阅。
-这不是任意字节流的无缝迁移，也不自动重试可能已执行的业务写请求。
-
-回归入口：`specialty.connectivity.rtc-subscription-ownership` 使用真实 Chromium、Relay 与
-WASM daemon，核对 RTC 普通 RPC、基线订阅、会话完成、重新打开、RTC 关闭后的事件接收，
-以及基线暂停时的失活检测和恢复。仅模型服务使用 mock。
+`specialty.connectivity.rtc-subscription-ownership` 使用真实 Chromium、Relay 和 Wasm daemon
+验收连接路径变更期间的会话订阅及恢复。
 
 ## 3. Peer authentication 与 E2EE
 
@@ -175,7 +169,7 @@ version:u8 | kind:u8 | flags:u16 | streamId:u32 | value:u32 | length:u32 | paylo
 
 client-opened stream 使用奇数 id，server-opened stream 预留偶数 id，0 只用于 endpoint control。所有已知长度的 request/response 都在 FIN 时核对精确长度；无 head 的 response DATA、序号跳跃、credit 溢出和非法状态转换都会被拒绝。
 
-发送端按 stream 维护队列，并以简单 round-robin 每轮发送一帧。通用 RPC、events、PTY 等流仍以
+发送端按 stream 维护队列，并以简单 round-robin 每轮发送一帧。通用 RPC、sync、live、PTY 等流仍以
 256 KiB 为初始 credit，消费者取走 bytes 后返回 `WINDOW_UPDATE`。有限 `asset.preview` 是明确
 allowlist：新 client 在 `PeerHello` 声明最大能力，新 daemon 返回双方共同上限，当前新/新组合一次
 授予完整 64 MiB 方法上限。授信只是发送许可、不预分配内存；即使没有任何信用回包，一个合法 Preview
@@ -207,7 +201,8 @@ head 是最多 8 KiB 的 UTF-8 JSON，body 使用原始 bytes。method、metadat
 - `protocol.identity` 返回 `{ webProtocol }`。
 - `sync` 读取或订阅有界状态。请求指定范围与可选缓存版本。响应沿流发送带长度前缀的对象差异，终止流释放订阅。
 - `call` 使用 `{key, name, args?, ifToken?, opId?}` 动作信封。daemon 核对目标键，再用相应的强类型处理器解析参数、检查版本和查验持久动作回执。响应保留类型化结果或错误。
-- `events`：一个长期 response body，消息使用 `u32be length + JSON`。
+- `live` 按会话返回当前检查点及后续更新。消费者可独立关闭或恢复。
+- `pty` 按终端开双向流。请求头声明打开或接回终端。输入、输出、控制及确认各用 `u32be length + JSON` 消息。
 - `asset.preview`：文件系统 Preview，见下文档。
 - `shell.run`：在 workspace 内执行一条命令。request body 是命令的 stdin（可以为空），response body 是 `u32be length + JSON` 的 `ShellFrame` 序列（`stdout` / `stderr` / 末帧 `exit`）。stdin 随请求一次给全而不是边打边送：命令必须等输入齐了再启动，否则先读的那一方会读到一个提前到来的 EOF；要让输入取决于命令的输出，那是终端而不是这里。
 - `rtc.negotiate`：E2EE SDP 协商。

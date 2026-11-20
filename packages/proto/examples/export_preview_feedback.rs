@@ -22,7 +22,6 @@ fn main() -> Result<(), ts_rs::ExportError> {
     ProtocolIdentity::export_all_to(directory)?;
     RtcNegotiationRequest::export_all_to(directory)?;
     RtcNegotiationResponse::export_all_to(directory)?;
-    ServerFrame::export_all_to(directory)?;
     ShellFrame::export_all_to(directory)?;
     ShellRunRequest::export_all_to(directory)?;
     SpeechCancelReason::export_all_to(directory)?;

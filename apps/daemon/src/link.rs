@@ -8,10 +8,10 @@
 use std::sync::{Arc, Weak};
 
 use anyhow::Result;
-use genehub_proto::{HubMachine, HubStatus, HubTicket, ServerFrame};
-use tokio::sync::{broadcast, Mutex};
+use genehub_proto::{HubMachine, HubStatus, HubTicket};
+use tokio::sync::Mutex;
 
-use crate::config::{Enrollment, Paths};
+use crate::config::{Enrollment};
 use crate::hub;
 use crate::state::AppState;
 use crate::transport::fabric::FabricUplink;
@@ -49,9 +49,6 @@ impl CatalogSync {
 
 pub struct Link {
     stage: Mutex<Stage>,
-    /// Terminal output has to reach relayed clients too, so the uplink needs
-    /// the same fanout the local listener uses.
-    pty: broadcast::Sender<ServerFrame>,
     /// Weak, because the state owns this link: an `Arc` both ways would keep
     /// the whole daemon alive after shutdown.
     state: Weak<AppState>,
@@ -60,10 +57,9 @@ pub struct Link {
 pub type SharedLink = Arc<Link>;
 
 impl Link {
-    pub fn new(_paths: Paths, pty: broadcast::Sender<ServerFrame>) -> SharedLink {
+    pub fn new() -> SharedLink {
         Arc::new(Link {
             stage: Mutex::new(Stage::Unpaired),
-            pty,
             state: Weak::new(),
         })
     }
@@ -77,7 +73,7 @@ impl Link {
         link.state = Arc::downgrade(state);
 
         if let Some(enrollment) = state.machine.enrollment.clone() {
-            let uplink = dial(state, &link.pty, &enrollment);
+            let uplink = dial(state, &enrollment);
             let catalog_sync = start_catalog_sync(state, &enrollment);
             *link.stage.lock().await = Stage::Paired {
                 enrollment,
@@ -294,7 +290,7 @@ impl Link {
                         .diagnostics
                         .record("hub", "pairing.complete", "ok", None);
                     *stage = Stage::Paired {
-                        uplink: dial(&state, &self.pty, &enrollment),
+                        uplink: dial(&state, &enrollment),
                         catalog_sync: start_catalog_sync(&state, &enrollment),
                         enrollment,
                     };
@@ -534,10 +530,8 @@ fn pairing_status(hub_url: &str, code: &hub::PairingCode) -> HubStatus {
 
 fn dial(
     state: &Arc<AppState>,
-    pty: &broadcast::Sender<ServerFrame>,
     enrollment: &Enrollment,
 ) -> FabricUplink {
-    let _ = pty;
     FabricUplink::start(state.clone(), enrollment.clone())
 }
 
@@ -574,9 +568,7 @@ mod tests {
     }
 
     fn link() -> SharedLink {
-        let dir = tempfile::tempdir().unwrap();
-        let (pty, _) = broadcast::channel(4);
-        Link::new(Paths::new(dir.keep()), pty)
+        Link::new()
     }
 
     #[tokio::test]
@@ -649,7 +641,7 @@ mod tests {
     async fn catalog_upload_retries_until_its_acknowledgement_is_durable() {
         let (hub_url, mut requests) = fake_catalog_hub(3).await;
         let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::new(dir.path().to_path_buf());
+        let paths = crate::config::Paths::new(dir.path().to_path_buf());
         let state_path = paths.state_file();
         let mut expected = enrollment(Some("wcg_previous"));
         expected.hub_url = hub_url.clone();
@@ -661,7 +653,7 @@ mod tests {
         }
         .save(&state_path)
         .unwrap();
-        let (state, _) = AppState::build(paths.clone()).await.unwrap();
+        let state = AppState::build(paths.clone()).await.unwrap();
         let weak_state = Arc::downgrade(&state);
         let client = hub::Client::new(&hub_url);
         let catalog = state.workspaces.catalog().await;

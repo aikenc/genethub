@@ -719,7 +719,7 @@ pub enum Request {
     UpdateAppCheck,
     /// Fetches the installer for this platform into the machine's own data
     /// directory. Answers with the state at that moment; the rest arrives as
-    /// `ServerFrame::UpdateDownload` pushes.
+    /// Download state is published by the update scope.
     #[serde(rename = "update.download")]
     UpdateDownload,
     /// How far a fetch got, for a client that arrived after it started.
@@ -944,26 +944,6 @@ pub enum Request {
         #[serde(default)]
         paths: Vec<String>,
     },
-
-    // -- terminal ----------------------------------------------------------
-    #[serde(rename = "pty.open", rename_all = "camelCase")]
-    PtyOpen {
-        workspace_id: String,
-        #[serde(default)]
-        cols: Option<u16>,
-        #[serde(default)]
-        rows: Option<u16>,
-    },
-    #[serde(rename = "pty.write", rename_all = "camelCase")]
-    PtyWrite { pty_id: String, data: String },
-    #[serde(rename = "pty.resize", rename_all = "camelCase")]
-    PtyResize {
-        pty_id: String,
-        cols: u16,
-        rows: u16,
-    },
-    #[serde(rename = "pty.close", rename_all = "camelCase")]
-    PtyClose { pty_id: String },
 
     // -- background processes ----------------------------------------------
     /// What every session's agent has left running.
@@ -1390,26 +1370,6 @@ pub enum ErrorCode {
 pub struct ProtocolError {
     pub code: ErrorCode,
     pub message: String,
-}
-
-/// Anything the daemon sends to a client.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "type", rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-// Event 携完整 SequencedEvent(384B)远超次大 variant(56B);Box 会改动所有
-// 构造/匹配点,线格式不变但收益不抵 churn,放行 clippy。
-#[allow(clippy::large_enum_variant)]
-pub enum ServerFrame {
-    /// Terminal output. Kept off the session event stream because it is high
-    /// frequency and belongs straight in the terminal widget.
-    #[serde(rename = "pty", rename_all = "camelCase")]
-    PtyOutput { pty_id: String, data: String },
-    #[serde(rename = "ptyClosed", rename_all = "camelCase")]
-    PtyClosed {
-        pty_id: String,
-        #[ts(optional)]
-        exit_code: Option<i32>,
-    },
 }
 
 /// A directory can have several registrations; removing one does not revoke others.

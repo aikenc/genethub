@@ -1,6 +1,6 @@
-import type { Call, Reply, Request, ServerFrame } from "@genehub/proto";
+import type { Call, Reply, Request } from "@genehub/proto";
 
-export const WEB_PROTOCOL_VERSION = 6;
+export const WEB_PROTOCOL_VERSION = 7;
 export const CALL_METHOD = "call";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -9,7 +9,6 @@ export interface ProtocolCodec {
   readonly version: number;
   encodeRequest(request: Request): Uint8Array;
   decodeReply(bytes: Uint8Array): Reply;
-  decodeServerFrame(bytes: Uint8Array): ServerFrame;
 }
 
 export class UnsupportedBusinessProtocolError extends Error {
@@ -27,7 +26,6 @@ export function protocolCodec(requested: number): ProtocolCodec {
     version: requested,
     encodeRequest: request => encoder.encode(JSON.stringify(requestCall(request))),
     decodeReply: bytes => JSON.parse(decoder.decode(bytes)) as Reply,
-    decodeServerFrame: bytes => JSON.parse(decoder.decode(bytes)) as ServerFrame,
   };
 }
 

@@ -1254,6 +1254,12 @@ export type ProviderValidation = {
  */
 status: string, detail: string, model?: string, };
 
+export type PtyAttach = { "type": "open", workspaceId: string, cols?: number, rows?: number, } | { "type": "resume", ptyId: string, };
+
+export type PtyFrame = { "type": "output", data: string, } | { "type": "gap" } | { "type": "closed", exitCode: number | null, } | { "type": "answer", id: number, error: ProtocolError | null, };
+
+export type PtyInput = { "type": "write", id: number, data: string, } | { "type": "resize", id: number, cols: number, rows: number, } | { "type": "close", id: number, };
+
 /**
  * Whether this machine is reachable through a rendezvous relay.
  */
@@ -1411,7 +1417,7 @@ channelCount?: number, } } | { "type": "device.remoteDetach" } | { "type": "work
 /**
  * Empty means "everything currently changed".
  */
-paths: Array<string>, } } | { "type": "pty.open", "payload": { workspaceId: string, cols: number | null, rows: number | null, } } | { "type": "pty.write", "payload": { ptyId: string, data: string, } } | { "type": "pty.resize", "payload": { ptyId: string, cols: number, rows: number, } } | { "type": "pty.close", "payload": { ptyId: string, } } | { "type": "process.list" } | { "type": "process.workspaceList", "payload": { workspaceId: string, } } | { "type": "process.serviceStop", "payload": { workspaceId: string, entryPath: string, runId: string, } } | { "type": "process.kill", "payload": { sessionId: string, pid: number, } } | { "type": "process.killAll", "payload": { sessionId: string, } };
+paths: Array<string>, } } | { "type": "process.list" } | { "type": "process.workspaceList", "payload": { workspaceId: string, } } | { "type": "process.serviceStop", "payload": { workspaceId: string, entryPath: string, runId: string, } } | { "type": "process.kill", "payload": { sessionId: string, pid: number, } } | { "type": "process.killAll", "payload": { sessionId: string, } };
 
 /**
  * Whether text outside the retained GeneHub window can be read again.
@@ -1520,11 +1526,6 @@ export type SearchMatch = { path: string, line?: number, preview: string, };
  * back the last `seq` they saw and the daemon replays from there.
  */
 export type SequencedEvent = { seq: number, sessionId: string, event: SessionEvent, };
-
-/**
- * Anything the daemon sends to a client.
- */
-export type ServerFrame = { "type": "pty", ptyId: string, data: string, } | { "type": "ptyClosed", ptyId: string, exitCode?: number, };
 
 /**
  * One complete runtime destination for changing the Agent behind an existing

@@ -9,7 +9,6 @@ import type {
   ProtocolError,
   Reply,
   SequencedEvent,
-  ServerFrame,
   SyncRead,
 } from "@genehub/proto";
 
@@ -93,7 +92,6 @@ export class FakeSocket implements WebSocketLike {
 
   private hello: PeerHello | null = null;
   private endpoint: DataEndpoint | null = null;
-  private events: DataStream | null = null;
   private readonly live = new Map<string, { stream: DataStream; pending: Promise<void> }>();
   private readonly streams = new Map<string, DataStream>();
   private recordHandler: ((record: Uint8Array) => void) | null = null;
@@ -243,13 +241,6 @@ export class FakeSocket implements WebSocketLike {
     this.background(source.pending);
   }
 
-  /** Pushes terminal bytes on the remaining transient terminal stream. */
-  deliver(frame: ServerFrame): void {
-    const stream = this.events;
-    if (!stream) throw new Error("the client has not opened its event stream");
-    this.background(stream.write(lengthFrame(frame)));
-  }
-
   /** The last business request or exchange of a given type. */
   lastOf(type: string): Sent {
     const found = [...this.sent].reverse().find((message) => message.type === type);
@@ -301,17 +292,6 @@ export class FakeSocket implements WebSocketLike {
 
   private async handle(stream: DataStream, identity: Partial<HelloResult>): Promise<void> {
     const method = stream.requestHead.method;
-    if (method === "events") {
-      await collectBody(stream.body(), 1);
-      await stream.respond({
-        status: 200,
-        metadata: { codec: "json-u32be" },
-        bodyLength: undefined,
-      });
-      this.events = stream;
-      return;
-    }
-
     const body = await collectBody(stream.body(), 4 * 1024 * 1024);
     const id = String(stream.id);
     if (method === "protocol.identity") {

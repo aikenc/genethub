@@ -18,6 +18,8 @@ pub mod domain;
 pub mod event;
 pub mod live;
 pub use live::*;
+pub mod pty;
+pub use pty::*;
 pub mod remote_desktop;
 pub mod rpc;
 pub mod session_views;
@@ -131,7 +133,6 @@ mod tests {
         let cases = [
             json!({"type": "session.send", "payload": {"sessionId": "s", "text": "go"}}),
             json!({"type": "git.commit", "payload": {"workspaceId": "w", "message": "m"}}),
-            json!({"type": "pty.resize", "payload": {"ptyId": "p", "cols": 80, "rows": 24}}),
             json!({"type": "workspace.rename", "payload": {"workspaceId": "w", "name": "demo"}}),
             json!({"type": "session.fork", "payload": {"sessionId": "s", "turnId": "t"}}),
             json!({"type": "session.forkRouted", "payload": {

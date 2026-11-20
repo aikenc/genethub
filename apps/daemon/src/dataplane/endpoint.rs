@@ -1,14 +1,14 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
     ErrorCode, ExchangeRequestHead, ExchangeResponseHead, ProtocolError, ProtocolIdentity, Reply,
-    Request, ServerFrame, TransportKind, CALL_METHOD, PROTOCOL_IDENTITY_METHOD,
+    Request, TransportKind, CALL_METHOD, PROTOCOL_IDENTITY_METHOD,
     WEB_PROTOCOL_VERSION,
 };
-use tokio::sync::{broadcast, mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tracing::Instrument;
 
@@ -22,7 +22,6 @@ use crate::state::Shared;
 
 const WRITER_COMMAND_QUEUE: usize = 1024;
 const STREAM_CHUNK_QUEUE: usize = 256;
-const EVENT_QUEUE: usize = 256;
 pub(crate) const SEND_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const RECEIVE_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RPC_BODY_BYTES: usize = 3 * 1024 * 1024;
@@ -444,56 +443,9 @@ impl ServerStream {
     }
 }
 
-/// Written into each terminal a peer was showing when it fell behind.
-const TERMINAL_GAP_NOTICE: &str = "\r\n[终端输出过快，部分输出没有送达本窗口]\r\n";
-/// Terminals are capped per machine; this only bounds ids whose close was lost.
-const MAX_GAP_TRACKED_TERMINALS: usize = 64;
-
-/// Forwards terminal bytes and reports gaps to the peer that fell behind.
-async fn forward_terminals(
-    mut terminals: broadcast::Receiver<ServerFrame>,
-    events: mpsc::Sender<ServerFrame>,
-    on_gap: impl Fn(u64),
-) {
-    let mut shown = BTreeSet::<String>::new();
-    loop {
-        let frame = match terminals.recv().await {
-            Ok(frame) => frame,
-            Err(broadcast::error::RecvError::Closed) => return,
-            Err(broadcast::error::RecvError::Lagged(missed)) => {
-                on_gap(missed);
-                for pty_id in &shown {
-                    let notice = ServerFrame::PtyOutput {
-                        pty_id: pty_id.clone(),
-                        data: TERMINAL_GAP_NOTICE.to_owned(),
-                    };
-                    if events.send(notice).await.is_err() {
-                        return;
-                    }
-                }
-                continue;
-            }
-        };
-        match &frame {
-            ServerFrame::PtyOutput { pty_id, .. } if shown.len() < MAX_GAP_TRACKED_TERMINALS => {
-                shown.insert(pty_id.clone());
-            }
-            ServerFrame::PtyClosed { pty_id, .. } => {
-                shown.remove(pty_id);
-            }
-            _ => {}
-        }
-        if events.send(frame).await.is_err() {
-            return;
-        }
-    }
-}
-
 pub(crate) struct PeerServices {
     pub(crate) state: Shared,
     pub(crate) access: PeerAccess,
-    event_sender: mpsc::Sender<ServerFrame>,
-    event_receiver: tokio::sync::Mutex<Option<mpsc::Receiver<ServerFrame>>>,
     pub(crate) carrier_kind: CarrierKind,
 }
 
@@ -513,7 +465,6 @@ struct PeerRuntime {
     handlers: JoinSet<()>,
     services: Arc<PeerServices>,
     writer_task: tokio::task::JoinHandle<()>,
-    fanout_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for PeerRuntime {
@@ -521,9 +472,6 @@ impl Drop for PeerRuntime {
         // This also runs when the serve future is cancelled (e.g. RTC teardown),
         // not just on the normal/error return paths below. No await in teardown.
         self.handlers.abort_all();
-        if let Some(task) = &self.fanout_task {
-            task.abort();
-        }
         self.writer_task.abort();
         if let Some(device_id) = &self.services.access.device_id {
             self.services.state.devices.mark_disconnected(device_id);
@@ -571,41 +519,18 @@ pub(crate) async fn serve_streams(
     let (writer_failed_tx, mut writer_failed) = oneshot::channel();
     let writer_task = tokio::spawn(run_writer(channel_writer, writer_rx, writer_failed_tx));
     let (commands_tx, mut commands) = mpsc::channel::<EndpointCommand>(WRITER_COMMAND_QUEUE);
-    let (event_sender, event_receiver) = mpsc::channel(EVENT_QUEUE);
     let services = Arc::new(PeerServices {
         state: state.clone(),
         access: access.clone(),
-        event_sender,
-        event_receiver: tokio::sync::Mutex::new(Some(event_receiver)),
         carrier_kind,
     });
 
-    let watcher = Principal::of(&state, &access);
     state.diagnostics.record(
         "stream",
         "data.endpoint",
         "online",
         Some(carrier_kind.as_str()),
     );
-    let fanout_task = state
-        .fanout
-        .get()
-        .filter(|_| watcher.is_full())
-        .map(|fanout| {
-            let terminals = fanout.subscribe();
-            let events = services.event_sender.clone();
-            let diagnostics = state.diagnostics.clone();
-            let carrier = carrier_kind.as_str();
-            tokio::spawn(forward_terminals(terminals, events, move |missed| {
-                diagnostics.record("dataplane", "terminal.fanout", "lagged", Some(carrier));
-                tracing::warn!(
-                    missed,
-                    carrier,
-                    "a peer fell behind terminal output; it keeps its connection and sees a gap notice"
-                );
-            }))
-        });
-
     if let Some(device_id) = &access.device_id {
         state.devices.mark_connected(device_id);
     }
@@ -614,7 +539,6 @@ pub(crate) async fn serve_streams(
         handlers: JoinSet::new(),
         services,
         writer_task,
-        fanout_task,
     };
 
     let receive_budget = Arc::new(Semaphore::new(RECEIVE_QUEUE_BYTES));
@@ -643,9 +567,6 @@ pub(crate) async fn serve_streams(
                     )?;
                 }
                 _ = peer.handlers.join_next(), if !peer.handlers.is_empty() => {}
-                _ = async { peer.fanout_task.as_mut().unwrap().await }, if peer.fanout_task.is_some() => {
-                    break Err(anyhow!("terminal output dispatcher stopped"));
-                }
                 command = commands.recv() => {
                     match command {
                         Some(EndpointCommand::Retire(stream_id)) => { peer.streams.remove(&stream_id); }
@@ -975,7 +896,7 @@ async fn handle_stream(mut stream: ServerStream, services: Arc<PeerServices>) ->
     if result.is_err() {
         stream.reset(RESET_PROTOCOL).await;
     }
-    if exchange_method != "events" {
+    {
         let operation = stream
             .diagnostic_operation
             .clone()
@@ -1051,7 +972,7 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
         Principal::PreviewShare { .. }
     ) && !matches!(
         method,
-        StreamMethod::Events | StreamMethod::ProtocolIdentity | StreamMethod::AssetPreview
+        StreamMethod::ProtocolIdentity | StreamMethod::AssetPreview
     ) {
         return send_error(
             stream,
@@ -1080,7 +1001,7 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
         .await;
     }
     match method {
-        StreamMethod::Events => handle_events(stream, services).await,
+        StreamMethod::Pty => super::pty::handle(stream, services).await,
         StreamMethod::Live => super::live::handle(stream, services).await,
         StreamMethod::Sync => super::sync::handle(stream, services).await,
         StreamMethod::ProtocolIdentity => handle_protocol_identity(stream, services).await,
@@ -1381,34 +1302,6 @@ pub(crate) async fn send_error(
 
 /// A subscribe for a session this peer already follows is always allowed; a
 /// new one is refused once the peer has used its whole allowance.
-async fn handle_events(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    let body = stream.read_body(0).await?;
-    if !body.is_empty() {
-        anyhow::bail!("events stream has no request body");
-    }
-    let Some(mut receiver) = services.event_receiver.lock().await.take() else {
-        return send_error(
-            stream,
-            409,
-            ErrorCode::Conflict,
-            "this peer already has an events stream",
-        )
-        .await;
-    };
-    stream
-        .respond(&ExchangeResponseHead {
-            status: 200,
-            metadata: serde_json::json!({ "codec": "json-u32be" }),
-            body_length: None,
-            error: None,
-        })
-        .await?;
-    while let Some(frame) = receiver.recv().await {
-        stream.write_message(&frame).await?;
-    }
-    stream.finish().await
-}
-
 async fn run_writer(
     mut channel: AuthenticatedWriter,
     mut commands: mpsc::Receiver<WriterCommand>,
@@ -1534,116 +1427,4 @@ mod tests {
         );
     }
 
-    fn terminal(pty_id: &str, data: &str) -> ServerFrame {
-        ServerFrame::PtyOutput {
-            pty_id: pty_id.into(),
-            data: data.into(),
-        }
-    }
-
-    fn terminal_text(event: ServerFrame) -> (String, String) {
-        match event {
-            ServerFrame::PtyOutput { pty_id, data } => (pty_id, data),
-            _ => panic!("expected terminal output"),
-        }
-    }
-
-    /// Lets the spawned forwarder run until it is parked again.
-    async fn settle() {
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
-    }
-
-    #[tokio::test]
-    async fn a_peer_behind_terminal_output_keeps_its_connection_and_sees_a_gap() {
-        let (terminal_tx, terminal_rx) = broadcast::channel(4);
-        let (events_tx, mut events_rx) = mpsc::channel(1);
-        let missed = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let counted = missed.clone();
-        let forwarder = tokio::spawn(forward_terminals(terminal_rx, events_tx, move |count| {
-            counted.fetch_add(count, std::sync::atomic::Ordering::SeqCst);
-        }));
-
-        terminal_tx.send(terminal("pty_a", "first")).unwrap();
-        settle().await;
-        // The single-slot queue holds `first`; `second` parks the forwarder on
-        // a full peer queue, so the flood below outruns this peer.
-        terminal_tx.send(terminal("pty_a", "second")).unwrap();
-        settle().await;
-        for index in 0..10 {
-            terminal_tx
-                .send(terminal("pty_a", &format!("flood-{index}")))
-                .unwrap();
-        }
-
-        let mut received = Vec::new();
-        while received.len() < 7 {
-            received.push(terminal_text(events_rx.recv().await.unwrap()));
-        }
-        let data: Vec<&str> = received.iter().map(|(_, data)| data.as_str()).collect();
-        assert_eq!(
-            data,
-            [
-                "first",
-                "second",
-                TERMINAL_GAP_NOTICE,
-                "flood-6",
-                "flood-7",
-                "flood-8",
-                "flood-9"
-            ]
-        );
-        assert!(received.iter().all(|(pty_id, _)| pty_id == "pty_a"));
-        assert_eq!(missed.load(std::sync::atomic::Ordering::SeqCst), 6);
-
-        terminal_tx.send(terminal("pty_a", "after")).unwrap();
-        assert_eq!(terminal_text(events_rx.recv().await.unwrap()).1, "after");
-        assert!(!forwarder.is_finished());
-        forwarder.abort();
-    }
-
-    #[tokio::test]
-    async fn a_closed_terminal_gets_no_gap_notice() {
-        let (terminal_tx, terminal_rx) = broadcast::channel(2);
-        let (events_tx, mut events_rx) = mpsc::channel(1);
-        let forwarder = tokio::spawn(forward_terminals(terminal_rx, events_tx, |_| {}));
-        terminal_tx.send(terminal("pty_gone", "bye")).unwrap();
-        terminal_tx
-            .send(ServerFrame::PtyClosed {
-                pty_id: "pty_gone".into(),
-                exit_code: Some(0),
-            })
-            .unwrap();
-        settle().await;
-        assert_eq!(terminal_text(events_rx.recv().await.unwrap()).1, "bye");
-        settle().await;
-        // The close now occupies the peer queue; `x` parks the forwarder
-        // behind it, so the flood below outruns this peer.
-        terminal_tx.send(terminal("pty_live", "x")).unwrap();
-        settle().await;
-        for index in 0..6 {
-            terminal_tx
-                .send(terminal("pty_live", &format!("y{index}")))
-                .unwrap();
-        }
-        assert!(matches!(
-            events_rx.recv().await.unwrap(),
-            ServerFrame::PtyClosed { .. }
-        ));
-        let mut rest = Vec::new();
-        while rest.len() < 4 {
-            rest.push(terminal_text(events_rx.recv().await.unwrap()));
-        }
-        assert_eq!(
-            rest,
-            [
-                ("pty_live".to_owned(), "x".to_owned()),
-                ("pty_live".to_owned(), TERMINAL_GAP_NOTICE.to_owned()),
-                ("pty_live".to_owned(), "y4".to_owned()),
-                ("pty_live".to_owned(), "y5".to_owned()),
-            ]
-        );
-        forwarder.abort();
-    }
 }
