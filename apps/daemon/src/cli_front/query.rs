@@ -780,38 +780,173 @@ fn command_schema(name: &str) -> Value {
 }
 
 fn output_schema(name: &str, streaming: bool) -> Value {
-    if matches!(name, "status" | "daemon.status") {
-        return object_input(
-            json!({"running":{"type":"boolean"}, "version":{"type":"string"}}),
-            &["running", "version"],
-        );
-    }
-    if matches!(name, "call" | "stream") {
-        return json!({"type":"object"});
-    }
-    let kind = match name {
-        "shell" => {
-            json!({"enum": ["shell.started", "shell.output", "shell.truncated", "shell.exit", "error"]})
+    match name {
+        "sync" | "call" | "stream" => json!({"type": "object"}),
+        "session.get" => {
+            let mut schema = single_output(name);
+            schema["properties"]["data"] =
+                object_input(json!({"summary": session_summary_schema()}), &["summary"]);
+            schema["properties"]["data"]["description"] = json!(
+                    "Current state only, including with legacy --summary. Read data.summary, not data.session.summary; use session narrative/rounds for messages. A failed read is unknown, never idle or absent success.");
+            schema
         }
-        "file.download" => {
-            json!({"enum": ["transfer.started", "transfer.progress", "transfer.result", "error"]})
+        "session.list" => {
+            let mut schema = single_output(name);
+            schema["properties"]["data"] = json!({
+                "type": "object",
+                "required": ["sessions", "complete", "machineId"],
+                "properties": {
+                    "sessions": {"type": "array", "items": session_summary_schema()},
+                    "complete": {"type": "boolean", "description": "Whether this query scope is complete; false is not evidence that a missing session does not exist"},
+                    "machineId": {"type": "string", "description": "Source machine; never mix its cursors with another machine"},
+                    "workspaceId": nullable_string(),
+                    "nextCursor": {"type": ["string", "null"], "description": "History page: pass unchanged to --cursor with the same machine, workspace, archive and activity choices; null ends paging. Default list is one page of 50; --active without a limit drains current work, not idle history"},
+                    "workspaceIds": {"type": "array", "items": {"type": "string"}},
+                    "cursor": {"type": "string", "description": "--since mode only: use with --since, never --cursor; continue even after complete:true to poll for later changes"},
+                    "removed": {"type": "array", "items": {"type": "string"}, "description": "--since mode only: remove these session IDs from the cached scope"},
+                    "reset": {"type": "boolean", "description": "--since mode only: discard the previous scoped snapshot before applying this response and its continuations"}
+                },
+                "oneOf": [
+                    {"required": ["workspaceId", "nextCursor"], "not": {"required": ["cursor"]}},
+                    {"required": ["workspaceIds", "cursor", "removed", "reset"], "not": {"required": ["nextCursor"]}}
+                ]
+            });
+            schema
         }
-        "file.transfer.status" => json!({"enum": ["transfer", "transfers"]}),
-        "file.transfer.cancel" => json!({"const": "transfer.cancel"}),
-        "update.live" | "update.app" => json!({"const": "update.status"}),
-        _ if name.starts_with("client.") => json!({"const": "client.debug"}),
-        _ if streaming => json!({"type": "string"}),
-        _ => json!({"const": name}),
-    };
-    object_input(
-        json!({
-            "schema": {"const": CLI_SCHEMA},
-            "type": kind,
-            "data": {},
-            "error": {"type":"object"}
+        "update.check" => single_output("update.check"),
+        "update.live" | "update.app" | "update.status" => single_output("update.status"),
+        "status" | "daemon.status" => json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["running", "version"],
+            "properties": {"running": {"type": "boolean"}, "version": {"type": "string"}},
+            "$comment": "Native process facts, not a genet.cli/v1 envelope. A successful query may report running:false."
         }),
-        &["schema", "type"],
-    )
+        _ if name.starts_with("client.") => single_output("client.debug"),
+        "file.download" => json!({
+            "type": "object",
+            "$comment": "JSON Lines; transfer.started first, transfer.progress every 10s \
+                         while waiting, then transfer.result (completed, or waited:false \
+                         after --timeout) or error (transferFailed, transferInterrupted, \
+                         transferCanceled, destinationExists). Completion means the file \
+                         was verified against the source's SHA-256 and renamed into place.",
+            "required": ["schema", "type"],
+            "properties": {"schema": {"const": CLI_SCHEMA},
+                "type": {"enum": ["transfer.started", "transfer.progress", "transfer.result", "error"]}},
+        }),
+        "file.transfer.status" => {
+            let mut schema = single_output("transfer");
+            schema["properties"]["type"] = json!({"enum": ["transfer", "transfers"]});
+            schema
+        }
+        "file.transfer.cancel" => single_output("transfer.cancel"),
+        _ if !streaming => single_output(name),
+        "shell" => command_output(),
+        _ => stream_output(),
+    }
+}
+
+fn command_output() -> Value {
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$comment": "JSON Lines: one envelope per line, in order",
+        "type": "object",
+        "required": ["schema", "type"],
+        "properties": {
+            "schema": {"const": CLI_SCHEMA},
+            "type": {
+                "enum": [
+                    "shell.started",
+                    "shell.output",
+                    "shell.truncated",
+                    "shell.exit",
+                    "error",
+                ],
+            },
+        },
+        "x-terminalTypes": ["shell.exit", "error"],
+        "x-streams": ["stdout", "stderr"],
+        "x-exitCode": "shell.exit.data.exitCode, not the exit code of this process",
+        "x-timedOut": "shell.exit.data.timedOut: the command was ended because it \
+                       reached --timeout rather than because it finished. Its exit \
+                       code is the one for being killed, which on its own would not \
+                       tell you that retrying with more time is the sensible thing.",
+        "x-truncated": "shell.truncated, if present, means the output did not fit in \
+                        --max-output: the records before it are the beginning and the \
+                        ones after it are the end, and droppedBytes is what was in \
+                        between. The kept end arrives after this record rather than \
+                        in its place in the stream.",
+    })
+}
+
+fn single_output(name: &str) -> Value {
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schema", "type", "data"],
+        "properties": {
+            "schema": {"const": CLI_SCHEMA},
+            "type": {"const": name},
+            "data": {"type": "object"},
+        }
+    })
+}
+
+// Describe the CLI's useful state fields without cloning the entire evolving
+// protocol type; optional coordination/interaction projections remain additive.
+fn session_summary_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["id", "workspaceId", "agentId", "status", "archived", "createdAtMs", "updatedAtMs"],
+        "properties": {
+            "id": {"type": "string"},
+            "workspaceId": {"type": "string"},
+            "agentId": {"type": "string"},
+            "title": nullable_string(),
+            "status": {"type": "string", "description": "Native execution status; inspect interactionSummary and coordination for pending input/work independently"},
+            "modelId": nullable_string(),
+            "labels": {"type": "array", "items": {"type": "string"}},
+            "archived": {"type": "boolean"},
+            "createdAtMs": {"type": "integer"},
+            "updatedAtMs": {"type": "integer"},
+            "interactionSummary": {"type": "object", "description": "Optional pending user-interaction projection; absence is not a history transcript"},
+            "coordination": {"type": "object", "description": "Optional current coordination obligations, independent of native status"}
+        }
+    })
+}
+
+/// A watched conversation prints many lines, but not a second envelope shape:
+/// each line is the same three fields with a different `type`, and the last one
+/// is always terminal so a reader knows it is done without relying on EOF —
+/// which could equally mean the pipe broke.
+fn stream_output() -> Value {
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$comment": "JSON Lines: one envelope per line, in order",
+        "type": "object",
+        "required": ["schema", "type"],
+        "properties": {
+            "schema": {"const": CLI_SCHEMA},
+            "type": {"enum": [
+                "session.created",
+                "session.attached",
+                "session.desync",
+                "session.event",
+                "session.result",
+                "error",
+            ]},
+        },
+        "x-terminalTypes": ["session.result", "error"],
+        "x-resultStatuses": [
+            "completed", "failed", "canceled", "waiting",
+            "detached", "timedOut", "disconnected", "running", "accepted",
+        ],
+    })
+}
+
+fn nullable_string() -> Value {
+    json!({"type": ["string", "null"], "minLength": 1})
 }
 
 /// Adds the global selectors to a command's input schema, but only where they
@@ -1234,6 +1369,73 @@ mod tests {
         assert_eq!(routed["target"]["machineId"], "m_far");
         assert_eq!(routed["target"]["resolvedFrom"], "--machine");
         assert_eq!(routed["target"]["credential"], "pairedDeviceSecret");
+    }
+
+    fn schema_extends(reference: &Value, actual: &Value) -> bool {
+        match (reference, actual) {
+            (Value::Object(reference), Value::Object(actual)) => {
+                reference.iter().all(|(key, value)| {
+                    actual
+                        .get(key)
+                        .is_some_and(|candidate| schema_extends(value, candidate))
+                })
+            }
+            (Value::Array(reference), Value::Array(actual)) => reference.iter().all(|value| {
+                actual
+                    .iter()
+                    .any(|candidate| schema_extends(value, candidate))
+            }),
+            _ => reference == actual,
+        }
+    }
+
+    #[test]
+    fn published_cli_schemas_preserve_baseline() {
+        let reference: Value = serde_json::from_str(include_str!(
+            "../../../../docs/proposals/cli-schema-baseline.json"
+        ))
+        .expect("published CLI schema baseline");
+        assert_eq!(
+            reference["source"],
+            "d3ac1303be4f1e5102ded8302047173769197d2d"
+        );
+        let commands = reference["commands"].as_array().expect("baseline commands");
+        assert_eq!(commands.len(), 86);
+        let mut missing = Vec::new();
+        for command in commands {
+            let name = command["name"].as_str().expect("baseline command name");
+            if !command_names().contains(&name) {
+                missing.push(name.to_owned());
+                continue;
+            }
+            let actual = command_schema(name);
+            for kind in ["inputSchema", "outputSchema"] {
+                if let Some(schema) = command.get(kind) {
+                    for (key, value) in schema.as_object().expect("object schema") {
+                        if key == "properties" {
+                            for (field, rule) in value.as_object().expect("schema properties") {
+                                if !actual[kind][key]
+                                    .get(field)
+                                    .is_some_and(|current| schema_extends(rule, current))
+                                {
+                                    missing.push(format!("{name}.{kind}.{field}"));
+                                }
+                            }
+                        } else if !actual[kind]
+                            .get(key)
+                            .is_some_and(|current| schema_extends(value, current))
+                        {
+                            missing.push(format!("{name}.{kind}.{key}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "published schema regressed: {}",
+            missing.join(", ")
+        );
     }
 
     #[test]

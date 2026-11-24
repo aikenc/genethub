@@ -19,7 +19,7 @@ const requiredChecksByStage = {
   R2: ["decision"],
   E0: ["boundary", "physical"],
   E1: ["team-baseline"],
-  S: ["simplicity", "single-definition", "generic-cli", "guide"],
+  S: ["simplicity", "single-definition", "generic-cli", "schema", "test-retention", "guide"],
   Delivery: ["dev3"],
 };
 // Items judged by the simplicity gate rather than by test runs.
@@ -30,6 +30,8 @@ const simplicityItems = {
     "registry.scopeDispatchArms", "workbench.scopeWrappers"],
   "S-generic-cli": ["cli.requestConstructions", "cli.replyMatches", "protocol.requestNames", "protocol.callNames"],
 };
+
+const protectionItems = { "S-schema": "cliSchema", "S-test-retention": "testRetention" };
 
 function readJson(file) {
   return JSON.parse(readFileSync(file, "utf8"));
@@ -42,7 +44,7 @@ export function checksFromPolicy(policy) {
   const ids = new Set();
   for (const item of policy.requirements) {
     if (!item.id || ids.has(item.id) || !item.reference || !item.description ||
-        !["static", "cases", "delivery", "simplicity", "unwired"].includes(item.check) ||
+        !["static", "cases", "delivery", "simplicity", "protection", "unwired"].includes(item.check) ||
         (item.check === "cases" && (!Array.isArray(item.cases) || !item.cases.length ||
           item.cases.some(id => typeof id !== "string" || !id)))) {
       throw Error(`invalid or duplicate acceptance item: ${item.id}`);
@@ -55,11 +57,12 @@ export function checksFromPolicy(policy) {
     }
   }
   const boundaries = { "P0-retirement": "static", "Delivery-dev3": "delivery",
-    ...Object.fromEntries(Object.keys(simplicityItems).map(id => [id, "simplicity"])) };
+    ...Object.fromEntries(Object.keys(simplicityItems).map(id => [id, "simplicity"])),
+    ...Object.fromEntries(Object.keys(protectionItems).map(id => [id, "protection"])) };
   for (const item of policy.requirements) {
     const expected = boundaries[item.id];
     if (expected && item.check !== expected) throw Error(`acceptance boundary ${item.id} must use ${expected}`);
-    if (!expected && ["static", "delivery", "simplicity"].includes(item.check)) {
+    if (!expected && ["static", "delivery", "simplicity", "protection"].includes(item.check)) {
       throw Error(`acceptance item ${item.id} requires its own evidence`);
     }
   }
@@ -125,6 +128,12 @@ export function evaluateCompletion(checks, { candidate, staticReport, simplicity
       return { ...base, state: staticReport.ok ? "通过" : "失败", findings: staticReport.findings, inventory: staticReport.inventory };
     }
     if (item.check === "delivery") return { ...base, ...delivery };
+    if (item.check === "protection") {
+      const protection = simplicityReport?.safeguards?.[protectionItems[id]];
+      const checked = simplicityReport?.mode === "complete" && protection?.ok === true;
+      return { ...base, state: checked ? "通过" : protection?.ok === false ? "失败" : "缺证据",
+        findings: protection?.findings ?? [], reason: protection?.reason };
+    }
     if (item.check === "simplicity") {
       const rows = (simplicityReport?.metrics ?? []).filter(row => simplicityItems[id].includes(row.metric));
       const failed = rows.filter(row => !row.ok).map(row => `${row.metric} ${row.value}>${row.limit}`);
@@ -146,7 +155,7 @@ export function evaluateCompletion(checks, { candidate, staticReport, simplicity
   };
   if (local) {
     local.ok = clean && staticReport.ok && local.sameArtifacts && local.missing.length === 0
-      && checks.every((check, index) => !["cases", "simplicity"].includes(check.check) || results[index].state === "通过");
+      && checks.every((check, index) => !["cases", "simplicity", "protection"].includes(check.check) || results[index].state === "通过");
   }
   return { ok: clean && results.every(row => row.state === "通过"), candidate, results, rejectedRuns, local };
 }
@@ -194,7 +203,7 @@ function verifyDelivery(space, candidate) {
 
 function simplicityGate(openRoot, sha) {
   const result = spawnSync("python3", ["scripts/sync-simplicity-gate.py", "complete", "--rev", sha],
-    { cwd: openRoot, encoding: "utf8", timeout: 120_000 });
+    { cwd: openRoot, encoding: "utf8", timeout: 190_000 });
   try { return JSON.parse(result.stdout); }
   catch { return { mode: "complete", budgetErrors: [`simplicity gate failed to run: ${result.stderr?.trim()}`], metrics: [] }; }
 }

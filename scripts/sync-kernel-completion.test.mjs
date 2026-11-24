@@ -135,3 +135,20 @@ test("simplicity items pass only on a complete-mode report that met every bound 
   assert.equal(judge(undefined).state, "未达标");
   assert.equal(judge({ ...report("complete", 0), metrics: report("complete", 0).metrics.slice(1) }).state, "未达标");
 });
+
+test("schema and test retention protection cannot be skipped for local completion", () => {
+  const policy = JSON.parse(readFileSync(new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url), "utf8"));
+  const required = checksFromPolicy(policy).filter(item => item.check === "protection");
+  assert.deepEqual(required.map(row => row.id), ["S-schema", "S-test-retention"]);
+  const rows = [...checks, ...required];
+  const runs = [run("one", "subcase"), run("two", "another")];
+  const safeguards = { cliSchema: { ok: true }, testRetention: { ok: true } };
+  const verify = (mode, protections) => evaluate(runs, {
+    localCases: ["subcase", "another"],
+    simplicityReport: { mode, safeguards: protections },
+  }, rows).local.ok;
+  assert.equal(verify("complete", safeguards), true);
+  assert.equal(verify("check", safeguards), false);
+  assert.equal(verify("complete", { ...safeguards, cliSchema: { ok: null } }), false);
+  assert.equal(verify("complete", { ...safeguards, testRetention: { ok: false } }), false);
+});

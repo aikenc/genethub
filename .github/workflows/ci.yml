@@ -73,7 +73,7 @@ jobs:
           node scripts/ci-sync-contract.mjs
       # Code and protocol size may only go down: each budgeted metric must stay
       # at or below its ratcheted ceiling. See docs/sync-framework-guide.md.
-      - name: Sync simplicity budget must not regress
+      - name: Sync budget, published schema baseline, and test retention must not regress
         run: |
           python3 scripts/sync-simplicity-gate.test.py
           python3 scripts/sync-simplicity-gate.py check --verify-adopted
@@ -260,6 +260,7 @@ jobs:
       # only "exit code 101" to everyone else, including whoever is looking at a
       # red release tag. `--no-fail-fast` so one broken case does not hide the
       # rest.
+      # Includes the CLI schema generation regression against the pinned stdout.
       - name: Run the workspace tests
         run: |
           set -uo pipefail

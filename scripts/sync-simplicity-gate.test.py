@@ -18,6 +18,33 @@ def mutated(change):
     return gate.validate_budget(budget)
 
 
+class PublishedContracts(unittest.TestCase):
+    def test_schema_baseline_contents_are_pinned(self):
+        raw = (gate.ROOT / gate.CLI_SCHEMA_BASELINE).read_text()
+        self.assertIsNone(gate.verify_schema_baseline(raw))
+        changed = json.loads(raw)
+        changed["commands"][0]["inputSchema"].pop("required")
+        self.assertIsNotNone(gate.verify_schema_baseline(json.dumps(changed)))
+        self.assertIsNotNone(gate.verify_schema_baseline(None))
+
+    def test_loss_of_active_rust_or_typescript_test_requires_explicit_replacement(self):
+        before = gate.test_counts([
+            ("src/lib.rs", b"#[test]\nfn old() {}\n#[tokio::test]\nasync fn other() {}"),
+            ("src/panel.test.tsx", b"  it('previous', () => {});\n  test.each([1])('matrix', () => {});"),
+        ])
+        after = gate.test_counts([
+            ("src/lib.rs", b"#[test]\nfn old() {}"),
+            ("src/panel.test.tsx", b"  it.skip('previous', () => {});\n  test.each([1])('matrix', () => {});"),
+            ("testing/deprecated/archive/panel.test.tsx", b"it('previous', () => {});"),
+        ])
+        self.assertEqual(before, {"Rust": 2, "TypeScript": 2})
+        self.assertEqual(after, {"Rust": 1, "TypeScript": 1})
+        self.assertEqual(len(gate.test_reductions(before, after, "Remove unused harness")), 2)
+        self.assertEqual(len(gate.test_reductions(before, after, "Test-Replaced: previous -> previous")), 2)
+        msg = "Strengthen parity\n\nTest-Replaced: previous -> actual browser parity"
+        self.assertEqual(gate.test_reductions(before, after, msg), [])
+
+
 class BudgetCannotBeLoosened(unittest.TestCase):
     def test_committed_budget_is_valid(self):
         self.assertEqual(gate.validate_budget(BUDGET), [])

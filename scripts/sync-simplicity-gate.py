@@ -10,6 +10,7 @@ How to reduce a metric is described in docs/sync-framework-guide.md.
 """
 import argparse
 import fnmatch
+import hashlib
 import importlib.util
 import json
 import os
@@ -72,6 +73,14 @@ METRICS = [
     *sorted(ZERO_TARGETS),
 ]
 FAMILY_METRICS = ["cli-front", "protocol", "daemon-sync", "daemon-state", "workbench-state"]
+
+CLI_SCHEMA_BASELINE = "docs/proposals/cli-schema-baseline.json"
+CLI_SCHEMA_SOURCE = "d3ac1303be4f1e5102ded8302047173769197d2d"
+CLI_SCHEMA_DIGEST = "3ef041b380c1c7c0fb36032ec40778657c6d186dfbd8b5509afb059eb123ddbb"
+CLI_SCHEMA_TEST = "cli_front::query::tests::published_cli_schemas_preserve_baseline"
+RUST_TEST = re.compile(rb"(?m)^\s*#\[(?:[A-Za-z_][\w]*::)*test(?:\([^\n]*\))?\]")
+TS_TEST = re.compile(rb"(?m)^\s*(?:it|test)(?:(?:\.each)?\s*\(|\.each\s*`)")
+REPLACEMENT = re.compile(r"^Test-Replaced: (.+?) -> (.+)$", re.M)
 
 REQUEST_ATTR = re.compile(r'#\[serde\(\s*rename\s*=\s*"([^"]+)"([^\]]*)\)\]')
 VARIANT = re.compile(r"^    [A-Z][A-Za-z0-9]*\b", re.M)
@@ -172,6 +181,76 @@ def measure(revision, families):
 def read_blob(revision, path):
     result = subprocess.run(["git", "show", f"{revision}:{path}"], capture_output=True, cwd=ROOT)
     return result.stdout.decode() if result.returncode == 0 else None
+
+
+def verify_schema_baseline(raw):
+    if raw is None:
+        return "CLI schema baseline is missing"
+    try:
+        baseline = json.loads(raw)
+        envelope = {"schema": "genet.cli/v1", "type": "schema",
+                    "data": {"commands": baseline["commands"]}}
+        stdout = json.dumps(envelope, ensure_ascii=False, sort_keys=True,
+                            separators=(",", ":")) + "\n"
+        digest = hashlib.sha256(stdout.encode()).hexdigest()
+        if (baseline.get("source") != CLI_SCHEMA_SOURCE or
+                baseline.get("stdoutSha256") != CLI_SCHEMA_DIGEST or digest != CLI_SCHEMA_DIGEST):
+            return "CLI schema baseline differs from the recorded d3ac1303 stdout"
+    except (TypeError, KeyError, ValueError):
+        return "invalid CLI schema baseline"
+    return None
+
+
+def test_counts(files):
+    counts = {"Rust": 0, "TypeScript": 0}
+    for name, body in files:
+        if name.startswith("testing/deprecated/"):
+            continue
+        path = Path(name)
+        if {"fixture", "fixtures", "testdata"}.intersection(path.parts[:-1]):
+            continue
+        if path.suffix == ".rs":
+            counts["Rust"] += len(RUST_TEST.findall(body))
+        elif path.suffix in {".ts", ".tsx", ".mts", ".cts"}:
+            counts["TypeScript"] += len(TS_TEST.findall(body))
+    return counts
+
+
+def test_reductions(before, after, message):
+    replacements = [(old.strip(), new.strip()) for old, new in REPLACEMENT.findall(message)]
+    if any(old and new and old != new for old, new in replacements):
+        return []
+    return [f"{language} test count {previous} -> {after[language]}; add Test-Replaced: <old test> -> <new test>"
+            for language, previous in before.items() if after[language] < previous]
+
+
+def test_retention(revision, parents, staged):
+    counts = test_counts(ledger.blobs(revision))
+    message = "" if staged else ledger.git("show", "-s", "--format=%B", revision).decode()
+    errors = [error for parent in parents
+              for error in test_reductions(test_counts(ledger.blobs(parent)), counts, message)]
+    return {"ok": not errors, "counts": counts, "findings": errors}
+
+
+def schema_guard(revision, run):
+    error = verify_schema_baseline(read_blob(revision, CLI_SCHEMA_BASELINE))
+    if error:
+        return {"ok": False, "findings": [error]}
+    if not run:
+        return {"ok": None, "findings": [], "reason": "runtime schema comparison runs in Rust CI and at complete"}
+    head = resolve("HEAD")
+    changes = ledger.git("status", "--porcelain", "--", "*.rs", "Cargo.toml", "Cargo.lock", CLI_SCHEMA_BASELINE)
+    if revision != head or changes:
+        return {"ok": False, "findings": ["CLI schema comparison requires the exact checked-out candidate"]}
+    try:
+        result = subprocess.run(
+            ["cargo", "test", "-p", "genet-daemon", "--lib", CLI_SCHEMA_TEST, "--", "--exact"],
+            capture_output=True, text=True, timeout=180, cwd=ROOT,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return {"ok": False, "findings": [f"could not run CLI schema regression: {error}"]}
+    ok = result.returncode == 0 and "1 passed; 0 failed" in result.stdout
+    return {"ok": ok, "findings": [] if ok else [(result.stdout + result.stderr)[-2400:]]}
 
 
 def validate_budget(budget, adopted_measured=ADOPTED_VALUES):
@@ -276,8 +355,9 @@ def main(argv):
         print(json.dumps({"revision": revision, "metrics": measured}, indent=2))
         return 0
     errors = validate_budget(budget)
+    staged = args.rev == "INDEX"
+    parents = [resolve("HEAD")] if staged else ledger.git("show", "-s", "--format=%P", revision).decode().split()
     if not errors:
-        parents = [resolve("HEAD")] if args.rev == "INDEX" else ledger.git("show", "-s", "--format=%P", revision).decode().split()
         for parent in parents:
             previous = read_blob(parent, "docs/proposals/sync-simplicity-budget.json")
             errors.extend(validate_ratchet(budget, json.loads(previous) if previous else None, parent))
@@ -303,8 +383,15 @@ def main(argv):
         return 0
     rows = evaluate(budget, measured, args.mode)
     failed = [row for row in rows if not row["ok"]]
+    test_guard = test_retention(revision, parents, staged)
+    schema = schema_guard(revision, run=args.mode == "complete" and not failed and not errors)
+    safeguards = {"cliSchema": schema, "testRetention": test_guard}
+    protected = all(row["ok"] is not False for row in safeguards.values())
+    if args.mode == "complete":
+        protected = all(row["ok"] is True for row in safeguards.values())
     report = {
-        "mode": args.mode, "revision": revision, "ok": not errors and not failed,
+        "mode": args.mode, "revision": revision, "ok": not errors and not failed and protected,
+        "safeguards": safeguards,
         "budgetErrors": errors, "failed": [row["metric"] for row in failed],
         "ratchetable": [row["metric"] for row in rows if row["ratchetable"]],
         "guide": GUIDE, "notes": notes, "metrics": rows,
