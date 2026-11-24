@@ -7,7 +7,6 @@
  * agent's `Capabilities` decide which controls exist (`web-workbench.md` §7).
  */
 
-import type { HubMachine } from "@genehub/proto";
 import type { Endpoint, Target } from "../protocol/target";
 export type { Endpoint, Target } from "../protocol/target";
 
@@ -20,15 +19,8 @@ import {
   type PairedMachine,
   readPairingLink,
   rememberMachine,
+  watchPairedMachines,
 } from "../devices/machines";
-import {
-  Client,
-  type WebSocketLike,
-} from "../protocol/client";
-
-/** The local machine's entry, for shells that have one. */
-export const LOCAL_TARGET = "local";
-
 export interface Notification {
   title: string;
   body?: string;
@@ -70,6 +62,7 @@ export interface Host {
    * and gets no switcher rather than a list of one.
    */
   targets?(options?: { requireComplete?: boolean }): Promise<Target[]>;
+  watchTargets?(listener: () => void): () => void;
   /**
    * Switches to one of them, returning where to connect.
    *
@@ -171,49 +164,11 @@ export interface Host {
   retry?(): Promise<void>;
 }
 
-/**
- * Tauri injects this; its absence is how we know we are in a browser.
- *
- * Only when `withGlobalTauri` is on, which is why the desktop config sets it and
- * a test there pins it: without it this object is missing, the packaged app
- * decides it is a browser, and it goes looking for an address in the URL of a
- * page that has no URL — which is a first run that says "没有可连接的机器" on a
- * machine whose daemon is running perfectly.
- */
-interface TauriGlobal {
-  core: {
-    invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
-  };
-  event?: {
-    listen(name: string, handler: () => void): Promise<() => void>;
-  };
-}
-
-declare global {
-  interface Window {
-    __TAURI__?: TauriGlobal;
-  }
-}
-
-/**
- * Cached, because which shell we are in cannot change while the page is open,
- * and because a fresh object every call would make this unusable as a React
- * dependency — see the note above `openConnection` in `App.tsx`.
- *
- * Keyed on the thing it decides from rather than cached outright, so it stays
- * honest if the answer does change: that never happens in a real page, and it
- * happens in every test that covers both shells.
- */
-let detected: { desktop: boolean; host: Host } | null = null;
+let detected: Host | undefined;
 
 export function detectHost(): Host {
-  // Desktop WebView is always an ordinary browser: the remote stable page
-  // has no Tauri bridge. Loopback admission stays on the CLI/shell, not the page.
-  const desktop = false;
-  if (!detected || detected.desktop !== desktop) {
-    detected = { desktop, host: browserHost() };
-  }
-  return detected.host;
+  // Desktop WebView is always an ordinary browser; the hosted page has no native bridge.
+  return detected ??= browserHost();
 }
 
 /**
@@ -226,6 +181,7 @@ export function browserHost(
 ): Host {
   return {
     kind: "browser",
+    watchTargets: watchPairedMachines,
     async cacheScope() {return "browser-paired";},
     async endpoint() {
       const fragment = new URLSearchParams(location.hash.replace(/^#/, ""));
@@ -315,283 +271,6 @@ export function browserHost(
 }
 
 /**
- * The desktop shell already has the daemon running as a sidecar, so it knows
- * the loopback port and asks the shell for a fresh one-use admission rather
- * than making the user pair with their own machine.
- */
-export function desktopHost(
-  socketFactory?: (url: string) => WebSocketLike,
-): Host {
-  const tauri = window.__TAURI__!;
-  const local = async (): Promise<Endpoint | null> => {
-    const found = await tauri.core.invoke<DaemonEndpoint | null>(
-      "daemon_endpoint",
-    );
-    if (!found) return null;
-    return {
-      url: found.url,
-      via: "loopback",
-      label: "这台电脑",
-      fingerprint: found.fingerprint,
-      localServerProof: {
-        proof: found.serverProof,
-        challenge: found.challenge,
-        pid: found.pid,
-        machineId: found.machineId,
-        fingerprint: found.fingerprint,
-        expiresAt: found.expiresAt,
-      },
-    };
-  };
-  return {
-    kind: "desktop",
-    endpoint: local,
-    async targets(options) {
-      // This computer first, and always present even when its daemon is down —
-      // dropping it would make a failed start look like the machine no longer
-      // exists, and the row is where "离线" gets said.
-      const here = await local().catch(() => null);
-      const paired = listMachines().map((machine) => ({
-        id: machine.machineId,
-        deviceHandle: machine.machineId,
-        label: machine.name,
-        kind: "remote" as const,
-        fingerprint: machine.fingerprint,
-      }));
-      const known = [
-        here?.fingerprint,
-        ...paired.map((target) => target.fingerprint),
-      ];
-
-      // Everything the Hub knows about, on top. Silently absent when it cannot
-      // be asked: the local rows are the ones that still work with the network
-      // down, and burying them under an error about an account server is the
-      // wrong trade at the moment somebody is trying to open their own laptop.
-      const account = here
-        ? await hubMachines(here, socketFactory).catch(error => { if(options?.requireComplete)throw error;return []; })
-        : [];
-      return [
-        {
-          id: LOCAL_TARGET,
-          deviceHandle: here?.localServerProof?.machineId,
-          label: "这台电脑",
-          kind: "local" as const,
-          online: here !== null,
-        },
-        ...paired,
-        // By fingerprint, because the Hub's ids and the ids a local pairing
-        // recorded are different namespaces for the same computers. The one
-        // this app is running on is in the account's list too, and showing it
-        // twice would offer a second row that reaches the daemon underfoot by
-        // going out to a relay and back.
-        ...account
-          .filter((machine) => !known.includes(machine.fingerprint))
-          .map((machine) => ({
-            id: machine.id,
-            deviceHandle: machine.deviceHandle,
-            label: machine.name,
-            kind: "remote" as const,
-            online: machine.online,
-            fingerprint: machine.fingerprint,
-          })),
-      ];
-    },
-    async openTarget(id) {
-      if (id === LOCAL_TARGET) {
-        const here = await local();
-        if (!here) throw new Error("这台电脑上的后台进程没有在运行。");
-        return here;
-      }
-      const machine = listMachines().find((entry) => entry.machineId === id);
-      if (machine) return reach(machine, machine.endpoint);
-
-      // Not in the local roster, so it came from the account. The ticket is
-      // minted through this machine's own daemon, which means switching keeps
-      // working after the connection to the *other* machine drops — the one
-      // moment a client that asked the far end would have nobody to ask.
-      const here = await local();
-      if (!here)
-        throw new Error(
-          "这台电脑上的后台进程没有在运行，没法替你去连别的机器。",
-        );
-      // One short-lived connection for both asks: a separate hub.machines dial
-      // used to open a second handshake just to read a label, and would fail
-      // the whole switch if the daemon hiccupped between the two.
-      const switched = await onDaemon(
-        here,
-        async (client) => {
-          const ticket = await client.call({
-            type: "hub.connect",
-            payload: { machineId: id },
-          });
-          if (ticket?.type !== "hubTicket") return null;
-          const account = await client.readObject<HubMachine[]>("hub-machines").catch(() => []);
-          return {
-            url: ticket.data.url,
-            via: "relay" as const,
-            label: account.find((entry) => entry.id === id)?.name ?? "远程机器",
-            fingerprint: ticket.data.fingerprint,
-            channelCredential: {
-              capabilityId: ticket.data.channelCapability,
-              secret: ticket.data.channelSecret,
-            },
-            fabricRouteTicket: ticket.data.fabricRouteTicket,
-            fabricAuthorizationExpiresAt: ticket.data.fabricAuthorizationExpiresAt,
-            bulk: ticket.data.bulk ? {
-              url: ticket.data.bulk.url,
-              fabricRouteTicket: ticket.data.bulk.fabricRouteTicket,
-              fabricAuthorizationExpiresAt: ticket.data.bulk.fabricAuthorizationExpiresAt,
-              channelCredential: { capabilityId: ticket.data.bulk.channelCapability, secret: ticket.data.bulk.channelSecret },
-            } : undefined,
-          };
-        },
-        socketFactory,
-      );
-      if (!switched) throw new Error("这台机器不在你的账号下。");
-      return switched;
-    },
-    notify(notification) {
-      void tauri.core.invoke("notify", { ...notification });
-    },
-    openExternal(url) {
-      void tauri.core.invoke("open_external", { url });
-    },
-    installUpdate(path) {
-      return tauri.core.invoke("install_update", { path });
-    },
-    openWindow(url) {
-      void tauri.core.invoke("open_window", { url });
-    },
-    window: {
-      minimize() {
-        void tauri.core.invoke("window_minimize");
-      },
-      toggleMaximize() {
-        return tauri.core.invoke<boolean>("window_toggle_maximize");
-      },
-      isMaximized() {
-        return tauri.core.invoke<boolean>("window_is_maximized");
-      },
-      close() {
-        void tauri.core.invoke("window_close");
-      },
-      setBackground(dark) {
-        void tauri.core.invoke("set_window_background", { dark });
-      },
-    },
-    async pickDirectory(initialDirectory) {
-      return tauri.core.invoke<string | null>("pick_directory", {
-        initialDirectory: initialDirectory ?? null,
-      });
-    },
-    async pickWorkspaceFile(initialDirectory) {
-      return tauri.core.invoke<string | null>("pick_workspace_file", {
-        initialDirectory: initialDirectory ?? null,
-      });
-    },
-    openLogs() {
-      void tauri.core.invoke("open_logs");
-    },
-    async appVersion() {
-      return tauri.core.invoke<string>("app_version");
-    },
-    onEndpointChange(listener) {
-      return subscribe(tauri, "genehub://daemon", listener);
-    },
-    onPairRequested(listener) {
-      return subscribe(tauri, "genehub://pair", listener);
-    },
-    onUpdateRequested(listener) {
-      return subscribe(tauri, "genehub://update", listener);
-    },
-    onClaimRequested(listener) {
-      return subscribe(tauri, "genehub://claim", listener);
-    },
-    async problem() {
-      return tauri.core.invoke<string | null>("daemon_problem");
-    },
-    async retry() {
-      // The error is read back through `problem()` rather than thrown: this is
-      // called from a button whose job is to leave the screen truthful, not to
-      // produce a value.
-      await tauri.core.invoke("restart_daemon").catch(() => undefined);
-    },
-  };
-}
-
-/**
- * The account's machines, asked of this machine's own daemon.
- *
- * The daemon is the only thing here that can ask: it holds the uplink
- * credential, and this app deliberately holds no account credential of its own
- * — it is the open-source workbench, and account code is not shipped inside it
- * (`genethub-cloud/desktop/README.md`). An empty list is the honest answer for
- * a machine that was never paired with a Hub.
- */
-async function hubMachines(
-  endpoint: Endpoint,
-  socketFactory?: (url: string) => WebSocketLike,
-): Promise<HubMachine[]> {
-  return onDaemon(endpoint, client => client.readObject<HubMachine[]>("hub-machines"), socketFactory);
-}
-
-/**
- * Runs one exchange on a connection of its own, and hangs up.
- *
- * Not the workbench's connection, because that one has moved: after switching
- * to another machine it points there, and these questions are for the daemon on
- * this computer. A socket that lives for one request costs a handshake on a
- * loopback port and saves keeping a second live client in sync with the first.
- */
-async function onDaemon<T>(
-  endpoint: Endpoint,
-  exchange: (client: Client) => Promise<T>,
-  socketFactory?: (url: string) => WebSocketLike,
-): Promise<T> {
-  const client = new Client({
-    url: endpoint.url,
-    clientName: "genehub-app",
-    credential: endpoint.credential,
-    channelCredential: endpoint.channelCredential,
-    fabricRouteTicket: endpoint.fabricRouteTicket,
-    fabricAuthorizationExpiresAt: endpoint.fabricAuthorizationExpiresAt,
-    localServerProof: endpoint.localServerProof,
-    rtcEnabled: false,
-    ...(socketFactory ? { socketFactory } : {}),
-  });
-  // Wait until ready (or give up) rather than failing on the first
-  // `reconnecting` flicker: a daemon that is mid-restart would otherwise make
-  // every machine switch and every Hub directory read look permanently dead.
-  const ready = new Promise<void>((resolve, reject) => {
-    let stop = () => {};
-    const timer = setTimeout(() => {
-      stop();
-      reject(new Error("这台电脑上的后台进程没有回应。"));
-    }, 3_000);
-    stop = client.onStateChange((state) => {
-      if (state === "ready") {
-        clearTimeout(timer);
-        stop();
-        resolve();
-        return;
-      }
-      if (state === "closed") {
-        clearTimeout(timer);
-        stop();
-        reject(new Error("这台电脑上的后台进程没有在运行。"));
-      }
-    });
-  });
-  client.connect();
-  try {
-    await ready;
-    return await exchange(client);
-  } finally {
-    client.close();
-  }
-}
-
-/**
  * What it takes to reach a machine we paired with.
  *
  * The credential has to ride along: a machine reached through a rendezvous
@@ -608,34 +287,4 @@ function reach(paired: PairedMachine | null, url: string): Endpoint {
       ? { deviceId: paired.deviceId, secret: paired.secret }
       : undefined,
   };
-}
-
-/** Tauri hands back the unsubscribe asynchronously; React wants it now. */
-function subscribe(
-  tauri: TauriGlobal,
-  name: string,
-  listener: () => void,
-): () => void {
-  let stop: (() => void) | undefined;
-  let cancelled = false;
-  void tauri.event?.listen(name, listener).then((unlisten) => {
-    if (cancelled) unlisten();
-    else stop = unlisten;
-  });
-  return () => {
-    cancelled = true;
-    stop?.();
-  };
-}
-
-/** The shell mints this from its private endpoint on every reconnect. */
-interface DaemonEndpoint {
-  port: number;
-  url: string;
-  machineId: string;
-  fingerprint: string;
-  pid: number;
-  challenge: string;
-  expiresAt: number;
-  serverProof: string;
 }

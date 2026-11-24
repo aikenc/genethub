@@ -88,10 +88,6 @@ pub enum Command {
     AgentShow {
         agent_id: String,
     },
-    Alias {
-        alias: super::generic::CallAlias,
-        args: Value,
-    },
     AgentTest {
         agent_id: String,
         live: bool,
@@ -197,7 +193,6 @@ fn parse_agent(args: &[String], selection: &Selection) -> Result<Command, CliFai
             };
             Ok(Command::AgentLogs { agent_id, lines })
         }
-        Some(verb @ ("action" | "reload" | "reset")) => parse_alias(&format!("agent.{verb}"), &args[1..]),
         _ => Err(CliFailure::invalid_args(
             "usage: genet agent list [--routes [--tag <tier>]... [--media image|video]] | show <id> | action <id> <action> | reload <id> | reset <id> | test <id> [--live] | logs <id> [--lines N] | run --agent <id> \"<prompt>\"",
         )),
@@ -283,12 +278,6 @@ fn agent_id_arg(args: &[String], verb: &str) -> Result<String, CliFailure> {
 
 fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliFailure> {
     let verb = args.first().map(String::as_str).unwrap_or_default();
-    if let Some(alias) = super::generic::call_alias(&format!("session.{verb}")) {
-        return Ok(Command::Alias {
-            alias,
-            args: alias.parse(&args[1..])?,
-        });
-    }
     let session_id = args
         .get(1)
         .filter(|id| !id.trim().is_empty() && !id.starts_with('-'))
@@ -410,15 +399,6 @@ fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliF
             "unknown session command: {verb}"
         ))),
     }
-}
-
-fn parse_alias(name: &str, words: &[String]) -> Result<Command, CliFailure> {
-    let alias = super::generic::call_alias(name)
-        .ok_or_else(|| CliFailure::invalid_args("unknown action"))?;
-    Ok(Command::Alias {
-        alias,
-        args: alias.parse(words)?,
-    })
 }
 
 /// Flags shared by the conversation verbs, parsed once so `genet agent run`,
@@ -674,10 +654,6 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
             output::succeed("agent.show", json!({ "agent": agent }));
             Ok(EXIT_OK)
         }),
-        Command::Alias { alias, args } => alias
-            .call(&rpc, args)
-            .await
-            .map(|data| output::succeed(alias.command, data)),
         Command::AgentTest { agent_id, live } => {
             let args = json!({"agentId": agent_id, "live": live});
             invoke(&rpc, "agent.test", args).await.and_then(|reply| {
@@ -1607,11 +1583,8 @@ mod tests {
 
     #[test]
     fn session_verbs_keep_their_session_id_and_reject_the_rest() {
-        let Command::Alias { alias, args } =
-            parse_session(&words(&["interrupt", "s_1"]), &selection(None)).unwrap()
-        else {
-            panic!("interrupt did not use the alias");
-        };
+        let alias = super::super::generic::call_alias("session.interrupt").unwrap();
+        let args = alias.parse(&words(&["s_1"])).unwrap();
         assert_eq!(alias.name, "session.interrupt");
         assert_eq!(args, json!({"sessionId": "s_1"}));
         assert_eq!(
@@ -1676,25 +1649,17 @@ mod tests {
             .code,
             "invalidArgs"
         );
-        assert_eq!(
-            parse_session(&words(&["interrupt"]), &selection(None))
-                .unwrap_err()
-                .code,
-            "invalidArgs"
-        );
+        assert_eq!(alias.parse(&[]).unwrap_err().code, "invalidArgs");
     }
 
     #[test]
     fn session_label_carries_both_halves_and_agent_run_takes_repeated_labels() {
-        let Command::Alias { alias, args } = parse_session(
-            &words(&[
-                "label", "s_1", "--remove", "old", "--add", "4090", "--add", "评审",
-            ]),
-            &selection(None),
-        )
-        .unwrap() else {
-            panic!("label did not use the alias");
-        };
+        let alias = super::super::generic::call_alias("session.label").unwrap();
+        let args = alias
+            .parse(&words(&[
+                "s_1", "--remove", "old", "--add", "4090", "--add", "评审",
+            ]))
+            .unwrap();
         assert_eq!(alias.name, "session.updateMeta");
         assert_eq!(
             args,
@@ -1706,9 +1671,7 @@ mod tests {
             &["label", "s_1", "x"],
         ] {
             assert_eq!(
-                parse_session(&words(bad), &selection(None))
-                    .unwrap_err()
-                    .code,
+                alias.parse(&words(&bad[1..])).unwrap_err().code,
                 "invalidArgs"
             );
         }

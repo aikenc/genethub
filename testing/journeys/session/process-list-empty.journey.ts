@@ -19,7 +19,7 @@ defineJourney(
       const listed = await opened.client.call({ type: "process.list" });
       t.assertions.assert(listed?.type === "processes" && listed.data.length === 0, "process.list was not empty");
       await t.assertions.expectProtocolCode(
-        () => opened.client.call({ type: "process.kill", payload: { sessionId, pid: 1 } }),
+        () => opened.client.call({ type: "process.stop", payload: { sessionId, pid: 1 } }),
         "notFound",
       );
     } finally {

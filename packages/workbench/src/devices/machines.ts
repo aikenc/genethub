@@ -13,6 +13,20 @@
 
 const KEY = "genehub.machines";
 
+const roster = new EventTarget();
+
+export function watchPairedMachines(listener: () => void): () => void {
+  const storage = (event: StorageEvent) => {
+    if (event.key === KEY || event.key === null) listener();
+  };
+  roster.addEventListener("changed", listener);
+  window.addEventListener("storage", storage);
+  return () => {
+    roster.removeEventListener("changed", listener);
+    window.removeEventListener("storage", storage);
+  };
+}
+
 export interface PairedMachine {
   machineId: string;
   name: string;
@@ -54,12 +68,7 @@ export function listMachines(storage: Storage | null = store()): PairedMachine[]
   }
 }
 
-/** Adds or replaces, keyed by machine: pairing again is a repair, not a duplicate. */
-export function rememberMachine(
-  machine: PairedMachine,
-  storage: Storage | null = store(),
-): PairedMachine[] {
-  const next = [...listMachines(storage).filter((m) => m.machineId !== machine.machineId), machine];
+function writeMachines(next: PairedMachine[], storage: Storage | null): PairedMachine[] {
   volatileMachines = next;
   try {
     if (storage) {
@@ -67,26 +76,19 @@ export function rememberMachine(
       volatileMachines = null;
     }
   } catch {
-    // The in-memory copy remains usable for this tab.
+    // Keep the pairing or deletion in this tab if storage is blocked.
   }
+  roster.dispatchEvent(new Event("changed"));
   return next;
 }
 
-export function forgetMachine(
-  machineId: string,
-  storage: Storage | null = store(),
-): PairedMachine[] {
-  const next = listMachines(storage).filter((machine) => machine.machineId !== machineId);
-  volatileMachines = next;
-  try {
-    if (storage) {
-      storage.setItem(KEY, JSON.stringify(next));
-      volatileMachines = null;
-    }
-  } catch {
-    // Preserve the deletion in this tab even if persistent storage is blocked.
-  }
-  return next;
+/** Adds or replaces, keyed by machine: pairing again is a repair, not a duplicate. */
+export function rememberMachine(machine: PairedMachine, storage: Storage | null = store()): PairedMachine[] {
+  return writeMachines([...listMachines(storage).filter(m => m.machineId !== machine.machineId), machine], storage);
+}
+
+export function forgetMachine(machineId: string, storage: Storage | null = store()): PairedMachine[] {
+  return writeMachines(listMachines(storage).filter(m => m.machineId !== machineId), storage);
 }
 
 export function findMachine(

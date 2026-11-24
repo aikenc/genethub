@@ -16,13 +16,11 @@ mod machines;
 pub mod output;
 mod place;
 mod preview;
-mod process;
 mod provider;
 mod query;
 mod rpc;
 mod shell;
 mod space;
-mod speech;
 pub mod target;
 mod update;
 pub(crate) use update::runtime as update_runtime;
@@ -223,8 +221,25 @@ async fn dispatch(args: Vec<String>) -> i32 {
             return code;
         }
     }
-    if let Err(error) = target::enforce(&selection, target::canonical(&args).as_deref()) {
+    let command = target::canonical(&args);
+    if let Err(error) = target::enforce(&selection, command.as_deref()) {
         return output::fail(error);
+    }
+    if let Some(command) = command.as_deref() {
+        let arg_start = if command.starts_with("speech.runtime.") {
+            3
+        } else {
+            2
+        };
+        if let Some(code) = generic::run_alias(
+            command,
+            args.get(arg_start..).unwrap_or_default(),
+            &selection,
+        )
+        .await
+        {
+            return code;
+        }
     }
     match args.first().map(String::as_str) {
         Some(verb @ ("sync" | "call" | "stream")) => {
@@ -250,12 +265,18 @@ async fn dispatch(args: Vec<String>) -> i32 {
         Some("shell") => Box::pin(shell::shell(&args[1..], &selection)).await,
         Some("file") => Box::pin(file::file(&args[1..], &selection)).await,
         Some("client") => Box::pin(client::run(&args[1..], &selection)).await,
-        Some("speech") => Box::pin(speech::speech(&args[1..], &selection)).await,
+        Some("speech") => output::fail(output::CliFailure::invalid_args(
+            "genet speech runtime <status|probe|register|unregister>",
+        )),
         Some("space") => Box::pin(space::space(&args[1..], &selection)).await,
-        Some("process") => Box::pin(process::process(&args[1..], &selection)).await,
+        Some("process") => output::fail(output::CliFailure::invalid_args(
+            "genet process <list|kill|kill-all>",
+        )),
         Some("hook") => Box::pin(hook::hook(&args[1..], &selection)).await,
         Some("machine") => Box::pin(machine::machine(&args[1..])).await,
-        Some("device") => Box::pin(machine::device(&args[1..], &selection)).await,
+        Some("device") => output::fail(output::CliFailure::invalid_args(
+            "genet device <list|invite|revoke>",
+        )),
         Some("hub") => Box::pin(hub::hub(&args[1..])).await,
         Some("desktop") => Box::pin(desktop::desktop(&args[1..])).await,
         Some("update") => Box::pin(update::update(&args[1..])).await,

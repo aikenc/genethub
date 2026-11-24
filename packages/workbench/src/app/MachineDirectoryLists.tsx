@@ -74,8 +74,8 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   const navigation = useRef(0);
   const navigationController = useRef<AbortController>();
   const refresh = useCallback(async (force = false) => {
-    if (!source.current || lock.current) return;
-    if (refreshLock.current) { pendingRefresh.current = Boolean(pendingRefresh.current) || force; return; }
+    if (!source.current) return;
+    if (lock.current || refreshLock.current) { pendingRefresh.current = Boolean(pendingRefresh.current) || force; return; }
     refreshLock.current = true; setRefreshing(true); setError("");
     try {
       for (let next: boolean | null = force; next !== null && source.current; next = pendingRefresh.current) {
@@ -103,10 +103,14 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   }, [client, connection, refresh]);
   useEffect(() => {
     let suspendedAfter: ReturnType<typeof setTimeout> | undefined;
+    let stopTargets: (() => void) | undefined;
+    const wake = () => { if (initialized.current && document.visibilityState === "visible") void refresh(); };
     const visibilityChanged = () => {
       clearTimeout(suspendedAfter);
+      stopTargets?.(); stopTargets = undefined;
       if (document.visibilityState === "visible") {
-        void refresh();
+        stopTargets = connections.watchTargets(wake);
+        wake();
       } else {
         suspendedAfter = setTimeout(() => {
           pendingRefresh.current = null;
@@ -115,13 +119,21 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
       }
     };
     document.addEventListener("visibilitychange", visibilityChanged);
-    const timer = setInterval(() => { if (document.visibilityState === "visible" && initialized.current) void refresh(); }, 30_000);
+    visibilityChanged();
     return () => {
       clearTimeout(suspendedAfter);
-      clearInterval(timer);
+      stopTargets?.();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [refresh]);
+  }, [connections, refresh]);
+  useEffect(() => {
+    const next = sharedDirectory.nextRetry();
+    if (next === undefined || document.visibilityState !== "visible") return;
+    const scheduled = setTimeout(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, Math.max(next - Date.now(), 500));
+    return () => clearTimeout(scheduled);
+  }, [directory, sharedDirectory, refresh]);
   useEffect(() => { setSelection(new Set()); setConfirming(false); }, [machineId, query, filter, projectFilter, section, includeArchived]);
   const sources = useMemo(() => directory.sources.map(row => {
     const ownSource = row.target.deviceHandle === client?.identity?.machineId;
@@ -140,7 +152,13 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     lock.current = true; setBusy(true); setError("");
     try { await action(); }
     catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : String(e)); }
-    finally { lock.current = false; if (mounted.current) setBusy(false); }
+    finally {
+      lock.current = false;
+      if (mounted.current) {
+        setBusy(false);
+        if (pendingRefresh.current !== null && document.visibilityState === "visible") void refresh(pendingRefresh.current);
+      }
+    }
   };
   const navigate = async (row: MachineSummary, sessionId?: string, workspaceId?: string) => {
     if (lock.current) return;

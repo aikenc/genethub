@@ -78,7 +78,7 @@ describe("the background process panel", () => {
   it("shows the whole of what is known once a process is picked, and ends that one", async () => {
     const { client, calls } = stubDaemon({
       "process.list": () => ({ type: "processes", data: [server] }),
-      "process.kill": () => ({ type: "ack" }),
+      "process.stop": () => ({ type: "ack" }),
     });
     useWorkbench.setState({ client });
 
@@ -88,19 +88,19 @@ describe("the background process panel", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "结束进程树" }));
     await waitFor(() => {
-      const kill = calls.find((call) => call.type === "process.kill");
+      const kill = calls.find((call) => call.type === "process.stop");
       expect(kill).toBeDefined();
       // The session travels with the pid: the daemon refuses a pid that is not
       // that session's, and it can only check that if it is told both.
       expect((kill as { payload: unknown }).payload).toEqual({ sessionId: "s_one", pid: 4242 });
-      expect(calls.map(call => call.type)).toEqual(["process.kill"]);
+      expect(calls.map(call => call.type)).toEqual(["process.stop"]);
     });
   });
 
   it("offers to end everything one conversation left, which is the usual wish", async () => {
     const { client, calls } = stubDaemon({
       "process.list": () => ({ type: "processes", data: [server] }),
-      "process.killAll": () => ({ type: "ack" }),
+      "process.stop": () => ({ type: "ack" }),
     });
     useWorkbench.setState({ client });
 
@@ -108,7 +108,7 @@ describe("the background process panel", () => {
     await userEvent.click(await screen.findByText("node server.js --port 3000"));
     await userEvent.click(screen.getByRole("button", { name: "结束该会话的全部" }));
     await waitFor(() => {
-      expect(calls.find((call) => call.type === "process.killAll")).toBeDefined();
+      expect(calls.find((call) => call.type === "process.stop")).toBeDefined();
     });
   });
 

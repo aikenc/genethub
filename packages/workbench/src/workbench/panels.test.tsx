@@ -876,7 +876,7 @@ describe("the version section", () => {
           downloadUrl: "https://example.test/GeneHub-setup.exe",
         },
       }),
-      "update.download": () => ({ type: "updateDownload", data: { state: "idle" } }),
+      "update.download": () => ({ type: "ack" }),
     });
 
     render(<SettingsPanel host={desktopish("0.1.17", opened)} />);

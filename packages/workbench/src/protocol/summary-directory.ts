@@ -2,7 +2,7 @@ import type { DirectoryBatch } from "./sync-views";
 import type { CatalogScopeError, SessionPageRequest, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Endpoint, Target } from "./target";
 import { type Client, type ClientOptions } from "./client";
-import { MachineConnections, accessDenied, type MachineRetireReason } from "./machine-connections";
+import { MachineConnections, abortable, accessDenied, type MachineRetireReason } from "./machine-connections";
 import { readSessionPages } from "./session-pages";
 import { directoryCacheEpoch, onDirectoryCachesCleared, readDirectoryCache, writeDirectoryCache, removeDirectoryCache } from "./summary-directory-cache";
 
@@ -116,9 +116,8 @@ export class MachineSummaryDirectory {
   prefer(ids: Iterable<string>): void { this.preferredIds = new Set(ids); }
   setIncludeArchived(value: boolean): void {
     if (value !== this.includeArchived) {
-      this.controller?.abort(); this.generation++;
-      for (const watch of this.watches.values()) {watch.stop();clientSources.delete(watch.client);}
-      this.watches.clear(); this.rows = [];
+      this.stopWatching();
+      this.rows = [];
     }
     this.includeArchived = value;
   }
@@ -133,6 +132,14 @@ export class MachineSummaryDirectory {
   private stopCacheClear: () => void;
   private dirtyCache = new Set<string>();
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
+  nextRetry(): number | undefined {
+    let next = Infinity;
+    for (const row of this.rows) {
+      if (row.refreshing || row.target.online === false || !["timeout", "unavailable"].includes(row.state)) continue;
+      next = Math.min(next, this.retries.get(row.target.id)?.at ?? Infinity);
+    }
+    return Number.isFinite(next) ? next : undefined;
+  }
   get value(): SummaryDirectory {return this.snapshot();}
   subscribe(observer: (value: SummaryDirectory) => void): () => void {
     this.observers.add(observer); observer(this.snapshot()); return () => this.observers.delete(observer);
@@ -163,25 +170,14 @@ export class MachineSummaryDirectory {
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
     try {
-      let listTimer: ReturnType<typeof setTimeout> | undefined;
-      let stopList = () => {};
-      const listed = await Promise.race([
-        this.connections.targets(),
-        new Promise<never>((_, reject) => {
-          const cancel = () => reject(new DOMException("Cancelled", "AbortError"));
-          stopList = () => controller.signal.removeEventListener("abort", cancel);
-          controller.signal.addEventListener("abort", cancel, { once: true });
-          listTimer = setTimeout(() => reject(new Error("machine directory timed out")), SOURCE_TIMEOUT_MS);
-          if (controller.signal.aborted) cancel();
-        }),
-      ]).finally(() => { if (listTimer) clearTimeout(listTimer); stopList(); });
-      if (controller.signal.aborted) throw new DOMException("Cancelled", "AbortError");
+      const listed = await withReadDeadline(() => this.connections.targets(), controller.signal, "machine directory");
+      controller.signal.throwIfAborted();
       this.directoryDenied = false;
       let scope=this.cacheScope;
       try {scope=await this.options.cacheScope?.() ?? "";} catch {/* A transient discovery error is not an identity change. */}
       if (this.cacheScope && scope !== this.cacheScope) {
-        for (const watch of this.watches.values()) watch.stop();
-        this.watches.clear(); this.rows=[]; this.hydrated.clear();
+        this.dropWatches();
+        this.rows=[]; this.hydrated.clear();
       }
       this.cacheScope = scope;
       const unique = new Map<string, Target>();
@@ -190,6 +186,9 @@ export class MachineSummaryDirectory {
         if (!previous || previous.online === false && target.online !== false) unique.set(key,target);
       }
       const targets = [...unique.values()];
+      for (const id of this.retries.keys()) {
+        if (!targets.some(target => target.id === id)) this.retries.delete(id);
+      }
       // An omitted selection preserves the public bulk-directory API. The UI
       // supplies its expanded sources, including an empty set on first open.
       const eligible = targets.filter(target => !sourceIds || sourceIds.has(target.id));
@@ -267,6 +266,7 @@ export class MachineSummaryDirectory {
             if (!this.canPublish(row)) { emit(); continue; }
             if ((error as {code?: string})?.code === "capacity") {
               // Not a source failure: the last confirmed state remains.
+              this.retries.delete(id);
               Object.assign(row, prior.get(id) ?? {state: "notChecked"}, {refreshing: false});
               emit(); continue;
             }
@@ -298,14 +298,7 @@ export class MachineSummaryDirectory {
   /** Drop demand without discarding the last confirmed view. */
   suspend(): void {
     if (this.disposed) return;
-    this.generation++;
-    this.controller?.abort();
-    this.controller = null;
-    for (const watch of this.watches.values()) {
-      watch.stop();
-      clientSources.delete(watch.client);
-    }
-    this.watches.clear();
+    this.stopWatching();
     for (const row of this.rows) {
       row.catalogGeneration = (row.catalogGeneration ?? 0) + 1;
       row.refreshing = false;
@@ -317,12 +310,23 @@ export class MachineSummaryDirectory {
   }
 
   close(): void {
-    this.disposed = true; this.observer = null; this.observers.clear(); this.rows = []; this.generation++; this.controller?.abort(); this.controller = null;
-    if (this.persistTimer) clearTimeout(this.persistTimer);
-    for (const watch of this.watches.values()) {watch.stop(); clientSources.delete(watch.client);}
-    this.watches.clear();
+    this.disposed = true; this.observer = null; this.observers.clear(); this.rows = [];
+    this.stopWatching();
+    clearTimeout(this.persistTimer);
     this.stopInvalidation(); this.stopCacheClear();
     if (this.ownsConnections) this.connections.close();
+  }
+
+  private stopWatching(): void {
+    this.generation++;
+    this.controller?.abort();
+    this.controller = null;
+    this.dropWatches();
+  }
+
+  private dropWatches(): void {
+    for (const {client, stop} of this.watches.values()) { stop(); clientSources.delete(client); }
+    this.watches.clear();
   }
 
   private canPublish(row: MachineSummary): boolean { return !this.disposed && !this.directoryDenied && row.state !== "denied"; }
@@ -683,24 +687,32 @@ export class MachineSummaryDirectory {
   }
 
   private async read(target: Target, signal: AbortSignal, force = false, displace = true): Promise<void> {
-    const reading = new AbortController();
-    const cancel = () => reading.abort(signal.reason);
-    signal.addEventListener("abort", cancel, { once: true });
-    if (signal.aborted) cancel();
-    const timer = setTimeout(() => reading.abort(Object.assign(new Error("summary source timed out"), { code: "timeout" })), SOURCE_TIMEOUT_MS);
-    const operation = this.useSource(target, client => this.follow(target, client, force), reading.signal, displace, false);
-    // Cancellation discards this reader, never a client that other views use.
-    const stopped = new Promise<never>((_, reject) => {
-      const abort = () => reject(reading.signal.reason ?? new DOMException("Cancelled", "AbortError"));
-      reading.signal.addEventListener("abort", abort, { once: true });
-      operation.finally(() => reading.signal.removeEventListener("abort", abort)).catch(() => {});
-      if (reading.signal.aborted) abort();
-    });
-    try { return await Promise.race([operation, stopped]); }
-    catch (error) { this.diagnostic("summary.read", classify(error), target.deviceHandle ?? target.id); throw error; }
-    finally { clearTimeout(timer); signal.removeEventListener("abort", cancel); }
+    try {
+      await withReadDeadline(
+        signal => this.useSource(target, client => this.follow(target, client, force), signal, displace, false),
+        signal, "summary source",
+      );
+    } catch (error) {
+      this.diagnostic("summary.read", classify(error), target.deviceHandle ?? target.id);
+      throw error;
+    }
   }
 }
+async function withReadDeadline<T>(read: (signal: AbortSignal) => Promise<T>, signal: AbortSignal, label: string): Promise<T> {
+  const deadline = new AbortController();
+  const timeout = setTimeout(() => deadline.abort(Object.assign(new Error(`${label} timed out`), { code: "timeout" })), SOURCE_TIMEOUT_MS);
+  const cancel = () => deadline.abort(signal.reason);
+  signal.addEventListener("abort", cancel, { once: true });
+  if (signal.aborted) cancel();
+  try {
+    deadline.signal.throwIfAborted();
+    return await abortable(read(deadline.signal), deadline.signal);
+  } finally {
+    clearTimeout(timeout);
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
 function classify(error: unknown): SummaryState {
   const value = error as { status?: number; code?: string; detail?: { code?: string } };
   const code = value?.code ?? value?.detail?.code;

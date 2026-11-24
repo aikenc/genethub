@@ -119,7 +119,7 @@ describe("the box in the corner after a download", () => {
   /// for the whole download again as a punishment for reading the box.
   it("stops asking without discarding what was downloaded", async () => {
     const calls = daemon({
-      "update.dismiss": () => ({ type: "updateDownload", data: { state: "idle" } }),
+      "update.dismiss": () => ({ type: "ack" }),
     });
     useWorkbench.setState({
       download: { state: "ready", version: "0.1.18", path: "/data/updates/setup.exe" },

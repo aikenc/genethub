@@ -13,7 +13,7 @@ defineSpecialty({
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   resources: { environments: 1, cpu: 4, memoryMb: 4096, io: 2, browser: 0 },
   surfaces: ["daemon", "agent", "filesystem", "workbench-client"],
-  productInterfaces: ["workspace.open", "session.create", "session.send", "session.list", "process.list", "process.workspaceList", "process.killAll", "Client.observeView"],
+  productInterfaces: ["workspace.open", "session.create", "session.send", "session.list", "process.list", "process.workspaceList", "process.stop", "Client.observeView"],
 }, async t => {
   const o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   const projects = [{ id: o.workspaceId, root: t.env.workspace }];
@@ -68,7 +68,7 @@ defineSpecialty({
     process.kill(independent.pid, "SIGTERM");
     await t.tools.waitUntil(() => !watched!.some(row => isOwner(row, independent)), 4000);
     t.note(JSON.stringify({ nativeExitMs: Math.round(performance.now() - exitAt) }));
-    for (const owner of owners) await o.client.call({ type: "process.killAll", payload: { sessionId: owner.id } });
+    for (const owner of owners) await o.client.call({ type: "process.stop", payload: { sessionId: owner.id } });
     await t.tools.waitUntil(() => !watched!.some(row => owners.some(owner => isOwner(row, owner))), 15000);
     const after = await o.client.call({ type: "process.list" });
     t.assertions.assert(after?.type === "processes" && !after.data.some(p => owners.some(owner => owner.pid === p.pid)), "completed cleanup reused an old in-flight inventory");

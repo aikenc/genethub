@@ -43,13 +43,13 @@ const directory = {
   setIncludeArchived: vi.fn(), subscribe: (listener: (value: unknown) => void) => {
     listener({sources: [row], checked: 1, complete: true});
     return () => {};
-  }, refresh: vi.fn(async () => {}),
+  }, refresh: vi.fn(async () => {}), nextRetry: () => undefined,
   // Main's directory keeps preferred sources' live subscriptions first.
   prefer,
 } as unknown as MachineSummaryDirectory;
 
 const connections = {
-  use: vi.fn(async () => {}), acquire: vi.fn(), targets: vi.fn(async () => []),
+  watchTargets: () => undefined, use: vi.fn(async () => {}), acquire: vi.fn(), targets: vi.fn(async () => []),
 } as unknown as import("../protocol/machine-connections").MachineConnections;
 
 const host = {label: "本机"} as unknown as import("../host").Endpoint;

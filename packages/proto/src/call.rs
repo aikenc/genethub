@@ -53,16 +53,23 @@ impl Call {
         let Some(Value::String(name)) = encoded.remove("type") else {
             return Err(invalid("typed operation has no name"));
         };
-        let mut args = encoded.remove("payload");
-        let if_token = guard_field(&name)
+        Self::from_payload(&name, encoded.remove("payload"))
+    }
+
+    pub fn from_arguments(name: &str, args: Value) -> serde_json::Result<Self> {
+        Self::from_payload(name, Some(args))
+    }
+
+    fn from_payload(name: &str, mut args: Option<Value>) -> serde_json::Result<Self> {
+        let if_token = guard_field(name)
             .and_then(|field| args.as_mut()?.as_object_mut()?.remove(field))
             .filter(|token| !token.is_null());
-        let op_id = id_field(&name)
+        let op_id = id_field(name)
             .and_then(|field| args.as_mut()?.as_object_mut()?.remove(field))
             .filter(|id| !id.is_null())
             .map(serde_json::from_value)
             .transpose()?;
-        Ok(Self::new(name, args, if_token, op_id))
+        Ok(Self::new(name.into(), args, if_token, op_id))
     }
 
     pub fn decode(self) -> serde_json::Result<Request> {

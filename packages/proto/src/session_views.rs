@@ -10,28 +10,24 @@ use crate::registry::{view_registration, ViewMode};
 
 pub fn read_request(scope: &str, query: Option<Value>) -> serde_json::Result<crate::Request> {
     let view = view_registration(scope).ok_or_else(invalid_layout)?;
-    let name = if matches!(view.mode, ViewMode::History) {
-        view.scope
-    } else {
-        view.reads
-            .get(usize::from(query.is_some()))
-            .or(view.reads.first())
-            .copied()
-            .ok_or_else(invalid_layout)?
-    };
-    let request = crate::call::decode_request(name.into(), query.clone())?;
-    // The plain query structs rejected extra keys. Use the typed request's
-    // serialized fields to keep that check without a second argument schema.
-    if !matches!(view.mode, ViewMode::History) {
-        if let Some(query) = query {
-            let typed = serde_json::to_value(&request)?;
-            let allowed = typed["payload"].as_object().ok_or_else(invalid_layout)?;
-            if !query
-                .as_object()
-                .is_some_and(|fields| fields.keys().all(|key| allowed.contains_key(key)))
-            {
-                return Err(invalid_layout());
-            }
+    if view.mode == ViewMode::History {
+        return crate::call::decode_request(view.scope.into(), query);
+    }
+    let name = view
+        .reads
+        .get(usize::from(query.is_some()))
+        .or(view.reads.first())
+        .ok_or_else(invalid_layout)?;
+    let request = crate::call::decode_request((*name).into(), query.clone())?;
+    // The typed request defines the accepted fields for this view.
+    if let Some(query) = query {
+        let typed = serde_json::to_value(&request)?;
+        let allowed = typed["payload"].as_object().ok_or_else(invalid_layout)?;
+        if !query
+            .as_object()
+            .is_some_and(|fields| fields.keys().all(|key| allowed.contains_key(key)))
+        {
+            return Err(invalid_layout());
         }
     }
     Ok(request)

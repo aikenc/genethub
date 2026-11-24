@@ -217,7 +217,7 @@ defineSpecialty({
           disabledAgentIds: [...(before.agentPreferences?.disabledAgentIds ?? []), "genet"],
         } },
       });
-      t.assertions.assert(Array.isArray(settings.providers), "could not disable the original route");
+      t.assertions.assert(settings?.type === "settings", "could not disable the original route");
       const retried = await opened.client.call(request);
       t.assertions.assert(retried?.type === "session" && retried.data.id === committedId,
         "a confirmed commit could not be retrieved after its route was disabled");

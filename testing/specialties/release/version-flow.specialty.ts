@@ -386,7 +386,7 @@ defineSpecialty(
         );
         const download = await handle.client.call({ type: "update.download" });
         t.assertions.assert(
-          download?.type === "updateDownload",
+          download?.type === "ack",
           `update.download answered ${download?.type}: ${JSON.stringify(download)?.slice(0, 300)}`,
         );
         await waitForDaemonVersion(handle.client, NEXT_COMPONENT_VERSION);
@@ -1068,7 +1068,7 @@ defineSpecialty(
         );
         t.assertions.assert(check.data.newer === false, "a missing manifest looked newer");
         let state: unknown;
-        const stop = handle.client.observeView("update", "updateDownload", download => { state = download; });
+        const stop = handle.client.observeObject("update", download => { state = download; });
         try {
           await t.tools.waitUntil(() => state !== undefined, 5_000);
         } finally {

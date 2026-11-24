@@ -158,7 +158,7 @@ defineSpecialty({ ...shared,
 defineSpecialty({ ...shared,
   id: "specialty.page-experience.session-pages",
   title: "Flat root paging and an older child conversation through its member page",
-  oracle: "The real sidebar initially shows100 root conversations, paging retains120 across a real periodic refresh; internal history stays in its member page, whose ten-row default can find an older child through complete history and returns to ten without creating or resuming work",
+  oracle: "The real sidebar initially shows100 root conversations, paging retains120 across a roster invalidation; internal history stays in its member page, whose ten-row default can find an older child through complete history and returns to ten without creating or resuming work",
   catches: ["internal history leaks into the root list", "paging does nothing", "refresh discards loaded history", "member search only checks recent ten", "history search creates work or inflates default previews"],
   tags: ["page-experience", "session-pages"], runner: "playwright", expectedDurationMs: 60000, timeoutMs: 120000,
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 1, browser: 1, pool: "browser" },
@@ -199,8 +199,9 @@ defineSpecialty({ ...shared,
     await pane.getByRole("button",{name:/加载 .+ 的更早会话/}).click();
     await t.tools.waitUntil(async()=>await roots.count()===120,10000);
     const observed=directoryReads;
-    await t.tools.waitUntil(()=>directoryReads>observed,35000);
-    t.assertions.assert(await roots.count()===120,"actual periodic refresh discarded explicitly loaded root history");
+    await page.evaluate(() => window.dispatchEvent(new StorageEvent("storage", { key: "genehub.machines" })));
+    await t.tools.waitUntil(()=>directoryReads>observed,5000);
+    t.assertions.assert(await roots.count()===120,"roster invalidation discarded explicitly loaded root history");
     await nav.getByRole("button",{name:"项目",exact:true}).click();
     const projects=page.getByRole("complementary",{name:"项目列表面板",exact:true});
     const group=projects.getByRole("region",{name:"项目 分页验收",exact:true});

@@ -744,17 +744,14 @@ pub enum Request {
         entry_path: String,
         run_id: String,
     },
-    /// Ends one process and everything below it.
-    ///
-    /// The session is part of the request rather than looked up from the pid,
-    /// because it is the half that is checked: a pid alone is a guessable
-    /// integer, and the daemon will only end one the named session is
-    /// currently answerable for.
-    #[serde(rename = "process.kill", rename_all = "camelCase")]
-    ProcessKill { session_id: String, pid: u32 },
-    /// Ends everything one session left running, but not its agent.
-    #[serde(rename = "process.killAll", rename_all = "camelCase")]
-    ProcessKillAll { session_id: String },
+    /// Stop one owned process tree, or all background processes of a named session.
+    #[serde(rename = "process.stop", rename_all = "camelCase")]
+    ProcessStop {
+        #[ts(optional)]
+        session_id: Option<String>,
+        #[ts(optional)]
+        pid: Option<u32>,
+    },
 }
 
 /// Successful payloads, one per request that returns something.
@@ -794,7 +791,6 @@ pub enum Reply {
     SpeechRuntimeStatus(SpeechRuntimeStatus),
     SpeechFeedbackReceipt(SpeechFeedbackReceipt),
     Update(UpdateStatus),
-    UpdateDownload(UpdateDownload),
     Session(SessionSummary),
     ForkTransfer(ForkTransfer),
     Sessions(Vec<SessionSummary>),

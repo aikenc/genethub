@@ -14,7 +14,7 @@ import "./boot";
 export { App } from "./App";
 export { BUILD } from "./build";
 export { captureLayoutGeometry } from "./shell/layoutDiagnostics";
-export { detectHost, browserHost, desktopHost, LOCAL_TARGET } from "./host";
+export { detectHost, browserHost } from "./host";
 export type { Endpoint, Host, Notification, Target } from "./host";
 export { Client } from "./protocol/client";
 export { clearDirectoryCaches } from "./protocol/summary-directory-cache";
@@ -61,6 +61,7 @@ export type {
   SessionRoundPage,
   SessionSummary,
   SupportDiagnostics,
+  LogTail,
 } from "@genehub/proto";
 export type { ExtraTab } from "./shell/tabs";
 

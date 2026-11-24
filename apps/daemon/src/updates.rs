@@ -451,18 +451,17 @@ impl Downloader {
     }
 
     /// Drops the answer without dropping the file. See `Request::UpdateDismiss`.
-    pub fn dismiss(&self) -> UpdateDownload {
+    pub fn dismiss(&self) {
         let mut current = self.state.lock().expect("download state");
         // A fetch in flight is not something a toast can cancel: the request is
         // "stop telling me", and the honest way to stop telling someone about a
         // running download is to let it finish first.
         if matches!(*current, UpdateDownload::Fetching { .. }) {
-            return current.clone();
+            return;
         }
         *current = UpdateDownload::Idle;
         drop(current);
         self.projection.invalidate();
-        UpdateDownload::Idle
     }
 
     /// Starts fetching `url`, unless something is already happening.

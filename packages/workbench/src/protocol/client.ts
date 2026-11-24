@@ -503,8 +503,8 @@ export class Client {
     return reply.data;
   }
 
-  async readObject<T>(scope: keyof typeof registry.nativeKeys, query?: unknown): Promise<T> {
-    return this.scopeObject<T>(scope, await this.readScope(scope, query));
+  async readObject<T>(scope: keyof typeof registry.nativeKeys, query?: unknown, options?: CallOptions): Promise<T> {
+    return this.scopeObject<T>(scope, await this.readScope(scope, query, options));
   }
 
   observeObject<T>(

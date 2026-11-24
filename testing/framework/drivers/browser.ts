@@ -97,8 +97,8 @@ export async function openWorkbenchPage(openRoot: string, getEndpoint: () => Dae
   process.chdir(root);
   const entry = require.resolve("@genehub/workbench");
   const script = `import React from 'react'; import {createRoot} from 'react-dom/client';
-import {App, Client, parseAssetPreviewPath, parsePreviewPopout, PreviewPopoutPage, watchPreviewConnectionFragment} from ${JSON.stringify(entry)}; import '@genehub/workbench/theme.css';
-const host = {kind:'browser', cacheScope:async()=>${catalog?.cacheScope ? "await (await fetch('/__test_cache_scope')).json()" : "null"}, endpoint:async()=>{const e=await (await fetch('/__test_endpoint')).json();return {...e,via:'loopback',label:e.label??'Browser test machine'};}, notify:()=>{}, openExternal:()=>{}};
+import {App, Client, browserHost, parseAssetPreviewPath, parsePreviewPopout, PreviewPopoutPage, watchPreviewConnectionFragment} from ${JSON.stringify(entry)}; import '@genehub/workbench/theme.css';
+const host = {kind:'browser', watchTargets:browserHost().watchTargets, cacheScope:async()=>${catalog?.cacheScope ? "await (await fetch('/__test_cache_scope')).json()" : "null"}, endpoint:async()=>{const e=await (await fetch('/__test_endpoint')).json();return {...e,via:'loopback',label:e.label??'Browser test machine'};}, notify:()=>{}, openExternal:()=>{}};
 ${catalog ? `host.targets=async()=>await (await fetch('/__test_targets')).json();host.openTarget=async(id)=>{const r=await fetch('/__test_source?id='+encodeURIComponent(id));if(!r.ok)throw Object.assign(new Error('source unavailable'),{status:r.status});return {...await r.json(),via:'loopback'};};` : ""}
 const source = parseAssetPreviewPath(window.location.pathname);
 if (source) watchPreviewConnectionFragment();

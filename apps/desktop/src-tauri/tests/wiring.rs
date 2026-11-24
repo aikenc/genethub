@@ -26,7 +26,7 @@ fn remote_product_web_has_no_native_bridge() {
 
     let host = read(repo().join("packages/workbench/src/host/index.ts"));
     assert!(host.contains("always an ordinary browser"));
-    assert!(!host.contains("desktop ? desktopHost()"));
+    assert!(!host.contains("__TAURI__"));
 
     let shell = read(repo().join("apps/desktop/src-tauri/src/lib.rs"));
     assert!(!shell.contains("generate_handler!"));
@@ -721,15 +721,9 @@ fn the_tray_update_opens_the_channel_download_page() {
     assert!(tray.contains("channel::APP_DOWNLOAD_URL"));
     assert!(!tray.contains("open_url(\"https://genethub.com/download\""));
     assert!(!tray.contains("genehub://update"));
-    // The live page is detectHost() → browserHost(). The legacy source build still keeps
-    // desktopHost() as a test helper; that leftover must not be the boot path.
     assert!(host.contains("always an ordinary browser"));
-    assert!(!host.contains("desktop ? desktopHost()"));
-    let browser = host
-        .split("export function browserHost")
-        .nth(1)
-        .and_then(|rest| rest.split("export function desktopHost").next())
-        .unwrap_or("");
+    assert!(!host.contains("__TAURI__"));
+    let browser = host.split("export function browserHost").nth(1).unwrap();
     assert!(
         !browser.contains("genehub://"),
         "the remotely loaded page regained a genehub:// listener"

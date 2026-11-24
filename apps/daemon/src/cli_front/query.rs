@@ -12,7 +12,7 @@ use genehub_proto::{
 use serde_json::{json, Value};
 
 pub(super) use super::generic::command_metadata;
-use super::generic::{command_input, command_names, CallAlias, ReadAlias};
+use super::generic::{command_input, command_names};
 use super::output::{self, CliFailure, CLI_SCHEMA};
 use super::rpc::{ConnectError, Refusal, Rpc, RpcError};
 use super::target::{self, Routing, Selection};
@@ -28,25 +28,8 @@ enum Query {
         workspace_id: String,
         id: String,
     },
-    FileAccessConfigure {
-        expected_revision: String,
-        directories: Vec<String>,
-    },
-    /// `ids` empty means "everything recommended that is still missing".
-    AccessRequest {
-        ids: Vec<String>,
-    },
-    Object {
-        command: &'static str,
-        scope: &'static str,
-    },
-    WorkspaceList,
     WorkspaceShow {
         workspace_id: String,
-    },
-    Call {
-        alias: CallAlias,
-        args: Value,
     },
     SessionList {
         workspace_id: Option<String>,
@@ -63,10 +46,6 @@ enum Query {
         since: Option<String>,
         include_archived: bool,
         lean: bool,
-    },
-    History {
-        view: ReadAlias,
-        query: Value,
     },
     SessionBlob {
         session_id: String,
@@ -172,7 +151,10 @@ fn parse(args: &[String]) -> Result<Query, CliFailure> {
         "capabilities" => no_args(rest, Query::Capabilities, "capabilities"),
         "preview" => match rest {
             [verb, action, id] if verb == "feedback" && action == "show" => {
-                Ok(Query::PreviewFeedback {workspace_id: String::new(), id: id.clone()})
+                Ok(Query::PreviewFeedback {
+                    workspace_id: String::new(),
+                    id: id.clone(),
+                })
             }
             [verb, action, id, flag, workspace]
                 if verb == "feedback" && action == "show" && flag == "--workspace" =>
@@ -187,30 +169,10 @@ fn parse(args: &[String]) -> Result<Query, CliFailure> {
             )),
         },
         "workspace" => parse_workspace(rest),
-        "file-access" => match rest {
-            [verb] if verb == "list" => Ok(Query::Object { command: "file-access.list", scope: "file-access" }),
-            [verb, flag, revision, directories @ ..] if verb == "configure" && flag == "--expected-revision" => {
-                let mut paths = Vec::new();
-                for pair in directories.chunks(2) {
-                    if pair.len() != 2 || pair[0] != "--directory" { return Err(CliFailure::invalid_args("use --directory <absolute-path> for each additional directory")); }
-                    paths.push(pair[1].clone());
-                }
-                Ok(Query::FileAccessConfigure {expected_revision: revision.clone(), directories: paths})
-            }
-            _ => Err(CliFailure::invalid_args("usage: genet file-access list | configure --expected-revision <revision> [--directory <path>]...")),
-        },
-        "access" => match rest {
-            [verb] if verb == "status" => Ok(Query::Object { command: "access.status", scope: "access" }),
-            [verb, ids @ ..] if verb == "request" => {
-                // `--all` is the one-click path; naming items is the fine-grained one.
-                let ids: Vec<String> = ids.iter().filter(|id| id.as_str() != "--all").cloned().collect();
-                if ids.iter().any(|id| id.starts_with('-')) {
-                    return Err(CliFailure::invalid_args("usage: genet access request [--all | <id>...]"));
-                }
-                Ok(Query::AccessRequest { ids })
-            }
-            _ => Err(CliFailure::invalid_args("usage: genet access status | request [--all | <id>...]")),
-        },
+        "file-access" => Err(CliFailure::invalid_args(
+            "genet file-access <list|configure>",
+        )),
+        "access" => Err(CliFailure::invalid_args("genet access <status|request>")),
         "session" => parse_session(rest),
         _ => Err(CliFailure::invalid_args(format!(
             "unknown read-only command: {command}"
@@ -247,18 +209,10 @@ fn parse_schema(args: &[String]) -> Result<Query, CliFailure> {
 
 fn parse_workspace(args: &[String]) -> Result<Query, CliFailure> {
     match args {
-        [verb] if verb == "list" => Ok(Query::WorkspaceList),
         [verb, id] if verb == "show" && !id.trim().is_empty() => Ok(Query::WorkspaceShow {
             workspace_id: id.clone(),
         }),
-        [verb, arguments @ ..] => {
-            let alias = super::generic::call_alias(&format!("workspace.{verb}"))
-                .ok_or_else(|| CliFailure::invalid_args("unknown workspace command"))?;
-            Ok(Query::Call {
-                args: alias.parse(arguments)?,
-                alias,
-            })
-        }
+        [_, ..] => Err(CliFailure::invalid_args("unknown workspace command")),
         [] => Err(CliFailure::invalid_args("a workspace command is required")),
     }
 }
@@ -291,15 +245,9 @@ fn parse_session(args: &[String]) -> Result<Query, CliFailure> {
                 reference: reference.clone(),
             })
         }
-        _ => {
-            let view = super::generic::read_alias(&format!("session.{verb}")).ok_or_else(|| {
-                CliFailure::invalid_args(format!("unknown session command: {verb}"))
-            })?;
-            Ok(Query::History {
-                view,
-                query: view.parse(&args[1..])?,
-            })
-        }
+        _ => Err(CliFailure::invalid_args(format!(
+            "unknown session command: {verb}"
+        ))),
     }
 }
 
@@ -439,48 +387,6 @@ async fn execute(
                 other => Err(unexpected_reply("preview feedback", &other)),
             }
         }
-        Query::Object { command, scope } => {
-            let rpc = connect_selected(selection).await?;
-            let data = rpc.read_object(scope, None).await.map_err(rpc_error)?;
-            Ok((command, data))
-        }
-        Query::FileAccessConfigure {
-            expected_revision,
-            directories,
-        } => {
-            let rpc = connect_selected(selection).await?;
-            let request = Request::FileAccessConfigure {
-                expected_revision,
-                additional_directories: directories,
-            };
-            match rpc.call(request).await.map_err(rpc_error)? {
-                Reply::FileAccess(info) => Ok(("file-access.configure", json!(info))),
-                reply => Err(unexpected_reply("file access directories", &reply)),
-            }
-        }
-        Query::AccessRequest { ids } => {
-            let rpc = connect_selected(selection).await?;
-            let ids = (!ids.is_empty()).then_some(ids);
-            match rpc
-                .call(Request::AccessRequest { ids })
-                .await
-                .map_err(rpc_error)?
-            {
-                Reply::AccessSetup(result) => Ok(("access.request", json!(result))),
-                reply => Err(unexpected_reply("access setup", &reply)),
-            }
-        }
-        Query::Call { alias, args } => {
-            let rpc = connect_selected(selection).await?;
-            Ok((alias.command, alias.call(&rpc, args).await?))
-        }
-        Query::WorkspaceList => {
-            let rpc = connect_selected(selection).await?;
-            Ok((
-                "workspace.list",
-                json!({"workspaces": list_workspaces(&rpc).await?}),
-            ))
-        }
         Query::WorkspaceShow { workspace_id } => {
             let rpc = connect_selected(selection).await?;
             let listed = list_workspaces(&rpc).await?;
@@ -604,29 +510,6 @@ async fn execute(
                 json!({"workspaceId": workspace_id, "sessions": sessions, "complete": true, "nextCursor": null, "machineId": rpc.hello().machine_id}),
             ))
         }
-        Query::History { view, query } => {
-            let rpc = connect_selected(selection).await?;
-            let session = query["sessionId"].clone();
-            let mut reply = rpc
-                .read_view(view.scope, Some(query))
-                .await
-                .map_err(rpc_error)?;
-            let tag = reply["type"].as_str().unwrap_or("unknown reply");
-            if tag != view.tag {
-                return Err(unexpected_type(view.command, tag));
-            }
-            let data = reply["data"].take();
-            let mut output = json!({view.field: data});
-            if view.command == "session.components" {
-                output["sessionId"] = session;
-            }
-            if view.command == "session.trunk" {
-                let trunk = serde_json::from_value(data)
-                    .map_err(|error| CliFailure::protocol(error.to_string()))?;
-                output["blobRefs"] = json!(encoded_blob_refs(&trunk));
-            }
-            Ok((view.command, output))
-        }
         Query::SessionBlob {
             session_id,
             reference,
@@ -723,7 +606,7 @@ fn decode_blob_ref(encoded: &str) -> Result<BlobRef, CliFailure> {
         .map_err(|_| CliFailure::invalid_args("--ref is not a valid genet blob reference"))
 }
 
-fn encoded_blob_refs(trunk: &RoundTrunk) -> Vec<Value> {
+pub(super) fn encoded_blob_refs(trunk: &RoundTrunk) -> Vec<Value> {
     trunk
         .batches
         .iter()
@@ -1155,11 +1038,6 @@ pub(super) fn unexpected_type(expected: &str, name: &str) -> CliFailure {
     ))
 }
 
-pub fn reply_kind(reply: &Reply) -> String {
-    let encoded = serde_json::to_value(reply).unwrap_or(Value::Null);
-    describe_reply(encoded["type"].as_str().unwrap_or("unknown reply"))
-}
-
 fn describe_reply(name: &str) -> String {
     match name {
         "claimed" => "claimed device".into(),
@@ -1239,10 +1117,9 @@ mod tests {
             parse(&words(&["capabilities"])).unwrap(),
             Query::Capabilities
         );
-        assert_eq!(
-            parse(&words(&["workspace", "list"])).unwrap(),
-            Query::WorkspaceList
-        );
+        let workspace_list = super::super::generic::read_alias("workspace.list").unwrap();
+        assert_eq!(workspace_list.scope, "workspace-list");
+        assert_eq!(workspace_list.parse(&[]).unwrap(), json!({}));
         assert_eq!(
             parse(&words(&["workspace", "show", "w_1"])).unwrap(),
             Query::WorkspaceShow {
@@ -1266,13 +1143,10 @@ mod tests {
                 json!({"workspaceId":"w_1"}),
             ),
         ] {
-            let Query::Call {
-                alias,
-                args: mapped,
-            } = parse(&words(argv)).unwrap()
-            else {
-                panic!("workspace command does not use the action alias");
-            };
+            let words = words(argv);
+            let alias =
+                super::super::generic::call_alias(&target::canonical(&words).unwrap()).unwrap();
+            let mapped = alias.parse(&words[2..]).unwrap();
             assert_eq!(alias.name, action);
             assert_eq!(mapped, args);
         }
@@ -1308,13 +1182,10 @@ mod tests {
                 json!({"sessionId": "s_1", "tokenBudget": 12_000}),
             ),
         ] {
-            let Query::History {
-                view: alias,
-                query: mapped,
-            } = parse(&words(argv)).unwrap()
-            else {
-                panic!("session command does not use a read alias");
-            };
+            let words = words(argv);
+            let alias =
+                super::super::generic::read_alias(&target::canonical(&words).unwrap()).unwrap();
+            let mapped = alias.parse(&words[2..]).unwrap();
             assert_eq!(alias.scope, view);
             assert_eq!(mapped, query);
         }

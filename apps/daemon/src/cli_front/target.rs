@@ -34,7 +34,7 @@ pub enum Routing {
 /// `machine`, `device` and `shell` are reserved before they are implemented,
 /// which is the point: reserving them later would be a breaking change for
 /// anyone who had shipped an agent under one of those names.
-pub const RESERVED: [&str; 26] = [
+pub const RESERVED: [&str; 27] = [
     "schema",
     "sync",
     "call",
@@ -60,6 +60,7 @@ pub const RESERVED: [&str; 26] = [
     "client",
     "file",
     "provider",
+    "process",
     "preview",
 ];
 
@@ -88,6 +89,8 @@ pub fn canonical(args: &[String]) -> Option<String> {
         return args.get(1).map(|_| "agent.run".to_string());
     }
     match (first, verb) {
+        ("speech", Some("runtime")) => args.get(2).map(|verb| format!("speech.runtime.{verb}")),
+        ("process", None) => Some("process.list".to_string()),
         ("process", Some("kill-all")) => Some("process.killAll".to_string()),
         ("schema" | "context" | "capabilities" | "status" | "update", _) => Some(first.to_string()),
         // Everything after `shell` is the command line, so the token following
@@ -151,6 +154,18 @@ mod tests {
 
     fn words(input: &[&str]) -> Vec<String> {
         input.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    #[test]
+    fn process_aliases_are_reserved_for_machine_processes() {
+        for (args, name) in [
+            (&["process"][..], "process.list"),
+            (&["process", "list"][..], "process.list"),
+            (&["process", "kill"][..], "process.kill"),
+            (&["process", "kill-all"][..], "process.killAll"),
+        ] {
+            assert_eq!(canonical(&words(args)).as_deref(), Some(name));
+        }
     }
 
     #[test]

@@ -1493,18 +1493,15 @@ async fn dispatch(
         }).await,
 
         Request::UpdateDownload => Box::pin(async move {
-            match crate::host_update::apply("web") {
-                Ok(()) => {
-                    state.reload.notify_waiters();
-                    Ok(Reply::UpdateDownload(state.updates.state()))
-                }
-                Err(message) => rejected(ErrorCode::Unsupported, message),
-            }
+            crate::host_update::apply("web").map_err(|message| ProtocolError { code: ErrorCode::Unsupported, message })?;
+            state.reload.notify_waiters();
+            Ok(Reply::Ack)
         }).await,
 
-        Request::UpdateDismiss => Box::pin(async move {
-            Ok(Reply::UpdateDownload(state.updates.dismiss()))
-        }).await,
+        Request::UpdateDismiss => {
+            state.updates.dismiss();
+            Ok(Reply::Ack)
+        }
 
         Request::SettingsForgetProvider { provider_id } => Box::pin(async move {
             state.forget_provider(&provider_id).await
@@ -1874,12 +1871,23 @@ async fn dispatch(
             crate::dataplane::service_preview::stop_registered(state, &workspace_id, &entry_path, &run_id)
                 .await.map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
-        Request::ProcessKill { session_id, pid } => Box::pin(async move {
+        Request::ProcessStop { session_id, pid } => Box::pin(async move {
+            let session_id = match (session_id, pid) {
+                (Some(session_id), _) => session_id,
+                (None, Some(pid)) => crate::dataplane::service_preview::process_snapshot(state, caller, None)
+                    .await.map_err(protocol_failure)?.into_iter().find(|row| row.pid == pid)
+                    .map(|row| row.session_id).ok_or_else(|| ProtocolError {
+                        code: ErrorCode::NotFound,
+                        message: format!("no process {pid} is running for any session on this machine"),
+                    })?,
+                (None, None) => return rejected(ErrorCode::BadRequest, "provide a process id or an exact session id"),
+            };
+            let Some(pid) = pid else {
+                state.processes.stop_all(&session_id).await;
+                return Ok(Reply::Ack);
+            };
             match state.processes.stop(&session_id, pid).await {
                 crate::processes::Stopped::Yes => Ok(Reply::Ack),
-                // One answer for "no such session" and for "not that
-                // session's", so that a caller who guessed a pid learns only
-                // that the guess was refused.
                 crate::processes::Stopped::NotThisSession => rejected(
                     ErrorCode::NotFound,
                     format!("no process {pid} belongs to {session_id}"),
@@ -1889,10 +1897,6 @@ async fn dispatch(
                     "this machine could not be asked what is running",
                 ),
             }
-        }).await,
-        Request::ProcessKillAll { session_id } => Box::pin(async move {
-            state.processes.stop_all(&session_id).await;
-            Ok(Reply::Ack)
         }).await,
 
     }

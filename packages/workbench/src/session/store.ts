@@ -17,6 +17,7 @@ import type {
   LogTail,
   ModelCapabilities,
   RemoteAccess,
+  Request,
   PermissionOutcome,
   BlobPayload,
   BlobRef,
@@ -2365,101 +2366,37 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   async downloadUpdate() {
-    const reply = await asked(set, () =>
-      require_(get().client).call({ type: "update.download" }),
-    );
-    if (reply?.type === "updateDownload") set({ download: reply.data });
+    await asked(set, () => require_(get().client).call({ type: "update.download" }));
   },
 
   async dismissUpdate() {
-    // Set here as well as from the reply, so the prompt goes away on the click
-    // rather than after a round trip. The machine's answer overwrites it a
-    // moment later and they agree, except when the download is still running —
-    // and then the machine is right and this was never dismissed.
-    set({ download: { state: "idle" } });
-    const reply = await asked(set, () =>
-      require_(get().client).call({ type: "update.dismiss" }),
-    );
-    if (reply?.type === "updateDownload") set({ download: reply.data });
+    const client = get().client;
+    const before = get().download;
+    if (before.state !== "fetching") set({ download: { state: "idle" } });
+    if (!await asked(set, () => require_(client).call({ type: "update.dismiss" })) && get().client === client && get().download.state === "idle") {
+      set({ download: before });
+    }
   },
 
-  async setProvider({
-    providerId,
-    apiKey,
-    baseUrl,
-    label,
-    dialect,
-    models,
-    modelInputs,
-    modelCapabilities,
-  }) {
-    set({ notice: null });
-    const reply = await asked(set, () =>
-      require_(get().client).call({
-        type: "settings.setProvider",
-        payload: {
-          providerId,
-          apiKey: apiKey ?? null,
-          baseUrl: baseUrl ?? null,
-          label: label ?? null,
-          dialect: dialect ?? null,
-          models: models ?? null,
-          ...(modelInputs ? { modelInputs } : {}),
-          ...(modelCapabilities ? { modelCapabilities } : {}),
-        },
-      }),
-    );
-    if (reply?.type === "settings") set({ settings: reply.data });
-    // A key that just landed can change which agents are usable, and it is what
-    // fills the model picker.
-    const agents = await require_(get().client).call({ type: "agent.refresh" });
-    if (agents?.type === "agents") set({ agents: agents.data });
+  async setProvider(input) {
+    const { apiKey = null, baseUrl = null, label = null, dialect = null, models = null } = input;
+    await applySettings(get, set, {type: "settings.setProvider", payload: {
+      ...input, apiKey, baseUrl, label, dialect, models,
+    }}, true);
   },
 
-  async setSpeechQwen3({
-    stubEnabled,
-    contextEnabled,
-    pinnedTerms,
-    languageHints,
-    collectCorrections,
-    workspaceId,
-  }) {
-    set({ notice: null });
-    const reply = await asked(set, () =>
-      require_(get().client).call({
-        type: "speech.settings.setQwen3",
-        payload: {
-          stubEnabled,
-          contextEnabled,
-          pinnedTerms,
-          languageHints,
-          collectCorrections,
-          ...(workspaceId ? { workspaceId } : {}),
-        },
-      }),
-    );
-    if (reply?.type === "settings") set({ settings: reply.data });
+  async setSpeechQwen3(payload) {
+    await applySettings(get, set, {type: "speech.settings.setQwen3", payload});
   },
 
   async probeSpeechRuntime() {
     set({ notice: null });
-    const reply = await asked(set, () =>
-      require_(get().client).call({ type: "speech.runtime.probe" }),
-    );
+    const reply = await asked(set, () => require_(get().client).call({ type: "speech.runtime.probe" }));
     return reply?.type === "speechRuntimeStatus" ? reply.data : null;
   },
 
   async forgetProvider(providerId) {
-    set({ notice: null });
-    const reply = await asked(set, () =>
-      require_(get().client).call({
-        type: "settings.forgetProvider",
-        payload: { providerId },
-      }),
-    );
-    if (reply?.type === "settings") set({ settings: reply.data });
-    const agents = await require_(get().client).call({ type: "agent.refresh" });
-    if (agents?.type === "agents") set({ agents: agents.data });
+    await applySettings(get, set, {type: "settings.forgetProvider", payload: {providerId}}, true);
   },
 
   async refreshAgents() {
@@ -2630,11 +2567,11 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   async killBackgroundProcess(sessionId, pid) {
-    await require_(get().client).call({ type: "process.kill", payload: { sessionId, pid } });
+    await require_(get().client).call({ type: "process.stop", payload: { sessionId, pid } });
   },
 
   async killBackgroundProcesses(sessionId) {
-    await require_(get().client).call({ type: "process.killAll", payload: { sessionId } });
+    await require_(get().client).call({ type: "process.stop", payload: { sessionId } });
   },
 
   async revokeDevice(deviceId) {
@@ -3484,6 +3421,17 @@ function unattended(client: Client, get: () => WorkbenchState, set: Setter) {
  * happened" is the least debuggable report a person can give, and it was ours to
  * prevent: the daemon had already said what was wrong.
  */
+async function applySettings(
+  get: () => WorkbenchState, set: Setter, request: Request, refreshAgents = false,
+): Promise<void> {
+  set({ notice: null });
+  const client = get().client;
+  const reply = await asked(set, () => require_(client).call(request));
+  if (get().client !== client || reply?.type !== "settings") return;
+  set({ settings: reply.data });
+  if (refreshAgents) await get().refreshAgents();
+}
+
 async function asked<T>(set: Setter, run: () => Promise<T>): Promise<T | undefined> {
   try {
     return await run();

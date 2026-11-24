@@ -201,16 +201,11 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         ViewMode::Directory if request.known.is_none() && request.query.is_none() => {
             handle_directory(stream, services, request).await
         }
-        source
-            if base_view
-                && !matches!(
-                    source,
-                    ViewMode::Read
-                        | ViewMode::Directory
-                        | ViewMode::NativeRead
-                        | ViewMode::NativeWatch
-                )
-                && (source != ViewMode::Processes || request.watch) =>
+        source @ (ViewMode::Agents
+        | ViewMode::AgentRequests
+        | ViewMode::Processes
+        | ViewMode::Devices)
+            if base_view && (source != ViewMode::Processes || request.watch) =>
         {
             handle_machine_view(stream, services, request, source).await
         }

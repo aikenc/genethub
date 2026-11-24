@@ -33,8 +33,8 @@ defineJourney(
           models: null,
         },
       });
-      t.assertions.assert(Array.isArray(saved.providers), `setProvider returned ${saved?.type}`);
-      const added = Array.isArray(saved.providers) ? saved.data.providers.find((item) => item.id === "inhouse") : undefined;
+      t.assertions.assert(saved?.type === "settings", `setProvider returned ${saved?.type}`);
+      const added = saved?.type === "settings" ? saved.data.providers.find((item) => item.id === "inhouse") : undefined;
       t.assertions.assert(Boolean(added?.custom), "only ours are built in");
       t.assertions.assert(added?.label === "公司内网", `label ${added?.label}`);
       t.assertions.assert((added?.models.length ?? 0) > 0, "it was asked and it answered");

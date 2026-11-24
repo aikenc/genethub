@@ -204,6 +204,7 @@ export function App({
   const [sidebarHidden, setSidebarHidden] = useState(false);
   const pickedMachine = useRef<Target | null>(null);
   const connections = useMemo(() => new MachineConnections({
+    watchTargets: host.watchTargets,
     targets: async options => {
       if (host.targets) return host.targets(options);
       const found = await host.endpoint();

@@ -7,6 +7,7 @@ export interface MachineRef extends Target {
 }
 export interface MachineSource {
   targets(options?: { requireComplete?: boolean }): Promise<Target[]>;
+  watchTargets?(listener: () => void): () => void;
   openTarget(id: string, options?: { remember?: boolean }): Promise<Endpoint>;
 }
 export interface MachineLease {
@@ -74,6 +75,9 @@ export class MachineConnections {
   private limit: number;
   constructor(private source: MachineSource, private options: MachineConnectionOptions = {}) {
     this.limit = options.limit ?? 4;
+  }
+  watchTargets(listener: () => void): (() => void) | undefined {
+    return this.source.watchTargets?.(listener);
   }
   async targets(): Promise<MachineRef[]> {
     try {
@@ -305,7 +309,7 @@ export function accessDenied(error: unknown): boolean {
   const value = error as { status?: number; code?: string; detail?: { code?: string } } | null;
   return [401, 403, 404].includes(value?.status ?? 0) || ["unauthorized", "unauthenticated", "forbidden"].includes(value?.code ?? value?.detail?.code ?? "");
 }
-function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
   return new Promise((resolve, reject) => {
     const cancel = () => reject(signal.reason ?? new DOMException("Cancelled", "AbortError"));

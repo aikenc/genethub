@@ -274,6 +274,8 @@ enum FieldKind {
     Object,
     List,
     Texts,
+    RestTexts,
+    RawTexts,
     Choices(&'static [&'static str]),
     LegacyLean,
 }
@@ -289,7 +291,9 @@ impl FieldKind {
             Self::Flag | Self::InvertedFlag => json!({"type": "boolean"}),
             Self::Object => json!({"type": "object"}),
             Self::List => json!({"type": "array"}),
-            Self::Texts => json!({"type": "array", "items": {"type": "string"}}),
+            Self::Texts | Self::RestTexts | Self::RawTexts => {
+                json!({"type": "array", "items": {"type": "string"}})
+            }
             Self::Choices(values) => json!({"enum": values}),
             Self::LegacyLean => {
                 json!({"type": "boolean", "description": "--lean; legacy field projection, not a query scope"})
@@ -315,6 +319,8 @@ enum AliasResult {
     Echo,
     WorkspaceStatus(&'static str, bool),
     Agent,
+    Invite,
+    Revoked,
 }
 
 impl CallAlias {
@@ -322,6 +328,16 @@ impl CallAlias {
         let mut args = alias_args(self.command, words, self.fields, self.required)?;
         if self.command == "session.label" && args.len() == self.required.len() {
             return Err(CliFailure::invalid_args(command_input(self.command).0));
+        }
+        if self.command == "access.request" {
+            args.remove("all");
+        }
+        if self.command == "file-access.configure" {
+            args.entry("additionalDirectories".to_string())
+                .or_insert_with(|| json!([]));
+        }
+        if self.command == "device.invite" {
+            return Ok(Value::Null);
         }
         if self.command == "session.archive" {
             args.entry("archived".to_string())
@@ -331,16 +347,20 @@ impl CallAlias {
     }
 
     pub(super) async fn call(&self, rpc: &Rpc, args: Value) -> Result<Value, CliFailure> {
-        let call = Call::new(self.name.into(), Some(args), None, None);
+        let call = if self.name == "speech.runtime.probe" {
+            Call::new(self.name.into(), None, None, None)
+        } else {
+            Call::from_arguments(self.name, args.clone()).map_err(invalid_json)?
+        };
         let mut reply = rpc.call_envelope(&call).await.map_err(query::rpc_error)?;
         let tag = reply["type"].as_str().unwrap_or("unknown reply");
-        let args = call.args.unwrap_or_default();
         match self.result {
             AliasResult::Data(expected, field) if tag == expected => {
-                Ok(json!({field: reply["data"].take()}))
+                Ok(project_data(field, reply["data"].take()))
             }
             AliasResult::Data(expected, _) => Err(query::unexpected_type(expected, tag)),
             AliasResult::Echo => Ok(args),
+            AliasResult::Revoked => Ok(json!({"deviceId": args["deviceId"], "revoked": true})),
             AliasResult::WorkspaceStatus(field, value) => {
                 Ok(json!({"workspaceId": args["workspaceId"], field: value}))
             }
@@ -367,6 +387,17 @@ impl CallAlias {
                 Ok(output)
             }
             AliasResult::Agent => Err(query::unexpected_type("agents", tag)),
+            AliasResult::Invite if tag == "invite" => {
+                let ticket = &reply["data"];
+                let next = ticket["rendezvousUrl"].as_str().map(|url| format!(
+                    "on the other machine: genet machine pair {} --endpoint {url}",
+                    ticket["code"].as_str().unwrap_or_default()
+                )).unwrap_or_else(|| "this machine is not reachable from outside yet; run `genet hub …` or attach it to a relay before pairing".into());
+                Ok(
+                    json!({"code": ticket["code"], "expiresAt": ticket["expiresAt"], "endpoint": ticket["rendezvousUrl"], "next": next}),
+                )
+            }
+            AliasResult::Invite => Err(query::unexpected_type("invite", tag)),
         }
     }
 }
@@ -382,6 +413,40 @@ pub(super) struct ReadAlias {
 }
 
 impl ReadAlias {
+    async fn read(&self, rpc: &Rpc, args: Value) -> Result<Value, CliFailure> {
+        let session = args["sessionId"].clone();
+        let args = nonempty(args);
+        if self.tag.is_empty() {
+            return rpc
+                .read_object(self.scope, args)
+                .await
+                .map(|data| project_data(self.field, data))
+                .map_err(query::rpc_error);
+        }
+        let mut reply = rpc
+            .read_view(self.scope, args)
+            .await
+            .map_err(query::rpc_error)?;
+        if reply["type"] != self.tag {
+            return Err(query::unexpected_type(
+                self.tag,
+                reply["type"].as_str().unwrap_or("unknown reply"),
+            ));
+        }
+        let data = reply["data"].take();
+        let mut output = match self.command {
+            "session.trunk" => {
+                let trunk = serde_json::from_value(data.clone()).map_err(invalid_json)?;
+                json!({self.field: data, "blobRefs": query::encoded_blob_refs(&trunk)})
+            }
+            _ => project_data(self.field, data),
+        };
+        if self.command == "session.components" {
+            output["sessionId"] = session;
+        }
+        Ok(output)
+    }
+
     pub(super) fn parse(&self, words: &[String]) -> Result<Value, CliFailure> {
         let mut args = alias_args(self.command, words, self.fields, self.required)?;
         if args.contains_key("itemId") && args.contains_key("cursor") {
@@ -396,6 +461,48 @@ impl ReadAlias {
     }
 }
 
+fn project_data(field: &str, data: Value) -> Value {
+    if field.is_empty() {
+        data
+    } else {
+        json!({field: data})
+    }
+}
+
+fn nonempty(args: Value) -> Option<Value> {
+    (!args.as_object().is_some_and(Map::is_empty)).then_some(args)
+}
+
+pub(super) async fn run_alias(name: &str, words: &[String], selection: &Selection) -> Option<i32> {
+    let result = if let Some(alias) = call_alias(name) {
+        match alias.parse(words) {
+            Ok(args) => match query::connect_selected(selection).await {
+                Ok(rpc) => alias.call(&rpc, args).await,
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        }
+    } else {
+        let alias = read_alias(name)?;
+        match alias.parse(words) {
+            Ok(args) => match query::connect_selected(selection).await {
+                Ok(rpc) => alias.read(&rpc, args).await,
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        }
+    };
+    let kind = if name == "process.killAll" {
+        "process.kill-all"
+    } else {
+        name
+    };
+    Some(match result {
+        Ok(data) => super::output::succeed(kind, data),
+        Err(error) => super::output::fail(error),
+    })
+}
+
 fn alias_args(
     command: &str,
     words: &[String],
@@ -403,65 +510,94 @@ fn alias_args(
     required: &[&str],
 ) -> Result<Map<String, Value>, CliFailure> {
     let usage = || CliFailure::invalid_args(command_input(command).0);
-    let mut words = words.iter();
-    let mut args = Map::new();
-    for (field, kind, _) in fields
+    let mut words = words.iter().peekable();
+    let mut positionals = fields.iter().filter(|(field, kind, flag)| {
+        flag.is_none() && (required.contains(field) || *kind == FieldKind::RestTexts)
+    });
+    let rest = fields
         .iter()
-        .filter(|(field, _, flag)| flag.is_none() && required.contains(field))
-    {
-        let value = match kind {
-            FieldKind::Description => {
-                let value = words.next().ok_or_else(usage)?;
-                crate::session::store::normalize_session_description(value)
-                    .map_err(CliFailure::invalid_args)?;
-                value
-            }
-            FieldKind::WorkspaceHandle => words
-                .next()
-                .filter(|id| id.starts_with("w_"))
-                .ok_or_else(usage)?,
-            _ => alias_value(words.next(), field)?,
+        .find(|(_, kind, _)| *kind == FieldKind::RestTexts);
+    let mut args = Map::new();
+    while let Some(word) = words.next() {
+        let (name, inline) = word
+            .split_once('=')
+            .filter(|(name, _)| name.starts_with("--"))
+            .map_or((word.as_str(), None), |(name, value)| (name, Some(value)));
+        let option = name.starts_with("--");
+        let &(field, kind, _) = if option {
+            fields
+                .iter()
+                .find(|(_, _, flag)| *flag == Some(name))
+                .ok_or_else(|| CliFailure::invalid_args(format!("unknown argument: {name}")))?
+        } else {
+            positionals.next().or(rest).ok_or_else(usage)?
         };
-        args.insert((*field).into(), json!(value));
-    }
-    while let Some(flag) = words.next() {
-        let &(field, kind, _) = fields
-            .iter()
-            .find(|(_, _, name)| *name == Some(flag.as_str()))
-            .ok_or_else(|| CliFailure::invalid_args(format!("unknown argument: {flag}")))?;
-        if kind == FieldKind::Texts {
-            let word = alias_value(words.next(), flag)?;
-            let list = args
-                .entry(field.to_owned())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            list.as_array_mut()
+        if matches!(
+            kind,
+            FieldKind::Texts | FieldKind::RestTexts | FieldKind::RawTexts
+        ) {
+            let value = if option {
+                let raw = inline.or_else(|| words.next().map(String::as_str));
+                if kind == FieldKind::RawTexts {
+                    raw.filter(|word| !word.is_empty()).ok_or_else(usage)?
+                } else {
+                    alias_value(raw, name)?
+                }
+            } else {
+                word
+            };
+            args.entry(field.to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
                 .expect("repeatable arguments have array values")
-                .push(json!(word));
+                .push(json!(value));
             continue;
         }
         if args.contains_key(field) {
             return Err(CliFailure::invalid_args(format!(
-                "{flag} may be supplied only once"
+                "{name} may be supplied only once"
             )));
         }
         let value = match kind {
-            FieldKind::Flag | FieldKind::LegacyLean => Value::Bool(true),
-            FieldKind::InvertedFlag => Value::Bool(false),
-            FieldKind::Count => json!(alias_integer::<u64>(words.next(), flag)?),
-            FieldKind::Number | FieldKind::MaybeNumber => {
-                json!(alias_integer::<u32>(words.next(), flag)?)
-            }
-            FieldKind::Choices(choices) => {
-                let option = alias_value(words.next(), flag)?.trim();
-                if !choices.contains(&option) {
-                    return Err(CliFailure::invalid_args(format!(
-                        "{flag} takes {}",
-                        choices.join(" or ")
-                    )));
+            FieldKind::Flag | FieldKind::InvertedFlag | FieldKind::LegacyLean => {
+                if inline.is_some() {
+                    return Err(usage());
                 }
-                json!(option)
+                Value::Bool(kind != FieldKind::InvertedFlag)
             }
-            _ => json!(alias_value(words.next(), flag)?),
+            _ => {
+                let raw = if option {
+                    inline.or_else(|| words.next().map(String::as_str))
+                } else {
+                    Some(word.as_str())
+                };
+                let value = if kind == FieldKind::Description {
+                    let text = raw.ok_or_else(usage)?;
+                    crate::session::store::normalize_session_description(text)
+                        .map_err(CliFailure::invalid_args)?;
+                    text
+                } else {
+                    alias_value(raw, field)?
+                };
+                match kind {
+                    FieldKind::WorkspaceHandle if !value.starts_with("w_") => return Err(usage()),
+                    FieldKind::Count => json!(number::<u64>(value, field)?),
+                    FieldKind::Number | FieldKind::MaybeNumber => {
+                        json!(number::<u32>(value, field)?)
+                    }
+                    FieldKind::Choices(choices) => {
+                        let value = value.trim();
+                        if !choices.contains(&value) {
+                            return Err(CliFailure::invalid_args(format!(
+                                "{name} takes {}",
+                                choices.join(" or ")
+                            )));
+                        }
+                        json!(value)
+                    }
+                    _ => json!(value),
+                }
+            }
         };
         args.insert(field.into(), value);
     }
@@ -471,20 +607,16 @@ fn alias_args(
     Ok(args)
 }
 
-fn alias_value<'a>(value: Option<&'a String>, name: &str) -> Result<&'a str, CliFailure> {
+fn alias_value<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, CliFailure> {
     value
-        .map(String::as_str)
         .filter(|word| !word.trim().is_empty() && !word.starts_with("--"))
         .ok_or_else(|| CliFailure::invalid_args(format!("{name} needs a value")))
 }
 
-fn alias_integer<T: std::str::FromStr>(
-    value: Option<&String>,
-    flag: &str,
-) -> Result<T, CliFailure> {
-    alias_value(value, flag)?
+fn number<T: std::str::FromStr>(value: &str, field: &str) -> Result<T, CliFailure> {
+    value
         .parse()
-        .map_err(|_| CliFailure::invalid_args(format!("{flag} needs a non-negative integer")))
+        .map_err(|_| CliFailure::invalid_args(format!("{field} needs a non-negative integer")))
 }
 
 macro_rules! command_flag {
@@ -632,17 +764,17 @@ commands! {
              [--no-wait] [--timeout <s>]", { from: Text, source: Text, destination: Text, overwrite: Flag, wait: Flag, timeout: MaybeNumber }, [ from, source, destination ];
     "file.transfer.status" (LocalOnly, Read) => "genet file transfer status [<transferId>]", { transferId: MaybeText }, [];
     "file.transfer.cancel" (LocalOnly, Write) => "genet file transfer cancel <transferId>", { transferId: Text }, [ transferId ];
-    "process.list" (Routable, Read) => "genet process list [--machine <id>]", {}, [];
+    "process.list" (Routable, Read) => "genet process list [--machine <id>]", {}, [] reads "processes" => ("processes", "processes");
     "hook.list" (LocalOnly, Read) => "genet hook list [--workspace <id>]", { workspaceId: MaybeText }, [];
-    "process.kill" (Routable, Write) => "genet process kill <pid> [--session <id>] [--machine <id>]", { pid: Number, sessionId: MaybeText }, [ pid ];
-    "process.killAll" (Routable, Write) => "genet process kill-all --session <id> [--machine <id>]", { sessionId: Text }, [ sessionId ];
-    "file-access.list" (Routable, Read) => "genet file-access list", {}, [];
-    "file-access.configure" (Routable, Read) => "genet file-access configure --expected-revision <revision> [--directory <path>]...", { expectedRevision: Text, directories: Texts }, [ expectedRevision ];
-    "access.status" (Routable, Read) => "genet access status", {}, [];
-    "access.request" (Routable, Read) => "genet access request [--all | <id>...]", { ids: Texts }, [];
+    "process.kill" (Routable, Write) => "genet process kill <pid> [--session <id>] [--machine <id>]", { pid: Number, sessionId: MaybeText = "--session" }, [ pid ] calls "process.stop" => { AliasResult::Echo };
+    "process.killAll" (Routable, Write) => "genet process kill-all --session <id> [--machine <id>]", { sessionId: Text = "--session" }, [ sessionId ] calls "process.stop" => { AliasResult::Echo };
+    "file-access.list" (Routable, Read) => "genet file-access list", {}, [] reads "file-access" => ("", "");
+    "file-access.configure" (Routable, Read) => "genet file-access configure --expected-revision <revision> [--directory <path>]...", { expectedRevision: Text = "--expected-revision", additionalDirectories: Texts = "--directory" }, [ expectedRevision ] calls "fileAccess.configure" => { AliasResult::Data("fileAccess", "") };
+    "access.status" (Routable, Read) => "genet access status", {}, [] reads "access" => ("", "");
+    "access.request" (Routable, Read) => "genet access request [--all | <id>...]", { ids: RestTexts, all: Flag = "--all" }, [] calls "access.request" => { AliasResult::Data("accessSetup", "") };
     "workspace.open" (Routable, Read) => "genet workspace open <path>", { root: Text }, [ root ] calls "workspace.open" => { AliasResult::Data("workspace", "workspace") };
     "workspace.add-root" (Routable, Read) => "genet workspace add-root <id> <path>", { workspaceId: Text, root: Text }, [ workspaceId, root ] calls "workspace.addRoot" => { AliasResult::Data("workspace", "workspace") };
-    "workspace.list" (Routable, Read) => "genet workspace list", {}, [];
+    "workspace.list" (Routable, Read) => "genet workspace list", {}, [] reads "workspace-list" => ("workspaces", "workspaces");
     "workspace.show" (Routable, Read) => "genet workspace show <id>", { workspaceId: Text }, [ workspaceId ];
     "workspace.remove" (LocalOnly, Write) => "genet workspace remove <id> [--terminate]", { workspaceId: WorkspaceHandle, terminate: Flag = "--terminate" }, [ workspaceId ] calls "workspace.remove" => { AliasResult::WorkspaceStatus("removed", true) };
     "workspace.terminate" (LocalOnly, Write) => "genet workspace terminate <id>", { workspaceId: WorkspaceHandle }, [ workspaceId ] calls "workspace.terminate" => { AliasResult::WorkspaceStatus("terminated", true) };
@@ -683,9 +815,9 @@ commands! {
     "machine.show" (LocalOnly, Read) => "genet machine show <machineId> [--paired]", { machineId: Text, paired: Flag }, [ machineId ];
     "machine.pair" (LocalOnly, Write) => "genet machine pair <code> --endpoint <url> [--name <label>]", { code: Text, endpoint: Text, name: MaybeText }, [ code, endpoint ];
     "machine.forget" (LocalOnly, Write) => "genet machine forget <machineId>", { machineId: Text }, [ machineId ];
-    "device.list" (Routable, Read) => "genet device list", {}, [];
-    "device.invite" (Routable, Write) => "genet device invite", {}, [];
-    "device.revoke" (Routable, Write) => "genet device revoke <deviceId>", { deviceId: Text }, [ deviceId ];
+    "device.list" (Routable, Read) => "genet device list", {}, [] reads "devices" => ("devices", "");
+    "device.invite" (Routable, Write) => "genet device invite", {}, [] calls "device.invite" => { AliasResult::Invite };
+    "device.revoke" (Routable, Write) => "genet device revoke <deviceId>", { deviceId: Text }, [ deviceId ] calls "device.revoke" => { AliasResult::Revoked };
     "client.list" (Routable, Read) => "genet client list [--machine <coordinator>]", {}, [];
     "client.attach" (Routable, Write) => "genet client attach <clientId> --label <operator> [--machine <coordinator>]", { clientId: Text, label: Text }, [ clientId, label ];
     "client.status" (Routable, Read) => "genet client status <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
@@ -697,11 +829,105 @@ commands! {
     "client.screenshot" (Routable, Write) => "genet client screenshot <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
     "client.reload" (Routable, Write) => "genet client reload <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
     "client.revoke" (Routable, Write) => "genet client revoke <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
-    "speech.runtime.status" (LocalOnly, Read) => "genet speech runtime status", {}, [];
-    "speech.runtime.probe" (LocalOnly, Read) => "genet speech runtime probe", {}, [];
-    "speech.runtime.register" (LocalOnly, Write) => "genet speech runtime register --command <absolute-path> [--arg <value>...]", { command: Text, args: Texts }, [ command ];
-    "speech.runtime.unregister" (LocalOnly, Write) => "genet speech runtime unregister", {}, [];
+    "speech.runtime.status" (LocalOnly, Read) => "genet speech runtime status", {}, [] reads "speech-capabilities" => ("", "");
+    "speech.runtime.probe" (LocalOnly, Read) => "genet speech runtime probe", {}, [] calls "speech.runtime.probe" => { AliasResult::Data("speechRuntimeStatus", "") };
+    "speech.runtime.register" (LocalOnly, Write) => "genet speech runtime register --command <absolute-path> [--arg <value>...]", { command: Text = "--command", args: RawTexts = "--arg" }, [ command ] calls "speech.runtime.configure" => { AliasResult::Data("speechCapabilities", "") };
+    "speech.runtime.unregister" (LocalOnly, Write) => "genet speech runtime unregister", {}, [] calls "speech.runtime.configure" => { AliasResult::Data("speechCapabilities", "") };
     "sync" (Routable, ReadStream) => "genet sync <scope> [--query JSON] [--watch]", { scope: Text, query: Any, watch: Flag }, [ scope ];
     "call" (Routable, Write) => "genet call <name> [--args JSON] [--op-id ID] [--if-token TOKEN]", { name: Text, args: Any, opId: Text, ifToken: Any }, [ name ];
     "stream" (Routable, WriteStream) => "genet stream <method> [--args JSON]", { method: Choices(&["live", "shell.run", "file.read", "pty"]), args: Any }, [ method ];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kill_arguments(args: &[String]) -> Result<(u32, Option<String>), CliFailure> {
+        let arguments = call_alias("process.kill").unwrap().parse(args)?;
+        let pid = serde_json::from_value(arguments["pid"].clone()).unwrap();
+        let session = serde_json::from_value(arguments["sessionId"].clone()).unwrap();
+        Ok((pid, session))
+    }
+
+    fn words(input: &[&str]) -> Vec<String> {
+        input.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    #[test]
+    fn a_pid_is_enough_and_a_session_may_be_named_as_well() {
+        assert_eq!(kill_arguments(&words(&["4123"])).unwrap(), (4123, None));
+        for args in [
+            words(&["4123", "--session", "s_1"]),
+            words(&["--session", "s_1", "4123"]),
+            words(&["--session=s_1", "4123"]),
+        ] {
+            assert_eq!(
+                kill_arguments(&args).unwrap(),
+                (4123, Some("s_1".to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn something_that_is_not_a_pid_is_a_usage_error_rather_than_a_wrong_kill() {
+        // A pid is the whole of what is being named, so a typo must not be
+        // rounded off to a number that happens to parse.
+        for args in [words(&["node"]), words(&["4123abc"]), words(&["-1"])] {
+            assert_eq!(
+                kill_arguments(&args).unwrap_err().code,
+                "invalidArgs",
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kill_needs_something_to_kill() {
+        assert_eq!(
+            kill_arguments(&words(&["--session", "s_1"]))
+                .unwrap_err()
+                .code,
+            "invalidArgs"
+        );
+        assert_eq!(
+            kill_arguments(&words(&["1", "2"])).unwrap_err().code,
+            "invalidArgs"
+        );
+    }
+    fn parse_register(words: &[String]) -> Result<(String, Vec<String>), CliFailure> {
+        let args = call_alias("speech.runtime.register")
+            .unwrap()
+            .parse(words)?;
+        Ok((
+            args["command"].as_str().unwrap().into(),
+            serde_json::from_value(args["args"].clone()).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn register_preserves_repeated_runtime_arguments() {
+        let (command, args) = parse_register(&[
+            "--command".into(),
+            "/opt/speech/adapter".into(),
+            "--arg".into(),
+            "--model".into(),
+            "--arg".into(),
+            "Qwen/Qwen3-ASR-1.7B".into(),
+        ])
+        .unwrap();
+        assert_eq!(command, "/opt/speech/adapter");
+        assert_eq!(args, ["--model", "Qwen/Qwen3-ASR-1.7B"]);
+    }
+
+    #[test]
+    fn register_requires_one_command() {
+        assert!(parse_register(&[]).is_err());
+        assert!(parse_register(&[
+            "--command".into(),
+            "/one".into(),
+            "--command".into(),
+            "/two".into(),
+        ])
+        .is_err());
+    }
 }

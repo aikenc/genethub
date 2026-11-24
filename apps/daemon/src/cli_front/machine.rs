@@ -6,13 +6,12 @@
 //! reason `--machine` exists and `--device` is refused
 //! (`genet-remote-execution.md` §3).
 
-use genehub_proto::{HubStatus, Reply, Request};
+use genehub_proto::HubStatus;
 use serde_json::json;
 
 use super::machines::{self, PairedMachine};
 use super::output::{self, CliFailure};
 use super::rpc::{Pairing, Rpc};
-use super::target::Selection;
 
 /// Machines this installation can reach. Never routed: pairing and the local
 /// credential store are properties of the machine the command runs on.
@@ -25,18 +24,6 @@ pub async fn machine(args: &[String]) -> i32 {
         other => Err(unknown("machine", other, "list, pair, forget, show")),
     };
     report(&format!("machine.{}", verb(args)), outcome)
-}
-
-/// Clients that may reach a machine. Routable, so the owner of a laptop can
-/// audit and revoke its devices from anywhere they are already trusted.
-pub async fn device(args: &[String], selection: &Selection) -> i32 {
-    let outcome = match args.first().map(String::as_str) {
-        Some("list") => device_list(selection).await,
-        Some("invite") => invite(&args[1..], selection).await,
-        Some("revoke") => revoke(&args[1..], selection).await,
-        other => Err(unknown("device", other, "list, invite, revoke")),
-    };
-    report(&format!("device.{}", verb(args)), outcome)
 }
 
 fn report(kind: &str, outcome: Result<serde_json::Value, CliFailure>) -> i32 {
@@ -357,80 +344,6 @@ async fn pair(args: &[String]) -> Result<serde_json::Value, CliFailure> {
         "deviceName": name,
         "storedIn": machines::file()?.display().to_string(),
     }))
-}
-
-async fn device_list(selection: &Selection) -> Result<serde_json::Value, CliFailure> {
-    let rpc = connect(selection).await?;
-    match rpc.call(Request::DeviceList).await {
-        Ok(Reply::Devices { devices, remote }) => Ok(json!({
-            "devices": devices,
-            "remote": remote,
-        })),
-        Ok(other) => Err(unexpected(other)),
-        Err(error) => Err(remote_failure(error)),
-    }
-}
-
-async fn invite(args: &[String], selection: &Selection) -> Result<serde_json::Value, CliFailure> {
-    if !args.is_empty() {
-        return Err(CliFailure::invalid_args("device invite grants full machine access; restricted invitations are no longer supported"));
-    }
-    let rpc = connect(selection).await?;
-    match rpc.call(Request::DeviceInvite(None)).await {
-        Ok(Reply::Invite(invite)) => Ok(json!({
-            "code": invite.code,
-            "expiresAt": invite.expires_at,
-            "endpoint": invite.rendezvous_url,
-            "next": match invite.rendezvous_url.as_deref() {
-                Some(url) => format!(
-                    "on the other machine: genet machine pair {} --endpoint {url}",
-                    invite.code
-                ),
-                None => "this machine is not reachable from outside yet; run \
-                         `genet hub …` or attach it to a relay before pairing"
-                    .to_string(),
-            },
-        })),
-        Ok(other) => Err(unexpected(other)),
-        Err(error) => Err(remote_failure(error)),
-    }
-}
-
-async fn revoke(args: &[String], selection: &Selection) -> Result<serde_json::Value, CliFailure> {
-    let device_id = args
-        .first()
-        .ok_or_else(|| CliFailure::invalid_args("device revoke needs a device id"))?;
-    let rpc = connect(selection).await?;
-    match rpc
-        .call(Request::DeviceRevoke {
-            device_id: device_id.clone(),
-        })
-        .await
-    {
-        Ok(_) => Ok(json!({"deviceId": device_id, "revoked": true})),
-        Err(error) => Err(remote_failure(error)),
-    }
-}
-
-/// Local, or the machine named by `--machine`.
-async fn connect(selection: &Selection) -> Result<std::sync::Arc<Rpc>, CliFailure> {
-    match &selection.machine {
-        Some(machine_id) => {
-            let machine = machines::find(machine_id)?;
-            Rpc::connect_remote(&machine)
-                .await
-                .map_err(super::query::connect_error)
-        }
-        None => Rpc::connect().await.map_err(super::query::connect_error),
-    }
-}
-
-fn unexpected(reply: Reply) -> CliFailure {
-    CliFailure::protocol(format!("unexpected reply: {reply:?}"))
-}
-
-fn remote_failure(error: super::rpc::RpcError) -> CliFailure {
-    super::query::rpc_error(error)
 }
 
 fn value_after(args: &[String], index: &mut usize, flag: &str) -> Result<String, CliFailure> {

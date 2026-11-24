@@ -1,13 +1,13 @@
-import { defineSpecialty } from "../../framework/public.ts";
+import { defineSpecialty, parseJson, runGenetAsync } from "../../framework/public.ts";
 
 defineSpecialty({
   id:"specialty.processes.stop-subtree-keeps-agent",
   title:"Ending one agent-owned subtree preserves its sibling and the agent itself",
-  oracle:"A script Agent's session CLI spawns child/grandchild/sibling; process.kill removes only child/grandchild, then the same agent answers another prompt",
+  oracle:"A script Agent's session CLI spawns child/grandchild/sibling; genet process kill without a session id removes only child/grandchild, then the same agent answers another prompt",
   catches:["WASM process census always empty","killing whole agent group","orphan grandchild","process snapshot loses workspace"],
   tags: ["network-risk-v2", "core","processes"],llm:{default:"none"},expectedDurationMs:15000,timeoutMs:90000,
   resources:{environments:1,cpu:2,memoryMb:768,io:1,browser:0,pool:"standard"},
-  surfaces:["daemon","agent","workbench"],productInterfaces:["@genehub/workbench/client","agent-serve-protocol-1"],requiredArtifacts:["genehub-host-local","genehub_guest.wasm"],
+  surfaces:["daemon","agent","workbench"],productInterfaces:["@genehub/workbench/client","agent-serve-protocol-1"],requiredArtifacts:["genet","genehub-host-local","genehub_guest.wasm"],
 },async t=>{
   const opened=await t.flows.branches.openControlledAgentSession({openRoot:t.openRoot,lease:t.env,agent:{profile:"normal",processTree:true}});
   try{
@@ -21,13 +21,15 @@ defineSpecialty({
     t.assertions.assert(snapshot?.type==='processes','no process inventory');
     if(snapshot?.type!=='processes')throw new Error('wrong snapshot');
     t.assertions.assert(snapshot.data.some(p=>p.pid===leaf&&p.parentPid===root&&p.workspaceId===opened.workspaceId),'missing child ancestry');
-    await opened.client.call({type:'process.kill',payload:{sessionId:opened.sessionId,pid:root}});
+    const stopped = await runGenetAsync(opened.daemon.genet, ["process", "kill", String(root)], opened.daemon.env);
+    t.assertions.assert(stopped.code === 0 && parseJson(stopped.stdout).type === "process.kill",
+      `CLI failed to resolve and stop the process tree: ${stopped.stderr}`);
     await t.tools.waitUntil(()=>!t.flows.branches.processAlive(root)&&!t.flows.branches.processAlive(leaf),10000);
     t.assertions.assert(t.flows.branches.processAlive(sibling),'sibling was killed');
     const before=opened.events.filter(e=>e.type==='turnCompleted').length;
     await t.flows.main.sendPrompt(opened.client,opened.sessionId,'Continue after ending the child.');
     await t.tools.waitUntil(()=>opened.events.filter(e=>e.type==='turnCompleted').length>before,15000);
-    await opened.client.call({type:'process.killAll',payload:{sessionId:opened.sessionId}});
+    await opened.client.call({type:'process.stop',payload:{sessionId:opened.sessionId}});
     await t.tools.waitUntil(()=>!t.flows.branches.processAlive(sibling),10000);
   }finally{await opened.dispose()}
 });
