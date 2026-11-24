@@ -137,14 +137,14 @@ describe("the logical peer connection", () => {
       const objects = new Map([["inventory", { devices: [], remote: { online: false } }]]);
       socket.replyScope(socket.lastOf("sync").id, objects);
       await waitFor(() => first.mock.calls.length === 1 && second.mock.calls.length === 1);
-      expect(left.snapshot()).toEqual(objects);
+      expect(left.snapshot()).toEqual(objects.get("inventory"));
       expect(right.snapshot()).toBe(left.snapshot());
       expect(socket.sent.filter(message => message.type === "sync")).toHaveLength(1);
       await waitFor(() => lost.mock.calls.length === 1);
       expect(right.snapshot()).toBe(left.snapshot());
 
       stopFirst();
-      expect(right.snapshot()).toEqual(objects);
+      expect(right.snapshot()).toEqual(objects.get("inventory"));
       stopSecond();
       expect(right.snapshot()).toBeUndefined();
     } finally {

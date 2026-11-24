@@ -81,14 +81,16 @@ function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: nev
     onPty: () => () => {},
     onNotice: () => () => {},
     observeView: () => () => {},
-    watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
-    observeObject: (scope: string, onChange: (agents: AgentInfo[]) => void) => {
-      if (scope === "agents") {
-        const inventory = answers.agents?.(undefined as never);
-        if (inventory?.type === "agents") onChange(inventory.data);
-      }
-      return () => {};
-    },
+    watchScope: (scope: string) => ({
+      snapshot: () => undefined,
+      subscribe: (onChange: (agents: AgentInfo[]) => void) => {
+        if (scope === "agents") {
+          const inventory = answers.agents?.(undefined as never);
+          if (inventory?.type === "agents") onChange(inventory.data);
+        }
+        return () => {};
+      },
+    }),
     onStateChange: (listener: (state: string) => void) => {
       onState = listener;
       return () => {};

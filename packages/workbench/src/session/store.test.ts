@@ -267,13 +267,16 @@ describe("re-probing agents after they may have been installed", () => {
       ...client,
       connectionState: "ready",
       onStateChange: () => () => {},
-      observeObject: (scope: string, listener: (rows: AgentInfo[]) => void) => {
-        if (scope === "agents") {
-          inventory = listener;
-          listener([cursorMissing]);
-        }
-        return () => { if (inventory === listener) inventory = undefined; };
-      },
+      watchScope: (scope: string) => ({
+        snapshot: () => undefined,
+        subscribe: (listener: (rows: AgentInfo[]) => void) => {
+          if (scope === "agents") {
+            inventory = listener;
+            listener([cursorMissing]);
+          }
+          return () => { if (inventory === listener) inventory = undefined; };
+        },
+      }),
       act: async (type: string) => {
         if (type === "agent.refresh") {
           calls.push(type);
@@ -295,10 +298,13 @@ describe("re-probing agents after they may have been installed", () => {
     const client = {
       ...base,
       readScope,
-      observeObject: (scope: string, listener: (agents: AgentInfo[]) => void) => {
-        if (scope === "agents") publish = listener;
-        return () => {};
-      },
+      watchScope: (scope: string) => ({
+        snapshot: () => undefined,
+        subscribe: (listener: (agents: AgentInfo[]) => void) => {
+          if (scope === "agents") publish = listener;
+          return () => {};
+        },
+      }),
     } as unknown as Client;
 
     await useWorkbench.getState().attach(client);
@@ -722,7 +728,7 @@ describe("live session status in the sidebar", () => {
       onStateChange: () => () => {},
       onPty: () => () => {},
       onNotice: () => () => {},
-      observeObject: () => () => {},
+      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
       readScope: async (scope: string) => {
         calls.push(scope);
         if (scope === "workspace-list") return [root, executor];
@@ -2455,7 +2461,7 @@ describe("returning after a disconnection", () => {
       },
       onNotice: () => {},
       observeView: () => () => {},
-      observeObject: () => () => {},
+      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
       readScope: async () => [],
       call: async () => undefined,
       lastCloseReason: close,
@@ -2603,7 +2609,7 @@ describe("landing from a bookmark", () => {
       onStateChange: () => () => {},
       onNotice: () => {},
       observeView: () => () => {},
-      observeObject: () => () => {},
+      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
       readScope: async (scope: string) => {
         if (scope === "workspace-list") return [docsWorkspace()];
         return scope === "session.page" ? fixtureSessionPage([older, newer]) : [];
@@ -2639,7 +2645,7 @@ describe("landing from a bookmark", () => {
       onStateChange: () => () => {},
       onNotice: () => {},
       observeView: () => () => {},
-      observeObject: () => () => {},
+      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
       readScope: async (scope: string) => {
         if (scope === "workspace-list") return [docsWorkspace()];
         return scope === "session.page" ? fixtureSessionPage([talk]) : [];
@@ -2676,7 +2682,7 @@ describe("landing from a bookmark", () => {
       onStateChange: () => () => {},
       onNotice: () => {},
       observeView: () => () => {},
-      observeObject: () => () => {},
+      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
       readScope: vi.fn(async (scope: string) => {
         if (scope === "workspace-list") return [docsWorkspace()];
         return scope === "agents" ? [] : [
@@ -2762,7 +2768,7 @@ function catalogClient(
     onStateChange: () => () => {},
     onNotice: () => {},
     observeView: () => () => {},
-    observeObject: () => () => {},
+    watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
     readScope: async (scope: string) => {
       if (scope === "workspace-list") return workspaces;
       return scope === "session.page" ? fixtureSessionPage(sessions) : [];

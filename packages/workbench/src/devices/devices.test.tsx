@@ -65,14 +65,12 @@ async function sent(socket: FakeSocket, type: string) {
  * reason.
  */
 function stubClient(hub?: HubStatus) {
-  const status = hub && new Map([["status", hub]]);
   return {
     connect() {},
     close() {},
     onStateChange: () => () => {},
     onNotice: () => () => {},
-    observeObject: () => () => {},
-    watchScope: (scope: string) => ({ snapshot: () => scope === "hub-status" ? status : undefined, subscribe: () => () => {} }),
+    watchScope: (scope: string) => ({ snapshot: () => scope === "hub-status" ? hub : undefined, subscribe: () => () => {} }),
     readScope: async () => [],
     onEvent: () => () => {},
     onPty: () => () => {},
@@ -297,7 +295,7 @@ describe("the devices panel", () => {
     const client = Object.assign(stubClient(), {
       act: invite,
       watchScope: (scope: string) => {
-        const objects = scope === "devices" ? new Map([["inventory", inventory]]) : undefined;
+        const objects = scope === "devices" ? inventory : undefined;
         return { snapshot: () => objects, subscribe: () => () => {} };
       },
     });

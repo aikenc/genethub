@@ -19,7 +19,7 @@ for (const { warm, ackDelay, ackStart } of [{ warm: false, ackDelay: 0, ackStart
   const { clients, link, opened: o } = pool;
   const eventAt = performance.now(), eventBytes: Array<{ peer: number; kind: string; bytes: number; atMs: number; sameValue: boolean | null; changedFields: string[]; fieldBytes: Record<string, number> }> = [];
   const previousAgents = new Map<number, string>();
-  const stopEvents = clients.map((client, peer) => client.observeObject<import("@genehub/proto").AgentInfo[]>("agents", agents => {
+  const stopEvents = clients.map((client, peer) => client.watchScope("agents").subscribe(agents => {
     if (eventBytes.length >= 16) return;
     const serialized = JSON.stringify(agents), previous = previousAgents.get(peer);
     const old = new Map<string, Record<string, unknown>>((previous ? JSON.parse(previous) as Array<Record<string, unknown>> : []).map(agent => [String(agent.id), agent]));

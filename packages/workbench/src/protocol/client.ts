@@ -262,7 +262,9 @@ export class ClientQueueFullError extends Error {
   }
 }
 
-type ScopeChange = (objects: ReadonlyMap<string, unknown>, initial: boolean) => void;
+type ScopeData<Name extends string> = Name extends keyof RegisteredViews
+  ? RegisteredViews[Name]["value"] : Name extends RegisteredRawScope ? ReadonlyMap<string, unknown> : unknown;
+type ScopeChange<T = unknown> = (value: T, initial: boolean) => void;
 type ScopeOptions = {
   query?: unknown;
   readCache?(): ReadonlyMap<string, unknown>;
@@ -276,6 +278,7 @@ type ScopeListener = { change: ScopeChange; error?: ScopeOptions["onError"] };
 type ScopeWatch = {
   listeners: Set<ScopeListener>;
   current?: Map<string, unknown>;
+  value?: unknown;
   confirmed?: boolean;
   watch?: SyncWatch;
 };
@@ -487,18 +490,14 @@ export class Client {
   }
 
   /** Share the published objects and transport across all consumers of this query. */
-  watchScope(scope: string, options?: ScopeOptions) {
+  watchScope<Name extends string>(scope: Name, options?: ScopeOptions) {
     const key = JSON.stringify([scope, options?.query ?? null]);
     return {
-      snapshot: () => this.scopes.get(key)?.current,
+      snapshot: () => this.scopes.get(key)?.value as ScopeData<Name> | undefined,
       ready: () => this.scopes.get(key)?.watch?.ready ?? Promise.resolve(),
       refresh: () => this.scopes.get(key)?.watch?.refresh() ?? Promise.resolve(),
-      subscribe: (change: ScopeChange) => {
-        const listener: ScopeListener = { error: options?.onError, change(objects, initial) {
-          const problem = objects.get("error") as ProtocolError | undefined;
-          if (problem) options?.onError?.(problem.message);
-          else change(objects, initial);
-        } };
+      subscribe: (change: ScopeChange<ScopeData<Name>>) => {
+        const listener: ScopeListener = { error: options?.onError, change: change as ScopeChange };
         const existing = this.scopes.get(key);
         const entry: ScopeWatch = existing ?? { listeners: new Set() };
         entry.listeners.add(listener);
@@ -506,8 +505,7 @@ export class Client {
           this.scopes.set(key, entry);
           entry.watch = this.runScope(scope, entry, options);
         } else if (entry.current && entry.confirmed && this.state === "ready") {
-          const current = entry.current;
-          this.callListener(() => listener.change(current, true));
+          this.notifyScope(listener, entry, true);
         }
         return () => {
           if (!entry.listeners.delete(listener) || entry.listeners.size) return;
@@ -526,15 +524,15 @@ export class Client {
   async readScope(scope: string, query?: unknown, options?: CallOptions): Promise<unknown> {
     const reply = await this.call({ type: "scope.read", payload: { scope, query, watch: false, known: null } }, options);
     if (reply?.type !== "scope") throw new DataPlaneError("sync scope result missing");
-    return Object.hasOwn(registry.nativeKeys, scope)
-      ? scopeValue(scope as keyof typeof registry.nativeKeys, reply.data)
-      : reply.data;
+    return scopeValue(scope, reply.data);
   }
 
-  observeObject<T>(
-    scope: keyof typeof registry.nativeKeys, listener: (value: T, initial: boolean) => void, options?: ScopeOptions,
-  ): () => void {
-    return this.watchScope(scope, options).subscribe((objects, initial) => listener(scopeValue<T>(scope, objects), initial));
+  private notifyScope(listener: ScopeListener, entry: ScopeWatch, initial: boolean) {
+    this.callListener(() => {
+      const problem = entry.current?.get("error") as ProtocolError | undefined;
+      if (problem) listener.error?.(problem.message);
+      else listener.change(entry.value, initial);
+    });
   }
 
   private runScope(scope: string, entry: ScopeWatch, options?: ScopeOptions): SyncWatch {
@@ -556,10 +554,11 @@ export class Client {
           const trace = options?.onPublication?.(part, initial, requestId);
           if (trace) this.diagnostic("operation", trace);
           if (batch.complete) {
+            entry.value = staged.has("error") ? undefined : scopeValue(scope, staged);
             known = batch.version;
             entry.current = staged;
             entry.confirmed = true;
-            for (const observer of entry.listeners) this.callListener(() => observer.change(staged, initial));
+            for (const observer of entry.listeners) this.notifyScope(observer, entry, initial);
           }
         };
       },

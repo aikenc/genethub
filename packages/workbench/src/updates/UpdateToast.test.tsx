@@ -22,10 +22,10 @@ function host(overrides: Partial<Host> = {}): Host {
 function daemon(download: UpdateDownload) {
   const calls: [string, unknown][] = [];
   const observers = new Set<() => void>();
-  let objects = new Map([["download", download]]);
+  let current = download;
   const client = {
     watchScope: () => ({
-      snapshot: () => objects,
+      snapshot: () => current,
       subscribe: (listener: () => void) => {
         observers.add(listener);
         return () => { observers.delete(listener); };
@@ -34,7 +34,7 @@ function daemon(download: UpdateDownload) {
     act: async (name: string, args: unknown) => {
       calls.push([name, args]);
       if (name === "update.dismiss") {
-        objects = new Map([["download", { state: "idle" }]]);
+        current = { state: "idle" };
         for (const observer of observers) observer();
       }
       return null;

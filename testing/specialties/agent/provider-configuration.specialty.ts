@@ -123,7 +123,7 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.endpoint
     await act(s.client, "settings.provider", { operation: "set", providerId: "fixture-provider", apiKey: oldKey, baseUrl: old.origin, label: "Old", dialect: "openai", models: ["mock-llm"] });
     reader = await t.flows.main.pairDevice(s.client, s.daemon, "provider-settings-observer");
     const settings: Settings[] = [];
-    stopSettings = reader.client.observeObject<Settings>("settings", value => settings.push(value));
+    stopSettings = reader.client.watchScope("settings").subscribe(value => settings.push(value));
     const providerAt = (origin: string) => settings.some(value => value.providers.some(provider =>
       provider.id === "fixture-provider" && provider.baseUrl === origin && provider.hasApiKey));
     await t.tools.waitUntil(() => providerAt(old.origin), 10_000);

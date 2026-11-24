@@ -32,8 +32,8 @@ for (const hosted of [false, true]) defineSpecialty({
   let hubStatus: HubStatus | undefined;
   let remote: RemoteAccess | undefined;
   const unwatch = hosted
-    ? o.client.observeObject<import("@genehub/proto").HubStatus>("hub-status", status => { hubStatus = status; })
-    : o.client.observeObject<import("@genehub/proto").DeviceInventory>("devices", view => { remote = view.remote; });
+    ? o.client.watchScope("hub-status").subscribe(status => { hubStatus = status; })
+    : o.client.watchScope("devices").subscribe(view => { remote = view.remote; });
   try {
     await t.tools.waitUntil(() => hosted ? hubStatus?.state === "unpaired" : remote?.online === false, 10000);
     const bytes = randomBytes(8 * 1024 * 1024); Buffer.from([137,80,78,71,13,10,26,10]).copy(bytes);

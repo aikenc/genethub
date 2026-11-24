@@ -807,20 +807,20 @@ return create<WorkbenchState>((set, get) => ({
         }
       }
     }));
-    attachedListeners.push(client.observeObject<Settings>("settings", settings => {
+    attachedListeners.push(client.watchScope("settings").subscribe(settings => {
       if (get().client === client) set({ settings });
     }));
     let landWhenAgentsReady: (() => void) | undefined;
     let inventoryLoaded = false;
-    attachedListeners.push(client.observeObject<AgentInfo[]>("agents", agents => {
+    attachedListeners.push(client.watchScope("agents", { onError: message => {
+      if (!inventoryLoaded && get().client === client) reportError(set, message);
+    } }).subscribe(agents => {
       if (get().client !== client) return;
       inventoryLoaded = true;
       set({ agents });
       if (landWhenAgentsReady && agents.some(canStartAgent)) landWhenAgentsReady();
-    }, { onError: message => {
-      if (!inventoryLoaded && get().client === client) reportError(set, message);
-    } }));
-    attachedListeners.push(client.observeObject<AgentUserRequest[]>("agent-requests", (requests, initial) => {
+    }));
+    attachedListeners.push(client.watchScope("agent-requests").subscribe((requests, initial) => {
       if (get().client !== client) return;
       set(state => {
         const live = new Set(requests.map(request => agentRequestKey(request.agentId, request.id)));
@@ -1155,9 +1155,9 @@ return create<WorkbenchState>((set, get) => ({
           const options = { query: { sessionId }, onError: (problem: string) => {
             if (ownsSelection()) reportError(set, problem);
           } };
-          const stopRound = source.observeObject<RoundLayer | null>("round.latest", layer => {
+          const stopRound = source.watchScope("round.latest", options).subscribe(layer => {
             if (ownsSelection() && layer) applyRoundLayer(sessionId, set, layer);
-          }, options);
+          });
           return stopRound;
         },
         onEvent: (event) => {

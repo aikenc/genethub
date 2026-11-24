@@ -53,8 +53,7 @@ defineJourney({
         expectedRevision: before.revision, additionalDirectories: [extra],
       });
       t.assertions.assert(configured === null, "manual directory was not configured");
-      await t.tools.waitUntil(() => (watched.snapshot()?.get("fileAccess") as FileAccessInfo | undefined)
-        ?.additionalDirectories.includes(extra) === true, 10_000);
+      await t.tools.waitUntil(() => watched.snapshot()?.additionalDirectories.includes(extra) === true, 10_000);
     } finally { stop(); }
     t.assertions.assert(new TextDecoder().decode((await read(external)).bytes) === "manual bytes", "manual directory did not authorize its file");
     await denied(secret);

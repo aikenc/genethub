@@ -74,11 +74,14 @@ function fakeClient(answers: Partial<Record<AgentFixture["type"], (request: Agen
       return () => {};
     },
     onNotice: () => () => {},
-    observeObject: (scope: string, listener: Listeners["agents"] | Listeners["requests"]) => {
-      if (scope === "agents") listeners.agents = listener as Listeners["agents"];
-      if (scope === "agent-requests") listeners.requests = listener as Listeners["requests"];
-      return () => {};
-    },
+    watchScope: (scope: string) => ({
+      snapshot: () => undefined,
+      subscribe: (listener: Listeners["agents"] | Listeners["requests"]) => {
+        if (scope === "agents") listeners.agents = listener as Listeners["agents"];
+        if (scope === "agent-requests") listeners.requests = listener as Listeners["requests"];
+        return () => {};
+      },
+    }),
     readScope: async () => [],
     call: async (request: Request) => dispatch(request),
     act: async (type: NativeAction["type"], payload: NativeAction["payload"]) => {

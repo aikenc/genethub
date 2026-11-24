@@ -32,10 +32,10 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     ? client.watchScope("git-status", { query: { workspaceId: target }, onError: setError })
     : null, [client, target]);
   const objects = useSyncExternalStore(status?.subscribe ?? noSubscription, status?.snapshot ?? noSnapshot, noSnapshot);
-  const git = objects && !objects.has("error") ? gitStatusFromSync(objects) : null;
+  const git = objects ? gitStatusFromSync(objects) : null;
 
   useEffect(() => { setDiff(null); setSelected(null); setError(null); }, [client, target]);
-  useEffect(() => { if (objects && !objects.has("error")) setError(null); }, [objects]);
+  useEffect(() => { if (objects) setError(null); }, [objects]);
   const refreshGit = () => void status?.refresh().catch(cause => setError(String(cause)));
 
   const loadDiff = async (path?: string) => {

@@ -499,7 +499,7 @@ lifecycleCase(
     const override = installScriptAgent(t.env, { id: "codex", control: { profile: "crash-on-start" } });
     await withWorkspace(t, async (opened) => {
       const sources = new Set<string>();
-      const off = opened.client.observeObject<import("@genehub/proto").AgentInfo[]>("agents", (agents) => {
+      const off = opened.client.watchScope("agents").subscribe((agents) => {
         const codex = agents.find((item) => item.id === "codex");
         if (codex?.source) sources.add(codex.source);
       });

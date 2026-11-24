@@ -33,7 +33,7 @@ export async function waitForAgent(
     if (agent) last = agent;
     if (!found && agent && accept(agent)) found = agent;
   };
-  const off = client.observeObject<AgentInfo[]>("agents", consider);
+  const off = client.watchScope("agents").subscribe(consider);
   try {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -79,8 +79,8 @@ export function recordAgentPushes(client: Client): AgentPushes {
   const pushes: Omit<AgentPushes, "stop"> = { lists: [], requests: [], closed: [] };
   let previous = new Map<string, AgentUserRequest>();
   const offs = [
-    client.observeObject<AgentInfo[]>("agents", (agents) => pushes.lists.push(agents)),
-    client.observeObject<import("@genehub/proto").AgentUserRequest[]>("agent-requests", requests => {
+    client.watchScope("agents").subscribe((agents) => pushes.lists.push(agents)),
+    client.watchScope("agent-requests").subscribe(requests => {
       const current = new Map(requests.map(request => [
         JSON.stringify([request.agentId, request.id]), request,
       ]));

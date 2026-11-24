@@ -34,9 +34,9 @@ defineSpecialty({
       createdAtMs: Date.now(),
     };
     let review: PreviewReviewDraft | undefined;
-    const stop = opened.client.observeObject<PreviewReviewDraft>("session.previewAnnotations.get", value => {
+    const stop = opened.client.watchScope("session.previewAnnotations.get", { query: { sessionId: session } }).subscribe(value => {
       review = value;
-    }, { query: { sessionId: session } });
+    });
     try {
       await t.tools.waitUntil(() => review?.revision === 0, 10_000);
       const write = await act(opened.client, "session.previewAnnotations.edit", {

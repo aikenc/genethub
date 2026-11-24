@@ -1,7 +1,6 @@
 import type { SessionPageRequest, SessionPageResult, SessionSummary } from "@genehub/proto";
 import type { RegisteredViews } from "@genehub/proto/sync-types";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
-import { scopeValue } from "./sync";
 import type { ActionArgs, Client, RegisteredAction } from "./client";
 
 type Scope = keyof RegisteredViews;
@@ -24,11 +23,9 @@ const absent = {
 export function useScope<Name extends Scope>(
   client: Client | null, name: Name, query?: RegisteredViews[Name]["query"], onError?: (message: string) => void,
 ) {
-  type Value = RegisteredViews[Name]["value"];
   const key = JSON.stringify(query ?? null);
   const subscription = useMemo(() => client?.watchScope(name, { query: JSON.parse(key), onError }) ?? absent, [client, name, key, onError]);
-  const objects = useSyncExternalStore(subscription.subscribe, subscription.snapshot, absent.snapshot);
-  return useMemo(() => objects && !objects.has("error") ? scopeValue<Value>(name, objects) : undefined, [name, objects]);
+  return useSyncExternalStore(subscription.subscribe, subscription.snapshot, absent.snapshot);
 }
 
 export async function act<Name extends RegisteredAction>(client: Client | null, name: Name, args: ActionArgs<Name>) {

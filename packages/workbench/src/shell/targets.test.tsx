@@ -70,7 +70,6 @@ function stubClient() {
     onNotice: () => () => {},
     observeView: () => () => {},
     watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
-    observeObject: () => () => {},
     onEvent: () => () => {},
     onPty: () => () => {},
     call: async () => null,
@@ -244,11 +243,13 @@ describe("switching from the sidebar", () => {
         onStateChange: () => () => {},
         onNotice: () => () => {},
         observeView: () => () => {},
-        watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
-        observeObject: (scope: string, listener: (agents: AgentInfo[]) => void) => {
-          if (scope === "agents") listener([agent(remote ? "claude" : "codex", !remote)]);
-          return () => {};
-        },
+        watchScope: (scope: string) => ({
+          snapshot: () => undefined,
+          subscribe: (listener: (agents: AgentInfo[]) => void) => {
+            if (scope === "agents") listener([agent(remote ? "claude" : "codex", !remote)]);
+            return () => {};
+          },
+        }),
         onEvent: () => () => {},
         onPty: () => () => {},
         readScope: async (scope: string) => scope === "session.page" ? fixtureSessionPage([summary])
@@ -439,11 +440,13 @@ describe("switching from the sidebar", () => {
       onStateChange: () => () => {},
       onNotice: () => () => {},
       observeView: () => () => {},
-      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
-      observeObject: (scope: string, listener: (agents: AgentInfo[]) => void) => {
-        if (scope === "agents") listener([cursor]);
-        return () => {};
-      },
+      watchScope: (scope: string) => ({
+        snapshot: () => undefined,
+        subscribe: (listener: (agents: AgentInfo[]) => void) => {
+          if (scope === "agents") listener([cursor]);
+          return () => {};
+        },
+      }),
       onEvent: () => () => {},
       onPty: () => () => {},
       readScope: async (scope: string) => scope === "session.page" ? fixtureSessionPage([sourceSession])

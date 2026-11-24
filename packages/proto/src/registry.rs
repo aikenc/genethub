@@ -48,14 +48,14 @@ const VIEWS: &[ViewRegistration] = &[
 macro_rules! native_sync_views {
     ($register:ident) => {
         $register! {
-            "agents" => ((), agents, "agents", false, NativeWatch: agent_sync; &[("", &["/id"])]);
-            "agent-requests" => ((), (registry.requests), "requests", false, NativeWatch: registry.request_sync.view @ true; &[("", &["/agentId", "/id"])]);
+            "agents" => ((), agents => Vec<$crate::AgentInfo>, "agents", false, NativeWatch: agent_sync; &[("", &["/id"])]);
+            "agent-requests" => ((), (registry.requests) => Vec<$crate::AgentUserRequest>, "requests", false, NativeWatch: registry.request_sync.view @ true; &[("", &["/agentId", "/id"])]);
             "devices" => ((), devices => DeviceInventory, "inventory", false, NativeWatch: devices.projection; &[("devices", &["/id"])]);
             "processes" => (Option<WorkspaceQuery>, processes => Vec<BackgroundProcess>, "processes", false, Processes: processes.projection; PROCESS_ROWS);
             "access" => ((), access, "access", false);
             "file-access" => ((), (config file_access::info) => FileAccessInfo, "fileAccess", false, NativeWatch: workspaces.projection);
             "hub-status" => ((), hub_status_view => HubStatus, "status", false, NativeWatch: hub_sync);
-            "settings" => ((), (await settings), "settings", false, NativeWatch: settings_sync);
+            "settings" => ((), (await settings) => $crate::Settings, "settings", false, NativeWatch: settings_sync);
             "update" => ((), (updates.state) => UpdateDownload, "download", false, NativeWatch: updates.projection);
             "hub-machines" => ((), hub_machines, "machines", false);
             "providers" => ((), (await configured_providers), "providers", false);
@@ -74,7 +74,7 @@ macro_rules! native_sync_views {
             "session.drafts" => (SessionQuery, (session drafts) => Vec<SessionDraft>, "drafts", true, SessionWatch: Drafts; &[("", &["/id"])]);
             "session.previewAnnotations.get" => (SessionQuery, (session preview_annotations) => PreviewReviewDraft, "review", true, SessionWatch: Annotations; &[("annotations", &["/id"])]);
             "round.trunk.list" => (RoundLayerQuery, round_layer, "layer", true; &[("trunks", &["/index"])]);
-            "round.latest" => (SessionQuery, (session observed_latest_round), "layer", true, SessionWatch: LatestRound; &[("trunks", &["/index"])]);
+            "round.latest" => (SessionQuery, (session observed_latest_round) => Option<$crate::RoundLayer>, "layer", true, SessionWatch: LatestRound; &[("trunks", &["/index"])]);
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);

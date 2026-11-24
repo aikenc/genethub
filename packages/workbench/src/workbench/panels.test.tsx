@@ -110,8 +110,19 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
     watchScope: (scope: string, options: { query: ScopeFixture["payload"] }) => {
       if (scope === "hub-status") {
         const reply = answer({ type: scope });
-        const objects = reply?.type === "hubStatus" ? new Map([["status", reply.data]]) : undefined;
-        return { snapshot: () => objects, subscribe: () => () => {} };
+        return { snapshot: () => reply?.type === "hubStatus" ? reply.data : undefined, subscribe: () => () => {} };
+      }
+      if (scope === "settings") {
+        const value = () => {
+          const reply = answer({ type: scope });
+          return reply?.type === "settings" ? reply.data : undefined;
+        };
+        return { snapshot: value, subscribe: (listener: (data: unknown) => void) => {
+          const settings = value();
+          if (settings) listener(settings);
+          settingsListeners.add(listener);
+          return () => { settingsListeners.delete(listener); };
+        } };
       }
       let snapshot: ScopeObjects | undefined;
       return {
@@ -125,14 +136,6 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       };
     },
     observeView: () => () => {},
-    observeObject: (scope: string, listener: (data: unknown) => void) => {
-      if (scope === "settings") {
-        const reply = answer({ type: "settings" });
-        if (reply?.type === "settings") listener(reply.data);
-        settingsListeners.add(listener);
-      }
-      return () => { settingsListeners.delete(listener); };
-    },
     onPty: () => () => {},
     onNotice: () => () => {},
     onStateChange: () => () => {},
@@ -165,7 +168,7 @@ function install(client: Client) {
     settings: null,
     agents: [],
   });
-  client.observeObject<import("@genehub/proto").Settings>("settings", settings => useWorkbench.setState({ settings }));
+  client.watchScope("settings").subscribe(settings => useWorkbench.setState({ settings }));
 }
 
 beforeEach(() => {

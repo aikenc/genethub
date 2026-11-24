@@ -11,7 +11,7 @@ import { ProcessesPanel } from "./ProcessesPanel";
 function stubDaemon(inventory: () => BackgroundProcess[]) {
   const calls: Array<{ type: string; payload?: unknown }> = [];
   const listeners = new Set<() => void>();
-  let objects = new Map([["processes", inventory()]]);
+  let rows = inventory();
   const client = {
     async act(type: string, payload: unknown) {
       calls.push({ type, payload });
@@ -19,14 +19,14 @@ function stubDaemon(inventory: () => BackgroundProcess[]) {
     watchScope(scope: string) {
       if (scope !== "processes") throw new Error(`unexpected scope ${scope}`);
       return {
-        snapshot: () => objects,
+        snapshot: () => rows,
         subscribe: (listener: () => void) => {
           listeners.add(listener);
           return () => listeners.delete(listener);
         },
         refresh: async () => {
           calls.push({ type: "processes" });
-          objects = new Map([["processes", inventory()]]);
+          rows = inventory();
           for (const listener of listeners) listener();
         },
       };

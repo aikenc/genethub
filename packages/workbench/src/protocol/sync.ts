@@ -35,10 +35,11 @@ export function applySyncPart(next: Map<string, unknown>, batch: SyncBatch): voi
   }
 }
 
-export function scopeValue<T>(scope: keyof typeof registry.nativeKeys, objects: ReadonlyMap<string, unknown>): T {
-  const value = objects.get(registry.nativeKeys[scope]);
+export function scopeValue(scope: string, objects: ReadonlyMap<string, unknown>): unknown {
+  if (!Object.hasOwn(registry.nativeKeys, scope)) return objects;
+  const value = objects.get(registry.nativeKeys[scope as keyof typeof registry.nativeKeys]);
   if (value === undefined) throw new DataPlaneError("sync object missing");
-  return layoutData(objects, value) as T;
+  return layoutData(objects, value);
 }
 
 export function fileTreeFromSync(objects: ReadonlyMap<string, unknown>): FileNode {
