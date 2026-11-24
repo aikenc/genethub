@@ -1,3 +1,4 @@
+import { unsafeFileWrite, writeWorkspaceFile } from "../../framework/public.ts";
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -139,21 +140,17 @@ protocolCase(
 
 protocolCase(
   "specialty.daemon.protocol.null-write-is-side-effect-free",
-  "A null file body is rejected without touching disk",
-  "file.write with null content is refused as badRequest, creates no file, and a later valid write succeeds",
+  "An undeclared file body is rejected without touching disk",
+  "file.write without a declared body is refused as badRequest, creates no file, and a later valid write succeeds",
   ["null becomes empty file", "failed decode partially writes", "file service breaks after rejection"],
   async (t, opened) => {
     const relative = "must-not-exist.txt";
-    await expectProtocolClose(opened, {
-      type: "file.edit",
-      payload: { kind: "file", workspaceId: opened.workspaceId, path: `${opened.rootHandle}/${relative}`, content: null },
-    });
-    t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, relative)), "rejected null write created a file");
-    const written = await opened.client.call({
-      type: "file.edit",
-      payload: { kind: "file", workspaceId: opened.workspaceId, path: `${opened.rootHandle}/valid-after-error.txt`, content: "ok" },
-    });
-    t.assertions.assert(written?.type === "ack", "valid write failed after null write rejection");
+    await t.assertions.expectProtocolCode(
+      () => unsafeFileWrite(opened.client, opened.workspaceId, `${opened.rootHandle}/${relative}`),
+      "badRequest",
+    );
+    t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, relative)), "undeclared write created a file");
+    await writeWorkspaceFile(opened.client, opened.workspaceId, `${opened.rootHandle}/valid-after-error.txt`, "ok");
     t.assertions.fileEquals(opened.workspaceRoot, "valid-after-error.txt", "ok");
   },
 );

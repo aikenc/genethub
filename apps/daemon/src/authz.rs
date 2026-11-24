@@ -119,6 +119,7 @@ pub enum StreamMethod {
     ShellRun,
     /// Streams one file's bytes from an offset, for a peer downloading it.
     FileRead,
+    FileWrite,
     /// Moves this same authenticated peer onto a direct carrier.
     RtcNegotiate,
     RtcConfig,
@@ -139,6 +140,7 @@ impl StreamMethod {
             "service.preview" => Some(StreamMethod::ServicePreview),
             "shell.run" => Some(StreamMethod::ShellRun),
             "file.read" => Some(StreamMethod::FileRead),
+            "file.write" => Some(StreamMethod::FileWrite),
             "git.diff" => Some(StreamMethod::GitDiff),
             "rtc.negotiate" => Some(StreamMethod::RtcNegotiate),
             "rtc.config" => Some(StreamMethod::RtcConfig),

@@ -1,3 +1,4 @@
+import { writeWorkspaceFile } from "../../framework/public.ts";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
@@ -23,10 +24,7 @@ defineJourney(
       ]) {
         await t.assertions.expectProtocolCode(
           () =>
-            opened.client.call({
-              type: "file.edit",
-              payload: { kind: "file", workspaceId: opened.workspaceId, path: filePath, content: "owned" },
-            }),
+            writeWorkspaceFile(opened.client, opened.workspaceId, filePath, "owned"),
           "forbidden",
         );
       }

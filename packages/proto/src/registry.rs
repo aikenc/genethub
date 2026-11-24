@@ -174,6 +174,7 @@ macro_rules! native_sync_actions {
             "session.ask" => (SessionAsk, SessionQuestionArgs, ask_session_question, "", false => ());
             "session.respondPermission" => (SessionRespondPermission, PermissionAnswerArgs, answer_session_permission, "", false => ());
             "session.send" => (SessionSend, Box<SessionSendArgs>, send_session_input, "messageId", false => ());
+            "file.edit" => (FileEdit, FileMutationArgs, edit_workspace_files, "", false => ());
             "git.commit" => (GitCommit, GitCommitArgs, commit_workspace, "", false => String);
             "directory.mkdir" => (DirectoryMkdir, DirectoryMkdirArgs, create_directory, "", false => ());
         }
@@ -210,7 +211,7 @@ macro_rules! register_actions {
 }
 use crate::{
     AccessRequestArgs, AgentActionArgs, AgentRequestAnswerArgs, AgentRestartArgs, AgentSelectionPreferences, AgentSpaceConfigureArgs, AgentTestArgs, ClientDebugRequest, DeviceClaimArgs, DeviceRemoteChange,
-    DeviceRevokeArgs, DirectoryMkdirArgs, FileAccessConfigureArgs, GitCommitArgs, HubConnectionTarget, HubEnrollment,
+    DeviceRevokeArgs, DirectoryMkdirArgs, FileAccessConfigureArgs, FileMutationArgs, GitCommitArgs, HubConnectionTarget, HubEnrollment,
     PermissionAnswerArgs, ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
     SessionCreateArgs, SessionDraftsArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuestionArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs, SessionSendArgs,
     SessionSwitchAgentArgs, UpdateComponent, WorkspaceAddRootArgs,

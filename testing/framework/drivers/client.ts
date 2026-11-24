@@ -4,6 +4,7 @@ import registered from "@genehub/proto/sync-registry" with { type: "json" };
 
 import {
   Client,
+  ProtocolError_,
   type ClientDiagnosticEvent,
   type InviteChannelCredential,
   type LocalServerProof,
@@ -179,3 +180,17 @@ export async function connectProductClient(input: ProtocolDial & {
 }
 
 export { fetchPreview, openTerminal } from "@genehub/workbench/client";
+
+export function writeWorkspaceFile(client: Client, workspaceId: string, path: string, content: string) {
+  return client.stream({ method: "file.write", metadata: { workspaceId, path }, body: new TextEncoder().encode(content) });
+}
+
+/** Exercise the transfer decoder with input a typed file writer cannot send. */
+export async function unsafeFileWrite(client: Client, workspaceId: string, path: string, body?: Uint8Array) {
+  const stream = client.stream({ method: "file.write", metadata: { workspaceId, path }, bodyLength: body?.byteLength });
+  if (body) await stream.write(body);
+  await stream.finish();
+  const head = await stream.responseHead;
+  if (head.error) throw new ProtocolError_(head.error);
+  for await (const _ of stream.body()) { /* verify the finite reply ends */ }
+}

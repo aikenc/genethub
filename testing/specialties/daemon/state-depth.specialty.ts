@@ -1,3 +1,4 @@
+import { writeWorkspaceFile } from "../../framework/public.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -98,26 +99,14 @@ daemonCase(
       const original = `${directory}/original.txt`;
       const copied = `${directory}/copied.txt`;
       const moved = `${directory}/moved.txt`;
-      await opened.client.call({ type: "file.edit", payload: { kind: "folder", workspaceId: opened.workspaceId, path: directory } });
-      await opened.client.call({
-        type: "file.edit",
-        payload: { kind: "file", workspaceId: opened.workspaceId, path: original, content: "exact bytes\nsecond line\n" },
-      });
-      await opened.client.call({
-        type: "file.edit",
-        payload: { kind: "transfer", workspaceId: opened.workspaceId, from: original, to: copied },
-      });
+      await act(opened.client, "file.edit", { kind: "folder", workspaceId: opened.workspaceId, path: directory });
+      await writeWorkspaceFile(opened.client, opened.workspaceId, original, "exact bytes\nsecond line\n");
+      await act(opened.client, "file.edit", { kind: "transfer", workspaceId: opened.workspaceId, from: original, to: copied });
       t.assertions.fileEquals(opened.workspaceRoot, "nested/copied.txt", "exact bytes\nsecond line\n");
-      await opened.client.call({
-        type: "file.edit",
-        payload: { kind: "transfer", moveSource: true, workspaceId: opened.workspaceId, from: copied, to: moved },
-      });
+      await act(opened.client, "file.edit", { kind: "transfer", moveSource: true, workspaceId: opened.workspaceId, from: copied, to: moved });
       t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, "nested/copied.txt")), "move kept source");
       t.assertions.fileEquals(opened.workspaceRoot, "nested/moved.txt", "exact bytes\nsecond line\n");
-      await opened.client.call({
-        type: "file.edit",
-        payload: { kind: "remove", workspaceId: opened.workspaceId, paths: [original, moved] },
-      });
+      await act(opened.client, "file.edit", { kind: "remove", workspaceId: opened.workspaceId, paths: [original, moved] });
       t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, "nested/original.txt")), "delete kept original");
       t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, "nested/moved.txt")), "delete kept moved file");
     });
@@ -139,10 +128,7 @@ daemonCase(
       ];
       for (const candidate of hostile) {
         try {
-          await opened.client.call({
-            type: "file.edit",
-            payload: { kind: "file", workspaceId: opened.workspaceId, path: candidate, content: "escaped" },
-          });
+          await writeWorkspaceFile(opened.client, opened.workspaceId, candidate, "escaped");
         } catch {
           // Refusal may be a protocol error or a closed request; disk is the oracle.
         }
@@ -245,14 +231,7 @@ daemonCase(
       mkdirSync(path.join(opened.workspaceRoot, "parallel"), { recursive: true });
       await Promise.all(
         writes.map((item) =>
-          opened.client.call({
-            type: "file.edit",
-            payload: { kind: "file",
-              workspaceId: opened.workspaceId,
-              path: `${opened.rootHandle}/${item.relative}`,
-              content: item.content,
-            },
-          }),
+          writeWorkspaceFile(opened.client, opened.workspaceId, `${opened.rootHandle}/${item.relative}`, item.content),
         ),
       );
       for (const item of writes) t.assertions.fileEquals(opened.workspaceRoot, item.relative, item.content);
@@ -269,14 +248,7 @@ daemonCase(
     await withWorkspace(t, async (opened) => {
       await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: opened.workspaceId });
       try {
-        await opened.client.call({
-          type: "file.edit",
-          payload: { kind: "file",
-            workspaceId: opened.workspaceId,
-            path: `${opened.rootHandle}/after-remove.txt`,
-            content: "must not exist",
-          },
-        });
+        await writeWorkspaceFile(opened.client, opened.workspaceId, `${opened.rootHandle}/after-remove.txt`, "must not exist");
       } catch {
         // Public refusal shape is not the oracle; absence of mutation is.
       }

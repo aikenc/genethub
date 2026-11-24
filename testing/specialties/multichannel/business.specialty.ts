@@ -1,3 +1,4 @@
+import { writeWorkspaceFile } from "../../framework/public.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { existsSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -259,13 +260,13 @@ defineSpecialty(meta("file-write-under-loss", "An interrupted file request is no
     try {
       peer = await connect(t, o, link);
       const content = "0123456789abcdef".repeat(65536), oldId = peer.logicalConnectionId;
-      const request = { type: "file.edit" as const, payload: { kind: "file" as const, workspaceId: o.workspaceId, path: `${o.rootHandle}/network-file.txt`, content } };
+      const save = () => writeWorkspaceFile(peer!, o.workspaceId, `${o.rootHandle}/network-file.txt`, content);
       link.cutAfterClientBytes(256 * 1024);
-      const error = await peer.call(request).then(() => null, e => e as Error);
+      const error = await save().then(() => null, e => e as Error);
       t.assertions.assert(link.injectedCuts() === 1 && error?.name === "ConnectionOutcomeUnknownError", "the partial write was replayed or not reported unknown");
       await t.tools.waitUntil(() => peer!.connectionState === "ready" && peer!.logicalConnectionId !== oldId, 15000);
       t.assertions.assert(!existsSync(join(o.workspaceRoot, "network-file.txt")), "an incomplete request was executed or automatically replayed");
-      t.assertions.assert((await peer.call(request))?.type === "ack", "explicit business save failed");
+      await save();
       t.assertions.assert(readFileSync(join(o.workspaceRoot, "network-file.txt"), "utf8") === content, "explicit save changed the bytes");
     } finally { peer?.close(); await link.stop(); }
   });
@@ -418,7 +419,7 @@ defineSpecialty(meta("concurrent-writes-under-loss", "Concurrent saves keep payl
       const entries = Array.from({ length: 24 }, (_, n) => ({ name: "save-" + n + ".txt", text: (n + ":中文🙂\n").repeat(4096) }));
       link.blackhole("client");
       let settled = false;
-      const writes = Promise.allSettled(entries.map(e => peer!.call({ type: "file.edit", payload: { kind: "file", workspaceId: o.workspaceId, path: o.rootHandle + "/" + e.name, content: e.text } })));
+      const writes = Promise.allSettled(entries.map(e => writeWorkspaceFile(peer!, o.workspaceId, o.rootHandle + "/" + e.name, e.text)));
       void writes.then(() => { settled = true; });
       await t.tools.waitUntil(() => link.heldBytes().client > 0, 5000);
       for (let n = 0; n < 5; n++) {
@@ -431,7 +432,7 @@ defineSpecialty(meta("concurrent-writes-under-loss", "Concurrent saves keep payl
       t.assertions.assert(link.injectedCuts() === 1 && results.some(r => r.status === "rejected"), "the fault did not terminate any in-flight call");
       for (const [n, r] of results.entries()) {
         const e = entries[n]!, file = join(o.workspaceRoot, e.name);
-        if (r.status === "fulfilled") t.assertions.assert(r.value?.type === "ack" && existsSync(file), "success was reported without a saved file");
+        if (r.status === "fulfilled") t.assertions.assert(existsSync(file), "success was reported without a saved file");
         else t.assertions.assert(r.reason instanceof Error && r.reason.name === "ConnectionOutcomeUnknownError", "lost write did not report its uncertain outcome");
         if (existsSync(file)) t.assertions.assert(readFileSync(file, "utf8") === e.text, "partial or crossed payload for " + e.name);
       }

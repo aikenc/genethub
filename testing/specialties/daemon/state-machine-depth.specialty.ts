@@ -1,3 +1,4 @@
+import { writeWorkspaceFile } from "../../framework/public.ts";
 import type { SessionCreationReceipt, Settings } from "@genehub/proto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -106,26 +107,26 @@ stateCase("ten-session-identities-unique", "A burst of session creation produces
 });
 
 stateCase("empty-file-roundtrip", "An empty file is a real persisted file", "file.write creates a zero-byte path distinguishable from absence", ["empty write treated as delete", "ack before file creation"], async (t, opened) => {
-  await opened.client.call({ type: "file.edit", payload: { kind: "file", workspaceId: opened.workspaceId, path: `${opened.rootHandle}/empty.txt`, content: "" } });
+  await writeWorkspaceFile(opened.client, opened.workspaceId, `${opened.rootHandle}/empty.txt`, "");
   const disk = path.join(opened.workspaceRoot, "empty.txt");
   t.assertions.assert(existsSync(disk) && readFileSync(disk).byteLength === 0, "empty file absent or nonempty");
 });
 
 stateCase("overwrite-truncates", "Overwriting with shorter content truncates old bytes", "a long file overwritten by x contains exactly one byte", ["stale suffix retained", "append used instead of replace"], async (t, opened) => {
   const target = `${opened.rootHandle}/truncate.txt`;
-  await opened.client.call({ type: "file.edit", payload: { kind: "file", workspaceId: opened.workspaceId, path: target, content: "long-content-that-must-go" } });
-  await opened.client.call({ type: "file.edit", payload: { kind: "file", workspaceId: opened.workspaceId, path: target, content: "x" } });
+  await writeWorkspaceFile(opened.client, opened.workspaceId, target, "long-content-that-must-go");
+  await writeWorkspaceFile(opened.client, opened.workspaceId, target, "x");
   t.assertions.fileEquals(opened.workspaceRoot, "truncate.txt", "x");
 });
 
 stateCase("mkdir-existing-preserved", "Creating an existing directory fails without damaging it", "the second mkdir is refused while the directory and its sentinel remain intact", ["second mkdir deletes contents", "existing directory replaced", "duplicate create silently acknowledged"], async (t, opened) => {
   const disk = path.join(opened.workspaceRoot, "stable-dir");
   const remote = `${opened.rootHandle}/stable-dir`;
-  await opened.client.call({ type: "file.edit", payload: { kind: "folder", workspaceId: opened.workspaceId, path: remote } });
+  await act(opened.client, "file.edit", { kind: "folder", workspaceId: opened.workspaceId, path: remote });
   writeFileSync(path.join(disk, "sentinel"), "keep");
   let refused = false;
   try {
-    await opened.client.call({ type: "file.edit", payload: { kind: "folder", workspaceId: opened.workspaceId, path: remote } });
+    await act(opened.client, "file.edit", { kind: "folder", workspaceId: opened.workspaceId, path: remote });
   } catch {
     refused = true;
   }
@@ -135,7 +136,7 @@ stateCase("mkdir-existing-preserved", "Creating an existing directory fails with
 
 stateCase("copy-preserves-source", "Copy duplicates bytes without changing the source", "source and destination both contain the exact multiline payload", ["copy implemented as move", "source truncated", "destination differs"], async (t, opened) => {
   writeFileSync(path.join(opened.workspaceRoot, "source.txt"), "one\ntwo\n");
-  await opened.client.call({ type: "file.edit", payload: { kind: "transfer", workspaceId: opened.workspaceId, from: `${opened.rootHandle}/source.txt`, to: `${opened.rootHandle}/copy.txt` } });
+  await act(opened.client, "file.edit", { kind: "transfer", workspaceId: opened.workspaceId, from: `${opened.rootHandle}/source.txt`, to: `${opened.rootHandle}/copy.txt` });
   t.assertions.fileEquals(opened.workspaceRoot, "source.txt", "one\ntwo\n");
   t.assertions.fileEquals(opened.workspaceRoot, "copy.txt", "one\ntwo\n");
 });
@@ -143,7 +144,7 @@ stateCase("copy-preserves-source", "Copy duplicates bytes without changing the s
 stateCase("move-preserves-bytes", "Move transfers exact bytes and removes only the source", "destination matches a binary-safe text payload and source is absent", ["move becomes copy", "move rewrites content"], async (t, opened) => {
   const payload = "α\nβ\n🧬\n";
   writeFileSync(path.join(opened.workspaceRoot, "before.txt"), payload);
-  await opened.client.call({ type: "file.edit", payload: { kind: "transfer", moveSource: true, workspaceId: opened.workspaceId, from: `${opened.rootHandle}/before.txt`, to: `${opened.rootHandle}/after.txt` } });
+  await act(opened.client, "file.edit", { kind: "transfer", moveSource: true, workspaceId: opened.workspaceId, from: `${opened.rootHandle}/before.txt`, to: `${opened.rootHandle}/after.txt` });
   t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, "before.txt")), "move kept source");
   t.assertions.fileEquals(opened.workspaceRoot, "after.txt", payload);
 });
@@ -153,7 +154,7 @@ stateCase("bulk-delete-mixed-tree", "Bulk delete removes files and a populated d
   writeFileSync(path.join(opened.workspaceRoot, "tree", "nested", "a.txt"), "a");
   writeFileSync(path.join(opened.workspaceRoot, "single.txt"), "single");
   writeFileSync(path.join(opened.workspaceRoot, "keep.txt"), "keep");
-  await opened.client.call({ type: "file.edit", payload: { kind: "remove", workspaceId: opened.workspaceId, paths: [`${opened.rootHandle}/tree`, `${opened.rootHandle}/single.txt`] } });
+  await act(opened.client, "file.edit", { kind: "remove", workspaceId: opened.workspaceId, paths: [`${opened.rootHandle}/tree`, `${opened.rootHandle}/single.txt`] });
   t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, "tree")) && !existsSync(path.join(opened.workspaceRoot, "single.txt")), "requested paths survived");
   t.assertions.fileEquals(opened.workspaceRoot, "keep.txt", "keep");
 });

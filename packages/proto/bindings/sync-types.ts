@@ -62,6 +62,7 @@ export interface RegisteredActionResults {
   "session.ask": null;
   "session.respondPermission": null;
   "session.send": null;
+  "file.edit": null;
   "git.commit": string;
   "directory.mkdir": null;
 }

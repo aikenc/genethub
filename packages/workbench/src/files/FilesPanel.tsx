@@ -124,11 +124,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     setChecked(new Set());
   };
 
-  const targetDirectory = () => {
-    if (!tree) return null;
-    if (!focusPath) return tree.path || null;
-    return focusIsDir ? focusPath : parentPath(focusPath);
-  };
+  const targetDirectory = tree ? (focusPath && !focusIsDir ? parentPath(focusPath) : (focusPath || tree.path || null)) : null;
 
   const run = async (op: string, action: () => Promise<void>) => {
     if (!client || !activeWorkspaceId) return;
@@ -144,7 +140,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   };
 
   const createFolder = async () => {
-    const directory = targetDirectory();
+    const directory = targetDirectory;
     const name = newFolderName.trim();
     if (!directory || !name) {
       setError("请选择位置并输入文件夹名称");
@@ -152,11 +148,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     }
     const path = joinPath(directory, name);
     await run("file.mkdir", async () => {
-      const reply = await client!.call({
-        type: "file.edit",
-        payload: { kind: "folder", workspaceId: activeWorkspaceId!, path },
-      });
-      if (reply && reply.type !== "ack") throw new Error("创建文件夹失败");
+      await client!.act("file.edit", { kind: "folder", workspaceId: activeWorkspaceId!, path });
       setCreating(false);
       setNewFolderName("新建文件夹");
       setFocusPath(path);
@@ -166,7 +158,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
 
   const pasteClipboard = async () => {
     if (!clipboard) return;
-    const directory = targetDirectory();
+    const directory = targetDirectory;
     if (!directory) {
       setError("请先点开目标文件夹，再粘贴");
       return;
@@ -182,11 +174,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
       let lastPath: string | null = null;
       for (const item of clipboard.items) {
         const to = uniqueChildPath(directory, item.name, tree);
-        const reply = await client!.call({
-          type: "file.edit",
-          payload: {kind: "transfer", workspaceId: activeWorkspaceId!, from: item.path, to, moveSource},
-        });
-        if (reply && reply.type !== "ack") throw new Error(moveSource ? "移动失败" : "复制失败");
+        await client!.act("file.edit", { kind: "transfer", workspaceId: activeWorkspaceId!, from: item.path, to, moveSource });
         lastPath = to;
       }
       if (clipboard.mode === "cut") {
@@ -219,11 +207,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
       paths.length === 1 ? `「${baseName(paths[0]!)}」` : `${paths.length} 个文件/文件夹`;
     if (!window.confirm(`确定删除${label}？此操作不可撤销。`)) return;
     await run("file.delete", async () => {
-      const reply = await client!.call({
-        type: "file.edit",
-        payload: { kind: "remove", workspaceId: activeWorkspaceId!, paths },
-      });
-      if (reply && reply.type !== "ack") throw new Error("删除失败");
+      await client!.act("file.edit", { kind: "remove", workspaceId: activeWorkspaceId!, paths });
       if (clipboard?.items.some((item) => paths.includes(item.path))) {
         setClipboard(null);
       }

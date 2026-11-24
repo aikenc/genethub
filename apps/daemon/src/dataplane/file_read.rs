@@ -15,15 +15,16 @@ use sha2::{Digest, Sha256};
 use super::endpoint::{send_error, PeerServices, ServerStream};
 use crate::transfer::wire::{FileIdentity, FileReadHead, FileReadRequest};
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceFile {
+    workspace_id: String,
+    path: Option<String>,
+}
+
 pub(super) async fn git_diff(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct DiffQuery {
-        workspace_id: String,
-        path: Option<String>,
-    }
     stream.read_body(0).await?;
-    let query: DiffQuery = match serde_json::from_value(stream.head.metadata.clone()) {
+    let query: WorkspaceFile = match serde_json::from_value(stream.head.metadata.clone()) {
         Ok(query) => query,
         Err(error) => {
             return send_error(stream, 400, ErrorCode::BadRequest, error.to_string()).await
@@ -44,12 +45,33 @@ pub(super) async fn git_diff(stream: &mut ServerStream, services: &PeerServices)
     .await
 }
 
+pub(super) async fn write(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
+    let (workspace_id, path) = match serde_json::from_value(stream.head.metadata.clone()) {
+        Ok(WorkspaceFile { workspace_id, path: Some(path) }) if stream.head.body_length.is_some() => (workspace_id, path),
+        _ => return send_error(stream, 400, ErrorCode::BadRequest, "invalid file.write target or length").await,
+    };
+    let bytes = stream.read_body(genehub_proto::MAX_RPC_BODY_BYTES).await?;
+    let content = match std::str::from_utf8(&bytes) {
+        Ok(content) => content,
+        Err(_) => return send_error(stream, 400, ErrorCode::BadRequest, "file.write requires UTF-8").await,
+    };
+    let state = &services.state;
+    let result = match state.workspaces.resolve(&workspace_id, &path).await {
+        Ok(path) if services.admission_valid() => {
+            let result = crate::files::write(&path.root, &path.absolute, content);
+            state.workspace_views.changed(&workspace_id);
+            result.map(|()| Vec::new()).map_err(crate::router::protocol_failure)
+        }
+        Ok(_) => return send_error(stream, 401, ErrorCode::Unauthorized, "connection authorization revoked").await,
+        Err(error) => Err(crate::router::protocol_failure(error)),
+    };
+    super::endpoint::send_reply(stream, result).await
+}
+
 const READ_STEP_BYTES: usize = 256 * 1024;
 
 pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) -> Result<()> {
-    if !stream.read_body(0).await?.is_empty() {
-        anyhow::bail!("file.read accepts no request body");
-    }
+    stream.read_body(0).await?;
     let request: FileReadRequest = match serde_json::from_value(stream.head.metadata.clone()) {
         Ok(request) => request,
         Err(error) => {
@@ -117,7 +139,7 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
         .await;
     }
 
-    if request.digest {
+    let (remaining, sha256) = if request.digest {
         let mut hasher = Sha256::new();
         let mut step = vec![0u8; READ_STEP_BYTES];
         let mut total = 0u64;
@@ -141,39 +163,19 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
             )
             .await;
         }
-        let head = FileReadHead {
-            identity,
-            sha256: Some(hex(&hasher.finalize())),
-        };
-        stream
-            .respond(&ExchangeResponseHead {
-                status: 200,
-                metadata: serde_json::to_value(&head)?,
-                body_length: Some(0),
-                error: None,
-            })
-            .await?;
-        return stream.finish().await;
-    }
-
-    if request.offset > identity.size {
-        return send_error(
-            stream,
-            416,
-            ErrorCode::BadRequest,
-            "the requested offset is past the end of the source",
-        )
-        .await;
-    }
-    let remaining = identity.size - request.offset;
-    file.seek(SeekFrom::Start(request.offset))?;
+        (0, Some(format!("{:x}", hasher.finalize())))
+    } else {
+        if request.offset > identity.size {
+            return send_error(stream, 416, ErrorCode::BadRequest,
+                "the requested offset is past the end of the source").await;
+        }
+        file.seek(SeekFrom::Start(request.offset))?;
+        (identity.size - request.offset, None)
+    };
     stream
         .respond(&ExchangeResponseHead {
             status: 200,
-            metadata: serde_json::to_value(&FileReadHead {
-                identity: identity.clone(),
-                sha256: None,
-            })?,
+            metadata: serde_json::to_value(&FileReadHead { identity, sha256 })?,
             // Large files use the existing streaming envelope; the receiver
             // still checks the advertised file identity, final size and hash.
             // Keep the finite-exchange limit for bounded response heads.
@@ -182,6 +184,9 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
             error: None,
         })
         .await?;
+    if remaining == 0 {
+        return stream.finish().await;
+    }
     let mut step = vec![0u8; READ_STEP_BYTES];
     let mut sent = 0u64;
     while sent < remaining {
@@ -196,8 +201,4 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
         sent += read as u64;
     }
     stream.finish().await
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

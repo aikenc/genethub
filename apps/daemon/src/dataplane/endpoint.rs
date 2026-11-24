@@ -1001,6 +1001,7 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
         }
         StreamMethod::ShellRun => crate::dataplane::exec::handle(stream, services).await,
         StreamMethod::FileRead => crate::dataplane::file_read::handle(stream, services).await,
+        StreamMethod::FileWrite => super::file_read::write(stream, services).await,
         StreamMethod::GitDiff => super::file_read::git_diff(stream, services).await,
         StreamMethod::RtcNegotiate => crate::dataplane::rtc::handle(stream, services).await,
         StreamMethod::RtcConfig => crate::dataplane::rtc::config_handle(stream, services).await,
@@ -1166,7 +1167,7 @@ fn diagnostic_field(metadata: &serde_json::Value, key: &str, limit: usize) -> Op
 }
 
 fn support_stream_operation(method: &str) -> Option<&'static str> {
-    ["asset.preview", "service.preview", "rtc.negotiate", "shell.run", "file.read", "git.diff"]
+    ["asset.preview", "service.preview", "rtc.negotiate", "shell.run", "file.read", "file.write", "git.diff"]
         .into_iter()
         .find(|operation| *operation == method)
 }

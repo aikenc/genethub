@@ -1,3 +1,4 @@
+import { writeWorkspaceFile } from "../../framework/public.ts";
 import { fetchPreview } from "../../framework/public.ts";
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -94,13 +95,9 @@ pressureCase(
       path: `burst/file-${String(index).padStart(2, "0")}.txt`,
       content: `payload-${index}-${"x".repeat(index * 7)}`,
     }));
-    const replies = await Promise.all(
-      entries.map((entry) => opened.client.call({
-        type: "file.edit",
-        payload: { kind: "file", workspaceId: opened.workspaceId, path: `${opened.rootHandle}/${entry.path}`, content: entry.content },
-      })),
+    await Promise.all(
+      entries.map((entry) => writeWorkspaceFile(opened.client, opened.workspaceId, `${opened.rootHandle}/${entry.path}`, entry.content)),
     );
-    t.assertions.assert(replies.every((reply) => reply?.type === "ack"), "parallel file.write did not fully acknowledge");
     for (const entry of entries) t.assertions.fileEquals(opened.workspaceRoot, entry.path, entry.content);
   },
 );
@@ -113,13 +110,9 @@ pressureCase(
   async (t, opened) => {
     const payloads = Array.from({ length: 24 }, (_, index) =>
       `BEGIN-${index}\n${String(index).repeat(2_000 + index * 31)}\nEND-${index}\n`);
-    const replies = await Promise.all(
-      payloads.map((content) => opened.client.call({
-        type: "file.edit",
-        payload: { kind: "file", workspaceId: opened.workspaceId, path: `${opened.rootHandle}/contended.txt`, content },
-      })),
+    await Promise.all(
+      payloads.map((content) => writeWorkspaceFile(opened.client, opened.workspaceId, `${opened.rootHandle}/contended.txt`, content)),
     );
-    t.assertions.assert(replies.every((reply) => reply?.type === "ack"), "contended write was not acknowledged");
     const final = readFileSync(`${opened.workspaceRoot}/contended.txt`, "utf8");
     t.assertions.assert(payloads.includes(final), `final file was torn (${final.length} bytes)`);
     const listed = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");

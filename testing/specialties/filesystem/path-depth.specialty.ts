@@ -1,3 +1,4 @@
+import { writeWorkspaceFile } from "../../framework/public.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -42,11 +43,7 @@ function pathCase(
 }
 
 async function writeFile(opened: Opened, relative: string, content: string): Promise<void> {
-  const reply = await opened.client.call({
-    type: "file.edit",
-    payload: { kind: "file", workspaceId: opened.workspaceId, path: `${opened.rootHandle}/${relative}`, content },
-  });
-  if (reply?.type !== "ack") throw new Error(`file.write ${relative} returned ${reply?.type}`);
+  await writeWorkspaceFile(opened.client, opened.workspaceId, `${opened.rootHandle}/${relative}`, content);
 }
 
 pathCase(
@@ -66,8 +63,7 @@ pathCase(
     if (!result) return;
     const handle = result.folders[1]?.rootHandle;
     t.assertions.assert(Boolean(handle), "material root handle missing");
-    const written = await opened.client.call({ type: "file.edit", payload: { kind: "file", workspaceId: result.id, path: `${handle}/canary.txt`, content: "material-only" } });
-    t.assertions.assert(written?.type === "ack", "material write failed");
+    await writeWorkspaceFile(opened.client, result.id, `${handle}/canary.txt`, "material-only");
     t.assertions.assert(readFileSync(path.join(material, "canary.txt"), "utf8") === "material-only", "folder resolved to the wrong directory");
     t.assertions.assert(!existsSync(path.join(directory, "canary.txt")), "material write landed in the role root");
   },
@@ -81,11 +77,7 @@ pathCase(
   async (t, opened) => {
     const directory = "资料-🧬-e\u0301";
     const filename = "结果-αβ-🙂.txt";
-    const created = await opened.client.call({
-      type: "file.edit",
-      payload: { kind: "folder", workspaceId: opened.workspaceId, path: `${opened.rootHandle}/${directory}` },
-    });
-    t.assertions.assert(created?.type === "ack", "Unicode directory was not created");
+    await act(opened.client, "file.edit", { kind: "folder", workspaceId: opened.workspaceId, path: `${opened.rootHandle}/${directory}` });
     await writeFile(opened, `${directory}/${filename}`, "第一行\nemoji: 🧪\ncombining: e\u0301\n");
     t.assertions.fileEquals(opened.workspaceRoot, `${directory}/${filename}`, "第一行\nemoji: 🧪\ncombining: e\u0301\n");
     const tree = fileTreeFromSync(await opened.client.readScope("file-tree", { workspaceId: opened.workspaceId, path: null, depth: 3 }));
@@ -152,10 +144,8 @@ pathCase(
     const copied = `${opened.rootHandle}/复制#1.txt`;
     const moved = `${opened.rootHandle}/完成 ✅.txt`;
     await writeFile(opened, "源 文件.txt", "copy-move-内容");
-    const copy = await opened.client.call({ type: "file.edit", payload: { kind: "transfer", workspaceId: opened.workspaceId, from: source, to: copied } });
-    t.assertions.assert(copy?.type === "ack", "Unicode copy failed");
-    const move = await opened.client.call({ type: "file.edit", payload: { kind: "transfer", moveSource: true, workspaceId: opened.workspaceId, from: copied, to: moved } });
-    t.assertions.assert(move?.type === "ack", "Unicode move failed");
+    await act(opened.client, "file.edit", { kind: "transfer", workspaceId: opened.workspaceId, from: source, to: copied });
+    await act(opened.client, "file.edit", { kind: "transfer", moveSource: true, workspaceId: opened.workspaceId, from: copied, to: moved });
     t.assertions.fileEquals(opened.workspaceRoot, "源 文件.txt", "copy-move-内容");
     t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, "复制#1.txt")), "move retained Unicode source");
     t.assertions.fileEquals(opened.workspaceRoot, "完成 ✅.txt", "copy-move-内容");
@@ -185,11 +175,7 @@ pathCase(
     const names = Array.from({ length: 32 }, (_, index) => `bulk ${index} #${index % 5}%.txt`);
     for (const [index, name] of names.entries()) await writeFile(opened, name, `bulk-${index}`);
     await writeFile(opened, "bulk-sentinel.txt", "keep");
-    const deleted = await opened.client.call({
-      type: "file.edit",
-      payload: { kind: "remove", workspaceId: opened.workspaceId, paths: names.map((name) => `${opened.rootHandle}/${name}`) },
-    });
-    t.assertions.assert(deleted?.type === "ack", "bulk delete did not acknowledge");
+    await act(opened.client, "file.edit", { kind: "remove", workspaceId: opened.workspaceId, paths: names.map((name) => `${opened.rootHandle}/${name}`) });
     t.assertions.assert(names.every((name) => !existsSync(path.join(opened.workspaceRoot, name))), "bulk delete left a file");
     t.assertions.fileEquals(opened.workspaceRoot, "bulk-sentinel.txt", "keep");
   },
@@ -208,11 +194,7 @@ pathCase(
     if (!extra) return;
     const handle = extra.folders[0]?.rootHandle;
     t.assertions.assert(Boolean(handle), "Unicode workspace had no root handle");
-    const reply = await opened.client.call({
-      type: "file.edit",
-      payload: { kind: "file", workspaceId: extra.id, path: `${handle}/hello 世界.txt`, content: "root-ok" },
-    });
-    t.assertions.assert(reply?.type === "ack", "write in Unicode root failed");
+    await writeWorkspaceFile(opened.client, extra.id, `${handle}/hello 世界.txt`, "root-ok");
     t.assertions.assert(readFileSync(path.join(root, "hello 世界.txt"), "utf8") === "root-ok", "write landed in wrong root");
     t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, "hello 世界.txt")), "Unicode root write leaked to default root");
   },

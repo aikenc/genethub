@@ -1,3 +1,4 @@
+import { writeWorkspaceFile } from "../../framework/public.ts";
 import { fetchPreview } from "../../framework/public.ts";
 import { openTerminal } from "../../framework/public.ts";
 import { readAllSessions } from "../../framework/public.ts";
@@ -715,14 +716,7 @@ defineSpecialty(
     }
     await withOpened(t, async (opened) => {
       try {
-        await opened.client.call({
-          type: "file.edit",
-          payload: { kind: "file",
-            workspaceId: opened.workspaceId,
-            path: `${opened.rootHandle}/escape`,
-            content: "escaped\n",
-          },
-        });
+        await writeWorkspaceFile(opened.client, opened.workspaceId, `${opened.rootHandle}/escape`, "escaped\n");
       } catch {
         // refusing the write is the safe answer
       }

@@ -64,6 +64,7 @@
       "session.ask",
       "session.respondPermission",
       "session.send",
+      "file.edit",
       "git.commit",
       "directory.mkdir"
     ],
@@ -116,6 +117,7 @@
       "session.ask",
       "session.respondPermission",
       "session.send",
+      "file.edit",
       "git.commit",
       "directory.mkdir"
     ],
@@ -229,5 +231,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 55
+  "webProtocol": 56
 }

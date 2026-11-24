@@ -217,8 +217,8 @@ for (const rtc of [false, true]) {
     const stack = await openMultichannelBrowser(t, "hosted");
     try {
       if (rtc) await stack.rtc();
-      const request = { type: "file.edit", payload: { kind: "file", workspaceId: stack.opened.workspaceId, path: stack.opened.rootHandle + "/before-revoke.txt", content: "allowed" } };
-      await stack.page.evaluate(async r => { await (window as any).mc.client.call(r); }, request);
+      const request = { workspaceId: stack.opened.workspaceId, path: stack.opened.rootHandle + "/before-revoke.txt", content: "allowed" };
+      await stack.page.evaluate(async r => { await (window as any).mc.writeWorkspaceFile(r); }, request);
       t.assertions.assert(readFileSync(join(stack.opened.workspaceRoot, "before-revoke.txt"), "utf8") === "allowed", "authorized control mutation failed");
       const transport = await stack.page.evaluate(() => (window as any).mc.operations.findLast((o: any) => o.operation === "file.write")?.transport);
       t.assertions.assert(rtc ? transport === "rtc" : transport !== "rtc", "pre-revocation write used an unexpected carrier");
@@ -226,8 +226,8 @@ for (const rtc of [false, true]) {
       const status = await stack.admissionStatus!();
       t.assertions.assert(status === 401 || status === 403, "revoked session received fresh admission");
       await new Promise(r => setTimeout(r, 15000));
-      request.payload.path = stack.opened.rootHandle + "/after-revoke.txt";
-      const denied = await stack.page.evaluate(async r => { try { await (window as any).mc.client.call(r); return false; } catch { return true; } }, request);
+      request.path = stack.opened.rootHandle + "/after-revoke.txt";
+      const denied = await stack.page.evaluate(async r => { try { await (window as any).mc.writeWorkspaceFile(r); return false; } catch { return true; } }, request);
       const mutated = existsSync(join(stack.opened.workspaceRoot, "after-revoke.txt"));
       t.note("postRevokeDenied=" + denied + " diskMutation=" + mutated);
       t.assertions.assert(denied && !mutated, "revoked file protection failed: denied=" + denied + " diskMutation=" + mutated);

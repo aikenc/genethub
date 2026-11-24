@@ -100,22 +100,6 @@ pub(crate) fn protocol_failure(error: anyhow::Error) -> ProtocolError {
     ProtocolError { code, message }
 }
 
-/// Handles one request on behalf of `caller`.
-///
-/// The caller is passed in rather than re-derived here because the gate above
-/// has already resolved it, and two answers to "who is this" is one too many.
-/// Most requests only need to have passed that gate; the ones that start a
-/// process need to know *which* caller, because what the operating system is
-/// asked to enforce on it depends on the answer.
-pub async fn handle(
-    state: &Shared,
-    transport: TransportKind,
-    caller: &crate::authz::Principal,
-    request: Request,
-) -> ReplyResult {
-    handle_in_workspace(state, transport, caller, None, request).await
-}
-
 pub(crate) async fn handle_in_workspace(
     state: &Shared,
     transport: TransportKind,
@@ -831,6 +815,41 @@ async fn send_session_input(
     ).await.map(|_| ()).map_err(protocol_failure)
 }
 
+async fn edit_workspace_files(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: genehub_proto::FileMutationArgs,
+) -> Result<(), ProtocolError> {
+    let genehub_proto::FileMutationArgs { workspace_id, edit } = args;
+    use genehub_proto::FileEdit::*;
+    let resolve = async |path: &str| state.workspaces.resolve(&workspace_id, path).await;
+    let result: anyhow::Result<()> = async {
+        match edit {
+            Folder { path } => {
+                let target = resolve(&path).await?;
+                files::mkdir(&target.root, &target.absolute)?;
+            }
+            Transfer { from, to, move_source } => {
+                let source = resolve(&from).await?;
+                let destination = resolve(&to).await?;
+                anyhow::ensure!(source.root_handle == destination.root_handle, "transfer must stay inside the same workspace root");
+                let transfer = if move_source == Some(true) { files::move_path } else { files::copy_path };
+                transfer(&source.root, &source.absolute, &destination.absolute)?;
+            }
+            Remove { paths } => {
+                for path in &paths {
+                    let target = resolve(path).await?;
+                    files::delete_path(&target.root, &target.absolute)?;
+                }
+            }
+        }
+        Ok(())
+    }.await;
+    // Deletion or a failed transfer can have changed part of the tree.
+    state.workspace_views.changed(&workspace_id);
+    result.map_err(protocol_failure)
+}
+
 async fn commit_workspace(
     state: &Shared,
     _: &crate::authz::Principal,
@@ -1091,40 +1110,6 @@ async fn dispatch(
                 Err(error) => failed(error),
             }
         }).await,
-
-        Request::FileEdit { workspace_id, edit } => Box::pin(async move {
-            use genehub_proto::FileEdit::*;
-            let resolve = async |path: &str| state.workspaces.resolve(&workspace_id, path).await;
-            let result: anyhow::Result<()> = async {
-                match edit {
-                    File { path, content } => {
-                        let target = resolve(&path).await?;
-                        files::write(&target.root, &target.absolute, &content)?;
-                    }
-                    Folder { path } => {
-                        let target = resolve(&path).await?;
-                        files::mkdir(&target.root, &target.absolute)?;
-                    }
-                    Transfer { from, to, move_source } => {
-                        let source = resolve(&from).await?;
-                        let destination = resolve(&to).await?;
-                        anyhow::ensure!(source.root_handle == destination.root_handle, "transfer must stay inside the same workspace root");
-                        let transfer = if move_source == Some(true) { files::move_path } else { files::copy_path };
-                        transfer(&source.root, &source.absolute, &destination.absolute)?;
-                    }
-                    Remove { paths } => {
-                        for path in &paths {
-                            let target = resolve(path).await?;
-                            files::delete_path(&target.root, &target.absolute)?;
-                        }
-                    }
-                }
-                Ok(())
-            }.await;
-            // Deletion or a failed transfer can have changed part of the tree.
-            state.workspace_views.changed(&workspace_id);
-            result.map(|()| Reply::Ack).map_err(protocol_failure)
-        }).await,
     }
 }
 
@@ -1318,7 +1303,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::SessionForkExport { .. } => Some("session.forkExport"),
         Request::SessionForkImport { .. } => Some("session.forkImport"),
         Request::SessionImport { .. } => Some("session.import"),
-        Request::FileEdit { .. } => Some("file.edit"),
         _ => None,
     }
 }

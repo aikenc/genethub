@@ -320,15 +320,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
         fetchPreview(client, workspaceId, `${docsHandle}/guide.custom-text`),
       ).rejects.toMatchObject({ detail: "forbidden", status: 403 });
 
-      const write = await client.call({
-        type: "file.edit",
-        payload: { kind: "file",
-          workspaceId: opened.id,
-          path: `${docsHandle}/generated.json`,
-          content: '{"multiRoot":true}\n',
-        },
-      });
-      expect(write?.type).toBe("ack");
+      await client.stream({ method: "file.write", metadata: { workspaceId: opened.id, path: `${docsHandle}/generated.json` }, body: new TextEncoder().encode('{"multiRoot":true}\n') });
       expect(readFileSync(path.join(docs, "generated.json"), "utf8")).toBe(
         '{"multiRoot":true}\n',
       );

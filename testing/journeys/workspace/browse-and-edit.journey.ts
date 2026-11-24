@@ -1,3 +1,4 @@
+import { writeWorkspaceFile } from "../../framework/public.ts";
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -41,14 +42,7 @@ defineJourney(
         children.some((node) => node.name === "src" && node.isDir),
         "src directory missing from file.tree",
       );
-      await opened.client.call({
-        type: "file.edit",
-        payload: { kind: "file",
-          workspaceId: opened.workspaceId,
-          path: `${opened.rootHandle}/src/main.rs`,
-          content: 'fn main() { println!("edited"); }',
-        },
-      });
+      await writeWorkspaceFile(opened.client, opened.workspaceId, `${opened.rootHandle}/src/main.rs`, 'fn main() { println!("edited"); }');
       t.assertions.fileEquals(opened.workspaceRoot, "src/main.rs", 'fn main() { println!("edited"); }');
       const bytes = Buffer.byteLength('fn main() { println!("edited"); }');
       await t.tools.waitUntil(() => directory?.children?.some(node => node.name === "main.rs" && node.size === bytes) ?? false, 10000);

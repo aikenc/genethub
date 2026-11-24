@@ -170,13 +170,6 @@ pub enum Request {
         score_kind: SpeechScoreKind,
     },
 
-    /// Apply an edit within a registered workspace root or transfer between paths in that root.
-    #[serde(rename = "file.edit", rename_all = "camelCase")]
-    FileEdit {
-        workspace_id: String,
-        #[serde(flatten)]
-        edit: FileEdit,
-    },
 }
 
 macro_rules! action_arguments {
@@ -354,6 +347,15 @@ action_arguments! {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct FileMutationArgs {
+    pub workspace_id: String,
+    #[serde(flatten)]
+    pub edit: FileEdit,
+}
+
 /// The account recovery information is delivered once to the caller.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "index.ts")]
@@ -366,10 +368,6 @@ pub struct HubClaimResult {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export, export_to = "index.ts", tag = "kind", rename_all = "camelCase")]
 pub enum FileEdit {
-    File {
-        path: String,
-        content: String,
-    },
     Folder {
         path: String,
     },

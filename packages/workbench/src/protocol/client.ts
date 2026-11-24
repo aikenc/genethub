@@ -262,7 +262,8 @@ interface Subscription extends Recovery {
 }
 
 type ClientRequest = Request | NativeAction | { type: "scope.read"; payload: SyncRead } | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } };
-type QueuedRequest = ClientRequest | { type: "action"; envelope: Call };
+type FiniteUpload = Omit<ExchangeRequestHead, "version" | "bodyLength"> & { body: Uint8Array };
+type QueuedRequest = ClientRequest | { type: "action"; envelope: Call } | { type: "upload"; transfer: FiniteUpload };
 export type ClientReply = CallReply | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> };
 export type RegisteredAction = keyof RegisteredActionResults;
 export type ActionArgs<Name extends RegisteredAction> = Extract<NativeAction, { type: Name }>["payload"];
@@ -721,8 +722,7 @@ export class Client {
     if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) throw new Error("request deadline must be positive");
     // Decide before opening an operation. A failed operation is never retried
     // on another owner: it may already have executed on the daemon.
-    const bulk = request.type === "file.edit" && "content" in request.payload
-      || /^(file\.read|session\.(get|export|import))$/.test(request.type);
+    const bulk = request.type === "upload" || request.type === "session.import";
     if (this.dataChannelEnabled && this.bulkDial && bulk) {
       const body = await this.prepareDataChannel();
       if (body !== this) return body.submit(request, options);
@@ -730,8 +730,9 @@ export class Client {
     const operation = operationName(request);
     const id = diagnosticId("op");
     const queuedAt = this.now();
-    const serializedRequest = JSON.stringify(request);
-    const bytes = encoder.encode(serializedRequest).byteLength;
+    const upload = request.type === "upload" ? request.transfer : undefined;
+    const serialized = JSON.stringify(upload ? upload.metadata : request);
+    const bytes = encoder.encode(serialized).byteLength + (upload?.body.byteLength ?? 0);
     if (bytes > MAX_RPC_BODY_BYTES) {
       this.diagnostic("operation", {
         operation,
@@ -763,7 +764,8 @@ export class Client {
         queuedAt,
         // Keep the admitted JSON and its byte charge together. Callers may
         // reuse their object while this request waits for an execution slot.
-        request: JSON.parse(serializedRequest) as QueuedRequest,
+        request: upload ? { type: "upload", transfer: { ...upload, metadata: JSON.parse(serialized), body: Uint8Array.from(upload.body) } }
+          : JSON.parse(serialized) as QueuedRequest,
         bytes,
         resolve,
         reject,
@@ -796,11 +798,20 @@ export class Client {
     });
   }
 
+  stream(request: FiniteUpload): Promise<void>;
   stream(
     request: Omit<ExchangeRequestHead, "version">,
+    route?: "control" | "bulk" | "direct",
+    observe?: (observation: StreamObservation) => void,
+  ): DataStream;
+  stream(
+    request: Omit<ExchangeRequestHead, "version"> | FiniteUpload,
     route: "control" | "bulk" | "direct" = "control",
     observe?: (observation: StreamObservation) => void,
-  ): DataStream {
+  ): DataStream | Promise<void> {
+    if ("body" in request) {
+      return this.submit({ type: "upload", transfer: request }, request).then(() => {});
+    }
     const client = route === "bulk" && this.bulkClient?.state === "ready" ? this.bulkClient : this;
     const endpoint = route === "direct" && this.identity?.transport !== "loopback"
       ? this.rtcLink?.endpoint
@@ -1303,12 +1314,14 @@ export class Client {
       return { type: "ack" };
     }
     const view = request.type === "scope.read" ? request.payload : undefined;
-    const body = request.type === "action" ? encoder.encode(JSON.stringify(request.envelope))
+    const upload = request.type === "upload" ? request.transfer : undefined;
+    const body = request.type === "upload" ? request.transfer.body
+      : request.type === "action" ? encoder.encode(JSON.stringify(request.envelope))
       : request.type === "scope.read" ? encoder.encode(JSON.stringify(request.payload)) : encodeCall(request);
     const stream = endpoint.open({
       version: DATA_PLANE_VERSION,
-      method: view ? "sync" : CALL_METHOD,
-      metadata: { diagnosticId: requestId, operation: operationName(request) },
+      method: upload?.method ?? (view ? "sync" : CALL_METHOD),
+      metadata: { ...asRecord(upload?.metadata), diagnosticId: requestId, operation: operationName(request) },
       bodyLength: body.byteLength,
       timeoutMs: budget,
     });
@@ -1341,7 +1354,9 @@ export class Client {
         throw new ClientRequestTooLargeError();
       }
       const value = await collectBody(stream.body(), MAX_RPC_BODY_BYTES);
-      return value.byteLength === 0 ? undefined : decodeReply(value);
+      if (!value.byteLength) return;
+      if (upload) throw new DataPlaneError("upload returned an unexpected body");
+      return decodeReply(value);
     })();
     return withTimeout(
       operation,
@@ -2240,6 +2255,7 @@ function scopeOperation(scope: string): string {
 
 function operationName(request: QueuedRequest): string {
   if (request.type === "action") return request.envelope.name;
+  if (request.type === "upload") return request.transfer.method;
   return request.type === "scope.read" ? scopeOperation(request.payload.scope) : request.type;
 }
 
@@ -2249,8 +2265,9 @@ function diagnosticContext(request: QueuedRequest): ClientDiagnosticDetail {
       const { workspaceId } = asRecord(request.envelope.args);
       return typeof workspaceId === "string" ? { workspaceId } : {};
     }
+    case "upload":
     case "scope.read": {
-      const { workspaceId, path } = asRecord(request.payload.query);
+      const { workspaceId, path } = asRecord(request.type === "upload" ? request.transfer.metadata : request.payload.query);
       return {
         workspaceId: typeof workspaceId === "string" ? workspaceId : null,
         path: typeof path === "string" ? path : null,
@@ -2259,8 +2276,6 @@ function diagnosticContext(request: QueuedRequest): ClientDiagnosticDetail {
     case "subscribe":
     case "unsubscribe":
       return { sessionId: request.payload.sessionId };
-    case "file.edit":
-      return {workspaceId: request.payload.workspaceId, path: "path" in request.payload ? request.payload.path ?? null : null};
     case "session.create":
       return { workspaceId: request.payload.workspaceId };
     default:

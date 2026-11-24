@@ -1,3 +1,4 @@
+import { writeWorkspaceFile } from "../../framework/public.ts";
 import { readAllSessions } from "../../framework/public.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -43,15 +44,14 @@ for (const { warm, ackDelay, ackStart } of [{ warm: false, ackDelay: 0, ackStart
   let faultAt: number | undefined, heldMs: number | undefined, heldBytes = 0;
   try {
     if (warm) {
-      const r = await clients[1]!.call({ type: "file.edit", payload: { kind: "file", workspaceId: o.workspaceId, path: `${o.rootHandle}/warm-upload.txt`, content: "warm-upload-".repeat(87500) } });
-      t.assertions.assert(r?.type === "ack", "fast upload did not prime the same sender");
+      await writeWorkspaceFile(clients[1]!, o.workspaceId, `${o.rootHandle}/warm-upload.txt`, "warm-upload-".repeat(87500));
     } else await new Promise(resolve => setTimeout(resolve, 150));
     const primedAt = performance.now();
     link.resetTrafficStats();
     link.setProfile({ bandwidthMbps: .5, rttMs: 200 });
     const before = link.stats(), browserBefore = pool.browserFaults.map(fault => fault.bytes()), began = performance.now();
     let finished = false, uploadElapsedMs: number | undefined;
-    upload = clients[1]!.call({ type: "file.edit", payload: { kind: "file", workspaceId: o.workspaceId, path: `${o.rootHandle}/weak-upload.txt`, content } }).finally(() => { uploadElapsedMs = Math.round(performance.now() - began); finished = true; });
+    upload = writeWorkspaceFile(clients[1]!, o.workspaceId, `${o.rootHandle}/weak-upload.txt`, content).finally(() => { uploadElapsedMs = Math.round(performance.now() - began); finished = true; });
     void upload.catch(() => {});
     if (ackDelay) faultTimer = setTimeout(() => {
       faultAt = performance.now();
@@ -75,13 +75,13 @@ for (const { warm, ackDelay, ackStart } of [{ warm: false, ackDelay: 0, ackStart
       t.assertions.assert(Array.isArray(rows), "weak reverse-link management failed");
       await new Promise(resolve => setTimeout(resolve, 150));
     }
-    const r = await upload as { type?: string };
+    await upload;
     const scenarioMs = Math.round(performance.now() - began), after = link.stats();
     const exact = readFileSync(join(o.workspaceRoot, "weak-upload.txt"), "utf8") === content;
     t.note(JSON.stringify({ warm, ackDelay, ackStart, heldMs, heldBytes, bytes: Buffer.byteLength(content), scenarioMs, uploadElapsedMs, phaseGapMs, latency, replyBytes, eventBytes, browserBytes: pool.browserFaults.map((fault, i) => { const now = fault.bytes(), prior = browserBefore[i]!; return { client: now.client - prior.client, server: now.server - prior.server }; }) , duringUpload, before, after, exact, retained: clients.map((c, i) => c.logicalConnectionId === owners[i]) }));
     t.assertions.assert(eventBytes.every(event => event.sameValue !== true), "unchanged agent catalog snapshot was broadcast repeatedly");
     if (ackDelay) t.assertions.assert(heldMs !== undefined && heldMs >= ackDelay && heldMs < ackDelay + 800 && heldBytes > 0, "declared ACK-return pause did not hold real browser bytes for its duration");
-    t.assertions.assert(r?.type === "ack" && exact, "weak-link upload was not acknowledged with exact disk content");
+    t.assertions.assert(exact, "weak-link upload was not acknowledged with exact disk content");
     t.assertions.assert(!warm || phaseGapMs < 100, "capacity drop missed the primed sender's idle window");
     const fastSamples = latency.filter(ms => ms <= 1500).length;
     t.assertions.assert(duringUpload >= 1 && fastSamples >= latency.length - 1 && latency[latency.length - 1]! <= 1500,

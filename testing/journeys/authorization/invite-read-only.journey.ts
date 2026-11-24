@@ -1,3 +1,4 @@
+import { writeWorkspaceFile } from "../../framework/public.ts";
 import { act } from "../../framework/drivers/client.ts";
 import type { Settings } from "@genehub/proto";
 import { defineJourney } from "../../framework/public.ts";
@@ -24,7 +25,7 @@ defineJourney(
       const after = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
       t.assertions.assert(Array.isArray(before?.devices) && Array.isArray(after?.devices) && before.devices.length === after.devices.length, "rejected narrowed invite changed authorizations");
       t.assertions.assert(Array.isArray((await paired.client.readScope<Settings>("settings")).providers), "complete paired device lost settings");
-      await paired.client.call({ type: "file.edit", payload: { kind: "file", workspaceId: opened.workspaceId, path: opened.rootHandle + "/paired.txt", content: "paired" } });
+      await writeWorkspaceFile(paired.client, opened.workspaceId, opened.rootHandle + "/paired.txt", "paired");
       t.assertions.fileEquals(opened.workspaceRoot, "paired.txt", "paired");
     } finally {
       paired.client.close();

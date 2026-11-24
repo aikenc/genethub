@@ -1,3 +1,4 @@
+import { writeWorkspaceFile } from "../../framework/public.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -132,14 +133,7 @@ defineSpecialty(
     mkdirSync(path.join(t.env.workspace, "src"), { recursive: true });
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
-      await opened.client.call({
-        type: "file.edit",
-        payload: { kind: "file",
-          workspaceId: opened.workspaceId,
-          path: `${opened.rootHandle}/src/from-guest.txt`,
-          content: "wasm-disk-marker",
-        },
-      });
+      await writeWorkspaceFile(opened.client, opened.workspaceId, `${opened.rootHandle}/src/from-guest.txt`, "wasm-disk-marker");
       t.assertions.fileEquals(opened.workspaceRoot, "src/from-guest.txt", "wasm-disk-marker");
     } finally {
       opened.client.close();
@@ -163,7 +157,7 @@ defineSpecialty(
     try {
       const device = await t.flows.main.pairDevice(opened.client, opened.daemon);
       try {
-        await device.client.call({type: "file.edit",payload:{ kind: "file",workspaceId:opened.workspaceId,path:`${opened.rootHandle}/owned.txt`,content:"paired\n"}});
+        await writeWorkspaceFile(device.client, opened.workspaceId, `${opened.rootHandle}/owned.txt`, "paired\n");
         t.assertions.fileEquals(opened.workspaceRoot,"owned.txt","paired\n");
       } finally {
         device.client.close();
