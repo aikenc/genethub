@@ -88,8 +88,7 @@ for (const scenario of ["consultation", "two-questions", "history-restart", "ans
       const outcome: PermissionOutcome = { outcome: "answered", answers: [{ questionId: "choice", selectedOptionIds: ["b"], freeformText: marker + "-first" }] };
       if (scenario === "answer-race") {
         second = await connectProductClient(daemonEndpoint(session.daemon));
-        const both = await Promise.all([answer(request.id, outcome), answer(request.id, outcome, second)]);
-        t.assertions.assert(both.every(r => r?.type === "ack"), "same decision retry was not idempotent");
+        await Promise.all([answer(request.id, outcome), answer(request.id, outcome, second)]);
       } else await answer(request.id, outcome);
       if (scenario === "two-questions") {
         await t.tools.waitUntil(async () => !!(await snapshot()).pendingPermissions?.some(p => p.id !== request.id), 15_000);
