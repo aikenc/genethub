@@ -46,10 +46,10 @@ import type { DirectoryBatch } from "./sync-views";
 import { directoryBatchFromSync, isBulkRead, layoutData } from "./sync-views";
 import {
   CALL_METHOD,
-  WEB_PROTOCOL_VERSION,
   UnsupportedBusinessProtocolError,
-  protocolCodec,
-  type ProtocolCodec,
+  decodeReply,
+  encodeCall,
+  requireProtocolVersion,
 } from "./codec";
 
 export { WEB_PROTOCOL_VERSION } from "./codec";
@@ -326,7 +326,6 @@ interface PendingCall {
   resolve(value: ClientReply | undefined): void;
   reject(error: unknown): void;
   queueTimer: ReturnType<typeof setTimeout> | null;
-  started: boolean;
   deadline?: number;
 }
 
@@ -393,7 +392,6 @@ export class Client {
   private connectionEpoch = 0;
   private connectionAttemptId: string | null = null;
   private carrier: "websocket" | "fabric" | null = null;
-  private businessCodec: ProtocolCodec = protocolCodec(WEB_PROTOCOL_VERSION);
 
   failure: ProtocolError | null = null;
   identity: HelloResult | null = null;
@@ -803,18 +801,9 @@ export class Client {
     }
     if (
       this.queue.length + this.active.size >= (this.options.maxPendingRequests ?? 128) ||
-      this.pendingBytes + bytes > (this.options.maxPendingBytes ?? 16 * 1024 * 1024)
+      this.pendingBytes + bytes > (this.options.maxPendingBytes ?? 16 * 1024 * 1024) ||
+      (!this.endpoint && this.queue.length >= (this.options.maxQueuedRequests ?? 128))
     ) {
-      this.diagnostic("operation", {
-        operation,
-        requestId: id,
-        phase: "rejected",
-        outcome: "queue-full",
-        requestBytes: bytes,
-      });
-      throw new ClientQueueFullError();
-    }
-    if (!this.endpoint && this.queue.length >= (this.options.maxQueuedRequests ?? 128)) {
       this.diagnostic("operation", {
         operation,
         requestId: id,
@@ -831,13 +820,11 @@ export class Client {
         queuedAt,
         // Keep the admitted JSON and its byte charge together. Callers may
         // reuse their object while this request waits for an execution slot.
-        // The negotiated protocol codec still runs when the call starts.
         request: JSON.parse(serializedRequest) as ClientRequest,
         bytes,
         resolve,
         reject,
         queueTimer: null,
-        started: false,
         deadline: options.timeoutMs === undefined ? undefined : queuedAt + options.timeoutMs,
       };
       this.pendingBytes += bytes;
@@ -1445,18 +1432,16 @@ export class Client {
       this.failure = null;
       this.attempt = 0;
       this.setState("ready");
-      this.flushQueue(endpoint, epoch);
+      this.flushQueue(epoch);
       return;
     }
 
-    this.businessCodec = protocolCodec(await this.protocolIdentityOn(endpoint));
+    requireProtocolVersion(await this.protocolIdentityOn(endpoint));
     const identity = await this.rpc(endpoint, { type: "connection.identity" });
     if (identity?.type !== "hello") {
       throw new PeerAuthenticationError("the encrypted peer identity was not returned");
     }
-    if (identity.data.webProtocol !== this.businessCodec.version) {
-      throw new UnsupportedBusinessProtocolError(identity.data.webProtocol, this.businessCodec.version);
-    }
+    requireProtocolVersion(identity.data.webProtocol);
     this.verifyIdentity(identity.data);
     if (!this.isCurrentEpoch(epoch) || this.endpoint !== endpoint) return;
     this.identity = identity.data;
@@ -1471,7 +1456,7 @@ export class Client {
     this.setState("ready");
     void this.prepareDataChannel();
     this.scheduleHeartbeat();
-    this.flushQueue(endpoint, epoch);
+    this.flushQueue(epoch);
     for (const ptyId of this.terminals.keys()) {
       // A fresh logical connection may still be attached to the same running terminal.
       void this.attachTerminal(endpoint, ptyId, 10_000).ready.catch(error => this.report(error));
@@ -1519,38 +1504,35 @@ export class Client {
   }
 
   private startCall(pending: PendingCall, endpoint: DataEndpoint, epoch: symbol): void {
-    pending.started = true;
     if (pending.queueTimer !== null) clearTimeout(pending.queueTimer);
     pending.queueTimer = null;
     this.active.add(pending);
     const started = this.now();
-    const transport = this.transportFor(endpoint);
-    this.diagnostic("operation", {
+    const context = {
       ...diagnosticContext(pending.request),
       operation: pending.operation,
       requestId: pending.id,
-      phase: "start",
-      transport,
-      queueMs: Math.round(started - pending.queuedAt),
+      transport: this.transportFor(endpoint),
       requestBytes: pending.bytes,
+    };
+    this.diagnostic("operation", {
+      ...context,
+      phase: "start",
+      queueMs: Math.round(started - pending.queuedAt),
     });
     void this.rpc(endpoint, pending.request, pending.deadline === undefined ? undefined : Math.max(1, pending.deadline - started), pending.id)
       .then((reply) => {
         const pages = pending.operation === "session.page" && reply?.type === "scope"
           ? reply.data.get("pages") as import("@genehub/proto").SessionPageResult[] | undefined : undefined;
         this.diagnostic("operation", {
-          ...diagnosticContext(pending.request),
-          operation: pending.operation,
-          requestId: pending.id,
+          ...context,
           phase: "finish",
           outcome: "ok",
           ...(Array.isArray(pages) ? {
             summaryRows:pages.reduce((count,page) => count+page.sessions.length,0),
             unchangedPages:pages.filter(page => page.notModified).length,
           } : {}),
-          transport,
           durationMs: Math.round(this.now() - started),
-          requestBytes: pending.bytes,
         });
         pending.resolve(reply);
       }, (error: unknown) => {
@@ -1563,14 +1545,10 @@ export class Client {
               ? new ConnectionOutcomeUnknownError(this.lastClose)
               : error;
         this.diagnostic("operation", {
-          ...diagnosticContext(pending.request),
-          operation: pending.operation,
-          requestId: pending.id,
+          ...context,
           phase: "finish",
           outcome: errorName(rejected),
-          transport,
           durationMs: Math.round(this.now() - started),
-          requestBytes: pending.bytes,
           closeCode: this.lastClose?.code ?? null,
           hasCloseReason: Boolean(this.lastClose?.reason),
         });
@@ -1588,8 +1566,7 @@ export class Client {
       .finally(() => {
         this.active.delete(pending);
         this.release(pending);
-        const next = this.state === "ready" ? this.requestEndpoint() : null;
-        if (next && this.epoch) this.flushQueue(next, this.epoch);
+        if (this.epoch) this.flushQueue(this.epoch);
       });
   }
 
@@ -1638,7 +1615,7 @@ export class Client {
     }
     const view = request.type === "scope.read" ? request.payload : undefined;
     const body = request.type === "scope.read"
-      ? encoder.encode(JSON.stringify(request.payload)) : this.businessCodec.encodeRequest(request);
+      ? encoder.encode(JSON.stringify(request.payload)) : encodeCall(request);
     const stream = endpoint.open({
       version: DATA_PLANE_VERSION,
       method: view ? "sync" : CALL_METHOD,
@@ -1675,7 +1652,7 @@ export class Client {
         throw new ClientRequestTooLargeError();
       }
       const value = await collectBody(stream.body(), MAX_RPC_BODY_BYTES);
-      return value.byteLength === 0 ? undefined : this.businessCodec.decodeReply(value);
+      return value.byteLength === 0 ? undefined : decodeReply(value);
     })();
     return withTimeout(
       operation,
@@ -2022,7 +1999,7 @@ export class Client {
     return true;
   }
 
-  private flushQueue(_endpoint: DataEndpoint, epoch: symbol): void {
+  private flushQueue(epoch: symbol): void {
     while (this.queue.length && this.state === "ready" && this.epoch === epoch) {
       const endpoint = this.requestEndpoint();
       if (!endpoint) return;

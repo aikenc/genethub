@@ -7,12 +7,6 @@ export type CallRequest = Request | NativeAction;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
-export interface ProtocolCodec {
-  readonly version: number;
-  encodeRequest(request: CallRequest): Uint8Array;
-  decodeReply(bytes: Uint8Array): Reply;
-}
-
 export class UnsupportedBusinessProtocolError extends Error {
   constructor(public readonly requested: number, public readonly latest: number) {
     super(`当前网页使用业务协议 v${latest}，daemon 使用 v${requested}。请将网页与 daemon 更新到相同版本。`);
@@ -20,15 +14,18 @@ export class UnsupportedBusinessProtocolError extends Error {
   }
 }
 
-export function protocolCodec(requested: number): ProtocolCodec {
+export function requireProtocolVersion(requested: number): void {
   if (requested !== WEB_PROTOCOL_VERSION) {
     throw new UnsupportedBusinessProtocolError(requested, WEB_PROTOCOL_VERSION);
   }
-  return {
-    version: requested,
-    encodeRequest: request => encoder.encode(JSON.stringify(requestCall(request))),
-    decodeReply: bytes => JSON.parse(decoder.decode(bytes)) as Reply,
-  };
+}
+
+export function encodeCall(request: CallRequest): Uint8Array {
+  return encoder.encode(JSON.stringify(requestCall(request)));
+}
+
+export function decodeReply(bytes: Uint8Array): Reply {
+  return JSON.parse(decoder.decode(bytes)) as Reply;
 }
 
 const { subjects, guards, receipts } = routes.call;
@@ -44,13 +41,10 @@ function objectArgs(args: unknown): args is Record<string, unknown> {
 
 function requestCall(request: CallRequest): Call {
   const input: unknown = "payload" in request ? request.payload : undefined;
-  const subject = objectArgs(input) ? subjects.find(([field]) => field !== undefined && typeof input[field] === "string") : undefined;
-  const call: Call = {
-    key: subject && objectArgs(input) ? JSON.stringify([subject[1], input[subject[0]!]]) : "machine",
-    name: request.type,
-    args: input,
-  };
+  const call: Call = { key: "machine", name: request.type, args: input };
   if (!objectArgs(input)) return call;
+  const subject = subjects.find(([field]) => field !== undefined && typeof input[field] === "string");
+  if (subject) call.key = JSON.stringify([subject[1], input[subject[0]!]]);
   const guard = conditional.has(request.type);
   const id = idField(request.type);
   if (!guard && !id) return call;
