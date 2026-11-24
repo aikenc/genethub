@@ -47,7 +47,11 @@ mod build_support;
 pub use genet_frontdoor::channel;
 pub use genet_frontdoor::fs_lock;
 pub use genet_frontdoor::lifecycle;
+#[cfg(target_family = "wasm")]
+pub mod background_worker;
 pub mod logs;
+#[cfg(target_family = "wasm")]
+mod preview_data;
 pub mod process;
 mod process_observation;
 pub mod processes;
@@ -62,6 +66,7 @@ pub mod skills;
 pub mod space_descriptor;
 pub mod speech;
 pub mod state;
+mod static_preview;
 pub mod transfer;
 pub mod transport;
 pub mod updates;
@@ -81,6 +86,7 @@ pub struct Daemon {
     hook_timer: tokio::task::JoinHandle<()>,
     agent_pushes: tokio::task::JoinHandle<()>,
     space_discovery: tokio::task::JoinHandle<()>,
+    static_preview: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Daemon {
@@ -104,6 +110,7 @@ impl Daemon {
         link.attach(&state).await;
         let _ = state.link.set(link);
         state.hub_sync.invalidate();
+        let static_preview = static_preview::Manager::supervise(&state);
 
         let mut remote = remote::Remote::new();
         remote.attach(&state).await;
@@ -180,6 +187,7 @@ impl Daemon {
             hook_timer,
             agent_pushes,
             space_discovery,
+            static_preview,
             state,
             port: listener.port,
             listener: listener.handle,
@@ -216,6 +224,11 @@ impl Daemon {
         let _ = self.hook_timer.await;
         self.agent_pushes.abort();
         let _ = self.agent_pushes.await;
+        if let Some(supervisor) = self.static_preview {
+            supervisor.abort();
+            let _ = supervisor.await;
+            self.state.static_preview.stop().await;
+        }
         // Fence expected Agent exits before either concurrent shutdown branch
         // can close a script host. Otherwise the pump records AgentCrashed,
         // pauses durable inputs, and a successful self-update cannot resume.

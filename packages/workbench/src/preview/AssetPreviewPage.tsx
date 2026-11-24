@@ -1,8 +1,12 @@
+import { PreviewVideo } from "./PreviewVideo";
+import { PreviewReceivedFeedback } from "./PreviewReceivedFeedback";
+import previewReviewBridge from "./previewReviewBridge.js?raw";
 import { previewFeedback, useFileFeedback, type FileFeedbackReview } from "./fileFeedback";
 import { PreviewFeedbackPanel } from "./PreviewFeedbackPanel";
 import { PreviewShareButton, PreviewShareCopyButton } from "./PreviewShareButton";
+import { IndependentPreviewMenu } from "./IndependentPreviewMenu";
 import { PreviewFileFeedbackOpenContext, PreviewShareOpenContext } from "./PreviewToolbar";
-import type { PreviewSourceInfo } from "@genehub/proto";
+import type { PreviewFeedbackRecord, PreviewSourceInfo } from "@genehub/proto";
 import { ServicePreviewClient, classifyServiceFailure, htmlServiceMedia } from "./serviceClient";
 import { previewServiceInfo, PreviewServiceSection, type PreviewServiceInfo, type ServiceMark } from "./ServiceStatusMenu";
 import { ServiceMediaPanel } from "./ServiceMediaPanel";
@@ -40,15 +44,14 @@ import {
 } from "./storage";
 import {
   PreviewRuntimeControls,
-  ProductFeedbackOverflow,
   type PreviewDomSnapshot,
   type PreviewRuntimeEvent,
   type RuntimeArtifactSubmit,
 } from "./PreviewRuntimeControls";
 import type { PixelSnapshot } from "./runtimeCapture";
-import { isAbsoluteFilePath, type AssetPreviewLocation } from "./url";
+import { assetPreviewUrl, isAbsoluteFilePath, type AssetPreviewLocation } from "./url";
 import { uploadSessionArtifact } from "./sessionArtifactUpload";
-import { PreviewToolbarContext, PreviewToolbarPortal } from "./PreviewToolbar";
+import { PreviewNavigation, PreviewShareAction, PreviewShell, PreviewToolbarContext, PreviewToolbarPortal } from "./PreviewToolbar";
 
 type ViewState =
   | { kind: "loading" }
@@ -87,6 +90,8 @@ export function AssetPreviewPage({
   toolbarTarget = null,
   shareAccess = false,
   feedbackAccessScope = "owner",
+  navigation,
+  onAddFeedbackToChat,
 }: {
   source: AssetPreviewLocation;
   host?: Host;
@@ -112,13 +117,14 @@ export function AssetPreviewPage({
   toolbarTarget?: HTMLElement | null;
   shareAccess?: boolean;
   feedbackAccessScope?: string;
+  navigation?: React.ReactNode;
+  onAddFeedbackToChat?: (receipt: PreviewFeedbackRecord) => void;
 }) {
   const [state, setState] = useState<ViewState>({ kind: "loading" });
   const resources = useRef(new Set<string>());
-  const [feedbackSource, setFeedbackSource] = useState<{path: string; version: string} | null>(null);
+  const [feedbackSource, setFeedbackSource] = useState<{path: string; version: string; kind: AssetPreviewMetadata["kind"]} | null>(null);
   const [folders, setFolders] = useState<Array<{root: string; rootHandle: string}>>([]);
   const [sourceInfo, setSourceInfo] = useState<PreviewSourceInfo | null>(null);
-  const [pageInfoOpen, setPageInfoOpen] = useState(false);
   const [meta, setMeta] = useState<PreviewMeta | null>(null);
   const legacyAbort = useRef<AbortController | null>(null);
   const [pageToolbarTarget, setPageToolbarTarget] = useState<HTMLDivElement | null>(null);
@@ -158,10 +164,10 @@ export function AssetPreviewPage({
     legacyAbort.current = null;
     serviceRef.current = null;
     publishMeta(null);
-    setPageInfoOpen(false);
   }, [source.path, source.workspaceHandle, source.deviceHandle, publishMeta]);
 
   const connections = useContext(MachineConnectionsContext);
+  const [independentClient, setIndependentClient] = useState<Client | null>(null);
   useEffect(() => {
     let cancelled = false;
     const abort = new AbortController();
@@ -171,6 +177,7 @@ export function AssetPreviewPage({
     setState({ kind: "loading" });
     setSourceInfo(null);
     setFeedbackSource(null);
+    setIndependentClient(null);
     resources.current = new Set([source.path]);
     emitPreviewDiagnostic("log", {
       topic: "preview-load",
@@ -200,13 +207,16 @@ export function AssetPreviewPage({
             (await endpointForDevice(host, source.deviceHandle)) ??
             (await host.endpoint());
           if (!endpoint) throw new Error("这台浏览器尚未获准连接资源所在的设备");
-          owned = connect(endpoint, host, source.deviceHandle);
+          owned = connectPreview(endpoint, host, source.deviceHandle);
           unregisterDiagnosticClient = registerDiagnosticClient(owned);
           await ready(owned);
           if (owned.identity?.machineId !== source.deviceHandle) {
             throw new Error("链接指向的设备与当前连接不一致");
           }
           active = owned;
+        }
+        if (!cancelled && !shareAccess && active.identity?.features?.includes("asset.preview.independent.v1")) {
+          setIndependentClient(active);
         }
         const imageFile = /\.(?:png|jpe?g|gif|webp)$/i.test(source.path);
         if (imageFile && !active.identity?.features?.includes("asset.preview.image.v1")) {
@@ -305,8 +315,17 @@ export function AssetPreviewPage({
     [onRuntimeArtifactSaved, runtimeSessionId, state],
   );
 
+  useEffect(() => {
+    const previous = document.title;
+    const title = meta?.documentTitle?.trim() || basenamePath(source.path);
+    document.title = title;
+    return () => { if (document.title === title) document.title = previous; };
+  }, [meta?.documentTitle, source.path]);
+
   const feedbackClient = state.kind === "ready" ? state.client : null;
-  const fileFeedbackEnabled = Boolean(feedbackClient?.identity);
+  const fileFeedbackAvailable = !!feedbackClient?.identity;
+  const fileFeedbackEnabled = fileFeedbackAvailable && (!shareAccess ||
+    (!!sourceInfo && sourceInfo.feedbackWritable !== false));
   const [openFileFeedback, setOpenFileFeedback] = useState<(() => void) | null>(null);
   const bindFileFeedback = useCallback((open: (() => void) | null) => {
     setOpenFileFeedback(() => open);
@@ -315,7 +334,9 @@ export function AssetPreviewPage({
   const bindShare = useCallback((open: (() => void) | null) => {
     setOpenShare(() => open);
   }, []);
-  const annotatable = state.kind === "ready" && (state.result.metadata.kind === "markdown" || state.result.metadata.kind === "html" || state.result.metadata.kind === "image");
+  const currentKind = feedbackSource?.kind ?? (state.kind === "ready" ? state.result.metadata.kind : undefined);
+  const annotatable = currentKind === "markdown" || currentKind === "html" || currentKind === "image"
+    || (currentKind === "video" && !!feedbackClient?.identity);
   const feedback = useFileFeedback(feedbackClient, isAbsoluteFilePath(feedbackSource?.path ?? source.path) ? "" : source.workspaceHandle, feedbackSource?.path ?? source.path, feedbackSource?.version ?? (state.kind === "ready" ? state.result.metadata.version : ""), feedbackAccessScope);
   useEffect(() => {
     if (!feedbackClient || !fileFeedbackEnabled || !feedbackSource || feedbackSource.path === source.path) return;
@@ -329,7 +350,7 @@ export function AssetPreviewPage({
     const bundle = await feedback.upload(artifact, ({ uploadedBytes, totalBytes }) => onProgress(uploadedBytes, totalBytes));
     return { relativePath: bundle.relativePath, addedToDraft: false, feedbackSaved: true };
   }, [feedback.upload]);
-  const runtimeArtifactSubmit = fileFeedbackEnabled ? submitFileArtifact :
+  const runtimeArtifactSubmit = fileFeedbackEnabled ? submitFileArtifact : shareAccess ? undefined :
     onRuntimeArtifact ?? (runtimeSessionId ? submitStandaloneArtifact : undefined);
 
   return (
@@ -337,21 +358,20 @@ export function AssetPreviewPage({
     <PreviewShareOpenContext.Provider value={fileFeedbackEnabled ? openShare : null}>
     <PreviewToolbarContext.Provider value={toolbarTarget ?? pageToolbarTarget}>
     <main className={`${chrome === "page" ? "safe-area-page" : ""} flex h-full min-h-0 flex-col overflow-hidden bg-bg text-fg`}>
-      {chrome === "page" ? (
-        <header aria-label="预览工具栏" className="gh-preview-toolbar relative z-30 flex min-h-9 shrink-0 items-center gap-1 border-b border-line px-2 py-1">
-          <button
-            type="button"
-            aria-label="预览信息"
-            title="预览信息"
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted hover:bg-raised hover:text-fg"
-            onClick={() => setPageInfoOpen(true)}
-          >
-            <PageInfoIcon />
-          </button>
-          <span className="min-w-0 flex-1 truncate font-mono text-xs">{sourceInfo?.displayPath ?? basenamePath(source.path)}</span>
-          <div ref={setPageToolbarTarget} className="gh-preview-toolbar-slot flex shrink-0 items-center gap-1 text-xs" />
-        </header>
-      ) : null}
+      <PreviewShell bindTools={setPageToolbarTarget} readOnly={shareAccess && !fileFeedbackEnabled} navigation={navigation} information={
+        <PreviewInformation
+          path={meta?.location?.path ?? sourceInfo?.displayPath ?? source.path}
+          query={meta?.location?.docQuery ?? source.docQuery}
+          fragment={meta?.location?.docFragment ?? source.docFragment}
+          absolutePath={!shareAccess && sourceInfo ? `${sourceInfo.machineName}：${sourceInfo.absolutePath}` : undefined}
+          title={meta?.documentTitle?.trim() || basenamePath(source.path)}
+          lines={meta?.infoLines ?? []}
+          transfer={meta?.transfer}
+          storage={meta?.storage}
+          service={meta?.service}
+        />
+      }>
+      <PreviewShareAction />
       {state.kind === "loading" ? (
         <p role="status" className="m-auto text-sm text-muted">正在安全读取文件…</p>
       ) : state.kind === "legacy-image" ? (
@@ -385,6 +405,8 @@ export function AssetPreviewPage({
           docQuery={source.docQuery}
           docFragment={source.docFragment}
           storageAccessScope={feedbackAccessScope}
+          shareAccess={shareAccess}
+          allowCapture={!shareAccess || fileFeedbackEnabled}
           deviceHandle={source.deviceHandle}
           workspaceHandle={source.workspaceHandle}
           client={state.client}
@@ -392,28 +414,29 @@ export function AssetPreviewPage({
           onRuntimeArtifact={runtimeArtifactSubmit}
           runtimeSessionId={runtimeSessionId}
           onRuntimeReady={onRuntimeReady}
-          annotationWrite={fileFeedbackEnabled || annotationWrite}
+          annotationWrite={fileFeedbackEnabled || (annotationWrite && !shareAccess)}
           fileFeedback={fileFeedbackEnabled ? feedback.review : undefined}
           onSourceChange={setFeedbackSource}
           onServiceChange={reportService}
           resourcePaths={resources.current}
         />
       )}
-      {fileFeedbackEnabled ? <PreviewFeedbackPanel feedback={feedback} bindOpen={annotatable ? bindFileFeedback : undefined} showToolbarButton={!annotatable} /> : null}
+      {fileFeedbackEnabled && !shareAccess && !!feedbackClient?.identity ? <PreviewReceivedFeedback
+        onAddToChat={onAddFeedbackToChat} key={`received:${feedbackSource?.path ?? source.path}`} client={feedbackClient} path={feedbackSource?.path ?? source.path}
+        version={feedbackSource?.version ?? (state.kind === "ready" ? state.result.metadata.version : "")}
+        workspaceId={isAbsoluteFilePath(feedbackSource?.path ?? source.path) ? "" : source.workspaceHandle} /> : null}
+      {fileFeedbackEnabled ? <PreviewFeedbackPanel key={`compose:${feedbackSource?.path ?? source.path}`} feedback={feedback} bindOpen={annotatable ? bindFileFeedback : undefined} showToolbarButton={!annotatable} /> : null}
       {fileFeedbackEnabled && !shareAccess && feedbackClient ? <PreviewShareButton client={feedbackClient} source={{...source, ...meta?.location, path: feedbackSource?.path ?? source.path, siteEntryPath: meta?.location?.siteEntryPath ?? source.siteEntryPath ?? source.path}} resources={resources.current} trigger={false} bindOpen={bindShare} /> : null}
-      {fileFeedbackEnabled && shareAccess ? <PreviewShareCopyButton trigger={false} bindOpen={bindShare} /> : null}
-      {chrome === "page" && pageInfoOpen ? (
-        <EmbeddedInfoDialog
-          path={sourceInfo?.displayPath ?? basenamePath(source.path)}
-          absolutePath={sourceInfo ? `${sourceInfo.machineName}：${sourceInfo.absolutePath}` : undefined}
-          title={meta?.documentTitle?.trim() || basenamePath(source.path)}
-          lines={meta?.infoLines ?? ["预览信息尚未就绪，请稍候再打开。"]}
-          transfer={meta?.transfer}
-          storage={meta?.storage}
-          service={meta?.service}
-          onClose={() => setPageInfoOpen(false)}
-        />
-      ) : null}
+      {fileFeedbackAvailable && shareAccess ? <PreviewShareCopyButton trigger={false} bindOpen={bindShare} /> : null}
+      {independentClient && /\.html?$/i.test(source.path) ? (
+          <IndependentPreviewMenu
+            client={independentClient}
+            source={{...source, ...meta?.location, path: feedbackSource?.path ?? source.path}}
+            resources={resources.current}
+            canShare={state.kind === "ready"}
+          />
+        ) : null}
+      </PreviewShell>
     </main>
     </PreviewToolbarContext.Provider>
     </PreviewShareOpenContext.Provider>
@@ -429,6 +452,8 @@ function PreviewDocument({
   docQuery = "",
   docFragment = "",
   storageAccessScope,
+  shareAccess,
+  allowCapture,
   deviceHandle,
   workspaceHandle,
   client,
@@ -449,6 +474,8 @@ function PreviewDocument({
   docQuery?: string;
   docFragment?: string;
   storageAccessScope: string;
+  shareAccess: boolean;
+  allowCapture: boolean;
   deviceHandle: string;
   workspaceHandle: string;
   client: Client;
@@ -458,7 +485,7 @@ function PreviewDocument({
   onRuntimeReady?: () => void;
   annotationWrite?: boolean;
   fileFeedback?: FileFeedbackReview;
-  onSourceChange?: (source: {path: string; version: string}) => void;
+  onSourceChange?: (source: {path: string; version: string; kind: AssetPreviewMetadata["kind"]}) => void;
   onServiceChange?: (service: PreviewServiceInfo | null) => void;
   resourcePaths?: Set<string>;
 }) {
@@ -466,6 +493,7 @@ function PreviewDocument({
   const [history, setHistory] = useState<Visit[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
   const [linkProblem, setLinkProblem] = useState<string | null>(null);
+  const [newWindowLink, setNewWindowLink] = useState<string>();
   const followGeneration = useRef(0);
   const followAbort = useRef<AbortController | null>(null);
   const documentRef = useRef<HTMLElement | null>(null);
@@ -475,12 +503,12 @@ function PreviewDocument({
   useEffect(() => {
     followGeneration.current += 1;
     followAbort.current?.abort();
-    setHistory([]); setHistoryIndex(-1); setLinkProblem(null); scrollPositions.current.clear();
+    setHistory([]); setHistoryIndex(-1); setLinkProblem(null); setNewWindowLink(undefined); scrollPositions.current.clear();
     return () => { followAbort.current?.abort(); };
   }, [path, result]);
   const shown = history[historyIndex] ?? {path, result, query: docQuery, fragment: docFragment, siteEntryPath};
   const {metadata, bytes, transfer} = shown.result;
-  useEffect(() => { onSourceChange?.({path: shown.path, version: metadata.version}); }, [shown.path, metadata.version, onSourceChange]);
+  useEffect(() => { onSourceChange?.({path: shown.path, version: metadata.version, kind: metadata.kind}); }, [shown.path, metadata.version, metadata.kind, onSourceChange]);
   const openFile = useCallback(async (nextPath: string, query = "", fragment = "") => {
     const generation = ++followGeneration.current;
     followAbort.current?.abort();
@@ -495,6 +523,9 @@ function PreviewDocument({
       // Store this per visit so back/forward and popout keep the same identity.
       const siteDirectory = shown.siteEntryPath.slice(0, shown.siteEntryPath.lastIndexOf('/') + 1);
       const nextSiteEntryPath = nextPath.startsWith(siteDirectory) ? shown.siteEntryPath : nextPath;
+      for (const index of scrollPositions.current.keys()) {
+        if (index >= prior.length) scrollPositions.current.delete(index);
+      }
       setHistory([...prior, {path: nextPath, result: loaded, query, fragment, siteEntryPath: nextSiteEntryPath}]);
       setHistoryIndex(prior.length);
       if (nextPath !== shown.path) { resourcePaths?.clear(); resourcePaths?.add(nextPath); }
@@ -511,9 +542,19 @@ function PreviewDocument({
     if (!node) return;
     const saved = scrollPositions.current.get(visitKey);
     if (saved) { node.scrollTo(saved.x, saved.y); return; }
-    node.scrollTo(0, 0);
-    let id: string; try { id = decodeURIComponent(shown.fragment.replace(/^#/, "")); } catch { return; }
-    if (id) Array.from(node.querySelectorAll("[id]")).find(target => target.id === id)?.scrollIntoView();
+    const scroll = requestAnimationFrame(() => {
+      let id: string;
+      try { id = decodeURIComponent(shown.fragment.replace(/^#/, "")); }
+      catch { id = ""; }
+      const target = id && Array.from(node.querySelectorAll("[id]")).find(element => element.id === id);
+      if (target) {
+        const offset = target.getBoundingClientRect().top - node.getBoundingClientRect().top;
+        node.scrollTo(0, node.scrollTop + offset);
+      } else {
+        node.scrollTo(0, 0);
+      }
+    });
+    return () => cancelAnimationFrame(scroll);
   }, [shown.path, shown.fragment, metadata.kind, visitKey]);
   const publishDocumentMeta = useCallback((meta: PreviewMeta | null) => {
     onMetaChange?.(meta ? {...meta, location: {path: shown.path, docQuery: shown.query, docFragment: shown.fragment, siteEntryPath: shown.siteEntryPath}} : null);
@@ -598,8 +639,20 @@ function PreviewDocument({
         onScroll={rememberScroll}
         onMetaChange={publishDocumentMeta}
         onRuntimeArtifact={onRuntimeArtifact}
+        allowCapture={allowCapture}
         onRuntimeReady={onRuntimeReady}
-        onOpenHtml={(next, query, fragment) => void openFile(next, query, fragment)}
+        onOpenHtml={(next, query, fragment, newWindow) => {
+          if (!newWindow) {
+            setNewWindowLink(undefined);
+            void openFile(next, query, fragment);
+            return;
+          }
+          const url = new URL(assetPreviewUrl(deviceHandle, workspaceHandle, next, undefined, undefined, {
+            docQuery: query, docFragment: fragment, siteEntryPath: shown.siteEntryPath,
+          }), window.location.href);
+          if (shareAccess) url.hash = window.location.hash;
+          setNewWindowLink(url.href);
+        }}
         onServiceChange={onServiceChange}
       />
     </>
@@ -608,7 +661,8 @@ function PreviewDocument({
       二进制资源（{metadata.mediaType}，{metadata.sourceBytes} bytes）。请从入口 HTML 打开以运行游戏或站点。
     </p>
   ) : (
-    <BlobDocument bytes={bytes} metadata={metadata} client={client} workspaceHandle={workspaceHandle} path={shown.path} />
+    <BlobDocument bytes={bytes} metadata={metadata} client={client} workspaceHandle={workspaceHandle} path={shown.path}
+      allowCapture={allowCapture} onRuntimeArtifact={onRuntimeArtifact} />
   );
   return (
     <PreviewReviewChrome
@@ -621,11 +675,14 @@ function PreviewDocument({
       kind={shown.result.metadata.kind}
       sourceText={text}
     >
-      {history.length > 0 ? <nav aria-label="预览浏览记录" className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-1 text-xs"><button disabled={historyIndex <= 0} onClick={() => navigateHistory(historyIndex - 1)}>后退</button><button disabled={historyIndex >= history.length - 1} onClick={() => navigateHistory(historyIndex + 1)}>前进</button><span className="truncate">{shown.path}{shown.query}{shown.fragment}</span></nav> : null}
+      <PreviewNavigation back={historyIndex > 0 ? () => navigateHistory(historyIndex - 1) : undefined}
+        forward={historyIndex >= 0 && historyIndex < history.length - 1 ? () => navigateHistory(historyIndex + 1) : undefined} />
+      {newWindowLink ? <div className="flex items-center gap-2 border-b border-line px-3 py-1 text-xs">
+        <a href={newWindowLink} target="_blank" rel="noopener noreferrer" className="text-accent underline">在新窗口打开目标页</a>
+        <button type="button" className="rounded px-2 py-1 hover:bg-raised" onClick={() => setNewWindowLink(undefined)}>取消</button>
+      </div> : null}
       {linkProblem ? <p role="alert" className="px-3 py-1 text-xs text-danger">{linkProblem}</p> : null}
-      {shown.query ? <p role="status" className="px-3 py-1 text-xs text-muted">页面参数：{shown.query}（srcdoc 的原生 location.search 不可改写；页面可读取 genehubPreviewLocation.search）</p> : null}
       {body}
-      {shown.result.metadata.kind === "html" ? null : <ProductFeedbackOverflow />}
     </PreviewReviewChrome>
   );
 }
@@ -636,12 +693,16 @@ function BlobDocument({
   client,
   workspaceHandle,
   path,
+  allowCapture,
+  onRuntimeArtifact,
 }: {
   bytes: Uint8Array;
   metadata: AssetPreviewMetadata;
   client: Client;
   workspaceHandle: string;
   path: string;
+  allowCapture: boolean;
+  onRuntimeArtifact?: RuntimeArtifactSubmit;
 }) {
   const [original, setOriginal] = useState<AssetPreviewResult | null>(null);
   const [originalLoading, setOriginalLoading] = useState(false);
@@ -705,11 +766,8 @@ function BlobDocument({
         </div>
       </div>
     </div>
-  ) : (
-    <div className="flex min-h-0 flex-1 items-center justify-center bg-black p-4">
-      <video src={url} controls className="max-h-full max-w-full" />
-    </div>
-  );
+  ) : <PreviewVideo key={url} url={url} path={path} version={metadata.version}
+    allowCapture={allowCapture} onSubmit={onRuntimeArtifact} />;
 }
 
 function serviceMark(client: ServicePreviewClient): ServiceMark {
@@ -729,7 +787,6 @@ export function ServiceHtmlDocument(props: React.ComponentProps<typeof HtmlDocum
   const bindingKey = JSON.stringify([props.workspaceHandle,props.entryPath,props.metadata.version,generation]);
   const currentCandidate = candidateBinding.current?.client === props.client && candidateBinding.current?.key === bindingKey ? candidate : null;
   const accessEnabled = !!currentCandidate && !stopped;
-  const [allowTurn,setAllowTurn]=useState(true);
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retries = useRef(0);
   const hadRegistration = useRef(false);
@@ -741,6 +798,7 @@ export function ServiceHtmlDocument(props: React.ComponentProps<typeof HtmlDocum
   }, []);
   useEffect(() => () => { if (retryTimer.current) clearTimeout(retryTimer.current); retryTimer.current = null; }, [props.client, props.entryPath, stopped]);
   const [allowControl,setAllowControl]=useState(false);
+  const [mediaPath, setMediaPath] = useState("");
   const [controlState,setControlState]=useState("released");
   const htmlMedia = currentCandidate ? htmlServiceMedia(currentCandidate.descriptor) : null;
   const releaseControl = useCallback(() => { setAllowControl(false); setControlState(state => state === "granted" || state === "waiting-for-yield" ? "release-pending" : state); }, []);
@@ -756,6 +814,7 @@ export function ServiceHtmlDocument(props: React.ComponentProps<typeof HtmlDocum
     return () => window.clearTimeout(timer);
   }, [controlState]);
   useEffect(() => { if (!accessEnabled) releaseControl(); }, [accessEnabled, releaseControl]);
+  useEffect(() => setMediaPath(""), [currentCandidate, accessEnabled]);
   useEffect(() => {
     if (!allowControl) return;
     const lostFocus = () => { if (document.visibilityState === "hidden" || !document.hasFocus()) releaseControl(); };
@@ -775,8 +834,9 @@ export function ServiceHtmlDocument(props: React.ComponentProps<typeof HtmlDocum
   const onRecheck = useCallback(() => { retries.current = 0; setStopped(false); setGeneration(n => n + 1); }, []);
   const { onServiceChange } = props;
   useEffect(() => {
-    onServiceChange?.(mark ? previewServiceInfo(mark, accessEnabled, onToggle, onRecheck) : null);
-  }, [accessEnabled, mark, onRecheck, onServiceChange, onToggle]);
+    const currentMark = mark?.state === "reachable" && !currentCandidate ? null : mark;
+    onServiceChange?.(currentMark ? previewServiceInfo(currentMark, accessEnabled, onToggle, onRecheck) : null);
+  }, [accessEnabled, currentCandidate, mark, onRecheck, onServiceChange, onToggle]);
   useEffect(() => () => onServiceChange?.(null), [onServiceChange]);
   useEffect(() => props.client.onStateChange(state => {
     if (state === "ready") { retries.current = 0; setGeneration(n => n + 1); }
@@ -790,14 +850,17 @@ export function ServiceHtmlDocument(props: React.ComponentProps<typeof HtmlDocum
     void ServicePreviewClient.discover(props.client,isAbsoluteFilePath(props.entryPath) ? "" : props.workspaceHandle,props.entryPath).then(value=>{loaded=value;if(cancelled || props.client.connectionState!=="ready")value?.close();else { candidateBinding.current={client:props.client,key:bindingKey}; setCandidate(value); setMark(value ? serviceMark(value) : { state: "absent" }); if (value) hadRegistration.current = true; else if (hadRegistration.current) reconnect(); }}).catch(error=>{if(!cancelled) { const failure=classifyServiceFailure(error); setMark(failure); if (failure.state !== "unauthorized") reconnect(); }});
     return()=>{cancelled=true;loaded?.close();};
   },[props.client,props.workspaceHandle,props.entryPath,props.metadata.version,generation,supported,reconnect,bindingKey]);
-  return <>{htmlMedia ? <PreviewToolbarPortal>
+  return <>
+  {mediaPath && accessEnabled ? <PreviewToolbarPortal slot="information">
+    <div className="mt-4 border-t border-line pt-3">媒体连接 · {mediaPath}</div>
+  </PreviewToolbarPortal> : null}
+  {htmlMedia ? <PreviewToolbarPortal>
     <span className="truncate" title={candidate?.descriptor.name}>{htmlMedia.protocol === "pixel-streaming/1" ? "引擎串流" : `桌面共享 · ${controlState === "granted" ? "正在控制" : controlState === "waiting-for-yield" ? "等待交还" : controlState === "release-pending" ? "等待源端释放" : controlState === "release-unconfirmed" ? "释放未确认，请检查源端" : "仅观看"}`}</span>
-    <label className="ml-2 flex items-center gap-1"><input type="checkbox" checked={!allowTurn} onChange={event => { setAllowTurn(!event.target.checked); retries.current = 0; setGeneration(n => n + 1); }}/>仅直连</label>
     {htmlMedia.protocol === "pixel-streaming/1" ? null : <button type="button" disabled={!accessEnabled} className="ml-2 rounded border border-line px-2 py-1 disabled:opacity-40" onClick={() => allowControl ? releaseControl() : setAllowControl(true)}>{allowControl ? "交还控制" : "允许本页接管"}</button>}
     <button type="button" disabled={!accessEnabled} className="rounded border border-line px-2 py-1 disabled:opacity-40" onClick={() => setStopped(true)}>停止观看</button>
     <button type="button" className="rounded border border-line px-2 py-1" onClick={onRecheck}>重新连接</button>
   </PreviewToolbarPortal> : accessEnabled&&currentCandidate?<ServiceMediaPanel service={currentCandidate}/>:null}
-  <HtmlDocument {...props} service={accessEnabled?currentCandidate:null} servicePolicy={{allowTurn,allowControl:allowControl&&accessEnabled,onControlState,onUnavailable:reconnect}}/></>;
+  <HtmlDocument {...props} service={accessEnabled?currentCandidate:null} servicePolicy={{allowControl:allowControl&&accessEnabled,onControlState,onMediaPath:setMediaPath,onUnavailable:reconnect}}/></>;
 }
 
 /** Exported for tests. */
@@ -817,6 +880,7 @@ export function HtmlDocument({
   onRuntimeArtifact,
   onRuntimeReady,
   onOpenHtml,
+  allowCapture,
   service = null,
   servicePolicy,
 }: {
@@ -838,7 +902,8 @@ export function HtmlDocument({
   onRuntimeArtifact?: RuntimeArtifactSubmit;
   onRuntimeReady?: () => void;
   /** Opens another HTML file from this site without leaving the sandbox. */
-  onOpenHtml?: (path: string, query?: string, fragment?: string) => void;
+  allowCapture?: boolean;
+  onOpenHtml?: (path: string, query?: string, fragment?: string, newWindow?: boolean) => void;
 }) {
   const [srcDoc, setSrcDoc] = useState<string | null>(null);
   const [frameReady, setFrameReady] = useState(false);
@@ -974,11 +1039,10 @@ export function HtmlDocument({
         detail?: unknown;
       };
       if (data.source === PREVIEW_RUNTIME_SOURCE && data.kind === "open-path") {
-        const url = data.detail && typeof data.detail === "object"
-          ? String((data.detail as { url?: unknown }).url ?? "")
-          : "";
+        const detail = data.detail as { url?: unknown; newWindow?: unknown } | undefined;
+        const url = typeof detail?.url === "string" && detail.url.length <= 4096 ? detail.url : "";
         const next = url ? resolveSiteReference(entryPath, url, siteEntryPath) : null;
-        if (next) onOpenHtmlRef.current?.(next.path, url.startsWith("#") ? docQuery : next.query, next.fragment);
+        if (next) onOpenHtmlRef.current?.(next.path, url.startsWith("#") ? docQuery : next.query, next.fragment, detail?.newWindow === true);
         return;
       }
       if (data.source === PREVIEW_RUNTIME_SOURCE && data.kind === "dom-snapshot") {
@@ -1074,7 +1138,7 @@ export function HtmlDocument({
           -1_000,
         );
         eventsRef.current = next;
-        setEventCount(next.length);
+        setEventCount(count => count + 1);
         emitPreviewDiagnostic(data.kind, {
           surface: "html-preview-iframe",
           ...detail,
@@ -1199,7 +1263,7 @@ export function HtmlDocument({
     <div className="flex min-h-0 flex-1 flex-col">
       {srcDoc ? (
         <>
-          <PreviewRuntimeControls
+          <PreviewRuntimeControls allowCapture={allowCapture}
             frameRef={frameRef}
             ready={frameReady && collectorReady}
             entryPath={entryPath}
@@ -1252,50 +1316,18 @@ function basenamePath(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
-function EmbeddedInfoDialog({
-  path,
-  absolutePath,
-  title,
-  lines,
-  transfer,
-  storage,
-  service,
-  onClose,
-}: {
+function PreviewInformation({ path, query, fragment, absolutePath, title, lines, transfer, storage, service }: {
   path: string;
+  query?: string;
+  fragment?: string;
   absolutePath?: string;
   title: string;
   lines: string[];
   transfer?: PreviewMeta["transfer"];
   storage?: PreviewMeta["storage"];
   service?: PreviewServiceInfo | null;
-  onClose(): void;
 }) {
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
-      role="presentation"
-      onClick={onClose}
-    >
-      <section
-        role="dialog"
-        aria-modal="true"
-        aria-label="预览信息"
-        className="flex max-h-[min(80vh,36rem)] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-line bg-surface text-fg shadow-2xl"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header className="flex items-center gap-2 border-b border-line px-4 py-3">
-          <h2 className="min-w-0 flex-1 truncate text-sm font-medium">预览信息</h2>
-          <button
-            type="button"
-            aria-label="关闭信息"
-            className="rounded px-2 text-lg leading-none text-muted hover:bg-raised"
-            onClick={onClose}
-          >
-            ×
-          </button>
-        </header>
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3 text-sm">
+  return <>
           <dl className="space-y-2 text-xs">
             <div>
               <dt className="text-faint">标题</dt>
@@ -1303,7 +1335,7 @@ function EmbeddedInfoDialog({
             </div>
             <div>
               <dt className="text-faint">路径</dt>
-              <dd className="break-all font-mono text-fg">{path}</dd>
+              <dd className="break-all font-mono text-fg">{path}{query}{fragment}</dd>
             </div>
             {absolutePath ? <div><dt className="text-faint">绝对路径</dt><dd className="break-all font-mono text-fg">{absolutePath}</dd></div> : null}
           </dl>
@@ -1331,16 +1363,10 @@ function EmbeddedInfoDialog({
               </button>
             </div>
           ) : null}
-        </div>
-      </section>
-    </div>
-  );
+  </>;
 }
 
-const TRANSFER_TRANSPORT_LABELS: Record<
-  AssetPreviewTransferStats["transport"],
-  string
-> = {
+const TRANSFER_TRANSPORT_LABELS: Record<AssetPreviewTransferStats["transport"], string> = {
   websocket: "WebSocket 直连",
   fabric: "Fabric Relay",
   rtc: "WebRTC 直连",
@@ -1433,20 +1459,6 @@ function formatTransferDuration(milliseconds: number): string {
   const duration = Math.max(0, milliseconds);
   if (duration < 1_000) return `${Math.round(duration)} ms`;
   return `${(duration / 1_000).toFixed(duration < 10_000 ? 2 : 1)} s`;
-}
-
-function PageInfoIcon() {
-  return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <circle cx="8" cy="8" r="6.25" stroke="currentColor" strokeWidth="1.25" />
-      <path
-        d="M8 7v4.5M8 5.25h.01"
-        stroke="currentColor"
-        strokeWidth="1.25"
-        strokeLinecap="round"
-      />
-    </svg>
-  );
 }
 
 export function isolatedHtml(
@@ -1570,407 +1582,7 @@ function previewRequestId(): string {
 }
 
 const PREVIEW_DIAG_BRIDGE = `(function(){
-  var mutationCount = 0;
-  var scrollTimer = 0;
-  function send(kind, detail){
-    try {
-      parent.postMessage({ source: ${JSON.stringify(PREVIEW_DIAG_SOURCE)}, kind: kind, detail: detail || {} }, "*");
-    } catch (e) {}
-  }
-  function sendRuntime(kind, requestId, detail){
-    try {
-      parent.postMessage({ source: ${JSON.stringify(PREVIEW_RUNTIME_SOURCE)}, kind: kind, requestId: requestId, detail: detail || {} }, "*");
-    } catch (e) {}
-  }
-  function text(value, limit){
-    var rendered;
-    if (typeof value === "string") rendered = value;
-    else if (value instanceof Error) rendered = value.name + ": " + value.message;
-    else { try { rendered = JSON.stringify(value); } catch (e) { rendered = String(value); } }
-    return String(rendered == null ? "" : rendered).slice(0, limit || 500);
-  }
-  function safeUrl(value){
-    var raw = String(value || "");
-    try {
-      var parsed = new URL(raw, document.baseURI);
-      return (parsed.origin === "null" ? "" : parsed.origin) + parsed.pathname;
-    } catch (e) {
-      return raw.split(/[?#]/)[0].slice(0, 500);
-    }
-  }
-  function targetLabel(target){
-    if (!target || !target.tagName) return "unknown";
-    var label = String(target.tagName).toLowerCase();
-    if (target.id) label += "#" + String(target.id).slice(0, 80);
-    if (target.getAttribute && target.getAttribute("role")) label += "[role=" + String(target.getAttribute("role")).slice(0, 80) + "]";
-    if (target.getAttribute && target.getAttribute("name")) label += "[name=" + String(target.getAttribute("name")).slice(0, 80) + "]";
-    return label.slice(0, 240);
-  }
-  function captureDom(){
-    var root = document.documentElement;
-    var clone = root.cloneNode(true);
-    Array.prototype.forEach.call(clone.querySelectorAll("[data-genehub-render-sandbox]"), function(node){ node.remove(); });
-    Array.prototype.forEach.call(clone.querySelectorAll("script,style"), function(node){
-      node.textContent = "[omitted from runtime DOM snapshot]";
-    });
-    var originals = root.querySelectorAll("input,textarea,select,option,details,dialog");
-    var copies = clone.querySelectorAll("input,textarea,select,option,details,dialog");
-    Array.prototype.forEach.call(originals, function(node, index){
-      var copy = copies[index];
-      if (!copy) return;
-      var tag = String(node.tagName || "").toLowerCase();
-      if (tag === "input") {
-        var type = String(node.type || "text").toLowerCase();
-        copy.setAttribute("data-runtime-value", type === "password" ? "[redacted]" : String(node.value || "").slice(0, 500));
-        copy.setAttribute("data-runtime-checked", node.checked ? "true" : "false");
-      } else if (tag === "textarea") {
-        copy.textContent = String(node.value || "").slice(0, 2_000);
-      } else if (tag === "select") {
-        copy.setAttribute("data-runtime-selected-index", String(node.selectedIndex));
-      } else if (tag === "option") {
-        if (node.selected) copy.setAttribute("selected", ""); else copy.removeAttribute("selected");
-      } else if (tag === "details" || tag === "dialog") {
-        copy.setAttribute("data-runtime-open", node.open ? "true" : "false");
-      }
-    });
-    Array.prototype.forEach.call(clone.querySelectorAll("*"), function(node){
-      Array.prototype.forEach.call(Array.prototype.slice.call(node.attributes || []), function(attribute){
-        var name = String(attribute.name || "");
-        var value = String(attribute.value || "");
-        if (/password|authorization|access[-_]?token|secret/i.test(name)) {
-          node.setAttribute(name, "[redacted]");
-        } else if (value.indexOf("data:") === 0 && value.length > 240) {
-          node.setAttribute(name, value.slice(0, 80) + "…[data omitted]");
-        } else if (value.length > 2_000) {
-          node.setAttribute(name, value.slice(0, 2_000) + "…[truncated]");
-        }
-      });
-    });
-    var html = "<!doctype html>\\n" + clone.outerHTML;
-    var limit = 300000;
-    return {
-      capturedAt: Date.now(),
-      html: html.slice(0, limit),
-      truncated: html.length > limit,
-      title: String(document.title || "").slice(0, 500),
-      location: safeUrl(location.href),
-      viewportWidth: window.innerWidth || 0,
-      viewportHeight: window.innerHeight || 0,
-      scrollX: Math.round(window.scrollX || 0),
-      scrollY: Math.round(window.scrollY || 0),
-      activeElement: targetLabel(document.activeElement),
-      mutationCount: mutationCount
-    };
-  }
-  function captureRenderedFrame(requestId){
-    var api = window.modernScreenshot;
-    if (!api || typeof api.createContext !== "function" || typeof api.domToBlob !== "function") {
-      sendRuntime("render-snapshot", requestId, { error: "Preview 画面采样器未就绪" });
-      return;
-    }
-    var root = document.documentElement;
-    var viewportWidth = Math.max(1, Math.round(window.innerWidth || root.clientWidth || 1));
-    var viewportHeight = Math.max(1, Math.round(window.innerHeight || root.clientHeight || 1));
-    var edgeScale = 1600 / Math.max(viewportWidth, viewportHeight);
-    var scale = Math.max(0.25, Math.min(window.devicePixelRatio || 1, edgeScale));
-    var background = "#ffffff";
-    try {
-      var bodyBackground = document.body ? getComputedStyle(document.body).backgroundColor : "";
-      var rootBackground = getComputedStyle(root).backgroundColor;
-      background = bodyBackground && bodyBackground !== "rgba(0, 0, 0, 0)" && bodyBackground !== "transparent"
-        ? bodyBackground
-        : rootBackground && rootBackground !== "rgba(0, 0, 0, 0)" && rootBackground !== "transparent"
-          ? rootBackground
-          : background;
-    } catch (e) {}
-    // Descendant iframes inherit this Preview's opaque sandbox origin, so the
-    // renderer cannot read its usual style-probe iframe. A hidden shadow root
-    // supplies uncontaminated UA default styles without weakening the Preview.
-    var sandboxHost = document.createElement("div");
-    sandboxHost.setAttribute("data-genehub-render-sandbox", "");
-    sandboxHost.style.setProperty("position", "fixed", "important");
-    sandboxHost.style.setProperty("left", "-10000px", "important");
-    sandboxHost.style.setProperty("top", "-10000px", "important");
-    sandboxHost.style.setProperty("width", "1px", "important");
-    sandboxHost.style.setProperty("height", "1px", "important");
-    sandboxHost.style.setProperty("overflow", "hidden", "important");
-    sandboxHost.style.setProperty("visibility", "hidden", "important");
-    var sandboxRoot = sandboxHost.attachShadow ? sandboxHost.attachShadow({ mode: "closed" }) : sandboxHost;
-    document.documentElement.appendChild(sandboxHost);
-    var sandboxDocument = {
-      createElement: document.createElement.bind(document),
-      createElementNS: document.createElementNS.bind(document),
-      body: {
-        appendChild: function(node){ return sandboxRoot.appendChild(node); },
-        removeChild: function(node){ return sandboxRoot.removeChild(node); }
-      }
-    };
-    var sandboxFrame = {
-      contentWindow: {
-        document: sandboxDocument,
-        getComputedStyle: window.getComputedStyle.bind(window)
-      },
-      remove: function(){ sandboxHost.remove(); }
-    };
-    Promise.resolve(api.createContext(root, {
-      width: viewportWidth,
-      height: viewportHeight,
-      scale: scale,
-      type: "image/webp",
-      quality: 0.78,
-      backgroundColor: background,
-      maximumCanvasSize: 1600,
-      timeout: 10000,
-      features: { restoreScrollPosition: true },
-      filter: function(node){
-        return !(node && node.nodeType === 1 && node.hasAttribute && node.hasAttribute("data-genehub-render-sandbox"));
-      },
-      autoDestruct: true
-    })).then(function(context){
-      context.sandbox = sandboxFrame;
-      return api.domToBlob(context);
-    }).then(function(blob){
-      if (!blob || !blob.size) throw new Error("Preview 画面为空");
-      sendRuntime("render-snapshot", requestId, {
-        blob: blob,
-        width: Math.max(1, Math.floor(viewportWidth * scale)),
-        height: Math.max(1, Math.floor(viewportHeight * scale)),
-        capturedAt: Date.now(),
-        mode: "dom-render"
-      });
-    }).catch(function(error){
-      sendRuntime("render-snapshot", requestId, { error: text(error, 500) || "无法生成 Preview 画面" });
-    }).finally(function(){
-      sandboxHost.remove();
-    });
-  }
-  function previewSelector(element) {
-    if (element.id && /^[A-Za-z][\\w-]*$/.test(element.id)) return element.tagName.toLowerCase() + "#" + element.id;
-    var testid = element.getAttribute && element.getAttribute("data-testid");
-    if (testid && testid.length < 80 && testid.indexOf("\\"") < 0) return element.tagName.toLowerCase() + "[data-testid=\\"" + testid + "\\"]";
-    var parts = [];
-    var current = element;
-    var depth = 0;
-    while (current && current.nodeType === 1 && current !== document.body && depth < 6) {
-      var tag = current.tagName.toLowerCase();
-      var parentNode = current.parentElement;
-      if (parentNode) {
-        var same = 0;
-        var index = 1;
-        for (var i = 0; i < parentNode.children.length; i++) {
-          if (parentNode.children[i].tagName === current.tagName) {
-            same++;
-            if (parentNode.children[i] === current) index = same;
-          }
-        }
-        if (same > 1) tag += ":nth-of-type(" + index + ")";
-      }
-      parts.unshift(tag);
-      current = parentNode;
-      depth++;
-    }
-    return parts.join(" > ");
-  }
-  function scrollableAt(x, y) {
-    var node = document.elementFromPoint(x, y);
-    while (node && node !== document.documentElement) {
-      var taller = node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1;
-      if (taller) {
-        var style = window.getComputedStyle(node);
-        var scrollable = /auto|scroll|overlay/.test(style.overflowY) || /auto|scroll|overlay/.test(style.overflowX);
-        if (scrollable) return node;
-      }
-      node = node.parentElement;
-    }
-    return document.scrollingElement || document.documentElement;
-  }
-  var locatedItems = [];
-  var annotationActive = false;
-  var selectedElement = null;
-  var annotationPointer = null;
-  var annotationMoved = false;
-  var markFrame = 0;
-  function elementHit(target) {
-    var excerpt = String(target.innerText || target.getAttribute("alt") || "").replace(/\\s+/g, " ").trim().slice(0, 256);
-    var box = target.getBoundingClientRect();
-    return {
-      selector: previewSelector(target).slice(0, 512), tag: target.tagName.toLowerCase().slice(0, 32),
-      excerpt: excerpt, domFingerprint: (target.tagName.toLowerCase() + ":" + excerpt.slice(0, 80)).slice(0, 128),
-      x: box.left, y: box.top, width: box.width, height: box.height
-    };
-  }
-  function scheduleMarks() {
-    if (markFrame || (!locatedItems.length && !selectedElement)) return;
-    markFrame = requestAnimationFrame(function(){ markFrame = 0; locateMarks("locate"); });
-  }
-  function locateMarks(requestId) {
-    var marks = [];
-    for (var i = 0; i < locatedItems.length && i < 32; i++) {
-      var item = locatedItems[i] || {};
-      var node = null;
-      try { node = document.querySelector(String(item.selector || "")); } catch (e) { node = null; }
-      if (!node || !node.getBoundingClientRect) {
-        marks.push({ id: String(item.id || ""), missing: true });
-        continue;
-      }
-      var box = node.getBoundingClientRect();
-      marks.push({ id: String(item.id || ""), x: box.left, y: box.top, width: box.width, height: box.height });
-    }
-    sendRuntime("locate", requestId || "locate", {
-      marks: marks, selection: selectedElement && selectedElement.isConnected ? elementHit(selectedElement) : null
-    });
-  }
-  // Let WebKit handle pan, momentum and nested scrolling inside the iframe.
-  // Capture taps only; no transparent parent layer or synthetic scroll deltas.
-  document.addEventListener("pointerdown", function(event){
-    if (!annotationActive) return;
-    annotationPointer = { id: event.pointerId, x: event.clientX, y: event.clientY };
-    annotationMoved = false;
-  }, true);
-  document.addEventListener("pointermove", function(event){
-    if (!annotationPointer || event.pointerId !== annotationPointer.id) return;
-    if (Math.hypot(event.clientX - annotationPointer.x, event.clientY - annotationPointer.y) > 8) annotationMoved = true;
-  }, true);
-  document.addEventListener("pointercancel", function(){ annotationMoved = true; annotationPointer = null; }, true);
-  document.addEventListener("click", function(event) {
-    if (annotationActive) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      if (annotationMoved && event.detail !== 0) return;
-      var picked = event.target;
-      if (picked && picked.nodeType !== 1) picked = picked.parentElement;
-      if (!picked || picked === document.documentElement || picked === document.body) return;
-      selectedElement = picked;
-      sendRuntime("hit-test", "annotation-pick", elementHit(picked));
-      return;
-    }
-    var node = event.target;
-    if (node && node.nodeType !== 1) node = node.parentElement;
-    while (node && node !== document.body && String(node.tagName || "").toUpperCase() !== "A") node = node.parentElement;
-    if (!node || String(node.tagName || "").toUpperCase() !== "A") return;
-    var href = node.getAttribute("href") || "";
-    if (!href || /^(javascript:|mailto:|tel:)/i.test(href)) return;
-    var parsed;
-    try { parsed = new URL(href, document.baseURI); } catch (e) { return; }
-    if (parsed.protocol !== "https:" || parsed.hostname !== "preview.invalid") return;
-    event.preventDefault();
-    event.stopPropagation();
-    var path = parsed.pathname.replace(/^\\/+/, "");
-    if (href.charAt(0) === "#" || !path) {
-      sendRuntime("open-path", "open-path", {url: href});
-      if (parsed.hash) {
-        var target = document.getElementById(decodeURIComponent(parsed.hash.slice(1)));
-        if (target && target.scrollIntoView) target.scrollIntoView();
-      }
-      return;
-    }
-    sendRuntime("open-path", "open-path", { url: href });
-  }, true);
-  window.addEventListener("message", function(event){
-    if (event.source !== parent) return;
-    var data = event.data;
-    if (!data || data.source !== ${JSON.stringify(PREVIEW_RUNTIME_COMMAND_SOURCE)}) return;
-    var requestId = String(data.requestId || "");
-    if (data.command === "snapshot-render") {
-      captureRenderedFrame(requestId);
-      return;
-    }
-    if (data.command === "annotation-mode") {
-      annotationActive = data.active === true;
-      selectedElement = null;
-      if (annotationActive && typeof data.selection === "string") {
-        try { selectedElement = document.querySelector(data.selection); } catch (e) {}
-      }
-      annotationPointer = null;
-      annotationMoved = false;
-      locateMarks("locate");
-      return;
-    }
-    if (data.command === "scroll-by") {
-      var scroller = scrollableAt(Number(data.x) || 0, Number(data.y) || 0);
-      if (scroller && scroller.scrollBy) scroller.scrollBy(Number(data.dx) || 0, Number(data.dy) || 0);
-      return;
-    }
-    if (data.command === "locate") {
-      locatedItems = Array.isArray(data.items) ? data.items.slice(0, 32) : [];
-      locateMarks(requestId);
-      return;
-    }
-    if (data.command === "hit-test") {
-      var target = document.elementFromPoint(Number(data.x), Number(data.y));
-      if (!target || target === document.documentElement || target === document.body) {
-        sendRuntime("hit-test", requestId, { error: "empty" });
-        return;
-      }
-      var excerpt = String(target.innerText || target.getAttribute("alt") || "").replace(/\s+/g, " ").trim().slice(0, 256);
-      var fingerprint = target.tagName.toLowerCase() + ":" + excerpt.slice(0, 80);
-      var hitBox = target.getBoundingClientRect();
-      sendRuntime("hit-test", requestId, {
-        selector: previewSelector(target).slice(0, 512),
-        tag: target.tagName.toLowerCase().slice(0, 32),
-        excerpt: excerpt,
-        domFingerprint: fingerprint.slice(0, 128),
-        x: hitBox.left,
-        y: hitBox.top,
-        width: hitBox.width,
-        height: hitBox.height
-      });
-      return;
-    }
-    if (data.command !== "snapshot-dom") return;
-    try {
-      sendRuntime("dom-snapshot", requestId, captureDom());
-    } catch (error) {
-      sendRuntime("dom-snapshot", requestId, {
-        capturedAt: Date.now(), html: "<!-- DOM snapshot failed: " + text(error, 500) + " -->", truncated: false,
-        title: String(document.title || ""), location: safeUrl(location.href), viewportWidth: window.innerWidth || 0,
-        viewportHeight: window.innerHeight || 0, scrollX: 0, scrollY: 0, activeElement: "unknown", mutationCount: mutationCount
-      });
-    }
-  });
-  window.addEventListener("error", function(e){
-    var t = e.target;
-    if (t && t !== window && t.tagName) {
-      var failedUrl = String(t.currentSrc || t.src || t.href || "");
-      // Placeholder failures are expected: the lazy media resolver swaps them
-      // for blob URLs and reports its own errors.
-      if (isPlaceholderUrl(failedUrl)) return;
-      send("resource", {
-        tag: String(t.tagName).toLowerCase(),
-        src: safeUrl(failedUrl),
-        message: "resource load failed"
-      });
-      return;
-    }
-    send("error", {
-      message: text(e.message || "error", 500),
-      source: safeUrl(e.filename || ""),
-      line: e.lineno || 0,
-      column: e.colno || 0
-    });
-  }, true);
-  window.addEventListener("unhandledrejection", function(e){
-    send("error", { message: text(e.reason, 500) });
-  });
-  window.addEventListener("securitypolicyviolation", function(e){
-    send("csp", {
-      violatedDirective: text(e.violatedDirective, 200),
-      effectiveDirective: text(e.effectiveDirective, 200),
-      blockedURI: safeUrl(e.blockedURI),
-      disposition: text(e.disposition, 80),
-      sampleLength: String(e.sample || "").length
-    });
-  });
-  ["debug", "log", "info", "warn", "error"].forEach(function(level){
-    var original = console[level] && console[level].bind(console);
-    if (!original) return;
-    console[level] = function(){
-      var rendered = Array.prototype.slice.call(arguments).map(function(arg){ return text(arg, 500); }).join(" ").slice(0, 1000);
-      send("console", { level: level, text: rendered });
-      return original.apply(console, arguments);
-    };
-  });
-  function shouldInterceptAsset(url){
+${previewReviewBridge}  function shouldInterceptAsset(url){
     try {
       return new URL(String(url || ""), document.baseURI).hostname === "preview.invalid";
     } catch (e) {
@@ -2262,7 +1874,7 @@ function emitPreviewDiagnostic(
   );
 }
 
-async function endpointForDevice(host: Host, machineId: string): Promise<Endpoint | null> {
+export async function endpointForDevice(host: Host, machineId: string): Promise<Endpoint | null> {
   if (!host.targets || !host.openTarget) return null;
   const target = (await host.targets()).find(
     (candidate) => (candidate.deviceHandle ?? candidate.id) === machineId,
@@ -2270,7 +1882,7 @@ async function endpointForDevice(host: Host, machineId: string): Promise<Endpoin
   return target ? host.openTarget(target.id) : null;
 }
 
-function connect(endpoint: Endpoint, host: Host, deviceHandle: string): Client {
+export function connectPreview(endpoint: Endpoint, host: Host, deviceHandle: string): Client {
   const client = new Client({
     ...dial(endpoint),
     credential: endpoint.credential,

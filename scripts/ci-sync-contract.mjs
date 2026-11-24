@@ -27,7 +27,8 @@ const removedRequests = [
 const retiredFeatures = new Set([
   "catalog.sync", "session.page", "session.active-page", "session.changes", "session.summary",
   "session.previewAnnotations", "workspace.terminate", "process.services", "access.status",
-  "provider.configuration", "preview.feedback",
+  "provider.configuration", "preview.feedback", "preview.feedback.list", "preview.feedback.visitor",
+  "preview.feedback.media-time", "preview.share.view-only",
 ]);
 
 function bodyOf(source, declaration) {

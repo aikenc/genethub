@@ -19,12 +19,18 @@ pub struct PreviewSourceInfo {
     pub display_path: String,
     pub absolute_path: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub feedback_writable: Option<bool>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "index.ts")]
 pub struct PreviewFeedbackRequest {
     pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub visitor_key: Option<String>,
     pub operation: PreviewFeedbackOperation,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -43,6 +49,30 @@ pub enum PreviewFeedbackOperation {
         ttl_seconds: u32,
         #[serde(default)]
         resources: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        view_only: Option<bool>,
+    },
+    ShareStatic {
+        path: String,
+        ttl_seconds: u32,
+        #[serde(default)]
+        resources: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        view_only: Option<bool>,
+    },
+    OpenStatic {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        service_run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        player_allow_turn: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        review: Option<bool>,
     },
     Revoke {
         share_id: String,
@@ -95,6 +125,9 @@ pub enum PreviewFeedbackOperation {
         annotation_ids: Vec<String>,
         bundle_paths: Vec<String>,
     },
+    List {
+        path: String,
+    },
     Read {
         id: String,
     },
@@ -108,6 +141,17 @@ pub struct PreviewShareLink {
     pub redeem_url: String,
     #[ts(type = "number")]
     pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct StaticPreviewGrant {
+    pub action: String,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub storage_scope: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -134,14 +178,26 @@ pub struct PreviewFeedbackRecord {
     pub trust: String,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct PreviewFeedbackSummary {
+    pub id: String,
+    pub description: String,
+    pub version: String,
+    #[ts(type = "number")]
+    pub submitted_at_ms: i64,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 #[ts(export, export_to = "index.ts")]
 pub enum PreviewFeedbackResponse {
     Source(PreviewSourceInfo),
     Share(PreviewShareLink),
+    StaticPreview(StaticPreviewGrant),
     Draft(Box<PreviewFeedbackDraft>),
     Upload(SessionArtifactUpload),
     Artifact(SessionArtifactBundle),
     Receipt(Box<PreviewFeedbackRecord>),
+    List(Vec<PreviewFeedbackSummary>),
     Ack,
 }

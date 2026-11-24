@@ -194,6 +194,117 @@ async fn load_entry(
     }
     Ok(Some(run))
 }
+pub(crate) async fn independent_binding(
+    state: &crate::state::Shared,
+    workspace: &str,
+    entry: &str,
+    expected_run: &str,
+    review: bool,
+    player_allow_turn: Option<bool>,
+) -> Result<Option<Value>> {
+    let run = load_entry(state, workspace, entry)
+        .await?
+        .context("这个入口没有已登记的服务")?;
+    if run.run_id != expected_run {
+        anyhow::bail!("登记服务已更换，请重新打开预览");
+    }
+    let mut routes: Vec<genehub_proto::ServicePreviewRoute> =
+        serde_json::from_value(run.routes.clone())?;
+    if !run.media.is_null() {
+        let media: genehub_proto::ServicePreviewMedia = serde_json::from_value(run.media.clone())?;
+        if media.client.is_some() {
+            let Some(allow_turn) = player_allow_turn.filter(|_| {
+                media.client.as_deref() == Some("html")
+                    && media.protocol.as_deref() == Some("pixel-streaming/1")
+            }) else {
+                anyhow::bail!("此播放器请通过原工作台预览打开");
+            };
+            if !matches!(run.data_policy.as_str(), "" | "auto") {
+                anyhow::bail!("此服务的传输策略不允许独立中转");
+            }
+            let config = media_ice(state, &run, allow_turn).await?;
+            // Direct-only viewers receive only STUN, including when the source
+            // has its own ICE configuration instead of Channel defaults.
+            let servers = if allow_turn {
+                config["iceServers"].clone()
+            } else {
+                json!(super::rtc::stun_urls(&config)
+                    .into_iter()
+                    .map(|url| json!({"urls":[url]}))
+                    .collect::<Vec<_>>())
+            };
+            return Ok(Some(json!({
+                "runId": run.run_id, "port": run.port, "secret": run.secret, "routes": routes,
+                "playerIce": {"iceServers": servers, "expiresAt": config["expiresAt"]},
+            })));
+        }
+        if !review {
+            anyhow::bail!("带有媒体权限的服务请使用独立评审打开");
+        }
+        if run.data_policy == "direct-only" {
+            // The Workbench media panel still uses ServicePreview's original
+            // transport policy. The page gets no native service binding.
+            return Ok(None);
+        }
+        // Keep every overlapping route in the trusted media panel. This also
+        // covers an application registering both broad and narrow routes, or
+        // treating aliases beneath an offer/stop path as the same operation.
+        let exclusive: Vec<_> = std::iter::once(media.offer_path.as_str())
+            .chain(media.stop_path.as_deref())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if exclusive.iter().any(|path| {
+            !path.starts_with("/api/")
+                || path.contains(['%', '\\', '?', '#', ';'])
+                || path.chars().any(char::is_control)
+                || path
+                    .split('/')
+                    .skip(1)
+                    .any(|part| ["", ".", ".."].contains(&part))
+        }) {
+            return Ok(None);
+        }
+        routes.retain(|route| {
+            let prefix = route.prefix.to_ascii_lowercase();
+            let route_root = prefix.trim_end_matches('/');
+            !exclusive.iter().any(|path| {
+                path == route_root
+                    || path.starts_with(&prefix)
+                    || route_root.starts_with(&format!("{path}/"))
+            })
+        });
+    }
+    if !matches!(run.data_policy.as_str(), "" | "auto") {
+        anyhow::bail!("此服务的传输策略不允许独立中转");
+    }
+    if routes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({"runId":run.run_id,"port":run.port,"secret":run.secret,"routes":routes}),
+    ))
+}
+
+async fn media_ice(state: &crate::state::Shared, run: &Run, allow_turn: bool) -> Result<Value> {
+    // A Channel may provide STUN without TURN. Automatic routing also works
+    // in that configuration and in self-hosted mode.
+    let mut value = super::rtc::ice_config(state).await;
+    if allow_turn && value["turnAvailable"].as_bool() == Some(true) {
+        if let Some(link) = state.link.get() {
+            if let Ok(Ok(config)) =
+                tokio::time::timeout(Duration::from_secs(5), link.rtc_config(Some(&run.run_id)))
+                    .await
+            {
+                return Ok(config);
+            }
+        }
+    }
+    if !run.ice_servers.is_empty() {
+        value = json!({"version":1,"iceServers":run.ice_servers});
+    }
+    Ok(value)
+}
+
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     let req: Request = serde_json::from_value(stream.head.metadata.clone())?;
     if req.operation != "describe" && req.operation != "connect" && req.operation != "ice" {
@@ -220,17 +331,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         }
         let mut socket = tokio::time::timeout(Duration::from_secs(5), connect(&run)).await??;
         socket.close(None).await?;
-        // A Channel may provide STUN without TURN. Automatic media routing
-        // must still work in that configuration and in self-hosted mode.
-        let mut value = super::rtc::ice_config(&services.state).await;
-        if req.allow_turn && value["turnAvailable"].as_bool() == Some(true) {
-            let link = services.state.link.get().context("Channel unavailable")?;
-            value =
-                tokio::time::timeout(Duration::from_secs(5), link.rtc_config(Some(&run.run_id)))
-                    .await??;
-        } else if !run.ice_servers.is_empty() {
-            value = json!({"version":1,"iceServers":run.ice_servers});
-        }
+        let value = media_ice(&services.state, &run, req.allow_turn).await?;
         let body = serde_json::to_vec(&value)?;
         stream
             .respond(&ExchangeResponseHead {

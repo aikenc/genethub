@@ -196,6 +196,13 @@ impl Link {
         }
     }
 
+    pub(crate) async fn preview_enrollment(&self) -> Result<Enrollment> {
+        match &*self.stage.lock().await {
+            Stage::Paired { enrollment, .. } => Ok(enrollment.clone()),
+            _ => anyhow::bail!("这台机器尚未连接 Hub，无法开启独立预览"),
+        }
+    }
+
     async fn start(
         self: &Arc<Self>,
         hub_url: &str,
@@ -294,6 +301,7 @@ impl Link {
                         catalog_sync: start_catalog_sync(&state, &enrollment),
                         enrollment,
                     };
+                    state.static_preview.enrollment_changed();
                 }
                 Err(error) => {
                     *stage = Stage::Failed {
@@ -332,6 +340,9 @@ impl Link {
     pub async fn unpair(&self) -> Result<()> {
         let previous = std::mem::replace(&mut *self.stage.lock().await, Stage::Unpaired);
         self.invalidate_status();
+        if let Ok(state) = self.state() {
+            state.static_preview.enrollment_changed();
+        }
         match previous {
             Stage::Paired {
                 enrollment,
