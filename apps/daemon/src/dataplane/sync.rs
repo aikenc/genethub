@@ -187,11 +187,9 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         ) => {
             let state = &services.state;
             let caller = services.principal();
-            let scope = request.scope.clone();
-            let query = request.query.clone();
             let session_source;
             let source = if let ViewMode::SessionWatch(view) = mode {
-                let Ok(session) = serde_json::from_value::<crate::router::views::SessionQuery>(query.clone().unwrap_or_default()) else {
+                let Ok(session) = serde_json::from_value::<crate::router::views::SessionQuery>(request.query.clone().unwrap_or_default()) else {
                     return send_error(stream, 400, ErrorCode::BadRequest, "invalid view query").await;
                 };
                 session_source = match state.sessions.observe_view(&session.session_id, view).await {
@@ -200,7 +198,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 };
                 &*session_source
             } else {
-                crate::router::views::registered_projection(state, &scope)
+                crate::router::views::registered_projection(state, &request.scope)
                     .expect("a registered watch supplies its projection")
             };
             let _observation = (mode == ViewMode::Processes).then(|| {
@@ -212,8 +210,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                     &state.processes, caller.is_full(), &state.paths.root.join("service-previews"),
                 )
             });
-            handle_projection(stream, services, source, request, || async {
-                crate::router::views::snapshot(state, &caller, &scope, query.clone())
+            handle_projection(stream, services, source, &request, || async {
+                crate::router::views::snapshot(state, &caller, &request.scope, request.query.clone())
                     .await
                     .map_err(|error| anyhow::anyhow!(error.message))
             }).await
@@ -326,7 +324,7 @@ async fn handle_workspace_view(
                 return send_error(stream, 400, ErrorCode::BadRequest, error.to_string()).await
             }
         };
-        return handle_projection(stream, services, &source.source, request, || async {
+        return handle_projection(stream, services, &source.source, &request, || async {
             match view.snapshot(state).await {
                 Ok(objects) => Ok(objects),
                 Err(error) => Ok(Objects::from([(
@@ -349,7 +347,7 @@ async fn handle_projection<Read, Reading>(
     stream: &mut ServerStream,
     services: &PeerServices,
     source: &Projection,
-    request: SyncRead,
+    request: &SyncRead,
     read: Read,
 ) -> Result<()>
 where
@@ -364,7 +362,7 @@ where
     if !may_publish(services) {
         return send_revoked(stream).await;
     }
-    let maximum = snapshot_limit(&request);
+    let maximum = snapshot_limit(request);
     if !publish(
         stream,
         services,

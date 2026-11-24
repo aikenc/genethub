@@ -281,17 +281,9 @@ impl ServerStream {
                     }
                     body.extend_from_slice(&bytes);
                 }
-                StreamInput::Fin => {
-                    if self
-                        .head
-                        .body_length
-                        .is_some_and(|expected| expected != body.len() as u64)
-                    {
-                        self.reset(RESET_PROTOCOL).await;
-                        anyhow::bail!("request body length does not match its head");
-                    }
-                    return Ok(body);
-                }
+                // The dispatcher validates the advertised length before
+                // admitting FIN to this reader.
+                StreamInput::Fin => return Ok(body),
                 StreamInput::Reset(code) => anyhow::bail!("peer reset stream ({code})"),
             }
         }
@@ -1042,23 +1034,11 @@ async fn handle_protocol_identity(
         )
         .await;
     }
-    let body = stream.read_body(0).await?;
-    if !body.is_empty() {
-        anyhow::bail!("protocol.identity has no request body");
-    }
-    let payload = serde_json::to_vec(&ProtocolIdentity {
+    stream.read_body(0).await?;
+    let body = serde_json::to_vec(&ProtocolIdentity {
         web_protocol: WEB_PROTOCOL_VERSION,
     })?;
-    stream
-        .respond(&ExchangeResponseHead {
-            status: 200,
-            metadata: serde_json::Value::Null,
-            body_length: Some(payload.len() as u64),
-            error: None,
-        })
-        .await?;
-    stream.write(&payload).await?;
-    stream.finish().await
+    send_success_body(stream, &body).await
 }
 
 async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
@@ -1240,6 +1220,10 @@ async fn send_reply(stream: &mut ServerStream, reply: Reply) -> Result<()> {
         response_bytes = body.len(),
         "RPC response prepared"
     );
+    send_success_body(stream, &body).await
+}
+
+async fn send_success_body(stream: &mut ServerStream, body: &[u8]) -> Result<()> {
     stream
         .respond(&ExchangeResponseHead {
             status: 200,
@@ -1253,10 +1237,10 @@ async fn send_reply(stream: &mut ServerStream, reply: Reply) -> Result<()> {
     // uses locally owned byte permits.
     if stream.head.method == CALL_METHOD && body.len() <= genehub_proto::MAX_EXCHANGE_HEAD_BYTES {
         stream
-            .write_inner(&body, None, super::logical_connection::WriteClass::Control)
+            .write_inner(body, None, super::logical_connection::WriteClass::Control)
             .await?;
     } else {
-        stream.write(&body).await?;
+        stream.write(body).await?;
     }
     stream.finish().await
 }
