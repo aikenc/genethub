@@ -3,12 +3,16 @@ import { PreviewToolbarPortal } from "./PreviewToolbar";
 import { formatPreviewMediaPath } from "./ServiceStatusMenu";
 import type { ServicePreviewClient } from "./serviceClient";
 
+export type MediaPlaybackIntent = { paused: boolean };
+
 /** Trusted UI owns both permission gestures and the native media objects. No
  * arbitrary application code is executed here and no track is sent to the iframe. */
 export function ServiceMediaPanel({
   service,
+  playback,
 }: {
   service: ServicePreviewClient;
+  playback?: MediaPlaybackIntent;
 }) {
   const [status, setStatus] = useState("尚未连接");
   const [active, setActive] = useState(false);
@@ -230,9 +234,15 @@ export function ServiceMediaPanel({
   }, [service, stop]);
   useEffect(() => {
     if (!service.descriptor.media) return;
-    void connect(false);
+    if (playback?.paused) setStatus("已停止");
+    else void connect(false);
     return stop;
-  }, [connect, service, stop]);
+  }, [connect, playback, service, stop]);
+
+  const resume = (withMic: boolean) => {
+    if (playback) playback.paused = false;
+    void connect(withMic);
+  };
 
   if (!service.descriptor.media) return null;
   return (
@@ -250,14 +260,14 @@ export function ServiceMediaPanel({
         <strong>{service.descriptor.name}</strong>
         {!active ? <button
           className="rounded border border-line px-2 py-1"
-          onClick={() => void connect(false)}
+          onClick={() => resume(false)}
         >
           重新连接音视频
         </button> : null}
         {service.descriptor.media.microphone === "webrtc" ? (
           <button
             className="rounded border border-line px-2 py-1"
-            onClick={() => void connect(true)}
+            onClick={() => resume(true)}
           >
             {mic ? "重新连接麦克风" : "启用麦克风并连接"}
           </button>
@@ -265,6 +275,7 @@ export function ServiceMediaPanel({
         <button
           className="rounded border border-line px-2 py-1"
           onClick={() => {
+            if (playback) playback.paused = true;
             stop();
             setStatus("已停止");
           }}

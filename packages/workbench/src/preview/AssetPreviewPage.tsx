@@ -9,7 +9,7 @@ import { PreviewFileFeedbackOpenContext, PreviewShareOpenContext } from "./Previ
 import type { PreviewFeedbackRecord, PreviewSourceInfo } from "@genehub/proto";
 import { ServicePreviewClient, classifyServiceFailure, htmlServiceMedia } from "./serviceClient";
 import { previewServiceInfo, PreviewServiceSection, type PreviewServiceInfo, type ServiceMark } from "./ServiceStatusMenu";
-import { ServiceMediaPanel } from "./ServiceMediaPanel";
+import { ServiceMediaPanel, type MediaPlaybackIntent } from "./ServiceMediaPanel";
 import { serviceBridgeScript, useServiceBridge, type ServiceBridgePolicy } from "./serviceBridge";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
@@ -121,6 +121,11 @@ export function AssetPreviewPage({
   onAddFeedbackToChat?: (receipt: PreviewFeedbackRecord) => void;
 }) {
   const [state, setState] = useState<ViewState>({ kind: "loading" });
+  // A source reconnect can recreate the service client and media panel.
+  const mediaPlayback = useMemo<MediaPlaybackIntent>(
+    () => ({ paused: false }),
+    [source.deviceHandle, source.workspaceHandle, source.path],
+  );
   const resources = useRef(new Set<string>());
   const [feedbackSource, setFeedbackSource] = useState<{path: string; version: string; kind: AssetPreviewMetadata["kind"]} | null>(null);
   const [folders, setFolders] = useState<Array<{root: string; rootHandle: string}>>([]);
@@ -410,6 +415,7 @@ export function AssetPreviewPage({
           deviceHandle={source.deviceHandle}
           workspaceHandle={source.workspaceHandle}
           client={state.client}
+          mediaPlayback={mediaPlayback}
           onMetaChange={reportMeta}
           onRuntimeArtifact={runtimeArtifactSubmit}
           runtimeSessionId={runtimeSessionId}
@@ -457,6 +463,7 @@ function PreviewDocument({
   deviceHandle,
   workspaceHandle,
   client,
+  mediaPlayback,
   onMetaChange,
   onRuntimeArtifact,
   runtimeSessionId,
@@ -479,6 +486,7 @@ function PreviewDocument({
   deviceHandle: string;
   workspaceHandle: string;
   client: Client;
+  mediaPlayback: MediaPlaybackIntent;
   onMetaChange?: (meta: PreviewMeta | null) => void;
   onRuntimeArtifact?: RuntimeArtifactSubmit;
   runtimeSessionId?: string | null;
@@ -626,6 +634,7 @@ function PreviewDocument({
       <ServiceHtmlDocument
         client={client}
         workspaceHandle={workspaceHandle}
+        mediaPlayback={mediaPlayback}
         bytes={shown.result.bytes}
         metadata={shown.result.metadata}
         transfer={shown.result.transfer}
@@ -778,7 +787,7 @@ function serviceMark(client: ServicePreviewClient): ServiceMark {
   };
 }
 
-export function ServiceHtmlDocument(props: React.ComponentProps<typeof HtmlDocument> & {client:Client;workspaceHandle:string;onServiceChange?:(service:PreviewServiceInfo|null)=>void}) {
+export function ServiceHtmlDocument(props: React.ComponentProps<typeof HtmlDocument> & {client:Client;workspaceHandle:string;mediaPlayback?:MediaPlaybackIntent;onServiceChange?:(service:PreviewServiceInfo|null)=>void}) {
   const [candidate,setCandidate]=useState<ServicePreviewClient|null>(null);
   const [mark,setMark]=useState<ServiceMark|null>(null);
   const [generation,setGeneration]=useState(0);
@@ -859,7 +868,7 @@ export function ServiceHtmlDocument(props: React.ComponentProps<typeof HtmlDocum
     {htmlMedia.protocol === "pixel-streaming/1" ? null : <button type="button" disabled={!accessEnabled} className="ml-2 rounded border border-line px-2 py-1 disabled:opacity-40" onClick={() => allowControl ? releaseControl() : setAllowControl(true)}>{allowControl ? "交还控制" : "允许本页接管"}</button>}
     <button type="button" disabled={!accessEnabled} className="rounded border border-line px-2 py-1 disabled:opacity-40" onClick={() => setStopped(true)}>停止观看</button>
     <button type="button" className="rounded border border-line px-2 py-1" onClick={onRecheck}>重新连接</button>
-  </PreviewToolbarPortal> : accessEnabled&&currentCandidate?<ServiceMediaPanel service={currentCandidate}/>:null}
+  </PreviewToolbarPortal> : accessEnabled&&currentCandidate?<ServiceMediaPanel service={currentCandidate} playback={props.mediaPlayback}/>:null}
   <HtmlDocument {...props} service={accessEnabled?currentCandidate:null} servicePolicy={{allowControl:allowControl&&accessEnabled,onControlState,onMediaPath:setMediaPath,onUnavailable:reconnect}}/></>;
 }
 
