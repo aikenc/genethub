@@ -341,6 +341,7 @@ enum AliasResult {
     Echo,
     WorkspaceStatus(&'static str, bool),
     Agent,
+    AgentTest,
     Invite,
     DebugValue,
     PreviewReceipt,
@@ -429,30 +430,18 @@ async fn call_alias(
         }
         AliasResult::Agent if tag == "ack" => {
             let mut output = args;
-            let mut agents = rpc
-                .read_object("agents", None)
-                .await
-                .map_err(query::rpc_error)?;
-            let agent = agents.as_array_mut().and_then(|agents| {
-                agents
-                    .iter_mut()
-                    .find(|agent| agent["id"] == output["agentId"])
-            });
-            output["agent"] = agent
-                .map(|agent| {
-                    let mut agent = agent.take();
-                    if let Some(fields) = agent.as_object_mut() {
-                        fields.remove("icon");
-                    }
-                    agent
-                })
-                .unwrap_or(Value::Null);
+            output["agent"] = agent_row(rpc, &output["agentId"]).await?;
             if output.get("actionId").is_some() {
                 output["note"] = json!("如果这个动作需要人确认或输入，请在 GeneHub 工作台里完成");
             }
             Ok(output)
         }
         AliasResult::Agent => Err(query::unexpected_type("ack", tag)),
+        AliasResult::AgentTest => {
+            let AgentTestResult { passed, output } =
+                super::rpc::tagged_data(reply, "agentTestResult").map_err(query::rpc_error)?;
+            Ok(json!({"agentId": args["agentId"], "passed": passed, "output": output}))
+        }
         AliasResult::Invite if tag == "invite" => {
             let ticket = &reply["data"];
             let next = ticket["rendezvousUrl"].as_str().map(|url| format!(
@@ -467,6 +456,29 @@ async fn call_alias(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct AgentTestResult {
+    passed: bool,
+    output: String,
+}
+
+async fn agent_row(rpc: &Rpc, id: &Value) -> Result<Value, CliFailure> {
+    let mut agents = rpc
+        .read_object("agents", None)
+        .await
+        .map_err(query::rpc_error)?;
+    Ok(agents
+        .as_array_mut()
+        .and_then(|agents| agents.iter_mut().find(|agent| agent["id"] == *id))
+        .map_or(Value::Null, |agent| {
+            let mut agent = agent.take();
+            if let Some(fields) = agent.as_object_mut() {
+                fields.remove("icon");
+            }
+            agent
+        }))
+}
+
 async fn read_alias(
     rpc: &Rpc,
     command: &str,
@@ -475,7 +487,25 @@ async fn read_alias(
     field: &str,
     args: Value,
 ) -> Result<Value, CliFailure> {
-    let session = args["sessionId"].clone();
+    if command == "agent.show" {
+        let id = &args["agentId"];
+        let agent = agent_row(rpc, id).await?;
+        if agent.is_null() {
+            let id = id.as_str().expect("required Agent id");
+            return Err(CliFailure::business(
+                "targetNotFound",
+                format!("没有名为 {id} 的 Agent"),
+                None,
+            ));
+        }
+        return Ok(json!({"agent": agent}));
+    }
+    let echo = match command {
+        "session.components" => Some("sessionId"),
+        "agent.logs" => Some("agentId"),
+        _ => None,
+    }
+    .map(|field| (field, args[field].clone()));
     let args = nonempty(args);
     let data = if expected.is_empty() {
         rpc.read_object(scope, args).await
@@ -489,8 +519,8 @@ async fn read_alias(
         let trunk = serde_json::from_value(output[field].clone()).map_err(invalid_json)?;
         output["blobRefs"] = json!(query::encoded_blob_refs(&trunk));
     }
-    if command == "session.components" {
-        output["sessionId"] = session;
+    if let Some((field, value)) = echo {
+        output[field] = value;
     }
     Ok(output)
 }
@@ -578,7 +608,15 @@ pub(super) async fn run_alias(name: &str, words: &[String], selection: &Selectio
         name
     };
     Some(match result {
-        Ok(data) => super::output::succeed(kind, data),
+        Ok(data) => {
+            let failed_test = kind == "agent.test" && data["passed"] == false;
+            let exit = super::output::succeed(kind, data);
+            if failed_test {
+                super::EXIT_FAILED
+            } else {
+                exit
+            }
+        }
         Err(error) => super::output::fail(error),
     })
 }
@@ -986,7 +1024,7 @@ commands! {
         openWorkspace: Flag = "--open-workspace" @ ["default" => false],
         queue: Flag = "--queue",
     }, [] documents [prompt];
-    "agent.show" (Routable, Read) => "genet agent show <id>", { agentId: Text }, [ agentId ];
+    "agent.show" (Routable, Read) => "genet agent show <id>", { agentId: Text }, [ agentId ] reads "agents" => ("", "agent");
     "agent.action" (Routable, Write) => "genet agent action <id> <action>", {
         agentId: Text,
         actionId: Text @ ["$comment" => "one of the ids in the Agent's `actions`; needs the settings grant"],
@@ -996,11 +1034,11 @@ commands! {
     "agent.test" (Routable, Read) => "genet agent test <id> [--live]", {
         agentId: Text,
         live: Flag = "--live" @ ["default" => false],
-    }, [ agentId ];
+    }, [ agentId ] calls "agent.test" => { AliasResult::AgentTest };
     "agent.logs" (Routable, Read) => "genet agent logs <id> [--lines <1-500>]", {
         agentId: Text,
         lines: MaybeNumber = "--lines" @ ["maximum" => 500, "minimum" => 1],
-    }, [ agentId ];
+    }, [ agentId ] reads "agent-logs" => ("", "lines");
     "session.send" (Routable, WriteStream) => "genet session send <id> \"<text>\" [--system] [--message-id <id> [--task-run <run>]] [--wait|--no-wait] [--timeout <s>]", {
         sessionId: Text,
         prompt: Text,

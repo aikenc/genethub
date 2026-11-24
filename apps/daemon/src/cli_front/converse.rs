@@ -87,17 +87,6 @@ pub enum Command {
         tags: Vec<String>,
         media_tags: Vec<String>,
     },
-    AgentShow {
-        agent_id: String,
-    },
-    AgentTest {
-        agent_id: String,
-        live: bool,
-    },
-    AgentLogs {
-        agent_id: String,
-        lines: Option<u32>,
-    },
     Run(Box<Run>),
     Ask {
         session_id: String,
@@ -173,23 +162,6 @@ fn parse_agent(args: &[String], selection: &Selection) -> Result<Command, CliFai
                 ));
             }
             Ok(Command::Run(Box::new(run)))
-        }
-        Some(verb @ ("show" | "test" | "logs")) => {
-            #[derive(serde::Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct AgentArguments {
-                agent_id: String,
-                #[serde(default)]
-                live: bool,
-                lines: Option<u32>,
-            }
-            let AgentArguments { agent_id, live, lines } =
-                command_arguments(&format!("agent.{verb}"), &args[1..])?;
-            Ok(match verb {
-                "show" => Command::AgentShow { agent_id },
-                "test" => Command::AgentTest { agent_id, live },
-                _ => Command::AgentLogs { agent_id, lines },
-            })
         }
         _ => Err(CliFailure::invalid_args(
             "usage: genet agent list [--routes [--tag <tier>]... [--media image|video]] | show <id> | action <id> <action> | reload <id> | reset <id> | test <id> [--live] | logs <id> [--lines N] | run --agent <id> \"<prompt>\"",
@@ -498,43 +470,6 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
             };
             output::succeed("agent.list", data)
         }),
-        Command::AgentShow { agent_id } => agent_list(&rpc).await.and_then(|data| {
-            let agent = data["agents"]
-                .as_array()
-                .and_then(|agents| agents.iter().find(|agent| agent["id"] == agent_id.as_str()))
-                .cloned()
-                .ok_or_else(|| {
-                    CliFailure::business(
-                        "targetNotFound",
-                        format!("没有名为 {agent_id} 的 Agent"),
-                        None,
-                    )
-                })?;
-            output::succeed("agent.show", json!({ "agent": agent }));
-            Ok(EXIT_OK)
-        }),
-        Command::AgentTest { agent_id, live } => {
-            let args = json!({"agentId": agent_id, "live": live});
-            invoke(&rpc, "agent.test", args).await.and_then(|reply| {
-                let result: AgentTestResult = decode_data(reply, "agentTestResult")?;
-                let status = output::succeed(
-                    "agent.test",
-                    json!({"agentId": agent_id,
-                    "passed": result.passed, "output": result.output}),
-                );
-                Ok(if result.passed { status } else { EXIT_FAILED })
-            })
-        }
-        Command::AgentLogs { agent_id, lines } => rpc
-            .read_object(
-                "agent-logs",
-                Some(json!({"agentId": agent_id, "lines": lines})),
-            )
-            .await
-            .map_err(query::rpc_error)
-            .map(|lines| {
-                output::succeed("agent.logs", json!({"agentId": agent_id, "lines": lines}))
-            }),
         Command::Run(run) => run_conversation(&rpc, *run, selection.machine.is_none()).await,
         Command::Ask {
             session_id,
@@ -609,12 +544,6 @@ async fn update_meta(
     let mut args = json!(patch);
     args["sessionId"] = json!(session_id);
     call_data(rpc, "session.updateMeta", args, "session").await
-}
-
-#[derive(serde::Deserialize)]
-struct AgentTestResult {
-    passed: bool,
-    output: String,
 }
 
 async fn call_data<T: serde::de::DeserializeOwned>(
