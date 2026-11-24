@@ -494,7 +494,6 @@ export class MachineSummaryDirectory {
     const cursor = row.nextCursor;
     const page = await this.useSource(target, client => this.currentPage(target,client,null,cursor,100), signal);
     if (this.disposed || signal?.aborted || !this.canPublish(row) || row.nextCursor !== cursor) return;
-    if (page.catalogRevision !== undefined && page.catalogRevision !== row.catalogRevision) throw new Error("目录已更新，请重试此页。");
     row.sessionTotal = row.sessions.length;
     row.nextCursor = page.nextCursor;
     row.state = page.nextCursor ? "partial" : "ready";
@@ -573,13 +572,13 @@ export class MachineSummaryDirectory {
         const removed = batch.ops.filter(op => op.op === "remove");
         removedWorkspaces ||= removed.some(op => op.key.startsWith('["workspace",'));
         revision = Number(batch.version);
-        try { this.options.onDiagnostic?.({kind: "operation", at: new Date().toISOString(), detail: {
+        return {
           operation: "catalog.receive", requestId, phase: "finish", outcome: "ok", snapshot: initial,
           complete: batch.complete, revision, previousRevision: initial ? revision : Number(batch.baseVersion),
           summaryRows: batch.ops.filter(op => op.op === "put" && op.key.startsWith('["session",')).length,
           workspaceRows: batch.ops.filter(op => op.op === "put" && op.key.startsWith('["workspace",')).length,
           removedRows: removed.filter(op => op.key.startsWith('["session",')).length, responseBytes: bytes,
-        }}); } catch { /* Diagnostics cannot change the publication. */ }
+        };
       },
       onUnavailable: error => {
         const row = current(), owner = this.watches.get(target.id);

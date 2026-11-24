@@ -268,7 +268,7 @@ type ScopeOptions = {
   readCache?(): ReadonlyMap<string, unknown>;
   cachedVersions?(objects: ReadonlyMap<string, unknown>): Record<string, string>;
   onUnavailable?(error?: unknown): void;
-  onPublication?(part: SyncPart, initial: boolean, requestId: string): void;
+  onPublication?(part: SyncPart, initial: boolean, requestId: string): ClientDiagnosticDetail | void;
   operation?: string;
   onError?(problem: string): void;
 };
@@ -550,7 +550,8 @@ export class Client {
           confirmSyncBase(batch, initial, known, cached !== undefined);
           if (first) staged = batch.reset ? new Map() : new Map((initial ? cached : options?.readCache?.()) ?? entry.current);
           applySyncPart(staged, batch);
-          options?.onPublication?.(part, initial, requestId);
+          const trace = options?.onPublication?.(part, initial, requestId);
+          if (trace) this.diagnostic("operation", trace);
           if (batch.complete) {
             known = batch.version;
             entry.current = staged;
