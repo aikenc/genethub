@@ -19,30 +19,11 @@ use super::target::{self, Routing, Selection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Query {
-    Schema {
-        command: Option<String>,
-    },
+    Schema { command: Option<String> },
     Context,
     Capabilities,
-    WorkspaceShow {
-        workspace_id: String,
-    },
-    SessionList {
-        workspace_id: Option<String>,
-        labels: Vec<String>,
-        source_kind: Option<String>,
-        include_archived: bool,
-        active: bool,
-        limit: Option<u32>,
-        cursor: Option<String>,
-    },
-    /// `session list --since`: what changed in several projects.
-    SessionChanges {
-        workspace_ids: Vec<String>,
-        since: Option<String>,
-        include_archived: bool,
-        lean: bool,
-    },
+    WorkspaceShow { workspace_id: String },
+    SessionList(SessionListArguments),
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -166,9 +147,8 @@ fn parse_schema(args: &[String]) -> Result<Query, CliFailure> {
     Ok(Query::Schema { command })
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-#[derive(Default)]
 struct SessionListArguments {
     workspace_ids: Vec<String>,
     since: Option<String>,
@@ -182,86 +162,56 @@ struct SessionListArguments {
 }
 
 fn parse_session_list(words: &[String]) -> Result<Query, CliFailure> {
-    let SessionListArguments {
-        mut workspace_ids,
-        since,
-        mut labels,
-        source_kind,
-        include_archived,
-        lean,
-        active,
-        mut limit,
-        cursor,
-    } = super::generic::command_arguments("session.list", words)?;
-    if std::collections::HashSet::<_>::from_iter(&workspace_ids).len() != workspace_ids.len() {
+    let mut args: SessionListArguments = super::generic::command_arguments("session.list", words)?;
+    if std::collections::HashSet::<_>::from_iter(&args.workspace_ids).len()
+        != args.workspace_ids.len()
+    {
         return Err(CliFailure::invalid_args(
             "--workspace may name each project only once",
         ));
     }
-    if limit.is_some_and(|limit| !(1..=100).contains(&limit)) {
+    if args.limit.is_some_and(|limit| !(1..=100).contains(&limit)) {
         return Err(CliFailure::invalid_args("--limit takes 1..100"));
     }
-    if cursor
+    if args
+        .cursor
         .iter()
-        .chain(&since)
+        .chain(&args.since)
         .any(|cursor| cursor.len() > 4096)
     {
         return Err(CliFailure::invalid_args(
             "use an unchanged cursor returned by this machine",
         ));
     }
-    for label in &mut labels {
+    for label in &mut args.labels {
         *label = label.trim().into();
     }
-    if let Some(since) = since {
-        if workspace_ids.is_empty() || workspace_ids.len() > 100 {
+    let filtered = !args.labels.is_empty() || args.source_kind.is_some();
+    if args.since.is_some() {
+        if !(1..=100).contains(&args.workspace_ids.len()) {
             return Err(CliFailure::invalid_args(
                 "--since needs 1..100 --workspace projects",
             ));
         }
-        if active
-            || limit.is_some()
-            || cursor.is_some()
-            || !labels.is_empty()
-            || source_kind.is_some()
-        {
+        if args.active || args.limit.is_some() || args.cursor.is_some() || filtered {
             return Err(CliFailure::invalid_args(
                 "--since combines only with --workspace, --include-archived and --lean",
             ));
         }
-        return Ok(Query::SessionChanges {
-            workspace_ids,
-            since: (since != "start").then_some(since),
-            include_archived,
-            lean,
-        });
+        return Ok(Query::SessionList(args));
     }
-    if workspace_ids.len() > 1 {
+    if args.workspace_ids.len() > 1 {
         return Err(CliFailure::invalid_args(
             "--workspace may be supplied only once without --since",
         ));
     }
-    let workspace_id = workspace_ids.pop();
-    // Discovery is one page by default. Legacy complete-list spellings
-    // remain explicit migration errors rather than silently losing rows.
-    if !active && limit.is_none() && !lean && labels.is_empty() && source_kind.is_none() {
-        limit = Some(50);
+    if args.limit.is_none() && (args.cursor.is_some() || !(args.active || args.lean || filtered)) {
+        args.limit = Some(50);
     }
-    if cursor.is_some() && limit.is_none() {
-        limit = Some(50);
-    }
-    if limit.is_some() && (!labels.is_empty() || source_kind.is_some()) {
+    if args.limit.is_some() && filtered {
         return Err(CliFailure::invalid_args("--label/--source-kind filter current work only: use session list --active --include-archived [--workspace <id>] with those filters, without --limit/--cursor. For history, read --limit pages and filter each returned page locally; continue nextCursor until complete:true before claiming no match."));
     }
-    Ok(Query::SessionList {
-        workspace_id,
-        labels,
-        source_kind,
-        include_archived,
-        active,
-        limit,
-        cursor,
-    })
+    Ok(Query::SessionList(args))
 }
 
 async fn execute(
@@ -288,116 +238,119 @@ async fn execute(
             let workspace = require_workspace(&rpc, &workspace_id).await?;
             Ok(("workspace.show", json!({"workspace": workspace})))
         }
-        Query::SessionChanges {
-            workspace_ids,
-            since,
-            include_archived,
-            lean,
-        } => {
-            let rpc = connect_selected(selection).await?;
-            // A cursor this target cannot have issued restarts the scope
-            // instead of failing the caller's sync.
-            let (since, foreign) = match since {
-                None => (None, false),
-                Some(raw) => match decode_page_cursor(&raw, rpc.hello()) {
-                    Ok(cursor) => (Some(cursor), false),
-                    Err(_) => (None, true),
-                },
-            };
-            let changes: genehub_proto::SessionChangesResult = rpc
-                .read_data(
-                    "session.changes",
-                    Some(json!({"workspaceIds": workspace_ids, "since": since,
-                    "includeArchived": include_archived, "lean": lean, "limit": 200})),
-                )
-                .await
-                .map_err(rpc_error)?;
-            let reset = changes.reset || foreign;
-            Ok((
-                "session.list",
-                json!({"workspaceIds": workspace_ids, "sessions": changes.sessions,
-                "removed": changes.removed, "cursor": encode_page_cursor(changes.cursor, rpc.hello()),
-                "complete": changes.complete, "reset": reset, "machineId": rpc.hello().machine_id}),
-            ))
-        }
-        Query::SessionList {
-            workspace_id,
-            labels,
-            source_kind,
-            include_archived,
-            active,
-            limit,
-            cursor,
-        } => {
-            if !active && limit.is_none() {
-                return Err(CliFailure::business(
-                    "unboundedQueryDisabled",
-                    "旧完整列表写法已禁用。查状态：session get <id>，读取 data.summary（--summary 仅为兼容别名）；查当前工作：session list --active --include-archived，可加 --workspace/--label/--source-kind；查历史：session list --limit 50，可加 --workspace，按 nextCursor 续页至 complete:true。--lean 是兼容字段选项，不能代替查询范围。修改原脚本，保留任务、会话 ID 和回执；读取失败表示未知，不要原样重试或重新派单。",
-                    None,
-                ));
-            }
-            let rpc = connect_selected(selection).await?;
-            let mut request = SessionPageRequest {
-                workspace_id: workspace_id.clone(),
-                cursor: cursor
-                    .as_deref()
-                    .map(|raw| decode_page_cursor(raw, rpc.hello()))
-                    .transpose()?,
-                limit: limit.unwrap_or(100),
-                active_only: active.then_some(true),
-                if_none_match: None,
-            };
-            let mut sessions = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            let mut restarts = 0;
-            loop {
-                let page = read_session_page(&rpc, &request, include_archived).await?;
-                if let Some(error) = page.error {
-                    if limit.is_none()
-                        && error == "activity changed; restart activity pages"
-                        && restarts < 2
-                    {
-                        restarts += 1;
-                        sessions.clear();
-                        seen.clear();
-                        request.cursor = None;
-                        continue;
-                    }
-                    return Err(CliFailure::business("sessionPageFailed", error, None));
-                }
-                if limit.is_some() {
-                    let next = page
-                        .next_cursor
-                        .map(|cursor| encode_page_cursor(cursor, rpc.hello()));
-                    return Ok((
-                        "session.list",
-                        json!({"workspaceId": workspace_id, "sessions": page.sessions,
-                        "nextCursor": next, "complete": next.is_none(), "machineId": rpc.hello().machine_id}),
-                    ));
-                }
-                sessions.extend(page.sessions);
-                let Some(next) = page.next_cursor else { break };
-                if !seen.insert(next.clone()) {
-                    return Err(CliFailure::business(
-                        "invalidReply",
-                        "session cursor did not advance",
-                        None,
-                    ));
-                }
-                request.cursor = Some(next);
-            }
-            sessions.retain(|session| {
-                labels.iter().all(|label| session.labels.contains(label))
-                    && source_kind.as_deref().is_none_or(|kind| {
-                        crate::session::store::derived_source_kind_for(&session.labels) == kind
-                    })
-            });
-            Ok((
-                "session.list",
-                json!({"workspaceId": workspace_id, "sessions": sessions, "complete": true, "nextCursor": null, "machineId": rpc.hello().machine_id}),
-            ))
-        }
+        Query::SessionList(args) => session_list(args, selection)
+            .await
+            .map(|data| ("session.list", data)),
     }
+}
+
+async fn session_list(
+    args: SessionListArguments,
+    selection: &Selection,
+) -> Result<Value, CliFailure> {
+    let SessionListArguments {
+        mut workspace_ids,
+        since,
+        labels,
+        source_kind,
+        include_archived,
+        lean,
+        active,
+        limit,
+        cursor,
+    } = args;
+    if let Some(raw) = since {
+        let rpc = connect_selected(selection).await?;
+        // A cursor this target cannot have issued restarts the scope
+        // instead of failing the caller's sync.
+        let (since, foreign) = if raw == "start" {
+            (None, false)
+        } else {
+            match decode_page_cursor(&raw, rpc.hello()) {
+                Ok(cursor) => (Some(cursor), false),
+                Err(_) => (None, true),
+            }
+        };
+        let changes: genehub_proto::SessionChangesResult = rpc
+            .read_data(
+                "session.changes",
+                Some(json!({"workspaceIds": workspace_ids, "since": since,
+                "includeArchived": include_archived, "lean": lean, "limit": 200})),
+            )
+            .await
+            .map_err(rpc_error)?;
+        let reset = changes.reset || foreign;
+        return Ok(
+            json!({"workspaceIds": workspace_ids, "sessions": changes.sessions,
+            "removed": changes.removed, "cursor": encode_page_cursor(changes.cursor, rpc.hello()),
+            "complete": changes.complete, "reset": reset, "machineId": rpc.hello().machine_id}),
+        );
+    }
+    let workspace_id = workspace_ids.pop();
+    if !active && limit.is_none() {
+        return Err(CliFailure::business(
+            "unboundedQueryDisabled",
+            "旧完整列表写法已禁用。查状态：session get <id>，读取 data.summary（--summary 仅为兼容别名）；查当前工作：session list --active --include-archived，可加 --workspace/--label/--source-kind；查历史：session list --limit 50，可加 --workspace，按 nextCursor 续页至 complete:true。--lean 是兼容字段选项，不能代替查询范围。修改原脚本，保留任务、会话 ID 和回执；读取失败表示未知，不要原样重试或重新派单。",
+            None,
+        ));
+    }
+    let rpc = connect_selected(selection).await?;
+    let mut request = SessionPageRequest {
+        workspace_id: workspace_id.clone(),
+        cursor: cursor
+            .as_deref()
+            .map(|raw| decode_page_cursor(raw, rpc.hello()))
+            .transpose()?,
+        limit: limit.unwrap_or(100),
+        active_only: active.then_some(true),
+        if_none_match: None,
+    };
+    let mut sessions = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut restarts = 0;
+    let next = loop {
+        let page = read_session_page(&rpc, &request, include_archived).await?;
+        if let Some(error) = page.error {
+            if limit.is_none()
+                && error == "activity changed; restart activity pages"
+                && restarts < 2
+            {
+                restarts += 1;
+                sessions.clear();
+                seen.clear();
+                request.cursor = None;
+                continue;
+            }
+            return Err(CliFailure::business("sessionPageFailed", error, None));
+        }
+        if limit.is_some() {
+            sessions = page.sessions;
+            break page
+                .next_cursor
+                .map(|cursor| encode_page_cursor(cursor, rpc.hello()));
+        }
+        sessions.extend(page.sessions);
+        let Some(next) = page.next_cursor else {
+            break None;
+        };
+        if !seen.insert(next.clone()) {
+            return Err(CliFailure::business(
+                "invalidReply",
+                "session cursor did not advance",
+                None,
+            ));
+        }
+        request.cursor = Some(next);
+    };
+    sessions.retain(|session| {
+        labels.iter().all(|label| session.labels.contains(label))
+            && source_kind.as_deref().is_none_or(|kind| {
+                crate::session::store::derived_source_kind_for(&session.labels) == kind
+            })
+    });
+    Ok(
+        json!({"workspaceId": workspace_id, "sessions": sessions, "complete": next.is_none(), "nextCursor": next, "machineId": rpc.hello().machine_id}),
+    )
 }
 
 async fn read_session_page(
@@ -1152,15 +1105,15 @@ mod tests {
     fn session_list_has_an_optional_workspace_and_repeatable_labels() {
         assert_eq!(
             parse(&words(&["session", "list"])).unwrap(),
-            Query::SessionList {
-                workspace_id: None,
+            Query::SessionList(SessionListArguments {
                 labels: Vec::new(),
                 source_kind: None,
                 include_archived: false,
                 active: false,
                 limit: Some(50),
                 cursor: None,
-            }
+                ..Default::default()
+            })
         );
         assert_eq!(
             parse(&words(&[
@@ -1177,15 +1130,16 @@ mod tests {
                 "--include-archived"
             ]))
             .unwrap(),
-            Query::SessionList {
-                workspace_id: Some("w_1".into()),
+            Query::SessionList(SessionListArguments {
+                workspace_ids: vec!["w_1".into()],
                 labels: vec!["4090".into(), "pm".into()],
                 source_kind: Some("system".into()),
                 include_archived: true,
                 active: false,
                 limit: None,
                 cursor: None,
-            }
+                ..Default::default()
+            })
         );
         let duplicate = parse(&words(&[
             "session",
@@ -1215,12 +1169,13 @@ mod tests {
                 "--lean"
             ]))
             .unwrap(),
-            Query::SessionChanges {
+            Query::SessionList(SessionListArguments {
                 workspace_ids: vec!["w_1".into(), "w_2".into()],
-                since: None,
+                since: Some("start".into()),
                 include_archived: false,
                 lean: true,
-            }
+                ..Default::default()
+            })
         );
         assert_eq!(
             parse(&words(&[
@@ -1232,12 +1187,13 @@ mod tests {
                 "abc"
             ]))
             .unwrap(),
-            Query::SessionChanges {
+            Query::SessionList(SessionListArguments {
                 workspace_ids: vec!["w_1".into()],
                 since: Some("abc".into()),
                 include_archived: false,
                 lean: false,
-            }
+                ..Default::default()
+            })
         );
         for wrong in [
             &["session", "list", "--since", "start"][..],
