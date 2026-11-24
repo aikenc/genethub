@@ -1137,7 +1137,7 @@ mod tests {
             ),
             (
                 &["session", "trunk", "s_1", "--round", "r_2", "--index", "3"],
-                "round.trunk.get",
+                "round.trunk.read",
                 json!({"sessionId": "s_1", "roundId": "r_2", "trunkIndex": 3}),
             ),
             (

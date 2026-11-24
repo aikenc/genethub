@@ -1,3 +1,4 @@
+import { readTrunk } from "../../framework/public.ts";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync } from "node:fs";
 import path from "node:path";
 import {
@@ -321,9 +322,9 @@ contractCase(
     await session.client.call({ type: "session.interrupt", payload: { sessionId: session.sessionId } });
     await t.tools.waitUntil(async () => (await session.daemonStatus()) === "idle", 15_000);
     const checkSource = async (client: typeof session.client) => {
-      const trunk = await client.call({ type: "round.trunk.get", payload: { sessionId: session.sessionId, roundId, trunkIndex: 0 } });
-      if (trunk?.type !== "roundTrunk") throw new Error("the stopped round has no trunk");
-      const row = trunk.data.batches.flatMap((batch) => batch.blobs).find((blob) => blob.kind === "reasoning");
+      const trunk = await readTrunk(client, session.sessionId, roundId, 0);
+      if (!Array.isArray(trunk?.batches)) throw new Error("the stopped round has no trunk");
+      const row = trunk.batches.flatMap((batch) => batch.blobs).find((blob) => blob.kind === "reasoning");
       if (!row?.blob) throw new Error("the stopped reasoning item has no source blob");
       const payload = await readBlob(client, session.sessionId, row.blob);
       t.assertions.assert(JSON.stringify(payload.value).includes("final-reasoning-marker"),

@@ -506,18 +506,35 @@ async fn read_alias(
         _ => None,
     }
     .map(|field| (field, args[field].clone()));
-    let args = nonempty(args);
-    let data = if expected.is_empty() {
+    let trunk = command == "session.trunk";
+    let args = if trunk {
+        Some(json!({
+            "sessionId": args["sessionId"],
+            "refs": [{"roundId": args["roundId"], "trunkIndex": args["trunkIndex"]}],
+        }))
+    } else {
+        nonempty(args)
+    };
+    let mut data = if expected.is_empty() {
         rpc.read_object(scope, args).await
     } else {
         let reply = rpc.read_view(scope, args).await.map_err(query::rpc_error)?;
         super::rpc::tagged_data(reply, expected)
     }
     .map_err(query::rpc_error)?;
+    let refs = if trunk {
+        data = data
+            .get_mut(0)
+            .ok_or_else(|| CliFailure::protocol("the daemon returned an empty result"))?
+            .take();
+        let trunk = serde_json::from_value(data.clone()).map_err(invalid_json)?;
+        Some(query::encoded_blob_refs(&trunk))
+    } else {
+        None
+    };
     let mut output = project_data(field, data);
-    if command == "session.trunk" {
-        let trunk = serde_json::from_value(output[field].clone()).map_err(invalid_json)?;
-        output["blobRefs"] = json!(query::encoded_blob_refs(&trunk));
+    if let Some(refs) = refs {
+        output["blobRefs"] = json!(refs);
     }
     if let Some((field, value)) = echo {
         output[field] = value;
@@ -983,7 +1000,7 @@ commands! {
     "session.narrative" (Routable, Read) => "genet session narrative <id> [--through-round <round-id>] [--item <item-id> | --cursor <cursor>] [--limit <n>]", { sessionId: Text, throughRoundId: MaybeText = "--through-round", itemId: MaybeText = "--item", cursor: MaybeText = "--cursor", limit: MaybeNumber = "--limit" }, [ sessionId ] reads "session.narrative" => ("", "page");
     "session.rounds" (Routable, Read) => "genet session rounds <id> [--through-round <round-id>] [--cursor <cursor>] [--limit <n>]", { sessionId: Text, throughRoundId: MaybeText = "--through-round", cursor: MaybeText = "--cursor", limit: MaybeNumber = "--limit" }, [ sessionId ] reads "session.rounds" => ("", "page");
     "session.trunks" (Routable, Read) => "genet session trunks <id> --round <round-id> [--cursor <cursor>] [--limit <n>]", { sessionId: Text, roundId: Text = "--round", cursor: MaybeText = "--cursor", limit: MaybeNumber = "--limit" }, [ sessionId, roundId ] reads "round.trunk.list" => ("roundLayer", "layer");
-    "session.trunk" (Routable, Read) => "genet session trunk <id> --round <round-id> --index <n>", { sessionId: Text, roundId: Text = "--round", trunkIndex: Number = "--index" as index }, [ sessionId, roundId, trunkIndex ] reads "round.trunk.get" => ("roundTrunk", "trunk");
+    "session.trunk" (Routable, Read) => "genet session trunk <id> --round <round-id> --index <n>", { sessionId: Text, roundId: Text = "--round", trunkIndex: Number = "--index" as index }, [ sessionId, roundId, trunkIndex ] reads "round.trunk.read" => ("", "trunk");
     "session.blob" (Routable, Read) => "genet session blob <id> --ref <opaque-ref>", { sessionId: Text, ref: Text = "--ref" }, [ sessionId, ref ] calls "blob.read" => { AliasResult::First("blobs", "blob") };
     "session.context" (Routable, Read) => "genet session context <id> [--through-round <round-id>] [--budget-tokens <n>]", {
         sessionId: Text,

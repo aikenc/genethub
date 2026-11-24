@@ -1,4 +1,4 @@
-import type { BlobRef, DeviceInventory, DeviceRemoteChange } from "@genehub/proto";
+import type { BlobRef, DeviceInventory, DeviceRemoteChange, RoundTrunk } from "@genehub/proto";
 import { WebSocket } from "ws";
 
 import {
@@ -17,6 +17,14 @@ export function act<Name extends NamedRequest["type"]>(
   client: Client, name: Name, args: Extract<NamedRequest, { type: Name }>["payload"],
 ) {
   return client.call({ type: name, payload: args } as NamedRequest);
+}
+
+export async function readTrunk(client: Client, sessionId: string, roundId: string, trunkIndex: number) {
+  const [trunk] = await client.readObject<RoundTrunk[]>("round.trunk.read", {
+    sessionId, refs: [{ roundId, trunkIndex }],
+  });
+  if (trunk?.summary.index !== trunkIndex) throw new Error("the daemon did not return the requested trunk");
+  return trunk;
 }
 
 export async function readBlob(client: Client, sessionId: string, reference: BlobRef) {

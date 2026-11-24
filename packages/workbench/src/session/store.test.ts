@@ -2812,6 +2812,10 @@ describe("batch content reads", () => {
   it("reports an unsupported batch without issuing individual fetches", async () => {
     const calls: string[] = [];
     const client = {
+      readObject: async (scope: string) => {
+        calls.push(scope);
+        throw new Error("unsupported batch operation");
+      },
       call: async (request: { type: string }) => {
         calls.push(request.type);
         throw new Error("unsupported batch operation");
@@ -2823,17 +2827,17 @@ describe("batch content reads", () => {
     const blobs = await useWorkbench.getState().fetchBlobPayloads("s1", [{ id: "b1", kind: "toolCall" } as never]);
     expect(trunks).toBeNull();
     expect(blobs).toBeNull();
-    expect(calls).toEqual(["round.trunk.batchGet", "blob.read"]);
+    expect(calls).toEqual(["round.trunk.read", "blob.read"]);
     expect(useWorkbench.getState().notice).toContain("unsupported batch operation");
   });
 
   it("applies all returned trunks from one batch", async () => {
     const calls: string[] = [];
     const client = {
-      call: async (request: { type: string }) => {
-        calls.push(request.type);
-        if (request.type === "round.trunk.batchGet") {
-          return { type: "roundTrunks", data: [TRUNK] };
+      readObject: async (scope: string) => {
+        calls.push(scope);
+        if (scope === "round.trunk.read") {
+          return [TRUNK];
         }
         return undefined;
       },
@@ -2844,14 +2848,14 @@ describe("batch content reads", () => {
       .getState()
       .fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }]);
     expect(trunks).toHaveLength(1);
-    expect(calls).toEqual(["round.trunk.batchGet"]);
+    expect(calls).toEqual(["round.trunk.read"]);
   });
 
   it("reports a connection failure during the batch", async () => {
     const calls: string[] = [];
     const client = {
-      call: async (request: { type: string }) => {
-        calls.push(request.type);
+      readObject: async (scope: string) => {
+        calls.push(scope);
         throw new Error("connection lost");
       },
     } as unknown as Client;
@@ -2861,7 +2865,7 @@ describe("batch content reads", () => {
       .getState()
       .fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }]);
     expect(trunks).toBeNull();
-    expect(calls).toEqual(["round.trunk.batchGet"]);
+    expect(calls).toEqual(["round.trunk.read"]);
     expect(useWorkbench.getState().notice).toContain("connection lost");
   });
 });

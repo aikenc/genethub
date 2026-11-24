@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { TimelineItem } from "@genehub/proto";
-import { readBlob, defineSpecialty, parseJson, runGenetAsync, seedScriptAgentRuntime } from "../../framework/public.ts";
+import { readTrunk, readBlob, defineSpecialty, parseJson, runGenetAsync, seedScriptAgentRuntime } from "../../framework/public.ts";
 
 // A small real-model sample, not a deterministic replay of prescribed CLI calls.
 // The model receives a visible title and a business goal, never commands, cursor
@@ -81,9 +81,9 @@ defineSpecialty({
       const layer = await opened.client.call({ type: "round.trunk.list", payload: { sessionId: observer, roundId: round.roundId, cursor: null, limit: 100 } });
       if (layer?.type !== "roundLayer" || layer.data.nextCursor) throw new Error("missing complete source trunks");
       for (const trunk of layer.data.trunks) {
-        const detail = await opened.client.call({ type: "round.trunk.get", payload: { sessionId: observer, roundId: round.roundId, trunkIndex: trunk.index } });
-        if (detail?.type !== "roundTrunk") throw new Error("missing source trunk");
-        for (const row of detail.data.batches.flatMap(batch => batch.blobs)) {
+        const detail = await readTrunk(opened.client, observer, round.roundId, trunk.index);
+        if (!Array.isArray(detail?.batches)) throw new Error("missing source trunk");
+        for (const row of detail.batches.flatMap(batch => batch.blobs)) {
           if (row.kind !== "toolCall" || !row.blob) continue;
           const blob = await readBlob(opened.client, observer, row.blob);
           tools.push(blob.value as TimelineItem);

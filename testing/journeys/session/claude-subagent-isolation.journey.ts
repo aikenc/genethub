@@ -1,3 +1,4 @@
+import { readTrunk } from "../../framework/public.ts";
 import {writeFileSync} from "node:fs";
 import path from "node:path";
 import type {TimelineItem} from "@genehub/proto";
@@ -31,9 +32,9 @@ defineJourney({
         const layer=await opened.client.call({type:"round.trunk.list",payload:{sessionId:session,roundId:round.roundId,cursor,limit:100}});
         if(layer?.type!=="roundLayer")throw new Error("missing trunk layer");
         for(const summary of layer.data.trunks){
-          const detail=await opened.client.call({type:"round.trunk.get",payload:{sessionId:session,roundId:round.roundId,trunkIndex:summary.index}});
-          if(detail?.type!=="roundTrunk")throw new Error("missing trunk detail");
-          for(const row of detail.data.batches.flatMap(b=>b.blobs)){
+          const detail=await readTrunk(opened.client, session, round.roundId, summary.index);
+          if(!Array.isArray(detail?.batches))throw new Error("missing trunk detail");
+          for(const row of detail.batches.flatMap(b=>b.blobs)){
             if(row.kind!=="toolCall"||!row.blob)continue;
             const blob=await readBlob(opened.client, session, row.blob);
             items.push(blob.value as TimelineItem);

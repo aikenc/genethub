@@ -253,6 +253,25 @@ async fn history_context(
         .map_err(protocol_failure)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrunksQuery {
+    session_id: String,
+    refs: Vec<genehub_proto::TrunkLocator>,
+}
+
+async fn round_trunks(
+    state: &Shared,
+    _: &Principal,
+    query: TrunksQuery,
+) -> Result<Vec<genehub_proto::RoundTrunk>, ProtocolError> {
+    state
+        .sessions
+        .round_trunks(&query.session_id, &query.refs)
+        .await
+        .map_err(protocol_failure)
+}
+
 async fn session_pages(
     state: &Shared,
     _: &Principal,

@@ -1399,15 +1399,7 @@ return create<WorkbenchState>((set, get) => ({
     const read = oneAtATime(async () => {
       // Navigation cancels queued background work before it reaches the wire.
       if (get().client !== client || get().activeSessionId !== sessionId) return;
-      const reply = await client.call({
-        type: "round.trunk.get",
-        payload: { sessionId, roundId, trunkIndex },
-      });
-      if (get().client !== client || reply?.type !== "roundTrunk") return;
-      const trunk = reply.data;
-      patchTimeline(sessionId, set, (timeline) => ({
-        roundTrunks: { ...timeline.roundTrunks, [`${roundId}:${trunkIndex}`]: trunk },
-      }));
+      await readAndApplyTrunks(get, set, client, sessionId, [{ roundId, trunkIndex }]);
     });
     pending.set(key, read);
     try { await read; }
@@ -1921,22 +1913,7 @@ return create<WorkbenchState>((set, get) => ({
   async fetchTrunkDetails(sessionId, refs) {
     if (refs.length === 0) return [];
     const client = require_(get().client);
-    const reply = await asked(set, () =>
-      client.call({ type: "round.trunk.batchGet", payload: { sessionId, refs } }),
-    );
-    if (reply?.type !== "roundTrunks") return null;
-    const trunks = reply.data;
-    patchTimeline(sessionId, set, (timeline) => {
-      const roundTrunks = { ...timeline.roundTrunks };
-      // Responses align with request order; the locator's round id is what
-      // the timeline cache key needs, and the payload does not repeat it.
-      for (const [index, trunk] of trunks.entries()) {
-        const roundId = refs[index]?.roundId;
-        if (roundId) roundTrunks[`${roundId}:${trunk.summary.index}`] = trunk;
-      }
-      return { roundTrunks };
-    });
-    return trunks;
+    return await asked(set, () => readAndApplyTrunks(get, set, client, sessionId, refs)) ?? null;
   },
 
   async fetchBlobPayloads(sessionId, refs) {
@@ -2798,6 +2775,24 @@ function openLandingPreview(get: () => WorkbenchState, intent: LandingIntent | n
     workspaceHandle: workspace,
     path,
   });
+}
+
+async function readAndApplyTrunks(
+  get: () => WorkbenchState, set: Setter, client: Client, sessionId: string, refs: TrunkLocator[],
+): Promise<RoundTrunk[] | null> {
+  const trunks = await client.readObject<RoundTrunk[]>("round.trunk.read", { sessionId, refs });
+  if (get().client !== client) return null;
+  if (trunks.length !== refs.length || trunks.some((trunk, index) => trunk.summary.index !== refs[index]?.trunkIndex)) {
+    throw new Error("设备未返回完整的轮次记录");
+  }
+  patchTimeline(sessionId, set, timeline => {
+    const roundTrunks = { ...timeline.roundTrunks };
+    for (const [index, trunk] of trunks.entries()) {
+      roundTrunks[`${refs[index]!.roundId}:${trunk.summary.index}`] = trunk;
+    }
+    return { roundTrunks };
+  });
+  return trunks;
 }
 
 /**

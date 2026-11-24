@@ -36,8 +36,6 @@ const VIEWS: &[ViewRegistration] = &[
     view!("session.drafts", History),
     view!("session.previewAnnotations.get", History),
     view!("round.trunk.list", History),
-    view!("round.trunk.get", History),
-    view!("round.trunk.batchGet", History),
     view!("directory", Directory),
 ];
 
@@ -63,6 +61,7 @@ macro_rules! native_sync_views {
             "session.narrative" => (HistoryQuery, history_narrative, "page", true; &[("items", &["/id"])]);
             "session.rounds" => (HistoryQuery, history_rounds, "page", true; &[("rounds", &["/roundId"])]);
             "session.context" => (HistoryQuery, history_context, "context", true);
+            "round.trunk.read" => (TrunksQuery, round_trunks, "trunks", true; &[("", &["/summary/index"])]);
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);

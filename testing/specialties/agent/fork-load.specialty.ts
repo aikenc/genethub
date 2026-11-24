@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { daemonEndpoint, defineSpecialty, registerScriptedCodex } from "../../framework/public.ts";
+import { readTrunk, daemonEndpoint, defineSpecialty, registerScriptedCodex } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.agent.fork-load",
@@ -52,10 +52,10 @@ defineSpecialty({
     for (let n = 0; n < 50; n++) {
       const roundId = rounds.rounds[n % count]!.roundId;
       const [detail] = await Promise.all([
-        reader.call({ type: "round.trunk.get", payload: { sessionId, roundId, trunkIndex: 0 } }),
+        readTrunk(reader, sessionId, roundId, 0),
         opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: `responsive-${n}` } }),
       ]);
-      t.assertions.assert(detail?.type === "roundTrunk", "detail read failed under load");
+      t.assertions.assert(Array.isArray(detail?.batches), "detail read failed under load");
     }
     const elapsed = Date.now() - started;
     const after = readChars();
@@ -67,8 +67,8 @@ defineSpecialty({
     await t.tools.waitUntil(() => events.some((e) => JSON.stringify(e.raw).includes("responsive-49")), 2000);
     t.assertions.assert(reader.connectionState === "ready" && opened.client.connectionState === "ready", "load disrupted connection");
     reader.close(); reader = await t.flows.main.openSecondClient(opened, "reconnected-history");
-    const again = await reader.call({ type: "round.trunk.get", payload: { sessionId, roundId: rounds.rounds[0]!.roundId, trunkIndex: 0 } });
-    t.assertions.assert(again?.type === "roundTrunk", "reconnected reader lost process access");
+    const again = await readTrunk(reader, sessionId, rounds.rounds[0]!.roundId, 0);
+    t.assertions.assert(Array.isArray(again?.batches), "reconnected reader lost process access");
     t.note(`25 inherited rounds, 50 detail reads and title updates: ${elapsed}ms; input bytes=${before !== null && after !== null ? after - before : "OS counter unavailable"}; subscribed final title observed; reconnect passed`);
   } finally {
     reader.close(); opened.client.close(); opened.daemon.stop(); await opened.mock.stop();

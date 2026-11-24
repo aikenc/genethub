@@ -26,6 +26,7 @@ const removedRequests = [
   "session.setModel", "session.setMode", "session.setEffort", "session.setFast", "session.setRuntimeAxis",
   "session.rename", "session.label", "session.describe", "session.archive",
   "session.components", "session.inspect", "session.narrative", "session.rounds", "session.context",
+  "round.trunk.get", "round.trunk.batchGet",
   "blob.get", "blob.batchGet",
   "device.list", "device.remoteAttach", "device.remoteDetach",
   "process.list", "process.workspaceList", "process.kill", "process.killAll", "speech.runtime.probe", "workspace.remove", "workspace.terminate", "workspace.resume",

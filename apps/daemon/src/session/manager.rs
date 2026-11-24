@@ -2931,27 +2931,6 @@ impl SessionManager {
             .await
     }
 
-    pub async fn round_trunk(
-        &self,
-        session_id: &str,
-        round_id: &str,
-        trunk_index: u32,
-    ) -> Result<RoundTrunk> {
-        let live = self.live(session_id).await?;
-        let views = self.round_views(&live).await;
-        let view = views
-            .iter()
-            .find(|view| view.round_id == round_id)
-            .ok_or_else(|| anyhow!("no such round: {round_id}"))?;
-        let summary = self
-            .trunk_index(&live, view)
-            .await?
-            .into_iter()
-            .find(|summary| summary.index == trunk_index)
-            .ok_or_else(|| anyhow!("no such trunk: {trunk_index}"))?;
-        self.build_round_trunk(&live, view, &summary).await
-    }
-
     pub async fn blob(&self, session_id: &str, blob: &BlobRef) -> Result<BlobPayload> {
         let live = self.live(session_id).await?;
         let meta = live.meta.lock().await.clone();
@@ -2987,10 +2966,7 @@ impl SessionManager {
         Err(anyhow!("no such blob: {}", blob.id))
     }
 
-    /// Batch variant of `round_trunk`: one live lookup, then the same
-    /// per-trunk reads in request order. Any unknown locator fails the whole
-    /// batch — a partial answer would silently mislead the caller's budget
-    /// accounting.
+    /// Reads only visible trunks, in locator order. A missing trunk fails the whole batch.
     pub async fn round_trunks(
         &self,
         session_id: &str,
@@ -2999,12 +2975,24 @@ impl SessionManager {
         if refs.len() > MAX_BATCH_GET {
             bail!("batch too large: {} refs (max {MAX_BATCH_GET})", refs.len());
         }
+        if refs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let live = self.live(session_id).await?;
+        let views = self.round_views(&live).await;
         let mut trunks = Vec::with_capacity(refs.len());
         for locator in refs {
-            trunks.push(
-                self.round_trunk(session_id, &locator.round_id, locator.trunk_index)
-                    .await?,
-            );
+            let view = views
+                .iter()
+                .find(|view| view.round_id == locator.round_id)
+                .ok_or_else(|| anyhow!("no such round: {}", locator.round_id))?;
+            let summary = self
+                .trunk_index(&live, view)
+                .await?
+                .into_iter()
+                .find(|summary| summary.index == locator.trunk_index)
+                .ok_or_else(|| anyhow!("no such trunk: {}", locator.trunk_index))?;
+            trunks.push(self.build_round_trunk(&live, view, &summary).await?);
         }
         Ok(trunks)
     }

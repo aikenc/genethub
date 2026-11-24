@@ -2,7 +2,7 @@ import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Request, SequencedEvent, SessionRoundPage, SessionSnapshot } from "@genehub/proto";
-import { defineSpecialty, type CaseContext } from "../../framework/public.ts";
+import { defineSpecialty, readTrunk, type CaseContext } from "../../framework/public.ts";
 
 type Client = Awaited<ReturnType<CaseContext["flows"]["main"]["openSecondClient"]>>;
 type Entry = { id:string; session:string; root:string; handle:string; events:Array<{type?:string;raw:unknown}> };
@@ -122,9 +122,8 @@ for(const profile of profiles)defineSpecialty({
             if(layer?.type!=="roundLayer")throw new Error("trunk list failed");
             const summary=layer.data.trunks.find(s=>s.blobCount>0);
             if(summary){
-              const trunk=await sampled(client,{type:"round.trunk.get",payload:{sessionId:entry.session,roundId:round.roundId,trunkIndex:summary.index}});
-              if(trunk?.type!=="roundTrunk")throw new Error("trunk get failed");
-              const blob=trunk.data.batches.flatMap(b=>b.blobs).find(b=>b.kind==="toolCall"&&b.blob)?.blob;
+              const trunk = await measure("round.trunk.read", () => readTrunk(client, entry.session, round.roundId, summary.index));
+              const blob=trunk.batches.flatMap(b=>b.blobs).find(b=>b.kind==="toolCall"&&b.blob)?.blob;
               if (blob) {
                 const result = await sampled(client, {type:"blob.read", payload:{sessionId:entry.session, blobs:[blob]}});
                 const rows = result && "data" in result ? result.data : undefined;
@@ -215,7 +214,7 @@ for(const profile of profiles)defineSpecialty({
           t.note(`${profile.name}/${phase}: sessions=${count}, modelRequests=${requests.length}, toolCalls=${count*6}, concurrentFirstRequests=${firstRequests}`);
         }
       }finally{polling=false;const error=await pollsDone;if(error){t.note(`observer diagnostics=${JSON.stringify(connectionDiagnostics)}`);throw error;}for(const observer of observers)observer.close();}
-      for(const operation of ["session.list","session.rounds","subscribe","unsubscribe","file.tree","asset.preview","round.trunk.list","round.trunk.get","blob.read"]){
+      for(const operation of ["session.list","session.rounds","subscribe","unsubscribe","file.tree","asset.preview","round.trunk.list","round.trunk.read","blob.read"]){
         t.assertions.assert((operations.get(operation)??0)>0,`missing active interaction ${operation}`);
       }
       for(const entry of entries)await opened.client.call({type:"session.close",payload:{sessionId:entry.session}});

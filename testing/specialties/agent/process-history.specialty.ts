@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { readBlob, defineSpecialty, registerScriptedCodex } from "../../framework/public.ts";
+import { readTrunk, readBlob, defineSpecialty, registerScriptedCodex } from "../../framework/public.ts";
 
 const frame = (method: string, body: Record<string, unknown>) => ({ method, params: { threadId: "$THREAD", turnId: "$TURN", ...body } });
 const message = (id: string) => [
@@ -75,9 +75,9 @@ defineSpecialty({
       if (layer?.type !== "roundLayer") throw new Error("missing process layer");
       const rows = [];
       for (const summary of layer.data.trunks) {
-        const trunk = await client.call({ type: "round.trunk.get", payload: { sessionId: id, roundId, trunkIndex: summary.index } });
-        if (trunk?.type !== "roundTrunk") throw new Error("missing trunk");
-        rows.push(...trunk.data.batches.flatMap((batch) => batch.blobs));
+        const trunk = await readTrunk(client, id, roundId, summary.index);
+        if (!Array.isArray(trunk?.batches)) throw new Error("missing trunk");
+        rows.push(...trunk.batches.flatMap((batch) => batch.blobs));
       }
       t.assertions.assert(layer.data.trunks.length === 3, `two compactions did not close exactly two trunks: ${JSON.stringify(layer.data.trunks)}`);
       t.assertions.assert(layer.data.trunks.reduce((sum, trunk) => sum + (trunk.llmRounds ?? 0), 0) === 5,
@@ -108,12 +108,12 @@ defineSpecialty({
     try { await client.call({ type: "round.trunk.list", payload: { sessionId: forkId, roundId: laterId, limit: 100, cursor: null } }); }
     catch { rejected = true; }
     t.assertions.assert(rejected, "fork exposed a later parent round");
-    const laterTrunk = await client.call({ type: "round.trunk.get", payload: { sessionId, roundId: laterId, trunkIndex: 0 } });
-    if (laterTrunk?.type !== "roundTrunk") throw new Error("missing later trunk");
+    const laterTrunk = await readTrunk(client, sessionId, laterId, 0);
+    if (!Array.isArray(laterTrunk?.batches)) throw new Error("missing later trunk");
     const laterLayer = await client.call({ type: "round.trunk.list", payload: { sessionId, roundId: laterId, limit: 100, cursor: null } });
     t.assertions.assert(laterLayer?.type === "roundLayer" && laterLayer.data.trunks.length === 2,
       "item-first compaction notification created a duplicate trunk");
-    const laterBlob = laterTrunk.data.batches.flatMap((batch) => batch.blobs)[0]?.blob;
+    const laterBlob = laterTrunk.batches.flatMap((batch) => batch.blobs)[0]?.blob;
     if (!laterBlob) throw new Error("missing later tool blob");
     rejected = false;
     try { await readBlob(client, forkId, laterBlob); }

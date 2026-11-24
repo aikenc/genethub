@@ -119,20 +119,6 @@ pub enum Request {
         cursor: Option<String>,
         limit: Option<u32>,
     },
-    #[serde(rename = "round.trunk.get", rename_all = "camelCase")]
-    RoundTrunkGet {
-        session_id: String,
-        round_id: String,
-        trunk_index: u32,
-    },
-    /// Batch variant of `round.trunk.get`: same per-trunk semantics, one
-    /// round trip. Responses align with request order; any unknown locator
-    /// fails the whole batch rather than returning a partial result.
-    #[serde(rename = "round.trunk.batchGet", rename_all = "camelCase")]
-    RoundTrunkBatchGet {
-        session_id: String,
-        refs: Vec<TrunkLocator>,
-    },
     /// Reads the full payloads in locator order, or fails the whole request.
     #[serde(rename = "blob.read", rename_all = "camelCase")]
     BlobRead {
@@ -630,8 +616,6 @@ pub enum Reply {
     SessionImports(SessionImportListing),
     Snapshot(SessionSnapshot),
     RoundLayer(RoundLayer),
-    RoundTrunk(RoundTrunk),
-    RoundTrunks(Vec<RoundTrunk>),
     Blobs(Vec<BlobPayload>),
     SessionArtifactUpload(SessionArtifactUpload),
     SessionArtifact(SessionArtifactBundle),

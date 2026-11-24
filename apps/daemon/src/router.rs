@@ -858,23 +858,6 @@ async fn dispatch(
                 .map(Reply::RoundLayer).map_err(protocol_failure)
         }).await,
 
-        Request::RoundTrunkGet {
-            session_id,
-            round_id,
-            trunk_index,
-        } => Box::pin(async move {
-            state
-                .sessions
-                .round_trunk(&session_id, &round_id, trunk_index)
-                .await
-                .map(Reply::RoundTrunk).map_err(protocol_failure)
-        }).await,
-
-        Request::RoundTrunkBatchGet { session_id, refs } => Box::pin(async move {
-            state.sessions.round_trunks(&session_id, &refs).await
-                .map(Reply::RoundTrunks).map_err(protocol_failure)
-        }).await,
-
         Request::BlobRead { session_id, blobs } => Box::pin(async move {
             state.sessions.blobs(&session_id, &blobs).await
                 .map(Reply::Blobs).map_err(protocol_failure)
