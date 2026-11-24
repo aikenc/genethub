@@ -678,6 +678,78 @@ pub(crate) async fn peer_identity(
     }
 }
 
+async fn send_session_input(
+    state: &Shared,
+    caller: &crate::authz::Principal,
+    args: Box<genehub_proto::SessionSendArgs>,
+) -> Result<(), ProtocolError> {
+    let genehub_proto::SessionSendArgs {
+        message_id, task_run_id, session_id, text, mut attachments, continues_round, origin,
+    } = *args;
+    if text.trim().is_empty() && attachments.is_empty() {
+        return rejected(ErrorCode::BadRequest, "there is nothing to send");
+    }
+    if matches!(state.sessions.summary(&session_id).await, Ok(summary) if summary.history_only == Some(true)) {
+        return rejected(ErrorCode::BadRequest, "this is retired execution history; fork to continue");
+    }
+    // A stored file may only name this session's own upload. This also
+    // fills `bytes` from the filesystem before the message is logged.
+    state.sessions.validate_user_attachments(&session_id, &mut attachments)
+        .await.map_err(protocol_failure)?;
+    let system = origin
+        .as_ref()
+        .is_some_and(|o| o.session_id == "system");
+    // A system notice is durable or it is nothing: the sender retries
+    // it, and only a stable messageId makes a retry safe. It is not a
+    // Run's notice either, so it carries no task.
+    if system && message_id.is_none() {
+        return rejected(
+            ErrorCode::BadRequest,
+            "a system notice requires a stable messageId",
+        );
+    }
+    if system && task_run_id.is_some() {
+        return rejected(
+            ErrorCode::BadRequest,
+            "a system notice cannot carry a taskRunId",
+        );
+    }
+    // A local Agent caller is attributed by its verified identity, not
+    // by what it declares. Any other caller already acts as the owner,
+    // so a declared origin can only mark its text as Agent-written.
+    let author = if system { Some("system") } else { caller.session_controller_id() };
+    let origin = author.map(|session_id| genehub_proto::InputOrigin {
+        machine_id: state.machine.machine_id.clone(),
+        machine_name: Some(crate::link::default_display_name()),
+        session_id: session_id.into(),
+    }).or(origin);
+    if let Some(message_id) = message_id {
+        // The inbox commits an identical retry once and routes attachments
+        // when the queue can deliver, independently of the running Agent.
+        let source = if system { "system" } else if origin.is_some() { "agent" } else { "user" };
+        return state.sessions.accept_input(
+            &session_id, message_id, text, attachments, task_run_id, source, origin,
+        ).await.map_err(protocol_failure);
+    }
+    if task_run_id.is_some() {
+        return rejected(
+            ErrorCode::BadRequest,
+            "taskRunId requires a stable messageId",
+        );
+    }
+    let media_tags = crate::agent_routing::media_tags_for_mimes(
+        attachments
+            .iter()
+            .map(|attachment| attachment.mime.as_str()),
+    );
+    crate::agent_routing::route_session(state, &session_id, None, media_tags)
+        .await.map_err(protocol_failure)?;
+    let providers = state.providers().await;
+    state.sessions.send_attributed(
+        &session_id, text, attachments, &providers, None, continues_round, origin,
+    ).await.map(|_| ()).map_err(protocol_failure)
+}
+
 async fn commit_workspace(
     state: &Shared,
     _: &crate::authz::Principal,
@@ -832,134 +904,6 @@ async fn dispatch(
         Request::BlobRead { session_id, blobs } => Box::pin(async move {
             state.sessions.blobs(&session_id, &blobs).await
                 .map(Reply::Blobs).map_err(protocol_failure)
-        }).await,
-
-        Request::SessionSend {
-            message_id,
-            task_run_id,
-            session_id,
-            text,
-            mut attachments,
-            artifact_preview_base_url,
-            continues_round,
-            origin,
-        } => Box::pin(async move {
-            if text.trim().is_empty() && attachments.is_empty() {
-                return rejected(ErrorCode::BadRequest, "there is nothing to send");
-            }
-            if matches!(state.sessions.summary(&session_id).await, Ok(summary) if summary.history_only == Some(true)) {
-                return rejected(ErrorCode::BadRequest, "this is retired execution history; fork to continue");
-            }
-            // A stored file may only name this session's own upload. This also
-            // fills `bytes` from the filesystem before the message is logged.
-            if let Err(error) = state
-                .sessions
-                .validate_user_attachments(&session_id, &mut attachments)
-                .await
-            {
-                return failed(error);
-            }
-            let system = origin
-                .as_ref()
-                .is_some_and(|o| o.session_id == "system");
-            // A system notice is durable or it is nothing: the sender retries
-            // it, and only a stable messageId makes a retry safe. It is not a
-            // Run's notice either, so it carries no task.
-            if system && message_id.is_none() {
-                return rejected(
-                    ErrorCode::BadRequest,
-                    "a system notice requires a stable messageId",
-                );
-            }
-            if system && task_run_id.is_some() {
-                return rejected(
-                    ErrorCode::BadRequest,
-                    "a system notice cannot carry a taskRunId",
-                );
-            }
-            // A local Agent caller is attributed by its verified identity, not
-            // by what it declares. Any other caller already acts as the owner,
-            // so a declared origin can only mark its text as Agent-written.
-            let origin = if system {
-                Some(genehub_proto::InputOrigin {
-                    machine_id: state.machine.machine_id.clone(),
-                    machine_name: Some(crate::link::default_display_name()),
-                    session_id: "system".to_string(),
-                })
-            } else {
-                match caller.session_controller_id() {
-                    Some(session_id) => Some(genehub_proto::InputOrigin {
-                        machine_id: state.machine.machine_id.clone(),
-                        machine_name: Some(crate::link::default_display_name()),
-                        session_id: session_id.to_string(),
-                    }),
-                    None => origin,
-                }
-            };
-            if let Some(message_id) = message_id {
-                // Ack the durable input, including identical retries, independently
-                // of the currently running Agent. The inbox routes its queued
-                // attachments when delivery can actually start; routing here
-                // rejects even a no-op selection while another turn is active.
-                return match state
-                    .sessions
-                    .accept_input(
-                        &session_id,
-                        message_id,
-                        text,
-                        attachments,
-                        task_run_id,
-                        // `system` is a statement about the text, not about the
-                        // caller: a script's notice keeps its origin when it has
-                        // one, but is never read as the Agent's own request.
-                        if system {
-                            "system"
-                        } else if origin.is_some() {
-                            "agent"
-                        } else {
-                            "user"
-                        },
-                        origin,
-                    )
-                    .await
-                {
-                    Ok(()) => Ok(Reply::Ack),
-                    Err(error) => failed(error),
-                };
-            }
-            if task_run_id.is_some() {
-                return rejected(
-                    ErrorCode::BadRequest,
-                    "taskRunId requires a stable messageId",
-                );
-            }
-            let media_tags = crate::agent_routing::media_tags_for_mimes(
-                attachments
-                    .iter()
-                    .map(|attachment| attachment.mime.as_str()),
-            );
-            if let Err(error) =
-                crate::agent_routing::route_session(state, &session_id, None, media_tags).await
-            {
-                return failed(error);
-            }
-            let providers = state.providers().await;
-            match state
-                .sessions
-                .send_attributed(
-                    &session_id,
-                    text,
-                    attachments,
-                    &providers,
-                    artifact_preview_base_url,
-                    continues_round,
-                    origin,
-                )
-                .await
-            {
-                Ok(_) => Ok(Reply::Ack),
-                Err(error) => failed(error),
-            }
         }).await,
 
         Request::SessionArtifactBegin {
@@ -1395,7 +1339,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::AgentRestart { .. } => Some("agent.restart"),
         Request::AgentTest { .. } => Some("agent.test"),
         Request::AgentRequestAnswer { .. } => Some("agent.requestAnswer"),
-        Request::SessionSend { .. } => Some("session.send"),
         Request::SessionArtifactBegin { .. } => Some("session.artifact.begin"),
         Request::SessionArtifactChunk { .. } => Some("session.artifact.chunk"),
         Request::SessionArtifactFinish { .. } => Some("session.artifact.finish"),

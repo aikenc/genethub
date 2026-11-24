@@ -254,16 +254,11 @@ describe.skipIf(
       onResync: () => {},
     });
 
-    await guest.call({
-      type: "session.send",
-      payload: {
+    await guest.act("session.send", {
         sessionId,
         text: "这个仓库能编译吗？",
         attachments: [],
-        artifactPreviewBaseUrl: null,
-        continuesRound: null,
-      },
-    });
+      });
     await waitFor(
       () => timeline.status === "idle" && timeline.items.length > 1,
       30_000,

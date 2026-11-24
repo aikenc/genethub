@@ -37,7 +37,7 @@ defineJourney({
     const missingId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     const missingEvents = await t.flows.main.attachEventLog(opened.client, missingId);
     opened.mock.script({ text: "continued" });
-    await opened.client.call({ type: "session.send", payload: { sessionId: missingId, messageId: "u_missing_media", text: "Inspect", attachments: [{ name: "gone.png", mime: "image/png", path: "gone.png" }], artifactPreviewBaseUrl: null, continuesRound: null } });
+    await act(opened.client, "session.send", { sessionId: missingId, messageId: "u_missing_media", text: "Inspect", attachments: [{ name: "gone.png", mime: "image/png", path: "gone.png" }] });
     await t.tools.waitUntil(() => missingEvents.some((item) => item.type === "turnCompleted" || item.type === "turnFailed"), 45_000);
     t.assertions.assert(missingEvents.some((item) => item.type === "turnCompleted"), "missing attachment blocked the turn");
     const body = JSON.stringify(opened.mock.requests.at(-1));

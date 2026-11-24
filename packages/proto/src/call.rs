@@ -117,11 +117,7 @@ fn guard_field(operation: &str) -> Option<&'static str> {
 fn id_field(operation: &str) -> Option<&'static str> {
     native_action(operation)
         .and_then(|(id, _)| (!id.is_empty()).then_some(id))
-        .or_else(|| {
-            crate::registry::CALL_RECEIPTS
-                .iter()
-                .find_map(|&(name, field)| (name == operation).then_some(field))
-        })
+
 }
 
 fn restore(

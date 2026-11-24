@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { defineSpecialty, daemonEndpoint, openWorkbenchPage, registerControlledAgent } from "../../framework/public.ts";
 
 defineSpecialty({
@@ -33,10 +34,7 @@ defineSpecialty({
     });
     browser = await openWorkbenchPage(t.openRoot, () => daemonEndpoint(opened.daemon), opened.workspaceId, sessionId);
     const page = browser.page;
-    const send = (messageId: string, text: string) => opened.client.call({
-      type: "session.send",
-      payload: { sessionId, messageId, text, attachments: [], artifactPreviewBaseUrl: null, continuesRound: null },
-    });
+    const send = (messageId: string, text: string) => act(opened.client, "session.send", { sessionId, messageId, text, attachments: [] });
     const rounds = async () => {
       const reply = await opened.client.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, throughRoundId: null, cursor: null, limit: 20 });
       if (!Array.isArray(reply?.rounds)) throw new Error("missing process rounds");
@@ -45,8 +43,8 @@ defineSpecialty({
 
     const firstId = "u_interrupted_process_first";
     const secondId = "u_interrupted_process_second";
-    const firstReply = await send(firstId, "FIRST_REQUEST");
-    t.note(JSON.stringify({ phase: "first-sent", reply: firstReply?.type }));
+    await send(firstId, "FIRST_REQUEST");
+    t.note(JSON.stringify({ phase: "first-sent" }));
     await t.tools.waitUntil(async () => {
       const current = await rounds();
       return current.length === 1 && current[0]?.outcome === "running";

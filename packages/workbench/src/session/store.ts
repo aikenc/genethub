@@ -1227,7 +1227,7 @@ return create<WorkbenchState>((set, get) => ({
     const { snapshot, replayed } = loaded;
     const typedSnapshot = snapshot as SessionSnapshot;
     const current = timelineOf(get(), sessionId);
-    const saved = client.identity?.features?.includes("session.input.v1") ? savedInputReceipts(client.identity.machineId, sessionId) : [];
+    const saved = client.identity ? savedInputReceipts(client.identity.machineId, sessionId) : [];
     const previous = { ...current, inputOutbox: [...(current.inputOutbox ?? []), ...saved.filter(input => !current.inputOutbox?.some(existing => existing.messageId === input.messageId))] };
     for (const input of previous.inputOutbox) {
       if (typedSnapshot.items.some(item => item.id === input.messageId) && client.identity) saveInputReceipt(client.identity.machineId, sessionId, input, true);
@@ -1518,163 +1518,18 @@ return create<WorkbenchState>((set, get) => ({
     set({ previewFloat: null });
   },
 
-  async send(text, attachments = [], videoFiles = [], files = []) {
-    if (files.length > 0 && !get().client?.identity?.features?.includes("session.file-upload.v1")) {
-      set({ notice: "当前 daemon 不支持文件上传，请升级后重试" });
-      return false;
-    }
-    if (get().client?.identity?.features?.includes("session.input.v1")) {
-      return await sendDurableInput(get, set, text, attachments, undefined, videoFiles, files);
-    }
-    // The previous complaint goes away as the next attempt starts, so a stale
-    // line does not get read as a description of what just happened.
-    set({ notice: null });
-    const active = get().activeSessionId;
-    const originClient = get().client;
-    const originDraft = get().draft?.localId;
-    const machine = originClient?.identity?.machineId;
-    const originKey = machine && (active || originDraft) ? `outbox:${machine}:${active || originDraft}` : null;
-    // Only one message may be in flight. The daemon enforces this too, but its
-    // refusal arrives as a red line about a turn already running — which is a
-    // report of our own double send, not news the reader can act on.
-    //
-    // A failed message is not in flight: it is waiting for a decision, and
-    // typing a new one is a decision. It gives up its place here rather than
-    // silently swallowing the next thing the user says.
-    const inFlight = active ? timelineOf(get(), active).pending : get().timeline.pending;
-    if (inFlight && !inFlight.error) return false;
-
-    // On screen before anything leaves this machine, and before the round trips
-    // in `start`. Everything below can take seconds.
-    const pending: PendingMessage = {
-      text,
-      attachments,
-      videoFiles,
-      ...(files.length > 0 ? { files } : {}),
-      sentAtMs: Date.now(),
-      error: null,
-    };
-    // Park it on whatever timeline is on screen, including a draft that has
-    // no session id yet. Otherwise the send control stays Send for the whole
-    // of `session.create`.
-    set((state) => {
-      const sessionId = state.activeSessionId;
-      const current = sessionId ? timelineOf(state, sessionId) : state.timeline;
-      const timeline = { ...current, pending };
-      return {
-        timeline,
-        ...(sessionId
-          ? { sessionTimelines: { ...state.sessionTimelines, [sessionId]: timeline } }
-          : {}),
-      };
-    });
-
-    if (originKey) saveLocalValue(originKey, {text, attachmentCount:attachments.length});
-
-    // This is where a draft becomes a conversation: the machine hears about it
-    // at the first message, not when the button was pressed.
-    const sessionId = await start(get, set, pending);
-    if (!sessionId) {
-      // `asked` has already said why, if anything was asked at all. With a
-      // session there is a bubble to mark; a conversation that could not even be
-      // created has nowhere to put one, so the text goes back to the composer
-      // rather than nowhere — it only exists here.
-      if (get().client !== originClient) return false;
-      if (active) failPending(active, set, get().notice ?? "无法开始会话");
-      else if (get().draft?.localId === originDraft)
-        set((state) => ({
-          restoreDraft: { text, attachments, ...(videoFiles.length > 0 ? { videoFiles } : {}), ...(files.length > 0 ? { files } : {}) },
-          timeline: { ...state.timeline, pending: null },
-        }));
-      return false;
-    }
-
-    const sentKey = machine ? `outbox:${machine}:${sessionId}` : null;
-    if (sentKey) saveLocalValue(sentKey, {text, attachmentCount:attachments.length});
-    if (originKey && originKey !== sentKey) saveLocalValue(originKey, null);
-    if (machine && originDraft && !active) forgetDraftIdentity(machine, originDraft);
-    try {
-      await ensureWorkbenchTagRoute(get, set, require_(originClient), sessionId, pending);
-      const uploadedVideos = await uploadChatVideos(get, sessionId, videoFiles);
-      const uploadedFiles = await uploadChatFiles(get, sessionId, files);
-      const sentAttachments = [...attachments, ...uploadedVideos, ...uploadedFiles];
-      // Artifact Preview URLs are bound at chat/document render time from the
-      // current workspace roots. Agents emit relative/absolute file paths; the
-      // daemon teaches path-linking rules (not a deployment-specific prefix).
-      await require_(originClient).call({
-        type: "session.send",
-        // Continuing a round after an interrupt is not wired into the UI
-        // yet — every message from here is a fresh round until it is
-        // (docs/agent-analysis-substrate-proposal.md §3.2).
-        payload: {
-          sessionId,
-          text,
-          attachments: sentAttachments,
-          artifactPreviewBaseUrl: null,
-          continuesRound: null,
-        },
-      });
-      if (sentKey) saveLocalValue(sentKey, null);
-      if (get().client !== originClient) return false;
-      // The daemon publishes the user message before it answers this call, and
-      // replies and events share one socket in arrival order, so the real item
-      // is already here. This is the second of the two ways the placeholder
-      // goes away, and it costs nothing to keep both (`timeline.apply` has the
-      // other): a reply that never comes must not leave a bubble behind.
-      patchTimeline(sessionId, set, (timeline) => ({
-        pending: null,
-        status: timeline.status === "idle" ? "running" : timeline.status,
-      }));
-      return true;
-    } catch (error) {
-      // A lost connection is not a failed send. The prompt may well have been
-      // taken — `ConnectionOutcomeUnknownError` exists to say exactly that —
-      // and calling it a failure would put a second bubble next to the real one
-      // as soon as the replay lands. Leave it pending; the resync decides.
-      if (error instanceof ConnectionOutcomeUnknownError || get().client !== originClient) return false;
-      const message = error instanceof Error ? error.message : String(error);
-      failPending(sessionId, set, message);
-      set({ notice: message });
-      return false;
-    }
+  send(text, attachments = [], videoFiles = [], files = []) {
+    return sendDurableInput(get, set, text, attachments, undefined, videoFiles, files);
   },
 
   async retryPending(messageId) {
-    if (messageId) {
-      const sessionId = get().activeSessionId;
-      const input = sessionId ? timelineOf(get(), sessionId).inputOutbox?.find(input => input.messageId === messageId) : null;
-      if (input) await sendDurableInput(get, set, input.text, input.attachments, input);
-      return;
-    }
     const sessionId = get().activeSessionId;
-    if (!sessionId) return;
-    const pending = timelineOf(get(), sessionId).pending;
-    if (!pending?.error) return;
-    // Cleared first, or `send` would take this for a message already in flight.
-    patchTimeline(sessionId, set, () => ({ pending: null }));
-    await get().send(pending.text, pending.attachments, pending.videoFiles, pending.files);
+    const input = sessionId ? timelineOf(get(), sessionId).inputOutbox?.find(item => item.messageId === messageId) : undefined;
+    if (input) await sendDurableInput(get, set, input.text, input.attachments, input);
   },
 
-  editPending(messageId) {
-    if (messageId) {
-      // Unknown delivery must be reconciled with its original identity first.
-      set({ notice: "这条消息的接收结果尚未确认；请先重试核对，再发送修改要求。" });
-      return;
-    }
-    const sessionId = get().activeSessionId;
-    if (!sessionId) return;
-    const pending = timelineOf(get(), sessionId).pending;
-    if (!pending?.error) return;
-    patchTimeline(sessionId, set, () => ({ pending: null }));
-    set({
-      notice: null,
-      restoreDraft: {
-        text: pending.text,
-        attachments: pending.attachments,
-        ...(pending.videoFiles?.length ? { videoFiles: pending.videoFiles } : {}),
-        ...(pending.files?.length ? { files: pending.files } : {}),
-      },
-    });
+  editPending() {
+    set({ notice: "这条消息的接收结果尚未确认；请先重试核对，再发送修改要求。" });
   },
 
   restoredDraft() {
@@ -2573,11 +2428,13 @@ async function readAndApplyTrunks(
 async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: string, attachments: Attachment[], retry?: PendingMessage, videoFiles: File[] = [], files: File[] = []): Promise<boolean> {
   const client = get().client;
   const machine = client?.identity?.machineId;
+  set({ notice: null });
   const pendingVideos = retry?.videoFiles ?? videoFiles;
   const pendingFiles = retry?.files ?? files;
   const restore = { text, attachments, ...(pendingVideos.length > 0 ? { videoFiles: pendingVideos } : {}), ...(pendingFiles.length > 0 ? { files: pendingFiles } : {}) };
   if (!client || !machine) { set({ notice: "连接恢复后再发送。", restoreDraft: restore }); return false; }
-  const origin = get().activeSessionId;
+  const { activeSessionId: origin, draft } = get();
+  const draftId = draft?.localId;
   if (!origin && get().timeline.pending) { set({ restoreDraft: restore }); return false; }
   // A Session can receive a new independent request while its squad works.
   // Do not silently bind arbitrary chat to the sole existing task. Explicit
@@ -2585,7 +2442,12 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
   const input: PendingMessage = retry ?? { messageId: `u_${crypto.randomUUID().replaceAll("-", "")}`, text, attachments, videoFiles: pendingVideos.length > 0 ? pendingVideos : undefined, files: pendingFiles.length > 0 ? pendingFiles : undefined, sentAtMs: Date.now(), error: null };
   if (!origin) set(state => ({ timeline: { ...state.timeline, pending: input } }));
   const sessionId = origin ?? await start(get, set, input);
-  if (!sessionId || get().client !== client) { if (get().client === client) set({ restoreDraft: restore }); return false; }
+  if (get().client !== client) return false;
+  if (!sessionId) {
+    set(state => state.timeline.pending === input ? { restoreDraft: restore, timeline: { ...state.timeline, pending: null } } : {});
+    return false;
+  }
+  if (!origin && draftId) forgetDraftIdentity(machine, draftId);
   patchTimeline(sessionId, set, timeline => ({ pending: timeline.pending?.messageId === input.messageId ? null : timeline.pending,
     inputOutbox: [...(timeline.inputOutbox ?? []).filter(item => item.messageId !== input.messageId), { ...input, error: null }] }));
   saveInputReceipt(machine, sessionId, input);
@@ -2623,13 +2485,23 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
       input.attachments = sentAttachments;
       input.files = undefined;
     }
-    await client.call({ type: "session.send", payload: { sessionId, messageId: input.messageId, taskRunId: input.taskRunId, text: input.text, attachments: sentAttachments, artifactPreviewBaseUrl: null, continuesRound: null } });
+    if (get().client !== client) return false;
+    saveInputReceipt(machine, sessionId, input);
+    patchTimeline(sessionId, set, timeline => ({ inputOutbox: timeline.inputOutbox?.map(item =>
+      item.messageId === input.messageId ? input : item) }));
+    await client.act("session.send", {
+      sessionId, messageId: input.messageId, taskRunId: input.taskRunId, text: input.text, attachments: sentAttachments,
+    });
     saveInputReceipt(machine, sessionId, input, true);
     if (get().client === client) patchTimeline(sessionId, set, timeline => ({ inputOutbox: timeline.inputOutbox?.filter(item => item.messageId !== input.messageId) }));
     return true;
   } catch (error) {
     const message = error instanceof ConnectionOutcomeUnknownError ? "接收结果待核对；重试会使用原消息 ID。" : error instanceof Error ? error.message : String(error);
-    if (get().client === client) patchTimeline(sessionId, set, timeline => ({ inputOutbox: timeline.inputOutbox?.map(item => item.messageId === input.messageId ? { ...item, error: message } : item) }));
+    if (get().client === client) {
+      patchTimeline(sessionId, set, timeline => ({ inputOutbox: timeline.inputOutbox?.map(item =>
+        item.messageId === input.messageId ? { ...input, error: message } : item) }));
+      if (!(error instanceof ConnectionOutcomeUnknownError)) set({ notice: message });
+    }
     return false;
   }
 }
@@ -2762,13 +2634,6 @@ function adoptRoutedSession(summary: SessionSummary, set: Setter): void {
           }
         : current.timeline,
   }));
-}
-
-/** Marks a message as definitely not sent, keeping its text where it can be reused. */
-function failPending(sessionId: string, set: Setter, message: string): void {
-  patchTimeline(sessionId, set, (timeline) =>
-    timeline.pending ? { pending: { ...timeline.pending, error: message } } : {},
-  );
 }
 
 /** Records a choice made before there was a session to make it on. */

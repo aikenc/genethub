@@ -663,6 +663,7 @@ describe("the first run", () => {
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.create": () => ({ type: "session", data: session("s1", 0) }),
     });
+    Object.assign(client, { identity: { machineId: "m_onboarding" } });
     await start(client, hostWith());
 
     await userEvent.type(await screen.findByPlaceholderText(/描述任务/), "在这里改一行{Enter}");

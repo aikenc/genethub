@@ -104,39 +104,6 @@ pub enum Request {
         session_id: String,
         blobs: Vec<BlobRef>,
     },
-    #[serde(rename = "session.send", rename_all = "camelCase")]
-    SessionSend {
-        /// Opts into durable receipt before Agent delivery. Retries must reuse
-        /// the same ID and exact payload; absence keeps legacy send semantics.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        message_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        task_run_id: Option<String>,
-        session_id: String,
-        text: String,
-        #[serde(default)]
-        attachments: Vec<Attachment>,
-        /// Deprecated wire field. Current clients always send `null`; Preview
-        /// locators are rebound in the workbench from relative/absolute paths.
-        /// Kept so older clients remain deserializable.
-        artifact_preview_base_url: Option<String>,
-        /// Claims this message as a continuation of a round left open by an
-        /// interrupt, rather than a new one. Only interrupts need this: the
-        /// daemon auto-stitches approval and guidance continuations on its
-        /// own, because those are unambiguous (`docs/architecture.md`'s
-        /// analysis substrate proposal §3.2). Absent, unknown, or naming a
-        /// round that already ended, this is treated as a new round — a
-        /// wrong stitch is a worse failure than an extra round.
-        continues_round: Option<String>,
-        /// The Agent Session that wrote this message, declared by its daemon
-        /// when it forwards the send to another machine. A local Agent caller's
-        /// own identity replaces whatever it declares here.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        origin: Option<crate::timeline::InputOrigin>,
-    },
     /// Starts a daemon-owned runtime artifact bundle inside this session.
     ///
     /// File bytes travel separately through bounded chunks. The declared
@@ -345,6 +312,35 @@ action_arguments! {
         pub operation: WorkspaceLifecycle,
         #[ts(optional)]
         pub stop: Option<bool>,
+    }
+    SessionSendArgs {
+        /// Opts into durable receipt before Agent delivery. Retries must reuse
+        /// the same ID and exact payload; absence keeps legacy send semantics.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub task_run_id: Option<String>,
+        pub session_id: String,
+        pub text: String,
+        #[serde(default)]
+        pub attachments: Vec<Attachment>,
+        /// Claims this message as a continuation of a round left open by an
+        /// interrupt, rather than a new one. Only interrupts need this: the
+        /// daemon auto-stitches approval and guidance continuations on its
+        /// own, because those are unambiguous (`docs/architecture.md`'s
+        /// analysis substrate proposal §3.2). Absent, unknown, or naming a
+        /// round that already ended, this is treated as a new round — a
+        /// wrong stitch is a worse failure than an extra round.
+        #[ts(optional)]
+        pub continues_round: Option<String>,
+        /// The Agent Session that wrote this message, declared by its daemon
+        /// when it forwards the send to another machine. A local Agent caller's
+        /// own identity replaces whatever it declares here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub origin: Option<crate::timeline::InputOrigin>,
     }
     GitCommitArgs {
         pub workspace_id: String,

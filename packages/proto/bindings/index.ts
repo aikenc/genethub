@@ -1101,7 +1101,7 @@ inputModalities?: Array<string>,
  */
 supportsFast: boolean, };
 
-export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "fileAccess.configure", "payload": FileAccessConfigureArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null } | { "type": "hub.pair", "payload": HubEnrollment } | { "type": "hub.trial", "payload": HubEnrollment } | { "type": "hub.claimLink", "payload": null } | { "type": "hub.connect", "payload": HubConnectionTarget } | { "type": "hub.unpair", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs } | { "type": "session.interrupt", "payload": SessionQuery } | { "type": "session.close", "payload": SessionQuery } | { "type": "session.delete", "payload": SessionQuery } | { "type": "session.drafts.replace", "payload": SessionDraftsArgs } | { "type": "session.previewAnnotations.edit", "payload": SessionChange<PreviewAnnotationEdit> } | { "type": "session.configure", "payload": SessionChange<SessionRuntimeChange> } | { "type": "session.route", "payload": SessionRouteArgs } | { "type": "session.switchAgent", "payload": SessionSwitchAgentArgs } | { "type": "session.updateMeta", "payload": SessionMetaUpdateArgs } | { "type": "workspace.open", "payload": WorkspaceOpenArgs } | { "type": "workspace.addRoot", "payload": WorkspaceAddRootArgs } | { "type": "workspace.rename", "payload": WorkspaceRenameArgs } | { "type": "workspace.lifecycle", "payload": WorkspaceLifecycleArgs } | { "type": "git.commit", "payload": GitCommitArgs } | { "type": "directory.mkdir", "payload": DirectoryMkdirArgs };
+export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "fileAccess.configure", "payload": FileAccessConfigureArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null } | { "type": "hub.pair", "payload": HubEnrollment } | { "type": "hub.trial", "payload": HubEnrollment } | { "type": "hub.claimLink", "payload": null } | { "type": "hub.connect", "payload": HubConnectionTarget } | { "type": "hub.unpair", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs } | { "type": "session.interrupt", "payload": SessionQuery } | { "type": "session.close", "payload": SessionQuery } | { "type": "session.delete", "payload": SessionQuery } | { "type": "session.drafts.replace", "payload": SessionDraftsArgs } | { "type": "session.previewAnnotations.edit", "payload": SessionChange<PreviewAnnotationEdit> } | { "type": "session.configure", "payload": SessionChange<SessionRuntimeChange> } | { "type": "session.route", "payload": SessionRouteArgs } | { "type": "session.switchAgent", "payload": SessionSwitchAgentArgs } | { "type": "session.updateMeta", "payload": SessionMetaUpdateArgs } | { "type": "workspace.open", "payload": WorkspaceOpenArgs } | { "type": "workspace.addRoot", "payload": WorkspaceAddRootArgs } | { "type": "workspace.rename", "payload": WorkspaceRenameArgs } | { "type": "workspace.lifecycle", "payload": WorkspaceLifecycleArgs } | { "type": "session.send", "payload": SessionSendArgs } | { "type": "git.commit", "payload": GitCommitArgs } | { "type": "directory.mkdir", "payload": DirectoryMkdirArgs };
 
 /**
  * How a peer proves possession of an end-to-end secret during carrier setup.
@@ -1378,34 +1378,7 @@ export type RemoteAccessChannel = { id: number, url: string, online: boolean, };
  */
 export type Reply = { "type": "previewFeedback", "data": PreviewFeedbackResponse } | { "type": "client.debug", "data": ClientDebugResponse } | { "type": "agentTestResult", "data": { passed: boolean, output: string, } } | { "type": "speechCapabilities", "data": SpeechCapabilities } | { "type": "speechFeedbackReceipt", "data": SpeechFeedbackReceipt } | { "type": "session", "data": SessionSummary } | { "type": "forkTransfer", "data": ForkTransfer } | { "type": "blobs", "data": Array<BlobPayload> } | { "type": "sessionArtifactUpload", "data": SessionArtifactUpload } | { "type": "sessionArtifact", "data": SessionArtifactBundle } | { "type": "accessSetup", "data": AccessSetupResult } | { "type": "ack" };
 
-export type Request = { "type": "preview.feedback", "payload": PreviewFeedbackRequest } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "agent.refresh" } | { "type": "agent.action", "payload": { agentId: string, actionId: string, } } | { "type": "agent.restart", "payload": { agentId: string, reset: boolean, } } | { "type": "agent.test", "payload": { agentId: string, live: boolean, } } | { "type": "agent.requestAnswer", "payload": { agentId: string, requestId: string, outcome: AgentRequestOutcome, } } | { "type": "blob.read", "payload": { sessionId: string, blobs: Array<BlobRef>, } } | { "type": "session.send", "payload": { 
-/**
- * Opts into durable receipt before Agent delivery. Retries must reuse
- * the same ID and exact payload; absence keeps legacy send semantics.
- */
-messageId?: string, taskRunId?: string, sessionId: string, text: string, attachments: Array<Attachment>, 
-/**
- * Deprecated wire field. Current clients always send `null`; Preview
- * locators are rebound in the workbench from relative/absolute paths.
- * Kept so older clients remain deserializable.
- */
-artifactPreviewBaseUrl: string | null, 
-/**
- * Claims this message as a continuation of a round left open by an
- * interrupt, rather than a new one. Only interrupts need this: the
- * daemon auto-stitches approval and guidance continuations on its
- * own, because those are unambiguous (`docs/architecture.md`'s
- * analysis substrate proposal §3.2). Absent, unknown, or naming a
- * round that already ended, this is treated as a new round — a
- * wrong stitch is a worse failure than an extra round.
- */
-continuesRound: string | null, 
-/**
- * The Agent Session that wrote this message, declared by its daemon
- * when it forwards the send to another machine. A local Agent caller's
- * own identity replaces whatever it declares here.
- */
-origin?: InputOrigin, } } | { "type": "session.artifact.begin", "payload": { sessionId: string, files: Array<SessionArtifactFile>, metadata: JsonValue, } } | { "type": "session.artifact.chunk", "payload": { sessionId: string, uploadId: string, fileIndex: number, offset: number, dataBase64: string, } } | { "type": "session.artifact.finish", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.artifact.abort", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.fork", "payload": { sessionId: string, turnId: string, } & ({ target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, }) } | { "type": "session.forkExport", "payload": { sessionId: string, turnId: string, } } | { "type": "session.forkImport", "payload": { transfer: ForkTransfer, } & ({ target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, }) } | { "type": "session.import", "payload": { workspaceId: string, candidateId: string, } } | { "type": "session.respondPermission", "payload": { sessionId: string, requestId: string, outcome: PermissionOutcome, } } | { "type": "session.ask", "payload": { sessionId: string, requestId: string, title: string, questions: Array<InteractionQuestion>, } } | { "type": "speech.settings.setQwen3", "payload": { 
+export type Request = { "type": "preview.feedback", "payload": PreviewFeedbackRequest } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "agent.refresh" } | { "type": "agent.action", "payload": { agentId: string, actionId: string, } } | { "type": "agent.restart", "payload": { agentId: string, reset: boolean, } } | { "type": "agent.test", "payload": { agentId: string, live: boolean, } } | { "type": "agent.requestAnswer", "payload": { agentId: string, requestId: string, outcome: AgentRequestOutcome, } } | { "type": "blob.read", "payload": { sessionId: string, blobs: Array<BlobRef>, } } | { "type": "session.artifact.begin", "payload": { sessionId: string, files: Array<SessionArtifactFile>, metadata: JsonValue, } } | { "type": "session.artifact.chunk", "payload": { sessionId: string, uploadId: string, fileIndex: number, offset: number, dataBase64: string, } } | { "type": "session.artifact.finish", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.artifact.abort", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.fork", "payload": { sessionId: string, turnId: string, } & ({ target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, }) } | { "type": "session.forkExport", "payload": { sessionId: string, turnId: string, } } | { "type": "session.forkImport", "payload": { transfer: ForkTransfer, } & ({ target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, }) } | { "type": "session.import", "payload": { workspaceId: string, candidateId: string, } } | { "type": "session.respondPermission", "payload": { sessionId: string, requestId: string, outcome: PermissionOutcome, } } | { "type": "session.ask", "payload": { sessionId: string, requestId: string, title: string, questions: Array<InteractionQuestion>, } } | { "type": "speech.settings.setQwen3", "payload": { 
 /**
  * Selects the deterministic no-model protocol Stub. Optional so an
  * older client changing prompt terms does not change runtime mode.
@@ -1749,6 +1722,29 @@ export type SessionRouteArgs = { sessionId: string, tags: Array<string>, mediaTa
  * acknowledge individual controls, so a single call changes one value.
  */
 export type SessionRuntimeChange = { modelId: string, } | { modeId: string, } | { effortId: string, } | { fast: boolean, } | { axisId: string, valueId: string, };
+
+export type SessionSendArgs = { 
+/**
+ * Opts into durable receipt before Agent delivery. Retries must reuse
+ * the same ID and exact payload; absence keeps legacy send semantics.
+ */
+messageId?: string, taskRunId?: string, sessionId: string, text: string, attachments: Array<Attachment>, 
+/**
+ * Claims this message as a continuation of a round left open by an
+ * interrupt, rather than a new one. Only interrupts need this: the
+ * daemon auto-stitches approval and guidance continuations on its
+ * own, because those are unambiguous (`docs/architecture.md`'s
+ * analysis substrate proposal §3.2). Absent, unknown, or naming a
+ * round that already ended, this is treated as a new round — a
+ * wrong stitch is a worse failure than an extra round.
+ */
+continuesRound?: string, 
+/**
+ * The Agent Session that wrote this message, declared by its daemon
+ * when it forwards the send to another machine. A local Agent caller's
+ * own identity replaces whatever it declares here.
+ */
+origin?: InputOrigin, };
 
 /**
  * Everything a client needs to render a session from scratch.

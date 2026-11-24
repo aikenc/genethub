@@ -49,8 +49,8 @@ check("inbox-recovery", "an interrupted .read claim keeps complete text, origina
   t.assertions.assert((await r.snapshot(target)).summary.inputSummary?.paused && existsSync(claim), "hook lifted a Human pause or consumed an unacknowledged claim");
   const body = `用途: ${entry.purpose}\n发送方: ${entry.sender}\n${entry.ref ? `ref: ${entry.ref}\n` : ""}\n${entry.text}`;
   // Actual receipt exists, but its caller died before updating the local claim.
-  await r.client.call({ type: "session.send", payload: { sessionId: target, text: body, messageId: entry.messageId,
-    attachments: [], artifactPreviewBaseUrl: null, continuesRound: null, origin: { machineId: "script", sessionId: "system" } } });
+  await act(r.client, "session.send", { sessionId: target, text: body, messageId: entry.messageId,
+    attachments: [], origin: { machineId: "script", sessionId: "system" } });
   // A real Human message is the only operation that may resume the pause.
   await r.send(target, "resume explicitly");
   await t.tools.waitUntil(async () => !(await r.snapshot(target)).summary.inputSummary?.paused, 15000);
@@ -155,8 +155,8 @@ check("inbox-collision-retains-original", "a platform conflict retains the compl
   r.ok(["send","--to",target,"--kind","report","ORIGINAL_USER_CORRECTION"]);
   const inbox = r.state("inbox",`${target}.jsonl`), claim = `${inbox}.read`;
   const original = readFileSync(inbox,"utf8"), entry = JSON.parse(original.trim()); renameSync(inbox,claim);
-  await r.client.call({type:"session.send",payload:{sessionId:target,text:"different accepted content",messageId:entry.messageId,
-    attachments:[],artifactPreviewBaseUrl:null,continuesRound:null,origin:{machineId:"script",sessionId:"system"}}});
+  await act(r.client, "session.send", {sessionId:target,text:"different accepted content",messageId:entry.messageId,
+    attachments:[],origin:{machineId:"script",sessionId:"system"}});
   await r.send(target,"resume"); await idle(t,r,target); r.ok(["hook"]);
   t.assertions.assert(existsSync(claim) && readFileSync(claim,"utf8") === original,"conflicting receipt erased or rewrote original input");
   const diagnostics = () => existsSync(r.state("notes")) ? readdirSync(r.state("notes"))

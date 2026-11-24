@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { randomBytes } from "node:crypto";
 import type { PermissionOutcome, SessionSnapshot } from "@genehub/proto";
 import { connectProductClient, daemonEndpoint, defineSpecialty, runGenet } from "../../framework/public.ts";
@@ -30,9 +31,8 @@ for (const scenario of ["waiting", "restart-waiting", "answer-round", "cancel", 
       const messageId = "u_" + randomBytes(16).toString("hex");
       // Isolate the history defect from the durable dispatcher defect. The
       // compatibility path must retain answers as well as the Workbench path.
-      await client.call({ type: "session.send", payload: { sessionId: session.sessionId,
-        ...(scenario === "history" ? {} : { messageId }), text: "请给我输入框和选择", attachments: [],
-        artifactPreviewBaseUrl: null, continuesRound: null } });
+      await act(client, "session.send", { sessionId: session.sessionId,
+        ...(scenario === "history" ? {} : { messageId }), text: "请给我输入框和选择", attachments: [] });
       if (scenario === "missing-usage") {
         await t.tools.waitUntil(async () => (await snapshot()).items.some(i => i.type === "turnSummary"), 15_000);
         const stats = (await snapshot()).items.find(i => i.type === "turnSummary");

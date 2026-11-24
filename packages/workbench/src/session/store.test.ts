@@ -398,8 +398,16 @@ describe("a message that has been sent and not yet confirmed", () => {
 
   function sendingClient() {
     let onEvent: ((event: SequencedEvent) => void) | null = null;
-    const calls: { request: { type: string; payload?: { text?: string } }; settle: ReturnType<typeof deferred<unknown>> }[] = [];
+    const calls: { request: { type: string; payload?: { text?: string; messageId?: string } }; settle: ReturnType<typeof deferred<unknown>> }[] = [];
+    const submit = (request: { type: string; payload?: { text?: string; messageId?: string } }) => {
+      const settle = deferred<unknown>();
+      calls.push({ request, settle });
+      return settle.promise;
+    };
     const client = {
+      identity: { machineId: "m_send" },
+      readScope: async () => ({ items: [] }),
+      act(type: string, payload: { text?: string; messageId?: string }) { return submit({ type, payload }); },
       subscribe: async (
         _sessionId: string,
         handlers: { onEvent: (event: SequencedEvent) => void },
@@ -412,14 +420,11 @@ describe("a message that has been sent and not yet confirmed", () => {
         };
       },
       unsubscribe: async () => {},
-      call: (request: { type: string; payload?: { text?: string } }) => {
-        const settle = deferred<unknown>();
-        calls.push({ request, settle });
-        return settle.promise;
-      },
+      call: submit,
     } as unknown as Client;
+    const pending = () => useWorkbench.getState().timeline.inputOutbox ?? [];
     return {
-      client,
+      client, pending,
       calls,
       sends: () => calls.filter((call) => call.request.type === "session.send"),
       fire: (event: SequencedEvent) => onEvent?.(event),
@@ -427,14 +432,14 @@ describe("a message that has been sent and not yet confirmed", () => {
   }
 
   it("is on screen before the daemon has answered, and replaced by the echo", async () => {
-    const { client, sends, fire } = sendingClient();
+    const { client, sends, fire, pending } = sendingClient();
     useWorkbench.setState({ client });
     await useWorkbench.getState().selectSession("s1");
 
     const inFlight = useWorkbench.getState().send("重构存储层");
     // Synchronously, before anything has left this machine.
-    expect(useWorkbench.getState().timeline.pending?.text).toBe("重构存储层");
-    expect(useWorkbench.getState().timeline.pending?.error).toBeNull();
+    expect(pending()[0]?.text).toBe("重构存储层");
+    expect(pending()[0]?.error).toBeNull();
     await handedOver();
 
     // The real item arrives before the reply, which is the order the daemon
@@ -445,30 +450,30 @@ describe("a message that has been sent and not yet confirmed", () => {
       event: {
         type: "item",
         turnId: "t1",
-        item: { type: "userMessage", id: "u1", text: "重构存储层", attachments: [] },
+        item: { type: "userMessage", id: sends()[0]!.request.payload!.messageId, text: "重构存储层", attachments: [] },
       },
     } as unknown as SequencedEvent);
-    expect(useWorkbench.getState().timeline.pending).toBeNull();
+    expect(pending()).toHaveLength(0);
     expect(useWorkbench.getState().timeline.items).toHaveLength(1);
     expect(useWorkbench.getState().timeline.status).toBe("running");
 
     sends()[0]!.settle.resolve({ type: "ok" });
     await inFlight;
-    expect(useWorkbench.getState().timeline.pending).toBeNull();
+    expect(pending()).toHaveLength(0);
   });
 
   it("clears on the reply too, so a lost event cannot leave a bubble behind", async () => {
-    const { client, sends } = sendingClient();
+    const { client, sends, pending } = sendingClient();
     useWorkbench.setState({ client, activeSessionId: "s1" });
 
     const inFlight = useWorkbench.getState().send("跑一下测试");
-    expect(useWorkbench.getState().timeline.pending).not.toBeNull();
+    expect(pending()).toHaveLength(1);
     await handedOver();
     sends()[0]!.settle.resolve({ type: "ok" });
     await inFlight;
 
-    expect(useWorkbench.getState().timeline.pending).toBeNull();
-    expect(useWorkbench.getState().timeline.status).toBe("running");
+    expect(pending()).toHaveLength(0);
+    expect(useWorkbench.getState().timeline.status).toBe("idle");
   });
 
   it("parks the placeholder on a draft before the session exists", () => {
@@ -492,18 +497,20 @@ describe("a message that has been sent and not yet confirmed", () => {
     expect(useWorkbench.getState().timeline.pending?.error).toBeNull();
   });
 
-  it("refuses a second send instead of earning the daemon's refusal", async () => {
-    const { client, sends } = sendingClient();
+  it("gives independent queued messages distinct durable identifiers", async () => {
+    const { client, sends, pending } = sendingClient();
     useWorkbench.setState({ client, activeSessionId: "s1" });
 
     const first = useWorkbench.getState().send("第一条");
-    await useWorkbench.getState().send("第二条");
+    const second = useWorkbench.getState().send("第二条");
     await handedOver();
 
-    expect(sends()).toHaveLength(1);
-    expect(useWorkbench.getState().timeline.pending?.text).toBe("第一条");
-    sends()[0]!.settle.resolve({ type: "ok" });
-    await first;
+    expect(sends()).toHaveLength(2);
+    expect(pending().map(item => item.text)).toEqual(["第一条", "第二条"]);
+    expect(sends()[0]!.request.payload?.messageId).not.toBe(sends()[1]!.request.payload?.messageId);
+    sends()[0]!.settle.resolve(null);
+    sends()[1]!.settle.resolve(null);
+    await Promise.all([first, second]);
   });
 
   it("keeps a definitely failed message where it can be retried unchanged", async () => {
@@ -515,15 +522,15 @@ describe("a message that has been sent and not yet confirmed", () => {
     sends()[0]!.settle.reject(new Error("cursor-agent is not installed"));
     await inFlight;
 
-    const failed = useWorkbench.getState().timeline.pending;
+    const failed = useWorkbench.getState().timeline.inputOutbox?.[0];
     expect(failed?.text).toBe("启动 Cursor 试试");
     expect(failed?.error).toBe("cursor-agent is not installed");
     expect(useWorkbench.getState().notice).toBe("cursor-agent is not installed");
 
-    const retried = useWorkbench.getState().retryPending();
+    const retried = useWorkbench.getState().retryPending(failed?.messageId);
     await handedOver();
     expect(sends()).toHaveLength(2);
-    expect(sends()[1]!.request.payload?.text).toBe("启动 Cursor 试试");
+    expect(sends()[1]!.request.payload).toEqual(sends()[0]!.request.payload);
     sends()[1]!.settle.resolve({ type: "ok" });
     await retried;
   });
@@ -539,9 +546,9 @@ describe("a message that has been sent and not yet confirmed", () => {
 
     // The prompt may well have been taken. Calling this a failure would put a
     // second bubble next to the real one as soon as the replay lands.
-    const pending = useWorkbench.getState().timeline.pending;
+    const pending = useWorkbench.getState().timeline.inputOutbox?.[0];
     expect(pending?.text).toBe("提交一下");
-    expect(pending?.error).toBeNull();
+    expect(pending?.error).toContain("待核对");
   });
 
   it("lets a new message through while a failed one is still on screen", async () => {
@@ -552,21 +559,22 @@ describe("a message that has been sent and not yet confirmed", () => {
     await handedOver();
     sends()[0]!.settle.reject(new Error("nope"));
     await failed;
-    expect(useWorkbench.getState().timeline.pending?.error).toBe("nope");
+    expect(useWorkbench.getState().timeline.inputOutbox?.[0]?.error).toBe("nope");
 
     // Typing something else instead of retrying used to be swallowed by the
     // in-flight guard, which counted a failure as a message still on its way.
     const second = useWorkbench.getState().send("第二次");
     await handedOver();
     expect(sends()).toHaveLength(2);
-    expect(useWorkbench.getState().timeline.pending?.text).toBe("第二次");
-    expect(useWorkbench.getState().timeline.pending?.error).toBeNull();
+    expect(useWorkbench.getState().timeline.inputOutbox?.[1]?.text).toBe("第二次");
+    expect(useWorkbench.getState().timeline.inputOutbox?.[1]?.error).toBeNull();
     sends()[1]!.settle.resolve({ type: "ok" });
     await second;
   });
 
   it("returns the text to the composer when there was no conversation to send into", async () => {
     const client = {
+      identity: { machineId: "m_send" },
       call: async () => ({ type: "error" }),
       unsubscribe: async () => {},
     } as unknown as Client;
@@ -594,7 +602,7 @@ describe("a message that has been sent and not yet confirmed", () => {
     expect(useWorkbench.getState().timeline.pending).toBeNull();
   });
 
-  it("hands a failed message back to the composer when it is to be edited", async () => {
+  it("preserves the input and attachments until a failed admission is reconciled", async () => {
     const { client, sends } = sendingClient();
     useWorkbench.setState({ client, activeSessionId: "s1" });
 
@@ -605,10 +613,12 @@ describe("a message that has been sent and not yet confirmed", () => {
     sends()[0]!.settle.reject(new Error("nope"));
     await inFlight;
 
-    useWorkbench.getState().editPending();
+    const message = useWorkbench.getState().timeline.inputOutbox?.[0];
+    useWorkbench.getState().editPending(message?.messageId);
 
-    expect(useWorkbench.getState().timeline.pending).toBeNull();
-    expect(useWorkbench.getState().restoreDraft).toEqual({
+    expect(useWorkbench.getState().notice).toContain("尚未确认");
+    expect(useWorkbench.getState().restoreDraft).toBeNull();
+    expect(message).toMatchObject({
       text: "改这里",
       attachments: [{ name: "shot.png", mime: "image/png", dataBase64: "AAA" }],
     });
@@ -975,10 +985,11 @@ describe("forking a completed turn", () => {
  */
 describe("an action the user asked for that fails", () => {
   function refusingClient(message: string) {
+    const fail = async () => { throw new Error(message); };
     return {
-      call: async () => {
-        throw new Error(message);
-      },
+      identity: { machineId: "m_refused" },
+      call: fail,
+      act: fail,
       subscribe: async () => ({ snapshot: { seq: 0, items: [], summary: SESSION }, replayed: [], reset: false }),
       unsubscribe: async () => {},
     } as unknown as Client;
@@ -997,7 +1008,8 @@ describe("an action the user asked for that fails", () => {
 
   it("does not leave the last failure sitting there during the next attempt", async () => {
     const client = {
-      call: async () => undefined,
+      identity: { machineId: "m_send" },
+      act: async () => null,
       subscribe: async () => ({ snapshot: { seq: 0, items: [], summary: SESSION }, replayed: [], reset: false }),
       unsubscribe: async () => {},
     } as unknown as Client;
@@ -1011,9 +1023,9 @@ describe("an action the user asked for that fails", () => {
   it("does not teach Agents a deployment-bound Preview URL prefix", async () => {
     const calls: Array<{ type: string; payload?: Record<string, unknown> }> = [];
     const client = {
-      call: async (request: { type: string; payload?: Record<string, unknown> }) => {
-        calls.push(request);
-        return undefined;
+      act: async (type: string, payload: Record<string, unknown>) => {
+        calls.push({ type, payload });
+        return null;
       },
       identity: { machineId: "m_device" },
       subscribe: async () => ({ snapshot: { seq: 0, items: [], summary: SESSION }, replayed: [], reset: false }),
@@ -1045,8 +1057,8 @@ describe("an action the user asked for that fails", () => {
         sessionId: "s1",
         text: "生成报告",
         attachments: [],
-        artifactPreviewBaseUrl: null,
-        continuesRound: null,
+        messageId: expect.any(String),
+        taskRunId: undefined,
       },
     });
   });
@@ -1084,6 +1096,8 @@ describe("opening a new conversation", () => {
     const calls: string[] = [];
     const created: SessionSummary = { ...SESSION, id: "s-new", title: undefined };
     const client = {
+      identity: { machineId: "m_send" },
+      act: async (type: string) => { calls.push(type); return null; },
       call: async (request: { type: string }) => {
         calls.push(request.type);
         return request.type === "session.create"
@@ -1639,6 +1653,7 @@ describe("machine-global model selection", () => {
   it("does not re-resolve an open draft when live costs change", async () => {
     const sent: Array<{ type: string; payload?: Record<string, unknown> }> = [];
     const client = {
+      identity: { machineId: "m_send" },
       act: async (type: string, payload: Record<string, unknown>) => {
         sent.push({ type, payload });
         return null;
@@ -1920,7 +1935,7 @@ describe("machine-global model selection", () => {
   it("migrates an existing non-image conversation before its next image", async () => {
     const calls: Array<{ type: string; payload?: Record<string, unknown> }> = [];
     const client = {
-      identity: { features: ["agent-tag-routing.v1"] },
+      identity: { machineId: "m_send", features: ["agent-tag-routing.v1"] },
       act: async (type: string, payload: Record<string, unknown>) => {
         calls.push({ type, payload });
         if (type === "session.route") {

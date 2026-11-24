@@ -73,7 +73,7 @@ migration("history", "Legacy Workflow context is readable and forkable but neith
     client=await connectProductClient({...daemonEndpoint(opened.daemon)});
     const history=await client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:opened.sessionId });
     t.assertions.assert(Boolean(history?.summary?.id)&&history.summary.historyOnly===true&&!("managed"in history.summary),"legacy execution became normal running metadata");
-    await t.assertions.expectProtocolCode(()=>client!.call({type:"session.send",payload:{sessionId:opened.sessionId,messageId:"must-not-replay",text:"must not execute",attachments:[],artifactPreviewBaseUrl:null,continuesRound:null}}),"badRequest");
+    await t.assertions.expectProtocolCode(()=>act(client!, "session.send", {sessionId:opened.sessionId,messageId:"must-not-replay",text:"must not execute",attachments:[]}),"badRequest");
     const fork=await client.call({type:"session.fork",payload:{sessionId:opened.sessionId,turnId:completed.turnId,target:{agentId:"genet",workspaceId:opened.workspaceId,runtimeValues:{}}}});
     t.assertions.assert(fork?.type==="session"&&!fork.data.historyOnly,"fork retained retired control binding");
     if(fork?.type!=="session")throw new Error("fork failed");

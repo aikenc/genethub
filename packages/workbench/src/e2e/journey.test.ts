@@ -185,16 +185,11 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
         fromSnapshot(snapshot as never),
       );
 
-      await client.call({
-        type: "session.send",
-        payload: {
+      await client.act("session.send", {
           sessionId: session.data.id,
           text: "看看 notes.md",
           attachments: [],
-          artifactPreviewBaseUrl: null,
-          continuesRound: null,
-        },
-      });
+        });
 
       await waitFor(
         () => assistantText(timeline).includes("读完了") && timeline.status === "idle",
@@ -237,16 +232,11 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
         onResync: () => {},
       });
 
-      await client.call({
-        type: "session.send",
-        payload: {
+      await client.act("session.send", {
           sessionId: session.data.id,
           text: "写个 result.txt",
           attachments: [],
-          artifactPreviewBaseUrl: null,
-          continuesRound: null,
-        },
-      });
+        });
 
       await waitFor(() => assistantText(timeline).includes("写好了"), 60_000);
       expect(

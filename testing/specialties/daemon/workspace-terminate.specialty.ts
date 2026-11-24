@@ -124,13 +124,13 @@ defineSpecialty({
     t.assertions.assert(memberResume.code !== 0 && `${memberResume.stdout}${memberResume.stderr}`.includes(root.id), `resuming a member did not point at the terminated project: ${memberResume.code} ${memberResume.stdout.slice(-300)} ${memberResume.stderr.slice(-300)}`);
 
     const refusals = async (client: Client, when: string) => {
-      const send = await refused(() => client.call({ type: "session.send", payload: { sessionId: sid, text: "继续干活", attachments: [], artifactPreviewBaseUrl: null, continuesRound: null } }));
+      const send = await refused(() => act(client, "session.send", { sessionId: sid, text: "继续干活", attachments: [] }));
       t.assertions.assert(send.includes(TERMINATED), `${when}: session.send was not refused: ${send}`);
-      const notice = await refused(() => client.call({ type: "session.send", payload: { sessionId: sid, messageId: `wake-${when}`, text: "团队调度唤醒", attachments: [], artifactPreviewBaseUrl: null, continuesRound: null, origin: { machineId: "", sessionId: "system" } } }));
+      const notice = await refused(() => act(client, "session.send", { sessionId: sid, messageId: `wake-${when}`, text: "团队调度唤醒", attachments: [], origin: { machineId: "", sessionId: "system" } }));
       t.assertions.assert(notice.includes(TERMINATED), `${when}: a team system notice was not refused: ${notice}`);
       for (const workspaceId of [child.id, late.id]) {
         const created = await t.flows.main.createBuiltinSession(client, workspaceId);
-        const first = await refused(() => client.call({ type: "session.send", payload: { sessionId: created, text: "新会话开工", attachments: [], artifactPreviewBaseUrl: null, continuesRound: null } }));
+        const first = await refused(() => act(client, "session.send", { sessionId: created, text: "新会话开工", attachments: [] }));
         t.assertions.assert(first.includes(TERMINATED) && first.includes(root.id), `${when}: a session created in ${workspaceId} accepted work: ${first}`);
       }
       const scripted = cli(["session", "send", sid, "团队脚本补发", "--system", "--message-id", `script-${when}`, "--no-wait"]);
@@ -306,7 +306,7 @@ defineSpecialty({
     await t.tools.waitUntil(() => ticks(root) >= 2, 30_000);
 
     const sid = await waitingSession(t, peer, there.id);
-    await peer.client.call({ type: "session.send", payload: { sessionId: sid, messageId: "stale-team-order", text: "团队调度：继续上一个任务", attachments: [], artifactPreviewBaseUrl: null, continuesRound: null, origin: { machineId: "", sessionId: "system" } } });
+    await act(peer.client, "session.send", { sessionId: sid, messageId: "stale-team-order", text: "团队调度：继续上一个任务", attachments: [], origin: { machineId: "", sessionId: "system" } });
     await t.tools.waitUntil(() => inboxEntry(root, sid, "stale-team-order")?.state === "queued", 10_000)
       .catch(() => t.assertions.assert(false, `the team notice was not queued behind the question: ${JSON.stringify(inboxEntry(root, sid, "stale-team-order"))}`));
 
@@ -315,7 +315,7 @@ defineSpecialty({
     await t.tools.waitUntil(async () => !["waiting", "running"].includes((await status(peer!.client, sid)) ?? ""), 10_000)
       .catch(() => t.assertions.assert(false, "the other channel kept its session waiting in a terminated project"));
     t.assertions.assert((await terminatedIds(peer.client)).includes(there.id), "the other channel does not list the project as terminated");
-    const send = await refused(() => peer!.client.call({ type: "session.send", payload: { sessionId: sid, text: "继续干活", attachments: [], artifactPreviewBaseUrl: null, continuesRound: null } }));
+    const send = await refused(() => act(peer!.client, "session.send", { sessionId: sid, text: "继续干活", attachments: [] }));
     t.assertions.assert(send.includes(TERMINATED), `the other channel accepted input: ${send}`);
     await hookStaysQuiet(t, root, "terminated elsewhere");
     t.assertions.assert(inboxEntry(root, sid, "stale-team-order")?.state === "queued", `termination changed the team's queued notice: ${JSON.stringify(inboxEntry(root, sid, "stale-team-order"))}`);
@@ -376,7 +376,7 @@ defineSpecialty({
     await t.flows.main.configureMockProvider(peer.client, peer.mock);
     await act(peer.client, "workspace.open", { root });
     peer.mock.script({ text: "continued-elsewhere-marker" });
-    const send = await refused(() => peer!.client.call({ type: "session.send", payload: { sessionId: sid, text: "恢复后继续", attachments: [], artifactPreviewBaseUrl: null, continuesRound: null } }));
+    const send = await refused(() => act(peer!.client, "session.send", { sessionId: sid, text: "恢复后继续", attachments: [] }));
     t.assertions.assert(send === "", `the other channel could not continue the session: ${send}`);
     await t.tools.waitUntil(async () => {
       const got = await peer!.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });

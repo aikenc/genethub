@@ -68,7 +68,7 @@ export async function openTeam(t: CaseContext, name = "review-team", extraAgents
   };
   const send = async (id: string, text: string) => {
     const messageId = `human.${randomUUID()}`;
-    await opened.client.call({ type: "session.send", payload: { sessionId: id, text, messageId, attachments: [], artifactPreviewBaseUrl: null, continuesRound: null } });
+    await act(opened.client, "session.send", { sessionId: id, text, messageId, attachments: [] });
     await t.tools.waitUntil(async () => {
       const summary = (await snapshot(id)).summary;
       return summary.status !== "idle" || !summary.inputSummary?.pendingMessageIds.includes(messageId);

@@ -90,19 +90,14 @@ defineJourney(
       t.assertions.assert(finished?.type === "sessionArtifact", "video upload was not published");
       if (finished?.type !== "sessionArtifact") return;
       opened.mock.script({ text: "seen both" }, { text: "still seen" }, { text: "switched" }, { text: "recovered" });
-      await opened.client.call({
-        type: "session.send",
-        payload: {
+      await act(opened.client, "session.send", {
           sessionId,
           text: "Describe both files",
           attachments: [
             { name: "pixel.png", mime: "image/png", dataBase64: image.toString("base64") },
             { name: "clip.mp4", mime: "video/mp4", path: `${finished.data.workspacePath}/clip.mp4` },
           ],
-          artifactPreviewBaseUrl: null,
-          continuesRound: null,
-        },
-      });
+        });
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnCompleted"), 45_000);
       t.assertions.assert(opened.mock.requests.length === 1, "the first turn did not reach the model exactly once");
       const first = opened.mock.requests[0] as { messages?: Array<{ role?: string; content?: unknown }> };
@@ -147,16 +142,11 @@ defineJourney(
         });
       const deniedSessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       const deniedEvents = await t.flows.main.attachEventLog(opened.client, deniedSessionId);
-      await opened.client.call({
-        type: "session.send",
-        payload: {
+      await act(opened.client, "session.send", {
           sessionId: deniedSessionId,
           text: "Describe this clip",
           attachments: [{ name: "clip.mp4", mime: "video/mp4", dataBase64: video.toString("base64") }],
-          artifactPreviewBaseUrl: null,
-          continuesRound: null,
-        },
-      });
+        });
       await t.tools.waitUntil(() => deniedEvents.some((item) => item.type === "turnFailed"), 45_000);
       const failed = deniedEvents.find((item) => item.type === "turnFailed");
       const error = (failed?.raw as { event?: { error?: { message?: string } } })?.event?.error;
@@ -181,29 +171,19 @@ defineJourney(
       opened.mock.script({ status: 413 }, { text: "replacement accepted" });
       const recoveredSessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       const recoveredEvents = await t.flows.main.attachEventLog(opened.client, recoveredSessionId);
-      await opened.client.call({
-        type: "session.send",
-        payload: {
+      await act(opened.client, "session.send", {
           sessionId: recoveredSessionId,
           messageId: "u_rejected_video",
           text: "Describe the rejected video",
           attachments: [{ name: "large.mp4", mime: "video/mp4", dataBase64: rejectedVideo.toString("base64") }],
-          artifactPreviewBaseUrl: null,
-          continuesRound: null,
-        },
-      });
+        });
       await t.tools.waitUntil(() => recoveredEvents.some((item) => item.type === "turnFailed"), 45_000);
-      await opened.client.call({
-        type: "session.send",
-        payload: {
+      await act(opened.client, "session.send", {
           sessionId: recoveredSessionId,
           messageId: "u_replacement_video",
           text: "Describe only this replacement video",
           attachments: [{ name: "small.mp4", mime: "video/mp4", dataBase64: replacementVideo.toString("base64") }],
-          artifactPreviewBaseUrl: null,
-          continuesRound: null,
-        },
-      });
+        });
       await t.tools.waitUntil(() => recoveredEvents.filter((item) => item.type === "turnCompleted").length === 1, 45_000);
       const recoveredRequest = opened.mock.requests[5] as { messages?: unknown[] };
       const recoveredBody = JSON.stringify(recoveredRequest.messages);

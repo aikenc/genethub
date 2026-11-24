@@ -327,7 +327,7 @@ export function App({
   // `activeTurn` is safe to consult here, unlike on its own, because it is only
   // asked about while this client is holding a message: a reconnect into a
   // running session has no pending message and still resolves to `running`.
-  const durableInput = !!workbench.client?.identity?.features?.includes("session.input.v1") && !session?.historyOnly;
+  const durableInput = !!workbench.client?.identity && !session?.historyOnly;
   const pending = workbench.timeline.pending;
   const phase = resolveComposerPhase({
     pending,
@@ -768,16 +768,7 @@ export function App({
             }
             sessionId = created.data.id;
           }
-          await client.call({
-            type: "session.send",
-            payload: {
-              sessionId,
-              text: capsule,
-              attachments: [],
-              artifactPreviewBaseUrl: null,
-              continuesRound: null,
-            },
-          });
+          await client.act("session.send", { sessionId, text: capsule, attachments: [] });
           return { sessionId };
         });
       },

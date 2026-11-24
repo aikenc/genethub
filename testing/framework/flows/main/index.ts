@@ -533,16 +533,10 @@ export async function sendPrompt(
   // queues instead and acknowledges before dispatch.
   messageId: string | null = null,
 ): Promise<void> {
-  await client.call({
-    type: "session.send",
-    payload: {
-      sessionId,
-      ...(messageId ? { messageId } : {}),
-      text,
-      attachments: [],
-      artifactPreviewBaseUrl: null,
-      continuesRound,
-    },
+  await act(client, "session.send", {
+    sessionId, text, attachments: [],
+    messageId: messageId ?? undefined,
+    continuesRound: continuesRound ?? undefined,
   });
 }
 

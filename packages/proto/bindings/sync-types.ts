@@ -48,6 +48,7 @@ export interface RegisteredActionResults {
   "workspace.addRoot": WorkspaceInfo;
   "workspace.rename": WorkspaceInfo;
   "workspace.lifecycle": null;
+  "session.send": null;
   "git.commit": string;
   "directory.mkdir": null;
 }

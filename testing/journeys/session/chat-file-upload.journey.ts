@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { Buffer } from "node:buffer";
 
 import { defineJourney, hideHostAgentClis, seedScriptAgentRuntime } from "../../framework/public.ts";
@@ -64,9 +65,7 @@ defineJourney(
         { text: "The file says hello." },
         { text: "It still says hello." },
       );
-      await opened.client.call({
-        type: "session.send",
-        payload: {
+      await act(opened.client, "session.send", {
           sessionId,
           text: "Read the attached notes and tell me what they say",
           attachments: [{
@@ -75,10 +74,7 @@ defineJourney(
             path: storedPath,
             bytes: contents.length,
           }],
-          artifactPreviewBaseUrl: null,
-          continuesRound: null,
-        },
-      });
+        });
       await t.tools.waitUntil(() => events.filter((item) => item.type === "turnCompleted").length >= 1, 45_000);
 
       const requestText = (index: number) => {

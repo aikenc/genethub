@@ -21,9 +21,9 @@ describe("WebProtocol", () => {
     });
     expect(call({
       type: "session.send",
-      payload: { sessionId: "s_1", messageId: "m_1", text: "hello", attachments: [], artifactPreviewBaseUrl: null, continuesRound: null },
+      payload: { sessionId: "s_1", messageId: "m_1", text: "hello", attachments: [] },
     })).toEqual({
-      key: '["session","s_1"]', name: "session.send", opId: "m_1", args: { sessionId: "s_1", text: "hello", attachments: [], artifactPreviewBaseUrl: null, continuesRound: null },
+      key: '["session","s_1"]', name: "session.send", opId: "m_1", args: { sessionId: "s_1", text: "hello", attachments: [] },
     });
   });
 
