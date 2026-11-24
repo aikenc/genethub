@@ -208,21 +208,42 @@ async fn send_revoked(stream: &mut ServerStream) -> Result<()> {
     send_error(stream, 403, ErrorCode::Forbidden, message).await
 }
 
+async fn invalid_view(stream: &mut ServerStream, message: impl Into<String>) -> Result<()> {
+    send_error(stream, 400, ErrorCode::BadRequest, message).await
+}
+
+enum Source<'a> {
+    Fixed(&'a Projection),
+    Session(Arc<Projection>),
+    Workspace(Arc<super::workspace_views::ObservedView>),
+}
+
+impl Source<'_> {
+    fn projection(&self) -> &Projection {
+        match self {
+            Self::Fixed(source) => source,
+            Self::Session(source) => source,
+            Self::Workspace(view) => &view.source,
+        }
+    }
+}
+
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
+    use genehub_proto::registry::{view_registration, ViewMode};
+
     let body = stream
         .read_body(genehub_proto::MAX_SYNC_MESSAGE_BYTES)
         .await?;
-    let request: SyncRead = match serde_json::from_slice(&body) {
-        Ok(value) => value,
-        Err(_) => {
-            return send_error(stream, 400, ErrorCode::BadRequest, "invalid sync request").await
-        }
+    let mut request: SyncRead = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return invalid_view(stream, "invalid sync request").await,
     };
-    use genehub_proto::registry::{view_registration, ViewMode};
     let Some(view) = view_registration(&request.scope) else {
         return send_error(stream, 404, ErrorCode::NotFound, "unknown sync scope").await;
     };
-    if view.human_only && services.principal().session_controller_id().is_some() {
+    let state = &services.state;
+    let caller = services.principal();
+    if view.human_only && caller.session_controller_id().is_some() {
         return send_error(
             stream,
             403,
@@ -231,75 +252,111 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         )
         .await;
     }
-    let base_view = request.query.is_none() && request.known_items.is_none();
-    match view.mode {
-        ViewMode::FileTree | ViewMode::Git => {
-            handle_workspace_view(stream, services, request, view.mode).await
-        }
-        mode if request.known_items.is_none() && (
-            base_view && (mode == ViewMode::NativeWatch || mode == ViewMode::Processes && request.watch)
-            || request.watch && matches!(mode, ViewMode::SessionWatch(_))
-        ) => {
-            let state = &services.state;
-            let caller = services.principal();
-            let session_source;
-            let source = if let ViewMode::SessionWatch(view) = mode {
-                let Ok(session) = serde_json::from_value::<crate::router::views::SessionQuery>(request.query.clone().unwrap_or_default()) else {
-                    return send_error(stream, 400, ErrorCode::BadRequest, "invalid view query").await;
-                };
-                session_source = match state.sessions.observe_view(&session.session_id, view).await {
-                    Ok(source) => source,
-                    Err(error) => return send_error(stream, 404, ErrorCode::NotFound, error.to_string()).await,
-                };
-                &*session_source
-            } else {
-                crate::router::views::registered_projection(state, &request.scope)
-                    .expect("a registered watch supplies its projection")
-            };
-            let _observation = (mode == ViewMode::Processes).then(|| {
-                // External registrations can change while nobody watches.
-                if source.invalidation.receiver_count() == 0 {
-                    source.invalidate();
-                }
-                state.processes.observation.open(
-                    &state.processes, caller.is_full(), &state.paths.root.join("service-previews"),
-                )
-            });
-            handle_projection(stream, services, source, &request, || async {
-                crate::router::views::snapshot(state, &caller, &request.scope, request.query.clone())
-                    .await
-                    .map_err(|error| anyhow::anyhow!(error.message))
-            }).await
-        }
-        ViewMode::Directory if request.known.is_none() && request.query.is_none() => {
-            handle_directory(stream, services, request).await
-        }
-        mode if !request.watch && request.known_items.is_none()
-            && (matches!(mode, ViewMode::NativeRead | ViewMode::SessionWatch(_))
-                || request.known.is_none() && mode == ViewMode::Processes) =>
-        {
-            handle_read_view(stream, services, request).await
-        }
-        _ => {
-            send_error(
-                stream,
-                400,
-                ErrorCode::BadRequest,
-                "invalid recovery hints for this scope",
-            )
-            .await
-        }
+    if view.mode == ViewMode::Directory && request.known.is_none() && request.query.is_none() {
+        return handle_directory(stream, services, request).await;
     }
-}
 
-async fn handle_read_view(
-    stream: &mut ServerStream,
-    services: &PeerServices,
-    mut request: SyncRead,
-) -> Result<()> {
-    let query = request.query.take();
-    let result = crate::router::views::snapshot(&services.state, &services.principal(), &request.scope, query).await;
-    read_snapshot(stream, services, &request, result).await
+    let workspace = if matches!(view.mode, ViewMode::FileTree | ViewMode::Git) {
+        match serde_json::from_value::<super::workspace_views::View>(
+            json!({"mode": view.mode, "query": request.query.take()}),
+        ) {
+            Ok(scope) => Some(scope),
+            Err(_) => return invalid_view(stream, "invalid workspace view query").await,
+        }
+    } else {
+        None
+    };
+    if request.known_items.is_some() {
+        let message = if workspace.is_some() {
+            "invalid workspace observation scope"
+        } else {
+            "invalid recovery hints for this scope"
+        };
+        return invalid_view(stream, message).await;
+    }
+    let source = match (&workspace, view.mode, request.watch) {
+        (Some(super::workspace_views::View::FileTree { depth, .. }), _, true)
+            if *depth != Some(1) =>
+        {
+            return invalid_view(stream, "invalid workspace observation scope").await
+        }
+        (Some(scope), _, true) => match state.workspace_views.observe(state, scope.clone()).await {
+            Ok(Some(source)) => Some(Source::Workspace(source)),
+            Ok(None) => {
+                return send_error(
+                    stream,
+                    429,
+                    ErrorCode::BadRequest,
+                    "workspace observation budget is full",
+                )
+                .await
+            }
+            Err(error) => return invalid_view(stream, error.to_string()).await,
+        },
+        (_, ViewMode::SessionWatch(view), true) => {
+            let Ok(query) = serde_json::from_value::<crate::router::views::SessionQuery>(
+                request.query.clone().unwrap_or_default(),
+            ) else {
+                return invalid_view(stream, "invalid view query").await;
+            };
+            match state.sessions.observe_view(&query.session_id, view).await {
+                Ok(source) => Some(Source::Session(source)),
+                Err(error) => {
+                    return send_error(stream, 404, ErrorCode::NotFound, error.to_string()).await
+                }
+            }
+        }
+        (_, mode, watch)
+            if request.query.is_none()
+                && (mode == ViewMode::NativeWatch || mode == ViewMode::Processes && watch) =>
+        {
+            Some(Source::Fixed(
+                crate::router::views::registered_projection(state, &request.scope)
+                    .expect("a registered watch supplies its source"),
+            ))
+        }
+        (Some(_), _, false) | (None, ViewMode::NativeRead | ViewMode::SessionWatch(_), false) => {
+            None
+        }
+        (None, ViewMode::Processes, false) if request.known.is_none() => None,
+        _ => return invalid_view(stream, "invalid recovery hints for this scope").await,
+    };
+    let read = || async {
+        if let Some(scope) = &workspace {
+            scope
+                .snapshot(state)
+                .await
+                .map_err(crate::router::protocol_failure)
+        } else {
+            crate::router::views::snapshot(state, &caller, &request.scope, request.query.clone())
+                .await
+        }
+    };
+    let Some(source) = source else {
+        return read_snapshot(stream, services, &request, read().await).await;
+    };
+    let source = source.projection();
+    let _observation = (view.mode == ViewMode::Processes).then(|| {
+        if source.invalidation.receiver_count() == 0 {
+            source.invalidate();
+        }
+        state.processes.observation.open(
+            &state.processes,
+            caller.is_full(),
+            &state.paths.root.join("service-previews"),
+        )
+    });
+    handle_projection(stream, services, source, &request, || async {
+        match read().await {
+            Ok(objects) => Ok(objects),
+            Err(error) if workspace.is_some() => Ok(Objects::from([(
+                "error".into(),
+                serde_json::to_value(error)?,
+            )])),
+            Err(error) => Err(anyhow::anyhow!(error.message)),
+        }
+    })
+    .await
 }
 
 async fn read_snapshot(
@@ -328,74 +385,6 @@ fn snapshot_limit(request: &SyncRead) -> usize {
     } else {
         genehub_proto::MAX_SYNC_MESSAGE_BYTES
     }
-}
-
-async fn handle_workspace_view(
-    stream: &mut ServerStream,
-    services: &PeerServices,
-    mut request: SyncRead,
-    mode: genehub_proto::registry::ViewMode,
-) -> Result<()> {
-    use super::workspace_views::View;
-
-    let view: View =
-        match serde_json::from_value(json!({"mode": mode, "query": request.query.take()})) {
-            Ok(view) => view,
-            Err(_) => {
-                return send_error(
-                    stream,
-                    400,
-                    ErrorCode::BadRequest,
-                    "invalid workspace view query",
-                )
-                .await
-            }
-        };
-    if request.known_items.is_some()
-        || (request.watch && matches!(&view, View::FileTree { depth, .. } if *depth != Some(1)))
-    {
-        return send_error(
-            stream,
-            400,
-            ErrorCode::BadRequest,
-            "invalid workspace observation scope",
-        )
-        .await;
-    }
-    let state = &services.state;
-    if request.watch {
-        let source = match state.workspace_views.observe(state, view.clone()).await {
-            Ok(Some(source)) => source,
-            Ok(None) => {
-                return send_error(
-                    stream,
-                    429,
-                    ErrorCode::BadRequest,
-                    "workspace observation budget is full",
-                )
-                .await
-            }
-            Err(error) => {
-                return send_error(stream, 400, ErrorCode::BadRequest, error.to_string()).await
-            }
-        };
-        return handle_projection(stream, services, &source.source, &request, || async {
-            match view.snapshot(state).await {
-                Ok(objects) => Ok(objects),
-                Err(error) => Ok(Objects::from([(
-                    "error".into(),
-                    serde_json::to_value(crate::router::protocol_failure(error))?,
-                )])),
-            }
-        })
-        .await;
-    }
-
-    let result = view
-        .snapshot(state)
-        .await
-        .map_err(crate::router::protocol_failure);
-    read_snapshot(stream, services, &request, result).await
 }
 
 async fn handle_projection<Read, Reading>(
