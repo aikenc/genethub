@@ -1,4 +1,4 @@
-import type { Reply, Request } from "@genehub/proto";
+import type { UpdateDownload } from "@genehub/proto";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -19,12 +19,25 @@ function host(overrides: Partial<Host> = {}): Host {
   };
 }
 
-function daemon(answers: Partial<Record<Request["type"], () => Reply>>) {
-  const calls: Request[] = [];
+function daemon(download: UpdateDownload) {
+  const calls: [string, unknown][] = [];
+  const observers = new Set<() => void>();
+  let objects = new Map([["download", download]]);
   const client = {
-    call: async (request: Request) => {
-      calls.push(request);
-      return answers[request.type]?.();
+    watchScope: () => ({
+      snapshot: () => objects,
+      subscribe: (listener: () => void) => {
+        observers.add(listener);
+        return () => { observers.delete(listener); };
+      },
+    }),
+    act: async (name: string, args: unknown) => {
+      calls.push([name, args]);
+      if (name === "update.dismiss") {
+        objects = new Map([["download", { state: "idle" }]]);
+        for (const observer of observers) observer();
+      }
+      return null;
     },
   } as unknown as Client;
   useWorkbench.setState({ client });
@@ -32,7 +45,7 @@ function daemon(answers: Partial<Record<Request["type"], () => Reply>>) {
 }
 
 beforeEach(() => {
-  useWorkbench.setState({ client: null, download: { state: "idle" }, notice: null });
+  useWorkbench.setState({ client: null, notice: null });
 });
 
 describe("the box in the corner after a download", () => {
@@ -44,9 +57,7 @@ describe("the box in the corner after a download", () => {
   });
 
   it("reports progress without offering anything to press", () => {
-    useWorkbench.setState({
-      download: { state: "fetching", version: "0.1.18", received: 5_242_880, total: 20_971_520 },
-    });
+    daemon({ state: "fetching", version: "0.1.18", received: 5_242_880, total: 20_971_520 });
     render(<UpdateToast host={host()} />);
 
     expect(screen.getByTestId("update-toast")).toHaveTextContent("正在下载 0.1.18");
@@ -60,9 +71,7 @@ describe("the box in the corner after a download", () => {
    * progress bar that lies about being nearly done.
    */
   it("counts bytes when the release host would not say how many there are", () => {
-    useWorkbench.setState({
-      download: { state: "fetching", version: "0.1.18", received: 3_145_728 },
-    });
+    daemon({ state: "fetching", version: "0.1.18", received: 3_145_728 });
     render(<UpdateToast host={host()} />);
 
     expect(screen.getByTestId("update-toast")).toHaveTextContent("3.0 MB");
@@ -72,13 +81,11 @@ describe("the box in the corner after a download", () => {
   it("never executes a legacy downloaded file and points to the fixed official page", async () => {
     const installed: string[] = [];
     const opened: string[] = [];
-    useWorkbench.setState({
-      download: {
+    daemon({
         state: "ready",
         version: "0.1.18",
         path: "C:\\Users\\me\\AppData\\Roaming\\GeneHub\\updates\\GeneHub-setup.exe",
-      },
-    });
+      });
     render(
       <UpdateToast
         host={host({
@@ -106,9 +113,7 @@ describe("the box in the corner after a download", () => {
    */
   it("offers no install button where the shell cannot run one", () => {
     const remoteInstaller = "C:\\Users\\dev\\Downloads\\GeneHub-Setup.exe";
-    useWorkbench.setState({
-      download: { state: "ready", version: "0.1.18", path: remoteInstaller },
-    });
+    daemon({ state: "ready", version: "0.1.18", path: remoteInstaller });
     render(<UpdateToast host={host({ kind: "browser" })} />);
 
     expect(screen.queryByTestId("install-update")).toBeNull();
@@ -118,25 +123,17 @@ describe("the box in the corner after a download", () => {
   /// "稍后" means later. Throwing the file away would make the next press pay
   /// for the whole download again as a punishment for reading the box.
   it("stops asking without discarding what was downloaded", async () => {
-    const calls = daemon({
-      "update.dismiss": () => ({ type: "ack" }),
-    });
-    useWorkbench.setState({
-      download: { state: "ready", version: "0.1.18", path: "/data/updates/setup.exe" },
-    });
+    const calls = daemon({ state: "ready", version: "0.1.18", path: "/data/updates/setup.exe" });
     render(<UpdateToast host={host()} />);
 
     await userEvent.click(screen.getByTestId("dismiss-update"));
 
     await waitFor(() => expect(screen.queryByTestId("update-toast")).toBeNull());
-    expect(calls).toEqual([{ type: "update.dismiss" }]);
+    expect(calls).toEqual([["update.dismiss", null]]);
   });
 
   it("does not retry an obsolete automatic download path", () => {
-    const calls = daemon({});
-    useWorkbench.setState({
-      download: { state: "failed", version: "0.1.18", message: "下载失败：服务器返回 503" },
-    });
+    const calls = daemon({ state: "failed", version: "0.1.18", message: "下载失败：服务器返回 503" });
     render(<UpdateToast host={host()} />);
 
     expect(screen.getByRole("alert")).toHaveTextContent("下载 0.1.18 失败");

@@ -31,7 +31,6 @@ import type {
   SessionSummary,
   Settings,
   SpeechRuntimeStatus,
-  UpdateDownload,
   UpdateStatus,
   WorkspaceInfo,
 } from "@genehub/proto";
@@ -362,8 +361,6 @@ interface WorkbenchState {
   /** A check is in flight. Shared, for the same reason `update` is. */
   updating: boolean;
   appUpdating: boolean;
-  /** Machine-owned progress shared by all open Workbench windows. */
-  download: UpdateDownload;
 
   attach(client: Client): Promise<void>;
   detach(client: Client): void;
@@ -407,8 +404,6 @@ interface WorkbenchState {
    * can open.
    */
   loadLog(name?: string): Promise<void>;
-  /** Asks the machine whether a newer build has been published. */
-  checkUpdate(): Promise<void>;
   /** Checks both the Live component and this machine's App build, both answered
    * by the daemon. */
   checkUpdates(): Promise<void>;
@@ -759,7 +754,6 @@ return create<WorkbenchState>((set, get) => ({
   appUpdate: null,
   updating: false,
   appUpdating: false,
-  download: { state: "idle" },
 
   detach(client) {
     if (get().client !== client) return;
@@ -781,6 +775,7 @@ return create<WorkbenchState>((set, get) => ({
       tabs: [], activeTabId: null, timeline: emptyTimeline(), sessionTimelines: {},
       rightPanel: null, previewFloat: null, forwardDraft: null,
       settings: null, hub: null, backgroundProcesses: [],
+      update: null, appUpdate: null, updating: false, appUpdating: false,
       sessionDrafts: [], previewReview: null, completionNotice: null, subscribedSessionIds: [], subscriptionOwner: null,
       sessions: [], sessionsLoaded: false, sessionsError: false,
       activitySessions: [], activityComplete: false,
@@ -837,9 +832,6 @@ return create<WorkbenchState>((set, get) => ({
     }));
     attachedListeners.push(client.observeObject<Settings>("settings", settings => {
       if (get().client === client) set({ settings });
-    }));
-    attachedListeners.push(client.observeObject<UpdateDownload>("update", download => {
-      if (get().client === client) set({ download });
     }));
     let landWhenAgentsReady: (() => void) | undefined;
     let inventoryLoaded = false;
@@ -2218,48 +2210,23 @@ return create<WorkbenchState>((set, get) => ({
     if (log) set({ log });
   },
 
-  async checkUpdate() {
-    // The previous answer goes away as the next check starts, so a stale "已是
-    // 最新" cannot be read as the result of the press that just happened.
-    set({ notice: null, update: null, updating: true });
-    try {
-      const reply = await asked(set, () =>
-        require_(get().client).call({ type: "update.check" }),
-      );
-      if (reply?.type === "update") set({ update: reply.data });
-    } finally {
-      set({ updating: false });
-    }
-  },
-
   async checkUpdates() {
-    set({ appUpdate: null, appUpdating: true });
-    await Promise.all([
-      get().checkUpdate(),
-      (async () => {
-        try {
-          const reply = await asked(set, () =>
-            require_(get().client).call({ type: "update.appCheck" }),
-          );
-          if (reply?.type === "update") set({ appUpdate: reply.data });
-        } finally {
-          set({ appUpdating: false });
-        }
-      })(),
-    ]);
+    const client = get().client;
+    set({ notice: null, update: null, appUpdate: null, updating: true, appUpdating: true });
+    const check = async (component: "daemon" | "app") => {
+      const status = await asked(set, () => require_(client).act("update.check", component));
+      if (get().client !== client) return;
+      set(component === "app" ? { appUpdate: status ?? null, appUpdating: false } : { update: status ?? null, updating: false });
+    };
+    await Promise.all([check("daemon"), check("app")]);
   },
 
   async downloadUpdate() {
-    await asked(set, () => require_(get().client).call({ type: "update.download" }));
+    await asked(set, () => require_(get().client).act("update.download", null));
   },
 
   async dismissUpdate() {
-    const client = get().client;
-    const before = get().download;
-    if (before.state !== "fetching") set({ download: { state: "idle" } });
-    if (!await asked(set, () => require_(client).call({ type: "update.dismiss" })) && get().client === client && get().download.state === "idle") {
-      set({ download: before });
-    }
+    await asked(set, () => require_(get().client).act("update.dismiss", null));
   },
 
   async setProvider(input) {

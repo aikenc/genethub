@@ -56,7 +56,7 @@ macro_rules! native_sync_views {
             "file-access" => ((), file_access, "fileAccess", false);
             "hub-status" => ((), hub_status_view, "status", false, NativeWatch: hub_sync);
             "settings" => ((), (await settings), "settings", false, NativeWatch: settings_sync);
-            "update" => ((), (updates.state), "download", false, NativeWatch: updates.projection);
+            "update" => ((), (updates.state) => UpdateDownload, "download", false, NativeWatch: updates.projection);
             "hub-machines" => ((), hub_machines, "machines", false);
             "providers" => ((), (await configured_providers), "providers", false);
             "session.creationReceipt" => (SessionCreateArgs, session_creation_receipt, "receipt", false);
@@ -137,6 +137,9 @@ macro_rules! native_sync_actions {
             "device.claim" => (DeviceClaim, DeviceClaimArgs, device_claim, "", false => DeviceCredential);
             "device.revoke" => (DeviceRevoke, DeviceRevokeArgs, device_revoke, "", false => ());
             "device.remote" => (DeviceRemote, DeviceRemoteChange, device_remote, "", false => ());
+            "update.check" => (UpdateCheck, UpdateComponent, check_update, "", false => UpdateStatus);
+            "update.download" => (UpdateDownload, (), apply_update, "", false => ());
+            "update.dismiss" => (UpdateDismiss, (), dismiss_update, "", false => ());
         }
     };
 }
@@ -171,7 +174,7 @@ macro_rules! register_actions {
 }
 use crate::{
     AgentSpaceConfigureArgs, DeviceClaimArgs, DeviceRemoteChange, DeviceRevokeArgs,
-    SessionCreateArgs,
+    SessionCreateArgs, UpdateComponent,
 };
 native_sync_actions!(register_actions);
 

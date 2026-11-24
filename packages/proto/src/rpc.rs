@@ -324,30 +324,6 @@ pub enum Request {
         score_kind: SpeechScoreKind,
     },
 
-    // -- updates -----------------------------------------------------------
-    /// Whether a newer build has been published. Sent when a person asks, and
-    /// never on a timer — see `UpdateStatus`.
-    #[serde(rename = "update.check")]
-    UpdateCheck,
-    /// Whether a newer App build (this machine's own binaries) has been
-    /// published. Answered by the daemon from the channel's App manifest, so
-    /// the desktop shell stays thin and never checks itself.
-    #[serde(rename = "update.appCheck")]
-    UpdateAppCheck,
-    /// Fetches the installer for this platform into the machine's own data
-    /// directory. Answers with the state at that moment; the rest arrives as
-    /// Download state is published by the update scope.
-    #[serde(rename = "update.download")]
-    UpdateDownload,
-    /// How far a fetch got, for a client that arrived after it started.
-    /// Forgets a finished or failed fetch, so the prompt stops asking.
-    ///
-    /// The file stays on disk: "稍后" means later, not never, and re-downloading
-    /// a hundred megabytes because someone closed a toast is a punishment for
-    /// reading it.
-    #[serde(rename = "update.dismiss")]
-    UpdateDismiss,
-
     // -- hub ---------------------------------------------------------------
     /// Begins the device code flow. Returns as soon as there is a code to show;
     /// approval happens in a browser and completes in the background.
@@ -537,7 +513,6 @@ pub enum Reply {
     ProviderOperation(crate::ProviderOperationReceipt),
     SpeechCapabilities(SpeechCapabilities),
     SpeechFeedbackReceipt(SpeechFeedbackReceipt),
-    Update(UpdateStatus),
     Session(Box<SessionSummary>),
     ForkTransfer(ForkTransfer),
     Blobs(Vec<BlobPayload>),

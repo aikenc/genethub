@@ -1683,6 +1683,15 @@ pub enum IsolationBackend {
     None,
 }
 
+/// Selects the version reported by the on-demand update check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub enum UpdateComponent {
+    Daemon,
+    App,
+}
+
 /// Whether a newer build has been published, and where a person gets it.
 ///
 /// Asked for, never volunteered. A machine that promises to keep to itself has no

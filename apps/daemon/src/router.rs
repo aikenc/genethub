@@ -1267,36 +1267,6 @@ async fn dispatch(
             result.map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
-        Request::UpdateCheck => Box::pin(async move {
-            match crate::host_update::check() {
-                Ok(status) => Ok(Reply::Update(status)),
-                Err(message) => rejected(ErrorCode::Unsupported, message),
-            }
-        }).await,
-
-        Request::UpdateAppCheck => Box::pin(async move {
-            let manifest_url = state.config.read().await.update_manifest_url.clone();
-            // The App check compares the App's own build version, not the
-            // component's: a Live release moves the component past the App
-            // line, and the question here is whether the machine's
-            // binaries need replacing.
-            let app_version = crate::version::app_version();
-            Ok(Reply::Update(
-                crate::updates::check(&manifest_url, &app_version).await,
-            ))
-        }).await,
-
-        Request::UpdateDownload => Box::pin(async move {
-            crate::host_update::apply("web").map_err(|message| ProtocolError { code: ErrorCode::Unsupported, message })?;
-            state.reload.notify_waiters();
-            Ok(Reply::Ack)
-        }).await,
-
-        Request::UpdateDismiss => {
-            state.updates.dismiss();
-            Ok(Reply::Ack)
-        }
-
         Request::HubPair {
             hub_url,
             display_name,
@@ -1586,6 +1556,32 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::GitCommit { .. } => Some("git.commit"),
         _ => None,
     }
+}
+
+async fn check_update(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    component: genehub_proto::UpdateComponent,
+) -> Result<genehub_proto::UpdateStatus, ProtocolError> {
+    match component {
+        genehub_proto::UpdateComponent::Daemon => crate::host_update::check()
+            .map_err(|message| ProtocolError { code: ErrorCode::Unsupported, message }),
+        genehub_proto::UpdateComponent::App => {
+            let manifest_url = state.config.read().await.update_manifest_url.clone();
+            Ok(crate::updates::check(&manifest_url, &crate::version::app_version()).await)
+        }
+    }
+}
+
+async fn apply_update(state: &Shared, _: &crate::authz::Principal, (): ()) -> Result<(), ProtocolError> {
+    crate::host_update::apply("web").map_err(|message| ProtocolError { code: ErrorCode::Unsupported, message })?;
+    state.reload.notify_waiters();
+    Ok(())
+}
+
+async fn dismiss_update(state: &Shared, _: &crate::authz::Principal, (): ()) -> Result<(), ProtocolError> {
+    state.updates.dismiss();
+    Ok(())
 }
 
 async fn device_invite(

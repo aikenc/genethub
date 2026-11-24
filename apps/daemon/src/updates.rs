@@ -1038,21 +1038,13 @@ mod tests {
     async fn the_router_answers_an_app_check_with_this_machines_status() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path()).await;
-        // The whole router future does not fit on a test thread's stack in a
-        // debug build.
-        let handled = Box::pin(crate::router::handle(
+        let bytes = Box::pin(crate::router::views::execute_action(
             &state,
-            genehub_proto::TransportKind::Loopback,
             &crate::authz::Principal::LocalUser,
-            genehub_proto::Request::UpdateAppCheck,
-        ))
-        .await;
-        // The tree's manifest URL is empty (local is not on a release scale),
-        // which is the one answer that needs no network: current, nothing to
-        // compare against, no problem to report.
-        let genehub_proto::Reply::Update(status) = handled.expect("an app check answers") else {
-            panic!("an app check answers with an update status");
-        };
+            genehub_proto::registry::NativeAction::UpdateCheck(genehub_proto::UpdateComponent::App),
+        )).await.expect("an app check answers");
+        let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let status: genehub_proto::UpdateStatus = serde_json::from_value(envelope["data"].clone()).unwrap();
         assert_eq!(status.current, state.version);
         assert!(status.latest.is_none());
         assert!(!status.newer);

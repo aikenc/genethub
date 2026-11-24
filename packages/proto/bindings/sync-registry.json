@@ -26,7 +26,10 @@
       "device.invite",
       "device.claim",
       "device.revoke",
-      "device.remote"
+      "device.remote",
+      "update.check",
+      "update.download",
+      "update.dismiss"
     ],
     "receipts": {
       "agentSpace.configure": "actionId",
@@ -37,7 +40,10 @@
       "device.invite",
       "device.claim",
       "device.revoke",
-      "device.remote"
+      "device.remote",
+      "update.check",
+      "update.download",
+      "update.dismiss"
     ],
     "subjects": [
       [
@@ -149,5 +155,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 36
+  "webProtocol": 37
 }

@@ -1,5 +1,6 @@
 import type { Host } from "../host";
 import { useWorkbench } from "../session/store";
+import { useScope } from "../protocol/scopes";
 
 const OFFICIAL_RELEASES = "https://github.com/aikenc/genethub/releases";
 
@@ -17,9 +18,10 @@ const OFFICIAL_RELEASES = "https://github.com/aikenc/genethub/releases";
  * same machine show the same box, and closing one does not lose the other's.
  */
 export function UpdateToast({ host }: { host: Host }) {
-  const { download, dismissUpdate } = useWorkbench();
-
-  if (download.state === "idle") return null;
+  const client = useWorkbench(state => state.client);
+  const dismissUpdate = useWorkbench(state => state.dismissUpdate);
+  const download = useScope(client, "update");
+  if (!download || download.state === "idle") return null;
 
   return (
     <div

@@ -15,7 +15,7 @@ import {
   tryLocateHost,
   type CaseContext,
 } from "../../framework/public.ts";
-import { connectProductClient } from "../../framework/drivers/client.ts";
+import { act, connectProductClient } from "../../framework/drivers/client.ts";
 import { daemonEndpoint, startDaemon, type DaemonHandle } from "../../framework/drivers/daemon.ts";
 
 // The release flow is a chain of separately-built artifacts — the App's own
@@ -235,16 +235,16 @@ defineSpecialty(
         config: { updateManifestUrl: `${service.origin}/app/latest.json` },
       });
       try {
-        const reply = await handle.client.call({ type: "update.appCheck" });
-        t.assertions.assert(reply?.type === "update", `appCheck answered ${reply?.type}`);
-        if (reply?.type !== "update") return;
+        const reply = await act(handle.client, "update.check", "app");
+        t.assertions.assert((Boolean(reply?.current)), `appCheck answered ${(reply ? 'present' : 'missing')}`);
+        if (!(Boolean(reply?.current))) return;
         t.assertions.assert(
-          reply.data.problem === null || reply.data.problem === undefined,
-          `a healthy check reported a problem: ${reply.data.problem}`,
+          reply.problem === null || reply.problem === undefined,
+          `a healthy check reported a problem: ${reply.problem}`,
         );
-        t.assertions.assert(reply.data.latest === "0.9.0", `latest was ${reply.data.latest}`);
+        t.assertions.assert(reply.latest === "0.9.0", `latest was ${reply.latest}`);
         // A source build (0.0.0) never compares itself against releases.
-        t.assertions.assert(reply.data.newer === false, "a 0.0.0 build claimed an upgrade");
+        t.assertions.assert(reply.newer === false, "a 0.0.0 build claimed an upgrade");
       } finally {
         await stopReleaseDaemon(handle);
       }
@@ -312,17 +312,17 @@ defineSpecialty(
           handle.client.identity?.daemonVersion === COMPONENT_VERSION,
           `daemon reported ${handle.client.identity?.daemonVersion}, expected ${COMPONENT_VERSION}`,
         );
-        const reply = await handle.client.call({ type: "update.appCheck" });
-        t.assertions.assert(reply?.type === "update", `appCheck answered ${reply?.type}`);
-        if (reply?.type !== "update") return;
+        const reply = await act(handle.client, "update.check", "app");
+        t.assertions.assert((Boolean(reply?.current)), `appCheck answered ${(reply ? 'present' : 'missing')}`);
+        if (!(Boolean(reply?.current))) return;
         // …but the App check answers about the App.
         t.assertions.assert(
-          reply.data.current === APP_VERSION,
-          `appCheck current was ${reply.data.current}, expected the App version ${APP_VERSION}`,
+          reply.current === APP_VERSION,
+          `appCheck current was ${reply.current}, expected the App version ${APP_VERSION}`,
         );
-        t.assertions.assert(reply.data.latest === "0.8.0", `latest was ${reply.data.latest}`);
+        t.assertions.assert(reply.latest === "0.8.0", `latest was ${reply.latest}`);
         t.assertions.assert(
-          reply.data.newer === true,
+          reply.newer === true,
           `App ${APP_VERSION} did not see 0.8.0 as newer`,
         );
       } finally {
@@ -376,18 +376,18 @@ defineSpecialty(
           bytes: readFileSync(signedNext),
           identity,
         });
-        const check = await handle.client.call({ type: "update.check" });
-        t.assertions.assert(check?.type === "update", `update.check answered ${check?.type}`);
-        if (check?.type !== "update") return;
-        t.assertions.assert(check.data.newer === true, `check did not see ${NEXT_COMPONENT_VERSION}`);
+        const check = await act(handle.client, "update.check", "daemon");
+        t.assertions.assert((Boolean(check?.current)), `update.check answered ${(check ? 'present' : 'missing')}`);
+        if (!(Boolean(check?.current))) return;
+        t.assertions.assert(check.newer === true, `check did not see ${NEXT_COMPONENT_VERSION}`);
         t.assertions.assert(
-          check.data.latest === NEXT_COMPONENT_VERSION,
-          `latest was ${check.data.latest}`,
+          check.latest === NEXT_COMPONENT_VERSION,
+          `latest was ${check.latest}`,
         );
-        const download = await handle.client.call({ type: "update.download" });
+        const download = await act(handle.client, "update.download", null);
         t.assertions.assert(
-          download?.type === "ack",
-          `update.download answered ${download?.type}: ${JSON.stringify(download)?.slice(0, 300)}`,
+          (download === null),
+          `update.download answered ${(download ? 'present' : 'missing')}: ${JSON.stringify(download)?.slice(0, 300)}`,
         );
         await waitForDaemonVersion(handle.client, NEXT_COMPONENT_VERSION);
       } finally {
@@ -430,13 +430,13 @@ defineSpecialty(
         env: { GENEHUB_COMPONENT_MANIFEST_URL: `${service.origin}/component/latest.json` },
       });
       try {
-        const check = await handle.client.call({ type: "update.check" });
-        t.assertions.assert(check?.type === "update", `update.check answered ${check?.type}`);
-        if (check?.type !== "update") return;
-        t.assertions.assert(check.data.newer === false, "a rollback looked newer");
+        const check = await act(handle.client, "update.check", "daemon");
+        t.assertions.assert((Boolean(check?.current)), `update.check answered ${(check ? 'present' : 'missing')}`);
+        if (!(Boolean(check?.current))) return;
+        t.assertions.assert(check.newer === false, "a rollback looked newer");
         let refused = false;
         try {
-          await handle.client.call({ type: "update.download" });
+          await act(handle.client, "update.download", null);
         } catch {
           refused = true;
         }
@@ -486,7 +486,7 @@ defineSpecialty(
       try {
         let refused = false;
         try {
-          await handle.client.call({ type: "update.download" });
+          await act(handle.client, "update.download", null);
         } catch {
           refused = true;
         }
@@ -533,13 +533,13 @@ defineSpecialty(
         env: { GENEHUB_COMPONENT_MANIFEST_URL: `${service.origin}/component/latest.json` },
       });
       try {
-        const check = await handle.client.call({ type: "update.check" });
-        t.assertions.assert(check?.type === "update", `update.check answered ${check?.type}`);
-        if (check?.type !== "update") return;
-        t.assertions.assert(check.data.newer === false, "a foreign channel looked newer");
+        const check = await act(handle.client, "update.check", "daemon");
+        t.assertions.assert((Boolean(check?.current)), `update.check answered ${(check ? 'present' : 'missing')}`);
+        if (!(Boolean(check?.current))) return;
+        t.assertions.assert(check.newer === false, "a foreign channel looked newer");
         t.assertions.assert(
-          typeof check.data.problem === "string" && check.data.problem.includes("不属于这个通道"),
-          `a foreign channel manifest reported: ${check.data.problem}`,
+          typeof check.problem === "string" && check.problem.includes("不属于这个通道"),
+          `a foreign channel manifest reported: ${check.problem}`,
         );
       } finally {
         await stopReleaseDaemon(handle);
@@ -584,9 +584,9 @@ defineSpecialty(
           ["0.7.0-beta.6", signed6],
         ] as const) {
           service.setComponent({ version, bytes: readFileSync(file), identity });
-          const check = await handle.client.call({ type: "update.check" });
-          t.assertions.assert(check?.type === "update" && check.data.newer === true, `no path to ${version}`);
-          await handle.client.call({ type: "update.download" });
+          const check = await act(handle.client, "update.check", "daemon");
+          t.assertions.assert((Boolean(check?.current)) && check.newer === true, `no path to ${version}`);
+          await act(handle.client, "update.download", null);
           await waitForDaemonVersion(handle.client, version);
         }
       } finally {
@@ -630,16 +630,16 @@ defineSpecialty(
         config: { updateManifestUrl: `${service.origin}/app/latest.json` },
       });
       try {
-        await handle.client.call({ type: "update.download" });
+        await act(handle.client, "update.download", null);
         await waitForDaemonVersion(handle.client, NEXT_COMPONENT_VERSION);
-        const reply = await handle.client.call({ type: "update.appCheck" });
-        t.assertions.assert(reply?.type === "update", `appCheck answered ${reply?.type}`);
-        if (reply?.type !== "update") return;
+        const reply = await act(handle.client, "update.check", "app");
+        t.assertions.assert((Boolean(reply?.current)), `appCheck answered ${(reply ? 'present' : 'missing')}`);
+        if (!(Boolean(reply?.current))) return;
         t.assertions.assert(
-          reply.data.current === APP_VERSION,
-          `after a Live update appCheck current was ${reply.data.current}, expected ${APP_VERSION}`,
+          reply.current === APP_VERSION,
+          `after a Live update appCheck current was ${reply.current}, expected ${APP_VERSION}`,
         );
-        t.assertions.assert(reply.data.newer === true, "the App check lost the 0.8.0 release");
+        t.assertions.assert(reply.newer === true, "the App check lost the 0.8.0 release");
       } finally {
         await stopReleaseDaemon(handle);
       }
@@ -682,7 +682,7 @@ defineSpecialty(
       };
       const first = await startReleaseDaemon(t, { wasm: signed4, env });
       try {
-        await first.client.call({ type: "update.download" });
+        await act(first.client, "update.download", null);
         await waitForDaemonVersion(first.client, NEXT_COMPONENT_VERSION);
       } finally {
         await stopReleaseDaemon(first);
@@ -695,11 +695,11 @@ defineSpecialty(
           second.client.identity?.daemonVersion === NEXT_COMPONENT_VERSION,
           `after restart the daemon ran ${second.client.identity?.daemonVersion}, expected ${NEXT_COMPONENT_VERSION}`,
         );
-        const check = await second.client.call({ type: "update.check" });
-        t.assertions.assert(check?.type === "update" && check.data.newer === false, "a rollback looked newer");
+        const check = await act(second.client, "update.check", "daemon");
+        t.assertions.assert((Boolean(check?.current)) && check.newer === false, "a rollback looked newer");
         let refused = false;
         try {
-          await second.client.call({ type: "update.download" });
+          await act(second.client, "update.download", null);
         } catch {
           refused = true;
         }
@@ -735,12 +735,12 @@ defineSpecialty(
         config: { updateManifestUrl: `${service.origin}/app/latest.json` },
       });
       try {
-        const reply = await handle.client.call({ type: "update.appCheck" });
-        t.assertions.assert(reply?.type === "update", `appCheck answered ${reply?.type}`);
-        if (reply?.type !== "update") return;
-        t.assertions.assert(reply.data.current === "0.8.0-beta.1", `current was ${reply.data.current}`);
+        const reply = await act(handle.client, "update.check", "app");
+        t.assertions.assert((Boolean(reply?.current)), `appCheck answered ${(reply ? 'present' : 'missing')}`);
+        if (!(Boolean(reply?.current))) return;
+        t.assertions.assert(reply.current === "0.8.0-beta.1", `current was ${reply.current}`);
         t.assertions.assert(
-          reply.data.newer === true,
+          reply.newer === true,
           "0.8.0-beta.1 did not see 0.8.0 as newer — the prerelease was truncated away",
         );
       } finally {
@@ -815,7 +815,7 @@ defineSpecialty(
       try {
         let refused: unknown = null;
         try {
-          await handle.client.call({ type: "update.download" });
+          await act(handle.client, "update.download", null);
         } catch (error) {
           refused = error;
         }
@@ -869,7 +869,7 @@ defineSpecialty(
       try {
         let refused: unknown = null;
         try {
-          await handle.client.call({ type: "update.download" });
+          await act(handle.client, "update.download", null);
         } catch (error) {
           refused = error;
         }
@@ -917,7 +917,7 @@ defineSpecialty(
       try {
         let refused: unknown = null;
         try {
-          await handle.client.call({ type: "update.download" });
+          await act(handle.client, "update.download", null);
         } catch (error) {
           refused = error;
         }
@@ -967,7 +967,7 @@ defineSpecialty(
       try {
         let refused: unknown = null;
         try {
-          await handle.client.call({ type: "update.download" });
+          await act(handle.client, "update.download", null);
         } catch (error) {
           refused = error;
         }
@@ -1015,14 +1015,14 @@ defineSpecialty(
         env: { GENEHUB_COMPONENT_MANIFEST_URL: `${service.origin}/component/latest.json` },
       });
       try {
-        const check = await handle.client.call({ type: "update.check" });
-        t.assertions.assert(check?.type === "update", `update.check answered ${check?.type}`);
-        if (check?.type === "update") {
-          t.assertions.assert(check.data.newer === false, "a non-canonical version looked newer");
+        const check = await act(handle.client, "update.check", "daemon");
+        t.assertions.assert((Boolean(check?.current)), `update.check answered ${(check ? 'present' : 'missing')}`);
+        if ((Boolean(check?.current))) {
+          t.assertions.assert(check.newer === false, "a non-canonical version looked newer");
         }
         let refused: unknown = null;
         try {
-          await handle.client.call({ type: "update.download" });
+          await act(handle.client, "update.download", null);
         } catch (error) {
           refused = error;
         }
@@ -1059,14 +1059,14 @@ defineSpecialty(
         env: { GENEHUB_COMPONENT_MANIFEST_URL: `${service.origin}/component/latest.json` },
       });
       try {
-        const check = await handle.client.call({ type: "update.check" });
-        t.assertions.assert(check?.type === "update", `update.check answered ${check?.type}`);
-        if (check?.type !== "update") return;
+        const check = await act(handle.client, "update.check", "daemon");
+        t.assertions.assert((Boolean(check?.current)), `update.check answered ${(check ? 'present' : 'missing')}`);
+        if (!(Boolean(check?.current))) return;
         t.assertions.assert(
-          typeof check.data.problem === "string" && check.data.problem.length > 0,
-          `a 404 manifest reported no problem: ${JSON.stringify(check.data)}`,
+          typeof check.problem === "string" && check.problem.length > 0,
+          `a 404 manifest reported no problem: ${JSON.stringify(check)}`,
         );
-        t.assertions.assert(check.data.newer === false, "a missing manifest looked newer");
+        t.assertions.assert(check.newer === false, "a missing manifest looked newer");
         let state: unknown;
         const stop = handle.client.observeObject("update", download => { state = download; });
         try {
@@ -1103,14 +1103,14 @@ defineSpecialty(
         env: { GENEHUB_COMPONENT_MANIFEST_URL: `${service.origin}/component/latest.json` },
       });
       try {
-        const check = await handle.client.call({ type: "update.check" });
-        t.assertions.assert(check?.type === "update", `update.check answered ${check?.type}`);
-        if (check?.type !== "update") return;
+        const check = await act(handle.client, "update.check", "daemon");
+        t.assertions.assert((Boolean(check?.current)), `update.check answered ${(check ? 'present' : 'missing')}`);
+        if (!(Boolean(check?.current))) return;
         t.assertions.assert(
-          typeof check.data.problem === "string" && check.data.problem.length > 0,
-          `a malformed manifest reported no problem: ${JSON.stringify(check.data)}`,
+          typeof check.problem === "string" && check.problem.length > 0,
+          `a malformed manifest reported no problem: ${JSON.stringify(check)}`,
         );
-        t.assertions.assert(check.data.newer === false, "a malformed manifest looked newer");
+        t.assertions.assert(check.newer === false, "a malformed manifest looked newer");
       } finally {
         await stopReleaseDaemon(handle);
       }
@@ -1259,7 +1259,7 @@ defineSpecialty(
   meta(
     "specialty.release.local-default-has-no-update-source",
     "A source build without any injection is off every release scale",
-    "with no manifest URLs configured, update.check and update.appCheck answer not-on-the-scale and update.download refuses",
+    "with no manifest URLs configured, both update checks answer not-on-the-scale and update.download refuses",
     [
       "a local build silently dials a release feed and lets a published component replace the checkout",
       "the no-source answer reads as a network failure instead of a deliberate stance",
@@ -1271,23 +1271,23 @@ defineSpecialty(
     // plain `cargo build` runs with.
     const handle = await startReleaseDaemon(t, { wasm: guest });
     try {
-      const check = await handle.client.call({ type: "update.check" });
-      t.assertions.assert(check?.type === "update", `update.check answered ${check?.type}`);
-      if (check?.type === "update") {
-        t.assertions.assert(check.data.newer === false, "a source build looked outdated");
+      const check = await act(handle.client, "update.check", "daemon");
+      t.assertions.assert((Boolean(check?.current)), `update.check answered ${(check ? 'present' : 'missing')}`);
+      if ((Boolean(check?.current))) {
+        t.assertions.assert(check.newer === false, "a source build looked outdated");
         t.assertions.assert(
-          check.data.problem?.includes("没有签名组件更新源") ?? false,
-          `the no-source stance read as: ${check.data.problem}`,
+          check.problem?.includes("没有签名组件更新源") ?? false,
+          `the no-source stance read as: ${check.problem}`,
         );
       }
-      const appCheck = await handle.client.call({ type: "update.appCheck" });
-      t.assertions.assert(appCheck?.type === "update", `appCheck answered ${appCheck?.type}`);
-      if (appCheck?.type === "update") {
-        t.assertions.assert(appCheck.data.newer === false, "a source build's App looked outdated");
+      const appCheck = await act(handle.client, "update.check", "app");
+      t.assertions.assert((Boolean(appCheck?.current)), `appCheck answered ${(appCheck ? 'present' : 'missing')}`);
+      if ((Boolean(appCheck?.current))) {
+        t.assertions.assert(appCheck.newer === false, "a source build's App looked outdated");
       }
       let refused: unknown = null;
       try {
-        await handle.client.call({ type: "update.download" });
+        await act(handle.client, "update.download", null);
       } catch (error) {
         refused = error;
       }
@@ -1319,18 +1319,18 @@ defineSpecialty(
         config: { updateManifestUrl: `${service.origin}/app/latest.json` },
       });
       try {
-        const reply = await handle.client.call({ type: "update.appCheck" });
-        t.assertions.assert(reply?.type === "update", `appCheck answered ${reply?.type}`);
-        if (reply?.type !== "update") return;
-        t.assertions.assert(reply.data.newer === true, "0.9.0 did not look newer than 0.8.0");
-        t.assertions.assert(reply.data.latest === "0.9.0", `latest was ${reply.data.latest}`);
+        const reply = await act(handle.client, "update.check", "app");
+        t.assertions.assert((Boolean(reply?.current)), `appCheck answered ${(reply ? 'present' : 'missing')}`);
+        if (!(Boolean(reply?.current))) return;
+        t.assertions.assert(reply.newer === true, "0.9.0 did not look newer than 0.8.0");
+        t.assertions.assert(reply.latest === "0.9.0", `latest was ${reply.latest}`);
         t.assertions.assert(
-          reply.data.url === "https://example.test/releases/tag/v0.9.0",
-          `the release page was ${reply.data.url}`,
+          reply.url === "https://example.test/releases/tag/v0.9.0",
+          `the release page was ${reply.url}`,
         );
         t.assertions.assert(
-          reply.data.problem === null || reply.data.problem === undefined,
-          `a healthy newer answer carried a problem: ${reply.data.problem}`,
+          reply.problem === null || reply.problem === undefined,
+          `a healthy newer answer carried a problem: ${reply.problem}`,
         );
       } finally {
         await stopReleaseDaemon(handle);
@@ -1359,14 +1359,14 @@ defineSpecialty(
       config: { updateManifestUrl: "http://127.0.0.1:1/app/latest.json" },
     });
     try {
-      const reply = await handle.client.call({ type: "update.appCheck" });
-      t.assertions.assert(reply?.type === "update", `appCheck answered ${reply?.type}`);
-      if (reply?.type !== "update") return;
+      const reply = await act(handle.client, "update.check", "app");
+      t.assertions.assert((Boolean(reply?.current)), `appCheck answered ${(reply ? 'present' : 'missing')}`);
+      if (!(Boolean(reply?.current))) return;
       t.assertions.assert(
-        typeof reply.data.problem === "string" && reply.data.problem.length > 0,
-        `an unreachable manifest reported no problem: ${JSON.stringify(reply.data)}`,
+        typeof reply.problem === "string" && reply.problem.length > 0,
+        `an unreachable manifest reported no problem: ${JSON.stringify(reply)}`,
       );
-      t.assertions.assert(reply.data.newer === false, "an unreachable manifest looked newer");
+      t.assertions.assert(reply.newer === false, "an unreachable manifest looked newer");
     } finally {
       await stopReleaseDaemon(handle);
     }
@@ -1390,14 +1390,14 @@ defineSpecialty(
         config: { updateManifestUrl: `${service.origin}/app/latest.json` },
       });
       try {
-        const reply = await handle.client.call({ type: "update.appCheck" });
-        t.assertions.assert(reply?.type === "update", `appCheck answered ${reply?.type}`);
-        if (reply?.type !== "update") return;
+        const reply = await act(handle.client, "update.check", "app");
+        t.assertions.assert((Boolean(reply?.current)), `appCheck answered ${(reply ? 'present' : 'missing')}`);
+        if (!(Boolean(reply?.current))) return;
         t.assertions.assert(
-          typeof reply.data.problem === "string" && reply.data.problem.length > 0,
-          `a malformed manifest reported no problem: ${JSON.stringify(reply.data)}`,
+          typeof reply.problem === "string" && reply.problem.length > 0,
+          `a malformed manifest reported no problem: ${JSON.stringify(reply)}`,
         );
-        t.assertions.assert(reply.data.newer === false, "a malformed manifest looked newer");
+        t.assertions.assert(reply.newer === false, "a malformed manifest looked newer");
       } finally {
         await stopReleaseDaemon(handle);
       }

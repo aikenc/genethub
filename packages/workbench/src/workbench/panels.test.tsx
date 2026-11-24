@@ -1,4 +1,4 @@
-import type { FileNode, GitStatus, Reply, Request } from "@genehub/proto";
+import type { FileNode, GitStatus, Reply, Request, UpdateComponent, UpdateStatus } from "@genehub/proto";
 import type { ProviderInfo } from "@genehub/proto";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -19,8 +19,8 @@ import { browserHost } from "../host";
 type ScopeFixture =
   | { type: "file.tree"; payload: { workspaceId: string; path?: string | null; depth?: number } }
   | { type: "git.status"; payload: { workspaceId: string } };
-type PanelFixture = Request | {type: "settings" | "hub-status"} | ScopeFixture | {type: "speech.runtime.probe"} | { type: "log.tail"; payload: { name: string | null } };
-type PanelReply = Reply | { type: "speechRuntimeStatus"; data: import("@genehub/proto").SpeechRuntimeStatus } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "log"; data: import("@genehub/proto").LogTail } | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus };
+type PanelFixture = Request | { type: "update.check"; payload: UpdateComponent } | { type: "update.download"; payload: null } | { type: "settings" | "hub-status" | "speech.runtime.probe" } | ScopeFixture | { type: "log.tail"; payload: { name: string | null } };
+type PanelReply = Reply | { type: "update"; data: UpdateStatus } | { type: "speechRuntimeStatus"; data: import("@genehub/proto").SpeechRuntimeStatus } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "log"; data: import("@genehub/proto").LogTail } | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus };
 type ScopeObjects = ReadonlyMap<string, unknown>;
 
 function scopeRows(reply: PanelReply | undefined): ScopeObjects {
@@ -36,7 +36,7 @@ function scopeRows(reply: PanelReply | undefined): ScopeObjects {
  * thing and put the answer somewhere a person can see it. A stub at the
  * protocol boundary tests exactly that and nothing about React.
  */
-function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: never) => PanelReply>>) {
+function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: never) => PanelReply | undefined>>) {
   const calls: PanelFixture[] = [];
   const observed = new Set<() => void>();
   const settingsListeners = new Set<(data: unknown) => void>();
@@ -57,6 +57,12 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       ? { type: "file.tree", payload: query }
       : { type: "git.status", payload: query };
   const client = {
+    act: async (name: "update.check" | "update.download", payload: UpdateComponent | null) => {
+      const request = { type: name, payload } as PanelFixture;
+      calls.push(request);
+      const reply = answer(request);
+      return reply?.type === "update" ? reply.data : null;
+    },
     call: async (request: Request) => {
       calls.push(request);
       const result = answer(request);
@@ -136,7 +142,6 @@ beforeEach(() => {
     log: null,
     update: null,
     updating: false,
-    download: { state: "idle" },
     previewFloat: null,
   });
 });
@@ -872,7 +877,7 @@ describe("the version section", () => {
     const opened: string[] = [];
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     const { calls } = connected({
-      "update.check": () => ({
+      "update.check": component => component === "daemon" ? ({
         type: "update",
         data: {
           current: "0.1.17",
@@ -881,7 +886,7 @@ describe("the version section", () => {
           url: "https://example.test/releases/tag/v0.1.18",
           downloadUrl: "https://example.test/GeneHub-setup.exe",
         },
-      }),
+      }) : undefined,
       "update.download": () => ({ type: "ack" }),
     });
 
@@ -906,10 +911,10 @@ describe("the version section", () => {
   it("does not apply a signed guest update when the confirm is cancelled", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     const { calls } = connected({
-      "update.check": () => ({
+      "update.check": component => component === "daemon" ? ({
         type: "update",
         data: { current: "0.1.17", latest: "0.1.18", newer: true },
-      }),
+      }) : undefined,
     });
 
     render(<SettingsPanel host={desktopish("0.1.17")} />);
@@ -925,14 +930,14 @@ describe("the version section", () => {
   /// sentence as being up to date, and only one of the two is true.
   it("does not report being up to date when it reached nothing", async () => {
     connected({
-      "update.check": () => ({
+      "update.check": component => component === "daemon" ? ({
         type: "update",
         data: {
           current: "0.1.17",
           newer: false,
           problem: "asking where the newest version is: dns error",
         },
-      }),
+      }) : undefined,
     });
 
     render(<SettingsPanel host={desktopish("0.1.17")} />);
@@ -944,10 +949,10 @@ describe("the version section", () => {
 
   it("says so when there is nothing to do", async () => {
     connected({
-      "update.check": () => ({
+      "update.check": component => component === "daemon" ? ({
         type: "update",
         data: { current: "0.1.17", latest: "0.1.17", newer: false },
-      }),
+      }) : undefined,
     });
 
     render(<SettingsPanel host={desktopish("0.1.17")} />);
@@ -966,10 +971,10 @@ describe("the version section", () => {
     const stub = stubDaemon({
       "settings": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
-      "update.check": () => ({
+      "update.check": component => component === "daemon" ? ({
         type: "update",
         data: { current: "0.0.0", latest: "0.1.18", newer: false },
-      }),
+      }) : undefined,
     });
     (stub.client as { identity?: unknown }).identity = {
       machineId: "m_1",
@@ -1039,18 +1044,11 @@ describe("the version section", () => {
   it("asks the daemon about both updates when controlling a remote machine", async () => {
     const opened: string[] = [];
     const { calls } = connected({
-      "update.check": () => ({
+      "update.check": (component) => ({
         type: "update",
-        data: { current: "0.1.18", latest: "0.1.18", newer: false },
-      }),
-      "update.appCheck": () => ({
-        type: "update",
-        data: {
-          current: "0.1.16",
-          latest: "0.1.18",
-          newer: true,
-          url: "https://example.test/releases/tag/v0.1.18",
-        },
+        data: component === "app"
+          ? { current: "0.1.16", latest: "0.1.18", newer: true, url: "https://example.test/releases/tag/v0.1.18" }
+          : { current: "0.1.18", latest: "0.1.18", newer: false },
       }),
     });
 
@@ -1064,7 +1062,7 @@ describe("the version section", () => {
 
     // The App answer comes from the daemon too: the shell stays thin and never
     // checks itself, so what is reported is the remote machine's own build.
-    expect(calls.some((call) => call.type === "update.appCheck")).toBe(true);
+    expect(calls.some((call) => call.type === "update.check" && call.payload === "app")).toBe(true);
     expect(await screen.findByText(/远程应用有新版本 0\.1\.18/)).toBeTruthy();
     expect(screen.getByText("daemon 已经是最新的了。")).toBeTruthy();
     expect(screen.getByTestId("remote-version-note")).toHaveTextContent("分别更新");
