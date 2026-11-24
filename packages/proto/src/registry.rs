@@ -137,6 +137,7 @@ macro_rules! native_sync_actions {
             "device.claim" => (DeviceClaim, DeviceClaimArgs, device_claim, "", false => DeviceCredential);
             "device.revoke" => (DeviceRevoke, DeviceRevokeArgs, device_revoke, "", false => ());
             "fileAccess.configure" => (FileAccessConfigure, FileAccessConfigureArgs, configure_file_access, "", true => ());
+            "client.debug" => (ClientDebug, ClientDebugRequest, debug_client, "", false => ClientDebugValue);
             "access.request" => (AccessRequest, AccessRequestArgs, request_access, "", false => AccessSetupResult);
             "device.remote" => (DeviceRemote, DeviceRemoteChange, device_remote, "", false => ());
             "provider.operation" => (ProviderOperation, ProviderOperationArgs, provider_operation, "actionId", false => ProviderOperationReceipt);
@@ -208,7 +209,7 @@ macro_rules! register_actions {
     }
 }
 use crate::{
-    AccessRequestArgs, AgentActionArgs, AgentRequestAnswerArgs, AgentRestartArgs, AgentSelectionPreferences, AgentSpaceConfigureArgs, AgentTestArgs, DeviceClaimArgs, DeviceRemoteChange,
+    AccessRequestArgs, AgentActionArgs, AgentRequestAnswerArgs, AgentRestartArgs, AgentSelectionPreferences, AgentSpaceConfigureArgs, AgentTestArgs, ClientDebugRequest, DeviceClaimArgs, DeviceRemoteChange,
     DeviceRevokeArgs, DirectoryMkdirArgs, FileAccessConfigureArgs, GitCommitArgs, HubConnectionTarget, HubEnrollment,
     PermissionAnswerArgs, ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
     SessionCreateArgs, SessionDraftsArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuestionArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs, SessionSendArgs,

@@ -109,7 +109,7 @@ macro_rules! action_response {
     ($result:expr, $output:ty) => { $result.and_then(|value: $output| action_body(value)) };
 }
 
-use genehub_proto::{AccessSetupResult, AgentTestResult, DeviceCredential, DeviceInvite, HubClaimResult, HubTicket, ProviderOperationReceipt, UpdateDownload, UpdateStatus};
+use genehub_proto::{AccessSetupResult, AgentTestResult, ClientDebugValue, DeviceCredential, DeviceInvite, HubClaimResult, HubTicket, ProviderOperationReceipt, UpdateDownload, UpdateStatus};
 
 macro_rules! action_handlers {
     ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(=> $output:ty)?);)+) => {
@@ -123,7 +123,7 @@ macro_rules! action_handlers {
             let result = match action {
                 $(genehub_proto::registry::NativeAction::$variant(args) => action_response!(super::$handler(state, caller, args).await $(, $output)?),)+
             };
-            super::record_operation(state, name, &result);
+            if name != "client.debug" { super::record_operation(state, name, &result); }
             result
         }
     };

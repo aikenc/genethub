@@ -5,7 +5,7 @@ fn main() -> Result<(), ts_rs::ExportError> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/bindings");
     ClientDebugRequest::export_all_to(dir)?;
     ClientDebugAction::export_all_to(dir)?;
-    ClientDebugResponse::export_all_to(dir)?;
+    ClientDebugValue::export_all_to(dir)?;
     PeerAuth::export_all_to(dir)?;
     ConnectionAdmission::export_all_to(dir)?;
     PeerHello::export_all_to(dir)?;

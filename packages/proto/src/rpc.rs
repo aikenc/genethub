@@ -67,8 +67,6 @@ pub enum ProviderSettingsChange {
 pub enum Request {
     #[serde(rename = "preview.feedback")]
     PreviewFeedback(crate::PreviewFeedbackRequest),
-    #[serde(rename = "client.debug")]
-    ClientDebug(crate::ClientDebugRequest),
     // -- sessions ----------------------------------------------------------
     /// Reads the full payloads in locator order, or fails the whole request.
     #[serde(rename = "blob.read", rename_all = "camelCase")]
@@ -402,8 +400,6 @@ pub enum WorkspaceLifecycle {
 #[ts(export, export_to = "index.ts")]
 pub enum Reply {
     PreviewFeedback(crate::PreviewFeedbackResponse),
-    #[serde(rename = "client.debug")]
-    ClientDebug(crate::ClientDebugResponse),
     SpeechCapabilities(SpeechCapabilities),
     SpeechFeedbackReceipt(SpeechFeedbackReceipt),
     Session(Box<SessionSummary>),

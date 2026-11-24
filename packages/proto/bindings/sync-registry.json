@@ -27,6 +27,7 @@
       "device.claim",
       "device.revoke",
       "fileAccess.configure",
+      "client.debug",
       "access.request",
       "device.remote",
       "provider.operation",
@@ -78,6 +79,7 @@
       "device.claim",
       "device.revoke",
       "fileAccess.configure",
+      "client.debug",
       "access.request",
       "device.remote",
       "provider.operation",
@@ -227,5 +229,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 54
+  "webProtocol": 55
 }

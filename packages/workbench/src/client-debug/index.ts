@@ -59,9 +59,7 @@ export function installClientDebug(): void {
   const valid = (session?: string) => !!grant && (!session || session === grant.session) && Date.now() < grant.wall && performance.now() < grant.monotonic;
   async function call(request: ClientDebugRequest): Promise<ClientDebugValue> {
     if (!connection) throw new Error("联调连接尚未建立");
-    const reply = await connection.call({ type: "client.debug", payload: request });
-    if (reply?.type !== "client.debug") throw new Error("控制机器尚不支持客户端联调，请更新控制机器");
-    return reply.data.value;
+    return connection.act("client.debug", request);
   }
   async function register(): Promise<{ clientId: string; owner: string }> {
     const url = new URL(location.href); url.search = ""; url.hash = "";
@@ -194,7 +192,7 @@ export function installClientDebug(): void {
     connection = null; identity = null;
     connectionMessage = ""; message = "联调已断开"; render();
     if (active && previous) {
-      void active.call({ type: "client.debug", payload: { op: "revoke", clientId: previous.clientId, key: previous.owner } })
+      void active.act("client.debug", { op: "revoke", clientId: previous.clientId, key: previous.owner })
         .catch(() => {}).finally(() => active.close());
     } else active?.close();
   };

@@ -2,7 +2,7 @@
 //! these messages. Browser execution consent is enforced again by the client.
 use genehub_proto::{
     ClientDebugCommand, ClientDebugGrant, ClientDebugInfo, ClientDebugPoll,
-    ClientDebugRequest as R, ClientDebugResponse, ClientDebugValue as V, ErrorCode, ProtocolError,
+    ClientDebugRequest as R, ClientDebugValue as V, ErrorCode, ProtocolError,
 };
 use serde_json::Value;
 use std::{
@@ -75,8 +75,16 @@ impl Entry {
         }
     }
 }
+pub(crate) async fn debug_client(
+    state: &crate::state::Shared,
+    _: &crate::authz::Principal,
+    request: R,
+) -> Result<V, ProtocolError> {
+    state.client_debug.handle(request).await
+}
+
 impl Broker {
-    pub async fn handle(&self, request: R) -> Result<ClientDebugResponse, ProtocolError> {
+    async fn handle(&self, request: R) -> Result<V, ProtocolError> {
         let mut clients = self.0.lock().await;
         let now = Instant::now();
         // Presence is not consent: a suspended phone keeps its original grant.
@@ -360,6 +368,6 @@ impl Broker {
                 }
             }
         };
-        Ok(ClientDebugResponse { value })
+        Ok(value)
     }
 }

@@ -933,6 +933,8 @@ async fn route_session(
         .await.map_err(protocol_failure)
 }
 
+use crate::client_debug::debug_client;
+
 async fn dispatch(
     state: &Shared,
     transport: TransportKind,
@@ -946,9 +948,6 @@ async fn dispatch(
                 Ok(reply) => Ok(Reply::PreviewFeedback(reply)),
                 Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
             }
-        }).await,
-        Request::ClientDebug(request) => Box::pin(async move {
-            state.client_debug.handle(request).await.map(Reply::ClientDebug)
         }).await,
         Request::BlobRead { session_id, blobs } => Box::pin(async move {
             state.sessions.blobs(&session_id, &blobs).await

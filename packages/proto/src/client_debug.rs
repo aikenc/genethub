@@ -74,13 +74,6 @@ pub enum ClientDebugAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct ClientDebugResponse {
-    pub value: ClientDebugValue,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(untagged, rename_all_fields = "camelCase")]
 #[ts(export, export_to = "index.ts")]
 pub enum ClientDebugValue {
