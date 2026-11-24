@@ -72,7 +72,7 @@ class BudgetCannotBeLoosened(unittest.TestCase):
     def test_whole_repo_target_keeps_minimum_reduction(self):
         def change(b):
             b["metrics"]["lines.product"]["target"] = b["metrics"]["lines.product"]["main"] - 2000
-        self.assertTrue(any("5000 below main" in e for e in mutated(change)))
+        self.assertTrue(any("12000 below main" in e for e in mutated(change)))
 
     def test_unregistered_target_revision_is_refused(self):
         self.assertTrue(any("not registered" in e for e in mutated(lambda b: b.update(targetRevision="self-approved"))))
@@ -99,6 +99,27 @@ class BudgetCannotBeLoosened(unittest.TestCase):
         above_maximum["metrics"][metric]["target"] = maximum + 1
         self.assertTrue(gate.validate_ratchet(above_maximum, adopted))
         self.assertTrue(gate.validate_ratchet(above_maximum, previous, plan["parent"]))
+
+    def test_proposal_depth_targets_stay_zero(self):
+        for metric in ("protocol.requestNames", "protocol.replyVariants",
+                       "workbench.requestLiterals", "daemon.cursorCodecs"):
+            def change(b, metric=metric):
+                b["metrics"][metric]["target"] = 1
+            self.assertTrue(any("must be 0" in e for e in mutated(change)), metric)
+
+    def test_new_metric_may_be_introduced_but_then_only_ratchets(self):
+        previous = copy.deepcopy(BUDGET)
+        del previous["metrics"]["daemon.cursorCodecs"]
+        self.assertEqual(gate.validate_ratchet(BUDGET, previous), [])
+        raised = copy.deepcopy(BUDGET)
+        raised["metrics"]["daemon.cursorCodecs"]["ceiling"] += 1
+        self.assertTrue(gate.validate_ratchet(raised, BUDGET))
+
+    def test_new_metric_baseline_is_pinned(self):
+        def change(b):
+            b["metrics"]["workbench.requestLiterals"]["adopted"] += 10
+            b["metrics"]["workbench.requestLiterals"]["ceiling"] += 10
+        self.assertTrue(any("measured" in e for e in mutated(change)))
 
     def test_exceptions_are_refused(self):
         self.assertTrue(mutated(lambda b: b["exceptions"].append({"metric": "lines.product"})))
@@ -149,6 +170,20 @@ class StructureIsCounted(unittest.TestCase):
         text = 'match s {\n        "agents" if known.is_none() => a(),\n        "file-tree" | "git-status" => b(),\n'
         m = self.metrics("apps/daemon/src/dataplane/sync.rs", text, "daemon-sync")
         self.assertEqual(m["registry.scopeDispatchArms"], 2)
+
+    def test_cursor_codecs_outside_the_framework(self):
+        text = ("struct CliPageCursor {\n}\nfn encode_page_cursor(c: String) -> String {}\n"
+                "pub(crate) fn parse_trunk_cursor<'a>(c: &'a str) {}\nlet cursor = next;\n")
+        self.assertEqual(self.metrics("apps/daemon/src/cli_front/query.rs", text, "cli-front")["daemon.cursorCodecs"], 3)
+        self.assertEqual(self.metrics("apps/daemon/src/dataplane/sync.rs", text, "daemon-sync")["daemon.cursorCodecs"], 0)
+
+    def test_request_literals_only_count_request_names(self):
+        files = {
+            "packages/workbench/src/session/store.ts": 'client.call({ type: "session.send", payload }); x({type: "pty.write"})',
+            "packages/workbench/src/a.tsx": 'call({type:"workspace.open", payload: {}})',
+            "apps/daemon/src/x.rs": 'type: "session.send"',
+        }
+        self.assertEqual(gate.request_literals(files, {"session.send", "workspace.open"}), 2)
 
     def test_protocol_names(self):
         rpc = ('pub enum Request {\n    #[serde(rename = "a.list")]\n    AList,\n'

@@ -53,14 +53,14 @@
       "main": 193475,
       "adopted": 195708,
       "ceiling": 190746,
-      "target": 188475
+      "target": 181475
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
       "ceiling": 195655,
-      "target": 193384
+      "target": 186384
     },
     "lines.generated": {
       "description": "生成代码。只允许由仓内生成器复现的产物增长",
@@ -74,56 +74,56 @@
       "main": 10790,
       "adopted": 10890,
       "ceiling": 7849,
-      "target": 7550
+      "target": 6300
     },
     "lines.protocol": {
       "description": "协议包手写源：对象只定义一次，读取不再有逐族 Request/Reply",
       "main": 6817,
       "adopted": 7222,
       "ceiling": 6951,
-      "target": 6951
+      "target": 6000
     },
     "lines.daemon-sync": {
       "description": "daemon 同步入口与动作分派：由注册表驱动",
       "main": 4440,
       "adopted": 4988,
       "ceiling": 4687,
-      "target": 4663
+      "target": 4300
     },
     "lines.daemon-state": {
       "description": "daemon 各业务族的状态投影、变化发现与恢复",
       "main": 28967,
       "adopted": 29138,
       "ceiling": 28782,
-      "target": 28782
+      "target": 24500
     },
     "lines.workbench-state": {
       "description": "工作台状态层：通用对象仓库替代逐族缓存、刷新与包装",
       "main": 17662,
       "adopted": 17832,
       "ceiling": 17145,
-      "target": 16912
+      "target": 14500
     },
     "protocol.requestNames": {
-      "description": "Request 枚举的命名操作（含仅本机与受限解码的名字）",
+      "description": "Request 枚举的手写命名操作。所有动作在 native_sync_actions! 注册，完成时为 0",
       "main": 132,
       "adopted": 116,
       "ceiling": 61,
-      "target": 61
+      "target": 0
     },
     "protocol.replyVariants": {
-      "description": "Reply 枚举变体。状态读取直接返回已注册对象，不再逐族包回复",
+      "description": "Reply 枚举变体。动作结果类型随注册派生，读取直接返回对象，完成时为 0",
       "main": 63,
       "adopted": 63,
       "ceiling": 24,
-      "target": 24
+      "target": 0
     },
     "protocol.callNames": {
-      "description": "线上可解码的 call 名称（主干时所有命名请求都可经 rpc 调用）",
+      "description": "线上可调用的动作名。同一事务的同义动作合并（落地方案 §8.3：约 59 个）",
       "main": 132,
       "adopted": 84,
       "ceiling": 63,
-      "target": 63
+      "target": 59
     },
     "registry.handwrittenTables": {
       "description": "手写的路由/命令名表：view-routes.json、COMMAND_NAMES。应由对象注册表生成",
@@ -165,6 +165,27 @@
       "main": 2,
       "adopted": 1,
       "ceiling": 0,
+      "target": 0
+    },
+    "protocol.entryPoints": {
+      "description": "命名入口总数：注册范围 + 可调用动作。只降不升；目标 = 当前范围数 43 + 动作目标 59",
+      "main": 132,
+      "adopted": 106,
+      "ceiling": 106,
+      "target": 102
+    },
+    "workbench.requestLiterals": {
+      "description": "工作台手写旧 Request 字面量 {type: <Request 名>, payload}。动作一律经注册派生的 useAction / act 调用",
+      "main": 158,
+      "adopted": 81,
+      "ceiling": 81,
+      "target": 0
+    },
+    "daemon.cursorCodecs": {
+      "description": "daemon 中同步框架以外自定义的游标类型或编解码函数。分页游标只有一套实现，在 dataplane/sync*",
+      "main": 5,
+      "adopted": 5,
+      "ceiling": 5,
       "target": 0
     }
   },

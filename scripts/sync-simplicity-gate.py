@@ -45,7 +45,9 @@ MAIN = ledger.MAIN
 # Generated output may grow while handwritten mirrors are replaced by it, but
 # only up to a fixed cap; it counts against nothing else.
 GROWTH_ALLOWED = {"lines.generated": 8000}
-MIN_REDUCTION_VS_MAIN = {"lines.product": 5000, "lines.all": 5000}
+# The November 25 proposal review restores the original 12,000-line reduction
+# to account for migrating actions, paging and client calls into the framework.
+MIN_REDUCTION_VS_MAIN = {"lines.product": 12000, "lines.all": 12000}
 # Targets only move down, except in the one commit that adopts a revision
 # registered here with the Human decision that approved it. Adding a revision
 # is a code change of this gate and goes through review like any other.
@@ -65,11 +67,26 @@ TARGET_REVISIONS = {
 ZERO_TARGETS = {
     "registry.handwrittenTables", "registry.scopeDispatchArms", "cli.requestConstructions",
     "cli.replyMatches", "workbench.scopeWrappers", "workbench.stateTimers",
+    # Proposal depth (landing §9.4): every action is registered, so no hand-written
+    # Request/Reply enum remains, the Workbench never builds a Request literal, and
+    # paging cursors have one implementation inside the sync framework.
+    "protocol.requestNames", "protocol.replyVariants", "workbench.requestLiterals",
+    "daemon.cursorCodecs",
 }
+# Metrics added after ADOPTED start from this commit; `--verify-adopted`
+# re-measures it the same way.
+DEPTH_BASELINE = "690a87b03ec3d120397b9261e9ddbffbb70a2579"
+DEPTH_VALUES = {"protocol.entryPoints": 106, "workbench.requestLiterals": 81, "daemon.cursorCodecs": 5}
+# The one place allowed to define cursor encoding and paging state.
+CURSOR_FRAMEWORK = {
+    "apps/daemon/src/dataplane/sync.rs", "apps/daemon/src/dataplane/sync_publication.rs",
+}
+CURSOR_DEF = re.compile(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+\w*cursor\w*\s*[<(]|\bstruct\s+\w*Cursor\b")
+REQUEST_LITERAL = re.compile(r'\btype:\s*"([a-z][\w.]*)"')
 METRICS = [
     "lines.product", "lines.all", "lines.generated", "lines.cli-front", "lines.protocol",
     "lines.daemon-sync", "lines.daemon-state", "lines.workbench-state",
-    "protocol.requestNames", "protocol.replyVariants", "protocol.callNames",
+    "protocol.callNames", "protocol.entryPoints",
     *sorted(ZERO_TARGETS),
 ]
 FAMILY_METRICS = ["cli-front", "protocol", "daemon-sync", "daemon-state", "workbench-state"]
@@ -100,6 +117,10 @@ HANDWRITTEN_TABLES = {
     "packages/proto/src/view-routes.json": None,
     "apps/daemon/src/cli_front/query.rs": re.compile(r"\bconst COMMAND_NAMES\b"),
 }
+
+
+def REQUEST_ATTR_NAMES(body):
+    return [name for name, _ in REQUEST_ATTR.findall(body)]
 
 
 def enum_body(source, name):
@@ -138,6 +159,15 @@ def count_structure(path, text, family, metrics):
             metrics["workbench.stateTimers"] += text.count("setInterval(")
     if path in SYNC_ENTRIES:
         metrics["registry.scopeDispatchArms"] += len(SCOPE_ARM.findall(text))
+    if path.startswith("apps/daemon/src/") and path not in CURSOR_FRAMEWORK:
+        metrics["daemon.cursorCodecs"] += len(CURSOR_DEF.findall(text))
+
+
+def request_literals(files, request_names):
+    """Workbench sites still building the old `{type: <Request>, payload}` shape."""
+    return sum(1 for path, text in files.items()
+               if path.startswith("packages/workbench/src/")
+               for name in REQUEST_LITERAL.findall(text) if name in request_names)
 
 
 def measure(revision, families):
@@ -166,15 +196,17 @@ def measure(revision, families):
         family = next((name for name in FAMILY_METRICS
                        if any(fnmatch.fnmatch(path, glob) for glob in families[name])), None)
         count_structure(path, text, family, metrics)
-    requests, calls, replies = protocol_names(
-        files.get("packages/proto/src/rpc.rs", ""),
-        read_blob(revision, "packages/proto/bindings/sync-registry.json")
-        or read_blob(revision, "packages/proto/src/view-routes.json"),
-        files.get("packages/proto/src/call.rs", ""),
-    )
+    rpc = files.get("packages/proto/src/rpc.rs", "")
+    registry = (read_blob(revision, "packages/proto/bindings/sync-registry.json")
+                or read_blob(revision, "packages/proto/src/view-routes.json"))
+    requests, calls, replies = protocol_names(rpc, registry, files.get("packages/proto/src/call.rs", ""))
     metrics["protocol.requestNames"] = requests
     metrics["protocol.callNames"] = calls
     metrics["protocol.replyVariants"] = replies
+    scopes = json.loads(registry).get("scopes", []) if registry else []
+    metrics["protocol.entryPoints"] = len(scopes) + calls
+    metrics["workbench.requestLiterals"] = request_literals(
+        files, set(REQUEST_ATTR_NAMES(enum_body(rpc, "Request"))))
     return metrics
 
 
@@ -253,7 +285,12 @@ def schema_guard(revision, run):
     return {"ok": ok, "findings": [] if ok else [(result.stdout + result.stderr)[-2400:]]}
 
 
-def validate_budget(budget, adopted_measured=ADOPTED_VALUES):
+def baseline_values():
+    return {**ADOPTED_VALUES, **DEPTH_VALUES}
+
+
+def validate_budget(budget, adopted_measured=None):
+    adopted_measured = baseline_values() if adopted_measured is None else adopted_measured
     errors = []
     if budget.get("schema") != "genehub.sync-simplicity-budget.v1":
         errors.append("budget schema mismatch")
@@ -307,6 +344,8 @@ def validate_ratchet(budget, previous, parent=None):
     if budget["families"] != previous["families"]:
         errors.append("ratcheted family coverage cannot change")
     for name in METRICS:
+        if name not in previous["metrics"]:
+            continue  # a newly introduced metric only adds a constraint
         old = previous["metrics"][name]
         row = budget["metrics"][name]
         if row["main"] != old["main"]:
@@ -368,7 +407,10 @@ def main(argv):
     elif args.verify_adopted:
         actual = measure(ADOPTED, budget["families"])
         errors += [f"{name}: ADOPTED_VALUES {ADOPTED_VALUES[name]} != measured {actual[name]}"
-                   for name in METRICS if actual[name] != ADOPTED_VALUES[name]]
+                   for name in ADOPTED_VALUES if actual[name] != ADOPTED_VALUES[name]]
+        depth = measure(DEPTH_BASELINE, budget["families"])
+        errors += [f"{name}: DEPTH_VALUES {DEPTH_VALUES[name]} != measured {depth[name]}"
+                   for name in DEPTH_VALUES if depth[name] != DEPTH_VALUES[name]]
     if args.mode == "ratchet":
         if errors:
             print(json.dumps({"ok": False, "budgetErrors": errors}, indent=2, ensure_ascii=False))

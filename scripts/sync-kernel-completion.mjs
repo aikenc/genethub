@@ -27,8 +27,10 @@ const simplicityItems = {
   "S-simplicity": ["lines.product", "lines.all", "lines.generated", "lines.cli-front", "lines.protocol",
     "lines.daemon-sync", "lines.daemon-state", "lines.workbench-state", "workbench.stateTimers"],
   "S-single-definition": ["protocol.replyVariants", "registry.handwrittenTables",
-    "registry.scopeDispatchArms", "workbench.scopeWrappers"],
-  "S-generic-cli": ["cli.requestConstructions", "cli.replyMatches", "protocol.requestNames", "protocol.callNames"],
+    "registry.scopeDispatchArms", "workbench.scopeWrappers", "workbench.requestLiterals",
+    "protocol.entryPoints"],
+  "S-generic-cli": ["cli.requestConstructions", "cli.replyMatches", "protocol.requestNames", "protocol.callNames",
+    "daemon.cursorCodecs"],
 };
 
 const protectionItems = { "S-schema": "cliSchema", "S-test-retention": "testRetention" };

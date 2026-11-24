@@ -120,7 +120,8 @@ test("simplicity items pass only on a complete-mode report that met every bound 
   const changed = policy.requirements.map(item => item.id === "S-generic-cli" ? { ...item, check: "unwired" } : item);
   assert.throws(() => checksFromPolicy({ ...policy, requirements: changed }), /must use simplicity/);
 
-  const names = ["cli.requestConstructions", "cli.replyMatches", "protocol.requestNames", "protocol.callNames"];
+  const names = ["cli.requestConstructions", "cli.replyMatches", "protocol.requestNames", "protocol.callNames",
+    "daemon.cursorCodecs"];
   const item = [{ id: "S-generic-cli", reference: "r", description: "d", check: "simplicity" }];
   const report = (mode, value, budgetErrors = []) => ({
     mode, budgetErrors, guide: "docs/sync-framework-guide.md",
