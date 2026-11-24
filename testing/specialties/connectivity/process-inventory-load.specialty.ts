@@ -13,13 +13,13 @@ defineSpecialty({
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   resources: { environments: 1, cpu: 4, memoryMb: 4096, io: 2, browser: 0 },
   surfaces: ["daemon", "agent", "filesystem", "workbench-client"],
-  productInterfaces: ["workspace.open", "session.create", "session.send", "session.list", "process.list", "process.workspaceList", "process.killAll", "Client.onBackgroundProcesses"],
+  productInterfaces: ["workspace.open", "session.create", "session.send", "session.list", "process.list", "process.workspaceList", "process.killAll", "Client.observeView"],
 }, async t => {
   const o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   const projects = [{ id: o.workspaceId, root: t.env.workspace }];
   const owners: Array<{ id: string; workspace: string; pid: number; events: Array<{ type?: string; raw: unknown }> }> = [];
   let watched: BackgroundProcess[] | undefined;
-  const unwatch = o.client.onBackgroundProcesses(rows => { watched = rows; });
+  const unwatch = o.client.observeView("processes", "processes", rows => { watched = rows; });
   try {
     await t.tools.waitUntil(() => watched !== undefined, 10000);
     t.assertions.assert(watched!.length === 0, "initial process snapshot was not empty");

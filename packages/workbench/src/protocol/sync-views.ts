@@ -1,21 +1,10 @@
 import type {
-  FileNode, ProtocolError, CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace,
+  FileNode, CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace,
   CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncRead, Request, Reply,
 } from "@genehub/proto";
 import routes from "@genehub/proto/view-routes" with { type: "json" };
 import { DataPlaneError } from "../dataplane";
 import { applySyncUpdate } from "./sync";
-
-export function readObservedView<T>(
-  objects: ReadonlyMap<string, unknown>,
-  read: (objects: ReadonlyMap<string, unknown>) => T,
-  change: (value: T) => void,
-  error: (problem: string) => void,
-): void {
-  const failure = objects.get("error") as ProtocolError | undefined;
-  if (failure) error(failure.message);
-  else change(read(objects));
-}
 
 export function fileTreeFromSync(objects: ReadonlyMap<string, unknown>): FileNode {
   const seen = new Set<string>();
@@ -151,9 +140,10 @@ export function readViewReply(scope: string, objects: ReadonlyMap<string, unknow
 }
 
 type DataReply = Extract<Reply, { data: unknown }>;
-type ReplyData<K extends DataReply["type"]> = Extract<DataReply, { type: K }>["data"];
+export type ReplyKind = DataReply["type"];
+export type ReplyData<K extends ReplyKind> = Extract<DataReply, { type: K }>["data"];
 
-export function viewData<K extends DataReply["type"]>(
+export function viewData<K extends ReplyKind>(
   scope: string, objects: ReadonlyMap<string, unknown>, type: K,
 ): ReplyData<K> {
   const reply = readViewReply(scope, objects);

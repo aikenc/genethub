@@ -1,4 +1,4 @@
-import type { FileNode, GitStatus, Reply, Request, Settings } from "@genehub/proto";
+import type { Reply, Request } from "@genehub/proto";
 import type { ProviderInfo } from "@genehub/proto";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -47,27 +47,22 @@ function stubDaemon(answers: Partial<Record<Request["type"], (payload: never) =>
       }
       return result;
     },
-    onFileTree: (workspaceId: string, path: string | null, listener: (data: FileNode) => void) =>
-      observe({ type: "file.tree", payload: { workspaceId, path, depth: 1 } }, reply => {
-        if (reply?.type === "fileTree") listener(reply.data);
-      }),
-    onGitStatus: (workspaceId: string, listener: (data: GitStatus) => void) =>
-      observe({ type: "git.status", payload: { workspaceId } }, reply => {
-        if (reply?.type === "gitStatus") listener(reply.data);
-      }),
-    onPty: () => () => {},
-    onNotice: () => () => {},
-    onUpdateDownload: () => () => {},
-    onHub: () => () => {},
-    onDevices: () => () => {},
-    onBackgroundProcesses: () => () => {},
-    onSettings: (listener: (data: Settings) => void) => {
-      const reply = answer({ type: "settings.get" });
-      if (reply?.type === "settings") listener(reply.data);
+    observeView: (scope: string, type: string, listener: (data: unknown) => void, options?: { query: unknown }) => {
+      const query = options?.query as { workspaceId: string; path: string | null; depth: number };
+      if (scope === "file-tree") return observe({ type: "file.tree", payload: query }, reply => {
+        if (reply?.type === type && "data" in reply) listener(reply.data);
+      });
+      if (scope === "git-status") return observe({ type: "git.status", payload: query }, reply => {
+        if (reply?.type === type && "data" in reply) listener(reply.data);
+      });
+      if (scope === "settings") {
+        const reply = answer({ type: "settings.get" });
+        if (reply?.type === "settings") listener(reply.data);
+      }
       return () => {};
     },
-    onAgents: () => () => {},
-    onAgentRequests: () => () => {},
+    onPty: () => () => {},
+    onNotice: () => () => {},
     onStateChange: () => () => {},
     identity: {
       daemonVersion: "test",
@@ -98,7 +93,7 @@ function install(client: Client) {
     settings: null,
     agents: [],
   });
-  client.onSettings(settings => useWorkbench.setState({ settings }))();
+  client.observeView("settings", "settings", settings => useWorkbench.setState({ settings }))();
 }
 
 beforeEach(() => {

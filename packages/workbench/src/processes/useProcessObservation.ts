@@ -12,7 +12,7 @@ export function useProcessObservation(enabled = true): void {
         stop?.();
         stop = undefined;
       } else {
-        stop ??= client.onBackgroundProcesses(rows => {
+        stop ??= client.observeView("processes", "processes", rows => {
           if (useWorkbench.getState().client === client) {
             useWorkbench.setState({ backgroundProcesses: rows });
           }

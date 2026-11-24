@@ -18,17 +18,12 @@ function stubDaemon(answers: Partial<Record<Request["type"], (payload: never) =>
     },
     onPty: () => () => {},
     onNotice: () => () => {},
-    onUpdateDownload: () => () => {},
-    onHub: () => () => {},
-    onDevices: () => () => {},
-    onBackgroundProcesses: (listen: (rows: BackgroundProcess[]) => void) => {
+    observeView: (scope: string, _type: string, listen: (rows: BackgroundProcess[]) => void) => {
+      if (scope !== "processes") return () => {};
       const snapshot = answers["process.list"]?.(undefined as never);
       if (snapshot?.type === "processes") listen(snapshot.data);
       return () => {};
     },
-    onSettings: () => () => {},
-    onAgents: () => () => {},
-    onAgentRequests: () => () => {},
     onStateChange: () => () => {},
   } as unknown as Client;
   return { client, calls };

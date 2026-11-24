@@ -237,10 +237,9 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 &services.state.updates.projection,
                 request,
                 || async {
-                    Ok(Objects::from([(
-                        "download".into(),
-                        serde_json::to_value(services.state.updates.state())?,
-                    )]))
+                    Ok(genehub_proto::session_views::project_reply(
+                        genehub_proto::Reply::UpdateDownload(services.state.updates.state()),
+                    )?)
                 },
             )
             .await

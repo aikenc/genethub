@@ -865,19 +865,21 @@ return create<WorkbenchState>((set, get) => ({
         }
       }
     }));
-    attachedListeners.push(client.onHub(hub => {
+    attachedListeners.push(client.observeView("hub-status", "hubStatus", hub => {
       if (get().client === client) set({ hub });
     }));
-    attachedListeners.push(client.onSettings(settings => {
+    attachedListeners.push(client.observeView("settings", "settings", settings => {
       if (get().client === client) set({ settings });
     }));
-    attachedListeners.push(client.onUpdateDownload((download) => { if (get().client === client) set({ download }); }));
-    attachedListeners.push(client.onAgents((agents) => {
+    attachedListeners.push(client.observeView("update", "updateDownload", download => {
+      if (get().client === client) set({ download });
+    }));
+    attachedListeners.push(client.observeView("agents", "agents", (agents) => {
       if (get().client !== client) return;
       agentsEpoch++;
       set({ agents });
     }));
-    attachedListeners.push(client.onAgentRequests((requests, initial) => {
+    attachedListeners.push(client.observeView("agent-requests", "agentRequests", (requests, initial) => {
       if (get().client !== client) return;
       set(state => {
         const live = new Set(requests.map(request => agentRequestKey(request.agentId, request.id)));
@@ -2678,7 +2680,7 @@ return create<WorkbenchState>((set, get) => ({
 
   watchDevices() {
     const client = get().client;
-    return client?.onDevices(view => {
+    return client?.observeView("devices", "devices", view => {
       if (get().client === client) set(view);
     });
   },

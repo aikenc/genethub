@@ -24,7 +24,8 @@ defineJourney(
     });
     let observed: GitStatus | undefined;
     let observationError: string | undefined;
-    const stop = result.client.onGitStatus(result.workspaceId, status => { observed = status; }, error => { observationError = error; });
+    const stop = result.client.observeView("git-status", "gitStatus", status => { observed = status; },
+      { query: { workspaceId: result.workspaceId }, onError: error => { observationError = error; } });
     try {
       await t.tools.waitUntil(() => observed?.changes.some(change => change.path === "result.txt") ?? false, 10000);
       const status = await result.client.call({

@@ -1,18 +1,12 @@
 import type {
-  AgentInfo,
-  AgentUserRequest,
   AssetPreviewError,
   AssetPreviewMetadata,
   AssetPreviewRepresentation,
-  BackgroundProcess,
   CatalogBatch,
   CatalogKnownSession,
   CatalogKnownWorkspace,
   HelloResult,
   LiveFrame,
-  FileNode,
-  GitStatus,
-  HubStatus,
   PeerWelcome,
   ProtocolError,
   Reply,
@@ -23,9 +17,7 @@ import type {
   PtyFrame,
   SupportDiagnostics,
   SyncRead,
-  Settings,
   SyncBatch,
-  UpdateDownload,
 } from "@genehub/proto";
 
 import {
@@ -49,7 +41,7 @@ import {
 } from "../dataplane";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncPart, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES, readMessages } from "./sync";
-import { directoryBatchFromSync, directorySyncHints, fileTreeFromSync, isSessionRead, readObservedView, readViewReply, syncReadForRequest, viewData } from "./sync-views";
+import { directoryBatchFromSync, directorySyncHints, isSessionRead, readViewReply, syncReadForRequest, viewData, type ReplyData, type ReplyKind } from "./sync-views";
 import {
   CALL_METHOD,
   WEB_PROTOCOL_VERSION,
@@ -266,6 +258,15 @@ export class ClientQueueFullError extends Error {
   }
 }
 
+type ScopeChange = (objects: ReadonlyMap<string, unknown>, initial: boolean) => void;
+type ScopeOptions = { query?: unknown; onError?(problem: string): void };
+type ScopeListener = { change: ScopeChange; error?: ScopeOptions["onError"] };
+type ScopeWatch = {
+  listeners: Set<ScopeListener>;
+  current?: ReadonlyMap<string, unknown>;
+  stop(): void;
+};
+
 interface Recovery {
   resync: Promise<void> | null;
   needsResync: boolean;
@@ -357,11 +358,7 @@ export class Client {
   private readonly stateListeners = new Set<(state: ConnectionState) => void>();
   private readonly rtcListeners = new Set<(state: RtcState) => void>();
   private readonly ptyListeners = new Set<(ptyId: string, data: string | null) => void>();
-  private readonly processListeners = new Set<(rows: BackgroundProcess[]) => void>();
-  private stopProcessesSync: (() => void) | undefined;
-  private lastProcesses: BackgroundProcess[] | undefined;
-  private readonly agentsListeners = new Set<(agents: AgentInfo[]) => void>();
-  private stopAgentsSync: (() => void) | undefined;
+  private readonly scopes = new Map<string, ScopeWatch>();
   private state: ConnectionState = "connecting";
   private stopped = false;
   private attempt = 0;
@@ -481,89 +478,49 @@ export class Client {
     return () => this.ptyListeners.delete(listener);
   }
 
-  onFileTree(
-    workspaceId: string, path: string | null,
-    onChange: (tree: FileNode) => void, onError: (problem: string) => void,
+  observeView<K extends ReplyKind>(
+    scope: string, type: K, listener: (value: ReplyData<K>, initial: boolean) => void, options?: ScopeOptions,
   ): () => void {
-    return this.followSync("file-tree", objects => readObservedView(objects, fileTreeFromSync, onChange, onError), {
-      query: { workspaceId, path, depth: 1 }, onError,
-    });
+    return this.followSync(scope, (objects, initial) => {
+      const problem = objects.get("error") as ProtocolError | undefined;
+      if (problem) options?.onError?.(problem.message);
+      else listener(viewData(scope, objects, type), initial);
+    }, options);
   }
 
-  onGitStatus(
-    workspaceId: string,
-    onChange: (status: GitStatus) => void, onError: (problem: string) => void,
-  ): () => void {
-    return this.followSync("git-status", objects => readObservedView(objects, rows => viewData("git-status", rows, "gitStatus"), onChange, onError), {
-      query: { workspaceId }, onError,
-    });
-  }
-
-  onHub(listener: (status: HubStatus) => void): () => void {
-    return this.followSync("hub-status", objects => {
-      const reply = readViewReply("hub-status", objects);
-      if (reply.type === "hubStatus") listener(reply.data);
-    });
-  }
-
-  onDevices(listener: (view: Extract<Reply, { type: "devices" }>["data"]) => void): () => void {
-    return this.followSync("devices", objects => {
-      const reply = readViewReply("devices", objects);
-      if (reply.type === "devices") listener(reply.data);
-    });
-  }
-
-  onSettings(listener: (settings: Settings) => void): () => void {
-    return this.followSync("settings", objects => {
-      const reply = readViewReply("settings", objects);
-      if (reply.type === "settings") listener(reply.data);
-    });
-  }
-
-  onUpdateDownload(listener: (download: UpdateDownload) => void): () => void {
-    return this.followSync("update", objects => listener(objects.get("download") as UpdateDownload));
-  }
-
-  onBackgroundProcesses(listener: (processes: BackgroundProcess[]) => void): () => void {
-    this.processListeners.add(listener);
-    const last = this.lastProcesses;
-    if (last) this.callListener(() => listener(last));
-    this.stopProcessesSync ??= this.followSync("processes", objects => {
-      const rows = viewData("processes", objects, "processes");
-      this.lastProcesses = rows;
-      for (const receive of this.processListeners) this.callListener(() => receive(rows));
-    });
+  /** Share one source stream per scope and query. The last consumer releases it. */
+  followSync(scope: string, change: ScopeChange, options?: ScopeOptions): () => void {
+    const key = JSON.stringify([scope, options?.query ?? null]);
+    const listener = { change, error: options?.onError };
+    let watch = this.scopes.get(key);
+    if (watch) {
+      watch.listeners.add(listener);
+      const current = watch.current;
+      if (current && this.state === "ready") this.callListener(() => change(current, true));
+    } else {
+      const entry: ScopeWatch = { listeners: new Set([listener]), stop: () => {} };
+      this.scopes.set(key, entry);
+      entry.stop = this.watchScope(scope, (objects, initial) => {
+        entry.current = objects;
+        for (const observer of entry.listeners) this.callListener(() => observer.change(objects, initial));
+      }, {
+        query: options?.query,
+        onError: problem => {
+          entry.current = undefined;
+          for (const observer of entry.listeners) this.callListener(() => observer.error?.(problem));
+        },
+      });
+      watch = entry;
+    }
+    const subscription = watch;
     return () => {
-      this.processListeners.delete(listener);
-      if (this.processListeners.size === 0) {
-        this.stopProcessesSync?.();
-        this.stopProcessesSync = undefined;
-        this.lastProcesses = undefined;
-      }
+      if (!subscription.listeners.delete(listener) || subscription.listeners.size) return;
+      this.scopes.delete(key);
+      subscription.stop();
     };
   }
 
-  onAgents(listener: (agents: AgentInfo[]) => void): () => void {
-    this.agentsListeners.add(listener);
-    this.stopAgentsSync ??= this.followSync("agents", objects => {
-      const agents = viewData("agents", objects, "agents");
-      for (const notify of this.agentsListeners) this.callListener(() => notify(agents));
-    });
-    return () => {
-      this.agentsListeners.delete(listener);
-      if (this.agentsListeners.size === 0) {
-        this.stopAgentsSync?.();
-        this.stopAgentsSync = undefined;
-      }
-    };
-  }
-
-  /** Watch one source-owned view. Closing the stream releases the source. */
-  followSync(
-    scope: string,
-    onChange: (objects: ReadonlyMap<string, unknown>, initial: boolean) => void,
-    options?: { query: unknown; onError(problem: string): void },
-  ): () => void {
+  private watchScope(scope: string, onChange: ScopeChange, options: ScopeOptions): () => void {
     let cache = new Map<string, unknown>();
     let known: string | null = null;
     let stream: DataStream | null = null;
@@ -576,7 +533,7 @@ export class Client {
     };
     const connect = () => {
       if (stream || this.stopped || this.connectionState !== "ready" || !this.identity) return;
-      const request: SyncRead = { scope, watch: true, known, query: options?.query };
+      const request: SyncRead = { scope, watch: true, known, query: options.query };
       const body = encoder.encode(JSON.stringify(request));
       const active = this.requireReadyEndpoint().open({
         version: DATA_PLANE_VERSION, method: "sync", metadata: { watch: true }, bodyLength: body.byteLength,
@@ -612,7 +569,7 @@ export class Client {
         if (stream !== active) return;
         stopStream();
         this.report(error);
-        options?.onError(error instanceof Error ? error.message : String(error));
+        options.onError?.(error instanceof Error ? error.message : String(error));
         if (!(error instanceof ProtocolError_)) retry = setTimeout(connect, 500);
       });
     };
@@ -622,11 +579,6 @@ export class Client {
     });
     connect();
     return () => { unbind(); stopStream(); };
-  }
-
-  onAgentRequests(listener: (requests: AgentUserRequest[], initial: boolean) => void): () => void {
-    return this.followSync("agent-requests", (objects, initial) =>
-      listener(viewData("agent-requests", objects, "agentRequests"), initial));
   }
 
   connect(): void {

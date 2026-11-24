@@ -67,13 +67,7 @@ function stub(providers: ProviderInfo[] = []) {
     identity: { machineId: "m_test" },
     onStateChange: () => () => {},
     onNotice: () => () => {},
-    onUpdateDownload: () => () => {},
-    onHub: () => () => {},
-    onDevices: () => () => {},
-    onBackgroundProcesses: () => () => {},
-    onSettings: () => () => {},
-    onAgents: () => () => {},
-    onAgentRequests: () => () => {},
+    observeView: () => () => {},
     call: async (request: Request): Promise<Reply | undefined> => {
       calls.push(request);
       return undefined;

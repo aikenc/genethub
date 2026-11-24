@@ -66,13 +66,7 @@ function stubClient(answers: Partial<Record<Request["type"], (payload: never) =>
     unsubscribe: async () => {},
     onPty: () => () => {},
     onNotice: () => () => {},
-    onUpdateDownload: () => () => {},
-    onHub: () => () => {},
-    onDevices: () => () => {},
-    onBackgroundProcesses: () => () => {},
-    onSettings: () => () => {},
-    onAgents: () => () => {},
-    onAgentRequests: () => () => {},
+    observeView: () => () => {},
     onStateChange: (listener: (state: string) => void) => {
       onState = listener;
       return () => {};

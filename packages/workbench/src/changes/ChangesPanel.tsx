@@ -29,10 +29,10 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     setSelected(null);
     setError(null);
     if (!client || !target) return;
-    return client.onGitStatus(target, status => {
+    return client.observeView("git-status", "gitStatus", status => {
       setGit(status);
       setError(null);
-    }, setError);
+    }, { query: { workspaceId: target }, onError: setError });
   }, [client, target]);
 
   const refreshGit = async () => {

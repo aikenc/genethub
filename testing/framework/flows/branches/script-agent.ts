@@ -32,7 +32,7 @@ export async function waitForAgent(
     if (agent) last = agent;
     if (!found && agent && accept(agent)) found = agent;
   };
-  const off = client.onAgents(consider);
+  const off = client.observeView("agents", "agents", consider);
   try {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -78,8 +78,8 @@ export function recordAgentPushes(client: Client): AgentPushes {
   const pushes: Omit<AgentPushes, "stop"> = { lists: [], requests: [], closed: [] };
   let previous = new Map<string, AgentUserRequest>();
   const offs = [
-    client.onAgents((agents) => pushes.lists.push(agents)),
-    client.onAgentRequests(requests => {
+    client.observeView("agents", "agents", (agents) => pushes.lists.push(agents)),
+    client.observeView("agent-requests", "agentRequests", requests => {
       const current = new Map(requests.map(request => [
         JSON.stringify([request.agentId, request.id]), request,
       ]));

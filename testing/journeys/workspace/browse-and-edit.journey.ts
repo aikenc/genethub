@@ -25,12 +25,10 @@ defineJourney(
     let observationError: string | undefined;
     let resumed: FileNode | undefined;
     let stopResumed: (() => void) | undefined;
-    const stop = opened.client.onFileTree(
-      opened.workspaceId,
-      `${opened.rootHandle}/src`,
-      node => { directory = node; },
-      message => { observationError = message; },
-    );
+    const stop = opened.client.observeView("file-tree", "fileTree", node => { directory = node; }, {
+      query: { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/src`, depth: 1 },
+      onError: message => { observationError = message; },
+    });
     try {
       const tree = await opened.client.call({
         type: "file.tree",
@@ -68,12 +66,10 @@ defineJourney(
       const lastSeen = directory;
       stop();
       writeFileSync(path.join(t.env.workspace, "src/while-closed.rs"), "fn closed() {}");
-      stopResumed = opened.client.onFileTree(
-        opened.workspaceId,
-        `${opened.rootHandle}/src`,
-        node => { resumed = node; },
-        error => { observationError = error; },
-      );
+      stopResumed = opened.client.observeView("file-tree", "fileTree", node => { resumed = node; }, {
+        query: { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/src`, depth: 1 },
+        onError: error => { observationError = error; },
+      });
       await t.tools.waitUntil(() => resumed?.children?.some(node => node.name === "while-closed.rs") ?? false, 10000);
       t.assertions.assert(directory === lastSeen, "closed observation received a later update");
       t.assertions.assert(!observationError, "reopened file observation reported an error");

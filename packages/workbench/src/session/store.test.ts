@@ -2425,13 +2425,7 @@ describe("returning after a disconnection", () => {
         listener = fn;
       },
       onNotice: () => {},
-      onUpdateDownload: () => {},
-      onHub: () => () => {},
-      onDevices: () => () => {},
-      onBackgroundProcesses: () => {},
-      onSettings: () => () => {},
-      onAgents: () => {},
-      onAgentRequests: () => {},
+      observeView: () => () => {},
       call: async () => undefined,
       lastCloseReason: close,
       failure: undefined,
@@ -2580,13 +2574,7 @@ describe("landing from a bookmark", () => {
       identity: { machineId: "dev_7k2" },
       onStateChange: () => () => {},
       onNotice: () => {},
-      onUpdateDownload: () => {},
-      onHub: () => () => {},
-      onDevices: () => () => {},
-      onBackgroundProcesses: () => {},
-      onSettings: () => () => {},
-      onAgents: () => {},
-      onAgentRequests: () => {},
+      observeView: () => () => {},
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2637,13 +2625,7 @@ describe("landing from a bookmark", () => {
       identity: { machineId: "m_17ef85c530554af9bb7de6c19116aff0" },
       onStateChange: () => () => {},
       onNotice: () => {},
-      onUpdateDownload: () => {},
-      onHub: () => () => {},
-      onDevices: () => () => {},
-      onBackgroundProcesses: () => {},
-      onSettings: () => () => {},
-      onAgents: () => {},
-      onAgentRequests: () => {},
+      observeView: () => () => {},
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2695,13 +2677,7 @@ describe("landing from a bookmark", () => {
       identity: { machineId: "m_17ef85c530554af9bb7de6c19116aff0" },
       onStateChange: () => () => {},
       onNotice: () => {},
-      onUpdateDownload: () => {},
-      onHub: () => () => {},
-      onDevices: () => () => {},
-      onBackgroundProcesses: () => {},
-      onSettings: () => () => {},
-      onAgents: () => {},
-      onAgentRequests: () => {},
+      observeView: () => () => {},
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2796,13 +2772,7 @@ function catalogClient(
     identity: { machineId: "m_17ef85c530554af9bb7de6c19116aff0" },
     onStateChange: () => () => {},
     onNotice: () => {},
-    onUpdateDownload: () => {},
-    onHub: () => () => {},
-    onDevices: () => () => {},
-    onBackgroundProcesses: () => {},
-    onSettings: () => () => {},
-    onAgents: () => {},
-    onAgentRequests: () => {},
+    observeView: () => () => {},
     call: async (request: { type: string }) => {
       if (request.type === "workspace.list") {
         return { type: "workspaces", data: workspaces };

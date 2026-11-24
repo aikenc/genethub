@@ -53,8 +53,11 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
 
   const observe = useCallback((path: string | null) => {
     if (!client || !activeWorkspaceId) return;
-    const stop = client.onFileTree(activeWorkspaceId, path, subtree => accept(path, subtree), problem => {
-      if (owner.current.client === client && owner.current.workspace === activeWorkspaceId) setViewError(problem);
+    const stop = client.observeView("file-tree", "fileTree", subtree => accept(path, subtree), {
+      query: { workspaceId: activeWorkspaceId, path, depth: 1 },
+      onError: problem => {
+        if (owner.current.client === client && owner.current.workspace === activeWorkspaceId) setViewError(problem);
+      },
     });
     return () => {
       stop();

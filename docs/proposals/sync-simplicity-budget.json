@@ -51,14 +51,14 @@
       "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
       "main": 193475,
       "adopted": 195708,
-      "ceiling": 195708,
+      "ceiling": 195654,
       "target": 181475
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
-      "ceiling": 200617,
+      "ceiling": 200563,
       "target": 186384
     },
     "lines.generated": {
@@ -86,7 +86,7 @@
       "description": "daemon 同步入口与动作分派：由注册表驱动",
       "main": 4440,
       "adopted": 4988,
-      "ceiling": 4988,
+      "ceiling": 4987,
       "target": 4000
     },
     "lines.daemon-state": {
@@ -100,7 +100,7 @@
       "description": "工作台状态层：通用对象仓库替代逐族缓存、刷新与包装",
       "main": 17662,
       "adopted": 17832,
-      "ceiling": 17832,
+      "ceiling": 17779,
       "target": 14500
     },
     "protocol.requestNames": {
@@ -156,7 +156,7 @@
       "description": "工作台按范围字面值手写的 followSync 包装",
       "main": 0,
       "adopted": 9,
-      "ceiling": 9,
+      "ceiling": 0,
       "target": 0
     },
     "workbench.stateTimers": {

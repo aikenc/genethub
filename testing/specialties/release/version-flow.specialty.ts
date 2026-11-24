@@ -1068,7 +1068,7 @@ defineSpecialty(
         );
         t.assertions.assert(check.data.newer === false, "a missing manifest looked newer");
         let state: unknown;
-        const stop = handle.client.onUpdateDownload(download => { state = download; });
+        const stop = handle.client.observeView("update", "updateDownload", download => { state = download; });
         try {
           await t.tools.waitUntil(() => state !== undefined, 5_000);
         } finally {

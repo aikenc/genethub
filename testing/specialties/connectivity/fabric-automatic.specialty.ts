@@ -31,8 +31,8 @@ for (const hosted of [false, true]) defineSpecialty({
   let hubStatus: HubStatus | undefined;
   let remote: RemoteAccess | undefined;
   const unwatch = hosted
-    ? o.client.onHub(status => { hubStatus = status; })
-    : o.client.onDevices(view => { remote = view.remote; });
+    ? o.client.observeView("hub-status", "hubStatus", status => { hubStatus = status; })
+    : o.client.observeView("devices", "devices", view => { remote = view.remote; });
   try {
     await t.tools.waitUntil(() => hosted ? hubStatus?.state === "unpaired" : remote?.online === false, 10000);
     const bytes = randomBytes(8 * 1024 * 1024); Buffer.from([137,80,78,71,13,10,26,10]).copy(bytes);

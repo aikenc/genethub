@@ -52,7 +52,7 @@ authStateCase("two-live-connections-one-entry", "Two live sockets for one creden
   ["socket mistaken for device identity", "second login invalidates first", "device state requires a polling read"],
   async (t, opened) => {
     let view: DeviceInfo[] | undefined;
-    const unwatch = opened.client.onDevices(update => { view = update.devices; });
+    const unwatch = opened.client.observeView("devices", "devices", update => { view = update.devices; });
     try {
       await t.tools.waitUntil(() => view !== undefined, 10000);
       const first = await t.flows.main.pairDevice(opened.client, opened.daemon, "multi-socket");

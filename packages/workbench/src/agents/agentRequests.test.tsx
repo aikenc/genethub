@@ -68,17 +68,9 @@ function fakeClient(answers: Partial<Record<Request["type"], (request: Request) 
       return () => {};
     },
     onNotice: () => () => {},
-    onUpdateDownload: () => () => {},
-    onHub: () => () => {},
-    onDevices: () => () => {},
-    onBackgroundProcesses: () => () => {},
-    onSettings: () => () => {},
-    onAgents: (listener: Listeners["agents"]) => {
-      listeners.agents = listener;
-      return () => {};
-    },
-    onAgentRequests: (listener: Listeners["requests"]) => {
-      listeners.requests = listener;
+    observeView: (scope: string, _type: string, listener: Listeners["agents"] | Listeners["requests"]) => {
+      if (scope === "agents") listeners.agents = listener as Listeners["agents"];
+      if (scope === "agent-requests") listeners.requests = listener as Listeners["requests"];
       return () => {};
     },
     call: async (request: Request) => {
