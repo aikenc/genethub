@@ -1,4 +1,6 @@
 import type { SyncBatch } from "@genehub/proto";
+import registry from "@genehub/proto/sync-registry" with { type: "json" };
+import { layoutData } from "./sync-views";
 import { DataPlaneError } from "../dataplane";
 
 export const MAX_SYNC_MESSAGE_BYTES = 2_900_000;
@@ -22,4 +24,10 @@ export function applySyncPart(next: Map<string, unknown>, batch: SyncBatch): voi
       default: throw new DataPlaneError("invalid sync operation");
     }
   }
+}
+
+export function scopeValue<T>(scope: keyof typeof registry.nativeKeys, objects: ReadonlyMap<string, unknown>): T {
+  const value = objects.get(registry.nativeKeys[scope]);
+  if (value === undefined) throw new DataPlaneError("sync object missing");
+  return layoutData(objects, value) as T;
 }

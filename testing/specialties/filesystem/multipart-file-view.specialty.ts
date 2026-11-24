@@ -16,7 +16,7 @@ defineSpecialty({
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 2, browser: 0 },
   surfaces: ["daemon", "workbench-client", "filesystem", "tcp"],
-  productInterfaces: ["@genehub/workbench/client Client.observeScope", "sync"],
+  productInterfaces: ["@genehub/workbench/client Client.watchScope", "sync"],
   expectedDurationMs: 12000,
   timeoutMs: 90000,
   retention: true,
@@ -51,12 +51,12 @@ defineSpecialty({
     });
     fault.blackholeAfterServerBytes(420000);
     const query = { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/fixture`, depth: 1 };
-    stop = peer.observeScope("file-tree", fileTreeFromSync, tree => {
-      snapshots.push(new Set(tree.children?.map(node => node.name)));
-    }, { query });
-    stopSecond = peer.observeScope("file-tree", fileTreeFromSync, tree => {
-      second.push(new Set(tree.children?.map(node => node.name)));
-    }, { query });
+    stop = peer.watchScope("file-tree", { query }).subscribe(objects => {
+      snapshots.push(new Set(fileTreeFromSync(objects).children?.map(node => node.name)));
+    });
+    stopSecond = peer.watchScope("file-tree", { query }).subscribe(objects => {
+      second.push(new Set(fileTreeFromSync(objects).children?.map(node => node.name)));
+    });
     await t.tools.waitUntil(() => fault.heldBytes().server > 0 && frames.some(frame => !frame.complete), 15000);
     t.assertions.assert(snapshots.length === 0 && second.length === 0, "an incomplete file tree was visible");
     const interruptedVersion = frames[0]!.version;

@@ -123,6 +123,37 @@ describe("the logical peer connection", () => {
     client.close();
   });
 
+  it("shares one scope snapshot and retains the last complete objects until the last observer releases", async () => {
+    const { client, socket } = await connected();
+    const left = client.watchScope("devices");
+    const lost = vi.fn();
+    const right = client.watchScope("devices", { onError: lost });
+    const first = vi.fn();
+    const second = vi.fn();
+    const stopFirst = left.subscribe(first);
+    const stopSecond = right.subscribe(second);
+    try {
+      await waitFor(() => socket.sent.some(message => message.type === "sync"));
+      const objects = new Map([["inventory", { devices: [], remote: { online: false } }]]);
+      socket.replyScope(socket.lastOf("sync").id, objects);
+      await waitFor(() => first.mock.calls.length === 1 && second.mock.calls.length === 1);
+      expect(left.snapshot()).toEqual(objects);
+      expect(right.snapshot()).toBe(left.snapshot());
+      expect(socket.sent.filter(message => message.type === "sync")).toHaveLength(1);
+      await waitFor(() => lost.mock.calls.length === 1);
+      expect(right.snapshot()).toBe(left.snapshot());
+
+      stopFirst();
+      expect(right.snapshot()).toEqual(objects);
+      stopSecond();
+      expect(right.snapshot()).toBeUndefined();
+    } finally {
+      stopFirst();
+      stopSecond();
+      client.close();
+    }
+  });
+
   it("owns queued request JSON independently of later caller mutation", async () => {
     const proof = localProof();
     const queue = socketQueue({ secret: proof.proof, identity: localIdentity });

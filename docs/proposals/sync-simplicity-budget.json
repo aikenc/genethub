@@ -52,14 +52,14 @@
       "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
       "main": 193475,
       "adopted": 195708,
-      "ceiling": 190591,
+      "ceiling": 190563,
       "target": 178475
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
-      "ceiling": 195500,
+      "ceiling": 195472,
       "target": 183384
     },
     "lines.generated": {
@@ -206,7 +206,7 @@
       "description": "工作台 Client 在连接生命周期之外、除 readScope/watchScope/act/stream 以外的公开方法数",
       "main": 17,
       "adopted": 15,
-      "ceiling": 15,
+      "ceiling": 13,
       "target": 0
     }
   },

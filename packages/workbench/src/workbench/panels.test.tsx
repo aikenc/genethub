@@ -82,11 +82,10 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       if (reply?.type !== "log" && reply?.type !== "settings" && reply?.type !== "hubStatus" && reply?.type !== "speechRuntimeStatus") throw new Error("state fixture missing");
       return reply.data;
     },
-    observeScope: (scope: string, project: (rows: ScopeObjects) => unknown, listener: (data: unknown) => void, options?: { query: ScopeFixture["payload"] }) => {
-      return observe(scopeRequest(scope, options!.query), reply => {
-        if (reply) listener(project(scopeRows(reply)));
-      });
-    },
+    watchScope: (scope: string, options: { query: ScopeFixture["payload"] }) => ({
+      subscribe: (listener: (rows: ScopeObjects) => void) =>
+        observe(scopeRequest(scope, options.query), reply => { if (reply) listener(scopeRows(reply)); }),
+    }),
     observeView: () => () => {},
     observeObject: (scope: string, listener: (data: unknown) => void) => {
       if (scope === "settings") {

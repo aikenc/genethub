@@ -41,10 +41,11 @@ import {
   type RtcDataLink,
   type RtcPhase,
 } from "../dataplane";
+import { deferred } from "../dataplane/deferred";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
-import { applySyncPart, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES } from "./sync";
+import { applySyncPart, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES, scopeValue } from "./sync";
 import type { DirectoryBatch } from "./sync-views";
-import { directoryBatchFromSync, isBulkRead, layoutData } from "./sync-views";
+import { directoryBatchFromSync, isBulkRead } from "./sync-views";
 import {
   CALL_METHOD,
   actionCall,
@@ -268,7 +269,8 @@ type ScopeOptions = { query?: unknown; onError?(problem: string): void };
 type ScopeListener = { change: ScopeChange; error?: ScopeOptions["onError"] };
 type ScopeWatch = {
   listeners: Set<ScopeListener>;
-  current?: ReadonlyMap<string, unknown>;
+  current?: Map<string, unknown>;
+  confirmed?: boolean;
   stop(): void;
 };
 
@@ -484,15 +486,34 @@ export class Client {
     return () => this.ptyListeners.delete(listener);
   }
 
-  observeScope<T>(
-    scope: string, project: (objects: ReadonlyMap<string, unknown>) => T,
-    listener: (value: T, initial: boolean) => void, options?: ScopeOptions,
-  ): () => void {
-    return this.followSync(scope, (objects, initial) => {
-      const problem = objects.get("error") as ProtocolError | undefined;
-      if (problem) options?.onError?.(problem.message);
-      else listener(project(objects), initial);
-    }, options);
+  /** Share the published objects and transport across all consumers of this query. */
+  watchScope(scope: string, options?: ScopeOptions) {
+    const key = JSON.stringify([scope, options?.query ?? null]);
+    return {
+      snapshot: () => this.scopes.get(key)?.current,
+      subscribe: (change: ScopeChange) => {
+        const listener: ScopeListener = { error: options?.onError, change(objects, initial) {
+          const problem = objects.get("error") as ProtocolError | undefined;
+          if (problem) options?.onError?.(problem.message);
+          else change(objects, initial);
+        } };
+        const existing = this.scopes.get(key);
+        const entry: ScopeWatch = existing ?? { listeners: new Set(), stop: () => {} };
+        entry.listeners.add(listener);
+        if (!existing) {
+          this.scopes.set(key, entry);
+          entry.stop = this.runScope(scope, entry, options?.query);
+        } else if (entry.current && entry.confirmed && this.state === "ready") {
+          const current = entry.current;
+          this.callListener(() => listener.change(current, true));
+        }
+        return () => {
+          if (!entry.listeners.delete(listener) || entry.listeners.size) return;
+          this.scopes.delete(key);
+          entry.stop();
+        };
+      },
+    };
   }
 
   async readScope(scope: string, query?: unknown, options?: CallOptions): Promise<ReadonlyMap<string, unknown>> {
@@ -502,71 +523,41 @@ export class Client {
   }
 
   async readObject<T>(scope: keyof typeof registry.nativeKeys, query?: unknown, options?: CallOptions): Promise<T> {
-    return this.scopeObject<T>(scope, await this.readScope(scope, query, options));
+    return scopeValue<T>(scope, await this.readScope(scope, query, options));
   }
 
   observeObject<T>(
     scope: keyof typeof registry.nativeKeys, listener: (value: T, initial: boolean) => void, options?: ScopeOptions,
   ): () => void {
-    return this.observeScope(scope, objects => this.scopeObject<T>(scope, objects), listener, options);
+    return this.watchScope(scope, options).subscribe((objects, initial) => listener(scopeValue<T>(scope, objects), initial));
   }
 
-  private scopeObject<T>(scope: keyof typeof registry.nativeKeys, objects: ReadonlyMap<string, unknown>): T {
-    const value = objects.get(registry.nativeKeys[scope]);
-    if (value === undefined) throw new DataPlaneError("sync object missing");
-    return layoutData(objects, value) as T;
-  }
-
-  /** Share one source stream per scope and query. The last consumer releases it. */
-  followSync(scope: string, change: ScopeChange, options?: ScopeOptions): () => void {
-    const key = JSON.stringify([scope, options?.query ?? null]);
-    const listener = { change, error: options?.onError };
-    let watch = this.scopes.get(key);
-    if (watch) {
-      watch.listeners.add(listener);
-      const current = watch.current;
-      if (current && this.state === "ready") this.callListener(() => change(current, true));
-    } else {
-      const entry: ScopeWatch = { listeners: new Set([listener]), stop: () => {} };
-      this.scopes.set(key, entry);
-      entry.stop = this.watchScope(scope, entry, options?.query);
-      watch = entry;
-    }
-    const subscription = watch;
-    return () => {
-      if (!subscription.listeners.delete(listener) || subscription.listeners.size) return;
-      this.scopes.delete(key);
-      subscription.stop();
-    };
-  }
-
-  private watchScope(scope: string, entry: ScopeWatch, query: unknown): () => void {
-    let cache = new Map<string, unknown>();
+  private runScope(scope: string, entry: ScopeWatch, query: unknown): () => void {
     let known: string | null = null;
     return this.watchBatches(
       () => ({ scope, watch: true, known, query }),
       () => {
-        let staged = cache;
+        let staged = entry.current ?? new Map<string, unknown>();
         return ({ batch, first }, initial) => {
           if (initial && !batch.reset && (known === null || batch.version !== known || batch.ops.length || !batch.complete)) {
             throw new DataPlaneError("sync confirmation has no matching cached version");
           }
           if (!initial && batch.baseVersion !== known) {
-            throw new DataPlaneError("sync patch base does not match the last applied version");
+            throw new DataPlaneError("sync update base does not match the last applied version");
           }
-          if (first) staged = batch.reset ? new Map() : new Map(cache);
+          if (first) staged = batch.reset ? new Map() : new Map(entry.current);
           applySyncPart(staged, batch);
           if (batch.complete) {
-            cache = staged;
             known = batch.version;
-            entry.current = cache;
-            for (const observer of entry.listeners) this.callListener(() => observer.change(cache, initial));
+            entry.current = staged;
+            entry.confirmed = true;
+            for (const observer of entry.listeners) this.callListener(() => observer.change(staged, initial));
           }
         };
       },
       error => {
         if (!error) return;
-        entry.current = undefined;
+        entry.confirmed = false;
         const problem = error instanceof Error ? error.message : String(error);
         for (const observer of entry.listeners) this.callListener(() => observer.error?.(problem));
       },
@@ -584,10 +575,8 @@ export class Client {
     let active: { stop(error: Error): void; pending: Promise<void> | null } | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let delay = 250;
-    let resolveReady!: () => void;
-    let rejectReady!: (error: unknown) => void;
-    const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
-    void ready.catch(() => {});
+    const ready = deferred<void>();
+    void ready.promise.catch(() => {});
     const disconnect = (error: Error) => {
       clearTimeout(retry);
       const old = active;
@@ -598,10 +587,8 @@ export class Client {
       if (active || this.stopped || this.state !== "ready" || !this.identity) return;
       const requestId = diagnosticId(operation);
       const controller = new AbortController();
-      let resolve!: () => void;
-      let reject!: (error: unknown) => void;
-      const pending = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
-      void pending.catch(() => {});
+      const pending = deferred<void>();
+      void pending.promise.catch(() => {});
       let started = false;
       const finish = (outcome: "ok" | "error" | "cancelled") => {
         if (!started) return;
@@ -611,10 +598,10 @@ export class Client {
       const attempt = {
         stop(error: Error) {
           finish("cancelled");
-          reject(error);
+          pending.reject(error);
           controller.abort(error);
         },
-        pending: pending as Promise<void> | null,
+        pending: pending.promise as Promise<void> | null,
       };
       active = attempt;
       this.callListener(unavailable);
@@ -662,8 +649,8 @@ export class Client {
               delay = 250;
               attempt.pending = null;
               finish("ok");
-              resolve();
-              resolveReady();
+              pending.resolve();
+              ready.resolve();
             }
           }
           throw new DataPlaneError("sync stream ended");
@@ -678,7 +665,7 @@ export class Client {
         if (active !== attempt) return;
         const error = controller.signal.reason ?? failure;
         active = undefined;
-        reject(error);
+        pending.reject(error);
         finish("error");
         const retryable = !(error instanceof ProtocolError_ &&
           (!directory || ["unauthenticated", "unauthorized", "forbidden", "badRequest", "notFound"].includes(error.detail.code))) &&
@@ -687,7 +674,7 @@ export class Client {
           retry = setTimeout(connect, delay);
           delay = Math.min(5_000, delay * 2);
         } else {
-          rejectReady(error);
+          ready.reject(error);
         }
         if (!directory) this.report(error);
         this.callListener(() => unavailable(error));
@@ -702,7 +689,7 @@ export class Client {
     });
     connect();
     return {
-      ready,
+      ready: ready.promise,
       refresh: async () => {
         if (!active?.pending) {
           disconnect(new Error("sync refreshed"));
@@ -714,7 +701,7 @@ export class Client {
         unbind();
         const error = new DOMException("Cancelled", "AbortError");
         disconnect(error);
-        rejectReady(error);
+        ready.reject(error);
         this.diagnostic("operation", { operation, phase: "stop" });
       },
     };

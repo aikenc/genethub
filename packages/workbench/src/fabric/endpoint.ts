@@ -1,3 +1,4 @@
+import { deferred } from "../dataplane/deferred";
 import {
   decodeFabricFrame,
   encodeFabricFrame,
@@ -143,20 +144,6 @@ const DEFAULT_RECONNECT_INITIAL_MS = 250;
 const DEFAULT_RECONNECT_MAX_MS = 10_000;
 const DEFAULT_RECONNECT_JITTER = 0.2;
 const SOCKET_OPEN = 1;
-
-function deferred<T>(): {
-  promise: Promise<T>;
-  resolve(value: T): void;
-  reject(error: unknown): void;
-} {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  return { promise, resolve, reject };
-}
 
 /**
  * One operation carried by a FabricEndpoint.

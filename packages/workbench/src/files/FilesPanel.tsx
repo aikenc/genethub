@@ -54,12 +54,12 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
 
   const observe = useCallback((path: string | null) => {
     if (!client || !activeWorkspaceId) return;
-    const stop = client.observeScope("file-tree", fileTreeFromSync, subtree => accept(path, subtree), {
+    const stop = client.watchScope("file-tree", {
       query: { workspaceId: activeWorkspaceId, path, depth: 1 },
       onError: problem => {
         if (owner.current.client === client && owner.current.workspace === activeWorkspaceId) setViewError(problem);
       },
-    });
+    }).subscribe(objects => accept(path, fileTreeFromSync(objects)));
     return () => {
       stop();
       setViews(previous => {

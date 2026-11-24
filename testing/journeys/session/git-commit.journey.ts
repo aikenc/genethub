@@ -25,8 +25,9 @@ defineJourney(
     });
     let observed: GitStatus | undefined;
     let observationError: string | undefined;
-    const stop = result.client.observeScope("git-status", gitStatusFromSync, status => { observed = status; },
-      { query: { workspaceId: result.workspaceId }, onError: error => { observationError = error; } });
+    const stop = result.client.watchScope("git-status", {
+      query: { workspaceId: result.workspaceId }, onError: error => { observationError = error; },
+    }).subscribe(objects => { observed = gitStatusFromSync(objects); });
     try {
       await t.tools.waitUntil(() => observed?.changes.some(change => change.path === "result.txt") ?? false, 10000);
       const status = gitStatusFromSync(await result.client.readScope("git-status", { workspaceId: result.workspaceId }));

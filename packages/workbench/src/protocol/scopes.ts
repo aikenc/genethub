@@ -1,5 +1,6 @@
 import type { RegisteredViews } from "@genehub/proto/sync-types";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { scopeValue } from "./sync";
 import type { ActionArgs, Client, RegisteredAction } from "./client";
 
 type Scope = keyof RegisteredViews;
@@ -8,13 +9,17 @@ export function readScope<Name extends Scope>(client: Client, name: Name, query?
   return client.readObject<RegisteredViews[Name]["value"]>(name, query);
 }
 
+const absent = {
+  snapshot: () => undefined,
+  subscribe: () => () => {},
+};
+
 export function useScope<Name extends Scope>(client: Client | null, name: Name, query?: RegisteredViews[Name]["query"]) {
   type Value = RegisteredViews[Name]["value"];
   const key = JSON.stringify(query ?? null);
-  const [current, setCurrent] = useState<{ client: Client; name: Name; key: string; value: Value }>();
-  useEffect(() => client?.observeObject<Value>(name, value =>
-    setCurrent({ client, name, key, value }), { query: JSON.parse(key) }), [client, name, key]);
-  return current && current.client === client && current.name === name && current.key === key ? current.value : undefined;
+  const subscription = useMemo(() => client?.watchScope(name, { query: JSON.parse(key) }) ?? absent, [client, name, key]);
+  const objects = useSyncExternalStore(subscription.subscribe, subscription.snapshot, absent.snapshot);
+  return useMemo(() => objects && !objects.has("error") ? scopeValue<Value>(name, objects) : undefined, [name, objects]);
 }
 
 export async function act<Name extends RegisteredAction>(client: Client | null, name: Name, args: ActionArgs<Name>) {

@@ -30,10 +30,10 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     setSelected(null);
     setError(null);
     if (!client || !target) return;
-    return client.observeScope("git-status", gitStatusFromSync, status => {
-      setGit(status);
+    return client.watchScope("git-status", { query: { workspaceId: target }, onError: setError }).subscribe(objects => {
+      setGit(gitStatusFromSync(objects));
       setError(null);
-    }, { query: { workspaceId: target }, onError: setError });
+    });
   }, [client, target]);
 
   const refreshGit = async () => {

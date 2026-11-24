@@ -26,10 +26,10 @@ defineJourney(
     let observationError: string | undefined;
     let resumed: FileNode | undefined;
     let stopResumed: (() => void) | undefined;
-    const stop = opened.client.observeScope("file-tree", fileTreeFromSync, node => { directory = node; }, {
+    const stop = opened.client.watchScope("file-tree", {
       query: { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/src`, depth: 1 },
       onError: message => { observationError = message; },
-    });
+    }).subscribe(objects => { directory = fileTreeFromSync(objects); });
     try {
       const listing = await opened.client.readObject<DirectoryListing>("directory.list", { path: t.env.workspace });
       t.assertions.assert(listing.directories.some(entry => entry.name === "src"), "directory picker did not list src");
@@ -66,10 +66,10 @@ defineJourney(
       const lastSeen = directory;
       stop();
       writeFileSync(path.join(t.env.workspace, "src/while-closed.rs"), "fn closed() {}");
-      stopResumed = opened.client.observeScope("file-tree", fileTreeFromSync, node => { resumed = node; }, {
+      stopResumed = opened.client.watchScope("file-tree", {
         query: { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/src`, depth: 1 },
         onError: error => { observationError = error; },
-      });
+      }).subscribe(objects => { resumed = fileTreeFromSync(objects); });
       await t.tools.waitUntil(() => resumed?.children?.some(node => node.name === "while-closed.rs") ?? false, 10000);
       t.assertions.assert(directory === lastSeen, "closed observation received a later update");
       t.assertions.assert(!observationError, "reopened file observation reported an error");

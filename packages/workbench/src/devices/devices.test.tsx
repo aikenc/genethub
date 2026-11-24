@@ -70,6 +70,7 @@ function stubClient() {
     onStateChange: () => () => {},
     onNotice: () => () => {},
     observeObject: () => () => {},
+    watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
     readObject: async () => [],
     onEvent: () => () => {},
     onPty: () => () => {},
@@ -293,9 +294,9 @@ describe("the devices panel", () => {
     };
     const client = Object.assign(stubClient(), {
       act: invite,
-      observeObject: (scope: string, listener: (value: typeof inventory) => void) => {
-        if (scope === "devices") listener(inventory);
-        return () => {};
+      watchScope: (scope: string) => {
+        const objects = scope === "devices" ? new Map([["inventory", inventory]]) : undefined;
+        return { snapshot: () => objects, subscribe: () => () => {} };
       },
     });
     useWorkbench.setState({ client });
