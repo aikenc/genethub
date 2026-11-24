@@ -50,7 +50,7 @@ CLI 是协议的通用客户端，详见[提案](proposals/cli-generic-client-20
 | `workbench.scopeWrappers` | 工作台按范围写包装 | 组件直接 `useScope`；需要的派生值写成纯函数选择器 |
 | `workbench.stateTimers` | 工作台周期刷新状态 | 订阅范围；源端变化由失效驱动 |
 
-指标降下来后，运行 `python3 scripts/sync-simplicity-gate.py ratchet` 把上限压到新值，并把预算文件和代码放进同一提交。上限只降不升。提交前暂存完整候选，运行 `python3 scripts/sync-simplicity-gate.py check --rev INDEX`，通过后才能提交。门禁失败时，下一个提交只能用于恢复门禁。
+指标降下来后，运行 `python3 scripts/sync-simplicity-gate.py ratchet` 把上限压到新值，并把预算文件和代码放进同一提交。上限只降不升。提交前暂存完整候选，然后依次运行 `python3 scripts/sync-simplicity-gate.test.py` 和 `python3 scripts/sync-simplicity-gate.py check --rev INDEX --verify-adopted`。两条命令都通过后才能提交。门禁失败时，下一个提交只能用于恢复门禁。
 
 ## 6. 评审问题
 

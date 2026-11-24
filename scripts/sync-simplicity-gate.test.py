@@ -78,22 +78,27 @@ class BudgetCannotBeLoosened(unittest.TestCase):
         self.assertTrue(any("not registered" in e for e in mutated(lambda b: b.update(targetRevision="self-approved"))))
 
     def test_target_rises_only_with_a_newly_adopted_revision(self):
+        metric = "lines.daemon-state"
+        revision = "20261124-inventory"
+        plan = gate.TARGET_REVISIONS[revision]
+        maximum = plan["targets"][metric]
         previous = copy.deepcopy(BUDGET)
         previous.pop("targetRevision", None)
-        previous["metrics"]["lines.daemon-state"]["target"] -= 1000
-        loosened = copy.deepcopy(previous)
-        loosened["metrics"]["lines.daemon-state"]["target"] += 1000
-        self.assertTrue(gate.validate_ratchet(loosened, previous))
-        adopted = copy.deepcopy(loosened)
-        adopted["targetRevision"] = next(iter(gate.TARGET_REVISIONS))
-        plan = gate.TARGET_REVISIONS[adopted["targetRevision"]]
+        previous["metrics"][metric].update(ceiling=maximum + 1, target=maximum - 1)
+
+        raised = copy.deepcopy(previous)
+        raised["metrics"][metric]["target"] = maximum
+        self.assertTrue(gate.validate_ratchet(raised, previous))
+        adopted = copy.deepcopy(raised)
+        adopted["targetRevision"] = revision
         self.assertEqual(gate.validate_ratchet(adopted, previous, plan["parent"]), [])
         self.assertTrue(gate.validate_ratchet(adopted, previous, "0" * 40))
         self.assertTrue(gate.validate_ratchet(previous, adopted, plan["parent"]))
-        again = copy.deepcopy(adopted)
-        again["metrics"]["lines.daemon-state"]["target"] += 1
-        self.assertTrue(gate.validate_ratchet(again, adopted))
-        self.assertTrue(gate.validate_ratchet(again, previous, plan["parent"]))
+
+        above_maximum = copy.deepcopy(adopted)
+        above_maximum["metrics"][metric]["target"] = maximum + 1
+        self.assertTrue(gate.validate_ratchet(above_maximum, adopted))
+        self.assertTrue(gate.validate_ratchet(above_maximum, previous, plan["parent"]))
 
     def test_exceptions_are_refused(self):
         self.assertTrue(mutated(lambda b: b["exceptions"].append({"metric": "lines.product"})))
