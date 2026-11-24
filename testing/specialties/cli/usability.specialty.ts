@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defineSpecialty, parseJson, runGenetAsync, type CaseContext } from "../../framework/public.ts";
@@ -244,14 +243,7 @@ check("forwarded-contracts", "Forwarded schema, capabilities and selector failur
       command(opened, ["schema"]), command(opened, ["capabilities"]),
     ]);
     t.assertions.assert(schemaReply.code === 0 && capabilitiesReply.code === 0, "CLI discovery failed");
-    const digest = (stdout: string) => createHash("sha256").update(stdout).digest("hex");
     const schema = (parseJson(schemaReply.stdout) as unknown as Envelope).data.commands;
-    const legacy = schema.filter((entry: { name: string }) => !["sync", "call", "stream"].includes(entry.name));
-    t.note(JSON.stringify({
-      schemaSha256: digest(schemaReply.stdout), capabilitiesSha256: digest(capabilitiesReply.stdout),
-      schemaStderrSha256: digest(schemaReply.stderr), capabilitiesStderrSha256: digest(capabilitiesReply.stderr),
-      legacySchemas: legacy.length, legacySchemaSha256: digest(JSON.stringify(legacy)),
-    }));
     t.assertions.assert(schema.length > 0, "empty command schema");
     for (const entry of schema) {
       t.assertions.assert(typeof entry.routable === "boolean" &&

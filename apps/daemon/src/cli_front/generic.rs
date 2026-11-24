@@ -1,7 +1,12 @@
 use genehub_proto::{Call, SyncRead, SYNC_METHOD};
 use serde_json::{json, Map, Value};
 
-use super::{output, query, rpc::Rpc, target::Selection, EXIT_OK};
+use super::{
+    output, query,
+    rpc::Rpc,
+    target::{Routing, Selection},
+    EXIT_OK,
+};
 use output::CliFailure;
 
 pub(super) async fn run(verb: &str, args: &[String], selection: &Selection) -> i32 {
@@ -221,4 +226,287 @@ async fn frames(
             return Ok(EXIT_OK);
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum CommandBehavior {
+    Read,
+    Write,
+    ReadStream,
+    WriteStream,
+}
+
+pub(super) struct CommandMetadata {
+    pub routing: Routing,
+    pub cwd: bool,
+    pub requires_daemon: bool,
+    behavior: CommandBehavior,
+}
+
+impl CommandMetadata {
+    pub(super) fn mutates(&self) -> bool {
+        matches!(
+            self.behavior,
+            CommandBehavior::Write | CommandBehavior::WriteStream
+        )
+    }
+
+    pub(super) fn streams(&self) -> bool {
+        matches!(
+            self.behavior,
+            CommandBehavior::ReadStream | CommandBehavior::WriteStream
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FieldKind {
+    Any,
+    Text,
+    MaybeText,
+    Number,
+    MaybeNumber,
+    Flag,
+    Object,
+    List,
+    Texts,
+    Choices(&'static [&'static str]),
+    LegacyLean,
+}
+
+impl FieldKind {
+    fn schema(self) -> Value {
+        match self {
+            Self::Any => json!({}),
+            Self::Text => json!({"type": "string"}),
+            Self::MaybeText => json!({"type": ["string", "null"]}),
+            Self::Number => json!({"type": "integer"}),
+            Self::MaybeNumber => json!({"type": ["integer", "null"]}),
+            Self::Flag => json!({"type": "boolean"}),
+            Self::Object => json!({"type": "object"}),
+            Self::List => json!({"type": "array"}),
+            Self::Texts => json!({"type": "array", "items": {"type": "string"}}),
+            Self::Choices(values) => json!({"enum": values}),
+            Self::LegacyLean => {
+                json!({"type": "boolean", "description": "--lean; legacy field projection, not a query scope"})
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CallAlias {
+    pub command: &'static str,
+    pub name: &'static str,
+    positional: &'static [&'static str],
+    result: AliasResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AliasResult {
+    Workspace,
+    WorkspaceStatus(&'static str, bool),
+}
+
+impl CallAlias {
+    pub(super) fn parse(&self, words: &[String]) -> Result<Value, CliFailure> {
+        let (words, terminate) = match words.split_last() {
+            Some((flag, words)) if self.name == "workspace.remove" && flag == "--terminate" => {
+                (words, true)
+            }
+            _ => (words, false),
+        };
+        if words.len() != self.positional.len()
+            || (matches!(self.result, AliasResult::WorkspaceStatus(..))
+                && !words.first().is_some_and(|id| id.starts_with("w_")))
+        {
+            return Err(CliFailure::invalid_args(command_input(self.command).0));
+        }
+        let mut args = Map::from_iter(
+            self.positional
+                .iter()
+                .zip(words)
+                .map(|(&key, value)| (key.into(), json!(value))),
+        );
+        if terminate {
+            args.insert("terminate".into(), json!(true));
+        }
+        Ok(args.into())
+    }
+
+    pub(super) async fn call(&self, rpc: &Rpc, args: Value) -> Result<Value, CliFailure> {
+        let call = Call::new(self.name.into(), Some(args), None, None);
+        let mut reply = rpc.call_envelope(&call).await.map_err(query::rpc_error)?;
+        match self.result {
+            AliasResult::Workspace if reply["type"] == "workspace" => {
+                Ok(json!({"workspace": reply["data"].take()}))
+            }
+            AliasResult::Workspace => Err(query::unexpected_type(
+                "workspace registration",
+                reply["type"].as_str().unwrap_or("unknown reply"),
+            )),
+            AliasResult::WorkspaceStatus(field, value) => {
+                let args = call.args.unwrap_or(Value::Null);
+                Ok(json!({"workspaceId": args["workspaceId"], field: value}))
+            }
+        }
+    }
+}
+
+macro_rules! command_flag {
+    (cwd; cwd) => {
+        true
+    };
+    (offline; offline) => {
+        true
+    };
+    ($expected:ident; $($flag:ident)?) => {
+        false
+    };
+}
+
+macro_rules! commands {
+    ($($($command:literal ($routing:ident, $behavior:ident $(, $flag:ident)?))|+
+        => $synopsis:literal, { $($field:ident: $kind:ident $(($choices:expr))?),* },
+        [$($required:ident),*] $(calls $action:literal => $output:expr)?;)*) => {
+        pub(super) fn command_names() -> &'static [&'static str] {
+            &[$($($command,)+)*]
+        }
+
+        pub(super) fn command_metadata(name: &str) -> Option<CommandMetadata> {
+            match name {
+                $($($command => Some(CommandMetadata {
+                    routing: super::target::Routing::$routing,
+                    cwd: command_flag!(cwd; $($flag)?),
+                    requires_daemon: !command_flag!(offline; $($flag)?),
+                    behavior: CommandBehavior::$behavior,
+                }),)+)*
+                _ => None,
+            }
+        }
+
+        pub(super) fn call_alias(name: &str) -> Option<CallAlias> {
+            match name {
+                $($($command)|+ => call_alias!($($command)|+; [$($required),*]; $($action => $output)?),)*
+                _ => None,
+            }
+        }
+
+        pub(super) fn command_input(name: &str) -> (&'static str, Value) {
+            match name {
+                $($($command)|+ => {
+                    let fields = &[ $( (stringify!($field), FieldKind::$kind $(($choices))?), )* ];
+                    let properties: Map<String, Value> = fields.iter()
+                        .map(|(field, kind): &(&str, FieldKind)| (String::from(*field), kind.schema()))
+                        .collect();
+                    ($synopsis, query::object_input(Value::Object(properties), &[$(stringify!($required)),*]))
+                },)*
+                _ => unreachable!("schema names are validated before lookup"),
+            }
+        }
+    };
+}
+
+macro_rules! call_alias {
+    ($($command:literal)|+; [$($required:ident),*]; ) => { None };
+    ($command:literal; [$($required:ident),*]; $action:literal => $output:expr) => {
+        Some(CallAlias {
+            command: $command,
+            name: $action,
+            positional: &[$(stringify!($required)),*],
+            result: $output,
+        })
+    };
+}
+
+commands! {
+    "schema" (Static, Read, offline) => "genet schema [command]", { command: Text }, [];
+    "status" (LocalOnly, Read, offline) => "genet status", {}, [];
+    "daemon.status" (LocalOnly, Read, offline) => "genet daemon status", {}, [];
+    "context" (Routable, Read) => "genet context", {}, [];
+    "capabilities" (Static, Read, offline) => "genet capabilities", {}, [];
+    "update.check" (LocalOnly, Read) => "genet update check", {}, [];
+    "update.live" (LocalOnly, Write) | "update.app" (LocalOnly, Write) => "genet update live|app [--request-id <id>] [--resume-session <id>] [--wait]", { requestId: Text, resumeSession: Text, wait: Flag }, [];
+    "update.status" (LocalOnly, Read, offline) => "genet update status --request-id <id> [--wait]", { requestId: Text, wait: Flag }, [ requestId ];
+    "provider.list" (Routable, Read) => "genet provider list", {}, [];
+    "provider.configure" (Routable, Write) => "genet provider configure <id> --session <id> --action <stable-id> --base-url <url> --dialect <openai|anthropic> --label <name> [--model <id>]", { providerId: Text, sessionId: Text, actionId: Text, baseUrl: Text, dialect: Choices(&["openai", "anthropic"]), label: Text, models: Texts }, [ providerId, sessionId, actionId, baseUrl, dialect, label ];
+    "provider.get" (Routable, Read) | "provider.verify" (Routable, Write) => "genet provider <get|verify> <action-id> --session <session-id>", { actionId: Text, sessionId: Text }, [ actionId, sessionId ];
+    "shell" (Routable, WriteStream, cwd) => "genet shell [--workspace <id> | --cwd <dir>] [--machine <id>] [--env NAME=VALUE]... \
+             [--timeout <s>] [--max-output <bytes>] -- <command> [args...]", { argv: Texts, workspaceId: MaybeText, env: Object, timeout: MaybeNumber, maxOutput: Number, stdin: Text }, [ argv ];
+    "file.download" (LocalOnly, WriteStream) => "genet file download --from <machineId> <source> <destination> [--overwrite] \
+             [--no-wait] [--timeout <s>]", { from: Text, source: Text, destination: Text, overwrite: Flag, wait: Flag, timeout: MaybeNumber }, [ from, source, destination ];
+    "file.transfer.status" (LocalOnly, Read) => "genet file transfer status [<transferId>]", { transferId: MaybeText }, [];
+    "file.transfer.cancel" (LocalOnly, Write) => "genet file transfer cancel <transferId>", { transferId: Text }, [ transferId ];
+    "process.list" (Routable, Read) => "genet process list [--machine <id>]", {}, [];
+    "hook.list" (LocalOnly, Read) => "genet hook list [--workspace <id>]", { workspaceId: MaybeText }, [];
+    "process.kill" (Routable, Write) => "genet process kill <pid> [--session <id>] [--machine <id>]", { pid: Number, sessionId: MaybeText }, [ pid ];
+    "process.killAll" (Routable, Write) => "genet process kill-all --session <id> [--machine <id>]", { sessionId: Text }, [ sessionId ];
+    "file-access.list" (Routable, Read) => "genet file-access list", {}, [];
+    "file-access.configure" (Routable, Read) => "genet file-access configure --expected-revision <revision> [--directory <path>]...", { expectedRevision: Text, directories: Texts }, [ expectedRevision ];
+    "access.status" (Routable, Read) => "genet access status", {}, [];
+    "access.request" (Routable, Read) => "genet access request [--all | <id>...]", { ids: Texts }, [];
+    "workspace.open" (Routable, Read) => "genet workspace open <path>", { root: Text }, [ root ] calls "workspace.open" => AliasResult::Workspace;
+    "workspace.add-root" (Routable, Read) => "genet workspace add-root <id> <path>", { workspaceId: Text, root: Text }, [ workspaceId, root ] calls "workspace.addRoot" => AliasResult::Workspace;
+    "workspace.list" (Routable, Read) => "genet workspace list", {}, [];
+    "workspace.show" (Routable, Read) => "genet workspace show <id>", { workspaceId: Text }, [ workspaceId ];
+    "workspace.remove" (LocalOnly, Write) => "genet workspace remove <id> [--terminate]", { workspaceId: Text, terminate: Flag }, [ workspaceId ] calls "workspace.remove" => AliasResult::WorkspaceStatus("removed", true);
+    "workspace.terminate" (LocalOnly, Write) => "genet workspace terminate <id>", { workspaceId: Text }, [ workspaceId ] calls "workspace.terminate" => AliasResult::WorkspaceStatus("terminated", true);
+    "workspace.resume" (LocalOnly, Write) => "genet workspace resume <id>", { workspaceId: Text }, [ workspaceId ] calls "workspace.resume" => AliasResult::WorkspaceStatus("terminated", false);
+    "space.open" (LocalOnly, Write) => "genet space open <root>", { root: Text }, [ root ];
+    "preview.feedback" (Routable, Read) => "genet preview feedback show <id> [--workspace <workspace-id>]", { id: Text, workspaceId: Text }, [ id ];
+    "session.list" (Routable, Read) => "genet session list [--limit <1..100>] [--cursor <nextCursor>] [--active] [--workspace <id>] [--include-archived] [--lean] | --since <start|cursor> --workspace <id>... [--include-archived] [--lean]", { workspaceId: MaybeText, limit: MaybeNumber, cursor: MaybeText, since: MaybeText, labels: Texts, sourceKind: Choices(&["human", "system"]), includeArchived: Flag, lean: LegacyLean, active: Flag }, [];
+    "session.get" (Routable, Read) => "genet session get <id> [--summary]", { sessionId: Text, summaryOnly: Flag }, [ sessionId ];
+    "session.components" (LocalOnly, Read) => "genet session components <id>", { sessionId: Text }, [ sessionId ];
+    "session.inspect" (Routable, Read) => "genet session inspect <id> [--through-round <round-id>]", { sessionId: Text, throughRoundId: MaybeText }, [ sessionId ];
+    "session.narrative" (Routable, Read) => "genet session narrative <id> [--through-round <round-id>] [--item <item-id> | --cursor <cursor>] [--limit <n>]", { sessionId: Text, throughRoundId: MaybeText, itemId: MaybeText, cursor: MaybeText, limit: MaybeNumber }, [ sessionId ];
+    "session.rounds" (Routable, Read) => "genet session rounds <id> [--through-round <round-id>] [--cursor <cursor>] [--limit <n>]", { sessionId: Text, throughRoundId: MaybeText, cursor: MaybeText, limit: MaybeNumber }, [ sessionId ];
+    "session.trunks" (Routable, Read) => "genet session trunks <id> --round <round-id> [--cursor <cursor>] [--limit <n>]", { sessionId: Text, roundId: Text, cursor: MaybeText, limit: MaybeNumber }, [ sessionId, roundId ];
+    "session.trunk" (Routable, Read) => "genet session trunk <id> --round <round-id> --index <n>", { sessionId: Text, roundId: Text, index: Number }, [ sessionId, roundId, index ];
+    "session.blob" (Routable, Read) => "genet session blob <id> --ref <opaque-ref>", { sessionId: Text, ref: Text }, [ sessionId, ref ];
+    "session.context" (Routable, Read) => "genet session context <id> [--through-round <round-id>] [--budget-tokens <n>]", { sessionId: Text, throughRoundId: MaybeText, tokenBudget: MaybeNumber }, [ sessionId ];
+    "agent.list" (Routable, Read) => "genet agent list [--routes] [--tag <tier>]... [--media image|video]", { routes: Flag, tags: Texts, media: List }, [];
+    "agent.run" (Routable, WriteStream, cwd) => "genet agent run (--agent <id> | --tag <tier>... [--media image|video]) \"<prompt>\" [--cwd <dir> | --workspace <id>] \
+             [--session <id>] [--model <id>] [--mode <id>] [--effort <id>] [--title <t>] \
+             [--label <label>]... [--description <text>] [--system] [--creation-id <id>] [--prepare-only] [--message-id <id>] [--wait|--no-wait] [--since-seq <n>] \
+             [--auto-approve] [--timeout <s>] [--open-workspace]", { agentId: Text, tags: Texts, media: List, prompt: Text, system: Flag, messageId: Text, creationId: Text, prepareOnly: Flag, sessionId: MaybeText, workspaceId: MaybeText, modelId: MaybeText, modeId: MaybeText, effortId: MaybeText, title: MaybeText, labels: Texts, description: MaybeText, wait: Flag, sinceSeq: MaybeNumber, autoApprove: Flag, timeout: MaybeNumber, openWorkspace: Flag }, [ prompt ];
+    "agent.show" (Routable, Read) => "genet agent show <id>", { agentId: Text }, [ agentId ];
+    "agent.action" (Routable, Write) => "genet agent action <id> <action>", { agentId: Text, actionId: Text }, [ agentId, actionId ];
+    "agent.reload" (Routable, Write) => "genet agent reload <id>", { agentId: Text }, [ agentId ];
+    "agent.reset" (Routable, Write) => "genet agent reset <id>", { agentId: Text }, [ agentId ];
+    "agent.test" (Routable, Read) => "genet agent test <id> [--live]", { agentId: Text, live: Flag }, [ agentId ];
+    "agent.logs" (Routable, Read) => "genet agent logs <id> [--lines <1-500>]", { agentId: Text, lines: MaybeNumber }, [ agentId ];
+    "session.send" (Routable, WriteStream) => "genet session send <id> \"<text>\" [--system] [--message-id <id> [--task-run <run>]] [--wait|--no-wait] [--timeout <s>]", { sessionId: Text, prompt: Text, system: Flag, messageId: Text, taskRunId: Text, wait: Flag, timeout: MaybeNumber }, [ sessionId, prompt ];
+    "session.ask" (Routable, Write) => "genet session ask <id> --question <text> [--choice <label>]... [--request-id <id>] [--title <text>] [--no-text]", { sessionId: Text, question: Text, choices: Texts, requestId: Text, title: Text, freeform: Flag }, [ sessionId, question ];
+    "session.respond" (Routable, Write) => "genet session respond <id> --request <rid> (--choose <optionId> | --text \"...\" [--question <qid>])", { sessionId: Text, requestId: Text, optionId: Text, text: Text, questionId: Text }, [ sessionId, requestId ];
+    "session.interrupt" (Routable, Write) => "genet session interrupt <id>", { sessionId: Text }, [ sessionId ];
+    "session.close" (Routable, Write) => "genet session close <id>", { sessionId: Text }, [ sessionId ];
+    "session.archive" (Routable, Write) => "genet session archive <id> [--unarchive]", { sessionId: Text, archived: Flag }, [ sessionId ];
+    "session.label" (Routable, Write) => "genet session label <id> [--add <label>]... [--remove <label>]...", { sessionId: Text, add: Texts, remove: Texts }, [ sessionId ];
+    "session.describe" (Routable, Write) => "genet session describe <id> \"<text>\"", { sessionId: Text, text: Text }, [ sessionId, text ];
+    "session.model" (Routable, Write) => "genet session model <id> (--model <id> [--effort <level>] | --effort <level> | --tag <tier>... [--media image|video])", { sessionId: Text, modelId: MaybeText, effortId: MaybeText, tags: Texts, media: List }, [ sessionId ];
+    "machine.list" (LocalOnly, Read) => "genet machine list [--paired | --reachable]", { reachable: Flag, paired: Flag }, [];
+    "machine.show" (LocalOnly, Read) => "genet machine show <machineId> [--paired]", { machineId: Text, paired: Flag }, [ machineId ];
+    "machine.pair" (LocalOnly, Write) => "genet machine pair <code> --endpoint <url> [--name <label>]", { code: Text, endpoint: Text, name: MaybeText }, [ code, endpoint ];
+    "machine.forget" (LocalOnly, Write) => "genet machine forget <machineId>", { machineId: Text }, [ machineId ];
+    "device.list" (Routable, Read) => "genet device list", {}, [];
+    "device.invite" (Routable, Write) => "genet device invite", {}, [];
+    "device.revoke" (Routable, Write) => "genet device revoke <deviceId>", { deviceId: Text }, [ deviceId ];
+    "client.list" (Routable, Read) => "genet client list [--machine <coordinator>]", {}, [];
+    "client.attach" (Routable, Write) => "genet client attach <clientId> --label <operator> [--machine <coordinator>]", { clientId: Text, label: Text }, [ clientId, label ];
+    "client.status" (Routable, Read) => "genet client status <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
+    "client.result" (Routable, Write) => "genet client result <clientId> --session <capability> --command <commandId> [--machine <coordinator>]", { clientId: Text, session: Text, command: Text }, [ clientId, session, command ];
+    "client.inspect" (Routable, Write) => "genet client inspect <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
+    "client.eval" (Routable, Write) => "genet client eval <clientId> --session <capability> --script <js> [--machine <coordinator>]", { clientId: Text, session: Text, script: Text }, [ clientId, session, script ];
+    "client.act" (Routable, Write) => "genet client act <clientId> --session <capability> --selector <css> [--value <text>] [--machine <coordinator>]", { clientId: Text, session: Text, selector: Text, value: Text }, [ clientId, session, selector ];
+    "client.events" (Routable, Write) => "genet client events <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
+    "client.screenshot" (Routable, Write) => "genet client screenshot <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
+    "client.reload" (Routable, Write) => "genet client reload <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
+    "client.revoke" (Routable, Write) => "genet client revoke <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
+    "speech.runtime.status" (LocalOnly, Read) => "genet speech runtime status", {}, [];
+    "speech.runtime.probe" (LocalOnly, Read) => "genet speech runtime probe", {}, [];
+    "speech.runtime.register" (LocalOnly, Write) => "genet speech runtime register --command <absolute-path> [--arg <value>...]", { command: Text, args: Texts }, [ command ];
+    "speech.runtime.unregister" (LocalOnly, Write) => "genet speech runtime unregister", {}, [];
+    "sync" (Routable, ReadStream) => "genet sync <scope> [--query JSON] [--watch]", { scope: Text, query: Any, watch: Flag }, [ scope ];
+    "call" (Routable, Write) => "genet call <name> [--args JSON] [--op-id ID] [--if-token TOKEN]", { name: Text, args: Any, opId: Text, ifToken: Any }, [ name ];
+    "stream" (Routable, WriteStream) => "genet stream <method> [--args JSON]", { method: Choices(&["live", "shell.run", "file.read", "pty"]), args: Any }, [ method ];
 }
