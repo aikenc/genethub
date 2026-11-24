@@ -1,3 +1,4 @@
+import type { SessionPageResult } from "@genehub/proto";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -127,13 +128,13 @@ async function seed<Label extends string>(t: CaseContext, fixtures: FleetFixture
   const listed = await daemon.client.call({ type: "session.list", payload: { workspaceId: null, lean: true, includeArchived: true } });
   t.assertions.assert(listed?.type === "sessions" && listed.data.length === seeded.length + 1,
     `source ${label} did not expose its exact seeded history plus one foreground conversation`);
-  const active = await daemon.client.call({ type: "session.page", payload: {
+  const active = await daemon.client.readObject<SessionPageResult[]>("session.page", {
     requests: [{ workspaceId: null, limit: 100, cursor: null, activeOnly: true }], includeArchived: false,
-  } });
-  if (active?.type !== "sessionPages" || active.data[0]?.error || active.data[0]?.nextCursor) {
+  });
+  if (!Array.isArray(active) || active[0]?.error || active[0]?.nextCursor) {
     throw Error(`source ${label} did not expose its sampled active page`);
   }
-  const activeIds = new Set(active.data[0]?.sessions.map(row => row.id));
+  const activeIds = new Set(active[0]?.sessions.map(row => row.id));
   t.assertions.assert(seeded.every(row => activeIds.has(row.id) === row.active), `source ${label} changed the active cohort`);
   const proof = daemonEndpoint(daemon.daemon);
   const link = await startSharedBottleneck(proof.url, { bandwidthMbps: 5, rttMs: 200 });

@@ -545,46 +545,6 @@ pub(crate) async fn agent_infos(state: &Shared, refresh: bool) -> Vec<genehub_pr
     agents
 }
 
-pub(crate) async fn session_pages(
-    state: &Shared,
-    requests: Vec<genehub_proto::SessionPageRequest>,
-    include_archived: bool,
-) -> Result<Vec<genehub_proto::SessionPageResult>, ProtocolError> {
-    let mut scopes = std::collections::HashSet::new();
-    if requests.is_empty()
-        || requests.len() > 10
-        || requests
-            .iter()
-            .any(|r| r.limit == 0 || r.limit > 100 || !scopes.insert(r.workspace_id.clone()))
-        || requests.iter().map(|r| r.limit as u64).sum::<u64>() > 100
-        || (requests.len() > 1 && requests.iter().any(|r| r.workspace_id.is_none()))
-    {
-        return Err(ProtocolError {
-            code: ErrorCode::BadRequest,
-            message:
-                "page requests must be unique, bounded to 100 rows, and global scope must be alone"
-                    .into(),
-        });
-    }
-    let mut pages = Vec::with_capacity(requests.len());
-    for request in requests {
-        match state.sessions.page(&request, include_archived).await {
-            Ok(page) => pages.push(page),
-            Err(error) => pages.push(genehub_proto::SessionPageResult {
-                etag: None,
-                not_modified: None,
-                catalog_etags: None,
-                catalog_revision: None,
-                workspace_id: request.workspace_id,
-                sessions: Vec::new(),
-                next_cursor: None,
-                error: Some(format!("{error:#}")),
-            }),
-        }
-    }
-    Ok(pages)
-}
-
 async fn dispatch(
     state: &Shared,
     transport: TransportKind,
@@ -592,17 +552,6 @@ async fn dispatch(
     peer: Option<&crate::dataplane::endpoint::PeerAccess>,
     request: Request,
 ) -> ReplyResult {
-    if matches!(caller, crate::authz::Principal::PreviewShare { .. })
-        && !matches!(
-            &request,
-            Request::ConnectionIdentity | Request::PreviewFeedback(_)
-        )
-    {
-        return rejected(
-            ErrorCode::Forbidden,
-            "preview share permits only its file preview and feedback",
-        );
-    }
     match request {
         Request::PreviewFeedback(request) => Box::pin(async move {
             match crate::preview_feedback::handle(state, caller, peer, request).await {
@@ -611,10 +560,7 @@ async fn dispatch(
             }
         }).await,
         Request::ClientDebug(request) => Box::pin(async move {
-            match state.client_debug.handle(request).await {
-                Ok(reply) => Ok(Reply::ClientDebug(reply)),
-                Err(error) => Err(error),
-            }
+            state.client_debug.handle(request).await.map(Reply::ClientDebug)
         }).await,
         Request::ConnectionIdentity => Box::pin(async move {
             Ok(Reply::Hello(HelloResult {
@@ -775,22 +721,6 @@ async fn dispatch(
                 }
                 Err(error) => failed(error),
             }
-        }).await,
-
-        Request::SessionPage { requests, include_archived } => Box::pin(async move {
-            match session_pages(state, requests, include_archived).await {
-                Ok(pages) => Ok(Reply::SessionPages(pages)),
-                Err(error) => rejected(error.code, error.message),
-            }
-        }).await,
-        Request::SessionChanges { workspace_ids, since, include_archived, lean, limit } => Box::pin(async move {
-            let unique: std::collections::HashSet<_> = workspace_ids.iter().collect();
-            if workspace_ids.is_empty() || workspace_ids.len() > 100 || unique.len() != workspace_ids.len()
-                || limit == 0 || limit > 500 {
-                return rejected(ErrorCode::BadRequest, "session changes need 1..100 distinct projects and a limit of 1..500");
-            }
-            state.sessions.changes(&workspace_ids, since.as_deref(), include_archived, lean, limit).await
-                .map(Reply::SessionChanges).map_err(protocol_failure)
         }).await,
 
         Request::SessionGet {

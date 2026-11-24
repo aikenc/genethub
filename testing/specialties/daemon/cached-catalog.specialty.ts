@@ -1,3 +1,4 @@
+import type { SessionPageResult } from "@genehub/proto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defineSpecialty, openTeam, runGenetAsync } from "../../framework/public.ts";
@@ -39,8 +40,8 @@ defineSpecialty({
       const reply = await o.client.call({ type: "workspace.list" });
       return reply?.type === "workspaces" && reply.data.some(w => w.root === root && w.agentSpace?.members?.[0]?.name === "original");
     }, 15000);
-    const request = { type: "session.page" as const, payload: { requests: [{ workspaceId: o.project.id, cursor: null, limit: 20 }], includeArchived: true } };
-    await o.client.call(request);
+    const request = { requests: [{ workspaceId: o.project.id, cursor: null, limit: 20 }], includeArchived: true };
+    await o.client.readObject<SessionPageResult[]>("session.page", request);
     const extension = "x".repeat(2 * 1024 * 1024);
     for (const id of ids.slice(1, 97)) {
       const file = join(o.root, ".genethub", "sessions", id, "meta.json");
@@ -57,10 +58,10 @@ defineSpecialty({
     const reader = async (worker: number) => {
       while (Date.now() < deadline) {
         const at = performance.now();
-        const reply = await o.client.call(request, { timeoutMs: 15000 });
+        const reply: SessionPageResult[] = await o.client.readObject<SessionPageResult[]>("session.page", request, { timeoutMs: 15000 });
         const elapsed = performance.now() - at;
-        t.assertions.assert(reply?.type === "sessionPages" && !reply.data[0]?.error && reply.data[0]?.sessions.length === 20
-          && reply.data[0].sessions.every(s => expected.has(s.id)), "concurrent page lost IDs, scope or readiness");
+        t.assertions.assert(Array.isArray(reply) && !reply[0]?.error && reply[0]?.sessions.length === 20
+          && reply[0].sessions.every(s => expected.has(s.id)), "concurrent page lost IDs, scope or readiness");
         if (worker === 0) foreground.push(elapsed);
         const projects = await o.client.call({ type: "workspace.list" });
         t.assertions.assert(projects?.type === "workspaces", "directory unavailable during reconciliation");
@@ -95,10 +96,10 @@ defineSpecialty({
     t.assertions.assert(foreground.length >= 10 && p95 <= 2000, `foreground p95 exceeded 2s: ${Math.round(p95)}ms`);
     const found = new Set<string>(); let cursor: string | null = null; let edited = 0;
     do {
-      const reply = await o.client.call({ type: "session.page", payload: { requests: [{ workspaceId: o.project.id, cursor, limit: 100 }], includeArchived: true } });
-      if (reply?.type !== "sessionPages" || reply.data[0]?.error) throw Error("reconciled history unavailable");
-      for (const s of reply.data[0]!.sessions) { t.assertions.assert(!found.has(s.id), "pagination duplicated an ID"); found.add(s.id); if (s.title === "Externally changed") edited++; }
-      cursor = reply.data[0]!.nextCursor;
+      const reply: SessionPageResult[] = await o.client.readObject<SessionPageResult[]>("session.page", { requests: [{ workspaceId: o.project.id, cursor, limit: 100 }], includeArchived: true });
+      if (!Array.isArray(reply) || reply[0]?.error) throw Error("reconciled history unavailable");
+      for (const s of reply[0]!.sessions) { t.assertions.assert(!found.has(s.id), "pagination duplicated an ID"); found.add(s.id); if (s.title === "Externally changed") edited++; }
+      cursor = reply[0]!.nextCursor;
     } while (cursor);
     t.assertions.assert(found.size === 512 && ids.every(id => found.has(id)) && edited === 96, "external metadata never converged or lost original sessions");
     const projects = await o.client.call({ type: "workspace.list" });

@@ -1,3 +1,4 @@
+import type { SessionPageResult } from "@genehub/proto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { daemonEndpoint, defineSpecialty, openTeam, parseJson, runGenet } from "../../framework/public.ts";
@@ -107,8 +108,9 @@ defineSpecialty({
       `the cursor did not return exactly the renamed session: ${JSON.stringify(renamed.sessions.map((s: { id: string }) => s.id))}`);
 
     const page = async (workspaceId: string | null) => {
-      const reply = await call({ type: "session.page", payload: { requests: [{ workspaceId, limit: 100, cursor: null }], includeArchived: false } });
-      return reply.data[0].sessions as Array<{ id: string; title: string | null }>;
+      const [page] = await r.client.readObject<SessionPageResult[]>("session.page", { requests: [{ workspaceId, limit: 100, cursor: null }], includeArchived: false });
+      if (!page || page.error) throw Error(page?.error ?? "missing session page");
+      return page.sessions;
     };
     const target = projects[7]!, edited = "s_scale00000007";
     writeElsewhere(target, edited, "edited elsewhere", Date.now());

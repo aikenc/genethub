@@ -105,27 +105,6 @@ pub enum Request {
         include_archived: bool,
         lean: bool,
     },
-    /// Bounded summary pages; existing session.list remains complete.
-    #[serde(rename = "session.page", rename_all = "camelCase")]
-    SessionPage {
-        requests: Vec<SessionPageRequest>,
-        #[serde(default)]
-        include_archived: bool,
-    },
-    /// Sessions in these projects that changed after `since`, an opaque cursor
-    /// from an earlier reply. Without one, or when the daemon cannot continue
-    /// it, the reply pages through the whole scope.
-    #[serde(rename = "session.changes", rename_all = "camelCase")]
-    SessionChanges {
-        workspace_ids: Vec<String>,
-        since: Option<String>,
-        #[serde(default)]
-        include_archived: bool,
-        /// Trims rows the way `session.list` does with `lean`.
-        #[serde(default)]
-        lean: bool,
-        limit: u32,
-    },
     #[serde(rename = "session.get", rename_all = "camelCase")]
     SessionGet {
         session_id: String,
@@ -736,8 +715,6 @@ pub enum Reply {
     Session(SessionSummary),
     ForkTransfer(ForkTransfer),
     Sessions(Vec<SessionSummary>),
-    SessionPages(Vec<SessionPageResult>),
-    SessionChanges(SessionChangesResult),
     SessionDrafts(Vec<crate::SessionDraft>),
     PreviewAnnotations(crate::PreviewReviewDraft),
     SessionComponents(Vec<ComponentInstanceInfo>),
@@ -773,6 +750,26 @@ pub enum Reply {
     Ack,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionPagesQuery {
+    pub requests: Vec<SessionPageRequest>,
+    #[serde(default)]
+    pub include_archived: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionChangesQuery {
+    pub workspace_ids: Vec<String>,
+    pub since: Option<String>,
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default)]
+    pub lean: bool,
+    pub limit: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "index.ts")]
@@ -789,7 +786,7 @@ pub struct SessionPageRequest {
     pub cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "index.ts")]
 pub struct SessionPageResult {

@@ -49,6 +49,7 @@ import {
 } from "../location/locator";
 import type { AddressScope } from "../location/workbench";
 import type { Client, ConnectionState } from "../protocol/client";
+import { readSessionPages } from "../protocol/session-pages";
 import { acceptSessionSummary, acceptWorkspaceRemoval, observeCatalogSource, readCatalogSource, type MachineSummary } from "../protocol/summary-directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
@@ -2745,12 +2746,9 @@ async function applyLanding(
       let cursor: string | null = null;
       const matches = new Set<string>(), visited = new Set<string>();
       do {
-        const reply = await client.call({ type: "session.page", payload: {
-          requests: [{workspaceId, limit: 100, cursor}], includeArchived: true,
-        } });
+        const [page] = await readSessionPages(client, [{workspaceId, limit: 100, cursor}], true);
         if (get().client !== client || get().activeSessionId !== before.activeSessionId || get().activeTabId !== before.activeTabId) return "superseded";
-        if (reply?.type !== "sessionPages" || !reply.data[0] || reply.data[0].error) break;
-        const page = reply.data[0];
+        if (!page || page.error) break;
         for (const row of page.sessions) if (locatorsMatch(intent.sessionId,row.id)) matches.add(row.id);
         if (matches.size > 1) break; // Never guess an ambiguous compact address.
         cursor = page.nextCursor;

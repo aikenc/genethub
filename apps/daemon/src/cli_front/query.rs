@@ -6,7 +6,7 @@
 
 use base64::Engine;
 use genehub_proto::{
-    BlobRef, ErrorCode, HelloResult, ProtocolError, Reply, Request, RoundTrunk, SessionPageRequest,
+    BlobRef, ErrorCode, HelloResult, ProtocolError, Reply, RoundTrunk, SessionPageRequest,
     SessionPageResult, WorkspaceInfo,
 };
 use serde_json::{json, Value};
@@ -24,10 +24,6 @@ enum Query {
     },
     Context,
     Capabilities,
-    PreviewFeedback {
-        workspace_id: String,
-        id: String,
-    },
     WorkspaceShow {
         workspace_id: String,
     },
@@ -46,10 +42,6 @@ enum Query {
         since: Option<String>,
         include_archived: bool,
         lean: bool,
-    },
-    SessionBlob {
-        session_id: String,
-        reference: String,
     },
 }
 
@@ -149,25 +141,6 @@ fn parse(args: &[String]) -> Result<Query, CliFailure> {
         "schema" => parse_schema(rest),
         "context" => no_args(rest, Query::Context, "context"),
         "capabilities" => no_args(rest, Query::Capabilities, "capabilities"),
-        "preview" => match rest {
-            [verb, action, id] if verb == "feedback" && action == "show" => {
-                Ok(Query::PreviewFeedback {
-                    workspace_id: String::new(),
-                    id: id.clone(),
-                })
-            }
-            [verb, action, id, flag, workspace]
-                if verb == "feedback" && action == "show" && flag == "--workspace" =>
-            {
-                Ok(Query::PreviewFeedback {
-                    workspace_id: workspace.clone(),
-                    id: id.clone(),
-                })
-            }
-            _ => Err(CliFailure::invalid_args(
-                "usage: genet preview feedback show <id> [--workspace <workspace-id>]",
-            )),
-        },
         "workspace" => parse_workspace(rest),
         "file-access" => Err(CliFailure::invalid_args(
             "genet file-access <list|configure>",
@@ -225,26 +198,6 @@ fn parse_session(args: &[String]) -> Result<Query, CliFailure> {
     };
     match verb {
         "list" => parse_session_list(&args[1..]),
-        "blob" => {
-            let [_, session, flag, reference] = args else {
-                return Err(CliFailure::invalid_args(
-                    "genet session blob <id> --ref <opaque-ref>",
-                ));
-            };
-            if flag != "--ref"
-                || [session, reference]
-                    .iter()
-                    .any(|word| word.trim().is_empty() || word.starts_with("--"))
-            {
-                return Err(CliFailure::invalid_args(
-                    "genet session blob <id> --ref <opaque-ref>",
-                ));
-            }
-            Ok(Query::SessionBlob {
-                session_id: session.clone(),
-                reference: reference.clone(),
-            })
-        }
         _ => Err(CliFailure::invalid_args(format!(
             "unknown session command: {verb}"
         ))),
@@ -368,25 +321,6 @@ async fn execute(
             value["authority"] = authority;
             Ok(("context", value))
         }
-        Query::PreviewFeedback { workspace_id, id } => {
-            let rpc = connect_selected(selection).await?;
-            let reply = rpc
-                .call(Request::PreviewFeedback(
-                    genehub_proto::PreviewFeedbackRequest {
-                        visitor_key: None,
-                        workspace_id,
-                        operation: genehub_proto::PreviewFeedbackOperation::Read { id },
-                    },
-                ))
-                .await
-                .map_err(rpc_error)?;
-            match reply {
-                Reply::PreviewFeedback(genehub_proto::PreviewFeedbackResponse::Receipt(record)) => {
-                    Ok(("preview.feedback", json!({"feedback":record})))
-                }
-                other => Err(unexpected_reply("preview feedback", &other)),
-            }
-        }
         Query::WorkspaceShow { workspace_id } => {
             let rpc = connect_selected(selection).await?;
             let listed = list_workspaces(&rpc).await?;
@@ -412,19 +346,14 @@ async fn execute(
                     Err(_) => (None, true),
                 },
             };
-            let reply = rpc
-                .call(Request::SessionChanges {
-                    workspace_ids: workspace_ids.clone(),
-                    since,
-                    include_archived,
-                    lean,
-                    limit: 200,
-                })
+            let changes: genehub_proto::SessionChangesResult = rpc
+                .read_data(
+                    "session.changes",
+                    Some(json!({"workspaceIds": workspace_ids, "since": since,
+                    "includeArchived": include_archived, "lean": lean, "limit": 200})),
+                )
                 .await
                 .map_err(rpc_error)?;
-            let Reply::SessionChanges(changes) = reply else {
-                return Err(unexpected_reply("session changes", &reply));
-            };
             let reset = changes.reset || foreign;
             Ok((
                 "session.list",
@@ -510,22 +439,6 @@ async fn execute(
                 json!({"workspaceId": workspace_id, "sessions": sessions, "complete": true, "nextCursor": null, "machineId": rpc.hello().machine_id}),
             ))
         }
-        Query::SessionBlob {
-            session_id,
-            reference,
-        } => {
-            let rpc = connect_selected(selection).await?;
-            let blob_ref = decode_blob_ref(&reference)?;
-            let blob = blob(
-                rpc.call(Request::BlobGet {
-                    session_id,
-                    blob: blob_ref,
-                })
-                .await
-                .map_err(rpc_error)?,
-            )?;
-            Ok(("session.blob", json!({"blob": blob})))
-        }
     }
 }
 
@@ -534,24 +447,13 @@ async fn read_session_page(
     request: &SessionPageRequest,
     include_archived: bool,
 ) -> Result<SessionPageResult, CliFailure> {
-    let reply = rpc
-        .read_view(
-            "session-pages",
-            Some(json!({
-                "requests": [request], "includeArchived": include_archived
-            })),
+    let [page]: [SessionPageResult; 1] = rpc
+        .read_data(
+            "session.page",
+            Some(json!({"requests": [request], "includeArchived": include_archived})),
         )
         .await
         .map_err(rpc_error)?;
-    if reply["type"] != "sessionPages" {
-        return Err(unexpected_type(
-            "session pages",
-            reply["type"].as_str().unwrap_or("unknown reply"),
-        ));
-    }
-    let pages: [SessionPageResult; 1] = serde_json::from_value(reply["data"].clone())
-        .map_err(|error| CliFailure::protocol(error.to_string()))?;
-    let [page] = pages;
     if page.workspace_id != request.workspace_id {
         return Err(CliFailure::business(
             "invalidReply",
@@ -598,7 +500,7 @@ fn encode_blob_ref(blob: &BlobRef) -> String {
         .encode(serde_json::to_vec(blob).expect("BlobRef is always JSON serializable"))
 }
 
-fn decode_blob_ref(encoded: &str) -> Result<BlobRef, CliFailure> {
+pub(super) fn decode_blob_ref(encoded: &str) -> Result<BlobRef, CliFailure> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(encoded)
         .map_err(|_| CliFailure::invalid_args("--ref is not a valid genet blob reference"))?;
@@ -1016,13 +918,6 @@ fn workspaces(reply: Reply) -> Result<Vec<WorkspaceInfo>, CliFailure> {
     }
 }
 
-fn blob(reply: Reply) -> Result<genehub_proto::BlobPayload, CliFailure> {
-    match reply {
-        Reply::Blob(value) => Ok(value),
-        other => Err(unexpected_reply("blob", &other)),
-    }
-}
-
 pub fn unexpected_reply(expected: &str, actual: &Reply) -> CliFailure {
     let encoded = serde_json::to_value(actual).unwrap_or(Value::Null);
     unexpected_type(
@@ -1032,33 +927,7 @@ pub fn unexpected_reply(expected: &str, actual: &Reply) -> CliFailure {
 }
 
 pub(super) fn unexpected_type(expected: &str, name: &str) -> CliFailure {
-    CliFailure::protocol(format!(
-        "the local daemon returned {}, expected {expected}",
-        describe_reply(name)
-    ))
-}
-
-fn describe_reply(name: &str) -> String {
-    match name {
-        "claimed" => "claimed device".into(),
-        "snapshot" => "session snapshot".into(),
-        "processes" => "background processes".into(),
-        "forkTransfer" | "sessionPages" | "sessionChanges" | "fileAccess" | "accessSetup" => {
-            name.into()
-        }
-        _ => {
-            let mut description = String::new();
-            for character in name.chars() {
-                if character.is_ascii_uppercase() || character == '.' {
-                    description.push(' ');
-                }
-                if character != '.' {
-                    description.push(character.to_ascii_lowercase());
-                }
-            }
-            description
-        }
-    }
+    CliFailure::protocol(format!("the daemon returned {name}, expected {expected}"))
 }
 
 /// The routing failures the router names at the front of its message.

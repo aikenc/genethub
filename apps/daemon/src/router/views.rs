@@ -2,8 +2,8 @@ use std::path::Path;
 
 use genehub_proto::{
     AccessReport, CallerAuthority, DirectoryListing, ErrorCode, FileAccessInfo, HubMachine,
-    LogEntry, LogTail, ProtocolError, ProviderInfo, SpeechCapabilities, SpeechContextPack,
-    SupportDiagnostics, WorkspaceInfo,
+    LogEntry, LogTail, ProtocolError, ProviderInfo, SessionChangesQuery, SessionPagesQuery,
+    SpeechCapabilities, SpeechContextPack, SupportDiagnostics, WorkspaceInfo,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -90,6 +90,78 @@ async fn update(
     (): (),
 ) -> Result<genehub_proto::UpdateDownload, ProtocolError> {
     Ok(state.updates.state())
+}
+
+async fn session_pages(
+    state: &Shared,
+    _: &Principal,
+    SessionPagesQuery {
+        requests,
+        include_archived,
+    }: SessionPagesQuery,
+) -> Result<Vec<genehub_proto::SessionPageResult>, ProtocolError> {
+    let mut scopes = std::collections::HashSet::new();
+    if requests.is_empty()
+        || requests.len() > 10
+        || requests
+            .iter()
+            .any(|r| r.limit == 0 || r.limit > 100 || !scopes.insert(r.workspace_id.clone()))
+        || requests.iter().map(|r| r.limit as u64).sum::<u64>() > 100
+        || (requests.len() > 1 && requests.iter().any(|r| r.workspace_id.is_none()))
+    {
+        return Err(ProtocolError {
+            code: ErrorCode::BadRequest,
+            message:
+                "page requests must be unique, bounded to 100 rows, and global scope must be alone"
+                    .into(),
+        });
+    }
+    let mut pages = Vec::with_capacity(requests.len());
+    for request in requests {
+        match state.sessions.page(&request, include_archived).await {
+            Ok(page) => pages.push(page),
+            Err(error) => pages.push(genehub_proto::SessionPageResult {
+                workspace_id: request.workspace_id,
+                error: Some(format!("{error:#}")),
+                ..Default::default()
+            }),
+        }
+    }
+    Ok(pages)
+}
+
+async fn session_changes(
+    state: &Shared,
+    _: &Principal,
+    SessionChangesQuery {
+        workspace_ids,
+        since,
+        include_archived,
+        lean,
+        limit,
+    }: SessionChangesQuery,
+) -> Result<genehub_proto::SessionChangesResult, ProtocolError> {
+    let unique: std::collections::HashSet<_> = workspace_ids.iter().collect();
+    if !(1..=100).contains(&workspace_ids.len())
+        || unique.len() != workspace_ids.len()
+        || !(1..=500).contains(&limit)
+    {
+        return Err(ProtocolError {
+            code: ErrorCode::BadRequest,
+            message: "session changes need 1..100 distinct projects and a limit of 1..500".into(),
+        });
+    }
+    state
+        .sessions
+        .changes(
+            &workspace_ids,
+            since.as_deref(),
+            include_archived,
+            lean,
+            limit,
+        )
+        .await
+        .map_err(protocol_failure)
 }
 
 async fn access(state: &Shared, _: &Principal, (): ()) -> Result<AccessReport, ProtocolError> {

@@ -2658,7 +2658,8 @@ describe("landing from a bookmark", () => {
       onStateChange: () => () => {},
       onNotice: () => {},
       observeView: () => () => {},
-    observeObject: () => () => {},
+      observeObject: () => () => {},
+      readObject: vi.fn().mockResolvedValue([{ workspaceId: "w1", nextCursor: null, sessions: [first, second] }]),
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2674,9 +2675,6 @@ describe("landing from a bookmark", () => {
             ],
           };
         }
-        if (request.type === "session.list") {
-          return { type: "sessions", data: [first, second] };
-        }
         return undefined;
       },
       subscribe: async () => ({
@@ -2689,6 +2687,10 @@ describe("landing from a bookmark", () => {
 
     await useWorkbench.getState().attach(client);
 
+    expect(client.readObject).toHaveBeenCalledWith("session.page", {
+      requests: [{ workspaceId: "w1", limit: 100, cursor: null }],
+      includeArchived: true,
+    }, { timeoutMs: 30_000 });
     expect(useWorkbench.getState().notice).toBe("这个会话已经不在了。");
     expect(useWorkbench.getState().activeSessionId).not.toBe(first.id);
   });

@@ -1543,15 +1543,17 @@ export class Client {
     });
     void this.rpc(endpoint, pending.request, pending.deadline === undefined ? undefined : Math.max(1, pending.deadline - started), pending.id)
       .then((reply) => {
+        const pages = pending.operation === "session.page" && reply?.type === "scope"
+          ? reply.data.get("pages") as import("@genehub/proto").SessionPageResult[] | undefined : undefined;
         this.diagnostic("operation", {
           ...diagnosticContext(pending.request),
           operation: pending.operation,
           requestId: pending.id,
           phase: "finish",
           outcome: "ok",
-          ...(reply?.type === "sessionPages" ? {
-            summaryRows:reply.data.reduce((count,page) => count+page.sessions.length,0),
-            unchangedPages:reply.data.filter(page => page.notModified).length,
+          ...(Array.isArray(pages) ? {
+            summaryRows:pages.reduce((count,page) => count+page.sessions.length,0),
+            unchangedPages:pages.filter(page => page.notModified).length,
           } : {}),
           transport,
           durationMs: Math.round(this.now() - started),

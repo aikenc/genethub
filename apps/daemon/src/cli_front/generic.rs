@@ -273,7 +273,6 @@ enum FieldKind {
     Flag,
     InvertedFlag,
     Object,
-    List,
     Texts,
     RestTexts,
     RawTexts,
@@ -293,7 +292,6 @@ impl FieldKind {
             Self::MaybeNumber => json!({"type": ["integer", "null"]}),
             Self::Flag | Self::InvertedFlag => json!({"type": "boolean"}),
             Self::Object => json!({"type": "object"}),
-            Self::List => json!({"type": "array"}),
             Self::Texts | Self::RestTexts | Self::RawTexts => {
                 json!({"type": "array", "items": {"type": "string"}})
             }
@@ -324,6 +322,7 @@ enum AliasResult {
     Agent,
     Invite,
     DebugValue,
+    PreviewReceipt,
     Revoked,
 }
 
@@ -346,6 +345,21 @@ impl CallAlias {
                 .strip_prefix("workspace.")
                 .expect("workspace alias");
             args.insert("operation".into(), json!(operation));
+        }
+        if self.command == "preview.feedback" {
+            return Ok(
+                json!({"workspaceId": args["workspaceId"].as_str().unwrap_or_default(),
+                "operation": {"kind": "read", "id": args["id"]}}),
+            );
+        }
+        if self.command == "session.blob" {
+            args.insert(
+                "blob".into(),
+                json!(query::decode_blob_ref(
+                    args["ref"].as_str().expect("required blob reference")
+                )?),
+            );
+            args.remove("ref");
         }
         if self.command == "access.request" {
             args.remove("all");
@@ -374,6 +388,14 @@ impl CallAlias {
             }
             AliasResult::Data(expected, _) => Err(query::unexpected_type(expected, tag)),
             AliasResult::Echo => Ok(args),
+            AliasResult::PreviewReceipt
+                if tag == "previewFeedback" && reply["data"]["kind"] == "receipt" =>
+            {
+                Ok(json!({"feedback": reply["data"]["data"].take()}))
+            }
+            AliasResult::PreviewReceipt => {
+                Err(query::unexpected_type("preview feedback receipt", tag))
+            }
             AliasResult::DebugValue if tag == "client.debug" => Ok(reply["data"]["value"].take()),
             AliasResult::DebugValue => Err(query::unexpected_type("client.debug", tag)),
             AliasResult::Revoked => Ok(json!({"deviceId": args["deviceId"], "revoked": true})),
@@ -825,7 +847,7 @@ commands! {
     "workspace.terminate" (LocalOnly, Write) => "genet workspace terminate <id>", { workspaceId: WorkspaceHandle }, [ workspaceId ] calls "workspace.lifecycle" => { AliasResult::WorkspaceStatus("terminated", true) };
     "workspace.resume" (LocalOnly, Write) => "genet workspace resume <id>", { workspaceId: WorkspaceHandle }, [ workspaceId ] calls "workspace.lifecycle" => { AliasResult::WorkspaceStatus("terminated", false) };
     "space.open" (LocalOnly, Write) => "genet space open <root>", { root: Text }, [ root ];
-    "preview.feedback" (Routable, Read) => "genet preview feedback show <id> [--workspace <workspace-id>]", { id: Text, workspaceId: Text }, [ id ];
+    "preview.feedback" (Routable, Read) => "genet preview feedback show <id> [--workspace <workspace-id>]", { id: Text, workspaceId: Text = "--workspace" }, [ id ] calls "preview.feedback" => { AliasResult::PreviewReceipt };
     "session.list" (Routable, Read) => "genet session list [--limit <1..100>] [--cursor <nextCursor>] [--active] [--workspace <id>] [--include-archived] [--lean] | --since <start|cursor> --workspace <id>... [--include-archived] [--lean]", { workspaceIds: Texts = "--workspace", limit: MaybeNumber = "--limit", cursor: MaybeText = "--cursor", since: MaybeText = "--since", labels: Texts = "--label", sourceKind: Choices(&["human", "system"]) = "--source-kind", includeArchived: Flag = "--include-archived", lean: LegacyLean = "--lean", active: Flag = "--active" }, [];
     "session.get" (Routable, Read) => "genet session get <id> [--summary]", { sessionId: Text, summaryOnly: Flag = "--summary" }, [ sessionId ] reads "session.get" => ("session", "summary");
     "session.components" (LocalOnly, Read) => "genet session components <id>", { sessionId: Text }, [ sessionId ] reads "session.components" => ("sessionComponents", "components");
@@ -834,28 +856,28 @@ commands! {
     "session.rounds" (Routable, Read) => "genet session rounds <id> [--through-round <round-id>] [--cursor <cursor>] [--limit <n>]", { sessionId: Text, throughRoundId: MaybeText = "--through-round", cursor: MaybeText = "--cursor", limit: MaybeNumber = "--limit" }, [ sessionId ] reads "session.rounds" => ("sessionRounds", "page");
     "session.trunks" (Routable, Read) => "genet session trunks <id> --round <round-id> [--cursor <cursor>] [--limit <n>]", { sessionId: Text, roundId: Text = "--round", cursor: MaybeText = "--cursor", limit: MaybeNumber = "--limit" }, [ sessionId, roundId ] reads "round.trunk.list" => ("roundLayer", "layer");
     "session.trunk" (Routable, Read) => "genet session trunk <id> --round <round-id> --index <n>", { sessionId: Text, roundId: Text = "--round", trunkIndex: Number = "--index" }, [ sessionId, roundId, trunkIndex ] reads "round.trunk.get" => ("roundTrunk", "trunk");
-    "session.blob" (Routable, Read) => "genet session blob <id> --ref <opaque-ref>", { sessionId: Text, ref: Text }, [ sessionId, ref ];
+    "session.blob" (Routable, Read) => "genet session blob <id> --ref <opaque-ref>", { sessionId: Text, ref: Text = "--ref" }, [ sessionId, ref ] calls "blob.get" => { AliasResult::Data("blob", "blob") };
     "session.context" (Routable, Read) => "genet session context <id> [--through-round <round-id>] [--budget-tokens <n>]", { sessionId: Text, throughRoundId: MaybeText = "--through-round", tokenBudget: Count = "--budget-tokens" }, [ sessionId ] reads "session.context" => ("sessionContext", "context");
-    "agent.list" (Routable, Read) => "genet agent list [--routes] [--tag <tier>]... [--media image|video]", { routes: Flag, tags: Texts, media: List }, [];
+    "agent.list" (Routable, Read) => "genet agent list [--routes] [--tag <tier>]... [--media image|video]", { routes: Flag = "--routes", tags: Texts = "--tag", media: Texts = "--media" }, [];
     "agent.run" (Routable, WriteStream, cwd) => "genet agent run (--agent <id> | --tag <tier>... [--media image|video]) \"<prompt>\" [--cwd <dir> | --workspace <id>] \
              [--session <id>] [--model <id>] [--mode <id>] [--effort <id>] [--title <t>] \
              [--label <label>]... [--description <text>] [--system] [--creation-id <id>] [--prepare-only] [--message-id <id>] [--wait|--no-wait] [--since-seq <n>] \
-             [--auto-approve] [--timeout <s>] [--open-workspace]", { agentId: Text, tags: Texts, media: List, prompt: Text, system: Flag, messageId: Text, creationId: Text, prepareOnly: Flag, sessionId: MaybeText, workspaceId: MaybeText, modelId: MaybeText, modeId: MaybeText, effortId: MaybeText, title: MaybeText, labels: Texts, description: MaybeText, wait: Flag, sinceSeq: MaybeNumber, autoApprove: Flag, timeout: MaybeNumber, openWorkspace: Flag }, [ prompt ];
+             [--auto-approve] [--timeout <s>] [--open-workspace]", { agentId: Text = "--agent", tags: Texts = "--tag", media: Texts = "--media", prompt: RestTexts = "--message", system: Flag = "--system", messageId: Text = "--message-id", creationId: Text = "--creation-id", prepareOnly: Flag = "--prepare-only", taskRunId: Text = "--task-run", sessionId: MaybeText = "--session", workspaceId: MaybeText = "--workspace", modelId: MaybeText = "--model", modeId: MaybeText = "--mode", effortId: MaybeText = "--effort", title: MaybeText = "--title", labels: Texts = "--label", description: Description = "--description", wait: Flag = "--wait", wait: InvertedFlag = "--no-wait", sinceSeq: Count = "--since-seq", autoApprove: Flag = "--auto-approve", timeout: Count = "--timeout", openWorkspace: Flag = "--open-workspace", queue: Flag = "--queue" }, [];
     "agent.show" (Routable, Read) => "genet agent show <id>", { agentId: Text }, [ agentId ];
     "agent.action" (Routable, Write) => "genet agent action <id> <action>", { agentId: Text, actionId: Text }, [ agentId, actionId ] calls "agent.action" => { AliasResult::Agent };
     "agent.reload" (Routable, Write) => "genet agent reload <id>", { agentId: Text }, [ agentId ] calls "agent.reload" => { AliasResult::Agent };
     "agent.reset" (Routable, Write) => "genet agent reset <id>", { agentId: Text }, [ agentId ] calls "agent.reset" => { AliasResult::Agent };
-    "agent.test" (Routable, Read) => "genet agent test <id> [--live]", { agentId: Text, live: Flag }, [ agentId ];
-    "agent.logs" (Routable, Read) => "genet agent logs <id> [--lines <1-500>]", { agentId: Text, lines: MaybeNumber }, [ agentId ];
+    "agent.test" (Routable, Read) => "genet agent test <id> [--live]", { agentId: Text, live: Flag = "--live" }, [ agentId ];
+    "agent.logs" (Routable, Read) => "genet agent logs <id> [--lines <1-500>]", { agentId: Text, lines: MaybeNumber = "--lines" }, [ agentId ];
     "session.send" (Routable, WriteStream) => "genet session send <id> \"<text>\" [--system] [--message-id <id> [--task-run <run>]] [--wait|--no-wait] [--timeout <s>]", { sessionId: Text, prompt: Text, system: Flag, messageId: Text, taskRunId: Text, wait: Flag, timeout: MaybeNumber }, [ sessionId, prompt ];
-    "session.ask" (Routable, Write) => "genet session ask <id> --question <text> [--choice <label>]... [--request-id <id>] [--title <text>] [--no-text]", { sessionId: Text, question: Text, choices: Texts, requestId: Text, title: Text, freeform: Flag }, [ sessionId, question ];
-    "session.respond" (Routable, Write) => "genet session respond <id> --request <rid> (--choose <optionId> | --text \"...\" [--question <qid>])", { sessionId: Text, requestId: Text, optionId: Text, text: Text, questionId: Text }, [ sessionId, requestId ];
+    "session.ask" (Routable, Write) => "genet session ask <id> --question <text> [--choice <label>]... [--request-id <id>] [--title <text>] [--no-text]", { sessionId: Text, question: Text = "--question", choices: Texts = "--choice", requestId: Text = "--request-id", title: Text = "--title", freeform: InvertedFlag = "--no-text" }, [ sessionId, question ];
+    "session.respond" (Routable, Write) => "genet session respond <id> --request <rid> (--choose <optionId> | --text \"...\" [--question <qid>])", { sessionId: Text, requestId: Text = "--request", optionId: Text = "--choose", text: Text = "--text", questionId: Text = "--question" }, [ sessionId, requestId ];
     "session.interrupt" (Routable, Write) => "genet session interrupt <id>", { sessionId: Text }, [ sessionId ] calls "session.interrupt" => { AliasResult::Echo };
     "session.close" (Routable, Write) => "genet session close <id>", { sessionId: Text }, [ sessionId ] calls "session.close" => { AliasResult::Echo };
     "session.archive" (Routable, Write) => "genet session archive <id> [--unarchive]", { sessionId: Text, archived: InvertedFlag = "--unarchive" }, [ sessionId ] calls "session.updateMeta" => { AliasResult::Data("session", "session") };
     "session.label" (Routable, Write) => "genet session label <id> [--add <label>]... [--remove <label>]...", { sessionId: Text, add: Texts = "--add", remove: Texts = "--remove" }, [ sessionId ] calls "session.updateMeta" => { AliasResult::Data("session", "session") };
     "session.describe" (Routable, Write) => "genet session describe <id> \"<text>\"", { sessionId: Text, text: Description }, [ sessionId, text ] calls "session.updateMeta" => { AliasResult::Data("session", "session") };
-    "session.model" (Routable, Write) => "genet session model <id> (--model <id> [--effort <level>] | --effort <level> | --tag <tier>... [--media image|video])", { sessionId: Text, modelId: MaybeText, effortId: MaybeText, tags: Texts, media: List }, [ sessionId ];
+    "session.model" (Routable, Write) => "genet session model <id> (--model <id> [--effort <level>] | --effort <level> | --tag <tier>... [--media image|video])", { sessionId: Text, modelId: MaybeText = "--model", effortId: MaybeText = "--effort", tags: Texts = "--tag", media: Texts = "--media" }, [ sessionId ];
     "machine.list" (LocalOnly, Read) => "genet machine list [--paired | --reachable]", { reachable: Flag, paired: Flag }, [];
     "machine.show" (LocalOnly, Read) => "genet machine show <machineId> [--paired]", { machineId: Text, paired: Flag }, [ machineId ];
     "machine.pair" (LocalOnly, Write) => "genet machine pair <code> --endpoint <url> [--name <label>]", { code: Text, endpoint: Text, name: MaybeText }, [ code, endpoint ];

@@ -1,3 +1,4 @@
+import type { SessionPageResult } from "@genehub/proto";
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import type {DirectoryBatch} from "@genehub/workbench/client";
@@ -43,8 +44,8 @@ defineSpecialty({...base,
     // These rows were written externally after the initial projection existed.
     // Establish the expected read set before testing the handoff protocol.
     await t.tools.waitUntil(async () => {
-      const reply=await o.client.call({type:"session.page",payload:{requests:[{workspaceId:o.workspaceId,cursor:null,limit:100,activeOnly:true}],includeArchived:true}});
-      return reply?.type==="sessionPages"&&!reply.data[0]?.error&&reply.data[0]?.sessions.length===13;
+      const reply=await o.client.readObject<SessionPageResult[]>("session.page", {requests:[{workspaceId:o.workspaceId,cursor:null,limit:100,activeOnly:true}],includeArchived:true});
+      return Array.isArray(reply)&&!reply[0]?.error&&reply[0]?.sessions.length===13;
     },15000);
     let frames:DirectoryBatch[]=[];
     const follow=async(known:Record<string,string>) => {
@@ -117,10 +118,10 @@ defineSpecialty({...base,
     await t.tools.waitUntil(async()=>{
       const indexed=new Set<string>();let cursor:string|null=null;
       do {
-        const r=await o.client.call({type:"session.page",payload:{includeArchived:true,requests:[{workspaceId:o.workspaceId,cursor,limit:100}]}});
-        if(r?.type!=="sessionPages"||r.data[0]?.error)return false;
-        for(const row of r.data[0]!.sessions)if(expected.has(row.id))indexed.add(row.id);
-        cursor=r.data[0]!.nextCursor;
+        const r: SessionPageResult[] = await o.client.readObject<SessionPageResult[]>("session.page", {includeArchived:true,requests:[{workspaceId:o.workspaceId,cursor,limit:100}]});
+        if(!Array.isArray(r)||r[0]?.error)return false;
+        for(const row of r[0]!.sessions)if(expected.has(row.id))indexed.add(row.id);
+        cursor=r[0]!.nextCursor;
       }while(cursor);
       return indexed.size===3500;
     },12000);
@@ -163,9 +164,9 @@ defineSpecialty({...base,
     project(1);
     await t.tools.waitUntil(async()=>{
       const indexed=new Set<string>();let cursor:string|null=null;
-      do{const r=await o.client.call({type:"session.page",payload:{requests:[{workspaceId:o.workspaceId,cursor,limit:100}],includeArchived:true}});
-        if(r?.type!=="sessionPages"||r.data[0]?.error)return false;
-        for(const row of r.data[0]!.sessions)if(ids.includes(row.id))indexed.add(row.id);cursor=r.data[0]!.nextCursor;
+      do{const r: SessionPageResult[] = await o.client.readObject<SessionPageResult[]>("session.page", {requests:[{workspaceId:o.workspaceId,cursor,limit:100}],includeArchived:true});
+        if(!Array.isArray(r)||r[0]?.error)return false;
+        for(const row of r[0]!.sessions)if(ids.includes(row.id))indexed.add(row.id);cursor=r[0]!.nextCursor;
       }while(cursor);return indexed.size===1300;
     },12000);
     let invalidations=0,snapshots=0,initialParts=0,gaps=0,lastRevision=0;const connections:Array<Record<string,unknown>>=[];

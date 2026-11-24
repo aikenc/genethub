@@ -1,3 +1,4 @@
+import type { SessionPageResult } from "@genehub/proto";
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defineSpecialty, parseJson, runGenetAsync, type CaseContext } from "../../framework/public.ts";
@@ -121,8 +122,8 @@ check("bounded-session-queries", "Default discovery is bounded while legacy comp
     writeFileSync(path.join(home, "session-coordination.json"), JSON.stringify({version: 1, source: "bounded-query", revision: 1,
       receivedAtMs: Date.now(), updatedAtMs: Date.now(), sessions: {[active]: {source: "bounded-query", active: true, pending: 1, ready: 0, unknown: 0, updatedAtMs: Date.now()}}}));
     await t.tools.waitUntil(async () => {
-      const r = await opened.client.call({type: "session.page", payload: {requests: [{workspaceId: null, cursor: null, limit: 100, activeOnly: true}], includeArchived: true}});
-      return r?.type === "sessionPages" && r.data[0]?.sessions.some(s => s.id === active) === true;
+      const r = await opened.client.readObject<SessionPageResult[]>("session.page", {requests: [{workspaceId: null, cursor: null, limit: 100, activeOnly: true}], includeArchived: true});
+      return Array.isArray(r) && r[0]?.sessions.some(s => s.id === active) === true;
     }, 10000);
     for (const flags of [["--lean"], ["--label", "old-script"], ["--source-kind", "human"], ["--lean", "--include-archived"], ["--workspace", opened.workspaceId, "--lean"], ["--workspace", opened.workspaceId, "--source-kind", "human"]]) {
       const result = await command(opened, ["session", "list", ...flags]);

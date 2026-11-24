@@ -1,3 +1,4 @@
+import type { SessionPageResult } from "@genehub/proto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { defineSpecialty, daemonEndpoint, openWorkbenchPage, createLease, releaseLease } from "../../framework/public.ts";
@@ -114,8 +115,8 @@ for (const width of [390, 1280]) defineSpecialty({
     await draft.getByRole("button", {name:/乙机器项目.*机器乙/}).click();
     await t.tools.waitUntil(async()=>await draftInput.inputValue()==="跨机器选择项目，保留尚未发送的目标",5_000);
     await page.getByText("draft-retained.txt",{exact:true}).waitFor();
-    const afterDraft = await a.client.call({ type: "session.page", payload: { requests: [{workspaceId: a.workspaceId, limit: 100, cursor: null}], includeArchived: true } });
-    t.assertions.assert(afterDraft?.type === "sessionPages" && afterDraft.data[0]?.sessions.length === 1, "opening a draft created a persisted session");
+    const afterDraft = await a.client.readObject<SessionPageResult[]>("session.page", { requests: [{workspaceId: a.workspaceId, limit: 100, cursor: null}], includeArchived: true });
+    t.assertions.assert(Array.isArray(afterDraft) && afterDraft[0]?.sessions.length === 1, "opening a draft created a persisted session");
     if (width < 768) await page.getByRole("button", { name: "返回", exact: true }).first().click();
     await page.getByRole("button", { name: "设置", exact: true }).click();
     t.assertions.assert(await page.getByRole("button", { name: /切换机器/ }).count() === 0, "retired machine switcher is still exposed");

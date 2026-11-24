@@ -1,3 +1,4 @@
+import type { SessionPageResult } from "@genehub/proto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { daemonEndpoint, defineSpecialty, observeFileOpens } from "../../framework/public.ts";
@@ -21,18 +22,18 @@ defineSpecialty({
     mkdirSync(join(t.env.data, "updates", "sessions"), { recursive: true });
     const ids = new Set<string>();
     for (let n = 0; n < 512; n++) ids.add(await t.flows.main.createBuiltinSession(o.client, o.workspaceId));
-    const request = { type: "session.page" as const, payload: { requests: [{ workspaceId: o.workspaceId, cursor: null, limit: 20 }], includeArchived: true } };
-    await o.client.call(request);
+    const request = { requests: [{ workspaceId: o.workspaceId, cursor: null, limit: 20 }], includeArchived: true };
+    await o.client.readObject<SessionPageResult[]>("session.page", request);
     const smallRoot = join(t.env.root, "small-project"); mkdirSync(smallRoot);
     const opened = await o.client.call({ type: "workspace.open", payload: { root: smallRoot } });
     if (opened?.type !== "workspace") throw new Error("small probe project did not open");
     const smallId = await t.flows.main.createBuiltinSession(o.client, opened.data.id);
-    const smallRequest = { type: "session.page" as const, payload: { requests: [{ workspaceId: opened.data.id, cursor: null, limit: 20 }], includeArchived: true } };
-    await o.client.call(smallRequest);
+    const smallRequest = { requests: [{ workspaceId: opened.data.id, cursor: null, limit: 20 }], includeArchived: true };
+    await o.client.readObject<SessionPageResult[]>("session.page", smallRequest);
     // Unscoped history is the cached projection. A scoped read deliberately
     // validates its own files; exercise that promise on a different home so
     // the large project's physical I/O is not its freshness prerequisite.
-    const cachedRequest = { type: "session.page" as const, payload: { requests: [{ workspaceId: null, cursor: null, limit: 20 }], includeArchived: true } };
+    const cachedRequest = { requests: [{ workspaceId: null, cursor: null, limit: 20 }], includeArchived: true };
     const allIds = new Set([...ids, smallId]);
     // Only this isolated Host is shaped. Many short operations model slow
     // storage; a single multi-second syscall would block both implementations.
@@ -43,19 +44,19 @@ defineSpecialty({
     const end = Date.now() + 12000, cachedSamples: number[] = [], scopedSamples: number[] = [];
     while (Date.now() < end) {
       const at = performance.now();
-      const reply = await o.client.call(cachedRequest, { timeoutMs: 30000 });
+      const reply = await o.client.readObject<SessionPageResult[]>("session.page", cachedRequest, { timeoutMs: 30000 });
       cachedSamples.push(performance.now() - at);
-      t.assertions.assert(reply?.type === "sessionPages" && !reply.data[0]?.error && reply.data[0]?.sessions.length === 20
-        && new Set(reply.data[0].sessions.map(s => s.id)).size === 20 && reply.data[0].sessions.every(s => allIds.has(s.id)), "storage load lost or duplicated cached page IDs");
+      t.assertions.assert(Array.isArray(reply) && !reply[0]?.error && reply[0]?.sessions.length === 20
+        && new Set(reply[0].sessions.map(s => s.id)).size === 20 && reply[0].sessions.every(s => allIds.has(s.id)), "storage load lost or duplicated cached page IDs");
       const smallAt = performance.now();
-      const small = await o.client.call(smallRequest, { timeoutMs: 30000 });
+      const small = await o.client.readObject<SessionPageResult[]>("session.page", smallRequest, { timeoutMs: 30000 });
       scopedSamples.push(performance.now() - smallAt);
-      t.assertions.assert(small?.type === "sessionPages" && !small.data[0]?.error && small.data[0]?.sessions.length === 1 && small.data[0].sessions[0]?.id === smallId, "unrelated storage load lost the small project's row");
+      t.assertions.assert(Array.isArray(small) && !small[0]?.error && small[0]?.sessions.length === 1 && small[0].sessions[0]?.id === smallId, "unrelated storage load lost the small project's row");
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     await observer.stop();
-    const fresh = await o.client.call(request, { timeoutMs: 30000 });
-    t.assertions.assert(fresh?.type === "sessionPages" && !fresh.data[0]?.error && fresh.data[0]?.sessions.length === 20 && new Set(fresh.data[0].sessions.map(row => row.id)).size === 20 && fresh.data[0].sessions.every(row => ids.has(row.id)), "the large project's fresh page did not recover after storage shaping");
+    const fresh = await o.client.readObject<SessionPageResult[]>("session.page", request, { timeoutMs: 30000 });
+    t.assertions.assert(Array.isArray(fresh) && !fresh[0]?.error && fresh[0]?.sessions.length === 20 && new Set(fresh[0].sessions.map(row => row.id)).size === 20 && fresh[0].sessions.every(row => ids.has(row.id)), "the large project's fresh page did not recover after storage shaping");
     const delayed = observer.lines().filter(line => line.includes("(DELAYED)")).length;
     const statistics = (values: number[]) => {
       values.sort((a,b) => a-b);

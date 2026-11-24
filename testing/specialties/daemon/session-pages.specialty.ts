@@ -1,3 +1,4 @@
+import type { SessionPageResult } from "@genehub/proto";
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SessionPageRequest } from "@genehub/proto";
@@ -62,10 +63,10 @@ defineSpecialty({ ...shared,
     const warm = await listed();
     t.assertions.assert(warm.some(s => s.id === target && s.title === "external 0"),
       "the next observer rescanned external metadata instead of reusing its bounded snapshot");
-    const page = await o.client.call({ type: "session.page", payload: {
+    const page = await o.client.readObject<SessionPageResult[]>("session.page", {
       requests: [{ workspaceId: null, limit: 10, cursor: null }], includeArchived: true,
-    } });
-    t.assertions.assert(page?.type === "sessionPages" && Boolean(page.data[0]?.error),
+    });
+    t.assertions.assert(Array.isArray(page) && Boolean(page[0]?.error),
       "a tolerant legacy snapshot suppressed the strict page corruption error");
     unlinkSync(corruptFile);
     const warmMs = performance.now() - warmStart;
@@ -92,9 +93,9 @@ defineSpecialty({ ...shared,
     const ids: string[] = [];
     for (let i = 0; i < 25; i++) ids.push(await t.flows.main.createBuiltinSession(o.client, o.workspaceId));
     const request = async (requests: SessionPageRequest[], archived = true) => {
-      const r = await o.client.call({ type: "session.page", payload: { requests, includeArchived: archived } });
-      if (r?.type !== "sessionPages") throw Error("page reply missing");
-      return r.data;
+      const r = await o.client.readObject<SessionPageResult[]>("session.page", { requests, includeArchived: archived });
+      if (!Array.isArray(r)) throw Error("page reply missing");
+      return r;
     };
     const all = async () => {
       const result: string[] = []; let cursor: string | null = null;

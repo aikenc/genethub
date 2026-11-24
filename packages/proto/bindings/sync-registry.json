@@ -77,6 +77,8 @@
     "hub-status": "status",
     "log.tail": "log",
     "providers": "providers",
+    "session.changes": "changes",
+    "session.page": "pages",
     "settings": "settings",
     "space-children": "children",
     "speech-capabilities": "capabilities",
@@ -93,9 +95,7 @@
     "device.list": "devices",
     "process.list": "processes",
     "process.workspaceList": "processes",
-    "session.changes": "session-changes",
     "session.list": "session-list",
-    "session.page": "session-pages",
     "workspace.list": "workspace-list"
   },
   "scopes": [
@@ -120,15 +120,15 @@
     "round.trunk.batchGet",
     "round.trunk.get",
     "round.trunk.list",
-    "session-changes",
     "session-list",
-    "session-pages",
+    "session.changes",
     "session.components",
     "session.context",
     "session.drafts",
     "session.get",
     "session.inspect",
     "session.narrative",
+    "session.page",
     "session.previewAnnotations.get",
     "session.rounds",
     "settings",
@@ -139,5 +139,5 @@
     "update",
     "workspace-list"
   ],
-  "webProtocol": 19
+  "webProtocol": 20
 }

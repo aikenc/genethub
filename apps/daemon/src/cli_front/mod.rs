@@ -225,7 +225,12 @@ async fn dispatch(args: Vec<String>) -> i32 {
         return output::fail(error);
     }
     if let Some(command) = command.as_deref() {
-        let arg_start = if command.starts_with("speech.runtime.") {
+        if command == "preview.feedback" && args.get(2).is_none_or(|verb| verb != "show") {
+            return output::fail(output::CliFailure::invalid_args(
+                "genet preview feedback show <id> [--workspace <workspace-id>]",
+            ));
+        }
+        let arg_start = if command.starts_with("speech.runtime.") || command == "preview.feedback" {
             3
         } else {
             2

@@ -1,3 +1,4 @@
+import type { SessionPageResult } from "@genehub/proto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defineSpecialty, parseJson, runGenetAsync } from "../../framework/public.ts";
@@ -39,9 +40,9 @@ defineSpecialty({ ...common,
       writeFileSync(join(dir, "meta.json"), JSON.stringify({ ...model, id, titleLocked: true, title: "unrelated", updatedAtMs: Date.now() - 60_000 }));
     }
     const page = async (workspaceId: string | null) => {
-      const r = await o.client.call({ type: "session.page", payload: { requests: [{ workspaceId, limit: 100, cursor: null }], includeArchived: true } });
-      if (r?.type !== "sessionPages" || r.data[0]?.error) throw Error("scope could not be read");
-      return r.data[0]!;
+      const r = await o.client.readObject<SessionPageResult[]>("session.page", { requests: [{ workspaceId, limit: 100, cursor: null }], includeArchived: true });
+      if (!Array.isArray(r) || r[0]?.error) throw Error("scope could not be read");
+      return r[0]!;
     };
     await page(opened.data.id);
     // Local public mutations keep a sizeable part of the other home hot. This
@@ -98,10 +99,10 @@ defineSpecialty({ ...common,
     // External files enter the unscoped presentation index on its background
     // cadence. Establish the fixture through the public scoped refresh first;
     // this test concerns cursor drift, not racing initial reconciliation.
-    await o.client.call({ type: "session.page", payload: { requests: [{ workspaceId: o.workspaceId, limit: 100, cursor: null, activeOnly: true }], includeArchived: true } });
-    const ready = await o.client.call({ type: "session.page", payload: { requests: [{ workspaceId: null, limit: 100, cursor: null, activeOnly: true }], includeArchived: true } });
-    t.assertions.assert(ready?.type === "sessionPages" && ready.data[0]?.sessions.length === 100 && !!ready.data[0]?.nextCursor,
-      "fixture did not expose multiple activity pages: " + JSON.stringify(ready?.type === "sessionPages" ? { count: ready.data[0]?.sessions.length, error: ready.data[0]?.error } : { type: ready?.type }));
+    await o.client.readObject<SessionPageResult[]>("session.page", { requests: [{ workspaceId: o.workspaceId, limit: 100, cursor: null, activeOnly: true }], includeArchived: true });
+    const ready = await o.client.readObject<SessionPageResult[]>("session.page", { requests: [{ workspaceId: null, limit: 100, cursor: null, activeOnly: true }], includeArchived: true });
+    t.assertions.assert(Array.isArray(ready) && ready[0]?.sessions.length === 100 && !!ready[0]?.nextCursor,
+      "fixture did not expose multiple activity pages: " + JSON.stringify(Array.isArray(ready) ? { count: ready[0]?.sessions.length, error: ready[0]?.error } : { type: typeof ready }));
     const before = log().length;
     const reading = runGenetAsync(o.daemon.genet, ["session", "list", "--active", "--include-archived"], o.daemon.env);
     let completed: Awaited<typeof reading> | undefined;

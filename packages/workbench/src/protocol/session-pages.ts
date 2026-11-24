@@ -1,16 +1,14 @@
-import type { SessionPageRequest, SessionSummary } from "@genehub/proto";
+import type { SessionPageRequest, SessionPageResult, SessionSummary } from "@genehub/proto";
 import type { Client } from "./client";
 
 /** A bounded group of pages from one authenticated source. */
 export async function readSessionPages(client: Client, requests: SessionPageRequest[], includeArchived: boolean) {
-  const reply = await client.call({
-    type: "session.page", payload: { requests, includeArchived },
-  }, { timeoutMs: 30_000 });
-  if (reply?.type !== "sessionPages" || reply.data.length !== requests.length ||
-      reply.data.some((page, index) => page.workspaceId !== requests[index]!.workspaceId)) {
+  const pages = await client.readObject<SessionPageResult[]>("session.page", { requests, includeArchived }, { timeoutMs: 30_000 });
+  if (!Array.isArray(pages) || pages.length !== requests.length ||
+      pages.some((page, index) => page.workspaceId !== requests[index]!.workspaceId)) {
     throw new Error("目标机器没有返回所需的会话页。");
   }
-  return reply.data;
+  return pages;
 }
 
 export async function readSessionPage(client: Client, workspaceId: string | null = null, cursor: string | null = null, limit = 100, includeArchived = false, activeOnly = false, ifNoneMatch?: string) {

@@ -1,3 +1,4 @@
+import type { SessionPageResult } from "@genehub/proto";
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {MachineSummaryDirectory,type WebSocketLike} from "@genehub/workbench/client";
@@ -38,10 +39,10 @@ defineSpecialty({...base,id:"specialty.catalog.cold-scope-error-preserves-cache"
     const healthyRoot=join(t.env.root,"healthy");mkdirSync(healthyRoot);
     const w=await o.client.call({type:"workspace.open",payload:{root:healthyRoot}});if(w?.type!=="workspace")throw Error("healthy workspace missing");
     const healthy=await t.flows.main.createBuiltinSession(o.client,w.data.id),removed=await t.flows.main.createBuiltinSession(o.client,w.data.id);
-    const page=await o.client.call({type:"session.page",payload:{includeArchived:true,requests:[{workspaceId:null,cursor:null,limit:100}]}});
-    if(page?.type!=="sessionPages")throw Error("page missing");
-    const known=Object.fromEntries(page.data[0]!.sessions.filter(s=>[bad,healthy,removed].includes(s.id)).map(s=>[
-      JSON.stringify(["session", s.workspaceId, s.id]), `${page.data[0]!.catalogEtags![s.id]}:0`,
+    const page=await o.client.readObject<SessionPageResult[]>("session.page", {includeArchived:true,requests:[{workspaceId:null,cursor:null,limit:100}]});
+    if(!Array.isArray(page))throw Error("page missing");
+    const known=Object.fromEntries(page[0]!.sessions.filter(s=>[bad,healthy,removed].includes(s.id)).map(s=>[
+      JSON.stringify(["session", s.workspaceId, s.id]), `${page[0]!.catalogEtags![s.id]}:0`,
     ]));
     const badPath=join(o.workspaceRoot,".genethub/sessions",bad,"meta.json"),original=readFileSync(badPath,"utf8");
     await o.client.call({type:"session.delete",payload:{sessionId:removed}});
@@ -50,8 +51,8 @@ defineSpecialty({...base,id:"specialty.catalog.cold-scope-error-preserves-cache"
     const batches:DirectoryBatch[]=[];const sub=o.client.followCatalog({known:()=>known,onUnavailable:()=>{},onBatch:b=>batches.push(b)});stop=sub.stop;await sub.ready;
     t.assertions.assert(batches.some(b=>b.scopeErrors?.some(e=>e.workspaceId===o.workspaceId)),"cold damaged scope was not reported unknown");
     t.assertions.assert(!batches.some(b=>b.removedSessions.some(r=>r.id===bad))&&batches.some(b=>b.removedSessions.some(r=>r.id===removed)),"unknown scope was deleted or genuine deletion hidden");
-    const good=await o.client.call({type:"session.page",payload:{requests:[{workspaceId:w.data.id,cursor:null,limit:10}],includeArchived:true}});
-    t.assertions.assert(good?.type==="sessionPages"&&!good.data[0]?.error&&good.data[0]?.sessions.some(s=>s.id===healthy),"healthy project became unreadable");
+    const good=await o.client.readObject<SessionPageResult[]>("session.page", {requests:[{workspaceId:w.data.id,cursor:null,limit:10}],includeArchived:true});
+    t.assertions.assert(Array.isArray(good)&&!good[0]?.error&&good[0]?.sessions.some(s=>s.id===healthy),"healthy project became unreadable");
     writeFileSync(badPath,original);
     await t.tools.waitUntil(()=>batches.some(b=>b.scopeErrors!==null&&b.scopeErrors.length===0),15000);
     t.note("cold scope remained unknown; genuine removal and independent healthy history stayed correct; repaired scope recovered");

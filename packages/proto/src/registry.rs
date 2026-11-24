@@ -42,9 +42,7 @@ const VIEWS: &[ViewRegistration] = &[
         "process.list",
         "process.workspaceList"
     ),
-    view!("session-pages", Read, "session.page"),
     view!("session-list", Read, "session.list"),
-    view!("session-changes", Read, "session.changes"),
     view!("session.get", History),
     view!("session.drafts", History),
     view!("session.previewAnnotations.get", History),
@@ -71,6 +69,8 @@ macro_rules! native_sync_views {
             "update" => ((), update, "download", false, updates.projection);
             "hub-machines" => ((), hub_machines, "machines", false);
             "providers" => ((), providers, "providers", false);
+            "session.page" => (SessionPagesQuery, session_pages, "pages", false);
+            "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);
             "agentSpace.receipt" => (AgentSpaceReceiptQuery, agent_space_receipt, "receipt", false);
             "speech.runtime.probe" => ((), speech_runtime_probe, "status", false);

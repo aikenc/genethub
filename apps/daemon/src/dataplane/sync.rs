@@ -172,31 +172,18 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         ViewMode::FileTree | ViewMode::Git => {
             handle_workspace_view(stream, services, request, view.mode).await
         }
-        ViewMode::History if request.known_items.is_none() => {
-            handle_read_view(stream, services, request).await
-        }
-        ViewMode::NativeRead | ViewMode::NativeWatch
-            if request.known_items.is_none()
-                && (!request.watch && view.mode == ViewMode::NativeRead
-                    || base_view && view.mode == ViewMode::NativeWatch) =>
-        {
-            let caller = services.principal();
+        ViewMode::NativeWatch if base_view => {
             let state = &services.state;
+            let caller = services.principal();
             let scope = request.scope.clone();
-            if let Some(source) = crate::router::views::registered_projection(state, &scope) {
-                return handle_projection(stream, services, source, request, || async {
-                    crate::router::views::snapshot(state, &caller, &scope, None)
-                        .await
-                        .map_err(|error| anyhow::anyhow!(error.message))
-                })
-                .await;
-            }
-            match crate::router::views::snapshot(state, &caller, &scope, request.query.clone())
-                .await
-            {
-                Ok(objects) => finish_snapshot(stream, services, &request, objects).await,
-                Err(error) => super::endpoint::send_protocol_error(stream, error).await,
-            }
+            let source = crate::router::views::registered_projection(state, &scope)
+                .expect("a registered watch supplies its projection");
+            handle_projection(stream, services, source, request, || async {
+                crate::router::views::snapshot(state, &caller, &scope, None)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.message))
+            })
+            .await
         }
         ViewMode::Directory if request.known.is_none() && request.query.is_none() => {
             handle_directory(stream, services, request).await
@@ -209,12 +196,13 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         {
             handle_machine_view(stream, services, request, source).await
         }
-        _ if !view.reads.is_empty()
-            && !request.watch
-            && request.known.is_none()
-            && request.known_items.is_none() =>
+        mode if request.known_items.is_none()
+            && (mode == ViewMode::History
+                || !request.watch
+                    && (mode == ViewMode::NativeRead
+                        || !view.reads.is_empty() && request.known.is_none())) =>
         {
-            handle_read_view(stream, services, request).await
+            handle_read_view(stream, services, request, mode).await
         }
         _ => {
             send_error(
@@ -299,33 +287,40 @@ async fn handle_read_view(
     stream: &mut ServerStream,
     services: &PeerServices,
     mut request: SyncRead,
+    mode: genehub_proto::registry::ViewMode,
 ) -> Result<()> {
-    let history = genehub_proto::session_views::is_session_view(&request.scope);
-    let query =
-        match genehub_proto::session_views::read_request(&request.scope, request.query.take()) {
-            Ok(query) => query,
-            Err(_) => {
-                return send_error(stream, 400, ErrorCode::BadRequest, "invalid view query").await
-            }
-        };
+    use genehub_proto::{registry::ViewMode, session_views};
     let state = &services.state;
     let caller = services.principal();
-    if request.watch {
-        return follow_session_view(stream, services, &caller, request, query).await;
-    }
-    let handled = crate::router::handle(state, services.access.transport, &caller, query).await;
-    let reply = match handled {
-        Ok(reply) => reply,
-        Err(error) if history => return super::endpoint::send_protocol_error(stream, error).await,
-        Err(error) => return send_error(stream, 400, error.code, error.message).await,
+    let query = request.query.take();
+    let result = if mode == ViewMode::NativeRead {
+        crate::router::views::snapshot(state, &caller, &request.scope, query).await
+    } else {
+        let Ok(query) = session_views::read_request(&request.scope, query) else {
+            return send_error(stream, 400, ErrorCode::BadRequest, "invalid view query").await;
+        };
+        if request.watch {
+            return follow_session_view(stream, services, &caller, request, query).await;
+        }
+        match crate::router::handle(state, services.access.transport, &caller, query).await {
+            Ok(reply) => Ok(session_views::project_reply(reply)?),
+            Err(error) if mode == ViewMode::History => Err(error),
+            Err(error) => return send_error(stream, 400, error.code, error.message).await,
+        }
     };
-    finish_snapshot(
-        stream,
-        services,
-        &request,
-        genehub_proto::session_views::project_reply(reply)?,
-    )
-    .await
+    read_snapshot(stream, services, &request, result).await
+}
+
+async fn read_snapshot(
+    stream: &mut ServerStream,
+    services: &PeerServices,
+    request: &SyncRead,
+    result: Result<Objects, genehub_proto::ProtocolError>,
+) -> Result<()> {
+    match result {
+        Ok(objects) => finish_snapshot(stream, services, request, objects).await,
+        Err(error) => super::endpoint::send_protocol_error(stream, error).await,
+    }
 }
 
 async fn finish_snapshot(
@@ -468,14 +463,11 @@ async fn handle_workspace_view(
         .await;
     }
 
-    let objects = match view.snapshot(state).await {
-        Ok(objects) => objects,
-        Err(error) => {
-            let error = crate::router::protocol_failure(error);
-            return send_error(stream, 400, error.code, error.message).await;
-        }
-    };
-    finish_snapshot(stream, services, &request, objects).await
+    let result = view
+        .snapshot(state)
+        .await
+        .map_err(crate::router::protocol_failure);
+    read_snapshot(stream, services, &request, result).await
 }
 
 async fn handle_projection<Read, Reading>(

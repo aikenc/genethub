@@ -1,3 +1,4 @@
+import type { SessionPageResult } from "@genehub/proto";
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -55,8 +56,8 @@ defineSpecialty({
       teams.push({ root, name, session });
     }
     const currentContains = async (ids: string[]) => {
-      const r = await o.client.call({type: "session.page", payload: {requests: [{workspaceId: null, cursor: null, limit: 100, activeOnly: true}], includeArchived: true}});
-      return r?.type === "sessionPages" && ids.every(id => r.data[0]?.sessions.some(s => s.id === id));
+      const r = await o.client.readObject<SessionPageResult[]>("session.page", {requests: [{workspaceId: null, cursor: null, limit: 100, activeOnly: true}], includeArchived: true});
+      return Array.isArray(r) && ids.every(id => r[0]?.sessions.some(s => s.id === id));
     };
     await t.tools.waitUntil(() => currentContains(teams.map(team => team.session)), 10000);
     // A transparent process-boundary recorder forwards every call to the real CLI.

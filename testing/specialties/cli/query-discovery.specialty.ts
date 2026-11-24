@@ -1,3 +1,4 @@
+import type { SessionPageResult } from "@genehub/proto";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -98,9 +99,9 @@ defineSpecialty({
     }).join("\n");
     t.assertions.assert(toolInputs.includes("session") && (toolInputs.includes("GENEHUB_CLI") || toolInputs.includes("genet")), "audit did not exercise the public CLI discovery path; inputs=" + toolInputs.slice(-2500));
     const after = await snapshot(target);
-    const inventory = await opened.client.call({ type: "session.page", payload: { requests: [{ workspaceId: opened.workspaceId, cursor: null, limit: 100 }], includeArchived: true } });
+    const inventory = await opened.client.readObject<SessionPageResult[]>("session.page", { requests: [{ workspaceId: opened.workspaceId, cursor: null, limit: 100 }], includeArchived: true });
     t.assertions.assert(JSON.stringify(after.items) === JSON.stringify(original.items) && after.summary.updatedAtMs === original.summary.updatedAtMs, "audit changed or resumed the original conversation");
-    t.assertions.assert(inventory?.type === "sessionPages" && inventory.data[0]?.nextCursor == null && inventory.data[0]?.sessions.length === 56, "read-only audit created duplicate work or lost sessions");
+    t.assertions.assert(Array.isArray(inventory) && inventory[0]?.nextCursor == null && inventory[0]?.sessions.length === 56, "read-only audit created duplicate work or lost sessions");
     t.note(`model=${model!.id}; beyondFirstPage=true; currentStateAndHistoricalResult=true; originalUnchanged=true; sessions=56`);
   } finally { opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
 });
