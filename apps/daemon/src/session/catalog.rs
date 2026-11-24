@@ -32,15 +32,19 @@ fn key(m: &SessionMeta) -> CatalogSessionRef {
         id: m.id.clone(),
     }
 }
-pub(super) fn summary_etag(summary: &SessionSummary) -> Result<String> {
-    let mut stable = summary.clone();
-    stable.last_activity_at_ms = None;
-    stable.lineage = None;
-    if let Some(preview) = &mut stable.message_preview {
+pub(super) fn lean_summary(summary: &mut SessionSummary) {
+    summary.lineage = None;
+    if let Some(preview) = &mut summary.message_preview {
         if preview.text.chars().count() > 200 {
             preview.text = preview.text.chars().take(200).collect::<String>() + "…";
         }
     }
+}
+
+pub(super) fn summary_etag(summary: &SessionSummary) -> Result<String> {
+    let mut stable = summary.clone();
+    stable.last_activity_at_ms = None;
+    lean_summary(&mut stable);
     digest(&stable)
 }
 fn digest(value: &impl serde::Serialize) -> Result<String> {
@@ -72,12 +76,7 @@ impl SessionManager {
 
     async fn catalog_row(&self, meta: &Arc<SessionMeta>) -> Result<CatalogSessionRow> {
         let mut summary = self.project_meta(meta).await;
-        summary.lineage = None;
-        if let Some(preview) = &mut summary.message_preview {
-            if preview.text.chars().count() > 200 {
-                preview.text = preview.text.chars().take(200).collect::<String>() + "…";
-            }
-        }
+        lean_summary(&mut summary);
         let active = is_active(&summary);
         // Token traffic updates the open transcript, not directory revisions.
         Ok(CatalogSessionRow {

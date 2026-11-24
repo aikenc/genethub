@@ -46,6 +46,7 @@ const clientSources = new WeakMap<Client, {
   read(): MachineSummary | undefined;
   removed(ids: readonly string[]): void;
   session(summary: SessionSummary): void;
+  history(workspaceId: string, complete: boolean, signal: AbortSignal): Promise<void>;
 }>();
 /** Apply acknowledged mutations to the same directory owner, without a refresh. */
 export function acceptWorkspaceRemoval(client: Client, ids: readonly string[]): void {clientSources.get(client)?.removed(ids);}
@@ -70,6 +71,15 @@ export function readCatalogSource(client: Client): Promise<MachineSummary> {
     });
   });
 }
+/** Load history into the directory already used by the source's Workbench. */
+export async function readWorkspaceHistory(client: Client, workspaceId: string, complete: boolean, signal: AbortSignal) {
+  await readCatalogSource(client);
+  signal.throwIfAborted();
+  const source = clientSources.get(client);
+  if (!source) throw new Error("目录连接尚未恢复。");
+  await source.history(workspaceId, complete, signal);
+}
+
 function sameMachine(a: Target, b: Target): boolean {
   if (a.fingerprint && b.fingerprint && a.fingerprint !== b.fingerprint) return false;
   if (a.deviceHandle && b.deviceHandle) return a.deviceHandle === b.deviceHandle;
@@ -390,6 +400,20 @@ export class MachineSummaryDirectory {
     }
     return page;
   }
+  private async history(target: Target, client: Client, workspaceId: string, complete: boolean, signal: AbortSignal) {
+    const wanted = () => !signal.aborted && this.watches.get(target.id)?.client === client;
+    const visited = new Set<string>();
+    let cursor: string | null = null;
+    do {
+      const page = await this.currentPage(target, client, workspaceId, cursor, complete ? 100 : 10, wanted);
+      this.emit();
+      cursor = page.nextCursor;
+      if (!complete || !cursor) return;
+      if (visited.has(cursor)) throw new Error("会话分页游标未前进。");
+      visited.add(cursor);
+    } while (wanted());
+  }
+
   /** Continue a source's history without redialing or re-reading earlier pages. */
   async loadMore(target: Target, signal?: AbortSignal): Promise<void> {
     const row = this.rows.find(row => row.target.id === target.id);
@@ -410,6 +434,7 @@ export class MachineSummaryDirectory {
         read: () => this.rows.find(row => sameMachine(row.target,target)),
         removed: ids => this.acceptWorkspaceRemoval(target,ids),
         session: summary => this.acceptSessionSummary(target,summary),
+        history: (id, complete, signal) => this.history(target, client, id, complete, signal),
       });
       target.deviceHandle ??= client.identity?.machineId;
       target.fingerprint ??= client.identity?.fingerprint;

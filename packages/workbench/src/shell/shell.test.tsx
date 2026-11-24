@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Endpoint, Host, WindowControls } from "../host";
 import { useWorkbench } from "../session/store";
 import { useTheme } from "../theme/store";
-import { Sidebar } from "./Sidebar";
+import { RecentSessions } from "./ConversationRows";
 import { TitleBar } from "./TitleBar";
 
 /**
@@ -93,7 +93,20 @@ afterEach(() => {
   cleanup();
 });
 
-function sidebar() { render(<Sidebar host={host()} open onNavigate={() => {}} />); }
+function sidebar() {
+  function Rows() {
+    const { sessions, workspaces, activeSessionId, selectSession, renameSession, deleteSession } = useWorkbench();
+    return <RecentSessions
+      sessions={sessions.map(row => ({ ...row, unread: false }))}
+      workspaces={workspaces}
+      activeSessionId={activeSessionId}
+      onPickSession={id => void selectSession(id)}
+      onRename={(id, title) => void renameSession(id, title)}
+      onDelete={id => void deleteSession(id)}
+    />;
+  }
+  render(<Rows />);
+}
 
 describe("what can be done to one conversation", () => {
   const openMenu = async (name: string) =>

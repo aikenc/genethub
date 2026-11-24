@@ -1,6 +1,5 @@
-import { buildAgentSpaceTree } from "../workspace/agent-space-tree";
 import type { ProviderOperationReceipt } from "@genehub/proto";
-import { savedInputReceipts, saveInputReceipt, rememberDraftIdentity, draftIdentities, forgetDraftIdentity, saveLocalValue, localValue, initializeReplyReads, hasUnreadReply } from "./localConversation";
+import { savedInputReceipts, saveInputReceipt, rememberDraftIdentity, draftIdentities, forgetDraftIdentity, saveLocalValue, localValue, hasUnreadReply } from "./localConversation";
 import type {
   AgentSpaceOperation,
   AgentInfo,
@@ -263,10 +262,6 @@ interface WorkbenchState {
   activitySessions: SessionSummary[];
   activityComplete: boolean;
   sessionsLoaded: boolean;
-  sessionsComplete: boolean;
-  sessionGlobalView: boolean;
-  sessionExpandedSpaces: string[];
-  sessionPages: Record<string, { cursor: string | null; loaded: boolean; more: boolean; limit: number; ids: string[]; loading?: boolean; error?: string }>;
 
   sessionsError: boolean;
   sessionsCheckedAtMs: number;
@@ -383,11 +378,7 @@ interface WorkbenchState {
   refreshWorkspaces(): Promise<void>;
   /** Refreshes daemon-owned session status for the sidebar. */
   refreshSessions(): Promise<void>;
-  setSessionGlobalView(complete: boolean, owner?: string): void;
-  expandSessionSpace(workspaceId: string, expanded: boolean): void;
-  loadMoreSessions(workspaceId: string): Promise<void>;
   /** One more page for every project root that still has an older cursor. */
-  loadMoreSessionList(): Promise<void>;
 
   openWorkspace(root: string): Promise<void>;
   selectWorkspace(workspaceId: string): Promise<void>;
@@ -639,7 +630,6 @@ let connectionLossNotice: string | null = null;
 
 // Only a successful list read on the same client resolves a list timeout.
 // Keep unrelated operation errors visible, including errors with similar text.
-let sessionListTimeoutNotice: { client: Client; message: string } | null = null;
 
 /**
  * The message of an error that is a dropped connection speaking, or null for
@@ -659,7 +649,6 @@ function connectionLossMessage(error: unknown): string | null {
  * speaking, so the banner can be withdrawn when the connection returns.
  */
 function reportError(set: Setter, error: unknown): void {
-  sessionListTimeoutNotice = null;
   const message = error instanceof Error ? error.message : String(error);
   if (connectionLossMessage(error)) connectionLossNotice = message;
   set({ notice: message });
@@ -745,7 +734,7 @@ return create<WorkbenchState>((set, get) => ({
   activeWorkspaceId: null,
   sessions: [],
   sessionsLoaded: false,
-  activitySessions: [], activityComplete: false, sessionsComplete: false, sessionGlobalView: false, sessionExpandedSpaces: [], sessionPages: {},
+  activitySessions: [], activityComplete: false,
   sessionsError: false,
   sessionsCheckedAtMs: 0,
   sessionsFailedAtMs: 0,
@@ -792,12 +781,10 @@ return create<WorkbenchState>((set, get) => ({
   },
   async attach(client) {
     if (get().client) get().detach(get().client!);
-    invalidateSessionSummaries(client);
     selectedSessionLoad = null;
     reconnectNotice = null;
     connectionLossNotice = null;
-    sessionListTimeoutNotice = null;
-    // Subscriptions belong to the client that made them. This one has never
+      // Subscriptions belong to the client that made them. This one has never
     // subscribed to anything, and saying otherwise is how a session opened
     // before a machine switch ends up with no live stream at all.
     set({ client, connection: client.connectionState, notice: null,
@@ -807,22 +794,13 @@ return create<WorkbenchState>((set, get) => ({
       settings: null, hub: null, devices: [], remote: null, backgroundProcesses: [],
       sessionDrafts: [], previewReview: null, completionNotice: null, subscribedSessionIds: [], subscriptionOwner: null,
       sessions: [], sessionsLoaded: false, sessionsError: false,
-      activitySessions: [], activityComplete: false, sessionsComplete: false, sessionGlobalView: false, sessionExpandedSpaces: [], sessionPages: {},
+      activitySessions: [], activityComplete: false,
       sessionsCheckedAtMs: 0, sessionsFailedAtMs: 0, sessionObservations: {},
       agentRequests: [], hiddenAgentRequests: [], repairingAgentIds: [], agentConfig: null });
     attachedListeners.push(observeCatalogSource(client, row => adoptCatalog(client, row, get, set)));
     let wasReady = false;
-    let logicalOwner = client.logicalConnectionId;
     attachedListeners.push(client.onStateChange((connection) => {
       if (get().client !== client) return;
-      // A physical resume retains in-flight RPCs. Invalidating their shared
-      // load here creates a second full catalog request beside the first.
-      if (connection === "ready" && client.logicalConnectionId) {
-        if (logicalOwner && logicalOwner !== client.logicalConnectionId) {
-          invalidateSessionSummaries(client);
-        }
-        logicalOwner = client.logicalConnectionId;
-      }
       set({ connection });
       // A connection that was refused knows why — wrong credential, revoked
       // device, protocol mismatch — and none of those are fixed by waiting. Say
@@ -910,55 +888,8 @@ return create<WorkbenchState>((set, get) => ({
     }
   },
 
-  setSessionGlobalView(complete, owner = "conversation-list") {
-    const client = get().client;
-    if (!client) return;
-    const users = sessionGlobalUsers.get(client) ?? new Set<string>();
-    complete ? users.add(owner) : users.delete(owner);
-    sessionGlobalUsers.set(client, users);
-    complete = users.size > 0;
-    if (get().sessionGlobalView === complete) return;
-    invalidateSessionSummaries(client);
-    set({ sessionGlobalView: complete, sessionsComplete: false });
-    void get().refreshSessions();
-  },
-  expandSessionSpace(workspaceId, expanded) {
-    set(state => ({ sessionExpandedSpaces: expanded
-      ? [...new Set([...state.sessionExpandedSpaces, workspaceId])]
-      : state.sessionExpandedSpaces.filter(id => id !== workspaceId) }));
-    const client = get().client;
-    if (expanded && client) void readSessionPages(client, set, false, workspaceId, true).catch(unattended(client, get, set));
-  },
-  async loadMoreSessions(workspaceId) {
-    const client = get().client;
-    if (!client) return;
-    await readSessionPages(client, set, false, workspaceId).catch(unattended(client, get, set));
-  },
-
-  async loadMoreSessionList() {
-    const client = get().client;
-    if (!client) return;
-    const roots = buildAgentSpaceTree(get().workspaces).roots.map(node => node.workspace.id);
-    for (const id of roots) {
-      if (get().client !== client) return;
-      if (!get().sessionPages[id]?.cursor) continue;
-      await readSessionPages(client, set, false, id).catch(unattended(client, get, set));
-    }
-  },
-
   async refreshSessions() {
-    const client = get().client;
-    if (!client) return;
-    const work = get().sessionGlobalView
-      ? readSessionPages(client, set, true)
-      : readCatalogSource(client).then(row => adoptCatalog(client, row, get, set));
-    await work.catch((error: unknown) => {
-      if (get().client !== client) return;
-      reportError(set, error);
-      if (error instanceof ClientRequestTimeoutError) {
-        sessionListTimeoutNotice = { client, message: error.message };
-      }
-    });
+    await get().refreshWorkspaces();
   },
 
   async refreshWorkspaces() {
@@ -2839,7 +2770,7 @@ function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchS
     if (detail && !sessions.some(s => s.id === detail.id)) sessions.push(detail);
     return {sessions,workspaces:row.workspaces,
       activitySessions:reconcileObservedActivity(row.activeSessions ?? [],observed,sessions),activityComplete:Boolean(row.activityComplete),
-      sessionsLoaded:Boolean(row.cached) || !row.refreshing,sessionsComplete:!row.nextCursor,sessionsError:failed,
+      sessionsLoaded:Boolean(row.cached) || !row.refreshing,sessionsError:failed,
       ...(failed ? {sessionsFailedAtMs:Date.parse(row.observedAt) || Date.now()} : {}),
       sessionsCheckedAtMs:row.updatedAt ? Date.parse(row.updatedAt) : state.sessionsCheckedAtMs};
   });
@@ -3324,118 +3255,6 @@ function rememberMachineRuntime(
     change,
   );
   return state.setAgentPreferences(preferences).then(() => undefined);
-}
-
-/**
- * Every session on the machine, not just the open project's.
- *
- * `workspaceId: null` means "all of them" to the daemon
- * (`SessionManager::list`), and one call is what lets the sidebar draw the
- * whole tree — which projects exist, and what is going on inside each. Asking
- * per workspace would mean one round trip per row, and a tree that fills in
- * raggedly as the answers arrive.
- */
-const sessionSummaryEpochs = new WeakMap<Client, number>();
-const sessionEpoch = (client: Client) => sessionSummaryEpochs.get(client) ?? 0;
-function invalidateSessionSummaries(client: Client): void {
-  sessionSummaryEpochs.set(client, sessionEpoch(client) + 1);
-}
-// Every page reader shares this queue, including user expansion and history.
-// Results share the original ID store; absence from a page never means deletion.
-const sessionGlobalUsers = new WeakMap<Client, Set<string>>();
-const sessionPageQueues = new WeakMap<Client, Promise<unknown>>();
-const sessionPageRefreshes = new WeakMap<Client, { epoch: number; promise: Promise<SessionSummary[]> }>();
-function readSessionPages(client: Client, set: Setter, complete: boolean, moreSpace?: string, firstPage = false): Promise<SessionSummary[]> {
-  const epoch = sessionEpoch(client);
-  const active = sessionPageRefreshes.get(client);
-  if (!moreSpace && active?.epoch === epoch) return active.promise;
-  const run = async () => {
-    const valid = () => sourceState(client).client === client && sessionEpoch(client) === epoch;
-    if (!valid()) return [];
-    const before = new Map(sourceState(client).sessions.map(row => [row.id, row]));
-    const seen = new Set<string>();
-    const adopt = (rows: SessionSummary[]) => {
-      if (!valid()) return;
-      initializeReplyReads(client.identity?.machineId ?? "", rows);
-      rows.forEach(row => seen.add(row.id));
-      const timeout = sessionListTimeoutNotice;
-      const resolved = timeout?.client === client;
-      if (resolved) sessionListTimeoutNotice = null;
-      set(state => {
-        const current = new Map(state.sessions.map(row => [row.id, row]));
-        for (const row of rows) {
-          const previous = before.get(row.id), live = current.get(row.id);
-          if (previous && !live) continue; // locally deleted during this read
-          const old = new Map(Object.entries(previous ?? {}));
-          const changed = live && live !== previous ? Object.fromEntries(Object.entries(live).filter(([key, value]) => old.get(key) !== value)) : {};
-          current.set(row.id, { ...row, ...changed });
-        }
-        return { sessions: [...current.values()], sessionsLoaded: true, sessionsError: false,
-          ...(resolved && state.notice === timeout.message ? { notice: null } : {}),
-          sessionObservations: { ...state.sessionObservations, ...Object.fromEntries(rows.map(row => [row.id, Date.now()])) } };
-      });
-    };
-    const fetch = async (requests: Array<{ workspaceId: string | null; limit: number; cursor: string | null }>, archived: boolean) => {
-      const reply = await client.call({ type: "session.page", payload: { requests, includeArchived: archived } });
-      if (!valid()) return [];
-      if (reply?.type !== "sessionPages") throw new Error("会话分页暂不可用");
-      return reply.data;
-    };
-    try {
-      if (complete) {
-        let cursor: string | null = null;
-        do {
-          if (!valid()) return [];
-          const pages = await fetch([{ workspaceId: null, limit: 100, cursor }], true);
-          if (!valid()) return [];
-          const page = pages[0];
-          if (!page || page.error) throw new Error(page?.error ?? "会话摘要暂不可用");
-          adopt(page.sessions); cursor = page.nextCursor;
-        } while (cursor);
-        if (valid()) set(state => ({ sessions: state.sessions.filter(row => seen.has(row.id) || !before.has(row.id)), sessionsComplete: true,
-          sessionsLoaded: true, sessionsError: false, sessionsCheckedAtMs: Date.now() }));
-      } else {
-        const state = sourceState(client);
-        const scopes = moreSpace ? [moreSpace] : [...new Set([
-          ...buildAgentSpaceTree(state.workspaces).roots.map(node => node.workspace.id), ...state.sessionExpandedSpaces,
-        ])].filter(id => state.workspaces.some(workspace => workspace.id === id));
-        for (let i = 0; i < scopes.length && valid(); i += 10) {
-          const ids = scopes.slice(i, i + 10);
-          const requests = ids.map(id => ({ workspaceId: id, limit: 10, cursor: moreSpace && !firstPage ? sourceState(client).sessionPages[id]?.cursor ?? null : null }));
-          if (moreSpace && !firstPage && sourceState(client).sessionPages[moreSpace]?.loaded && !requests[0]?.cursor) break;
-          set(state => ({ sessionPages: { ...state.sessionPages, ...Object.fromEntries(ids.map(id => [id, { ...(state.sessionPages[id] ?? { loaded: false, cursor: null, more: false, limit: 10, ids: [] }), loading: true }])) } }));
-          const pages = await fetch(requests, false);
-          for (const page of pages) {
-            if (!valid() || !page.workspaceId) continue;
-            const id = page.workspaceId;
-            if (!page.error) adopt(page.sessions);
-            set(state => ({ sessionPages: { ...state.sessionPages, [id]: page.error
-              ? { ...(state.sessionPages[id] ?? { loaded: false, cursor: null, more: false, limit: 10, ids: [] }), loading: false, error: page.error }
-              : { loaded: true, ids: [...new Set(moreSpace && !firstPage
-                  ? [...(state.sessionPages[id]?.ids ?? []), ...page.sessions.map(row => row.id)]
-                  : [...page.sessions.map(row => row.id), ...(state.sessionPages[id]?.more ? (state.sessionPages[id]?.ids ?? []).slice(10) : [])])],
-                  limit: moreSpace && !firstPage ? (state.sessionPages[id]?.limit ?? 10) + page.sessions.length : state.sessionPages[id]?.limit ?? 10,
-                  more: Boolean((moreSpace && !firstPage) || state.sessionPages[id]?.more),
-                  cursor: (!moreSpace || firstPage) && state.sessionPages[id]?.more ? state.sessionPages[id]!.cursor : page.nextCursor } } }));
-          }
-        }
-        if (valid()) set({ sessionsLoaded: true, sessionsError: false });
-      }
-      return sourceState(client).sessions;
-    } catch (error) {
-      if (valid()) set({ sessionsError: true, sessionsComplete: false, sessionsFailedAtMs: Date.now() });
-      throw error;
-    } finally {
-      if (sourceState(client).client === client) set(state => ({ sessionPages: Object.fromEntries(Object.entries(state.sessionPages).map(([id, page]) => [id, { ...page, loading: false }])) }));
-    }
-  };
-  const promise = (sessionPageQueues.get(client) ?? Promise.resolve()).catch(() => undefined).then(run);
-  sessionPageQueues.set(client, promise);
-  if (!moreSpace) {
-    sessionPageRefreshes.set(client, { epoch, promise });
-    void promise.finally(() => { if (sessionPageRefreshes.get(client)?.promise === promise) sessionPageRefreshes.delete(client); }).catch(() => undefined);
-  }
-  return promise;
 }
 
 /** The most recently touched of a set, or null. */

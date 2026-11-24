@@ -2084,11 +2084,7 @@ impl Store {
         self.catalog_wake.notify_one();
     }
 
-    async fn catalog_metadata(
-        &self,
-        workspace: Option<&str>,
-        strict: bool,
-    ) -> Result<Vec<SessionMeta>> {
+    async fn check_catalog_scope(&self, workspace: Option<&str>) -> Result<()> {
         if let Some(id) = workspace {
             self.homes.root(id)?;
         }
@@ -2096,6 +2092,15 @@ impl Store {
         if let Some(id) = workspace {
             self.validate_scope(id).await?;
         }
+        Ok(())
+    }
+
+    async fn catalog_metadata(
+        &self,
+        workspace: Option<&str>,
+        strict: bool,
+    ) -> Result<Vec<SessionMeta>> {
+        self.check_catalog_scope(workspace).await?;
         self.page_catalog
             .lock()
             .map_err(|_| anyhow!("page catalog poisoned"))?
@@ -2109,13 +2114,7 @@ impl Store {
         before: Option<(i64, String, String)>,
         limit: usize,
     ) -> Result<Vec<SessionMeta>> {
-        if let Some(id) = workspace {
-            self.homes.root(id)?;
-        }
-        self.ensure_catalog().await?;
-        if let Some(id) = workspace {
-            self.validate_scope(id).await?;
-        }
+        self.check_catalog_scope(workspace).await?;
         let cache = self
             .page_catalog
             .lock()
@@ -2143,13 +2142,7 @@ impl Store {
         live_ids: &[String],
         strict: bool,
     ) -> Result<Vec<SessionMeta>> {
-        if let Some(id) = workspace {
-            self.homes.root(id)?;
-        }
-        self.ensure_catalog().await?;
-        if let Some(id) = workspace {
-            self.validate_scope(id).await?;
-        }
+        self.check_catalog_scope(workspace).await?;
         // The existing projection cache observes each home once. No history
         // row is projected just to discover which sessions have obligations.
         let coordination: Vec<_> = self

@@ -1998,12 +1998,7 @@ impl SessionManager {
             title_repair_ms += repair_started.elapsed().as_millis() as u64;
             let mut summary = self.project_meta(&meta).await;
             if lean {
-                summary.lineage = None;
-                if let Some(preview) = &mut summary.message_preview {
-                    if preview.text.chars().count() > 200 {
-                        preview.text = preview.text.chars().take(200).collect::<String>() + "…";
-                    }
-                }
+                catalog::lean_summary(&mut summary);
             }
             out.push(summary);
         }
@@ -2103,12 +2098,7 @@ impl SessionManager {
             }
             let mut summary = self.project_meta(&meta).await;
             if lean {
-                summary.lineage = None;
-                if let Some(preview) = &mut summary.message_preview {
-                    if preview.text.chars().count() > 200 {
-                        preview.text = preview.text.chars().take(200).collect::<String>() + "…";
-                    }
-                }
+                catalog::lean_summary(&mut summary);
             }
             sessions.push(summary);
         }
@@ -2205,29 +2195,17 @@ impl SessionManager {
             },
         )
         .await?;
-        metadata.retain(|meta| {
-            (include_archived || !meta.archived)
-                && (request.active_only.unwrap_or(false)
-                    || cursor.as_ref().is_none_or(|cursor| {
-                        (
-                            meta.updated_at_ms,
-                            meta.id.as_str(),
-                            meta.workspace_id.as_str(),
-                        ) < (cursor.at, cursor.id.as_str(), cursor.owner.as_str())
-                    }))
-        });
-        metadata.sort_by(|a, b| {
-            (b.updated_at_ms, &b.id, &b.workspace_id).cmp(&(
-                a.updated_at_ms,
-                &a.id,
-                &a.workspace_id,
-            ))
-        });
-        // Reuse PageCatalog. Activity is evaluated before truncation, so an old
-        // pending interaction or collaboration cannot disappear behind history.
         let mut active_summaries = Vec::new();
         let mut activity_revision = None;
         if request.active_only.unwrap_or(false) {
+            metadata.retain(|meta| include_archived || !meta.archived);
+            metadata.sort_by(|a, b| {
+                (b.updated_at_ms, &b.id, &b.workspace_id).cmp(&(
+                    a.updated_at_ms,
+                    &a.id,
+                    &a.workspace_id,
+                ))
+            });
             let mut selected = Vec::new();
             let mut budget = crate::blocking::WorkBudget::new();
             for meta in metadata {
