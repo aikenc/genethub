@@ -28,7 +28,7 @@ const simplicityItems = {
     "lines.daemon-sync", "lines.daemon-state", "lines.workbench-state", "workbench.stateTimers"],
   "S-single-definition": ["protocol.replyVariants", "registry.handwrittenTables",
     "registry.scopeDispatchArms", "workbench.scopeWrappers", "workbench.requestLiterals",
-    "protocol.entryPoints"],
+    "protocol.entryPoints", "arch.forbiddenSymbols", "arch.forbiddenFiles", "arch.clientDataMethods"],
   "S-generic-cli": ["cli.requestConstructions", "cli.replyMatches", "protocol.requestNames", "protocol.callNames",
     "daemon.cursorCodecs"],
 };

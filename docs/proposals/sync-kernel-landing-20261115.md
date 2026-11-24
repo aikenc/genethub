@@ -1,9 +1,9 @@
 # 同步内核落地与迭代打磨方案
 
-状态：dev-3 实施中。初稿日期 2026-11-15，修订 2026-11-20，2026-11-24 增补收尾目标（第 9.4–9.6 节），同日按删除清单修订简化目标；2026-11-25 撤回该修订，按提案深度重定目标与门禁（第 9.4–9.6 节）。
+状态：dev-3 实施中。初稿日期 2026-11-15，修订 2026-11-20，2026-11-24 增补收尾目标（第 9.4–9.6 节），同日按删除清单修订简化目标；2026-11-25 撤回该修订，按提案深度重定目标与门禁（第 9.4–9.6 节），同日按 v9 §3.1 状态模型增补第 9.7 节并提高目标。
 
 > **2026-11-24 收尾口径。** 本案以简化为首要目标，按[简化预算](sync-simplicity-budget.json)和整案门禁收尾：
-> 手写生产代码相对主干 `1fc916f7` 净减至少 **12,000 行**（2026-11-25 恢复，见第 9.5 节）；所有动作在注册表定义、`Request`/`Reply` 手写枚举清零（第 9.4 节）；对象只在 Rust 定义一次（第 9.4 节）；CLI 改为协议的通用客户端（[CLI 提案](cli-generic-client-20261124.md)）。
+> 手写生产代码相对主干 `1fc916f7` 净减至少 **15,000 行**（第 9.5、9.7 节）；状态归框架，会话目录与时间线不保留专用路径（v9 §3.1、本文第 9.7 节）；所有动作在注册表定义、`Request`/`Reply` 手写枚举清零（第 9.4 节）；对象只在 Rust 定义一次（第 9.4 节）；CLI 改为协议的通用客户端（[CLI 提案](cli-generic-client-20261124.md)）。
 > 开发按[同步框架开发引导](../sync-framework-guide.md)进行；CI 用 `scripts/sync-simplicity-gate.py check` 保证各项指标只降不升，整案门禁的 `S-*` 项在全部达标前不通过。
 
 本轮按 GeneHub 现有连接、存储和 Wasm 运行边界调整范围。P1 验证多个前端、多个目标和同机多个实例。初步实验和限制见[实验记录](sync-kernel-prototypes/README.md)。P2 迁移本机状态投影，P3 验收多来源工作台。团队 CLI 继续向目标发请求。迁移仍由 dev-3 开发、自测并接受独立巡查，按族切换和删除旧路径。
@@ -400,29 +400,52 @@ actions! {
 
 **2026-11-25 恢复 12,000 行目标。** 11-24 按[删除清单](sync-simplicity-inventory.md)把目标降到 5,000 行，本次按 Human 消息 `u_c88e6f008ead48e5969fb5f6164a6676` 要求完整落实第 9.4 节，恢复原目标。清单只核算了“在现有做法上还能删什么”，把分页、游标、变化通知、动作分派都算成了必须保留的业务行为，等于把未完成的第 9.4 节写进了目标。按第 9.4 节做完后的各层规模如下：
 
-| 层 | 主干 | `690a87b0` | 完成目标 | 来源 |
+| 层 | 主干 | `690a87b0` | 完成目标（第 9.7 节后） | 来源 |
 | --- | ---: | ---: | ---: | --- |
 | CLI 前端 | 10,790 | 7,849 | 6,300 | 对话、文件和 RPC 载体并入通用流；游标不再编解码；`schema` 合同保留 |
 | 协议包 | 6,817 | 6,951 | 6,000 | 手写 `Request`/`Reply` 枚举删除，动作参数和结果由注册派生 |
 | daemon 同步入口与分派 | 4,440 | 4,687 | 4,300 | `router.rs` 107 处手写分派由注册派生 |
-| daemon 状态投影 | 28,967 | 28,782 | 24,500 | 各模块的变化广播、列表与分页、游标、快照追赶改由框架提供 |
-| 工作台状态层 | 17,662 | 17,145 | 14,500 | `store.ts` 逐族切片与回复合并、`summary-directory` 改为 `useScope`/`useAction` |
-| **产品手写合计** | **193,475** | **190,746** | **≤ 181,475** | 相对主干净减 ≥ 12,000（6.2%） |
+| daemon 状态投影 | 28,967 | 28,782 | 22,000 | 各模块的变化广播、列表与分页、游标、快照追赶改由框架提供；会话目录栈与事件重放删除（第 9.7 节） |
+| 工作台状态层 | 17,662 | 17,145 | 12,500 | 规范化对象缓存取代 `store.ts` 逐族切片、`summary-directory`、`session-pages`、`sync-views` 与 `client.ts` 适配层（第 9.7 节） |
+| **产品手写合计** | **193,475** | **190,746** | **≤ 178,475** | 相对主干净减 ≥ 15,000（7.8%） |
 
 协议与结构指标：`protocol.requestNames` 0、`protocol.replyVariants` 0、`protocol.callNames` ≤ 59（第 9.2 节：同义名合并后约 59 个）、`protocol.entryPoints` ≤ 102（范围 43 + 动作 59，只降不升）、`workbench.requestLiterals` 0、`daemon.cursorCodecs` 0，以及原有 6 个结构指标继续为 0。
 
-全仓口径（含 scripts，验收脚本除外）同样要求净减 12,000 行。生成代码可以增长，上限 8,000 行。
+全仓口径（含 scripts，验收脚本除外）同样要求净减 15,000 行。生成代码可以增长，上限 8,000 行。
 
 ### 9.6 门禁与引导
 
 | 类型 | 入口 | 作用 |
 | --- | --- | --- |
-| 堵：CI 回退门 | `python3 scripts/sync-simplicity-gate.test.py` 与 `python3 scripts/sync-simplicity-gate.py check --verify-adopted` | 20 项指标任何一项高于当前上限即失败，`schema` 基线与测试数量一并核对。上限只能用 `ratchet` 下调，预算文件不能上调、删项或加例外；目标只能在登记于 `TARGET_REVISIONS` 的修订提交里上调（脚本自带负例测试）。新增的三项（`protocol.entryPoints`、`workbench.requestLiterals`、`daemon.cursorCodecs`）以 `690a87b0` 为起点，`--verify-adopted` 复测 |
+| 堵：CI 回退门 | `python3 scripts/sync-simplicity-gate.test.py` 与 `python3 scripts/sync-simplicity-gate.py check --verify-adopted` | 23 项指标任何一项高于当前上限即失败，`schema` 基线与测试数量一并核对。上限只能用 `ratchet` 下调，预算文件不能上调、删项或加例外；目标只能在登记于 `TARGET_REVISIONS` 的修订提交里上调（脚本自带负例测试）。新增的三项（`protocol.entryPoints`、`workbench.requestLiterals`、`daemon.cursorCodecs`）以 `690a87b0` 为起点，架构清单三项（`arch.*`）以 `f1442464` 为起点，`--verify-adopted` 复测 |
 | 堵：收尾门 | `scripts/sync-kernel-completion.mjs` 的 `S-simplicity`、`S-single-definition`、`S-generic-cli` | 以 `complete` 模式判定，全部指标达到目标才通过；未达标时报告列出差额与引导链接 |
 | 疏：开发引导 | [同步框架开发引导](../sync-framework-guide.md) | 新增视图、动作、CLI 命令各只有一条做法；**第 7 节给出把现有模块整族收进框架的固定步骤和禁止项**；每个门禁指标对应具体修法；评审问题 |
 | 疏：演练 | `S-guide` | 在新框架上按引导真实新增一个视图和一个持久动作，以回执证明框架覆盖完整 |
 
 落地会话按门禁收尾：每完成一族迁移，同一提交删除旧实现、运行 `ratchet` 下调上限，并在任务记录里附 `check` 报告。门禁失败时，下一个提交只能用于恢复门禁。整案以 `sync-kernel-completion.mjs` 退出码 0 为完成条件，不以测试全绿或阶段描述代替。
+
+### 9.7 状态模型收口（v9 §3.1）
+
+**现状（`f1442464`）。** 通用同步框架（daemon 侧约 2,050 行）只覆盖了长尾小族。分量最重的两条状态流仍走专用路径：
+
+| 状态流 | 专用实现 | 规模 |
+| --- | --- | --- |
+| 会话目录 | `dataplane/sync.rs::handle_directory` 与 `handle_workspace_view`；`session/catalog.rs` 自建同步操作、`CatalogPublication` 广播、`catalog_wake`；`store.rs` 的 `CatalogScan`/`scan_metadata` 索引；工作台 `followCatalog`、`directoryBatchFromSync`、`summary-directory*.ts`、`session-pages.ts` | 会话目录栈约 5,200 行，工作台约 1,000 行 |
+| 会话时间线 | `live` 帧 `Checkpoint{SessionSnapshot, replayed}` / `Event` / `Gap`，`SequencedEvent` 序号重放，`subscribe_window`，工作台 `subscribe/unsubscribe` | 管理器事件相关约 800 行，工作台 `store.ts` 时间线合并 |
+| 工作台入口 | `Client` 有 15 个数据方法，`ClientRequest = Request \| NativeAction \| scope.read \| TerminalRequest \| subscribe \| unsubscribe`，`call()` 内部再分流 | `client.ts` 2,858 行 |
+
+专用名字在产品代码中出现 97 次，主干时是 95 次：这两条流从主干到现在没有结构变化。
+
+**要求（完成条件，没有例外）。**
+1. daemon 建立 v9 §3.1 的通用对象存储（放在 `apps/daemon/src/dataplane/`），持久化沿用现有文件格式。所有族的列表、分页、游标、变化流、快照只由它提供。
+2. 会话目录改为存储上的“会话摘要”视图。删除 `session/catalog.rs`、`handle_directory`、`handle_workspace_view`、`CatalogPublication`、`catalog_wake`、`CatalogScan`、`DirectoryObjects`；工作台删除 `followCatalog`、`directoryBatchFromSync`、`DirectoryBatch`、`summary-directory*.ts`、`session-pages.ts`、`sync-views.ts`。
+3. 时间线改为轮次节点走同步、`live` 只发正在生成条目的增量。删除 `SequencedEvent`、`since_seq`/`sinceSeq`、`subscribe_window`、`Checkpoint`/`Gap` 帧和网络 `subscribe/unsubscribe`。
+4. 工作台建立规范化对象缓存；`Client` 只保留连接生命周期方法和 `readScope`/`watchScope`/`act`/`stream`。`store.ts` 只剩界面状态。
+5. 恢复只做“快照 + 版本核对”。
+
+**门禁。** `arch.forbiddenSymbols`（97 → 0）、`arch.forbiddenFiles`（5 → 0）、`arch.clientDataMethods`（15 → 0），起点钉在 `f1442464`，`--verify-adopted` 复测；整仓净减 ≥ 15,000；daemon 状态层 ≤ 22,000，工作台状态层 ≤ 12,500。把专用名字改名以躲避清单，按引导第 8 节退回。
+
+**用户可见行为不变。** 目录的分页、删除、项目过滤、休眠唤醒、多来源；时间线的断线续看、慢消费、正在生成内容的实时显示；CLI 的 `session list --since`、`session narrative/rounds` 输出合同。用现有用例逐项证明。
 
 ## 10. 需要更正的文档（P0）
 

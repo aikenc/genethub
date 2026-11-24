@@ -72,7 +72,7 @@ class BudgetCannotBeLoosened(unittest.TestCase):
     def test_whole_repo_target_keeps_minimum_reduction(self):
         def change(b):
             b["metrics"]["lines.product"]["target"] = b["metrics"]["lines.product"]["main"] - 2000
-        self.assertTrue(any("12000 below main" in e for e in mutated(change)))
+        self.assertTrue(any("15000 below main" in e for e in mutated(change)))
 
     def test_unregistered_target_revision_is_refused(self):
         self.assertTrue(any("not registered" in e for e in mutated(lambda b: b.update(targetRevision="self-approved"))))
@@ -103,6 +103,12 @@ class BudgetCannotBeLoosened(unittest.TestCase):
     def test_proposal_depth_targets_stay_zero(self):
         for metric in ("protocol.requestNames", "protocol.replyVariants",
                        "workbench.requestLiterals", "daemon.cursorCodecs"):
+            def change(b, metric=metric):
+                b["metrics"][metric]["target"] = 1
+            self.assertTrue(any("must be 0" in e for e in mutated(change)), metric)
+
+    def test_state_model_targets_stay_zero(self):
+        for metric in ("arch.forbiddenSymbols", "arch.forbiddenFiles", "arch.clientDataMethods"):
             def change(b, metric=metric):
                 b["metrics"][metric]["target"] = 1
             self.assertTrue(any("must be 0" in e for e in mutated(change)), metric)
@@ -176,6 +182,18 @@ class StructureIsCounted(unittest.TestCase):
                 "pub(crate) fn parse_trunk_cursor<'a>(c: &'a str) {}\nlet cursor = next;\n")
         self.assertEqual(self.metrics("apps/daemon/src/cli_front/query.rs", text, "cli-front")["daemon.cursorCodecs"], 3)
         self.assertEqual(self.metrics("apps/daemon/src/dataplane/sync.rs", text, "daemon-sync")["daemon.cursorCodecs"], 0)
+
+    def test_forbidden_symbols_and_files(self):
+        text = "fn handle_directory() {}\nlet e: SequencedEvent; let catalog_synced = 1; // DirectoryBatchX\n"
+        m = self.metrics("apps/daemon/src/dataplane/sync.rs", text, "daemon-sync")
+        self.assertEqual(m["arch.forbiddenSymbols"], 2)
+        self.assertEqual(self.metrics("apps/daemon/src/session/catalog.rs", "", "daemon-state")["arch.forbiddenFiles"], 1)
+
+    def test_client_data_methods(self):
+        text = ("export class Client {\n  constructor(o) {}\n  connect(): void {}\n  readScope(s) {}\n"
+                "  async call(r) {}\n  followCatalog<T>(h) {}\n  private pump() {}\n  watchScope(s) {}\n}\n")
+        self.assertEqual(gate.client_data_methods(text), 2)
+        self.assertEqual(self.metrics(gate.CLIENT_FILE, text, "workbench-state")["arch.clientDataMethods"], 2)
 
     def test_request_literals_only_count_request_names(self):
         files = {

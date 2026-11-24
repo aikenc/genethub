@@ -47,7 +47,9 @@ MAIN = ledger.MAIN
 GROWTH_ALLOWED = {"lines.generated": 8000}
 # The November 25 proposal review restores the original 12,000-line reduction
 # to account for migrating actions, paging and client calls into the framework.
-MIN_REDUCTION_VS_MAIN = {"lines.product": 12000, "lines.all": 12000}
+# 2026-11-25 (u_6e0ddc5c9dd946248b7254814d4c4120): state belongs to the framework
+# (v9 §3.1); the session directory and timeline special paths are removed.
+MIN_REDUCTION_VS_MAIN = {"lines.product": 15000, "lines.all": 15000}
 # Targets only move down, except in the one commit that adopts a revision
 # registered here with the Human decision that approved it. Adding a revision
 # is a code change of this gate and goes through review like any other.
@@ -72,11 +74,52 @@ ZERO_TARGETS = {
     # paging cursors have one implementation inside the sync framework.
     "protocol.requestNames", "protocol.replyVariants", "workbench.requestLiterals",
     "daemon.cursorCodecs",
+    # State model (v9 §3.1, landing §9.7): no special directory/timeline path,
+    # no per-scope sync handler, and the Workbench client has one data API.
+    "arch.forbiddenSymbols", "arch.forbiddenFiles", "arch.clientDataMethods",
 }
 # Metrics added after ADOPTED start from this commit; `--verify-adopted`
 # re-measures it the same way.
 DEPTH_BASELINE = "690a87b03ec3d120397b9261e9ddbffbb70a2579"
 DEPTH_VALUES = {"protocol.entryPoints": 106, "workbench.requestLiterals": 81, "daemon.cursorCodecs": 5}
+ARCH_BASELINE = "f144246416d457392cc3482a55b7a52a3dd1459f"
+ARCH_VALUES = {"arch.forbiddenSymbols": 97, "arch.forbiddenFiles": 5, "arch.clientDataMethods": 15}
+# Architecture manifest. Names of the special paths v9 §3.1 removes; any
+# whole-word occurrence in product code counts. Renaming them to dodge the list
+# is a review rejection, see docs/sync-framework-guide.md §8.
+FORBIDDEN_SYMBOLS = (
+    # session directory beside the generic sync path
+    "handle_directory", "handle_workspace_view", "catalog_sync", "CatalogPublication",
+    "DirectoryObjects", "catalog_wake", "refresh_catalog", "CatalogScan",
+    "followCatalog", "refreshCatalog", "directoryBatchFromSync", "DirectoryBatch",
+    # timeline as snapshot + sequenced event replay instead of round nodes + live deltas
+    "SequencedEvent", "since_seq", "sinceSeq", "subscribe_window",
+)
+FORBIDDEN_WORDS = re.compile(r"\b(?:" + "|".join(FORBIDDEN_SYMBOLS) + r")\b")
+FORBIDDEN_FILES = (
+    "apps/daemon/src/session/catalog.rs",
+    "packages/workbench/src/protocol/summary-directory.ts",
+    "packages/workbench/src/protocol/summary-directory-cache.ts",
+    "packages/workbench/src/protocol/session-pages.ts",
+    "packages/workbench/src/protocol/sync-views.ts",
+)
+CLIENT_FILE = "packages/workbench/src/protocol/client.ts"
+# Connection lifecycle plus the only four data entry points.
+CLIENT_ALLOWED = {
+    "constructor", "connect", "close", "onStateChange", "onRtcStateChange",
+    "setDataChannelEnabled", "setRtcEnabled", "prepareDataChannel",
+    "readScope", "watchScope", "act", "stream",
+}
+CLIENT_METHOD = re.compile(r"(?m)^  (?:async\s+)?([a-zA-Z]\w*)\s*(?:<[^>]*>)?\(")
+
+
+def client_data_methods(text):
+    start = text.find("export class Client {")
+    if start < 0:
+        return 0
+    end = text.find("\n}\n", start)
+    names = set(CLIENT_METHOD.findall(text[start:end if end > 0 else None]))
+    return len(names - CLIENT_ALLOWED)
 # The one place allowed to define cursor encoding and paging state.
 CURSOR_FRAMEWORK = {
     "apps/daemon/src/dataplane/sync.rs", "apps/daemon/src/dataplane/sync_publication.rs",
@@ -161,6 +204,11 @@ def count_structure(path, text, family, metrics):
         metrics["registry.scopeDispatchArms"] += len(SCOPE_ARM.findall(text))
     if path.startswith("apps/daemon/src/") and path not in CURSOR_FRAMEWORK:
         metrics["daemon.cursorCodecs"] += len(CURSOR_DEF.findall(text))
+    metrics["arch.forbiddenSymbols"] += len(FORBIDDEN_WORDS.findall(text))
+    if path in FORBIDDEN_FILES:
+        metrics["arch.forbiddenFiles"] += 1
+    if path == CLIENT_FILE:
+        metrics["arch.clientDataMethods"] += client_data_methods(text)
 
 
 def request_literals(files, request_names):
@@ -286,7 +334,7 @@ def schema_guard(revision, run):
 
 
 def baseline_values():
-    return {**ADOPTED_VALUES, **DEPTH_VALUES}
+    return {**ADOPTED_VALUES, **DEPTH_VALUES, **ARCH_VALUES}
 
 
 def validate_budget(budget, adopted_measured=None):
@@ -411,6 +459,9 @@ def main(argv):
         depth = measure(DEPTH_BASELINE, budget["families"])
         errors += [f"{name}: DEPTH_VALUES {DEPTH_VALUES[name]} != measured {depth[name]}"
                    for name in DEPTH_VALUES if depth[name] != DEPTH_VALUES[name]]
+        arch = measure(ARCH_BASELINE, budget["families"])
+        errors += [f"{name}: ARCH_VALUES {ARCH_VALUES[name]} != measured {arch[name]}"
+                   for name in ARCH_VALUES if arch[name] != ARCH_VALUES[name]]
     if args.mode == "ratchet":
         if errors:
             print(json.dumps({"ok": False, "budgetErrors": errors}, indent=2, ensure_ascii=False))

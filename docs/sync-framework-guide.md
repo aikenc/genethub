@@ -1,6 +1,6 @@
 # 同步框架开发引导
 
-本文用于新增状态视图、动作或 CLI 命令，以及把现有模块整族收进框架（第 7 节）。配套文档说明协议语义和命令形态。 [同步内核 v9](proposals/sync-kernel-v9-20261115.md) · [CLI 通用客户端](proposals/cli-generic-client-20261124.md)
+本文用于新增状态视图、动作或 CLI 命令，把现有模块整族收进框架（第 7 节），以及状态模型的硬性规则（第 8 节）。配套文档说明协议语义和命令形态。 [同步内核 v9](proposals/sync-kernel-v9-20261115.md) · [CLI 通用客户端](proposals/cli-generic-client-20261124.md)
 
 ## 1. 对象和注册
 
@@ -13,7 +13,7 @@
 1. 复用已有协议类型，或在 `packages/proto` 定义对象并派生序列化和 TS 类型。
 2. 在 `native_sync_views!` 放一条范围声明。查询类型为 `()` 时接受空查询。数组可以申报主键路径，框架按键传输对象并保留数组顺序。只有需要独立数据通道的大体积范围才启用 bulk。
 3. 在 `apps/daemon/src/router/views.rs` 实现类型化的读取函数，参数为共享状态、已解析的连接主体和原生查询。按连接主体做视图需要的权限和归属检查。
-4. 工作台组件只用 `useScope(scope, query)` 读取，它负责订阅、缓存、断线恢复和卸载释放。非组件代码（store 动作、工具函数）一次性读取用 `readScope(scope, query)`。两者都在 `packages/workbench/src/protocol/` 实现一次，类型由注册表生成。组件不得直接调用 `client`，不得为某个范围另写缓存、轮询或合并逻辑。
+4. 工作台组件只用 `useScope(scope, query)` 读取，它是规范化对象缓存上的选择器，负责订阅、断线恢复和卸载释放。非组件代码（store 动作、工具函数）一次性读取用 `readScope(scope, query)`。两者都在 `packages/workbench/src/protocol/` 实现一次，类型由注册表生成。组件不得直接调用 `client`，不得为某个范围另写缓存、轮询或合并逻辑。
 5. 验收数据源的范围边界。可观察视图还应验证变化、删除和断线后的恢复。
 
 ### 观察与失效
@@ -55,6 +55,9 @@ CLI 是协议的通用客户端，详见[提案](proposals/cli-generic-client-20
 | `workbench.requestLiterals` | 工作台还在写 `{type: <Request>, payload}` | 改用 `useAction`/`act`；该动作还没注册就先注册（上一行） |
 | `daemon.cursorCodecs` | 框架外定义了游标类型或编解码 | 分页交给范围的 `page` 查询，游标由 `dataplane/sync*` 生成；CLI 原样回传 |
 | `protocol.entryPoints` | 命名入口（范围 + 动作）变多 | 同一事务的动作合并；同一对象的不同读法改为同一范围的查询参数 |
+| `arch.forbiddenSymbols` | 专用目录或时间线重放的名字还在 | 按第 8 节把该路径改到通用存储、视图或轮次节点上，删除旧名字所在的代码；不得改名 |
+| `arch.forbiddenFiles` | 须删除的专用文件还在 | 文件里的能力并入通用存储或对象缓存后删除整个文件 |
+| `arch.clientDataMethods` | `Client` 还有专用数据方法 | 读改 `readScope`/`watchScope`，写改 `act`，字节流改 `stream(kind, …)`，然后删除该方法 |
 
 指标降下来后，运行 `python3 scripts/sync-simplicity-gate.py ratchet` 把上限压到新值，并把预算文件和代码放进同一提交。上限只降不升。提交前暂存完整候选，然后依次运行 `python3 scripts/sync-simplicity-gate.test.py` 和 `python3 scripts/sync-simplicity-gate.py check --rev INDEX --verify-adopted`。两条命令都通过后才能提交。门禁失败时，下一个提交只能用于恢复门禁。
 
@@ -87,3 +90,20 @@ CLI 是协议的通用客户端，详见[提案](proposals/cli-generic-client-20
 **什么是业务行为（保留）：** 参数和权限校验、持久事实的格式与写入、执行副作用（启动会话、运行 hook、调用 Agent）、条件版本对应的业务并发保护、持久请求 ID 与执行围栏。**什么不是（删除）：** 变化通知、列表、分页、游标、快照、断线追赶、读取重试、缓存、回复合并、写后重读。删除清单或评审把后一类划为“必须保留”时，按本节退回。
 
 **禁止的做法：** 只在旧实现外面包一层注册（旧 `Request` 和处理逻辑仍在）；把逻辑挪进生成器输入、脚本或测试辅助以躲避计数；为凑行数删除业务行为或 `schema` 合同；先提交新路径、旧路径留到以后再删。
+
+## 8. 状态模型（v9 §3.1）
+
+**规则。**
+1. **状态只有一个持有者。** daemon 的状态都放在 `dataplane/` 的通用对象存储里，由存储负责版本、事务写、变化流、列表、分页、游标、快照和恢复。业务模块不得自己维护内存索引、目录投影、变化广播（`broadcast`/`watch`/`Notify` 用于状态发布）、分页或游标。持久化仍写现有文件格式，存储只是这些文件前面唯一的一层。
+2. **视图而不是专用协议。** 会话目录、项目列表、设备列表都是存储上的视图；过滤、排序、分页是查询参数。`dataplane/sync*.rs` 不得出现按范围命名的 `handle_*`。
+3. **时间线是节点。** 封存的轮次和条目作为不可变对象走同步；`live` 只发正在生成那一条的增量；缺口或断线时重读节点，不做序号重放。
+4. **工作台只有一个缓存。** 缓存按来源、范围和键存放对象，组件通过 `useScope` 选择；`store.ts` 只放界面状态。`Client` 的数据入口只有 `readScope`、`watchScope`、`act`、`stream`。
+5. **恢复只有一种：** 快照加版本核对。
+
+**迁移会话目录或时间线时，同一提交内完成：** 存储上建立视图或节点 → 工作台改用缓存与 `useScope` → CLI 别名改指新视图 → 删除第 9.7 节列出的全部专用名字和文件 → 用现有目录、时间线和 CLI 用例证明用户可见行为不变 → 运行门禁。
+
+**退回条件。** 出现以下任何一项，评审直接退回：
+- 把 `arch.forbiddenSymbols` 列出的名字改个名继续使用；
+- 新建第二个对象存储、第二套缓存或第二种恢复手段；
+- 在 `Client` 上增加数据方法，或让 `call()` 继续接收旧请求形状；
+- 为保留专用路径，把它描述成“业务行为”或“性能优化”而不附实测数据。
