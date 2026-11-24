@@ -990,7 +990,7 @@ struct PageCatalog {
     homes_revision: u64,
     checked_at: Option<std::time::Instant>,
     initialized: bool,
-    files: HashMap<PathBuf, CatalogFile>,
+    files: BTreeMap<PathBuf, CatalogFile>,
     order: BTreeMap<(i64, String, String), PathBuf>,
     by_id: HashMap<String, Vec<PathBuf>>,
     pending: HashSet<PathBuf>,
@@ -1121,6 +1121,7 @@ struct HomePlan {
     entries: Vec<(OsString, Option<MetadataStamp>, bool)>,
 }
 
+#[derive(Clone)]
 enum Look {
     Same,
     Changed(CatalogFile),
@@ -1131,6 +1132,7 @@ enum Look {
     Deleted,
 }
 
+#[derive(Clone)]
 struct HomeLooked {
     sessions: PathBuf,
     scopes: Vec<String>,
@@ -1143,6 +1145,24 @@ struct HomeLooked {
     listed: bool,
     tombstones_looked: bool,
     looked: Vec<(PathBuf, Option<MetadataStamp>, Look)>,
+}
+
+impl HomeLooked {
+    fn files(&self) -> impl Iterator<Item = &CatalogFile> {
+        self.looked
+            .iter()
+            .filter_map(|(_, _, looked)| match looked {
+                Look::Changed(file) => Some(file),
+                _ => None,
+            })
+    }
+
+    fn failures(&self) -> impl Iterator<Item = &str> {
+        self.listing_error
+            .iter()
+            .map(|(_, error)| error.as_str())
+            .chain(self.files().filter_map(|file| file.error.as_deref()))
+    }
 }
 
 #[derive(Default)]
@@ -1195,12 +1215,6 @@ struct CatalogFile {
     meta: Option<Arc<SessionMeta>>,
     error: Option<String>,
     changed: u64,
-}
-#[derive(Default, Clone)]
-struct CatalogScan {
-    files: HashMap<PathBuf, CatalogFile>,
-    errors: HashMap<PathBuf, (Vec<String>, String)>,
-    homes: HashMap<PathBuf, HomeSeen>,
 }
 impl PageCatalog {
     /// This daemon just wrote `meta.json` at `path`: the index already holds
@@ -1256,21 +1270,26 @@ impl PageCatalog {
             .get(&sessions)
             .is_none_or(|known| known.seen.owners != seen.owners);
         if fresh && listing_error.is_none() {
-            let listed = &seen.sessions;
-            let orphaned: Vec<PathBuf> = self
+            let mut orphaned = Vec::new();
+            for (path, file) in self
                 .files
-                .keys()
-                .filter(|path| {
-                    path.parent()
-                        .and_then(Path::parent)
-                        .is_some_and(|dir| dir == sessions)
-                        && path
-                            .parent()
-                            .and_then(Path::file_name)
-                            .is_none_or(|id| !listed.contains(id))
-                })
-                .cloned()
-                .collect();
+                .range(sessions.clone()..)
+                .take_while(|(path, _)| path.starts_with(&sessions))
+            {
+                if path.parent().and_then(Path::parent) != Some(sessions.as_path()) {
+                    continue;
+                }
+                if let Some(id) = path.parent().and_then(Path::file_name) {
+                    if file.changed > write_revision {
+                        seen.sessions.insert(id.to_os_string());
+                        continue;
+                    }
+                    if seen.sessions.contains(id) {
+                        continue;
+                    }
+                }
+                orphaned.push(path.clone());
+            }
             for path in orphaned {
                 self.drop_path(&path);
                 self.watches.remove(&path);
@@ -1281,20 +1300,27 @@ impl PageCatalog {
             // view. Keep the next sweep eligible for fresh reconciliation.
             seen.owners.clear();
         }
-        // Homes present at startup were spread by the first load; one that
-        // appears later belongs to a project just opened, so it starts hot.
         let known = self.homes.contains_key(&sessions);
-        let entry = self
-            .homes
-            .entry(sessions.clone())
-            .or_insert_with(|| HomeSweep {
+        let cold = !self.initialized && !known && listing_error.is_none();
+        let entry = self.homes.entry(sessions.clone()).or_insert_with(|| {
+            let tombstones = sessions.with_file_name(TOMBSTONES_DIR);
+            HomeSweep {
                 observation_revision,
-                listing: Watch::now(now),
-                tombstones: Watch::now(now),
+                listing: if cold {
+                    Watch::first(&sessions, seen.listing.as_ref(), now, HOME_CADENCE)
+                } else {
+                    Watch::now(now)
+                },
+                tombstones: if cold {
+                    Watch::first(&tombstones, seen.tombstones.as_ref(), now, HOME_CADENCE)
+                } else {
+                    Watch::now(now)
+                },
                 metadata_due: None,
                 seen: seen.clone(),
                 validated: None,
-            });
+            }
+        });
         // Known and fresh means the owners changed.
         let moved = known && fresh;
         let listing_changed = !known
@@ -1307,12 +1333,12 @@ impl PageCatalog {
             || moved
             || entry.seen.tombstones != seen.tombstones
             || entry.seen.deleted != seen.deleted;
-        if listed {
+        if listed && !cold {
             entry
                 .listing
                 .looked(seen.listing.as_ref(), listing_changed, now, HOME_CADENCE);
         }
-        if tombstones_looked {
+        if tombstones_looked && !cold {
             entry.tombstones.looked(
                 seen.tombstones.as_ref(),
                 tombstones_changed,
@@ -1405,8 +1431,9 @@ impl PageCatalog {
         self.homes.remove(sessions);
         let paths: Vec<PathBuf> = self
             .files
-            .keys()
-            .filter(|path| path.starts_with(sessions))
+            .range(sessions.to_path_buf()..)
+            .map(|(path, _)| path)
+            .take_while(|path| path.starts_with(sessions))
             .cloned()
             .collect();
         for path in paths {
@@ -1498,7 +1525,7 @@ impl PageCatalog {
 pub struct Store {
     homes: WorkspaceHomes,
     coordination: super::coordination::Cache,
-    catalog_reads: Arc<crate::blocking::InFlightReads<Option<String>, Arc<CatalogScan>>>,
+    catalog_reads: Arc<crate::blocking::InFlightReads<Option<String>, Arc<Vec<HomeLooked>>>>,
     /// Coalesce global sweeps and the initial catalog load. Scoped reads
     /// synchronize only with scans of the same physical sessions directory.
     sweep: Arc<tokio::sync::Mutex<()>>,
@@ -2037,10 +2064,10 @@ impl Store {
         // a fresh durable observation, independently of presentation caches.
         let scan = self.fresh_metadata_scan(workspace).await?;
         let mut rows: Vec<_> = scan
-            .files
-            .values()
-            .filter_map(|f| f.meta.as_deref())
-            .filter(|m| workspace.is_none_or(|id| id == m.workspace_id))
+            .iter()
+            .flat_map(HomeLooked::files)
+            .filter_map(|file| file.meta.as_deref())
+            .filter(|meta| workspace.is_none_or(|id| id == meta.workspace_id))
             .cloned()
             .collect();
         rows.sort_by_key(|m| std::cmp::Reverse(m.updated_at_ms));
@@ -2261,12 +2288,12 @@ impl Store {
             // This is an execution/removal decision, not a presentation read.
             // Observe just the affected homes, including external decisions.
             let scan = self.fresh_metadata_scan(Some(workspace)).await?;
-            if let Some((_, reason)) = scan.errors.values().next() {
+            if let Some(reason) = scan.iter().flat_map(HomeLooked::failures).next() {
                 anyhow::bail!("{reason}");
             }
             pending.extend(
-                scan.files
-                    .values()
+                scan.iter()
+                    .flat_map(HomeLooked::files)
                     .filter_map(|file| file.meta.as_ref())
                     .filter(|meta| !meta.execution_retired && PageCatalog::has_obligation(meta))
                     .map(|meta| meta.id.clone()),
@@ -2579,14 +2606,13 @@ impl Store {
         // Recovery always asks for a fresh durable observation. A cold
         // presentation read may share that in-flight scan, never its old
         // cached result, so boot does not walk every file twice.
-        let mut scan = (*crate::diagnostics::read::observe(
+        let scan = crate::diagnostics::read::observe(
             "catalog_initial_scan",
             None,
             None,
             self.fresh_metadata_scan(None),
         )
-        .await?)
-            .clone();
+        .await?;
         let mut cache = self
             .page_catalog
             .lock()
@@ -2600,70 +2626,11 @@ impl Store {
         {
             return Ok(false);
         }
-        // Keep durable local changes made during this scan, for its entire
-        // lifetime rather than a short overlay window.
-        let mut wrote = Vec::new();
-        for (path, file) in &cache.files {
-            if file.changed > write_revision {
-                scan.files.insert(path.clone(), file.clone());
-                scan.errors.remove(path);
-                wrote.push(path.clone());
-            }
-        }
-        let removed: Vec<_> = cache
-            .files
-            .keys()
-            .filter(|path| !scan.files.contains_key(*path))
-            .cloned()
-            .collect();
-        for path in removed {
-            cache.drop_path(&path);
-        }
         let now = std::time::Instant::now();
-        cache.watches.clear();
-        cache.homes.clear();
-        for (sessions, seen) in std::mem::take(&mut scan.homes) {
-            let mut metadata_due: Option<std::time::Instant> = None;
-            for id in seen.live_names() {
-                let path = sessions.join(id).join("meta.json");
-                let stamp = scan.files.get(&path).and_then(|file| file.stamp);
-                let watch =
-                    crate::fs_stamp::Watch::first(&path, stamp.as_ref(), now, CATALOG_CADENCE);
-                let due = watch.next_due();
-                metadata_due = Some(metadata_due.map_or(due, |known| known.min(due)));
-                cache.watches.insert(path, watch);
-            }
-            let tombstones = sessions.with_file_name(TOMBSTONES_DIR);
-            cache.homes.insert(
-                sessions.clone(),
-                HomeSweep {
-                    observation_revision: 0,
-                    listing: crate::fs_stamp::Watch::first(
-                        &sessions,
-                        seen.listing.as_ref(),
-                        now,
-                        HOME_CADENCE,
-                    ),
-                    tombstones: crate::fs_stamp::Watch::first(
-                        &tombstones,
-                        seen.tombstones.as_ref(),
-                        now,
-                        HOME_CADENCE,
-                    ),
-                    seen,
-                    metadata_due,
-                    validated: None,
-                },
-            );
-        }
-        for path in wrote {
-            cache.wrote(&path);
-        }
-        for (path, file) in scan.files {
-            cache.put(path, file);
+        for home in scan.iter().cloned() {
+            cache.apply_home(home, write_revision, false, now);
         }
         cache.initialized = true;
-        cache.errors = scan.errors;
         cache.homes_revision = revision;
         cache.checked_at = Some(now);
         Ok(true)
@@ -3139,7 +3106,7 @@ impl Store {
         })
     }
 
-    async fn fresh_metadata_scan(&self, workspace: Option<&str>) -> Result<Arc<CatalogScan>> {
+    async fn fresh_metadata_scan(&self, workspace: Option<&str>) -> Result<Arc<Vec<HomeLooked>>> {
         crate::blocking::coalesce(
             &self.catalog_reads,
             workspace.map(str::to_owned),
@@ -3148,12 +3115,12 @@ impl Store {
         .await
     }
 
-    async fn scan_metadata(&self, workspace: Option<&str>) -> Result<CatalogScan> {
+    async fn scan_metadata(&self, workspace: Option<&str>) -> Result<Vec<HomeLooked>> {
         let started = std::time::Instant::now();
         let workload = crate::diagnostics::work::Window::start();
         let mut counts = SweepCounts::default();
         let mut budget = crate::blocking::WorkBudget::new();
-        let mut out = CatalogScan::default();
+        let mut observations = Vec::new();
         for (projects, sessions) in self.homes.session_dirs_for(workspace) {
             counts.checkpoint(&mut budget).await;
             // A recovery read starts with no saved stamps or directory names.
@@ -3165,23 +3132,14 @@ impl Store {
                 tombstones: true,
                 entries: Vec::new(),
             };
-            let home = self.sweep_home(plan, &mut budget, &mut counts).await;
-            for (path, _, look) in home.looked {
-                if let Look::Changed(file) = look {
-                    if let Some(error) = &file.error {
-                        out.errors
-                            .insert(path.clone(), (home.scopes.clone(), error.clone()));
-                    }
-                    out.files.insert(path, file);
-                }
-            }
-            if let Some(error) = home.listing_error {
-                out.errors.insert(home.sessions, error);
-            } else {
-                out.homes.insert(home.sessions, home.seen);
-            }
+            observations.push(self.sweep_home(plan, &mut budget, &mut counts).await);
         }
-        let count = out.files.values().filter(|f| f.meta.is_some()).count();
+        let count = observations
+            .iter()
+            .flat_map(HomeLooked::files)
+            .filter(|file| file.meta.is_some())
+            .count();
+        let failures = observations.iter().flat_map(HomeLooked::failures).count();
         tracing::debug!(
             event = "session_catalog_reconciled",
             scoped = workspace.is_some(),
@@ -3189,7 +3147,7 @@ impl Store {
             entries_read = counts.entries,
             metadata_read = counts.reads,
             sessions = count,
-            errors = out.errors.len(),
+            errors = failures,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "reconciled session metadata signatures"
         );
@@ -3212,7 +3170,7 @@ impl Store {
             );
             workload.report(started.elapsed(), counts.yield_wait);
         }
-        Ok(out)
+        Ok(observations)
     }
 
     /// Locate the requested conversation by its directory, without reading
@@ -4365,6 +4323,37 @@ mod project_home_tests {
             history_only: false,
             imported: None,
         }
+    }
+
+    #[tokio::test]
+    async fn cold_metadata_application_preserves_writes_after_the_observation() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        let store = Store::new(homes);
+        store
+            .save_meta(&meta("s_remove", "w1", root.path()))
+            .unwrap();
+        let revision = store.page_catalog.lock().unwrap().write_revision;
+        let observed = store.fresh_metadata_scan(None).await.unwrap();
+
+        store.save_meta(&meta("s_new", "w1", root.path())).unwrap();
+        store.forget_catalog_session("w1", "s_remove");
+
+        let mut catalog = store.page_catalog.lock().unwrap();
+        for home in observed.iter().cloned() {
+            catalog.apply_home(home, revision, false, std::time::Instant::now());
+        }
+        let indexed: Vec<_> = catalog
+            .files
+            .values()
+            .filter_map(|entry| entry.meta.as_ref().map(|meta| meta.id.as_str()))
+            .collect();
+        assert_eq!(indexed, ["s_new"]);
+        assert!(catalog
+            .homes
+            .values()
+            .any(|home| home.seen.sessions.contains(OsStr::new("s_new"))));
     }
 
     #[tokio::test]

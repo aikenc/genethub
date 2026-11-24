@@ -52,14 +52,14 @@
       "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
       "main": 193475,
       "adopted": 195708,
-      "ceiling": 190552,
+      "ceiling": 190510,
       "target": 178475
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
-      "ceiling": 195461,
+      "ceiling": 195419,
       "target": 183384
     },
     "lines.generated": {
@@ -94,7 +94,7 @@
       "description": "daemon 各业务族的状态投影、变化发现与恢复",
       "main": 28967,
       "adopted": 29138,
-      "ceiling": 28753,
+      "ceiling": 28711,
       "target": 22000
     },
     "lines.workbench-state": {
@@ -192,7 +192,7 @@
       "description": "架构清单：会话目录专用路径（handle_directory、catalog_sync、CatalogPublication、followCatalog 等）和时间线序号重放（SequencedEvent、since_seq 等）的名字在产品代码中的出现次数。v9 §3.1",
       "main": 95,
       "adopted": 97,
-      "ceiling": 91,
+      "ceiling": 86,
       "target": 0
     },
     "arch.forbiddenFiles": {
