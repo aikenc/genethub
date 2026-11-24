@@ -270,10 +270,12 @@ describe("re-probing agents after they may have been installed", () => {
       connectionState: "ready",
       onStateChange: () => () => {},
       observeObject: (scope: string, listener: (rows: AgentInfo[]) => void) => {
-        if (scope === "agents") inventory = listener;
+        if (scope === "agents") {
+          inventory = listener;
+          listener([cursorMissing]);
+        }
         return () => { if (inventory === listener) inventory = undefined; };
       },
-      readObject: async () => [cursorMissing],
       call: async (request: { type: string }) => {
         if (request.type === "agent.refresh") {
           calls.push(request.type);
@@ -287,6 +289,27 @@ describe("re-probing agents after they may have been installed", () => {
     useWorkbench.setState({ sessions: [SESSION] });
     return { client: probing, fire, calls };
   }
+
+  it("lands using the first usable Agent inventory without a duplicate read", async () => {
+    setLandingIntent(null);
+    const base = catalogClient([]);
+    const readObject = vi.fn(base.readObject.bind(base));
+    let publish: ((agents: AgentInfo[]) => void) | undefined;
+    const client = {
+      ...base,
+      readObject,
+      observeObject: (scope: string, listener: (agents: AgentInfo[]) => void) => {
+        if (scope === "agents") publish = listener;
+        return () => {};
+      },
+    } as unknown as Client;
+
+    await useWorkbench.getState().attach(client);
+    expect(useWorkbench.getState().draft).toBeNull();
+    publish?.([cursorReady]);
+    await vi.waitFor(() => expect(useWorkbench.getState().draft?.workspaceId).toBe("w1"));
+    expect(readObject.mock.calls.some(([scope]) => scope === "agents")).toBe(false);
+  });
 
   it("replaces the cached catalog when refreshAgents is asked", async () => {
     const { client, calls } = await probingClient();

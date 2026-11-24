@@ -243,7 +243,10 @@ describe("switching from the sidebar", () => {
         onStateChange: () => () => {},
         onNotice: () => () => {},
         observeView: () => () => {},
-        observeObject: () => () => {},
+        observeObject: (scope: string, listener: (agents: AgentInfo[]) => void) => {
+          if (scope === "agents") listener([agent(remote ? "claude" : "codex", !remote)]);
+          return () => {};
+        },
         onEvent: () => () => {},
         onPty: () => () => {},
         readObject: async (scope: string) => scope === "session.page" ? fixtureSessionPage([summary])
@@ -434,7 +437,10 @@ describe("switching from the sidebar", () => {
       onStateChange: () => () => {},
       onNotice: () => () => {},
       observeView: () => () => {},
-      observeObject: () => () => {},
+      observeObject: (scope: string, listener: (agents: AgentInfo[]) => void) => {
+        if (scope === "agents") listener([cursor]);
+        return () => {};
+      },
       onEvent: () => () => {},
       onPty: () => () => {},
       readObject: async (scope: string) => scope === "session.page" ? fixtureSessionPage([sourceSession])

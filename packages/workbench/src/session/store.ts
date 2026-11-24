@@ -831,7 +831,7 @@ return create<WorkbenchState>((set, get) => ({
       // what became of it. Only these lines' own sentences are withdrawn;
       // anything said since stands.
       if (connection === "ready") {
-        // The first connect loads Agents with everything else below.
+        // The Agent view supplies the initial inventory.
         if (wasReady) void get().refreshAgents();
         wasReady = true;
         if (reconnectNotice) {
@@ -855,10 +855,16 @@ return create<WorkbenchState>((set, get) => ({
     attachedListeners.push(client.observeObject<UpdateDownload>("update", download => {
       if (get().client === client) set({ download });
     }));
-    attachedListeners.push(client.observeObject<AgentInfo[]>("agents", (agents) => {
+    let landWhenAgentsReady: (() => void) | undefined;
+    let inventoryLoaded = false;
+    attachedListeners.push(client.observeObject<AgentInfo[]>("agents", agents => {
       if (get().client !== client) return;
+      inventoryLoaded = true;
       set({ agents });
-    }));
+      if (landWhenAgentsReady && agents.some(canStartAgent)) landWhenAgentsReady();
+    }, { onError: message => {
+      if (!inventoryLoaded && get().client === client) reportError(set, message);
+    } }));
     attachedListeners.push(client.observeObject<AgentUserRequest[]>("agent-requests", (requests, initial) => {
       if (get().client !== client) return;
       set(state => {
@@ -877,9 +883,24 @@ return create<WorkbenchState>((set, get) => ({
       const initial = get();
       // Catalog hydration can finish after someone has already picked an expert.
       // Initial landing must not replace that explicit page with the newest session.
-      const mayLand = () => get().client === client && get().draft === initial.draft &&
-        get().activeSessionId === initial.activeSessionId && get().activeTabId === initial.activeTabId;
-      await refreshCatalog(client, get, set, mayLand);
+      const mayLand = () => activeStore.getState().client === client && get().client === client &&
+        get().draft === initial.draft && get().activeSessionId === initial.activeSessionId &&
+        get().activeTabId === initial.activeTabId;
+      const row = await readCatalogSource(client);
+      adoptCatalog(client, row, get, set);
+      if (!mayLand() || !row.workspaces[0]) return;
+      const last = newest(row.sessions);
+      const workspaceId = last && row.workspaces.some(entry => entry.id === last.workspaceId)
+        ? last.workspaceId : row.workspaces[0].id;
+      set({ activeWorkspaceId: workspaceId });
+      await land(get);
+      // A saved conversation can open while Agents probe. An empty project
+      // can open its draft when the registered inventory first becomes usable.
+      if (mayLand()) landWhenAgentsReady = () => {
+        landWhenAgentsReady = undefined;
+        if (mayLand()) void land(get).catch(unattended(client, get, set));
+      };
+      if (landWhenAgentsReady && get().agents.some(canStartAgent)) landWhenAgentsReady();
     } catch (error) {
       // A connection can disappear halfway through being asked things: the tab
       // is closing, or the daemon restarted and the shell has already pointed
@@ -2571,48 +2592,6 @@ function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchS
       ...(failed ? {sessionsFailedAtMs:Date.parse(row.observedAt) || Date.now()} : {}),
       sessionsCheckedAtMs:row.updatedAt ? Date.parse(row.updatedAt) : state.sessionsCheckedAtMs};
   });
-}
-
-async function refreshCatalog(
-  client: Client,
-  get: () => WorkbenchState,
-  set: Setter,
-  mayLand: () => boolean,
-): Promise<void> {
-  // Agent probing can inspect several installed adapters. It must not delay
-  // the workspace list that gives a deep link its project and conversation.
-  // Start the potentially slow probe beside the route-critical workspace
-  // request, but settle it immediately. If workspace loading fails first, a
-  // raw rejected Promise here would otherwise escape after attach has already
-  // reported the useful workspace error.
-  const agents = client.readObject<AgentInfo[]>("agents").then(
-    (reply) => ({ reply } as const),
-    (error: unknown) => ({ error } as const),
-  );
-  const row = await readCatalogSource(client);
-  if (get().client !== client) return;
-  adoptCatalog(client, row, get, set);
-  const { workspaces, sessions } = row;
-  const first = workspaces[0];
-  if (first) {
-    // Which project to open on. The newest conversation anywhere, rather than
-    // whichever workspace the daemon listed first: "coming back means
-    // continuing the last thing" is the whole point of landing somewhere, and
-    // the last thing is rarely in the first project alphabetically. Checked
-    // against the list, because a session can outlive the workspace's entry.
-    const last = newest(sessions);
-    const known = workspaces.some((entry) => entry.id === last?.workspaceId);
-    if (mayLand()) set({ activeWorkspaceId: known && last ? last.workspaceId : first.id });
-    if (mayLand()) await land(get);
-  }
-  const listedAgentsResult = await agents;
-  if ("error" in listedAgentsResult) throw listedAgentsResult.error;
-  const listedAgents = listedAgentsResult.reply;
-  if (get().client !== client) return;
-  set({ agents: listedAgents });
-  // A project with no saved conversation needs an Agent before it can land on
-  // its draft. A named session already opened above without waiting for this.
-  if (mayLand()) await land(get);
 }
 
 /**
