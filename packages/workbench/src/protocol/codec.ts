@@ -4,7 +4,6 @@ import routes from "@genehub/proto/sync-registry" with { type: "json" };
 export const WEB_PROTOCOL_VERSION = routes.webProtocol;
 export const CALL_METHOD = "call";
 export type CallRequest = NativeAction;
-const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 export class UnsupportedBusinessProtocolError extends Error {
@@ -18,10 +17,6 @@ export function requireProtocolVersion(requested: number): void {
   if (requested !== WEB_PROTOCOL_VERSION) {
     throw new UnsupportedBusinessProtocolError(requested, WEB_PROTOCOL_VERSION);
   }
-}
-
-export function encodeCall(request: CallRequest): Uint8Array {
-  return encoder.encode(JSON.stringify(actionCall(request.type, "payload" in request ? request.payload : undefined)));
 }
 
 export type CallReply = { type: "action"; data: unknown };

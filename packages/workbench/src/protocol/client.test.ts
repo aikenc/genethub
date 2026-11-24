@@ -200,19 +200,21 @@ describe("the logical peer connection", () => {
   it("orders one session's subscription changes without blocking another session", async () => {
     const { client, socket } = await connected();
     const pending: Promise<unknown>[] = [];
-    const call = (request: Parameters<Client["call"]>[0]) => {
-      const result = client.call(request);
+    const retain = (result: Promise<unknown>) => {
       void result.catch(() => {});
       pending.push(result);
       return result;
     };
+    const subscribe = (id: string) => retain(client.subscribe(id, { onEvent: () => {}, onResync: () => {} }, {
+      expandLastRound: false, recentRounds: 1,
+    }));
     try {
-      call({ type: "subscribe", payload: { sessionId: "s1", sinceSeq: 0, expandLastRound: false, recentRounds: 1 } });
+      subscribe("s1");
       await waitFor(() => socket.sent.some(r => r.type === "subscribe"));
       const first = socket.lastOf("subscribe");
-      const cancel = call({ type: "unsubscribe", payload: { sessionId: "s1" } });
-      call({ type: "subscribe", payload: { sessionId: "s1", sinceSeq: 0, expandLastRound: false, recentRounds: 1 } });
-      call({ type: "subscribe", payload: { sessionId: "s2", sinceSeq: 0, expandLastRound: false, recentRounds: 1 } });
+      const cancel = retain(client.unsubscribe("s1"));
+      subscribe("s1");
+      subscribe("s2");
       await waitFor(() => socket.sent.some(r => r.type === "subscribe" && r.payload?.sessionId === "s2"));
       expect(socket.sent.filter(r => ["subscribe", "unsubscribe"].includes(r.type) && r.payload?.sessionId === "s1")).toEqual([first]);
       socket.reply(first.id, { type: "subscribed", data: { snapshot: null as never, replayed: [], reset: false } });

@@ -1,3 +1,4 @@
+import { actUnchecked } from "../../framework/drivers/client.ts";
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -13,7 +14,7 @@ interface SchemaCase {
   title: string;
   oracle: string;
   catches: string[];
-  request?(opened: Opened, sessionId: string): unknown;
+  request?(opened: Opened, sessionId: string): { type: string; payload: unknown };
   run?(opened: Opened): Promise<unknown>;
   verify?(t: CaseContext, opened: Opened, sessionId: string): Promise<void>;
 }
@@ -95,7 +96,15 @@ for (const item of cases) {
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-      await expectClose(() => item.run ? item.run(opened) : opened.client.call(item.request!(opened, sessionId) as never));
+      await expectClose(() => {
+        if (item.run) return item.run(opened);
+        const { type, payload } = item.request!(opened, sessionId);
+        if (type !== "scope.read") return actUnchecked(opened.client, type, payload);
+        const { scope, query } = payload as { scope: "session.history" | "session.page" | "file-tree"; query: unknown };
+        return scope === "file-tree"
+          ? opened.client.readScope("file-tree", query as never)
+          : opened.client.readScope<unknown>(scope, query);
+      });
       await assertLive(t, opened);
       await item.verify?.(t, opened, sessionId);
     } finally {

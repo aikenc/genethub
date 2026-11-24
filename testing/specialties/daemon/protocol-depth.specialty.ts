@@ -1,3 +1,4 @@
+import { actUnchecked } from "../../framework/drivers/client.ts";
 import { unsafeFileWrite, writeWorkspaceFile } from "../../framework/public.ts";
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { existsSync } from "node:fs";
@@ -44,9 +45,9 @@ function protocolCase(
   );
 }
 
-async function expectProtocolClose(opened: Opened, request: unknown): Promise<void> {
+async function expectProtocolClose(opened: Opened, request: { type: string; payload?: unknown }): Promise<void> {
   try {
-    await opened.client.call(request as never);
+    await actUnchecked(opened.client, request.type, request.payload);
   } catch (error) {
     if (error instanceof ProtocolError_ && String(error.detail.code).toLowerCase() === "badrequest") {
       return;

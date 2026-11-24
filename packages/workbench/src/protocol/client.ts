@@ -45,7 +45,6 @@ import {
   actionCall,
   UnsupportedBusinessProtocolError,
   decodeReply,
-  encodeCall,
   requireProtocolVersion,
   type CallReply,
 } from "./codec";
@@ -264,9 +263,9 @@ interface Subscription extends Recovery {
   recentRounds?: number;
 }
 
-type ClientRequest = NativeAction | { type: "scope.read"; payload: SyncRead } | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } };
+type QueuedRequest = { type: "scope.read"; payload: SyncRead } | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } }
+  | { type: "action"; envelope: Call } | { type: "transfer"; transfer: FiniteTransfer };
 type FiniteTransfer = Omit<ExchangeRequestHead, "version" | "bodyLength"> & { body: Uint8Array; response?: "json" };
-type QueuedRequest = ClientRequest | { type: "action"; envelope: Call } | { type: "transfer"; transfer: FiniteTransfer };
 export type ClientReply = CallReply | { type: "ack" } | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> };
 export type RegisteredAction = keyof RegisteredActionResults;
 export type ActionArgs<Name extends RegisteredAction> = Extract<NativeAction, { type: Name }>["payload"];
@@ -463,7 +462,7 @@ export class Client {
   readScope<T>(scope: keyof typeof registry.nativeKeys, query?: unknown, options?: CallOptions): Promise<T>;
   readScope(scope: RegisteredRawScope, query?: unknown, options?: CallOptions): Promise<ReadonlyMap<string, unknown>>;
   async readScope(scope: string, query?: unknown, options?: CallOptions): Promise<unknown> {
-    const reply = await this.call({ type: "scope.read", payload: { scope, query, watch: false, known: null } }, options);
+    const reply = await this.submit({ type: "scope.read", payload: { scope, query, watch: false, known: null } }, options);
     if (reply?.type !== "scope") throw new DataPlaneError("sync scope result missing");
     return scopeValue(scope, reply.data);
   }
@@ -717,11 +716,7 @@ export class Client {
     return reply.data as RegisteredActionResults[Name];
   }
 
-  call(request: ClientRequest, options: CallOptions = {}): Promise<ClientReply | undefined> {
-    return this.submit(request, options);
-  }
-
-  private async submit(request: QueuedRequest, options: CallOptions): Promise<ClientReply | undefined> {
+  private async submit(request: QueuedRequest, options: CallOptions = {}): Promise<ClientReply | undefined> {
     if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) throw new Error("request deadline must be positive");
     // Decide before opening an operation. A failed operation is never retried
     // on another owner: it may already have executed on the daemon.
@@ -869,7 +864,7 @@ export class Client {
     previous?.stopViews?.();
     this.subscriptions.set(sessionId, subscription);
     const connection = this.connectionEpoch;
-    const reply = await this.call({
+    const reply = await this.submit({
       type: "subscribe",
       payload: { sessionId, expandLastRound: subscription.expandLastRound, recentRounds: subscription.recentRounds },
     }).catch((error: unknown) => {
@@ -898,7 +893,7 @@ export class Client {
     if (subscription?.retry != null) clearTimeout(subscription.retry);
     subscription.stopViews?.();
     this.subscriptions.delete(sessionId);
-    await this.call({ type: "unsubscribe", payload: { sessionId } });
+    await this.submit({ type: "unsubscribe", payload: { sessionId } });
   }
 
   /** Warm the advertised data lane. Admission is best effort and globally bounded. */
@@ -1326,8 +1321,7 @@ export class Client {
     const view = request.type === "scope.read" ? request.payload : undefined;
     const transfer = request.type === "transfer" ? request.transfer : undefined;
     const body = request.type === "transfer" ? request.transfer.body
-      : request.type === "action" ? encoder.encode(JSON.stringify(request.envelope))
-      : request.type === "scope.read" ? encoder.encode(JSON.stringify(request.payload)) : encodeCall(request);
+      : encoder.encode(JSON.stringify(request.type === "action" ? request.envelope : request.payload));
     const stream = endpoint.open({
       version: DATA_PLANE_VERSION,
       method: transfer?.method ?? (view ? "sync" : CALL_METHOD),
@@ -1511,7 +1505,7 @@ export class Client {
       while (this.subscriptions.get(sessionId) === subscription && subscription.needsResync) {
         subscription.needsResync = false;
         const connection = this.connectionEpoch;
-        const reply = await this.call({
+        const reply = await this.submit({
           type: "subscribe",
           payload: {
             sessionId,
@@ -2307,10 +2301,6 @@ function diagnosticContext(request: QueuedRequest): ClientDiagnosticDetail {
     case "subscribe":
     case "unsubscribe":
       return { sessionId: request.payload.sessionId };
-    case "session.create":
-      return { workspaceId: request.payload.workspaceId };
-    default:
-      return {};
   }
 }
 

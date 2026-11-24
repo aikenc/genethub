@@ -142,11 +142,11 @@ defineSpecialty({
         visitorKey: crypto.randomUUID(), operation: { kind: "draft", id: secondId } });
     } catch { foreignDraftRejected = true; }
     t.assertions.assert(foreignDraftRejected, "another browser with the same share received the visitor's feedback draft");
-    for (const request of [{ type: "scope.read" as const, payload: { scope: "workspace-list", watch: false, known: null } }, { type: "scope.read" as const, payload: { scope: "session.page", query: { requests: [{ workspaceId: opened.workspaceId, cursor: null, limit: 10 }] }, watch: false, known: null } }]) {
-      let denied = false; try { await shared.call(request); } catch { denied = true; }
-      t.assertions.assert(denied, `share admitted machine RPC ${request.type}`);
-    }
     const sharedWorkspaceId = opened.workspaceId;
+    await t.assertions.expectProtocolCode(() => shared!.readScope("workspace-list"), "forbidden");
+    await t.assertions.expectProtocolCode(() => shared!.readScope("session.page", {
+      requests: [{ workspaceId: sharedWorkspaceId, cursor: null, limit: 10 }],
+    }), "forbidden");
     await t.assertions.expectProtocolCode(
       () => openTerminal(shared!, { type: "open", workspaceId: sharedWorkspaceId, cols: 80, rows: 24 }),
       "forbidden",

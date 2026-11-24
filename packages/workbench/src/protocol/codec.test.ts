@@ -1,17 +1,16 @@
 import { describe, expect, it } from "vitest";
 
-import { WEB_PROTOCOL_VERSION, UnsupportedBusinessProtocolError, decodeReply, encodeCall, requireProtocolVersion } from "./codec";
+import { WEB_PROTOCOL_VERSION, UnsupportedBusinessProtocolError, actionCall, decodeReply, requireProtocolVersion } from "./codec";
 
 describe("WebProtocol", () => {
   it("encodes and decodes the current protocol", () => {
-    expect(new TextDecoder().decode(encodeCall({ type: "agent.refresh", payload: null })))
+    expect(JSON.stringify(actionCall("agent.refresh", null)))
       .toBe('{"key":"machine","name":"agent.refresh","args":null}');
     expect(decodeReply(new TextEncoder().encode('{"type":"action","data":null}'))).toEqual({ type: "action", data: null });
   });
 
   it("moves conditional tokens and durable send IDs into the call envelope", () => {
-    const call = (request: Parameters<typeof encodeCall>[0]) =>
-      JSON.parse(new TextDecoder().decode(encodeCall(request)));
+    const call = (request: { type: string; payload: unknown }) => actionCall(request.type, request.payload);
 
     expect(call({
       type: "fileAccess.configure",
@@ -32,7 +31,7 @@ describe("WebProtocol", () => {
       { type: "session.create" as const, payload: { creationId: "once", workspaceId: "w", agentId: "a", modelId: null, modeId: null, title: null, cwd: null } },
       { type: "session.create" as const, payload: { creationId: "once", workspaceId: "w", tags: ["code"], mediaTags: [], title: null, cwd: null } },
     ]) {
-      const call = JSON.parse(new TextDecoder().decode(encodeCall(request)));
+      const call = actionCall(request.type, request.payload);
       expect(call).toMatchObject({ key: '["workspace","w"]', name: request.type, opId: "once" });
       expect(call.args).not.toHaveProperty("creationId");
     }

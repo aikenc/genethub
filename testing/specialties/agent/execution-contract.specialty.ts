@@ -1,3 +1,4 @@
+import { readLiveCheckpoint } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { readTrunk } from "../../framework/public.ts";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync } from "node:fs";
@@ -243,11 +244,10 @@ contractCase(
     await t.flows.main.sendPrompt(session.client, session.sessionId, "Produce a nonempty replay window.");
     await session.waitForTerminal();
     const current = await snapshot(session);
-    const reply = await session.client.call({ type: "subscribe", payload: {
+    const checkpoint = await readLiveCheckpoint(session.client, {
       sessionId: session.sessionId, sinceSeq: current.seq + 1000, expandLastRound: true,
-    } });
-    t.assertions.assert(reply?.type === "subscribed" && reply.data.reset === true,
-      `a cursor beyond the current daemon did not reset: ${JSON.stringify(reply)}`);
+    });
+    t.assertions.assert(checkpoint.reset, "a cursor beyond the current daemon did not reset");
   },
 );
 

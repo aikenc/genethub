@@ -1,10 +1,11 @@
+import { readLiveCheckpoint } from "../../framework/drivers/client.ts";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
   {
     id: "journey.session.reconnect-replays-gap",
     title: "Reconnecting replays the gap without losing or repeating events",
-    oracle: "a second Client.call subscribe sinceSeq:1 returns reset=false, ordered unique replay, last seq matches snapshot",
+    oracle: "a second live stream sinceSeq:1 returns reset=false, ordered unique replay, last seq matches snapshot",
     catches: ["gap replay duplicates", "gap replay empty when the window still holds the turn"],
     tags: ["core", "session", "parity"],
     llm: { default: "mock" },
@@ -23,15 +24,10 @@ defineJourney(
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
       await t.flows.main.sendPrompt(opened.client, sessionId, "Say hello.");
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnCompleted"), 45_000);
-      const subscribed = await returning.call({
-        type: "subscribe",
-        payload: { sessionId, sinceSeq: 1, expandLastRound: false },
-      });
-      t.assertions.assert(subscribed?.type === "subscribed", `subscribe returned ${subscribed?.type}`);
-      if (subscribed?.type !== "subscribed") return;
-      t.assertions.assert(!subscribed.data.reset, "everything still fits in the replay window");
-      t.assertions.assert(subscribed.data.replayed.length > 0, "the gap should be filled");
-      const sequences = subscribed.data.replayed.map((event) => event.seq);
+      const subscribed = await readLiveCheckpoint(returning, { sessionId, sinceSeq: 1, expandLastRound: false });
+      t.assertions.assert(!subscribed.reset, "everything still fits in the replay window");
+      t.assertions.assert(subscribed.replayed.length > 0, "the gap should be filled");
+      const sequences = subscribed.replayed.map((event) => event.seq);
       const sorted = [...sequences].sort((a, b) => a - b);
       const unique = [...new Set(sorted)];
       t.assertions.assert(
@@ -39,8 +35,8 @@ defineJourney(
         `duplicates or reordering: ${sequences.join(",")}`,
       );
       t.assertions.assert(
-        sequences.at(-1) === subscribed.data.snapshot.seq,
-        `replay ended at ${sequences.at(-1)}, snapshot seq ${subscribed.data.snapshot.seq}`,
+        sequences.at(-1) === subscribed.snapshot.seq,
+        `replay ended at ${sequences.at(-1)}, snapshot seq ${subscribed.snapshot.seq}`,
       );
     } finally {
       returning.close();

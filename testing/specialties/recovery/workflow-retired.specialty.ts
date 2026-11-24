@@ -1,3 +1,4 @@
+import { actUnchecked } from "../../framework/drivers/client.ts";
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { defineSpecialty, runGenetAsync, parseJson } from "../../framework/public.ts";
@@ -36,7 +37,7 @@ defineSpecialty({
       { type: "session.flow", payload: { sessionId: "missing" } },
     ] as const) {
       let refusal = "";
-      try { await opened.client.call(request as unknown as Parameters<typeof opened.client.call>[0]); }
+      try { await actUnchecked(opened.client, request.type, request.payload); }
       catch (error) { refusal = String(error); }
       t.assertions.assert(refusal.includes("invalid RPC operation body") || refusal.includes("unknown variant"), `legacy operation was not rejected as an unknown operation: ${request.type}: ${refusal}`);
     }

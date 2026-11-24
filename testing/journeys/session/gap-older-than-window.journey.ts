@@ -1,3 +1,4 @@
+import { readLiveCheckpoint } from "../../framework/drivers/client.ts";
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -30,18 +31,13 @@ defineJourney(
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
       await t.flows.main.sendPrompt(opened.client, sessionId, "Talk.");
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnCompleted"), 45_000);
-      const subscribed = await returning.call({
-        type: "subscribe",
-        payload: { sessionId, sinceSeq: 0, expandLastRound: false },
-      });
-      t.assertions.assert(subscribed?.type === "subscribed", `subscribe returned ${subscribed?.type}`);
-      if (subscribed?.type !== "subscribed") return;
+      const subscribed = await readLiveCheckpoint(returning, { sessionId, sinceSeq: 0, expandLastRound: false });
       t.assertions.assert(
-        subscribed.data.reset,
-        `a gap we cannot fill must be admitted (snapshot seq ${subscribed.data.snapshot.seq}, replayed ${subscribed.data.replayed.map((event) => event.seq).join(",")})`,
+        subscribed.reset,
+        `a gap we cannot fill must be admitted (snapshot seq ${subscribed.snapshot.seq}, replayed ${subscribed.replayed.map((event) => event.seq).join(",")})`,
       );
       t.assertions.assert(
-        subscribed.data.snapshot.items.length > 0,
+        subscribed.snapshot.items.length > 0,
         "the reset has to carry the full history to be useful",
       );
     } finally {
