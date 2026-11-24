@@ -124,7 +124,7 @@ pub(crate) struct ObjectStore {
 }
 
 impl ObjectStore {
-    async fn snapshot(
+    pub(crate) async fn snapshot(
         &self,
         source: &Projection,
         read: impl Future<Output = Result<Objects>>,
@@ -156,8 +156,8 @@ impl ObjectStore {
     }
 }
 
-struct Snapshot {
-    objects: Objects,
+pub(crate) struct Snapshot {
+    pub(crate) objects: Objects,
     version: String,
 }
 
@@ -403,7 +403,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     let workspace = &workspace;
     handle_projection(stream, services, source, &request, |after, refs| async move {
         if view.mode == ViewMode::Directory {
-            return state.sessions.summary_selection(&state.workspaces, &refs, after)
+            return state.sessions.summary_selection(state, &refs, after)
                 .await.map(Projected::Selection);
         }
         state.sync_objects.snapshot(source, async {

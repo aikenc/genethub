@@ -165,6 +165,7 @@ impl Daemon {
                                 "a project terminated elsewhere stopped here"
                             );
                         }
+                        state.workspaces.projection.invalidate();
                         next_discovery =
                             tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                     }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
     AgentSpaceHealth, AgentSpaceOperation, CatalogWorkspaceRow, DirectoryEntry, DirectoryListing,
-    FileNode, PreviewEntryInfo, SpaceMemberReference, WorkspaceFolderInfo, WorkspaceInfo,
+    FileNode, PreviewEntryInfo, WorkspaceFolderInfo, WorkspaceInfo,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -103,30 +103,8 @@ pub struct Workspaces {
     /// The termination markers of registered roots, as the discovery owner
     /// last read them, for listing. Gates read the markers themselves.
     terminations: std::sync::Mutex<HashMap<PathBuf, i64>>,
-    catalog_rows: std::sync::Mutex<CatalogRows>,
+    pub(crate) projection: crate::dataplane::sync::Projection,
     pub(crate) changed: tokio::sync::Notify,
-}
-
-#[derive(Default)]
-struct CatalogRows {
-    rows: HashMap<String, CachedWorkspace>,
-    previews_checked_at: Option<std::time::Instant>,
-    topology: HashMap<String, SpaceTopology>,
-    terminations: HashMap<PathBuf, i64>,
-}
-
-#[derive(Default, PartialEq)]
-struct SpaceTopology {
-    parent: Option<String>,
-    root: Option<PathBuf>,
-    removed: bool,
-}
-
-struct CachedWorkspace {
-    entry: WorkspaceEntry,
-    space: Option<AgentSpaceEntry>,
-    descriptor: Option<Result<Vec<SpaceMemberReference>, String>>,
-    row: Arc<CatalogWorkspaceRow>,
 }
 
 #[derive(Default)]
@@ -390,7 +368,7 @@ impl Workspaces {
             descriptors: Default::default(),
             terminations: Default::default(),
             discovery: Default::default(),
-            catalog_rows: Default::default(),
+            projection: Default::default(),
             changed: Default::default(),
         }
     }
@@ -800,105 +778,25 @@ impl Workspaces {
         out
     }
 
-    /// Directory subscribers share the same descriptions and content hashes.
-    /// Project files are read on discovery, cold subscribe, or for a changed
-    /// registry entry. A session update only compares in-memory facts.
-    pub(crate) async fn catalog_rows(&self) -> Result<HashMap<String, Arc<CatalogWorkspaceRow>>> {
-        let entries = self.entries.read().await;
-        let config = self.config.read().await;
-        let descriptors = self.descriptors.lock().expect("never poisoned");
-        let terminations = self.terminations.lock().expect("never poisoned");
-        let mut cache = self.catalog_rows.lock().expect("never poisoned");
-        let refresh_previews = cache.previews_checked_at.is_none_or(|at|
-            at.elapsed() >= std::time::Duration::from_secs(2));
-        if refresh_previews {
-            cache.previews_checked_at = Some(std::time::Instant::now());
-        }
-        let mut spaces = HashMap::new();
-        let mut topology: HashMap<String, SpaceTopology> = HashMap::new();
-        for space in &config.agent_spaces {
-            spaces.insert(space.workspace_id.as_str(), space);
-            topology
-                .entry(space.workspace_id.clone())
-                .or_default()
-                .parent = space.parent_workspace_id.clone();
-            if let Some(parent) = &space.parent_workspace_id {
-                topology.entry(parent.clone()).or_default();
+    /// The same visible workspace facts used by workspace-list.
+    pub(crate) async fn summary_objects(
+        &self, cache: &crate::dataplane::sync::ObjectStore,
+    ) -> Result<Arc<crate::dataplane::sync::Snapshot>> {
+        cache.snapshot(&self.projection, async {
+            let mut objects = std::collections::BTreeMap::new();
+            for workspace in self.list().await {
+                let key = serde_json::to_string(&["workspace", &workspace.id])?;
+                let value = serde_json::to_vec(&serde_json::to_value(&workspace)?)?;
+                let etag = format!("{:x}", Sha256::digest(value));
+                objects.insert(key, serde_json::to_value(CatalogWorkspaceRow { workspace, etag })?);
             }
-        }
-        for entry in &config.workspaces {
-            if let Some(space) = topology.get_mut(&entry.id) {
-                space.root = Some(entry.root.clone());
-                space.removed = entry.removed;
-            }
-        }
-        let topology_changed = cache.topology != topology || cache.terminations != *terminations;
-        cache
-            .rows
-            .retain(|id, _| entries.get(id).is_some_and(|entry| !entry.removed));
-        let mut recomputed = 0;
-        let mut preview_reads = 0;
-        for entry in entries.values().filter(|entry| !entry.removed) {
-            let space = spaces.get(entry.id.as_str()).copied();
-            let descriptor = descriptors
-                .get(Self::workspace_descriptor_dir(
-                    &entry.root,
-                    entry.workspace_file.as_deref(),
-                ))
-                .map(|view| &view.members);
-            let previous = cache.rows.get(&entry.id);
-            let entry_changed = previous.is_none_or(|known| known.entry != *entry);
-            let preview = (entry_changed || refresh_previews).then(|| {
-                preview_reads += 1;
-                let pins = read_preview_entries(entry);
-                (!pins.is_empty()).then_some(pins)
-            });
-            if !topology_changed
-                && !entry_changed
-                && previous.is_some_and(|known| {
-                    known.space.as_ref() == space
-                        && known.descriptor.as_ref() == descriptor
-                        && preview
-                            .as_ref()
-                            .is_none_or(|pins| *pins == known.row.workspace.preview_entries)
-                })
-            {
-                continue;
-            }
-            let mut workspace =
-                self.describe_project_with_terminations(entry, &config, &terminations);
-            workspace.preview_entries = preview.unwrap_or_else(|| {
-                previous.and_then(|known| known.row.workspace.preview_entries.clone())
-            });
-            Self::apply_descriptor(&mut workspace, &descriptors);
-            let value = serde_json::to_value(&workspace)?;
-            let etag = format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?));
-            recomputed += 1;
-            cache.rows.insert(
-                entry.id.clone(),
-                CachedWorkspace {
-                    entry: entry.clone(),
-                    space: space.cloned(),
-                    descriptor: descriptor.cloned(),
-                    row: Arc::new(CatalogWorkspaceRow { etag, workspace }),
-                },
-            );
-        }
-        cache.topology = topology;
-        if topology_changed {
-            cache.terminations.clone_from(&terminations);
-        }
-        tracing::debug!(
-            event = "workspace_catalog_projection",
-            registered = cache.rows.len(),
-            recomputed,
-            preview_reads
-        );
-        Ok(cache
-            .rows
-            .iter()
-            .map(|(id, cached)| (id.clone(), cached.row.clone()))
-            .collect())
+            Ok(objects)
+        }).await
+    }
+
+    fn notify_change(&self) {
+        self.projection.invalidate();
+        self.changed.notify_one();
     }
 
     /// The timer only needs identity and whether the project may run.
@@ -1158,7 +1056,7 @@ impl Workspaces {
         }
         next.save(&self.config_path)?;
         *config = next;
-        self.changed.notify_one();
+        self.notify_change();
         Ok(workspace)
     }
 
@@ -1468,7 +1366,7 @@ impl Workspaces {
             *config = next;
             attach_project_home(&self.homes, &updated);
             entries.insert(updated.id.clone(), updated.clone());
-            self.changed.notify_one();
+            self.notify_change();
             return Ok(self.describe_with_space(&updated, &config));
         }
 
@@ -1481,7 +1379,7 @@ impl Workspaces {
         *config = next;
         attach_project_home(&self.homes, &entry);
         entries.insert(entry.id.clone(), entry.clone());
-        self.changed.notify_one();
+        self.notify_change();
 
         Ok(self.describe_with_space(&entry, &config))
     }
@@ -1568,7 +1466,7 @@ impl Workspaces {
         }
         *config = next;
         entries.insert(id.to_owned(), updated.clone());
-        self.changed.notify_one();
+        self.notify_change();
         Ok(self.describe_with_space(&updated, &config))
     }
 
@@ -1610,7 +1508,7 @@ impl Workspaces {
                 }
                 self.homes.detach(id);
             }
-            self.changed.notify_one();
+            self.notify_change();
         }
         Ok(())
     }
@@ -1664,7 +1562,7 @@ impl Workspaces {
             Some(at) => terminations.insert(root.clone(), at),
             None => terminations.remove(root),
         };
-        self.changed.notify_one();
+        self.notify_change();
         Ok(planned)
     }
 
@@ -1707,7 +1605,7 @@ impl Workspaces {
         next.save(&self.config_path)?;
         *config = next;
         entries.insert(id.to_string(), updated.clone());
-        self.changed.notify_one();
+        self.notify_change();
 
         Ok(self.describe_with_space(&updated, &config))
     }

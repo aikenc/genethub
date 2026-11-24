@@ -2026,7 +2026,7 @@ impl SessionManager {
 
     pub(crate) async fn summary_selection(
         &self,
-        workspaces: &crate::workspace::Workspaces,
+        state: &crate::state::Shared,
         keys: &std::collections::BTreeMap<String, String>,
         after: Option<u64>,
     ) -> Result<crate::dataplane::sync::Selection> {
@@ -2077,8 +2077,10 @@ impl SessionManager {
                 selected.retain(raw.clone());
             }
         }
-        for (id, row) in workspaces.catalog_rows().await? {
-            selected.put(serde_json::to_string(&["workspace", &id])?, row.as_ref(), row.etag.clone())?;
+        let workspaces = state.workspaces.summary_objects(&state.sync_objects).await?;
+        for (key, row) in &workspaces.objects {
+            let etag = row["etag"].as_str().expect("workspace summary version");
+            selected.put(key.clone(), row, etag.into())?;
         }
         selected.put(serde_json::to_string(&["errors"])?, &errors, digest(&errors)?)?;
         Ok(selected)
