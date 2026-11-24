@@ -101,28 +101,28 @@
       "description": "工作台状态层：通用对象仓库替代逐族缓存、刷新与包装",
       "main": 17662,
       "adopted": 17832,
-      "ceiling": 17242,
+      "ceiling": 17240,
       "target": 16912
     },
     "protocol.requestNames": {
       "description": "Request 枚举的命名操作（含仅本机与受限解码的名字）",
       "main": 132,
       "adopted": 116,
-      "ceiling": 69,
-      "target": 69
+      "ceiling": 68,
+      "target": 68
     },
     "protocol.replyVariants": {
       "description": "Reply 枚举变体。状态读取直接返回已注册对象，不再逐族包回复",
       "main": 63,
       "adopted": 63,
-      "ceiling": 32,
+      "ceiling": 31,
       "target": 24
     },
     "protocol.callNames": {
       "description": "线上可解码的 call 名称（主干时所有命名请求都可经 rpc 调用）",
       "main": 132,
       "adopted": 84,
-      "ceiling": 65,
+      "ceiling": 64,
       "target": 64
     },
     "registry.handwrittenTables": {

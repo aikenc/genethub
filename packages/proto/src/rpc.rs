@@ -242,13 +242,6 @@ pub enum Request {
         #[serde(flatten)]
         destination: ForkDestination,
     },
-    /// Lists lightweight, workspace-scoped candidates from every installed
-    /// Agent. Full histories are not read until `session.import` selects one.
-    #[serde(rename = "session.importList", rename_all = "camelCase")]
-    SessionImportList {
-        workspace_id: String,
-        limit: Option<u32>,
-    },
     /// Imports one candidate from the most recent discovery pass. The opaque
     /// token expires and cannot be replayed for another workspace.
     #[serde(rename = "session.import", rename_all = "camelCase")]
@@ -620,7 +613,6 @@ pub enum Reply {
     Sessions(Vec<SessionSummary>),
     SessionDrafts(Vec<crate::SessionDraft>),
     PreviewAnnotations(crate::PreviewReviewDraft),
-    SessionImports(SessionImportListing),
     Snapshot(SessionSnapshot),
     RoundLayer(RoundLayer),
     Blobs(Vec<BlobPayload>),

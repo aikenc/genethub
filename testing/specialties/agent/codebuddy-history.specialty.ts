@@ -49,17 +49,15 @@ for (const scenario of ["unicode", "long", "config-override"] as const) defineSp
     // listing, not by the daemon: ask for it, then list until CodeBuddy answers as a source.
     // Being signed in is not needed to read what the CLI already wrote to disk.
     await opened.client.call({ type: "agent.refresh" });
-    let listing = await opened.client.call({ type: "session.importList", payload: { workspaceId: opened.workspaceId, limit: 20 } });
+    let listing = await opened.client.readObject<import("@genehub/proto").SessionImportListing>("session.importList", { workspaceId: opened.workspaceId, limit: 20 });
     for (let attempt = 0; attempt < 40; attempt += 1) {
-      const source = listing?.type === "sessionImports" ? listing.data.sources.find(item => item.agentId === "codebuddy") : undefined;
+      const source = listing.sources.find(item => item.agentId === "codebuddy");
       if (source?.supported) break;
       await new Promise(resolve => setTimeout(resolve, 250));
-      listing = await opened.client.call({ type: "session.importList", payload: { workspaceId: opened.workspaceId, limit: 20 } });
+      listing = await opened.client.readObject<import("@genehub/proto").SessionImportListing>("session.importList", { workspaceId: opened.workspaceId, limit: 20 });
     }
-    t.assertions.assert(listing?.type === "sessionImports", "History discovery did not return a listing");
-    const candidate = listing?.type === "sessionImports"
-      ? listing.data.sources.find(source => source.agentId === "codebuddy")?.candidates.find(item => item.title === prompt)
-      : undefined;
+    t.assertions.assert(Array.isArray(listing.sources), "History discovery did not return sources");
+    const candidate = listing.sources.find(source => source.agentId === "codebuddy")?.candidates.find(item => item.title === prompt);
     if (!candidate) {
       const projects = path.join(t.env.env.CODEBUDDY_CONFIG_DIR ?? path.join(t.env.home, ".codebuddy"), "projects");
       const disk = existsSync(projects) ? readdirSync(projects).slice(0, 4).map(directory => ({
@@ -72,7 +70,7 @@ for (const scenario of ["unicode", "long", "config-override"] as const) defineSp
           }),
         })),
       })) : [];
-      const source = listing?.type === "sessionImports" ? listing.data.sources.find(source => source.agentId === "codebuddy") : undefined;
+      const source = listing.sources.find(source => source.agentId === "codebuddy");
       throw new Error(`CBC history missing: ${JSON.stringify({ source, disk }).slice(0, 5000)}`);
     }
     const imported = await opened.client.call({ type: "session.import", payload: { workspaceId: opened.workspaceId, candidateId: candidate!.candidateId } });

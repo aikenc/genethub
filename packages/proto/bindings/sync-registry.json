@@ -10,6 +10,7 @@
     "session.rounds",
     "session.context",
     "round.trunk.read",
+    "session.importList",
     "agent-logs"
   ],
   "call": {
@@ -79,6 +80,7 @@
     "session.components": "components",
     "session.context": "context",
     "session.creationReceipt": "receipt",
+    "session.importList": "listing",
     "session.inspect": "inspection",
     "session.narrative": "page",
     "session.page": "pages",
@@ -123,6 +125,7 @@
     "session.creationReceipt",
     "session.drafts",
     "session.get",
+    "session.importList",
     "session.inspect",
     "session.narrative",
     "session.page",
@@ -136,5 +139,5 @@
     "update",
     "workspace-list"
   ],
-  "webProtocol": 28
+  "webProtocol": 29
 }

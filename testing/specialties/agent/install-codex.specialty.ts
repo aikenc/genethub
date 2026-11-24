@@ -465,9 +465,9 @@ installCase(
           && call.authorizationSha256 === sha256(`Bearer ${key3}`)), "the terminal's codex exec never reached the mock with the saved key");
 
         for (const [label, turn] of [["GeneHub thread", firstTurn!], ["codex exec thread", terminal]] as const) {
-          const listed = await opened.client.call({ type: "session.importList", payload: { workspaceId: opened.workspaceId, limit: 30 } });
-          if (listed?.type !== "sessionImports") throw new Error(`session.importList returned ${listed?.type}`);
-          const source = listed.data.sources.find((item) => item.agentId === CODEX);
+          const listed = await opened.client.readObject<import("@genehub/proto").SessionImportListing>("session.importList", { workspaceId: opened.workspaceId, limit: 30 });
+          if (!Array.isArray(listed.sources)) throw new Error("session.importList returned no sources");
+          const source = listed.sources.find((item) => item.agentId === CODEX);
           t.assertions.assert(source?.supported === true && !source.error,
             `codex import source ${JSON.stringify(source ? { ...source, candidates: source.candidates.length } : null)}`);
           const matches = (item: { title: string; preview: string }) => item.title.includes(turn.prompt) || item.preview.includes(turn.prompt);
@@ -484,8 +484,8 @@ installCase(
           const user = items.findIndex((item) => item.type === "userMessage" && (item.text ?? "").includes(turn.prompt));
           const answer = items.findIndex((item) => item.type === "assistantMessage" && (item.text ?? "").trim() === turn.reply);
           t.assertions.assert(user >= 0 && answer > user, `imported ${label} timeline ${JSON.stringify(items.map((item) => item.type))}`);
-          const again = await opened.client.call({ type: "session.importList", payload: { workspaceId: opened.workspaceId, limit: 30 } });
-          t.assertions.assert(again?.type === "sessionImports" && !again.data.sources.some((item) => item.candidates.some(matches)),
+          const again = await opened.client.readObject<import("@genehub/proto").SessionImportListing>("session.importList", { workspaceId: opened.workspaceId, limit: 30 });
+          t.assertions.assert(!again.sources.some((item) => item.candidates.some(matches)),
             `the imported ${label} is offered for import again`);
           const events = await t.flows.main.attachEventLog(opened.client, imported.data.id);
           await turnWithKey(t, opened, { id: imported.data.id, events }, key3, `imported-${label.split(" ")[1]}`);

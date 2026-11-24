@@ -272,6 +272,30 @@ async fn round_trunks(
         .map_err(protocol_failure)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportQuery {
+    workspace_id: String,
+    limit: Option<u32>,
+}
+
+async fn session_import_candidates(
+    state: &Shared,
+    _: &Principal,
+    query: ImportQuery,
+) -> Result<genehub_proto::SessionImportListing, ProtocolError> {
+    let workspace = state
+        .workspaces
+        .get(&query.workspace_id)
+        .await
+        .map_err(protocol_failure)?;
+    state
+        .sessions
+        .list_imports(&query.workspace_id, workspace.root, query.limit)
+        .await
+        .map_err(protocol_failure)
+}
+
 async fn session_pages(
     state: &Shared,
     _: &Principal,

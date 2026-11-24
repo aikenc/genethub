@@ -62,6 +62,7 @@ macro_rules! native_sync_views {
             "session.rounds" => (HistoryQuery, history_rounds, "page", true; &[("rounds", &["/roundId"])]);
             "session.context" => (HistoryQuery, history_context, "context", true);
             "round.trunk.read" => (TrunksQuery, round_trunks, "trunks", true; &[("", &["/summary/index"])]);
+            "session.importList" => (ImportQuery, session_import_candidates, "listing", true; &[("sources", &["/agentId"])]);
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);

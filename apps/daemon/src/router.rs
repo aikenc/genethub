@@ -1053,21 +1053,6 @@ async fn dispatch(
                 .map(Reply::Session).map_err(protocol_failure)
         }).await,
 
-        Request::SessionImportList {
-            workspace_id,
-            limit,
-        } => Box::pin(async move {
-            let workspace = match state.workspaces.get(&workspace_id).await {
-                Ok(workspace) => workspace,
-                Err(error) => return failed(error),
-            };
-            state
-                .sessions
-                .list_imports(&workspace_id, workspace.root, limit)
-                .await
-                .map(Reply::SessionImports).map_err(protocol_failure)
-        }).await,
-
         Request::SessionImport {
             workspace_id,
             candidate_id,

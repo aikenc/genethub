@@ -1964,13 +1964,11 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   async listImportableSessions(workspaceId) {
-    const reply = await asked(set, () =>
-      require_(get().client).call({
-        type: "session.importList",
-        payload: { workspaceId, limit: 30 },
-      }),
+    const client = get().client;
+    const listing = await asked(set, () =>
+      require_(client).readObject<SessionImportListing>("session.importList", { workspaceId, limit: 30 }),
     );
-    return reply?.type === "sessionImports" ? reply.data : null;
+    return get().client === client ? listing ?? null : null;
   },
 
   async importSessionCandidate(workspaceId, candidateId) {
