@@ -70,7 +70,7 @@ defineSpecialty({
       }));
       t.assertions.assert(boxes.length >= 4 && Math.max(...boxes.map(b => b.y + b.height / 2)) - Math.min(...boxes.map(b => b.y + b.height / 2)) < 3, `Preview controls are not on one row: ${JSON.stringify(boxes)}`);
       for (const [i, box] of boxes.entries()) for (const other of boxes.slice(i + 1))
-        t.assertions.assert(box.x + box.width <= other.x + 1 || other.x + other.width <= box.x + 1, "Preview controls overlap");
+        t.assertions.assert(box.x + box.width <= other.x + 1 || other.x + other.width <= box.x + 1, `Preview controls overlap: ${JSON.stringify({ viewport: page.viewportSize(), box, other, boxes })}`);
       const geometry = await header.evaluate(node => ({ width: node.clientWidth, scrollWidth: node.scrollWidth, height: node.getBoundingClientRect().height }));
       t.assertions.assert(geometry.scrollWidth <= geometry.width + 1 && geometry.height < 50, `toolbar geometry: ${JSON.stringify(geometry)} controls=${JSON.stringify(boxes)}`);
     };
