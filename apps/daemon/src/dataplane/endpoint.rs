@@ -5,7 +5,7 @@ use std::time::Instant;
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
     ErrorCode, ExchangeRequestHead, ExchangeResponseHead, ProtocolError, ProtocolIdentity,
-    Request, TransportKind, CALL_METHOD, PROTOCOL_IDENTITY_METHOD, WEB_PROTOCOL_VERSION,
+    Request, TransportKind, CALL_METHOD, WEB_PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -963,34 +963,23 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
     if stream.head.method == CALL_METHOD {
         return handle_call(stream, services).await;
     }
-    if stream.head.method == PROTOCOL_IDENTITY_METHOD {
-        return handle_protocol_identity(stream, services).await;
-    }
     let Some(method) = StreamMethod::parse(&stream.head.method) else {
         return send_error(stream, 404, ErrorCode::NotFound, "unknown exchange method").await;
     };
-    if matches!(services.principal(), Principal::PreviewShare { .. })
-        && !matches!(
-            method,
-            StreamMethod::ProtocolIdentity | StreamMethod::AssetPreview
-        )
-    {
-        return send_error(
-            stream,
-            403,
-            ErrorCode::Forbidden,
-            "preview share does not allow this operation",
-        )
-        .await;
-    }
-    if !services.principal().permits_stream(method) {
-        return send_error(
-            stream,
-            403,
-            ErrorCode::Forbidden,
-            "this connection does not permit this stream",
-        )
-        .await;
+    let principal = services.principal();
+    if !principal.permits_stream(method) {
+        let (status, code, message) = match (method, &principal) {
+            (StreamMethod::ProtocolIdentity, _) => (
+                401, ErrorCode::Unauthorized, "connection authorization revoked",
+            ),
+            (_, Principal::PreviewShare { .. }) => (
+                403, ErrorCode::Forbidden, "preview share does not allow this operation",
+            ),
+            _ => (
+                403, ErrorCode::Forbidden, "this connection does not permit this stream",
+            ),
+        };
+        return send_error(stream, status, code, message).await;
     }
     if !services.admission_valid() {
         return send_error(
@@ -1005,7 +994,7 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
         StreamMethod::Pty => super::pty::handle(stream, services).await,
         StreamMethod::Live => super::live::handle(stream, services).await,
         StreamMethod::Sync => super::sync::handle(stream, services).await,
-        StreamMethod::ProtocolIdentity => handle_protocol_identity(stream, services).await,
+        StreamMethod::ProtocolIdentity => handle_protocol_identity(stream, services, principal).await,
         StreamMethod::AssetPreview => crate::dataplane::preview::handle(stream, services).await,
         StreamMethod::ServicePreview => {
             crate::dataplane::service_preview::handle(stream, services).await
@@ -1021,23 +1010,17 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
 async fn handle_protocol_identity(
     stream: &mut ServerStream,
     services: &PeerServices,
+    principal: Principal,
 ) -> Result<()> {
-    if !services
-        .principal()
-        .permits_stream(StreamMethod::ProtocolIdentity)
-    {
-        return send_error(
-            stream,
-            401,
-            ErrorCode::Unauthorized,
-            "connection authorization revoked",
-        )
-        .await;
-    }
     stream.read_body(0).await?;
-    let body = serde_json::to_vec(&ProtocolIdentity {
-        web_protocol: WEB_PROTOCOL_VERSION,
-    })?;
+    let body = if matches!(principal, Principal::Pairing) {
+        serde_json::to_vec(&ProtocolIdentity {
+            web_protocol: WEB_PROTOCOL_VERSION,
+        })?
+    } else {
+        let identity = router::peer_identity(&services.state, services.access.transport).await;
+        serde_json::to_vec(&identity)?
+    };
     send_success_body(stream, &body).await
 }
 

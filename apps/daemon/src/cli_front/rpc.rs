@@ -189,23 +189,23 @@ impl Rpc {
         data: ClientEndpoint,
         monitor: tokio::task::JoinHandle<()>,
     ) -> Result<Self, ConnectError> {
-        let hello: HelloResult = action(&data, "connection.identity", Value::Null, "hello")
+        let identity = exchange(&data, genehub_proto::PROTOCOL_IDENTITY_METHOD, Vec::new())
             .await
             .map_err(|error| match error {
                 RpcError::Remote(error) => ConnectError::Rejected(error),
                 RpcError::Transport(message) => ConnectError::Unavailable(message),
                 RpcError::Protocol(message) => ConnectError::Protocol(message),
             })?;
-        if !web_protocol_supported(hello.web_protocol) {
-            return Err(web_protocol_mismatch(
-                "the remote daemon",
-                hello.web_protocol,
-            ));
+        let version: genehub_proto::ProtocolIdentity =
+            serde_json::from_slice(&identity).map_err(|error| ConnectError::Protocol(error.to_string()))?;
+        if !web_protocol_supported(version.web_protocol) {
+            return Err(web_protocol_mismatch("the remote daemon", version.web_protocol));
         }
         Ok(Self {
             endpoint: data,
             transport_monitor: monitor,
-            hello,
+            hello: serde_json::from_slice(&identity)
+                .map_err(|error| ConnectError::Protocol(format!("invalid peer identity: {error}")))?,
             live_allowed: true,
         })
     }

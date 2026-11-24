@@ -1371,17 +1371,11 @@ export class Client {
       return;
     }
 
-    requireProtocolVersion(await this.protocolIdentityOn(endpoint));
-    const identity = await this.rpc(endpoint, { type: "connection.identity" });
-    if (identity?.type !== "hello") {
-      throw new PeerAuthenticationError("the encrypted peer identity was not returned");
-    }
-    requireProtocolVersion(identity.data.webProtocol);
-    this.verifyIdentity(identity.data);
+    const identity = await this.identityOn(endpoint);
     if (!this.isCurrentEpoch(epoch) || this.endpoint !== endpoint) return;
-    this.identity = identity.data;
-    if (!this.bulkDial && identity.data.transport === "forwarded" && this.options.credential && identity.data.dataChannelUrl && this.options.separateDataChannel !== false) {
-      this.bulkDial = { url: identity.data.dataChannelUrl };
+    this.identity = identity;
+    if (!this.bulkDial && identity.transport === "forwarded" && this.options.credential && identity.dataChannelUrl && this.options.separateDataChannel !== false) {
+      this.bulkDial = { url: identity.dataChannelUrl };
     }
     this.failure = null;
     // Completing E2EE proves identity, but not that the carrier is healthy.
@@ -1597,13 +1591,13 @@ export class Client {
     );
   }
 
-  private async protocolIdentityOn(endpoint: DataEndpoint): Promise<number> {
+  private async identityOn(endpoint: DataEndpoint, timeoutMs = 10_000): Promise<HelloResult> {
     const stream = endpoint.open({
       version: DATA_PLANE_VERSION,
       method: "protocol.identity",
       metadata: null,
       bodyLength: 0,
-      timeoutMs: 10_000,
+      timeoutMs,
     });
     const operation = (async () => {
       await stream.finish();
@@ -1616,7 +1610,7 @@ export class Client {
         throw new PeerAuthenticationError(`protocol.identity failed (${head.status})`);
       }
       const value = await collectBody(stream.body(), 8 * 1024);
-      const identity = JSON.parse(decoder.decode(value)) as { webProtocol?: unknown };
+      const identity = JSON.parse(decoder.decode(value)) as HelloResult;
       if (
         typeof identity.webProtocol !== "number" ||
         !Number.isSafeInteger(identity.webProtocol) ||
@@ -1624,9 +1618,11 @@ export class Client {
       ) {
         throw new PeerAuthenticationError("daemon 返回了无效的业务协议版本");
       }
-      return identity.webProtocol;
+      requireProtocolVersion(identity.webProtocol);
+      this.verifyIdentity(identity);
+      return identity;
     })();
-    return withTimeout(operation, 10_000, "protocol.identity 超时", () =>
+    return withTimeout(operation, timeoutMs, "protocol.identity 超时", () =>
       stream.reset(DataReset.Timeout),
     );
   }
@@ -2118,11 +2114,7 @@ export class Client {
     if (!epoch || !endpoint) return;
     this.heartbeatInFlight = true;
     try {
-      await this.rpc(
-        endpoint,
-        { type: "connection.identity" },
-        this.options.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS,
-      );
+      await this.identityOn(endpoint, this.options.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS);
       if (this.epoch === epoch && this.state === "ready" && !this.stopped) {
         this.scheduleHeartbeat();
       }
@@ -2220,9 +2212,8 @@ export class Client {
   private async switchEndpoint(next: DataEndpoint, base: DataEndpoint, epoch: symbol): Promise<boolean> {
     if (next === base) throw new DataPlaneError("RTC provider must create a fresh endpoint");
     await next.ready();
-    const identity = await this.rpc(next, { type: "connection.identity" });
-    if (identity?.type !== "hello" || identity.data.machineId !== this.identity?.machineId ||
-        identity.data.fingerprint !== this.identity.fingerprint) throw new PeerAuthenticationError("replacement connection identity mismatch");
+    const identity = await this.identityOn(next);
+    if (identity.machineId !== this.identity?.machineId || identity.fingerprint !== this.identity.fingerprint) throw new PeerAuthenticationError("replacement connection identity mismatch");
     if (this.stopped || this.endpoint !== base || this.epoch !== epoch) return false;
     // Read-only observers can reopen on the authenticated replacement.
     // Finish in-flight commands and finite transfers before switching paths.

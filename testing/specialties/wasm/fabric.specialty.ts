@@ -1,3 +1,4 @@
+import { readPeerIdentity } from "../../framework/drivers/client.ts";
 import { createServer, type Server, type Socket } from "node:net";
 import { createServer as createHttpServer, type IncomingMessage } from "node:http";
 import { AddressInfo } from "node:net";
@@ -166,7 +167,7 @@ defineSpecialty(
   fabricMeta(
     "specialty.wasm.fabric.rtc-is-offered-by-the-component-too",
     "The component daemon offers the direct RTC upgrade the native one does",
-    "connection.identity from the wasm daemon reports rtcSupported true, so a viewer that can reach this machine directly is not held on the relay by which build answered it",
+    "protocol.identity from the wasm daemon reports rtcSupported true, so a viewer that can reach this machine directly is not held on the relay by which build answered it",
     [
       "the guest silently loses the RTC upgrade and every viewer stays on the slower relay path",
       "rtc_supported is answered per build rather than by what the shell can carry",
@@ -175,11 +176,10 @@ defineSpecialty(
   ),
   async (t) => {
     await withOpened(t, async (opened) => {
-      const identity = await opened.client.call({ type: "connection.identity" });
-      if (identity?.type !== "hello") throw new Error("connection.identity failed");
+      const identity = await readPeerIdentity(opened.client);
       t.assertions.assert(
-        identity.data.rtcSupported === true,
-        `the component daemon disclaimed RTC: ${JSON.stringify(identity.data)}`,
+        identity.rtcSupported === true,
+        `the component daemon disclaimed RTC: ${JSON.stringify(identity)}`,
       );
     });
   },

@@ -1,4 +1,4 @@
-import { act } from "../../framework/drivers/client.ts";
+import { act, readPeerIdentity } from "../../framework/drivers/client.ts";
 import type { SessionPageResult } from "@genehub/proto";
 import {mkdirSync, readFileSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
@@ -13,7 +13,7 @@ defineSpecialty({
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   resources: {environments: 1, cpu: 2, memoryMb: 2048, io: 2, browser: 0},
   surfaces: ["daemon", "filesystem", "workbench-client"],
-  productInterfaces: ["session.page", "connection.identity", "session.updateMeta", "@genehub/workbench/client.close"],
+  productInterfaces: ["session.page", "protocol.identity", "session.updateMeta", "@genehub/workbench/client.close"],
   expectedDurationMs: 30000, timeoutMs: 180000,
 }, async t => {
   const o = await t.flows.main.openWorkspace({openRoot: t.openRoot, lease: t.env});
@@ -58,8 +58,8 @@ defineSpecialty({
     const controlMs: number[] = [];
     for (let n = 0; n < 20; n++) {
       const at = performance.now();
-      const reply = await o.client.call({type: "connection.identity"}, {timeoutMs: 10000});
-      t.assertions.assert(reply?.type === "hello", "foreground control failed under history pressure");
+      const reply = await readPeerIdentity(o.client);
+      t.assertions.assert(reply.machineId === o.client.identity?.machineId, "foreground control failed under history pressure");
       controlMs.push(Math.round(performance.now() - at));
       await new Promise(resolve => setTimeout(resolve, 100));
     }

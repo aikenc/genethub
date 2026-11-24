@@ -1,4 +1,4 @@
-import type { BlobRef, DeviceInventory, DeviceRemoteChange, RoundTrunk, SessionPageResult, SessionSummary } from "@genehub/proto";
+import type { BlobRef, DeviceInventory, DeviceRemoteChange, HelloResult, RoundTrunk, SessionPageResult, SessionSummary } from "@genehub/proto";
 import { WebSocket } from "ws";
 import registered from "@genehub/proto/sync-registry" with { type: "json" };
 
@@ -27,6 +27,25 @@ export function act<Name extends Exclude<NamedRequest["type"], ActionName>>(
 export function act(client: Client, name: NamedRequest["type"], args: unknown) {
   if (registered.call.resultActions.includes(name)) return client.act(name as ActionName, args as ActionArgs<ActionName>);
   return client.call({ type: name, payload: args } as NamedRequest);
+}
+
+/** Sample the authenticated identity on the control path under test. */
+export async function readPeerIdentity(client: Client, timeoutMs = 10_000): Promise<HelloResult> {
+  const stream = client.stream({ method: "protocol.identity", metadata: null, bodyLength: 0, timeoutMs });
+  await stream.finish();
+  const head = await stream.responseHead;
+  if (head.status !== 200) throw new Error(`identity exchange failed (${head.status})`);
+  const parts: Buffer[] = [];
+  let received = 0;
+  for await (const chunk of stream.body()) {
+    received += chunk.byteLength;
+    if (received > 8 * 1024) {
+      stream.reset();
+      throw new Error("identity response exceeded its limit");
+    }
+    parts.push(Buffer.from(chunk));
+  }
+  return JSON.parse(Buffer.concat(parts).toString("utf8")) as HelloResult;
 }
 
 type WatchOptions = NonNullable<Parameters<Client["watchScope"]>[1]>;

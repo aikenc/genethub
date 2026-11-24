@@ -72,8 +72,6 @@ pub enum Request {
     ClientDebug(crate::ClientDebugRequest),
     /// Returns machine metadata only after the channel key is active, so a
     /// forwarding service cannot read a user's alias or fingerprint.
-    #[serde(rename = "connection.identity")]
-    ConnectionIdentity,
     // -- agents ------------------------------------------------------------
     /// Re-probe the machine. Used after the user installs an agent so they do
     /// not have to restart anything.
@@ -458,7 +456,6 @@ pub enum Reply {
     PreviewFeedback(crate::PreviewFeedbackResponse),
     #[serde(rename = "client.debug")]
     ClientDebug(crate::ClientDebugResponse),
-    Hello(HelloResult),
     #[serde(rename_all = "camelCase")]
     AgentTestResult {
         passed: bool,

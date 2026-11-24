@@ -6,10 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use genehub_proto::{
-    ErrorCode, HelloResult, ProtocolError, Reply, Request, SessionAgentTarget, TransportKind,
-    WEB_PROTOCOL_VERSION,
-};
+use genehub_proto::{ErrorCode, ProtocolError, Reply, Request, SessionAgentTarget, TransportKind};
 
 pub(crate) mod views;
 
@@ -635,6 +632,52 @@ pub(crate) async fn agent_infos(state: &Shared) -> Vec<genehub_proto::AgentInfo>
     agents
 }
 
+pub(crate) async fn peer_identity(
+    state: &Shared,
+    transport: TransportKind,
+) -> genehub_proto::HelloResult {
+    let independent_preview = crate::static_preview::enabled();
+    genehub_proto::HelloResult {
+        data_channel_url: match state.remote.get() {
+            Some(remote) => remote.status().await.channels
+                .and_then(|lanes| lanes.into_iter().find(|lane| lane.id == 1))
+                .map(|lane| lane.url),
+            None => None,
+        },
+        daemon_version: state.version.clone(),
+        daemon_instance_id: crate::cli_front::update_runtime().instance_id,
+        web_protocol: genehub_proto::WEB_PROTOCOL_VERSION,
+        machine_id: state.machine.machine_id.clone(),
+        fingerprint: state.machine.fingerprint(),
+        transport,
+        machine_name: crate::link::default_display_name(),
+        rtc_supported: crate::dataplane::rtc::SUPPORTED,
+        features: Some(vec![
+            "fabric.channels.v1".to_string(),
+            "asset.preview.image.v1".to_string(),
+            "service.preview.v1".to_string(),
+            "session.input.v1".to_string(),
+            "session.create-id.v1".to_string(),
+            "session.prepare.v1".to_string(),
+            "session.file-upload.v1".to_string(),
+            "agent-tag-routing.v1".to_string(),
+            genehub_proto::SPEECH_FEATURE_TRANSCRIBE.to_string(),
+            genehub_proto::SPEECH_FEATURE_PARTIAL.to_string(),
+            genehub_proto::SPEECH_FEATURE_CONTEXT_PREVIEW.to_string(),
+            genehub_proto::SPEECH_FEATURE_FEEDBACK.to_string(),
+        ].into_iter()
+            .chain(crate::file_access::machine_files_supported().then(|| "asset.preview.machine-file.v1".to_string()))
+            .chain(independent_preview.then_some([
+                "asset.preview.independent.v1",
+                "asset.preview.independent.service.v1",
+                "asset.preview.independent.review.v1",
+                "asset.preview.independent.storage.v1",
+            ]).into_iter().flatten().map(str::to_owned))
+            .collect()),
+        isolation: Some(crate::isolation::report()),
+    }
+}
+
 async fn dispatch(
     state: &Shared,
     transport: TransportKind,
@@ -651,45 +694,6 @@ async fn dispatch(
         }).await,
         Request::ClientDebug(request) => Box::pin(async move {
             state.client_debug.handle(request).await.map(Reply::ClientDebug)
-        }).await,
-        Request::ConnectionIdentity => Box::pin(async move {
-            Ok(Reply::Hello(HelloResult {
-                data_channel_url: match state.remote.get() {
-                    Some(remote) => remote.status().await.channels
-                        .and_then(|lanes| lanes.into_iter().find(|lane| lane.id == 1))
-                        .map(|lane| lane.url),
-                    None => None,
-                },
-                daemon_version: state.version.clone(),
-                daemon_instance_id: crate::cli_front::update_runtime().instance_id,
-                web_protocol: WEB_PROTOCOL_VERSION,
-                machine_id: state.machine.machine_id.clone(),
-                fingerprint: state.machine.fingerprint(),
-                transport,
-                machine_name: crate::link::default_display_name(),
-                rtc_supported: crate::dataplane::rtc::SUPPORTED,
-                features: Some(vec![
-                    "fabric.channels.v1".to_string(),
-                    "asset.preview.image.v1".to_string(),
-                    "service.preview.v1".to_string(),
-                    "session.input.v1".to_string(),
-                    "session.create-id.v1".to_string(),
-                    "session.prepare.v1".to_string(),
-                    "session.file-upload.v1".to_string(),
-                    "agent-tag-routing.v1".to_string(),
-                    genehub_proto::SPEECH_FEATURE_TRANSCRIBE.to_string(),
-                    genehub_proto::SPEECH_FEATURE_PARTIAL.to_string(),
-                    genehub_proto::SPEECH_FEATURE_CONTEXT_PREVIEW.to_string(),
-                    genehub_proto::SPEECH_FEATURE_FEEDBACK.to_string(),
-                ].into_iter()
-                    .chain(crate::file_access::machine_files_supported().then(|| "asset.preview.machine-file.v1".to_string()))
-                    .chain(crate::static_preview::enabled().then(|| "asset.preview.independent.v1".to_string()))
-                    .chain(crate::static_preview::enabled().then(|| "asset.preview.independent.service.v1".to_string()))
-                    .chain(crate::static_preview::enabled().then(|| "asset.preview.independent.review.v1".to_string()))
-                    .chain(crate::static_preview::enabled().then(|| "asset.preview.independent.storage.v1".to_string()))
-                    .collect()),
-                isolation: Some(crate::isolation::report()),
-            }))
         }).await,
         Request::AgentRefresh => Box::pin(async move {
             state.registry.refresh(&state.providers().await).await;

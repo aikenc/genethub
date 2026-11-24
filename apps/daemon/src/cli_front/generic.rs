@@ -96,7 +96,7 @@ async fn execute_call(
     // keep the credentials inside the pairing and account clients.
     if matches!(
         name,
-        "connection.identity" | "device.claim" | "hub.connect" | "hub.trial" | "hub.claimLink"
+        "device.claim" | "hub.connect" | "hub.trial" | "hub.claimLink"
     ) {
         return Err(CliFailure::invalid_args(
             "use the dedicated connection command",

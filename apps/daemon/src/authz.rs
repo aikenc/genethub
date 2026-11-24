@@ -56,10 +56,7 @@ impl Principal {
 
     pub fn permits(&self, request: &Request) -> bool {
         match self {
-            Self::PreviewShare { .. } => matches!(
-                request,
-                Request::ConnectionIdentity | Request::PreviewFeedback(_)
-            ),
+            Self::PreviewShare { .. } => matches!(request, Request::PreviewFeedback(_)),
             Self::Pairing | Self::RevokedDevice { .. } | Self::Unauthenticated => false,
             _ => self.is_full(),
         }

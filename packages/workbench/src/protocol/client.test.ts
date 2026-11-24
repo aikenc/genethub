@@ -119,10 +119,7 @@ describe("the logical peer connection", () => {
       webProtocol: WEB_PROTOCOL_VERSION,
     });
     const types = queue.latest().sent.map((message) => message.type);
-    expect(types.indexOf("protocol.identity")).toBeGreaterThanOrEqual(0);
-    expect(types.indexOf("connection.identity")).toBeGreaterThan(
-      types.indexOf("protocol.identity"),
-    );
+    expect(types.filter(type => type !== "hello")).toEqual(["protocol.identity"]);
     client.close();
   });
 
@@ -270,9 +267,6 @@ describe("the logical peer connection", () => {
     await waitFor(() => client.connectionState === "ready");
 
     expect(queue.latest().sent.map((message) => message.type)).not.toContain("protocol.identity");
-    expect(queue.latest().sent.map((message) => message.type)).not.toContain(
-      "connection.identity",
-    );
     client.close();
   });
 
@@ -377,7 +371,7 @@ describe("the logical peer connection", () => {
       // application replies stall; this must not masquerade as physical loss.
       queue.latest().silenceRpc();
       await waitFor(() => phases.includes("application-heartbeat-delayed"), 500);
-      await waitFor(() => queue.latest().sent.filter(message => message.type === "connection.identity").length >= 3, 500);
+      await waitFor(() => queue.latest().sent.filter(message => message.type === "protocol.identity").length >= 3, 500);
       expect(client.connectionState).toBe("ready");
       expect(queue.sockets).toHaveLength(1);
       expect(client.logicalConnectionId).toBe(owner);
@@ -390,7 +384,7 @@ describe("the logical peer connection", () => {
     const { client, socket } = await connected({ heartbeatMs: 15 });
     await waitFor(
       () =>
-        socket.sent.filter((message) => message.type === "connection.identity").length >= 3,
+        socket.sent.filter((message) => message.type === "protocol.identity").length >= 3,
       500,
     );
     expect(client.connectionState).toBe("ready");
@@ -615,7 +609,7 @@ describe("RPC exchanges are independent logical streams", () => {
 
   it("bounds offline queues and applies per-exchange deadlines", async () => {
     // Keep the 5ms deadline, but do not spend it on real crypto scheduling
-    // during connection.identity. Advance time only for the exchange under test.
+    // during protocol.identity. Advance time only for the exchange under test.
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     let offline: Client | undefined;
     let client: Client | undefined;

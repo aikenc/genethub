@@ -1,5 +1,4 @@
-import { act } from "../../framework/drivers/client.ts";
-import { observeScope, type ScopePublication } from "../../framework/drivers/client.ts";
+import { act, observeScope, readPeerIdentity, type ScopePublication } from "../../framework/drivers/client.ts";
 import type { CatalogSessionRow, SessionPageResult } from "@genehub/proto";
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
@@ -196,7 +195,7 @@ defineSpecialty({...base,
     t.assertions.assert(state.size===1300&&initialParts>16,"fixture must exceed the live batch part budget");
     const logicalOwner=peer.logicalConnectionId;
     const keepAliveReads:Array<Promise<unknown>>=[];
-    keepAlive=setInterval(()=>{const read=peer!.call({type:"connection.identity"},{timeoutMs:60000});void read.catch(()=>{});keepAliveReads.push(read);},4000);
+    keepAlive=setInterval(()=>{const read=readPeerIdentity(peer!,60000);void read.catch(()=>{});keepAliveReads.push(read);},4000);
     socket!.pause();const start=performance.now();let foregroundMax=0;
     for(let revision=2;revision<=5;revision++){
       project(revision);

@@ -286,18 +286,14 @@ export class FakeSocket implements WebSocketLike {
         );
         return;
       }
-      await this.respond(
-        id,
-        { status: 200, metadata: null },
-        new TextEncoder().encode(
-          JSON.stringify({
-            webProtocol:
-              identity.webProtocol ??
-              this.options.identity?.webProtocol ??
-              WEB_PROTOCOL_VERSION,
-          }),
-        ),
-      );
+      if (this.silent || this.options.autoIdentity === false) return;
+      const reply: HelloResult = {
+        daemonVersion: "test", daemonInstanceId: "test-daemon-instance",
+        webProtocol: WEB_PROTOCOL_VERSION, machineId: "m_test", machineName: "测试机器",
+        fingerprint: "AAAA-BBBB", transport: this.hello?.auth.type === "loopback" ? "loopback" : "forwarded",
+        rtcSupported: false, ...this.options.identity, ...identity,
+      };
+      await this.respond(id, { status: 200, metadata: null }, new TextEncoder().encode(JSON.stringify(reply)));
       return;
     }
     if (method === "live") {
@@ -327,23 +323,6 @@ export class FakeSocket implements WebSocketLike {
       });
       this.streams.set(id, stream);
       if (this.silent) return;
-      if (request.type === "connection.identity" && this.options.autoIdentity !== false) {
-        this.reply(id, {
-          type: "hello",
-          data: {
-            daemonVersion: "test",
-            daemonInstanceId: "test-daemon-instance",
-            webProtocol: WEB_PROTOCOL_VERSION,
-            machineId: "m_test",
-            machineName: "测试机器",
-            fingerprint: "AAAA-BBBB",
-            transport: this.hello?.auth.type === "loopback" ? "loopback" : "forwarded",
-            rtcSupported: false,
-            ...this.options.identity,
-            ...identity,
-          },
-        });
-      }
       return;
     }
 

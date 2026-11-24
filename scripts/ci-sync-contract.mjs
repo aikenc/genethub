@@ -20,6 +20,7 @@ const syncReads = [
 ];
 
 const removedRequests = [
+  "connection.identity",
   "agent.list", "agent.requests", "agent.reload", "agent.reset", "agent.logs", "caller.authority", "diagnostics.snapshot", "log.tail", "directory.list",
   "speech.context.preview", "catalog.sync", "update.downloadState", "pty.open", "pty.write", "pty.resize", "pty.close",
   "session.setModel", "session.setMode", "session.setEffort", "session.setFast", "session.setRuntimeAxis",

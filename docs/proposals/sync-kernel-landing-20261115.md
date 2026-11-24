@@ -329,7 +329,7 @@ Carrier       loopback WS / Fabric / RTC
 ### 9.2 目标形态
 
 ```text
-握手    沿用载体认证、protocol.identity 与 connection.identity
+握手    载体认证后，protocol.identity 一次返回业务版本和对端身份
 能力    P0 定义同步 schema、订阅范围和动作形状的载体
 sync    有界订阅与快照恢复：get/watch/drop/ops/unknown（以 v9 第 4、6 节为准）
 call    一种信封：{key, name, args, ifToken, opId} → 结果或错误
