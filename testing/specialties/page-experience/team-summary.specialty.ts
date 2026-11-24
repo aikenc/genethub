@@ -18,7 +18,7 @@ for (const width of [390, 1280]) defineSpecialty({
     b = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: otherLease });
     const first = await t.flows.main.createBuiltinSession(a.client, a.workspaceId), second = await t.flows.main.createBuiltinSession(b.client, b.workspaceId);
     for (const [o, id, label] of [[a, first, "甲"], [b, second, "乙"]] as const) {
-      await o.client.call({ type: "session.rename", payload: { sessionId: id, title: `${label}机器专属会话` } });
+      await o.client.call({ type: "session.updateMeta", payload: { sessionId: id, title: `${label}机器专属会话` } });
       await o.client.call({ type: "workspace.rename", payload: { workspaceId: o.workspaceId, name: `${label}机器项目` } });
     }
     const note = join(otherLease.workspace, "remote-artifact.md");

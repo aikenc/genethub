@@ -64,7 +64,7 @@ function modelCase(
       timeoutMs: 120_000,
       resources: { environments: 1, cpu: 1, memoryMb: 768, io: 1, browser: 0, pool: "standard" },
       surfaces: ["genet-cli", "daemon", "agent"],
-      productInterfaces: ["genet-cli", "settings.agentPreferences", "session.createRouted", "session.route"],
+      productInterfaces: ["genet-cli", "settings.agentPreferences", "session.create", "session.route"],
     },
     async (t) => {
       const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });

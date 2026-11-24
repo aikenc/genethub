@@ -3,8 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use genehub_proto::{FileNode, GitStatus};
-use serde::Deserialize;
+use genehub_proto::FileNode;
 use serde_json::json;
 
 use super::sync::{Objects, Projection};
@@ -15,8 +14,7 @@ const SIGNAL_CHECK: Duration = Duration::from_millis(150);
 /// Sparse reconciliation covers notifications lost by a backing filesystem.
 const CONTROL_RECONCILIATION: Duration = Duration::from_secs(120);
 
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct TreeQuery {
     pub workspace_id: String,
     pub path: Option<String>,
@@ -184,22 +182,4 @@ fn append_node(mut node: FileNode, objects: &mut Objects) -> anyhow::Result<()> 
         "file tree contains indistinguishable paths"
     );
     Ok(())
-}
-
-pub(super) fn git_objects(status: GitStatus) -> anyhow::Result<Objects> {
-    let GitStatus {
-        branch,
-        clean,
-        changes,
-    } = status;
-    let mut objects = Objects::new();
-    let mut order = Vec::with_capacity(changes.len());
-    for change in changes {
-        let key = json!([change.path, change.staged]).to_string();
-        order.push(key.clone());
-        objects.insert(key, serde_json::to_value(change)?);
-    }
-    objects.insert("order".into(), serde_json::to_value(order)?);
-    objects.insert("meta".into(), json!({ "branch": branch, "clean": clean }));
-    Ok(objects)
 }

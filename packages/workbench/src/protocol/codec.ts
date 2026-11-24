@@ -1,6 +1,7 @@
 import type { Call, Reply, Request } from "@genehub/proto";
+import routes from "@genehub/proto/view-routes" with { type: "json" };
 
-export const WEB_PROTOCOL_VERSION = 11;
+export const WEB_PROTOCOL_VERSION = 12;
 export const CALL_METHOD = "call";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -29,21 +30,11 @@ export function protocolCodec(requested: number): ProtocolCodec {
   };
 }
 
-const subjects = [
-  ["sessionId", "session"], ["workspaceId", "workspace"], ["agentId", "agent"],
-  ["deviceId", "device"], ["ptyId", "pty"],
-] as const;
-
-const conditional = new Set<string>([
-  "agentSpace.configure", "agentSpace.changePlan", "fileAccess.configure",
-  "session.previewAnnotations.upsert", "session.previewAnnotations.remove",
-]);
+const { subjects, guards, receipts } = routes.call;
+const conditional = new Set(guards);
 
 function idField(name: string): string | undefined {
-  if (name === "session.create" || name === "session.createRouted") return "creationId";
-  if (name === "session.send") return "messageId";
-  if (name === "agentSpace.configure") return "actionId";
-  return undefined;
+  return Object.hasOwn(receipts, name) ? (receipts as Record<string, string>)[name] : undefined;
 }
 
 function objectArgs(args: unknown): args is Record<string, unknown> {
@@ -52,9 +43,9 @@ function objectArgs(args: unknown): args is Record<string, unknown> {
 
 function requestCall(request: Request): Call {
   const input: unknown = "payload" in request ? request.payload : undefined;
-  const subject = objectArgs(input) ? subjects.find(([field]) => typeof input[field] === "string") : undefined;
+  const subject = objectArgs(input) ? subjects.find(([field]) => field !== undefined && typeof input[field] === "string") : undefined;
   const call: Call = {
-    key: subject && objectArgs(input) ? JSON.stringify([subject[1], input[subject[0]]]) : "machine",
+    key: subject && objectArgs(input) ? JSON.stringify([subject[1], input[subject[0]!]]) : "machine",
     name: request.type,
     args: input,
   };

@@ -10,7 +10,7 @@ defineSpecialty({
   catches: ["activity filtered after history limit", "only first activity page read", "changed active cursor silently omits work", "source clock masks disconnection", "cold activity reads only opened sessions"],
   tags: ["core","session-pages","activity-pages"], llm: {default:"none"},
   requiredArtifacts: ["genet","genehub-host-local","genehub_guest.wasm"],
-  productInterfaces: ["session.page","session.archive","session.delete","session.get","session-coordination.json","@genehub/workbench/client"],
+  productInterfaces: ["session.page","session.updateMeta","session.delete","session.get","session-coordination.json","@genehub/workbench/client"],
   surfaces: ["daemon","filesystem","workbench-client"], expectedDurationMs:30000,timeoutMs:180000,
   resources:{environments:1,cpu:2,memoryMb:2048,io:2,browser:0},
 },async t => {
@@ -35,10 +35,10 @@ defineSpecialty({
     grow(870,9870);await new Promise(resolve=>setTimeout(resolve,5100));await measure("10000 metadata refresh");await measure("10000 metadata hot");
     const first=await o.client.call({type:"session.page",payload:{requests:[{workspaceId:null,limit:100,cursor:null,activeOnly:true}],includeArchived:true}});
     if(first?.type!=="sessionPages"||!first.data[0]?.nextCursor)throw Error("activity did not expose a second page");
-    await o.client.call({type:"session.rename",payload:{sessionId:ids[0]!,title:"moved during active pagination"}});
+    await o.client.call({type:"session.updateMeta",payload:{sessionId:ids[0]!,title:"moved during active pagination"}});
     const drift=await o.client.call({type:"session.page",payload:{requests:[{workspaceId:null,limit:100,cursor:first.data[0].nextCursor,activeOnly:true}],includeArchived:true}});
     t.assertions.assert(drift?.type==="sessionPages"&&Boolean(drift.data[0]?.error?.includes("activity changed")),"changed active cursor masqueraded as a complete page");
-    await o.client.call({type:"session.archive",payload:{sessionId:ids[0]!,archived:true}});await measure("archived obligations retained");
+    await o.client.call({type:"session.updateMeta",payload:{sessionId:ids[0]!,archived:true}});await measure("archived obligations retained");
     o.client.close();o.daemon.stop();await o.mock.stop();o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
     await measure("10000 metadata cold recovery");
     publish(2,Date.now()-130000);

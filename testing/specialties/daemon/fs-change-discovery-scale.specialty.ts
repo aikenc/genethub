@@ -15,7 +15,7 @@ defineSpecialty({
   catches: ["background passes re-read every unchanged file", "timer tick reads every project's hook directory", "team tick issues one session read per pending task", "incremental reads miss own writes", "cursor returns unchanged sessions", "external edits never reach an unscoped view", "scoped reads serve a stale index"],
   tags: ["sync-kernel-gate", "core", "scale", "fs-change-discovery"], llm: { default: "none" },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
-  productInterfaces: ["workspace.open", "session.create", "session.rename", "session list --since", "session.page", "tools/team.py hook", "meta.json on disk"],
+  productInterfaces: ["workspace.open", "session.create", "session.updateMeta", "session list --since", "session.page", "tools/team.py hook", "meta.json on disk"],
   surfaces: ["daemon", "tools/team.py", "genet-cli", "filesystem"],
   expectedDurationMs: 180_000, timeoutMs: 480_000,
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 2, browser: 0 },
@@ -101,7 +101,7 @@ defineSpecialty({
     while (!changes.complete) changes = cli(["session", "list", ...scope, "--since", changes.cursor]);
     const quiet = cli(["session", "list", ...scope, "--since", changes.cursor]);
     t.assertions.assert(quiet.sessions.length === 0 && quiet.removed.length === 0 && quiet.reset === false, `a quiet cursor returned rows: ${JSON.stringify(quiet).slice(0, 300)}`);
-    await call({ type: "session.rename", payload: { sessionId: created.data.id, title: "renamed while synced" } });
+    await call({ type: "session.updateMeta", payload: { sessionId: created.data.id, title: "renamed while synced" } });
     const renamed = cli(["session", "list", ...scope, "--since", quiet.cursor]);
     t.assertions.assert(renamed.sessions.length === 1 && renamed.sessions[0].id === created.data.id && renamed.sessions[0].title === "renamed while synced",
       `the cursor did not return exactly the renamed session: ${JSON.stringify(renamed.sessions.map((s: { id: string }) => s.id))}`);

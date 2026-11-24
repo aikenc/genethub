@@ -30,7 +30,7 @@ defineJourney(
       });
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
       await opened.client.call({
-        type: "session.setMode",
+        type: "session.configure",
         payload: { sessionId, modeId: "acceptEdits" },
       });
       await t.flows.main.sendPrompt(

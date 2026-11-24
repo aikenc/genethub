@@ -49,7 +49,7 @@ import {
 } from "../dataplane";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncPart, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES, readMessages } from "./sync";
-import { agentRequestsFromSync, agentsFromSync, directoryBatchFromSync, directorySyncHints, fileTreeFromSync, gitStatusFromSync, isSessionRead, processesFromSync, readObservedView, readViewReply, syncReadForRequest } from "./sync-views";
+import { directoryBatchFromSync, directorySyncHints, fileTreeFromSync, isSessionRead, readObservedView, readViewReply, syncReadForRequest, viewData } from "./sync-views";
 import {
   CALL_METHOD,
   WEB_PROTOCOL_VERSION,
@@ -494,7 +494,7 @@ export class Client {
     workspaceId: string,
     onChange: (status: GitStatus) => void, onError: (problem: string) => void,
   ): () => void {
-    return this.followSync("git-status", objects => readObservedView(objects, gitStatusFromSync, onChange, onError), {
+    return this.followSync("git-status", objects => readObservedView(objects, rows => viewData("git-status", rows, "gitStatus"), onChange, onError), {
       query: { workspaceId }, onError,
     });
   }
@@ -529,7 +529,7 @@ export class Client {
     const last = this.lastProcesses;
     if (last) this.callListener(() => listener(last));
     this.stopProcessesSync ??= this.followSync("processes", objects => {
-      const rows = processesFromSync(objects);
+      const rows = viewData("processes", objects, "processes");
       this.lastProcesses = rows;
       for (const receive of this.processListeners) this.callListener(() => receive(rows));
     });
@@ -546,7 +546,7 @@ export class Client {
   onAgents(listener: (agents: AgentInfo[]) => void): () => void {
     this.agentsListeners.add(listener);
     this.stopAgentsSync ??= this.followSync("agents", objects => {
-      const agents = agentsFromSync(objects);
+      const agents = viewData("agents", objects, "agents");
       for (const notify of this.agentsListeners) this.callListener(() => notify(agents));
     });
     return () => {
@@ -626,7 +626,7 @@ export class Client {
 
   onAgentRequests(listener: (requests: AgentUserRequest[], initial: boolean) => void): () => void {
     return this.followSync("agent-requests", (objects, initial) =>
-      listener(agentRequestsFromSync(objects), initial));
+      listener(viewData("agent-requests", objects, "agentRequests"), initial));
   }
 
   connect(): void {

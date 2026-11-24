@@ -8,7 +8,7 @@ defineSpecialty({
   tags: ["page-experience", "session-catalog", "catalog-initial-display"], runner: "playwright", llm: { default: "mock" },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 1, browser: 1, pool: "browser" },
-  surfaces: ["workbench-ui", "daemon", "tcp"], productInterfaces: ["@genehub/workbench", "session.create", "session.rename", "session.delete", "session.list"],
+  surfaces: ["workbench-ui", "daemon", "tcp"], productInterfaces: ["@genehub/workbench", "session.create", "session.updateMeta", "session.delete", "session.list"],
   expectedDurationMs: 120000, timeoutMs: 240000,
 }, async t => {
   const o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
@@ -16,7 +16,7 @@ defineSpecialty({
   let link: Awaited<ReturnType<typeof startSharedBottleneck>> | undefined;
   try {
     const target = await t.flows.main.createBuiltinSession(o.client, o.workspaceId);
-    await o.client.call({ type: "session.rename", payload: { sessionId: target, title: "实际首次列表记录" } });
+    await o.client.call({ type: "session.updateMeta", payload: { sessionId: target, title: "实际首次列表记录" } });
     // Constrain the real opaque carrier after Host discovery, so the
     // actual workbench mounts while its native handshake remains pending.
     link = await startSharedBottleneck(daemonEndpoint(o.daemon).url, { bandwidthMbps: 100, rttMs: 5000 });
@@ -35,10 +35,10 @@ defineSpecialty({
     await browser.close(); browser = undefined;
     await link.stop(); link = undefined;
     const next = await t.flows.main.createBuiltinSession(o.client, o.workspaceId);
-    await o.client.call({ type: "session.rename", payload: { sessionId: next, title: "真实首读故障后恢复" } });
+    await o.client.call({ type: "session.updateMeta", payload: { sessionId: next, title: "真实首读故障后恢复" } });
     for (let i = 0; i < 50; i++) await Promise.all(Array.from({ length: 20 }, () => t.flows.main.createBuiltinSession(o.client, o.workspaceId)));
     // Keep the recovery witness in the bounded first page, after seeding.
-    await o.client.call({ type: "session.rename", payload: { sessionId: next, title: "真实首读故障后恢复" } });
+    await o.client.call({ type: "session.updateMeta", payload: { sessionId: next, title: "真实首读故障后恢复" } });
     // The current directory loads a bounded 100-row head rather than the
     // former whole catalog; constrain that real smaller response sufficiently
     // to exceed its existing read deadline, without extending any timeout.

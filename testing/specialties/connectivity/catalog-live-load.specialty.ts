@@ -11,7 +11,7 @@ defineSpecialty({
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   resources: { environments: 1, cpu: 4, memoryMb: 4096, io: 2, browser: 0 },
   surfaces: ["daemon", "agent", "filesystem", "workbench-client"],
-  productInterfaces: ["workspace.open", "session.create", "session.send", "session.list", "session.rename", "session.archive", "session.delete", "process.workspaceList"],
+  productInterfaces: ["workspace.open", "session.create", "session.send", "session.list", "session.updateMeta", "session.delete", "process.workspaceList"],
   expectedDurationMs: 90000, timeoutMs: 240000,
 }, async t => {
   const o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
@@ -70,8 +70,8 @@ defineSpecialty({
     await t.tools.waitUntil(() => logs[0]!.filter(e => e.type === "turnCompleted").length === 2, 10000);
     for (const pid of residentPids) process.kill(pid, 0);
     const fresh = await t.flows.main.createBuiltinSession(o.client, o.workspaceId);
-    await o.client.call({ type: "session.rename", payload: { sessionId: fresh, title: "New after shared reads" } });
-    await o.client.call({ type: "session.archive", payload: { sessionId: fresh, archived: true } });
+    await o.client.call({ type: "session.updateMeta", payload: { sessionId: fresh, title: "New after shared reads" } });
+    await o.client.call({ type: "session.updateMeta", payload: { sessionId: fresh, archived: true } });
     const visible = await o.client.call({ type: "session.list", payload: { workspaceId: o.workspaceId, includeArchived: false, lean: true } });
     const archived = await o.client.call({ type: "session.list", payload: { workspaceId: o.workspaceId, includeArchived: true, lean: false } });
     t.assertions.assert(visible?.type === "sessions" && !visible.data.some(s => s.id === fresh) && archived?.type === "sessions" && archived.data.some(s => s.id === fresh && s.title === "New after shared reads" && s.archived), "post-batch creation/rename/archive was hidden by a retained snapshot");

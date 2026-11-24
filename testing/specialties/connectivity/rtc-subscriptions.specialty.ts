@@ -196,12 +196,12 @@ client.connect();
         return p.attach(id);
       }, sessionId);
       t.assertions.assert(reopened.snapshot.items.length > 0, "history snapshot missing");
-      await opened.client.call({ type: "session.rename", payload: { sessionId, title: "after-reopen" } });
+      await opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: "after-reopen" } });
       await page.waitForFunction(() => (window as any).probe.events.some((e: any) => e.event.type === "titleChanged" && e.event.title === "after-reopen"));
       const beforeFallback = await page.evaluate(() => (window as any).probe.repairs.length);
       await page.evaluate(() => (window as any).probe.client.setRtcEnabled(false));
       await page.waitForFunction(offset => (window as any).probe.client.connectionState === "ready" && (window as any).probe.repairs.length > offset, beforeFallback, { timeout: 20000 });
-      await opened.client.call({ type: "session.rename", payload: { sessionId, title: "after-fallback" } });
+      await opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: "after-fallback" } });
       await page.waitForFunction(() => (window as any).probe.events.some((e: any) => e.event.type === "titleChanged" && e.event.title === "after-fallback"));
 
       // A paused relay cannot stop events owned by an independent RTC endpoint.
@@ -212,7 +212,7 @@ client.connect();
       relay.process.kill("SIGSTOP");
       try {
         await page.evaluate(() => (window as any).probe.client.call({ type: "workspace.list" }));
-        await opened.client.call({ type: "session.rename", payload: { sessionId, title: "during-baseline-outage" } });
+        await opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: "during-baseline-outage" } });
         await page.waitForFunction(() => (window as any).probe.events.some((e: any) => e.event.type === "titleChanged" && e.event.title === "during-baseline-outage"), null, { timeout: 10000 });
         t.assertions.assert(await page.evaluate(() => (window as any).probe.client.connectionState === "ready"), "healthy RTC was lost with the relay");
       } finally {
@@ -236,14 +236,14 @@ client.connect();
         return { reply: reply?.type, state: p.client.connectionState };
       }).catch(diagnosticFailure);
       t.assertions.assert(afterFault.reply === "workspaces" && afterFault.state === "ready", "new connection did not recover ordinary RPC");
-      await opened.client.call({ type: "session.rename", payload: { sessionId, title: "after-reconnect" } });
+      await opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: "after-reconnect" } });
       await page.waitForFunction(() => (window as any).probe.events.some((e: any) => e.event.type === "titleChanged" && e.event.title === "after-reconnect"));
       await page.evaluate(async (id) => {
         const p = (window as any).probe;
         await p.client.unsubscribe(id);
         p.events.length = 0;
       }, sessionId);
-      await opened.client.call({ type: "session.rename", payload: { sessionId, title: "while-unsubscribed" } });
+      await opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: "while-unsubscribed" } });
       await page.evaluate(() => (window as any).probe.client.call({ type: "workspace.list" }));
       const evidence = await page.evaluate(() => {
         const p = (window as any).probe;

@@ -53,7 +53,7 @@ defineSpecialty({
       const roundId = rounds.data.rounds[n % count]!.roundId;
       const [detail] = await Promise.all([
         reader.call({ type: "round.trunk.get", payload: { sessionId, roundId, trunkIndex: 0 } }),
-        opened.client.call({ type: "session.rename", payload: { sessionId, title: `responsive-${n}` } }),
+        opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: `responsive-${n}` } }),
       ]);
       t.assertions.assert(detail?.type === "roundTrunk", "detail read failed under load");
     }

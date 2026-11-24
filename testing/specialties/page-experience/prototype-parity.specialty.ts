@@ -11,7 +11,7 @@ for (const width of [390,744,768,820,1280]) defineSpecialty({
   tags: ["page-experience","prototype-parity","machine-connections"], runner: "playwright", llm: {default: "mock"}, retention: width===744,
   expectedDurationMs: 60_000, timeoutMs: 240_000,
   resources: {environments: 1,cpu: 3,memoryMb: 3072,io: 1,browser: 1,pool: "browser"},
-  surfaces: ["workbench-ui","daemon"], productInterfaces: ["@genehub/workbench","workspace.list","workspace.open","agentSpace.configure","session.create","session.page","session.archive","session.get"],
+  surfaces: ["workbench-ui","daemon"], productInterfaces: ["@genehub/workbench","workspace.list","workspace.open","agentSpace.configure","session.create","session.page","session.updateMeta","session.get"],
 }, async t => {
   const o = await t.flows.main.openWorkspace({openRoot: t.openRoot,lease:t.env});
   let browser: Awaited<ReturnType<typeof openWorkbenchPage>> | undefined;
@@ -24,7 +24,7 @@ for (const width of [390,744,768,820,1280]) defineSpecialty({
     t.assertions.assert(registered?.type === "workspace","root registration failed");
     const create = async (workspaceId:string,title:string) => {
       const id = await t.flows.main.createBuiltinSession(o.client,workspaceId);
-      await o.client.call({type:"session.rename",payload:{sessionId:id,title}}); return id;
+      await o.client.call({type:"session.updateMeta",payload:{sessionId:id,title}}); return id;
     };
     for(let i=1;i<=8;i++) await create(o.workspaceId,`前台会话${i}`);
     const spaces: WorkspaceInfo[]=[];

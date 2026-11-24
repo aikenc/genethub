@@ -12,7 +12,7 @@ for (const width of [390, 1280]) defineSpecialty({
   expectedDurationMs: 45_000, timeoutMs: 180_000,
   resources: { environments: 1, cpu: 2, memoryMb: 1536, io: 1, browser: 1, pool: "browser" },
   surfaces: ["workbench-ui", "daemon", "agent", "asset-preview"],
-  productInterfaces: ["@genehub/workbench", "workspace.list", "workspace.rename", "agentSpace.configure", "session.create", "session.send", "session.archive", "asset.preview"],
+  productInterfaces: ["@genehub/workbench", "workspace.list", "workspace.rename", "agentSpace.configure", "session.create", "session.send", "session.updateMeta", "asset.preview"],
 }, async t => {
   const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   let browser: Awaited<ReturnType<typeof openWorkbenchPage>> | undefined;
@@ -46,7 +46,7 @@ for (const width of [390, 1280]) defineSpecialty({
     writeFileSync(path.join(root, "deliverables", "progress.html"), '<!doctype html><meta charset="utf-8"><h1>TEAM_PROGRESS_FROM_MESSAGE</h1>');
     const create = async (workspaceId: string, title: string) => {
       const id = await t.flows.main.createBuiltinSession(opened.client, workspaceId);
-      await opened.client.call({ type: "session.rename", payload: { sessionId: id, title } });
+      await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title } });
       return id;
     };
     const snapshot = async (sessionId: string): Promise<SessionSnapshot> => {
@@ -60,17 +60,17 @@ for (const width of [390, 1280]) defineSpecialty({
     await create(qa.id, "验证会话二");
     const nested = await create(work.id, "深层工作会话");
     const history = await create(work.id, "已完成历史");
-    await opened.client.call({ type: "session.archive", payload: { sessionId: history, archived: true } });
+    await opened.client.call({ type: "session.updateMeta", payload: { sessionId: history, archived: true } });
     const pending = await create(qa.id, "归档问题会话");
     opened.mock.script({ tool: { name: "request_user_input", arguments: { questions: [{ id: "review", header: "验收", question: "请选择验收范围", options: [{ label: "桌面", description: "桌面验收" }, { label: "手机", description: "手机验收" }] }] } } });
     await t.flows.main.sendPrompt(opened.client, pending, "请确认验收范围");
     await t.tools.waitUntil(async () => (await snapshot(pending)).summary.interactionSummary?.count === 1, 30_000);
-    await opened.client.call({ type: "session.archive", payload: { sessionId: pending, archived: true } });
+    await opened.client.call({ type: "session.updateMeta", payload: { sessionId: pending, archived: true } });
     const failed = await create(work.id, "归档失败会话");
     opened.mock.script({ status: 400 });
     await t.flows.main.sendPrompt(opened.client, failed, "执行失败场景");
     await t.tools.waitUntil(async () => (await snapshot(failed)).summary.status === "failed", 30_000);
-    await opened.client.call({ type: "session.archive", payload: { sessionId: failed, archived: true } });
+    await opened.client.call({ type: "session.updateMeta", payload: { sessionId: failed, archived: true } });
     const plain = await create(plainReply.data.id, "另一项目普通会话");
     opened.mock.script({ text: "[团队进展](deliverables/progress.html)" });
     await t.flows.main.sendPrompt(opened.client, front, "请交付进展页面");

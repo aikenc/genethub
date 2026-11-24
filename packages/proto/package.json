@@ -7,6 +7,7 @@
   "types": "./bindings/index.ts",
   "exports": {
     ".": "./bindings/index.ts",
+    "./view-routes": "./src/view-routes.json",
     "./service-preview": "./bindings/service-preview.ts",
     "./remote-desktop": "./bindings/remote-desktop.ts"
   },

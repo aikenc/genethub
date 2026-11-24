@@ -91,7 +91,14 @@ mod tests {
             json!({"type": "subscribe", "payload": {"sessionId": "s", "sinceSeq": 1}}),
             json!({"type": "unsubscribe", "payload": {"sessionId": "s"}}),
         ] {
-            assert!(serde_json::from_value::<Request>(request).is_err());
+            let call = Call {
+                key: "machine".into(),
+                name: request["type"].as_str().unwrap().into(),
+                args: request.get("payload").cloned(),
+                if_token: None,
+                op_id: None,
+            };
+            assert!(call.decode().is_err());
         }
     }
 
@@ -165,8 +172,12 @@ mod tests {
         .expect("parse");
         match request {
             Request::SessionCreate {
-                model_id,
-                effort_id,
+                route:
+                    SessionCreationRoute::Concrete {
+                        model_id,
+                        effort_id,
+                        ..
+                    },
                 title,
                 ..
             } => {
@@ -181,7 +192,13 @@ mod tests {
             json!({"type": "session.fork", "payload": {"sessionId": "s", "turnId": "t"}}),
         )
         .expect("parse legacy fork");
-        assert!(matches!(fork, Request::SessionFork { target: None, .. }));
+        assert!(matches!(
+            fork,
+            Request::SessionFork {
+                destination: ForkDestination::Explicit { target: None },
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -203,15 +220,17 @@ mod tests {
         round_trip(Request::SessionFork {
             session_id: "source".into(),
             turn_id: "turn-7".into(),
-            target: Some(ForkTarget {
-                agent_id: "claude".into(),
-                workspace_id: Some("target-workspace".into()),
-                model_id: Some("sonnet".into()),
-                mode_id: None,
-                effort_id: None,
-                fast: None,
-                runtime_values: Default::default(),
-            }),
+            destination: ForkDestination::Explicit {
+                target: Some(ForkTarget {
+                    agent_id: "claude".into(),
+                    workspace_id: Some("target-workspace".into()),
+                    model_id: Some("sonnet".into()),
+                    mode_id: None,
+                    effort_id: None,
+                    fast: None,
+                    runtime_values: Default::default(),
+                }),
+            },
         });
     }
 

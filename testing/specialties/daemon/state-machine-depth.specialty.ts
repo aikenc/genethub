@@ -59,14 +59,14 @@ stateCase("workspace-rename-idempotent", "Repeating the same workspace rename is
 stateCase("session-unicode-rename", "Session titles preserve full Unicode", "session.get returns the exact title and unchanged id", ["title normalization", "emoji truncation", "rename remaps id"], async (t, opened) => {
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
   const title = "会话 Ελληνικά 🧬 e\u0301";
-  await opened.client.call({ type: "session.rename", payload: { sessionId: id, title } });
+  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title } });
   const reply = await opened.client.call({ type: "session.get", payload: { sessionId: id } });
   t.assertions.assert(reply?.type === "snapshot" && reply.data.summary.id === id && reply.data.summary.title === title, `title changed: ${JSON.stringify(reply)}`);
 });
 
 stateCase("session-last-rename-wins", "Sequential session renames converge to the final value", "both clients observe only the third title for the same id", ["stale rename wins", "client cache diverges"], async (t, opened) => {
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-  for (const title of ["first", "second", "third"]) await opened.client.call({ type: "session.rename", payload: { sessionId: id, title } });
+  for (const title of ["first", "second", "third"]) await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title } });
   const observer = await t.flows.main.openSecondClient(opened, "last-rename-observer");
   try {
     const reply = await observer.call({ type: "session.get", payload: { sessionId: id } });
@@ -76,22 +76,22 @@ stateCase("session-last-rename-wins", "Sequential session renames converge to th
 
 stateCase("archive-idempotent", "Archiving an already archived session is idempotent", "two archive=true calls leave one hidden session that appears once with includeArchived", ["duplicate archived entries", "second archive toggles state"], async (t, opened) => {
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-  await opened.client.call({ type: "session.archive", payload: { sessionId: id, archived: true } });
-  await opened.client.call({ type: "session.archive", payload: { sessionId: id, archived: true } });
+  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, archived: true } });
+  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, archived: true } });
   t.assertions.assert(!(await sessions(opened, false)).some((item) => item.id === id), "archived session remained live");
   t.assertions.assert((await sessions(opened, true)).filter((item) => item.id === id).length === 1, "archive duplicated session");
 });
 
 stateCase("unarchive-idempotent", "Restoring an already live session is idempotent", "two archive=false calls leave exactly one live session", ["duplicate live entries", "false toggles to archived"], async (t, opened) => {
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-  await opened.client.call({ type: "session.archive", payload: { sessionId: id, archived: false } });
-  await opened.client.call({ type: "session.archive", payload: { sessionId: id, archived: false } });
+  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, archived: false } });
+  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, archived: false } });
   t.assertions.assert((await sessions(opened, false)).filter((item) => item.id === id).length === 1, "unarchive duplicated or hid session");
 });
 
 stateCase("delete-archived-session", "An archived session can be permanently deleted", "the id disappears from both filtered and inclusive lists", ["delete ignores archived records", "tombstone remains listable"], async (t, opened) => {
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-  await opened.client.call({ type: "session.archive", payload: { sessionId: id, archived: true } });
+  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, archived: true } });
   await opened.client.call({ type: "session.delete", payload: { sessionId: id } });
   t.assertions.assert(!(await sessions(opened, false)).some((item) => item.id === id), "deleted archive appeared live");
   t.assertions.assert(!(await sessions(opened, true)).some((item) => item.id === id), "deleted archive remained inclusive");
@@ -159,7 +159,7 @@ stateCase("bulk-delete-mixed-tree", "Bulk delete removes files and a populated d
 
 stateCase("parallel-read-snapshot-consistent", "Parallel clients read one converged session snapshot", "eight simultaneous gets return the same id and title", ["per-client stale cache", "concurrent read mutates snapshot"], async (t, opened) => {
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-  await opened.client.call({ type: "session.rename", payload: { sessionId: id, title: "converged" } });
+  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title: "converged" } });
   const replies = await Promise.all(Array.from({ length: 8 }, () => opened.client.call({ type: "session.get", payload: { sessionId: id } })));
   t.assertions.assert(replies.every((reply) => reply?.type === "snapshot" && reply.data.summary.id === id && reply.data.summary.title === "converged"), `snapshots diverged: ${JSON.stringify(replies)}`);
 });
@@ -238,5 +238,91 @@ defineSpecialty({
     opened.client.close();
     opened.daemon.stop();
     await opened.mock.stop();
+  }
+});
+
+defineSpecialty({
+  id: "specialty.daemon.state-machine.space-action-receipt",
+  title: "A lost AgentSpace configuration reply survives restart",
+  oracle: "A competing write cannot overwrite a committed revision. Replaying the original action after restart returns its committed revision even after a later write. Reusing the same ID with different arguments is rejected.",
+  catches: ["lost durable receipt", "historical receipt returns current state", "lost reply re-executes registration", "conflicting use of an action ID"],
+  tags: ["core", "daemon", "state-machine-depth"], llm: { default: "none" },
+  expectedDurationMs: 20_000, timeoutMs: 90_000,
+  resources: { environments: 1, cpu: 1, memoryMb: 1024, io: 1, browser: 0 },
+  requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
+  surfaces: ["daemon", "workbench-client", "tcp"],
+  productInterfaces: ["agentSpace.configure", "workspace.list", "genet daemon"],
+}, async t => {
+  let opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+  const stop = async () => {
+    opened.client.close();
+    opened.daemon.stop();
+    await opened.mock.stop();
+  };
+  const state = async () => {
+    const reply = await opened.client.call({ type: "workspace.list" });
+    return reply?.type === "workspaces"
+      ? reply.data.find(row => row.id === opened.workspaceId)?.agentSpace : undefined;
+  };
+  const request = {
+    type: "agentSpace.configure" as const,
+    payload: {
+      workspaceId: opened.workspaceId, expectedRevision: 0, actionId: "space-receipt",
+      operation: { kind: "setLifecycle" as const, lifecycle: "persistent" },
+    },
+  };
+  try {
+    let socket: WebSocket | undefined;
+    const writer = await t.flows.main.openSecondClient(opened, "configuration-lost-reply", {
+      socketFactory(url) {
+        socket = new WebSocket(url);
+        return socket as unknown as WebSocketLike;
+      },
+    });
+    try {
+      if (!socket) throw Error("missing authenticated caller socket");
+      socket.pause();
+      let consumed = false;
+      const lost = writer.call(request).then(reply => { consumed = true; return reply; });
+      void lost.catch(() => {});
+      await t.tools.waitUntil(async () => (await state())?.revision === 1, 10_000);
+      t.assertions.assert(!consumed, "the caller received the supposedly lost reply");
+      writer.close();
+      await Promise.allSettled([lost]);
+    } finally {
+      socket?.resume();
+      writer.close();
+    }
+
+    const competitor = await t.flows.main.openSecondClient(opened, "competing-configuration");
+    try {
+      const change = (actionId: string, lifecycle: string) => ({
+        ...request, payload: { ...request.payload, actionId, expectedRevision: 1,
+          operation: { kind: "setLifecycle" as const, lifecycle } },
+      });
+      const replies = await Promise.allSettled([
+        opened.client.call(change("new-revision-a", "pooled")),
+        competitor.call(change("new-revision-b", "persistent")),
+      ]);
+      t.assertions.assert(replies.filter(reply => reply.status === "fulfilled").length === 1,
+        "two connections committed the same previous revision");
+    } finally {
+      competitor.close();
+    }
+    const latest = await state();
+    t.assertions.assert(latest?.revision === 2, "competing writes did not leave exactly one newer revision");
+    await stop();
+    opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+    const replay = await opened.client.call(request);
+    t.assertions.assert(replay?.type === "workspace" && replay.data.agentSpace?.revision === 1
+      && replay.data.agentSpace.lifecycle === "persistent", "replay did not return the original registration");
+    const [conflict] = await Promise.allSettled([opened.client.call({
+      ...request, payload: { ...request.payload, operation: { kind: "setLifecycle", lifecycle: "pooled" } },
+    })]);
+    t.assertions.assert(conflict?.status === "rejected" && String(conflict.reason).includes("bound to a different request"),
+      "the daemon accepted a different request under the saved action ID");
+    t.assertions.assert((await state())?.revision === 2, "receipt reads modified the newer registration");
+  } finally {
+    await stop();
   }
 });

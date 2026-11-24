@@ -22,9 +22,6 @@ pub enum SideEffect {
         session_id: String,
         receiver: broadcast::Receiver<genehub_proto::SequencedEvent>,
     },
-    Unsubscribe {
-        session_id: String,
-    },
 }
 
 pub struct Handled {
@@ -130,6 +127,7 @@ fn failed(error: anyhow::Error) -> Handled {
     } else if message.contains("no such") || message.contains("does not exist") {
         ErrorCode::NotFound
     } else if message.contains("workspace file")
+        || message.contains("directed fork requires workspaceId")
         || message.contains("workspace folder")
         || message.contains(".code-workspace")
         || message.contains("not a directory")
@@ -240,13 +238,105 @@ async fn mark_if_started_by_a_session(
         return summary;
     }
     let label = crate::session::store::SESSION_STARTED_LABEL.to_string();
-    match state.sessions.label(&summary.id, &[label], &[]).await {
+    match state
+        .sessions
+        .update_meta(
+            &summary.id,
+            genehub_proto::SessionMetaPatch {
+                add: Some(vec![label]),
+                ..Default::default()
+            },
+        )
+        .await
+    {
         Ok(labelled) => labelled,
         Err(error) => {
             tracing::warn!(session = %summary.id, %error, "labelling a session started by a session failed");
             summary
         }
     }
+}
+
+enum ForkOrigin<'a> {
+    Local(&'a str, &'a str),
+    Transfer(genehub_proto::ForkTransfer),
+}
+
+async fn fork_session(
+    state: &Shared,
+    origin: ForkOrigin<'_>,
+    destination: genehub_proto::ForkDestination,
+) -> anyhow::Result<genehub_proto::SessionSummary> {
+    use genehub_proto::{ForkDestination, ForkTarget};
+    let (workspace_id, target, tags) = match destination {
+        ForkDestination::Explicit { target } => {
+            let workspace_id = target
+                .as_ref()
+                .and_then(|target| target.workspace_id.clone());
+            let Some(workspace_id) = workspace_id else {
+                let ForkOrigin::Local(session, turn) = origin else {
+                    anyhow::bail!("directed fork requires workspaceId");
+                };
+                let providers = state.providers().await;
+                return state.sessions.fork(session, turn, target, &providers).await;
+            };
+            (workspace_id, target, None)
+        }
+        ForkDestination::Tags { workspace_id, tags } => (workspace_id, None, Some(tags)),
+    };
+    let workspace = state.workspaces.get(&workspace_id).await?;
+    let (transfer, local) = match origin {
+        ForkOrigin::Local(session, turn) => (
+            state.sessions.fork_export(session, turn).await?,
+            Some((session, turn)),
+        ),
+        ForkOrigin::Transfer(transfer) => (transfer, None),
+    };
+    let (target, providers, routing) = if let Some(tags) = tags {
+        use crate::agent_routing::*;
+        let routing_tags = validate_selected_tags(tags)?;
+        let media_tags = media_tags_for_timeline(&transfer.items);
+        let required = normalize_tags(routing_tags.iter().chain(media_tags.iter()).cloned());
+        let (route, providers) = resolve_live_route(state, &required).await?;
+        let mut target = ForkTarget {
+            agent_id: route.agent_id,
+            workspace_id: Some(workspace_id.clone()),
+            model_id: route.model_id,
+            mode_id: route.mode_id,
+            effort_id: route.effort_id,
+            fast: route.fast,
+            runtime_values: route.runtime_values,
+        };
+        let routing = Some((routing_tags, media_tags));
+        if let Some((session, turn)) = local {
+            if state.sessions.summary(session).await?.workspace_id == workspace_id {
+                target.workspace_id = None;
+                return state
+                    .sessions
+                    .fork_with_routing(session, turn, Some(target), &providers, routing)
+                    .await;
+            }
+        }
+        (target, providers, routing)
+    } else {
+        (
+            target.expect("explicit fork target for workspace"),
+            state.providers().await,
+            None,
+        )
+    };
+    state
+        .sessions
+        .fork_import_with_routing(
+            &workspace_id,
+            workspace.root,
+            transfer,
+            target,
+            &providers,
+            local.is_some(),
+            routing,
+        )
+        .await
 }
 
 async fn agent_space_change_facts(
@@ -539,7 +629,6 @@ async fn dispatch(
                     "session.create-id.v1".to_string(),
                     "session.prepare.v1".to_string(),
                     "session.file-upload.v1".to_string(),
-                    "session.switch-agent.v1".to_string(),
                     "agent-tag-routing.v1".to_string(),
                     genehub_proto::SPEECH_FEATURE_TRANSCRIBE.to_string(),
                     genehub_proto::SPEECH_FEATURE_PARTIAL.to_string(),
@@ -583,12 +672,7 @@ async fn dispatch(
             }
         }).await,
 
-        Request::Unsubscribe { session_id } => Box::pin(async move {
-            Handled {
-                reply: Ok(Reply::Ack),
-                effect: SideEffect::Unsubscribe { session_id },
-            }
-        }).await,
+        Request::Unsubscribe { .. } => Handled::ok(Reply::Ack),
 
         Request::AgentList => Box::pin(async move {
             Handled::ok(Reply::Agents(agent_infos(state, false).await))
@@ -663,112 +747,24 @@ async fn dispatch(
             }
         }).await,
 
-        Request::SessionCreate {
-            creation_id,
-            workspace_id,
-            agent_id,
-            model_id,
-            effort_id,
-            fast,
-            mode_id,
-            runtime_values,
-            title,
-            cwd,
-        } => Box::pin(async move {
+        Request::SessionCreate { creation_id, workspace_id, route, title, cwd } => Box::pin(async move {
+            use genehub_proto::SessionCreationRoute;
             let workspace = match state.workspaces.get(&workspace_id).await {
                 Ok(workspace) => workspace,
                 Err(error) => return failed(error),
             };
-            let parameters = serde_json::json!({"kind":"concrete","cwd":cwd,"agentId":agent_id,"modelId":model_id,"effortId":effort_id,"fast":fast,"modeId":mode_id,"runtime":runtime_values,"title":title});
+            // Keep the exact receipt inputs used by earlier durable Sessions.
+            let parameters = match &route {
+                SessionCreationRoute::Concrete { agent_id, model_id, effort_id, fast, mode_id, runtime_values } =>
+                    serde_json::json!({"kind":"concrete","cwd":cwd,"agentId":agent_id,"modelId":model_id,"effortId":effort_id,"fast":fast,"modeId":mode_id,"runtime":runtime_values,"title":title}),
+                SessionCreationRoute::Tags { tags, media_tags } =>
+                    serde_json::json!({"kind":"routed","cwd":cwd,"tags":tags,"mediaTags":media_tags,"title":title}),
+            };
             if let Some(operation) = creation_id.as_deref() {
                 match state.sessions.creation_receipt(&workspace_id, operation, &parameters).await {
-                    Ok(Some(summary)) => {
-                        return Handled::ok(Reply::Session(
-                            mark_if_started_by_a_session(state, caller, summary).await,
-                        ));
-                    }
-                    Ok(None) => {}
-                    Err(error) => return failed(error),
-                }
-            }
-            let start_in = match cwd {
-                // Any of the workspace's folders, not only the first: a
-                // multi-folder workspace is one project, and a task started in
-                // its second folder is not a different workspace.
-                Some(cwd) => {
-                    let candidate = std::path::Path::new(&cwd);
-                    match workspace
-                        .folders
-                        .iter()
-                        .find_map(|folder| {
-                            crate::session::store::ensure_within(&folder.root, candidate).ok()
-                        })
-                        .or_else(|| {
-                            crate::session::store::ensure_within(&workspace.root, candidate).ok()
-                        }) {
-                        Some(resolved) => resolved,
-                        // Refusing beats clamping to the root: a task quietly
-                        // run in the wrong directory looks like it worked.
-                        None => return failed(anyhow::anyhow!("cwd {cwd} escapes the workspace")),
-                    }
-                }
-                None => state.workspaces.default_cwd(&workspace),
-            };
-            let model_id = match crate::agent_routing::ensure_concrete_route_allowed(
-                state,
-                &agent_id,
-                model_id,
-            )
-            .await
-            {
-                Ok(model_id) => model_id,
-                Err(error) => return failed(error),
-            };
-            match state
-                .sessions
-                .create_durable(
-                    &workspace_id,
-                    start_in,
-                    &agent_id,
-                    model_id,
-                    effort_id,
-                    fast,
-                    mode_id,
-                    runtime_values.unwrap_or_default(),
-                    title,
-                    creation_id,
-                    None,
-                    parameters,
-                )
-                .await
-            {
-                Ok(summary) => Handled::ok(Reply::Session(
-                    mark_if_started_by_a_session(state, caller, summary).await,
-                )),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::SessionCreateRouted {
-            creation_id,
-            workspace_id,
-            tags,
-            media_tags,
-            title,
-            cwd,
-        } => Box::pin(async move {
-            let workspace = match state.workspaces.get(&workspace_id).await {
-                Ok(workspace) => workspace,
-                Err(error) => return failed(error),
-            };
-            let parameters = serde_json::json!({"kind":"routed","cwd":cwd,"tags":tags,"mediaTags":media_tags,"title":title});
-            if let Some(operation) = creation_id.as_deref() {
-                match state.sessions.creation_receipt(&workspace_id, operation, &parameters).await {
-                    Ok(Some(summary)) => {
-                        return Handled::ok(Reply::Session(
-                            mark_if_started_by_a_session(state, caller, summary).await,
-                        ));
-                    }
+                    Ok(Some(summary)) => return Handled::ok(Reply::Session(
+                        mark_if_started_by_a_session(state, caller, summary).await,
+                    )),
                     Ok(None) => {}
                     Err(error) => return failed(error),
                 }
@@ -776,55 +772,44 @@ async fn dispatch(
             let start_in = match cwd {
                 Some(cwd) => {
                     let candidate = std::path::Path::new(&cwd);
-                    match workspace
-                        .folders
-                        .iter()
-                        .find_map(|folder| {
-                            crate::session::store::ensure_within(&folder.root, candidate).ok()
-                        })
-                        .or_else(|| {
-                            crate::session::store::ensure_within(&workspace.root, candidate).ok()
-                        }) {
-                        Some(resolved) => resolved,
-                        None => return failed(anyhow::anyhow!("cwd {cwd} escapes the workspace")),
-                    }
+                    let resolved = workspace.folders.iter().map(|folder| &folder.root)
+                        .chain(std::iter::once(&workspace.root))
+                        .find_map(|root| crate::session::store::ensure_within(root, candidate).ok());
+                    let Some(resolved) = resolved else {
+                        return failed(anyhow::anyhow!("cwd {cwd} escapes the workspace"));
+                    };
+                    resolved
                 }
                 None => state.workspaces.default_cwd(&workspace),
             };
-            let routing_tags = match crate::agent_routing::validate_selected_tags(tags) {
-                Ok(tags) => tags,
+            let resolved = async {
+                use crate::agent_routing::*;
+                Ok::<_, anyhow::Error>(match route {
+                    SessionCreationRoute::Concrete { agent_id, model_id, effort_id, fast, mode_id, runtime_values } => {
+                        let model_id = ensure_concrete_route_allowed(state, &agent_id, model_id).await?;
+                        (SessionAgentTarget { agent_id, model_id, effort_id, fast, mode_id,
+                            runtime_values: runtime_values.unwrap_or_default() }, None)
+                    }
+                    SessionCreationRoute::Tags { tags, media_tags } => {
+                        let routing_tags = validate_selected_tags(tags)?;
+                        let media_tags = validate_media_tags(media_tags)?;
+                        let required = normalize_tags(routing_tags.iter().chain(media_tags.iter()).cloned());
+                        let (route, _) = resolve_live_route(state, &required).await?;
+                        (SessionAgentTarget { agent_id: route.agent_id, model_id: route.model_id,
+                            effort_id: route.effort_id, fast: route.fast, mode_id: route.mode_id,
+                            runtime_values: route.runtime_values }, Some((routing_tags, media_tags)))
+                    }
+                })
+            }.await;
+            let (target, tags) = match resolved {
+                Ok(target) => target,
                 Err(error) => return failed(error),
             };
-            let media_tags = match crate::agent_routing::validate_media_tags(media_tags) {
-                Ok(tags) => tags,
-                Err(error) => return failed(error),
-            };
-            let required = crate::agent_routing::normalize_tags(
-                routing_tags.iter().chain(media_tags.iter()).cloned(),
-            );
-            let (route, _) =
-                match crate::agent_routing::resolve_live_route(state, &required).await {
-                    Ok(route) => route,
-                    Err(error) => return failed(error),
-                };
-            match state
-                .sessions
-                .create_durable(
-                    &workspace_id,
-                    start_in,
-                    &route.agent_id,
-                    route.model_id,
-                    route.effort_id,
-                    route.fast,
-                    route.mode_id,
-                    route.runtime_values,
-                    title,
-                    creation_id,
-                    Some((routing_tags, media_tags)),
-                    parameters,
-                )
-                .await
-            {
+            match state.sessions.create_durable(
+                &workspace_id, start_in, &target.agent_id, target.model_id,
+                target.effort_id, target.fast, target.mode_id, target.runtime_values,
+                title, creation_id, tags, parameters,
+            ).await {
                 Ok(summary) => Handled::ok(Reply::Session(
                     mark_if_started_by_a_session(state, caller, summary).await,
                 )),
@@ -1270,120 +1255,8 @@ async fn dispatch(
             }
         }).await,
 
-        Request::SessionFork {
-            session_id,
-            turn_id,
-            target,
-        } => Box::pin(async move {
-            let providers = state.providers().await;
-            if let Some(target) = target
-                .as_ref()
-                .filter(|target| target.workspace_id.is_some())
-            {
-                let workspace_id = target.workspace_id.as_deref().expect("filtered above");
-                let workspace = match state.workspaces.get(workspace_id).await {
-                    Ok(workspace) => workspace,
-                    Err(error) => return failed(error),
-                };
-                let transfer = match state.sessions.fork_export(&session_id, &turn_id).await {
-                    Ok(transfer) => transfer,
-                    Err(error) => return failed(error),
-                };
-                return match state
-                    .sessions
-                    .fork_import(
-                        workspace_id,
-                        workspace.root,
-                        transfer,
-                        target.clone(),
-                        &providers,
-                        true,
-                    )
-                    .await
-                {
-                    Ok(summary) => Handled::ok(Reply::Session(summary)),
-                    Err(error) => failed(error),
-                };
-            }
-            match state
-                .sessions
-                .fork(&session_id, &turn_id, target, &providers)
-                .await
-            {
-                Ok(summary) => Handled::ok(Reply::Session(summary)),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::SessionForkRouted {
-            session_id,
-            turn_id,
-            workspace_id,
-            tags,
-        } => Box::pin(async move {
-            let workspace = match state.workspaces.get(&workspace_id).await {
-                Ok(workspace) => workspace,
-                Err(error) => return failed(error),
-            };
-            let source = match state.sessions.summary(&session_id).await {
-                Ok(source) => source,
-                Err(error) => return failed(error),
-            };
-            let transfer = match state.sessions.fork_export(&session_id, &turn_id).await {
-                Ok(transfer) => transfer,
-                Err(error) => return failed(error),
-            };
-            let routing_tags = match crate::agent_routing::validate_selected_tags(tags) {
-                Ok(tags) => tags,
-                Err(error) => return failed(error),
-            };
-            let media_tags = crate::agent_routing::media_tags_for_timeline(&transfer.items);
-            let required = crate::agent_routing::normalize_tags(
-                routing_tags.iter().chain(media_tags.iter()).cloned(),
-            );
-            let (route, providers) =
-                match crate::agent_routing::resolve_live_route(state, &required).await {
-                    Ok(route) => route,
-                    Err(error) => return failed(error),
-                };
-            let same_workspace = source.workspace_id == workspace_id;
-            let target = genehub_proto::ForkTarget {
-                agent_id: route.agent_id,
-                workspace_id: (!same_workspace).then_some(workspace_id.clone()),
-                model_id: route.model_id,
-                mode_id: route.mode_id,
-                effort_id: route.effort_id,
-                fast: route.fast,
-                runtime_values: route.runtime_values,
-            };
-            let result = if same_workspace {
-                state
-                    .sessions
-                    .fork_routed(
-                        &session_id,
-                        &turn_id,
-                        target,
-                        &providers,
-                        routing_tags,
-                        media_tags,
-                    )
-                    .await
-            } else {
-                state
-                    .sessions
-                    .fork_import_routed(
-                        &workspace_id,
-                        workspace.root,
-                        transfer,
-                        target,
-                        &providers,
-                        true,
-                        routing_tags,
-                        media_tags,
-                    )
-                    .await
-            };
-            match result {
+        Request::SessionFork { session_id, turn_id, destination } => Box::pin(async move {
+            match fork_session(state, ForkOrigin::Local(&session_id, &turn_id), destination).await {
                 Ok(summary) => Handled::ok(Reply::Session(summary)),
                 Err(error) => failed(error),
             }
@@ -1399,77 +1272,8 @@ async fn dispatch(
             }
         }).await,
 
-        Request::SessionForkImport { transfer, target } => Box::pin(async move {
-            let Some(workspace_id) = target.workspace_id.clone() else {
-                return Handled::err(ErrorCode::BadRequest, "directed fork requires workspaceId");
-            };
-            let workspace = match state.workspaces.get(&workspace_id).await {
-                Ok(workspace) => workspace,
-                Err(error) => return failed(error),
-            };
-            let providers = state.providers().await;
-            match state
-                .sessions
-                .fork_import(
-                    &workspace_id,
-                    workspace.root,
-                    transfer,
-                    target,
-                    &providers,
-                    false,
-                )
-                .await
-            {
-                Ok(summary) => Handled::ok(Reply::Session(summary)),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::SessionForkImportRouted {
-            transfer,
-            workspace_id,
-            tags,
-        } => Box::pin(async move {
-            let workspace = match state.workspaces.get(&workspace_id).await {
-                Ok(workspace) => workspace,
-                Err(error) => return failed(error),
-            };
-            let routing_tags = match crate::agent_routing::validate_selected_tags(tags) {
-                Ok(tags) => tags,
-                Err(error) => return failed(error),
-            };
-            let media_tags = crate::agent_routing::media_tags_for_timeline(&transfer.items);
-            let required = crate::agent_routing::normalize_tags(
-                routing_tags.iter().chain(media_tags.iter()).cloned(),
-            );
-            let (route, providers) =
-                match crate::agent_routing::resolve_live_route(state, &required).await {
-                    Ok(route) => route,
-                    Err(error) => return failed(error),
-                };
-            let target = genehub_proto::ForkTarget {
-                agent_id: route.agent_id,
-                workspace_id: Some(workspace_id.clone()),
-                model_id: route.model_id,
-                mode_id: route.mode_id,
-                effort_id: route.effort_id,
-                fast: route.fast,
-                runtime_values: route.runtime_values,
-            };
-            match state
-                .sessions
-                .fork_import_routed(
-                    &workspace_id,
-                    workspace.root,
-                    transfer,
-                    target,
-                    &providers,
-                    false,
-                    routing_tags,
-                    media_tags,
-                )
-                .await
-            {
+        Request::SessionForkImport { transfer, destination } => Box::pin(async move {
+            match fork_session(state, ForkOrigin::Transfer(transfer), destination).await {
                 Ok(summary) => Handled::ok(Reply::Session(summary)),
                 Err(error) => failed(error),
             }
@@ -1525,32 +1329,8 @@ async fn dispatch(
             }
         }).await,
 
-        Request::SessionArchive {
-            session_id,
-            archived,
-        } => Box::pin(async move {
-            match state.sessions.archive(&session_id, archived).await {
-                Ok(summary) => Handled::ok(Reply::Session(summary)),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::SessionRename { session_id, title } => Box::pin(async move {
-            match state.sessions.rename(&session_id, &title).await {
-                Ok(summary) => Handled::ok(Reply::Session(summary)),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::SessionLabel { session_id, add, remove } => Box::pin(async move {
-            match state.sessions.label(&session_id, &add, &remove).await {
-                Ok(summary) => Handled::ok(Reply::Session(summary)),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::SessionDescribe { session_id, text } => Box::pin(async move {
-            match state.sessions.describe(&session_id, &text).await {
+        Request::SessionUpdateMeta { session_id, patch } => Box::pin(async move {
+            match state.sessions.update_meta(&session_id, patch).await {
                 Ok(summary) => Handled::ok(Reply::Session(summary)),
                 Err(error) => failed(error),
             }
@@ -1563,17 +1343,15 @@ async fn dispatch(
             }
         }).await,
 
-        Request::SessionSetModel {
-            session_id,
-            model_id,
-        } => Box::pin(async move {
-            let summary = match state.sessions.summary(&session_id).await {
+        Request::SessionConfigure { session_id, change } => Box::pin(async move {
+            if let genehub_proto::SessionRuntimeChange::Model { model_id } = &change {
+                let summary = match state.sessions.summary(&session_id).await {
                 Ok(summary) => summary,
                 Err(error) => return failed(error),
             };
             // Naming a model the session's own Agent does not ship is a request
             // to move the session to whoever does, not a reason to refuse.
-            if let Some(owner) = crate::agent_routing::agent_offering_model(state, &model_id, &summary.agent_id).await
+            if let Some(owner) = crate::agent_routing::agent_offering_model(state, model_id, &summary.agent_id).await
             {
                 if owner != summary.agent_id {
                     let mut target = SessionAgentTarget {
@@ -1611,10 +1389,11 @@ async fn dispatch(
             {
                 return failed(error);
             }
+            }
             let providers = state.providers().await;
             match state
                 .sessions
-                .set_model(&session_id, &model_id, &providers)
+                .configure_runtime(&session_id, change, &providers)
                 .await
             {
                 Ok(()) => Handled::ok(Reply::Ack),
@@ -1661,60 +1440,6 @@ async fn dispatch(
                 .await
             {
                 Ok(summary) => Handled::ok(Reply::Session(summary)),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::SessionSetMode {
-            session_id,
-            mode_id,
-        } => Box::pin(async move {
-            let providers = state.providers().await;
-            match state
-                .sessions
-                .set_mode(&session_id, &mode_id, &providers)
-                .await
-            {
-                Ok(()) => Handled::ok(Reply::Ack),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::SessionSetEffort {
-            session_id,
-            effort_id,
-        } => Box::pin(async move {
-            let providers = state.providers().await;
-            match state
-                .sessions
-                .set_effort(&session_id, &effort_id, &providers)
-                .await
-            {
-                Ok(()) => Handled::ok(Reply::Ack),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::SessionSetFast { session_id, fast } => Box::pin(async move {
-            let providers = state.providers().await;
-            match state.sessions.set_fast(&session_id, fast, &providers).await {
-                Ok(()) => Handled::ok(Reply::Ack),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::SessionSetRuntimeAxis {
-            session_id,
-            axis_id,
-            value_id,
-        } => Box::pin(async move {
-            let providers = state.providers().await;
-            match state
-                .sessions
-                .set_runtime_axis(&session_id, &axis_id, &value_id, &providers)
-                .await
-            {
-                Ok(()) => Handled::ok(Reply::Ack),
                 Err(error) => failed(error),
             }
         }).await,
@@ -2261,18 +1986,27 @@ async fn dispatch(
             workspace_id,
             expected_revision,
             operation,
-            plan_digest: _,
-            action_id: _,
+            plan_digest,
+            action_id,
         } => Box::pin(async move {
-            if let Err(error) = guard_agent_space_mutation(state, &workspace_id, &operation).await {
-                return Handled::err(ErrorCode::Conflict, format!("{error:#}"));
-            }
-            match state
-                .workspaces
-                .configure_agent_space(&workspace_id, expected_revision, &operation)
-                .await
-            {
+            use crate::workspace::{AgentSpaceAction, AgentSpaceConflict};
+            let action = match action_id.map(|id| AgentSpaceAction::new(
+                id, expected_revision, &operation, plan_digest.as_deref()
+            )).transpose() {
+                Ok(action) => action,
+                Err(error) => return Handled::err(ErrorCode::BadRequest, error.to_string()),
+            };
+            let guard = async {
+                guard_agent_space_mutation(state, &workspace_id, &operation).await
+                    .map_err(|error| AgentSpaceConflict(format!("{error:#}")).into())
+            };
+            match state.workspaces.configure_agent_space(
+                &workspace_id, expected_revision, &operation, action, guard,
+            ).await {
                 Ok(workspace) => Handled::ok(Reply::Workspace(workspace)),
+                Err(error) if error.is::<AgentSpaceConflict>() => {
+                    Handled::err(ErrorCode::Conflict, error.to_string())
+                }
                 Err(error) => Handled::err(ErrorCode::BadRequest, format!("{error:#}")),
             }
         }).await,
@@ -2620,9 +2354,7 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::AgentReset { .. } => Some("agent.reset"),
         Request::AgentTest { .. } => Some("agent.test"),
         Request::AgentRequestAnswer { .. } => Some("agent.requestAnswer"),
-        Request::SessionCreate { .. } | Request::SessionCreateRouted { .. } => {
-            Some("session.create")
-        }
+        Request::SessionCreate { .. } => Some("session.create"),
         Request::AgentSpaceChangePlan { .. } => Some("agentSpace.changePlan"),
         Request::AgentSpaceChildren { .. } => Some("agentSpace.children"),
         Request::SessionSend { .. } => Some("session.send"),
@@ -2634,10 +2366,8 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::SessionArtifactFinish { .. } => Some("session.artifact.finish"),
         Request::SessionArtifactAbort { .. } => Some("session.artifact.abort"),
         Request::SessionFork { .. } => Some("session.fork"),
-        Request::SessionForkRouted { .. } => Some("session.forkRouted"),
         Request::SessionForkExport { .. } => Some("session.forkExport"),
         Request::SessionForkImport { .. } => Some("session.forkImport"),
-        Request::SessionForkImportRouted { .. } => Some("session.forkImportRouted"),
         Request::SessionImport { .. } => Some("session.import"),
         Request::SessionInterrupt { .. } => Some("session.interrupt"),
         Request::SessionDelete { .. } => Some("session.delete"),

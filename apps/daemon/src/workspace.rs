@@ -13,12 +13,59 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
-use crate::config::{AgentSpaceEntry, Config, WorkspaceEntry, WorkspaceFolderEntry};
+use crate::config::{
+    AgentSpaceEntry, AgentSpaceReceipt, Config, WorkspaceEntry, WorkspaceFolderEntry,
+};
 use crate::session::WorkspaceHomes;
 
 const MAX_DIRECTORY_ENTRIES: usize = 2000;
 const MAX_WORKSPACE_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_WORKSPACE_FOLDERS: usize = 32;
+
+const AGENT_SPACE_RECEIPT_LIMIT: usize = 128;
+
+pub(crate) struct AgentSpaceAction {
+    id: String,
+    digest: String,
+}
+
+impl AgentSpaceAction {
+    pub(crate) fn new(
+        id: String,
+        expected_revision: u64,
+        operation: &AgentSpaceOperation,
+        plan_digest: Option<&str>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            !id.trim().is_empty() && id.len() <= 200,
+            "invalid AgentSpace action id"
+        );
+        let request = serde_json::to_vec(&(expected_revision, operation, plan_digest))?;
+        Ok(Self {
+            id,
+            digest: format!("{:x}", Sha256::digest(request)),
+        })
+    }
+
+    fn receipt(&self, config: &Config, workspace_id: &str) -> Result<Option<WorkspaceInfo>> {
+        let receipt = config
+            .agent_space_receipts
+            .iter()
+            .find(|record| record.id == self.id && record.workspace.id == workspace_id);
+        match receipt {
+            Some(record) if record.request_digest != self.digest => Err(AgentSpaceConflict(
+                "AgentSpace action id is bound to a different request".into(),
+            )
+            .into()),
+            Some(record) => Ok(Some(record.workspace.clone())),
+            None => Ok(None),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct AgentSpaceConflict(pub String);
 
 /// The only workspace metadata that may leave this machine for the Hub.
 /// Absolute roots and repository details intentionally have no field here.
@@ -1060,19 +1107,32 @@ impl Workspaces {
 
     /// Applies one operation to an already-open AgentSpace under a
     /// compare-and-set on the registration revision.
-    pub async fn configure_agent_space(
+    pub(crate) async fn configure_agent_space(
         &self,
         workspace_id: &str,
         expected_revision: u64,
         operation: &AgentSpaceOperation,
+        action: Option<AgentSpaceAction>,
+        guard: impl std::future::Future<Output = Result<()>>,
     ) -> Result<WorkspaceInfo> {
+        if let Some(action) = &action {
+            if let Some(receipt) = action.receipt(&*self.config.read().await, workspace_id)? {
+                return Ok(receipt);
+            }
+        }
+        let guarded = guard.await;
         let entries = self.entries.read().await;
+        let mut config = self.config.write().await;
+        if let Some(action) = &action {
+            if let Some(receipt) = action.receipt(&config, workspace_id)? {
+                return Ok(receipt);
+            }
+        }
+        guarded?;
         let entry = entries
             .get(workspace_id)
             .filter(|entry| !entry.removed)
-            .cloned()
             .ok_or_else(|| anyhow!("no such workspace: {workspace_id}"))?;
-        let mut config = self.config.write().await;
         let current = existing_or_unregistered(&config, workspace_id);
         if current.revision != expected_revision {
             anyhow::bail!(
@@ -1093,10 +1153,21 @@ impl Workspaces {
             Some(existing) => *existing = proposed,
             None => next.agent_spaces.push(proposed),
         }
+        let workspace = self.describe_with_space(entry, &next);
+        if let Some(action) = action {
+            next.agent_space_receipts.push_back(AgentSpaceReceipt {
+                id: action.id,
+                request_digest: action.digest,
+                workspace: workspace.clone(),
+            });
+            while next.agent_space_receipts.len() > AGENT_SPACE_RECEIPT_LIMIT {
+                next.agent_space_receipts.pop_front();
+            }
+        }
         next.save(&self.config_path)?;
         *config = next;
         self.changed.notify_one();
-        Ok(self.describe_with_space(&entry, &config))
+        Ok(workspace)
     }
 
     fn describe_with_space(&self, entry: &WorkspaceEntry, config: &Config) -> WorkspaceInfo {
@@ -3514,6 +3585,8 @@ mod tests {
                     enabled: true,
                     role: role.map(str::to_string),
                 },
+                None,
+                std::future::ready(Ok(())),
             )
             .await
     }
@@ -3531,6 +3604,8 @@ mod tests {
                 &AgentSpaceOperation::SetParent {
                     parent_workspace_id: Some(parent.to_string()),
                 },
+                None,
+                std::future::ready(Ok(())),
             )
             .await
     }
@@ -3548,6 +3623,8 @@ mod tests {
                 &AgentSpaceOperation::SetLifecycle {
                     lifecycle: lifecycle.into(),
                 },
+                None,
+                std::future::ready(Ok(())),
             )
             .await
     }
@@ -3907,6 +3984,8 @@ mod tests {
                     enabled: true,
                     role: None,
                 },
+                None,
+                std::future::ready(Ok(())),
             )
             .await
             .unwrap_err();

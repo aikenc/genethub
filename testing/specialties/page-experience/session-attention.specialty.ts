@@ -11,7 +11,7 @@ for (const scenario of ["pending-entry", "reply-read"] as const) {
     expectedDurationMs: 45_000, timeoutMs: 180_000,
     resources: { environments: 1, cpu: 2, memoryMb: 1536, io: 1, browser: 1, pool: "browser" },
     surfaces: ["workbench-ui", "daemon", "agent"],
-    productInterfaces: ["@genehub/workbench", "session.list", "session.send", "session.archive", "session.respondPermission"],
+    productInterfaces: ["@genehub/workbench", "session.list", "session.send", "session.updateMeta", "session.respondPermission"],
   }, async t => {
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     let browser: Awaited<ReturnType<typeof openWorkbenchPage>> | undefined;
@@ -28,7 +28,7 @@ for (const scenario of ["pending-entry", "reply-read"] as const) {
       opened.mock.script(...Array.from({ length: 12 }, () => ({ respond })));
       const create = async (title: string) => {
         const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-        await opened.client.call({ type: "session.rename", payload: { sessionId: id, title } });
+        await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title } });
         return id;
       };
       const target = await create("需要关注的会话");
@@ -42,7 +42,7 @@ for (const scenario of ["pending-entry", "reply-read"] as const) {
       await t.tools.waitUntil(async () => scenario === "pending-entry"
         ? (await snapshot()).summary.interactionSummary?.count === 1
         : (await snapshot()).summary.status === "idle" && !!(await snapshot()).summary.latestReply, 30_000);
-      if (scenario === "pending-entry") await opened.client.call({ type: "session.archive", payload: { sessionId: target, archived: true } });
+      if (scenario === "pending-entry") await opened.client.call({ type: "session.updateMeta", payload: { sessionId: target, archived: true } });
       let landing = "";
       for (let index = 0; index < (scenario === "pending-entry" ? 12 : 1); index++) landing = await create(`普通会话 ${index}`);
       browser = await openWorkbenchPage(t.openRoot, () => daemonEndpoint(opened.daemon), opened.workspaceId, landing);

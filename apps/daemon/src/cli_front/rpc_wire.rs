@@ -814,65 +814,16 @@ fn take_json_frame<T: serde::de::DeserializeOwned>(buffered: &mut Vec<u8>) -> Op
 }
 
 async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, RpcError> {
-    let view = match &request {
-        Request::AgentList => Some(("agents", None)),
-        Request::WorkspaceList => Some(("workspace-list", None)),
-        Request::SettingsGet => Some(("settings", None)),
-        Request::ProcessList => Some(("processes", None)),
-        Request::HubStatus => Some(("hub-status", None)),
-        Request::HubMachines => Some(("hub-machines", None)),
-        Request::ProviderList => Some(("providers", None)),
-        Request::AccessList => Some(("access", None)),
-        Request::FileAccessList => Some(("file-access", None)),
-        Request::SpeechCapabilities => Some(("speech-capabilities", None)),
-        Request::AgentSpaceChildren { workspace_id } => Some((
-            "space-children",
-            Some(serde_json::json!({ "workspaceId": workspace_id })),
-        )),
-        Request::DeviceList => Some(("devices", None)),
-        Request::SessionPage {
-            requests,
-            include_archived,
-        } => Some((
-            "session-pages",
-            Some(serde_json::json!({
-                "requests": requests, "includeArchived": include_archived,
-            })),
-        )),
-        Request::SessionList {
-            workspace_id,
-            include_archived,
-            lean,
-        } => Some((
-            "session-list",
-            Some(serde_json::json!({
-                "workspaceId": workspace_id, "includeArchived": include_archived, "lean": lean,
-            })),
-        )),
-        Request::SessionChanges {
-            workspace_ids,
-            since,
-            include_archived,
-            lean,
-            limit,
-        } => Some((
-            "session-changes",
-            Some(serde_json::json!({
-                "workspaceIds": workspace_ids, "since": since, "includeArchived": include_archived, "lean": lean, "limit": limit,
-            })),
-        )),
-        _ => None,
-    };
     let call = genehub_proto::Call::encode(request)
         .map_err(|error| RpcError::Transport(format!("encode request: {error}")))?;
-    let session_view = genehub_proto::session_views::is_session_view(&call.name);
-    let view = view.or_else(|| session_view.then(|| (call.name.as_str(), call.args.clone())));
-    let (method, body) = match &view {
-        Some((scope, query)) => (
+    let view = genehub_proto::session_views::view_scope(&call.name);
+    let session_view = view.is_some_and(genehub_proto::session_views::is_session_view);
+    let (method, body) = match view {
+        Some(scope) => (
             genehub_proto::SYNC_METHOD,
             serde_json::to_vec(&SyncRead {
-                scope: (*scope).into(),
-                query: query.clone(),
+                scope: scope.into(),
+                query: call.args.clone(),
                 watch: false,
                 known: None,
                 known_items: None,
@@ -909,7 +860,7 @@ async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, 
             response.head.status
         )));
     }
-    if let Some((scope, _)) = view {
+    if let Some(scope) = view {
         return decode_sync_view(scope, &response.body)
             .map_err(|error| RpcError::Transport(format!("decode sync view {scope}: {error:#}")));
     }
@@ -917,69 +868,64 @@ async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, 
         .map_err(|error| RpcError::Transport(format!("decode reply: {error}")))
 }
 
-fn decode_sync_view(scope: &str, body: &[u8]) -> anyhow::Result<Reply> {
-    let (prefix, payload) = body
-        .split_at_checked(4)
-        .ok_or_else(|| anyhow::anyhow!("missing length prefix"))?;
-    anyhow::ensure!(
-        u32::from_be_bytes(prefix.try_into()?) as usize == payload.len(),
-        "invalid snapshot length"
-    );
-    let batch: SyncBatch = serde_json::from_slice(payload)?;
-    anyhow::ensure!(batch.reset && batch.complete, "incomplete sync snapshot");
-    let mut objects = std::collections::HashMap::new();
-    for op in batch.ops {
-        let SyncOp::Put { key, value } = op else {
-            anyhow::bail!("unexpected operation in sync snapshot");
-        };
-        objects.insert(key, value);
+fn decode_sync_view(scope: &str, mut body: &[u8]) -> anyhow::Result<Reply> {
+    let mut version = None;
+    let mut objects = HashMap::new();
+    loop {
+        let (prefix, rest) = body
+            .split_at_checked(4)
+            .ok_or_else(|| anyhow::anyhow!("missing sync length prefix"))?;
+        let size = u32::from_be_bytes(prefix.try_into()?) as usize;
+        let (payload, rest) = rest
+            .split_at_checked(size)
+            .ok_or_else(|| anyhow::anyhow!("truncated sync snapshot"))?;
+        let batch: SyncBatch = serde_json::from_slice(payload)?;
+        anyhow::ensure!(
+            batch.reset
+                && batch.base_version.is_none()
+                && version.as_ref().is_none_or(|v| v == &batch.version),
+            "invalid sync snapshot"
+        );
+        version = Some(batch.version);
+        for op in batch.ops {
+            let SyncOp::Put { key, value } = op else {
+                anyhow::bail!("unexpected operation in sync snapshot");
+            };
+            objects.insert(key, value);
+        }
+        body = rest;
+        if batch.complete {
+            anyhow::ensure!(body.is_empty(), "multiple sync snapshots");
+            break;
+        }
     }
-    fn take<T: serde::de::DeserializeOwned>(
+    if scope != "file-tree" {
+        return Ok(genehub_proto::session_views::restore_reply(objects)?);
+    }
+    fn tree(
+        path: &str,
         objects: &mut HashMap<String, Value>,
-        key: &str,
-    ) -> anyhow::Result<T> {
-        let value = objects
-            .remove(key)
-            .ok_or_else(|| anyhow::anyhow!("missing sync object {key}"))?;
-        Ok(serde_json::from_value(value)?)
+        depth: usize,
+    ) -> anyhow::Result<genehub_proto::FileNode> {
+        anyhow::ensure!(depth <= 8, "invalid tree depth");
+        let node = objects
+            .remove(&format!("node/{path}"))
+            .ok_or_else(|| anyhow::anyhow!("missing tree node"))?;
+        let mut node: genehub_proto::FileNode = serde_json::from_value(node)?;
+        anyhow::ensure!(node.path == path, "invalid tree node");
+        if let Some(children) = objects.remove(&format!("children/{path}")) {
+            let paths: Vec<String> = serde_json::from_value(children)?;
+            node.children = Some(
+                paths
+                    .iter()
+                    .map(|path| tree(path, objects, depth + 1))
+                    .collect::<anyhow::Result<_>>()?,
+            );
+        }
+        Ok(node)
     }
-
-    fn ordered<T: serde::de::DeserializeOwned>(
-        objects: &mut HashMap<String, Value>,
-        key_for: impl Fn(&str) -> String,
-    ) -> anyhow::Result<Vec<T>> {
-        let ids: Vec<String> = take(objects, "order")?;
-        ids.into_iter()
-            .map(|id| take(objects, &key_for(&id)))
-            .collect()
-    }
-
-    if genehub_proto::session_views::is_session_view(scope) {
-        return Ok(genehub_proto::session_views::decode_session_view(objects)?);
-    }
-    match scope {
-        "agents" => Ok(Reply::Agents(ordered(&mut objects, |id| {
-            format!("agent/{id}")
-        })?)),
-        "processes" => Ok(Reply::Processes(ordered(&mut objects, str::to_owned)?)),
-        "devices" => Ok(Reply::Devices {
-            devices: ordered(&mut objects, str::to_owned)?,
-            remote: take(&mut objects, "remote")?,
-        }),
-        "workspace-list" => Ok(Reply::Workspaces(take(&mut objects, "result")?)),
-        "settings" => Ok(Reply::Settings(take(&mut objects, "result")?)),
-        "hub-status" => Ok(Reply::HubStatus(take(&mut objects, "result")?)),
-        "providers" => Ok(Reply::Providers(take(&mut objects, "result")?)),
-        "access" => Ok(Reply::Access(take(&mut objects, "result")?)),
-        "file-access" => Ok(Reply::FileAccess(take(&mut objects, "result")?)),
-        "speech-capabilities" => Ok(Reply::SpeechCapabilities(take(&mut objects, "result")?)),
-        "space-children" => Ok(Reply::Workspaces(take(&mut objects, "result")?)),
-        "hub-machines" => Ok(Reply::HubMachines(take(&mut objects, "result")?)),
-        "session-pages" => Ok(Reply::SessionPages(take(&mut objects, "result")?)),
-        "session-list" => Ok(Reply::Sessions(take(&mut objects, "result")?)),
-        "session-changes" => Ok(Reply::SessionChanges(take(&mut objects, "result")?)),
-        _ => anyhow::bail!("unrecognized state view"),
-    }
+    let root: String = serde_json::from_value(objects.remove("root").unwrap_or(Value::Null))?;
+    Ok(Reply::FileTree(tree(&root, &mut objects, 0)?))
 }
 
 async fn timeout_send<S>(socket: &mut S, message: Message) -> Result<(), ConnectError>

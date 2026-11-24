@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 
 const sources = {
   requests: "packages/proto/src/rpc.rs",
-  sessionViews: "packages/proto/src/session_views.rs",
+  viewRoutes: "packages/proto/src/view-routes.json",
   calls: "packages/proto/src/call.rs",
   endpoint: "apps/daemon/src/dataplane/endpoint.rs",
   streamMethods: "apps/daemon/src/authz.rs",
@@ -22,12 +22,15 @@ const syncReads = [
 
 const removedRequests = [
   "catalog.sync", "update.downloadState", "pty.open", "pty.write", "pty.resize", "pty.close",
+  "session.setModel", "session.setMode", "session.setEffort", "session.setFast", "session.setRuntimeAxis",
+  "session.rename", "session.label", "session.describe", "session.archive",
+  "session.createRouted", "session.forkRouted", "session.forkImportRouted",
 ];
 
 const retiredFeatures = new Set([
   "catalog.sync", "session.page", "session.active-page", "session.changes", "session.summary",
   "session.previewAnnotations", "workspace.terminate", "process.services", "access.status",
-  "provider.configuration", "preview.feedback", "preview.feedback.list", "preview.feedback.visitor",
+  "provider.configuration", "session.switch-agent", "preview.feedback", "preview.feedback.list", "preview.feedback.visitor",
   "preview.feedback.media-time", "preview.share.view-only",
 ]);
 
@@ -45,12 +48,13 @@ export function checkSyncContract(input) {
   for (const [, name, args] of requestBody.matchAll(/#\[serde\(\s*rename\s*=\s*"([^"]+)"([^\]]*)\)\]/g)) {
     requests.set(name, args);
   }
-  const sessionViews = bodyOf(input.sessionViews, "pub fn is_session_view(");
-  const callChecksViews = /if\s+crate::session_views::is_session_view\(&self\.name\)\s*\{\s*return Err\(/.test(input.calls);
+  const routes = JSON.parse(input.viewRoutes);
+  const routedReads = new Set([...Object.keys(routes.reads), ...routes.history]);
+  const callChecksViews = /if\s+crate::session_views::view_scope\(&self\.name\)\.is_some\(\)\s*\{\s*return Err\(/.test(input.calls);
   for (const name of syncReads) {
     const attrs = requests.get(name);
     if (attrs !== undefined && !attrs.includes("skip_deserializing") &&
-        !(callChecksViews && sessionViews.includes(JSON.stringify(name)))) {
+        !(callChecksViews && routedReads.has(name))) {
       findings.push(`state read ${name} can be decoded on call; use sync`);
     }
   }
@@ -59,8 +63,9 @@ export function checkSyncContract(input) {
       findings.push(`retired wire operation ${name} is still deserializable`);
     }
   }
+  const aliases = new Set([...requestBody.matchAll(/alias\s*=\s*"([^"]+)"/g)].map(([, name]) => name));
   for (const name of removedRequests) {
-    if (requests.has(name)) findings.push(`retired request ${name} was restored`);
+    if (requests.has(name) || aliases.has(name)) findings.push(`retired request ${name} was restored`);
   }
   if (/\benum\s+ServerFrame\b/.test(input.requests)) findings.push("legacy ServerFrame was restored");
 
@@ -87,7 +92,14 @@ export function checkSyncContract(input) {
   return {
     ok: findings.length === 0,
     findings,
-    inventory: { namedRequests: requests.size, advertisedLiteralFeatures: advertised, guardedReadOperations: syncReads.length },
+    inventory: {
+      namedRequests: requests.size,
+      callNames: [...requests].filter(([name, attrs]) => !attrs.includes("skip_deserializing")
+        && !(callChecksViews && routedReads.has(name))).map(([name]) => name).sort(),
+      syncScopes: [...new Set([...Object.values(routes.reads), ...routes.history, "directory", "update"])].sort(),
+      advertisedLiteralFeatures: advertised,
+      guardedReadOperations: syncReads.length,
+    },
   };
 }
 

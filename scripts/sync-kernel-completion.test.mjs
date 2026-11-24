@@ -101,3 +101,14 @@ test("unwired required rows, dirty checkout, and blocked delivery keep the overa
   assert.equal(evaluate(runs, { delivery: { state: "受阻" } }).ok, false);
   assert.equal(evaluate(runs, { staticReport: { ok: false, findings: ["retired method"] } }).ok, false);
 });
+
+test("local engineering requires its own exact cases while delivery remains pending", () => {
+  const runs = [run("one", "subcase"), run("two", "another")];
+  const overrides = { delivery: { state: "待验" }, localCases: ["subcase", "another"] };
+  const report = evaluate(runs, overrides);
+  assert.equal(report.local.ok, true);
+  assert.equal(report.ok, false);
+  assert.deepEqual(evaluate(runs, { ...overrides, localCases: ["extra"] }).local.missing, ["extra"]);
+  assert.equal(evaluate(runs, { ...overrides, localCases: ["extra"] }).local.ok, false);
+  assert.equal(evaluate([runs[0], run("two", "another", "4".repeat(64))], overrides).local.ok, false);
+});

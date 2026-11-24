@@ -9,7 +9,7 @@ defineSpecialty({
   tags:["core","page-experience","catalog-sync"],runner:"playwright",llm:{default:"none"},
   requiredArtifacts:["genet","genehub-host-local","genehub_guest.wasm"],
   surfaces:["workbench-ui","daemon","browser-storage"],
-  productInterfaces:["@genehub/workbench","Host.cacheScope","catalog.sync","session.page","session.rename","session.delete"],
+  productInterfaces:["@genehub/workbench","Host.cacheScope","catalog.sync","session.page","session.updateMeta","session.delete"],
   expectedDurationMs:90000,timeoutMs:300000,
   resources:{environments:1,cpu:3,memoryMb:3072,io:1,browser:1,pool:"browser"},
 },async t => {
@@ -27,7 +27,7 @@ defineSpecialty({
     const ids:string[]=[];
     for(let n=0;n<30;n++) {
       const id=await t.flows.main.createBuiltinSession(o.client,o.workspaceId);ids.push(id);
-      await o.client.call({type:"session.rename",payload:{sessionId:id,title:`缓存会话${n}`}});
+      await o.client.call({type:"session.updateMeta",payload:{sessionId:id,title:`缓存会话${n}`}});
     }
     const machine=o.client.identity!;
     const paired=await t.flows.main.pairDevice(o.client,o.daemon,"cached-browser");
@@ -65,7 +65,7 @@ defineSpecialty({
     t.assertions.assert(quiet.catalog===0&&quiet.pages===0&&quiet.unchanged>=1,"browser relaunch retransmitted unchanged summary rows/pages");
     phase="changed";
     await browser.restart(async()=>{
-      await o.client.call({type:"session.rename",payload:{sessionId:ids[0]!,title:"关闭期间改名"}});
+      await o.client.call({type:"session.updateMeta",payload:{sessionId:ids[0]!,title:"关闭期间改名"}});
       await o.client.call({type:"session.delete",payload:{sessionId:ids[1]!}});
     });await ready();
     await browser.page.getByRole("complementary",{name:"会话列表",exact:true}).getByRole("button",{name:/关闭期间改名/}).waitFor();

@@ -61,8 +61,7 @@ pub enum Request {
     Unsubscribe { session_id: String },
     // -- agents ------------------------------------------------------------
     /// Client operation encoded as a one-shot state exchange.
-    #[serde(rename = "agent.list", skip_deserializing)]
-    #[ts(rename = "agent.list")]
+    #[serde(rename = "agent.list")]
     AgentList,
     /// Re-probe the machine. Used after the user installs an agent so they do
     /// not have to restart anything.
@@ -95,8 +94,7 @@ pub enum Request {
         lines: Option<u32>,
     },
     /// Client operation encoded as a one-shot state exchange.
-    #[serde(rename = "agent.requests", skip_deserializing)]
-    #[ts(rename = "agent.requests")]
+    #[serde(rename = "agent.requests")]
     AgentRequests,
     /// A person's answer to an Agent-level user request.
     #[serde(rename = "agent.requestAnswer", rename_all = "camelCase")]
@@ -114,46 +112,11 @@ pub enum Request {
         #[ts(optional)]
         creation_id: Option<String>,
         workspace_id: String,
-        agent_id: String,
-        #[serde(default)]
-        model_id: Option<String>,
-        #[serde(default)]
-        #[ts(optional)]
-        effort_id: Option<String>,
-        #[serde(default)]
-        #[ts(optional)]
-        fast: Option<bool>,
-        #[serde(default)]
-        mode_id: Option<String>,
-        #[serde(default)]
-        #[ts(optional)]
-        runtime_values: Option<std::collections::BTreeMap<String, String>>,
+        #[serde(flatten)]
+        route: SessionCreationRoute,
         #[serde(default)]
         title: Option<String>,
-        /// Where the agent starts, inside the workspace. Absent means the
-        /// workspace root, which is what every client sent before this field
-        /// existed. Relative paths resolve against the root; an absolute path
-        /// must still fall inside it, and the daemon refuses the rest rather
-        /// than clamping — a task silently run in the wrong directory is worse
-        /// than one that refused to start.
-        #[serde(default)]
-        cwd: Option<String>,
-    },
-    /// Creates a Session by resolving AND-match tags against live machine
-    /// configuration. No concrete route is cached by the client.
-    #[serde(rename = "session.createRouted", rename_all = "camelCase")]
-    SessionCreateRouted {
-        /// Stable creation operation, scoped to the durable workspace.
-        #[serde(default)]
-        #[ts(optional)]
-        creation_id: Option<String>,
-        workspace_id: String,
-        #[serde(default)]
-        tags: Vec<String>,
-        #[serde(default)]
-        media_tags: Vec<String>,
-        #[serde(default)]
-        title: Option<String>,
+        /// Relative to the workspace root or an absolute path within its folders.
         #[serde(default)]
         cwd: Option<String>,
     },
@@ -192,15 +155,9 @@ pub enum Request {
     /// Refused unless the Space mounts an enabled `executor`, and never
     /// reaches past a child that is itself an Executor: that subtree is the
     /// child's own scheduling boundary.
-    #[serde(
-        rename = "agentSpace.children",
-        rename_all = "camelCase",
-        skip_deserializing
-    )]
-    #[ts(rename = "agentSpace.children", rename_all = "camelCase")]
+    #[serde(rename = "agentSpace.children", rename_all = "camelCase")]
     AgentSpaceChildren { workspace_id: String },
-    #[serde(rename = "session.list", rename_all = "camelCase", skip_deserializing)]
-    #[ts(rename = "session.list", rename_all = "camelCase")]
+    #[serde(rename = "session.list", rename_all = "camelCase")]
     SessionList {
         #[serde(default)]
         workspace_id: Option<String>,
@@ -209,8 +166,7 @@ pub enum Request {
         lean: bool,
     },
     /// Bounded summary pages; existing session.list remains complete.
-    #[serde(rename = "session.page", rename_all = "camelCase", skip_deserializing)]
-    #[ts(rename = "session.page", rename_all = "camelCase")]
+    #[serde(rename = "session.page", rename_all = "camelCase")]
     SessionPage {
         requests: Vec<SessionPageRequest>,
         #[serde(default)]
@@ -219,12 +175,7 @@ pub enum Request {
     /// Sessions in these projects that changed after `since`, an opaque cursor
     /// from an earlier reply. Without one, or when the daemon cannot continue
     /// it, the reply pages through the whole scope.
-    #[serde(
-        rename = "session.changes",
-        rename_all = "camelCase",
-        skip_deserializing
-    )]
-    #[ts(rename = "session.changes", rename_all = "camelCase")]
+    #[serde(rename = "session.changes", rename_all = "camelCase")]
     SessionChanges {
         workspace_ids: Vec<String>,
         #[serde(default)]
@@ -428,39 +379,16 @@ pub enum Request {
     SessionFork {
         session_id: String,
         turn_id: String,
-        /// Absent is the legacy native-only request. New clients send an
-        /// explicit target to opt into provider-agnostic reconstruction when
-        /// any destination dimension changes or a native checkpoint cannot be used.
-        #[serde(default)]
-        #[ts(optional)]
-        target: Option<ForkTarget>,
-    },
-    /// Forks by an AND-match tag contract. The daemon resolves the concrete
-    /// Agent/model from fresh machine-global costs only when this executes.
-    #[serde(rename = "session.forkRouted", rename_all = "camelCase")]
-    SessionForkRouted {
-        session_id: String,
-        turn_id: String,
-        workspace_id: String,
-        #[serde(default)]
-        tags: Vec<String>,
+        #[serde(flatten)]
+        destination: ForkDestination,
     },
     #[serde(rename = "session.forkExport", rename_all = "camelCase")]
     SessionForkExport { session_id: String, turn_id: String },
     #[serde(rename = "session.forkImport", rename_all = "camelCase")]
     SessionForkImport {
         transfer: ForkTransfer,
-        target: ForkTarget,
-    },
-    /// Cross-machine counterpart of `session.forkRouted`. The destination
-    /// daemon owns route resolution, so source-machine costs never leak into
-    /// the decision.
-    #[serde(rename = "session.forkImportRouted", rename_all = "camelCase")]
-    SessionForkImportRouted {
-        transfer: ForkTransfer,
-        workspace_id: String,
-        #[serde(default)]
-        tags: Vec<String>,
+        #[serde(flatten)]
+        destination: ForkDestination,
     },
     /// Lists lightweight, workspace-scoped candidates from every installed
     /// Agent. Full histories are not read until `session.import` selects one.
@@ -481,33 +409,12 @@ pub enum Request {
     SessionInterrupt { session_id: String },
     #[serde(rename = "session.close", rename_all = "camelCase")]
     SessionClose { session_id: String },
-    #[serde(rename = "session.archive", rename_all = "camelCase")]
-    SessionArchive { session_id: String, archived: bool },
-    /// Renames a session, replacing whatever the daemon named it.
-    ///
-    /// Separate from archiving because the two answer different questions. A
-    /// title the user typed also stops the daemon renaming it later from the
-    /// first message: being overwritten a second after typing it is the one
-    /// outcome that would make this feature untrustworthy.
-    #[serde(rename = "session.rename", rename_all = "camelCase")]
-    SessionRename { session_id: String, title: String },
-    /// Removes, then adds, short labels that tell collaborating devices and
-    /// Agents what a session is for. One request carries both halves so a
-    /// relabel is atomic and two writers never overwrite each other's labels.
-    #[serde(rename = "session.label", rename_all = "camelCase")]
-    SessionLabel {
+    #[serde(rename = "session.updateMeta", rename_all = "camelCase")]
+    SessionUpdateMeta {
         session_id: String,
-        #[serde(default)]
-        add: Vec<String>,
-        #[serde(default)]
-        remove: Vec<String>,
+        #[serde(flatten)]
+        patch: SessionMetaPatch,
     },
-    /// Sets the one-line description other Sessions and Agents read to decide
-    /// whether to talk to this one: what it does and when to ask it, written
-    /// like a Skill description. Not the title, which names the conversation
-    /// for a person. An empty text clears it.
-    #[serde(rename = "session.describe", rename_all = "camelCase")]
-    SessionDescribe { session_id: String, text: String },
     /// Erases a session: its timeline, its metadata and its scratch space.
     ///
     /// Not `archive`, which only hides. There is no undo and no bin — a
@@ -516,10 +423,11 @@ pub enum Request {
     /// lie about that.
     #[serde(rename = "session.delete", rename_all = "camelCase")]
     SessionDelete { session_id: String },
-    #[serde(rename = "session.setModel", rename_all = "camelCase")]
-    SessionSetModel {
+    #[serde(rename = "session.configure", rename_all = "camelCase")]
+    SessionConfigure {
         session_id: String,
-        model_id: String,
+        #[serde(flatten)]
+        change: SessionRuntimeChange,
     },
     /// Reconstructs the current conversation into a different Agent/model
     /// while preserving the GeneHub Session id and visible timeline.
@@ -536,21 +444,6 @@ pub enum Request {
         tags: Vec<String>,
         #[serde(default)]
         media_tags: Vec<String>,
-    },
-    #[serde(rename = "session.setMode", rename_all = "camelCase")]
-    SessionSetMode { session_id: String, mode_id: String },
-    #[serde(rename = "session.setEffort", rename_all = "camelCase")]
-    SessionSetEffort {
-        session_id: String,
-        effort_id: String,
-    },
-    #[serde(rename = "session.setFast", rename_all = "camelCase")]
-    SessionSetFast { session_id: String, fast: bool },
-    #[serde(rename = "session.setRuntimeAxis", rename_all = "camelCase")]
-    SessionSetRuntimeAxis {
-        session_id: String,
-        axis_id: String,
-        value_id: String,
     },
     #[serde(rename = "session.respondPermission", rename_all = "camelCase")]
     SessionRespondPermission {
@@ -571,8 +464,7 @@ pub enum Request {
     #[serde(rename = "caller.authority")]
     CallerAuthority,
     /// Non-secret provider metadata; available to session controllers.
-    #[serde(rename = "provider.list", skip_deserializing)]
-    #[ts(rename = "provider.list")]
+    #[serde(rename = "provider.list")]
     ProviderList,
     #[serde(rename = "provider.operation", rename_all = "camelCase")]
     ProviderOperation {
@@ -581,8 +473,7 @@ pub enum Request {
     },
 
     // -- settings ----------------------------------------------------------
-    #[serde(rename = "settings.get", skip_deserializing)]
-    #[ts(rename = "settings.get")]
+    #[serde(rename = "settings.get")]
     SettingsGet,
     /// Stores a provider credential on the machine.
     ///
@@ -632,8 +523,7 @@ pub enum Request {
     // -- speech input ------------------------------------------------------
     /// Describes the stable GeneHub speech contract and this machine's
     /// readiness without contacting the provider.
-    #[serde(rename = "speech.capabilities", skip_deserializing)]
-    #[ts(rename = "speech.capabilities")]
+    #[serde(rename = "speech.capabilities")]
     SpeechCapabilities,
     /// Stores the Qwen3 prompt and project-local correction preferences.
     #[serde(rename = "speech.settings.setQwen3", rename_all = "camelCase")]
@@ -741,8 +631,7 @@ pub enum Request {
 
     // -- hub ---------------------------------------------------------------
     /// Whether this machine is paired, and how far a pairing in progress got.
-    #[serde(rename = "hub.status", skip_deserializing)]
-    #[ts(rename = "hub.status")]
+    #[serde(rename = "hub.status")]
     HubStatus,
     /// Begins the device code flow. Returns as soon as there is a code to show;
     /// approval happens in a browser and completes in the background.
@@ -771,8 +660,7 @@ pub enum Request {
     /// without a browser — its uplink credential — and already may exchange it
     /// for one of the owner's device sessions (`hub.claimLink`). Reading the
     /// owner's machine list with it is therefore not a new permission.
-    #[serde(rename = "hub.machines", skip_deserializing)]
-    #[ts(rename = "hub.machines")]
+    #[serde(rename = "hub.machines")]
     HubMachines,
     /// A one-time address for reaching one of them through the forwarding
     /// layer. Called again on every reconnect, because a ticket is spent by
@@ -786,8 +674,7 @@ pub enum Request {
 
     // -- devices -----------------------------------------------------------
     /// Who is allowed to reach this machine, and whether remote access is on.
-    #[serde(rename = "device.list", skip_deserializing)]
-    #[ts(rename = "device.list")]
+    #[serde(rename = "device.list")]
     DeviceList,
     /// Mints a one-time invite to show as a link and a QR code.
     ///
@@ -824,8 +711,7 @@ pub enum Request {
     DeviceRemoteDetach,
 
     // -- workspaces --------------------------------------------------------
-    #[serde(rename = "workspace.list", skip_deserializing)]
-    #[ts(rename = "workspace.list")]
+    #[serde(rename = "workspace.list")]
     WorkspaceList,
     #[serde(rename = "workspace.open", rename_all = "camelCase")]
     WorkspaceOpen { root: String },
@@ -871,8 +757,7 @@ pub enum Request {
     DirectoryMkdir { parent: String, name: String },
 
     /// Effective machine directory allowlist. Paths remain on the authenticated peer.
-    #[serde(rename = "fileAccess.list", skip_deserializing)]
-    #[ts(rename = "fileAccess.list")]
+    #[serde(rename = "fileAccess.list")]
     FileAccessList,
     /// Replace only manually configured directories, with optimistic concurrency.
     #[serde(rename = "fileAccess.configure", rename_all = "camelCase")]
@@ -882,8 +767,7 @@ pub enum Request {
     },
 
     /// What this machine's operating system currently allows the daemon to do.
-    #[serde(rename = "access.list", skip_deserializing)]
-    #[ts(rename = "access.list")]
+    #[serde(rename = "access.list")]
     AccessList,
     /// Ask for the listed items (or every recommended one when `ids` is absent).
     #[serde(rename = "access.request", rename_all = "camelCase")]
@@ -894,8 +778,7 @@ pub enum Request {
     },
 
     // -- files -------------------------------------------------------------
-    #[serde(rename = "file.tree", rename_all = "camelCase", skip_deserializing)]
-    #[ts(rename = "file.tree", rename_all = "camelCase")]
+    #[serde(rename = "file.tree", rename_all = "camelCase")]
     FileTree {
         workspace_id: String,
         #[serde(default)]
@@ -934,8 +817,7 @@ pub enum Request {
     },
 
     // -- git ---------------------------------------------------------------
-    #[serde(rename = "git.status", rename_all = "camelCase", skip_deserializing)]
-    #[ts(rename = "git.status", rename_all = "camelCase")]
+    #[serde(rename = "git.status", rename_all = "camelCase")]
     GitStatus { workspace_id: String },
     #[serde(rename = "git.diff", rename_all = "camelCase")]
     GitDiff {
@@ -958,15 +840,9 @@ pub enum Request {
     /// Not scoped to one session: the count belongs on screen wherever the
     /// person is, and a process forgotten by the conversation they have since
     /// navigated away from is the one most worth showing.
-    #[serde(rename = "process.list", skip_deserializing)]
-    #[ts(rename = "process.list")]
+    #[serde(rename = "process.list")]
     ProcessList,
-    #[serde(
-        rename = "process.workspaceList",
-        rename_all = "camelCase",
-        skip_deserializing
-    )]
-    #[ts(rename = "process.workspaceList", rename_all = "camelCase")]
+    #[serde(rename = "process.workspaceList", rename_all = "camelCase")]
     ProcessWorkspaceList { workspace_id: String },
     /// Authenticated application shutdown; never signals a caller-supplied PID.
     #[serde(rename = "process.serviceStop", rename_all = "camelCase")]
@@ -1215,6 +1091,104 @@ pub struct CatalogBatch {
     pub workspaces: Vec<CatalogWorkspaceRow>,
     pub removed_workspaces: Vec<String>,
     pub scope_errors: Option<Vec<CatalogScopeError>>,
+}
+
+/// Explicit destinations and live tag resolution share the same fork pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(untagged, deny_unknown_fields)]
+#[ts(export, export_to = "index.ts", untagged)]
+pub enum ForkDestination {
+    Explicit {
+        #[serde(default)]
+        #[ts(optional)]
+        target: Option<ForkTarget>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Tags {
+        workspace_id: String,
+        tags: Vec<String>,
+    },
+}
+
+/// Resolves an explicit configuration or tags against current machine settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(untagged, deny_unknown_fields)]
+#[ts(export, export_to = "index.ts", untagged)]
+pub enum SessionCreationRoute {
+    #[serde(rename_all = "camelCase")]
+    Concrete {
+        agent_id: String,
+        #[serde(default)]
+        model_id: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        effort_id: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        fast: Option<bool>,
+        #[serde(default)]
+        mode_id: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        runtime_values: Option<std::collections::BTreeMap<String, String>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Tags {
+        tags: Vec<String>,
+        #[serde(default)]
+        media_tags: Vec<String>,
+    },
+}
+
+/// One change to a live Agent's runtime configuration. Individual adapters
+/// acknowledge individual controls, so a single call changes one value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(untagged, deny_unknown_fields)]
+#[ts(export, export_to = "index.ts", untagged)]
+pub enum SessionRuntimeChange {
+    #[serde(rename_all = "camelCase")]
+    Model {
+        model_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Mode {
+        mode_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Effort {
+        effort_id: String,
+    },
+    Fast {
+        fast: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    Axis {
+        axis_id: String,
+        value_id: String,
+    },
+}
+
+/// Updates session metadata in one durable write. Label removals precede additions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct SessionMetaPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub archived: Option<bool>,
+    /// Empty text clears the description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub add: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub remove: Option<Vec<String>>,
 }
 
 /// One change to an AgentSpace's registration.

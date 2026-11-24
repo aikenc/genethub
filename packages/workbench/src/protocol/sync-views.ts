@@ -1,64 +1,10 @@
 import type {
-  AccessReport, FileAccessInfo, FileNode, GitChange, GitStatus, ProtocolError, ProviderInfo, SpeechCapabilities, AgentInfo, AgentUserRequest, BackgroundProcess, DeviceInfo, RemoteAccess, HubStatus, HubMachine, CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace,
-  CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncRead, Request, Reply, Settings, SessionPageResult, WorkspaceInfo, SessionSummary, SessionChangesResult,
+  FileNode, ProtocolError, CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace,
+  CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncRead, Request, Reply,
 } from "@genehub/proto";
+import routes from "@genehub/proto/view-routes" with { type: "json" };
 import { DataPlaneError } from "../dataplane";
 import { applySyncUpdate } from "./sync";
-
-export function agentsFromSync(objects: ReadonlyMap<string, unknown>): AgentInfo[] {
-  const order = objects.get("order");
-  if (!Array.isArray(order)) throw new DataPlaneError("invalid agent view order");
-  return order.map((id: unknown) => {
-    if (typeof id !== "string") throw new DataPlaneError("invalid agent view key");
-    const agent = objects.get(`agent/${id}`) as AgentInfo | undefined;
-    if (!agent || agent.id !== id) throw new DataPlaneError("agent view has a missing row");
-    return agent;
-  });
-}
-
-export function agentRequestsFromSync(objects: ReadonlyMap<string, unknown>): AgentUserRequest[] {
-  const order = objects.get("order");
-  if (!Array.isArray(order)) throw new DataPlaneError("invalid Agent request order");
-  return order.map((key: unknown) => {
-    if (typeof key !== "string") throw new DataPlaneError("invalid Agent request key");
-    const request = objects.get(key) as AgentUserRequest | undefined;
-    if (!request || JSON.stringify([request.agentId, request.id]) !== key) {
-      throw new DataPlaneError("Agent request view has a missing row");
-    }
-    return request;
-  });
-}
-
-export function processObjectKey(process: BackgroundProcess): string {
-  return JSON.stringify([
-    process.workspaceId ?? null, process.sessionId, process.pid,
-    process.service?.runId ?? null, process.service?.entryPath ?? null,
-  ]);
-}
-
-export function processesFromSync(objects: ReadonlyMap<string, unknown>): BackgroundProcess[] {
-  const order = objects.get("order");
-  if (!Array.isArray(order)) throw new DataPlaneError("invalid process view order");
-  return order.map((key: unknown) => {
-    if (typeof key !== "string") throw new DataPlaneError("invalid process view key");
-    const process = objects.get(key) as BackgroundProcess | undefined;
-    if (!process || processObjectKey(process) !== key) throw new DataPlaneError("process view has a missing row");
-    return process;
-  });
-}
-
-function devicesFromSync(objects: ReadonlyMap<string, unknown>): { devices: DeviceInfo[]; remote: RemoteAccess } {
-  const order = objects.get("order");
-  const remote = objects.get("remote") as RemoteAccess | undefined;
-  if (!Array.isArray(order) || typeof remote?.online !== "boolean") throw new DataPlaneError("invalid device view");
-  const devices = order.map((key: unknown) => {
-    if (typeof key !== "string") throw new DataPlaneError("invalid device view key");
-    const device = objects.get(key) as DeviceInfo | undefined;
-    if (!device || `device/${device.id}` !== key) throw new DataPlaneError("device view has a missing row");
-    return device;
-  });
-  return { devices, remote };
-}
 
 export function readObservedView<T>(
   objects: ReadonlyMap<string, unknown>,
@@ -84,23 +30,6 @@ export function fileTreeFromSync(objects: ReadonlyMap<string, unknown>): FileNod
     return { ...value, children: children.map(node) };
   }
   return node(objects.get("root"));
-}
-
-export function gitChangeKey(change: GitChange): string {
-  return JSON.stringify([change.path, change.staged]);
-}
-
-export function gitStatusFromSync(objects: ReadonlyMap<string, unknown>): GitStatus {
-  const order = objects.get("order");
-  const meta = objects.get("meta") as Omit<GitStatus, "changes"> | undefined;
-  if (!Array.isArray(order) || typeof meta?.clean !== "boolean") throw new DataPlaneError("invalid git view");
-  const changes = order.map((key: unknown) => {
-    if (typeof key !== "string") throw new DataPlaneError("invalid git change key");
-    const row = objects.get(key) as GitChange | undefined;
-    if (!row || gitChangeKey(row) !== key) throw new DataPlaneError("git view has a missing change");
-    return row;
-  });
-  return { ...meta, changes };
 }
 
 export function directorySyncHints(known: { sessions: CatalogKnownSession[]; workspaces: CatalogKnownWorkspace[] }): Record<string, string> {
@@ -183,90 +112,51 @@ export function directoryBatchFromSync(
 }
 
 export function isSessionRead(scope: string): boolean {
-  switch (scope) {
-    case "session.get":
-    case "session.drafts":
-    case "session.previewAnnotations.get":
-    case "session.components":
-    case "session.inspect":
-    case "session.narrative":
-    case "session.rounds":
-    case "session.context":
-    case "round.trunk.list":
-    case "round.trunk.get":
-    case "round.trunk.batchGet": return true;
-    default: return false;
-  }
+  return routes.history.includes(scope);
+}
+
+export function requestNameForView(scope: string, hasQuery: boolean): string | undefined {
+  if (isSessionRead(scope)) return scope;
+  if (scope === "processes" && hasQuery) return "process.workspaceList";
+  return Object.entries(routes.reads).find(([, value]) => value === scope)?.[0];
 }
 
 export function syncReadForRequest(request: Request): SyncRead | undefined {
-  const read = { watch: false, known: null };
-  switch (request.type) {
-    case "agent.list": return { ...read, scope: "agents" };
-    case "agent.requests": return { ...read, scope: "agent-requests" };
-    case "workspace.list": return { ...read, scope: "workspace-list" };
-    case "provider.list": return { ...read, scope: "providers" };
-    case "access.list": return { ...read, scope: "access" };
-    case "fileAccess.list": return { ...read, scope: "file-access" };
-    case "speech.capabilities": return { ...read, scope: "speech-capabilities" };
-    case "agentSpace.children": return { ...read, scope: "space-children", query: request.payload };
-    case "file.tree": return { ...read, scope: "file-tree", query: request.payload };
-    case "git.status": return { ...read, scope: "git-status", query: request.payload };
-    case "hub.status": return { ...read, scope: "hub-status" };
-    case "hub.machines": return { ...read, scope: "hub-machines" };
-    case "device.list": return { ...read, scope: "devices" };
-    case "process.list": return { ...read, scope: "processes" };
-    case "process.workspaceList": return { ...read, scope: "processes", query: request.payload };
-    case "settings.get": return { ...read, scope: "settings" };
-    case "session.page": return { ...read, scope: "session-pages", query: request.payload };
-    case "session.list": return { ...read, scope: "session-list", query: request.payload };
-    case "session.changes": return { ...read, scope: "session-changes", query: request.payload };
-    default:
-      return "payload" in request && isSessionRead(request.type)
-        ? { ...read, scope: request.type, query: request.payload }
-        : undefined;
+  const scope = (routes.reads as Record<string, string>)[request.type]
+    ?? (isSessionRead(request.type) ? request.type : undefined);
+  if (typeof scope === "string") {
+    return { scope, watch: false, known: null, query: "payload" in request ? request.payload : undefined };
   }
 }
 
 export function readViewReply(scope: string, objects: ReadonlyMap<string, unknown>): Reply {
-  if (scope === "agents") return { type: "agents", data: agentsFromSync(objects) };
-  if (scope === "agent-requests") return { type: "agentRequests", data: agentRequestsFromSync(objects) };
   if (scope === "file-tree") return { type: "fileTree", data: fileTreeFromSync(objects) };
-  if (scope === "git-status") return { type: "gitStatus", data: gitStatusFromSync(objects) };
-  if (scope === "devices") return { type: "devices", data: devicesFromSync(objects) };
-  if (scope === "processes") return { type: "processes", data: processesFromSync(objects) };
-  if (!objects.has("result")) throw new DataPlaneError("state view result missing");
-  const value = objects.get("result");
-  if (isSessionRead(scope)) {
-    const reply = value as Reply;
-    const layout = objects.get("layout") as Record<string, string[]> | undefined;
-    if (!layout) return reply;
-    if (!("data" in reply) || typeof reply.data !== "object" || reply.data === null) {
-      throw new DataPlaneError("invalid session view metadata");
-    }
-    const data = { ...reply.data };
-    for (const [field, keys] of Object.entries(layout)) {
-      if (!Array.isArray(keys) || keys.some(key => !objects.has(key))) {
-        throw new DataPlaneError("invalid session row order");
-      }
-      Object.defineProperty(data, field, { value: keys.map(key => objects.get(key)), enumerable: true });
-    }
-    if (reply.type === "sessionDrafts") return { ...reply, data: (data as Record<string, unknown>).drafts as typeof reply.data };
-    return { ...reply, data } as Reply;
+  const reply = objects.get("result") as Reply | undefined;
+  if (!reply || typeof reply.type !== "string") throw new DataPlaneError("state view result missing");
+  const layout = objects.get("layout") as Record<string, string[]> | undefined;
+  if (!layout) return reply;
+  if (!("data" in reply) || typeof reply.data !== "object") {
+    throw new DataPlaneError("invalid state view metadata");
   }
-  switch (scope) {
-    case "workspace-list": return { type: "workspaces", data: value as WorkspaceInfo[] };
-    case "providers": return { type: "providers", data: value as ProviderInfo[] };
-    case "access": return { type: "access", data: value as AccessReport };
-    case "file-access": return { type: "fileAccess", data: value as FileAccessInfo };
-    case "speech-capabilities": return { type: "speechCapabilities", data: value as SpeechCapabilities };
-    case "space-children": return { type: "workspaces", data: value as WorkspaceInfo[] };
-    case "hub-status": return { type: "hubStatus", data: value as HubStatus };
-    case "hub-machines": return { type: "hubMachines", data: value as HubMachine[] };
-    case "settings": return { type: "settings", data: value as Settings };
-    case "session-pages": return { type: "sessionPages", data: value as SessionPageResult[] };
-    case "session-list": return { type: "sessions", data: value as SessionSummary[] };
-    case "session-changes": return { type: "sessionChanges", data: value as SessionChangesResult };
-    default: throw new DataPlaneError("unrecognized state view");
+  const data = { ...reply.data };
+  for (const [field, keys] of Object.entries(layout)) {
+    if (!Array.isArray(keys) || keys.some(key => !objects.has(key))) {
+      throw new DataPlaneError("invalid state row order");
+    }
+    const items = keys.map(key => objects.get(key));
+    if (!field) return { ...reply, data: items } as Reply;
+    Object.defineProperty(data, field, { value: items, enumerable: true });
   }
+  return { ...reply, data } as Reply;
+}
+
+type DataReply = Extract<Reply, { data: unknown }>;
+type ReplyData<K extends DataReply["type"]> = Extract<DataReply, { type: K }>["data"];
+
+export function viewData<K extends DataReply["type"]>(
+  scope: string, objects: ReadonlyMap<string, unknown>, type: K,
+): ReplyData<K> {
+  const reply = readViewReply(scope, objects);
+  if (reply.type !== type || !("data" in reply)) throw new DataPlaneError("unexpected view reply");
+  return reply.data as unknown as ReplyData<K>;
 }

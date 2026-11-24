@@ -693,6 +693,11 @@ children?: Array<FileNode>, };
 export type ForkContextStats = { sourceItemCount: number, includedItemCount: number, omittedItemCount: number, estimatedTokens: number, tokenBudget: number, digest: string, };
 
 /**
+ * Explicit destinations and live tag resolution share the same fork pipeline.
+ */
+export type ForkDestination = { target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, };
+
+/**
  * How a child session obtained the context that precedes its first new turn.
  *
  * Native checkpoints preserve the Agent's own thread. Reconstructed context
@@ -1301,20 +1306,11 @@ recentRounds?: number, } } | { "type": "unsubscribe", "payload": { sessionId: st
 /**
  * Stable creation operation, scoped to the durable workspace.
  */
-creationId?: string, workspaceId: string, agentId: string, modelId: string | null, effortId?: string, fast?: boolean, modeId: string | null, runtimeValues?: { [key in string]?: string }, title: string | null, 
+creationId?: string, workspaceId: string, title: string | null, 
 /**
- * Where the agent starts, inside the workspace. Absent means the
- * workspace root, which is what every client sent before this field
- * existed. Relative paths resolve against the root; an absolute path
- * must still fall inside it, and the daemon refuses the rest rather
- * than clamping — a task silently run in the wrong directory is worse
- * than one that refused to start.
+ * Relative to the workspace root or an absolute path within its folders.
  */
-cwd: string | null, } } | { "type": "session.createRouted", "payload": { 
-/**
- * Stable creation operation, scoped to the durable workspace.
- */
-creationId?: string, workspaceId: string, tags: Array<string>, mediaTags: Array<string>, title: string | null, cwd: string | null, } } | { "type": "agentSpace.configure", "payload": { workspaceId: string, expectedRevision: number, operation: AgentSpaceOperation, 
+cwd: string | null, } & ({ agentId: string, modelId: string | null, effortId?: string, fast?: boolean, modeId: string | null, runtimeValues?: { [key in string]?: string }, } | { tags: Array<string>, mediaTags: Array<string>, }) } | { "type": "agentSpace.configure", "payload": { workspaceId: string, expectedRevision: number, operation: AgentSpaceOperation, 
 /**
  * Required when the caller is a SessionController; omitted for a
  * direct authenticated Human UI action.
@@ -1363,13 +1359,11 @@ continuesRound: string | null,
  * when it forwards the send to another machine. A local Agent caller's
  * own identity replaces whatever it declares here.
  */
-origin?: InputOrigin, } } | { "type": "session.artifact.begin", "payload": { sessionId: string, files: Array<SessionArtifactFile>, metadata: JsonValue, } } | { "type": "session.artifact.chunk", "payload": { sessionId: string, uploadId: string, fileIndex: number, offset: number, dataBase64: string, } } | { "type": "session.artifact.finish", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.artifact.abort", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.fork", "payload": { sessionId: string, turnId: string, 
+origin?: InputOrigin, } } | { "type": "session.artifact.begin", "payload": { sessionId: string, files: Array<SessionArtifactFile>, metadata: JsonValue, } } | { "type": "session.artifact.chunk", "payload": { sessionId: string, uploadId: string, fileIndex: number, offset: number, dataBase64: string, } } | { "type": "session.artifact.finish", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.artifact.abort", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.fork", "payload": { sessionId: string, turnId: string, } & ({ target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, }) } | { "type": "session.forkExport", "payload": { sessionId: string, turnId: string, } } | { "type": "session.forkImport", "payload": { transfer: ForkTransfer, } & ({ target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, }) } | { "type": "session.importList", "payload": { workspaceId: string, limit: number | null, } } | { "type": "session.import", "payload": { workspaceId: string, candidateId: string, } } | { "type": "session.interrupt", "payload": { sessionId: string, } } | { "type": "session.close", "payload": { sessionId: string, } } | { "type": "session.updateMeta", "payload": { sessionId: string, title?: string, archived?: boolean, 
 /**
- * Absent is the legacy native-only request. New clients send an
- * explicit target to opt into provider-agnostic reconstruction when
- * any destination dimension changes or a native checkpoint cannot be used.
+ * Empty text clears the description.
  */
-target?: ForkTarget, } } | { "type": "session.forkRouted", "payload": { sessionId: string, turnId: string, workspaceId: string, tags: Array<string>, } } | { "type": "session.forkExport", "payload": { sessionId: string, turnId: string, } } | { "type": "session.forkImport", "payload": { transfer: ForkTransfer, target: ForkTarget, } } | { "type": "session.forkImportRouted", "payload": { transfer: ForkTransfer, workspaceId: string, tags: Array<string>, } } | { "type": "session.importList", "payload": { workspaceId: string, limit: number | null, } } | { "type": "session.import", "payload": { workspaceId: string, candidateId: string, } } | { "type": "session.interrupt", "payload": { sessionId: string, } } | { "type": "session.close", "payload": { sessionId: string, } } | { "type": "session.archive", "payload": { sessionId: string, archived: boolean, } } | { "type": "session.rename", "payload": { sessionId: string, title: string, } } | { "type": "session.label", "payload": { sessionId: string, add: Array<string>, remove: Array<string>, } } | { "type": "session.describe", "payload": { sessionId: string, text: string, } } | { "type": "session.delete", "payload": { sessionId: string, } } | { "type": "session.setModel", "payload": { sessionId: string, modelId: string, } } | { "type": "session.switchAgent", "payload": { sessionId: string, target: SessionAgentTarget, } } | { "type": "session.route", "payload": { sessionId: string, tags: Array<string>, mediaTags: Array<string>, } } | { "type": "session.setMode", "payload": { sessionId: string, modeId: string, } } | { "type": "session.setEffort", "payload": { sessionId: string, effortId: string, } } | { "type": "session.setFast", "payload": { sessionId: string, fast: boolean, } } | { "type": "session.setRuntimeAxis", "payload": { sessionId: string, axisId: string, valueId: string, } } | { "type": "session.respondPermission", "payload": { sessionId: string, requestId: string, outcome: PermissionOutcome, } } | { "type": "session.ask", "payload": { sessionId: string, requestId: string, title: string, questions: Array<InteractionQuestion>, } } | { "type": "caller.authority" } | { "type": "provider.list" } | { "type": "provider.operation", "payload": { sessionId: string, operation: ProviderOperationCommand, } } | { "type": "settings.get" } | { "type": "settings.setProvider", "payload": { providerId: string, 
+text?: string, add?: Array<string>, remove?: Array<string>, } } | { "type": "session.delete", "payload": { sessionId: string, } } | { "type": "session.configure", "payload": { sessionId: string, } & ({ modelId: string, } | { modeId: string, } | { effortId: string, } | { fast: boolean, } | { axisId: string, valueId: string, }) } | { "type": "session.switchAgent", "payload": { sessionId: string, target: SessionAgentTarget, } } | { "type": "session.route", "payload": { sessionId: string, tags: Array<string>, mediaTags: Array<string>, } } | { "type": "session.respondPermission", "payload": { sessionId: string, requestId: string, outcome: PermissionOutcome, } } | { "type": "session.ask", "payload": { sessionId: string, requestId: string, title: string, questions: Array<InteractionQuestion>, } } | { "type": "caller.authority" } | { "type": "provider.list" } | { "type": "provider.operation", "payload": { sessionId: string, operation: ProviderOperationCommand, } } | { "type": "settings.get" } | { "type": "settings.setProvider", "payload": { providerId: string, 
 /**
  * `None` preserves the key only at the same endpoint/protocol; changing
  * either without a supplied key clears it. An empty string clears it.
@@ -1599,6 +1593,11 @@ export type SessionContext = { source: SessionReadSource, coverage: HistoryCover
 export type SessionCoordinationSummary = { source: string, taskId: string | null, active: boolean, pending: number, ready: number, unknown: number, updatedAtMs: number, stale: boolean, };
 
 /**
+ * Resolves an explicit configuration or tags against current machine settings.
+ */
+export type SessionCreationRoute = { agentId: string, modelId: string | null, effortId?: string, fast?: boolean, modeId: string | null, runtimeValues?: { [key in string]?: string }, } | { tags: Array<string>, mediaTags: Array<string>, };
+
+/**
  * One explicitly saved, still-unsent message in a session.
  */
 export type SessionDraft = { id: string, text: string, attachments: Array<Attachment>, 
@@ -1677,6 +1676,15 @@ export type SessionLineage = { sourceSessionId: string, sourceTurnId: string, so
 export type SessionMessagePreview = { itemId: string, text: string, atMs: number, };
 
 /**
+ * Updates session metadata in one durable write. Label removals precede additions.
+ */
+export type SessionMetaPatch = { title?: string, archived?: boolean, 
+/**
+ * Empty text clears the description.
+ */
+text?: string, add?: Array<string>, remove?: Array<string>, };
+
+/**
  * A recent-first page of narrative items, returned in chronological order.
  */
 export type SessionNarrativePage = { source: SessionReadSource, items: Array<TimelineItem>, nextCursor?: string, };
@@ -1700,6 +1708,12 @@ export type SessionReplyCursor = { itemId: string, atMs: number, };
  * A recent-first page of round summaries, returned in chronological order.
  */
 export type SessionRoundPage = { source: SessionReadSource, rounds: Array<RoundSummary>, nextCursor?: string, };
+
+/**
+ * One change to a live Agent's runtime configuration. Individual adapters
+ * acknowledge individual controls, so a single call changes one value.
+ */
+export type SessionRuntimeChange = { modelId: string, } | { modeId: string, } | { effortId: string, } | { fast: boolean, } | { axisId: string, valueId: string, };
 
 /**
  * Everything a client needs to render a session from scratch.

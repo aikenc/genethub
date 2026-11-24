@@ -47,11 +47,11 @@ defineSpecialty({
     // workspace; every explicit destination below must remain the second one.
     const target = {agentId:"genet",workspaceId:other.data.id,runtimeValues:{}};
     const operations: Request[] = [
-      {type:"session.createRouted",payload:{workspaceId:other.data.id,tags:["Flash"],mediaTags:[],title:null,cwd:null}},
+      {type:"session.create",payload:{workspaceId:other.data.id,tags:["Flash"],mediaTags:[],title:null,cwd:null}},
       {type:"session.fork",payload:{sessionId:session,turnId:completed.turnId,target}},
       {type:"session.forkImport",payload:{transfer:exported.data,target}},
-      {type:"session.forkRouted",payload:{sessionId:session,turnId:completed.turnId,workspaceId:other.data.id,tags:["Flash"]}},
-      {type:"session.forkImportRouted",payload:{transfer:exported.data,workspaceId:other.data.id,tags:["Flash"]}},
+      {type:"session.fork",payload:{sessionId:session,turnId:completed.turnId,workspaceId:other.data.id,tags:["Flash"]}},
+      {type:"session.forkImport",payload:{transfer:exported.data,workspaceId:other.data.id,tags:["Flash"]}},
     ];
     const ids = new Set<string>();
     for (const operation of operations) {

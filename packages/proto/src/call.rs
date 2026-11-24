@@ -58,8 +58,8 @@ impl Call {
     }
 
     pub fn decode(self) -> serde_json::Result<Request> {
-        if crate::session_views::is_session_view(&self.name) {
-            return Err(invalid("session views use sync"));
+        if crate::session_views::view_scope(&self.name).is_some() {
+            return Err(invalid("state views use sync"));
         }
         if self.key != subject(self.args.as_ref()) {
             return Err(invalid("call subject does not match its arguments"));
@@ -80,13 +80,7 @@ impl Call {
 }
 
 fn subject(args: Option<&Value>) -> String {
-    for (field, kind) in [
-        ("sessionId", "session"),
-        ("workspaceId", "workspace"),
-        ("agentId", "agent"),
-        ("deviceId", "device"),
-        ("ptyId", "pty"),
-    ] {
+    for (field, kind) in &crate::session_views::call_fields().subjects {
         if let Some(id) = args
             .and_then(|args| args.get(field))
             .and_then(Value::as_str)
@@ -98,24 +92,18 @@ fn subject(args: Option<&Value>) -> String {
 }
 
 fn guard_field(operation: &str) -> Option<&'static str> {
-    matches!(
-        operation,
-        "agentSpace.configure"
-            | "agentSpace.changePlan"
-            | "fileAccess.configure"
-            | "session.previewAnnotations.upsert"
-            | "session.previewAnnotations.remove"
-    )
-    .then_some("expectedRevision")
+    crate::session_views::call_fields()
+        .guards
+        .iter()
+        .any(|name| name == operation)
+        .then_some("expectedRevision")
 }
 
 fn id_field(operation: &str) -> Option<&'static str> {
-    match operation {
-        "session.create" | "session.createRouted" => Some("creationId"),
-        "session.send" => Some("messageId"),
-        "agentSpace.configure" => Some("actionId"),
-        _ => None,
-    }
+    crate::session_views::call_fields()
+        .receipts
+        .get(operation)
+        .map(String::as_str)
 }
 
 fn restore(
@@ -189,7 +177,7 @@ mod tests {
     fn creation_ids_are_operation_ids_for_both_creation_requests() {
         for payload in [
             json!({"type":"session.create","payload":{"workspaceId":"w","creationId":"once","agentId":"genet"}}),
-            json!({"type":"session.createRouted","payload":{"workspaceId":"w","creationId":"once","tags":["code"]}}),
+            json!({"type":"session.create","payload":{"workspaceId":"w","creationId":"once","tags":["code"]}}),
         ] {
             let request: Request = serde_json::from_value(payload).unwrap();
             let call = Call::encode(request.clone()).unwrap();

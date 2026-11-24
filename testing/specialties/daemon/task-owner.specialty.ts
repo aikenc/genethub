@@ -41,7 +41,7 @@ defineSpecialty({
     let conflict = false;
     try { await o.client.call({ type: "session.create", payload: { ...payload, title: "different goal" } }); } catch { conflict = true; }
     t.assertions.assert(conflict, "same creation operation accepted conflicting parameters");
-    await o.client.call({ type: "session.label", payload: { sessionId: id, add: ["retained"], remove: [] } });
+    await o.client.call({ type: "session.updateMeta", payload: { sessionId: id, add: ["retained"], remove: [] } });
     o.client.close(); o.daemon.stop(); await o.mock.stop();
     o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     const again = await create();

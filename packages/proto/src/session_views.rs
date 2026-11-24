@@ -5,55 +5,134 @@ use std::collections::BTreeMap;
 
 use crate::Reply;
 
-pub fn is_session_view(scope: &str) -> bool {
-    matches!(
-        scope,
-        "session.get"
-            | "session.drafts"
-            | "session.previewAnnotations.get"
-            | "session.components"
-            | "session.inspect"
-            | "session.narrative"
-            | "session.rounds"
-            | "session.context"
-            | "round.trunk.list"
-            | "round.trunk.get"
-            | "round.trunk.batchGet"
-    )
+#[derive(serde::Deserialize)]
+struct ViewRoutes {
+    reads: BTreeMap<String, String>,
+    history: Vec<String>,
+    call: CallFields,
 }
 
-pub fn session_view_reply(reply: Reply) -> serde_json::Result<BTreeMap<String, Value>> {
-    let collections: &[(&str, &str)] = match &reply {
-        Reply::Snapshot(_) => &[("items", "id"), ("rounds", "roundId")],
-        Reply::SessionNarrative(_) => &[("items", "id")],
-        Reply::SessionRounds(_) => &[("rounds", "roundId")],
-        Reply::RoundLayer(_) => &[("trunks", "index")],
-        Reply::SessionDrafts(_) => &[("drafts", "id")],
-        Reply::PreviewAnnotations(_) => &[("annotations", "id")],
+#[derive(serde::Deserialize)]
+pub(crate) struct CallFields {
+    pub subjects: Vec<(String, String)>,
+    pub guards: Vec<String>,
+    pub receipts: BTreeMap<String, String>,
+}
+
+pub(crate) fn call_fields() -> &'static CallFields {
+    &ROUTES.call
+}
+
+static ROUTES: std::sync::LazyLock<ViewRoutes> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("view-routes.json")).expect("valid protocol view routes")
+});
+
+pub fn is_session_view(scope: &str) -> bool {
+    ROUTES.history.iter().any(|name| name == scope)
+}
+
+pub fn view_scope(name: &str) -> Option<&str> {
+    ROUTES.reads.get(name).map(String::as_str).or_else(|| {
+        ROUTES
+            .history
+            .iter()
+            .find(|scope| scope.as_str() == name)
+            .map(String::as_str)
+    })
+}
+
+pub fn is_view_scope(scope: &str) -> bool {
+    is_session_view(scope) || ROUTES.reads.values().any(|value| value == scope)
+}
+
+pub fn read_request(scope: &str, query: Option<Value>) -> serde_json::Result<crate::Request> {
+    let name = if is_session_view(scope) {
+        scope
+    } else if scope == "processes" && query.is_some() {
+        "process.workspaceList"
+    } else {
+        ROUTES
+            .reads
+            .iter()
+            .find(|(_, view)| view.as_str() == scope)
+            .map(|(name, _)| name.as_str())
+            .ok_or_else(invalid_layout)?
+    };
+    let mut arguments = json!({ "type": name });
+    if let Some(query) = &query {
+        arguments["payload"] = query.clone();
+    }
+    let request = serde_json::from_value(arguments)?;
+    // The plain query structs rejected extra keys. Use the typed request's
+    // serialized fields to keep that check without a second argument schema.
+    if !is_session_view(scope) {
+        if let Some(query) = query {
+            let typed = serde_json::to_value(&request)?;
+            let allowed = typed["payload"].as_object().ok_or_else(invalid_layout)?;
+            if !query
+                .as_object()
+                .is_some_and(|fields| fields.keys().all(|key| allowed.contains_key(key)))
+            {
+                return Err(invalid_layout());
+            }
+        }
+    }
+    Ok(request)
+}
+
+pub fn project_reply(reply: Reply) -> serde_json::Result<BTreeMap<String, Value>> {
+    let collections: &[(&str, &[&str])] = match &reply {
+        Reply::Snapshot(_) => &[("items", &["/id"]), ("rounds", &["/roundId"])],
+        Reply::SessionNarrative(_) => &[("items", &["/id"])],
+        Reply::SessionRounds(_) => &[("rounds", &["/roundId"])],
+        Reply::RoundLayer(_) => &[("trunks", &["/index"])],
+        Reply::SessionDrafts(_) | Reply::Agents(_) => &[("", &["/id"])],
+        Reply::AgentRequests(_) => &[("", &["/agentId", "/id"])],
+        Reply::Processes(_) => &[(
+            "",
+            &[
+                "/workspaceId",
+                "/sessionId",
+                "/pid",
+                "/service/runId",
+                "/service/entryPath",
+            ],
+        )],
+        Reply::Devices { .. } => &[("devices", &["/id"])],
+        Reply::GitStatus(_) => &[("changes", &["/path", "/staged"])],
+        Reply::PreviewAnnotations(_) => &[("annotations", &["/id"])],
         _ => &[],
     };
-    let drafts = matches!(reply, Reply::SessionDrafts(_));
     let mut result = serde_json::to_value(reply)?;
-    if drafts {
-        let values = result["data"].take();
-        result["data"] = json!({ "drafts": values });
-    }
     let mut rows = BTreeMap::new();
     let mut layout = serde_json::Map::new();
     for (field, identity) in collections {
-        let Some(Value::Array(values)) = result["data"]
-            .as_object_mut()
-            .and_then(|data| data.remove(*field))
-        else {
+        let values = if field.is_empty() {
+            Some(result["data"].take())
+        } else {
+            result["data"]
+                .as_object_mut()
+                .and_then(|data| data.remove(*field))
+        };
+        let Some(Value::Array(values)) = values else {
             continue;
         };
         let mut order = Vec::with_capacity(values.len());
         for (index, value) in values.into_iter().enumerate() {
-            let key = json!([field, value[identity]]).to_string();
-            // Keep historical payloads intact even if legacy input used duplicate
-            // or missing IDs, while retaining stable keys for normal objects.
-            let key = if value[identity].is_null() || rows.contains_key(&key) {
-                json!([field, value[identity], index]).to_string()
+            let token = if identity.len() == 1 {
+                value.pointer(identity[0]).cloned().unwrap_or(Value::Null)
+            } else {
+                Value::Array(
+                    identity
+                        .iter()
+                        .map(|path| value.pointer(path).cloned().unwrap_or(Value::Null))
+                        .collect(),
+                )
+            };
+            // Keep historical payloads intact even when IDs are absent or repeated.
+            let key = json!([field, token]).to_string();
+            let key = if token.is_null() || rows.contains_key(&key) {
+                json!([field, token, index]).to_string()
             } else {
                 key
             };
@@ -69,26 +148,26 @@ pub fn session_view_reply(reply: Reply) -> serde_json::Result<BTreeMap<String, V
     Ok(rows)
 }
 
-pub fn decode_session_view(
+pub fn restore_reply(
     mut objects: std::collections::HashMap<String, Value>,
 ) -> serde_json::Result<Reply> {
     let mut reply = objects.remove("result").ok_or_else(invalid_layout)?;
     if let Some(layout) = objects.remove("layout") {
         let layout: BTreeMap<String, Vec<String>> = serde_json::from_value(layout)?;
-        let data = reply
-            .get_mut("data")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(invalid_layout)?;
         for (field, ids) in layout {
             let values = ids
                 .iter()
                 .map(|key| objects.remove(key).ok_or_else(invalid_layout))
                 .collect::<Result<Vec<_>, _>>()?;
-            data.insert(field, Value::Array(values));
+            let data = reply.get_mut("data").ok_or_else(invalid_layout)?;
+            if field.is_empty() {
+                *data = Value::Array(values);
+            } else {
+                data.as_object_mut()
+                    .ok_or_else(invalid_layout)?
+                    .insert(field, Value::Array(values));
+            }
         }
-    }
-    if reply["type"] == "sessionDrafts" {
-        reply["data"] = reply["data"]["drafts"].take();
     }
     serde_json::from_value(reply)
 }
@@ -134,15 +213,12 @@ mod tests {
             rounds: vec![round("r2"), round("r10")],
             next_cursor: Some("previous".into()),
         });
-        let objects = session_view_reply(reply.clone()).unwrap();
+        let objects = project_reply(reply.clone()).unwrap();
         assert_eq!(objects.len(), 4);
         assert_eq!(
             objects["layout"]["rounds"],
             json!([r#"["rounds","r2"]"#, r#"["rounds","r10"]"#])
         );
-        assert_eq!(
-            decode_session_view(objects.into_iter().collect()).unwrap(),
-            reply
-        );
+        assert_eq!(restore_reply(objects.into_iter().collect()).unwrap(), reply);
     }
 }

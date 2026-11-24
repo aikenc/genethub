@@ -122,7 +122,7 @@ defineJourney(
       );
 
       const switched = await opened.client.call({
-        type: "session.setModel",
+        type: "session.configure",
         payload: { sessionId, modelId: "deepseek/deepseek-text" },
       });
       t.assertions.assert(switched?.type === "ack", "switching to a text-only model failed");

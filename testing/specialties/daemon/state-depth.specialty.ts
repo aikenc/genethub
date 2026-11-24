@@ -169,7 +169,7 @@ daemonCase(
       const observer = await t.flows.main.openSecondClient(opened, "session-rename-observer");
       try {
         await opened.client.call({
-          type: "session.rename",
+          type: "session.updateMeta",
           payload: { sessionId, title: "durable title" },
         });
         const fetched = await observer.call({ type: "session.get", payload: { sessionId } });
@@ -194,7 +194,7 @@ daemonCase(
   async (t) => {
     await withWorkspace(t, async (opened) => {
       const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-      await opened.client.call({ type: "session.archive", payload: { sessionId, archived: true } });
+      await opened.client.call({ type: "session.updateMeta", payload: { sessionId, archived: true } });
       const hidden = await opened.client.call({
         type: "session.list",
         payload: { workspaceId: opened.workspaceId, includeArchived: false, lean: true },
@@ -203,7 +203,7 @@ daemonCase(
         hidden?.type === "sessions" && !hidden.data.some((item) => item.id === sessionId),
         "archived session remained live",
       );
-      await opened.client.call({ type: "session.archive", payload: { sessionId, archived: false } });
+      await opened.client.call({ type: "session.updateMeta", payload: { sessionId, archived: false } });
       const restored = await opened.client.call({
         type: "session.list",
         payload: { workspaceId: opened.workspaceId, includeArchived: false, lean: true },

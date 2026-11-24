@@ -19,7 +19,7 @@ for(const width of [744,1280])defineSpecialty({
     await a.client.call({type:"workspace.rename",payload:{workspaceId:a.workspaceId,name:"源团队"}});
     await b.client.call({type:"workspace.rename",payload:{workspaceId:b.workspaceId,name:"远程QA"}});
     const sid=await t.flows.main.createBuiltinSession(a.client,a.workspaceId);
-    await a.client.call({type:"session.rename",payload:{sessionId:sid,title:"源团队前台"}});
+    await a.client.call({type:"session.updateMeta",payload:{sessionId:sid,title:"源团队前台"}});
     writeFileSync(join(t.env.workspace,"agent-space.genet.json"),JSON.stringify({schema:"agent-space.v1",name:"源团队",description:"源团队",agents:[],skills:[],skillProviders:[],folders:[{path:"."}],members:[{machineId:b.client.identity!.machineId,workspaceId:b.workspaceId,name:"qa"}]}));
     await t.tools.waitUntil(async()=>{
       const listed=await a.client.call({type:"workspace.list"});

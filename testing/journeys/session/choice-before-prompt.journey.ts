@@ -18,7 +18,7 @@ defineJourney(
       await t.flows.main.configureMockProvider(opened.client, opened.mock);
       const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
-      await opened.client.call({ type: "session.setEffort", payload: { sessionId, effortId: "high" } });
+      await opened.client.call({ type: "session.configure", payload: { sessionId, effortId: "high" } });
       await t.tools.waitUntil(() => events.some((item) => item.type === "effortChanged"), 10_000);
       const got = await opened.client.call({ type: "session.get", payload: { sessionId } });
       t.assertions.assert(
@@ -28,7 +28,7 @@ defineJourney(
       await t.assertions.expectProtocolCode(
         () =>
           opened.client.call({
-            type: "session.setEffort",
+            type: "session.configure",
             payload: { sessionId, effortId: "as-hard-as-you-can" },
           }),
         "badRequest",

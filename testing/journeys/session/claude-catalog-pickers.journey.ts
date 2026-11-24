@@ -70,26 +70,26 @@ defineJourney(
       );
 
       await opened.client.call({
-        type: "session.setModel",
+        type: "session.configure",
         payload: { sessionId, modelId: knownModel.id },
       });
-      await opened.client.call({ type: "session.setMode", payload: { sessionId, modeId: "plan" } });
+      await opened.client.call({ type: "session.configure", payload: { sessionId, modeId: "plan" } });
       await t.assertions.expectProtocolCode(
         () =>
           opened.client.call({
-            type: "session.setModel",
+            type: "session.configure",
             payload: { sessionId, modelId: "not-a-model-this-cli-has" },
           }),
         "badRequest",
       );
       await opened.client.call({
-        type: "session.setEffort",
+        type: "session.configure",
         payload: { sessionId, effortId: knownEffort },
       });
       await t.assertions.expectProtocolCode(
         () =>
           opened.client.call({
-            type: "session.setEffort",
+            type: "session.configure",
             payload: { sessionId, effortId: "as-hard-as-you-can" },
           }),
         "badRequest",

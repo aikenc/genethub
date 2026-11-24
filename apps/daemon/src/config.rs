@@ -53,6 +53,8 @@ pub struct Config {
     /// neutral, backwards-compatible filesystem fact.
     #[serde(default)]
     pub agent_spaces: Vec<AgentSpaceEntry>,
+    #[serde(skip_serializing_if = "std::collections::VecDeque::is_empty")]
+    pub(crate) agent_space_receipts: std::collections::VecDeque<AgentSpaceReceipt>,
     /// Identifies one lifetime of the local workspace catalogue.
     ///
     /// This is deliberately unrelated to the machine identity and to any Hub
@@ -85,12 +87,21 @@ impl Default for Config {
             workspaces: Vec::new(),
             file_access: FileAccessConfig::default(),
             agent_spaces: Vec::new(),
+            agent_space_receipts: Default::default(),
             workspace_catalog_generation: String::new(),
             workspace_catalog_revision: 0,
             replay_window: 2048,
             update_manifest_url: crate::channel::DEFAULT_MANIFEST_URL.to_string(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentSpaceReceipt {
+    pub id: String,
+    pub request_digest: String,
+    pub workspace: genehub_proto::WorkspaceInfo,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

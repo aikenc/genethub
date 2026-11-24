@@ -1,4 +1,4 @@
-import { isSessionRead } from "./sync-views";
+import { requestNameForView } from "./sync-views";
 import type {
   Call,
   HelloResult,
@@ -28,7 +28,6 @@ import {
 import { CALL_METHOD, WEB_PROTOCOL_VERSION, callRequest } from "./codec";
 import type { Client, WebSocketLike } from "./client";
 import type { MachineSummary } from "./summary-directory";
-import { gitChangeKey, processObjectKey } from "./sync-views";
 
 interface Sent {
   id: string;
@@ -171,25 +170,7 @@ export class FakeSocket implements WebSocketLike {
       return;
     }
     if (stream?.requestHead.method === "sync" && payload) {
-      const type = this.sent.find(request => request.id === id)?.type;
-      const ops = type && isSessionRead(type) ? [
-        { op: "put", key: "result", value: payload },
-      ] : payload.type === "agents" ? [
-        { op: "put", key: "order", value: payload.data.map(agent => agent.id) },
-        ...payload.data.map(agent => ({ op: "put", key: `agent/${agent.id}`, value: agent })),
-      ] : payload.type === "fileTree" ? fileTreeOps(payload.data)
-        : payload.type === "gitStatus" ? [
-          { op: "put", key: "order", value: payload.data.changes.map(gitChangeKey) },
-          { op: "put", key: "meta", value: { branch: payload.data.branch, clean: payload.data.clean } },
-          ...payload.data.changes.map(change => ({ op: "put", key: gitChangeKey(change), value: change })),
-        ] : payload.type === "devices" ? [
-        { op: "put", key: "order", value: payload.data.devices.map(device => `device/${device.id}`) },
-        { op: "put", key: "remote", value: payload.data.remote },
-        ...payload.data.devices.map(device => ({ op: "put", key: `device/${device.id}`, value: device })),
-      ] : payload.type === "processes" ? [
-        { op: "put", key: "order", value: payload.data.map(processObjectKey) },
-        ...payload.data.map(process => ({ op: "put", key: processObjectKey(process), value: process })),
-      ] : "data" in payload ? [{ op: "put", key: "result", value: payload.data }] : [];
+      const ops = payload.type === "fileTree" ? fileTreeOps(payload.data) : [{ op: "put", key: "result", value: payload }];
       const batch = new TextEncoder().encode(JSON.stringify({ reset: true, complete: true, version: "test", ops }));
       const packet = new Uint8Array(4 + batch.byteLength);
       new DataView(packet.buffer).setUint32(0, batch.byteLength, false);
@@ -333,11 +314,8 @@ export class FakeSocket implements WebSocketLike {
     }
     if (method === "sync") {
       const request = JSON.parse(new TextDecoder().decode(body)) as SyncRead;
-      const types: Record<string, string> = { "providers": "provider.list", "access": "access.list", "file-access": "fileAccess.list", "speech-capabilities": "speech.capabilities", "space-children": "agentSpace.children", agents: "agent.list", "file-tree": "file.tree", "git-status": "git.status", devices: "device.list", "hub-status": "hub.status", "hub-machines": "hub.machines", "workspace-list": "workspace.list", settings: "settings.get", "session-pages": "session.page", "session-list": "session.list", "session-changes": "session.changes" };
       this.sent.push({
-        id, type: request.watch ? method : request.scope === "processes"
-          ? request.query ? "process.workspaceList" : "process.list"
-          : isSessionRead(request.scope) ? request.scope : types[request.scope] ?? method,
+        id, type: request.watch ? method : requestNameForView(request.scope, request.query != null) ?? method,
         payload: request.query && typeof request.query === "object" ? request.query as Record<string, unknown> : { ...request },
       });
       this.streams.set(id, stream);

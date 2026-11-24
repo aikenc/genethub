@@ -274,7 +274,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
               return;
             }
             const reply = section === "projects" ? await target.call({ type: "workspace.remove", payload: { workspaceId: item.id, ...(terminable ? { terminate: true } : {}) } })
-              : await target.call({ type: "session.archive", payload: { sessionId: item.id, archived: !includeArchived } });
+              : await target.call({ type: "session.updateMeta", payload: { sessionId: item.id, archived: !includeArchived } });
             if (section === "projects" ? reply?.type !== "workspaces" : reply?.type !== "session" || reply.data.archived === includeArchived) throw new Error("未收到确认，请核对后再操作");
             if (reply?.type === "workspaces") source.current?.acceptWorkspaceRemoval(row.target,row.workspaces.filter(w => !reply.data.some(next => next.id === w.id)).map(w => w.id));
             else if (reply?.type === "session") source.current?.acceptSessionSummary(row.target,reply.data);

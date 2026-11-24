@@ -111,7 +111,7 @@ function ConversationListContent({ host, endpoint, open, hidden, onNavigate, onO
         failures.push(`${session.title || "新会话"}：只读或版本不兼容`); failedIds.add(session.id); continue;
       }
       try {
-        const reply = await client.call({ type: "session.archive", payload: { sessionId: session.id, archived } });
+        const reply = await client.call({ type: "session.updateMeta", payload: { sessionId: session.id, archived } });
         if (!reply || reply.type !== "session" || reply.data.id !== session.id || reply.data.archived !== archived) throw new Error("设备未确认归档结果");
         succeeded++;
       } catch (e) { failedIds.add(session.id); failures.push(`${session.title || "新会话"}：${e instanceof Error ? e.message : "结果未确认"}`); }

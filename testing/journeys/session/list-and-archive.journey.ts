@@ -23,7 +23,7 @@ defineJourney(
       });
       t.assertions.assert(listed?.type === "sessions" && listed.data.length === 2, "expected two live sessions");
       await opened.client.call({
-        type: "session.archive",
+        type: "session.updateMeta",
         payload: { sessionId: first, archived: true },
       });
       const live = await opened.client.call({

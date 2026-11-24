@@ -33,9 +33,9 @@ defineSpecialty({
   )?.[1];
   for (const operation of [
     "settings.setAgentPreferences",
-    "session.createRouted",
-    "session.forkRouted",
-    "session.forkImportRouted",
+    "session.create",
+    "session.fork",
+    "session.forkImport",
     "session.route",
     "session.switchAgent",
   ]) {

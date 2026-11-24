@@ -303,7 +303,7 @@ noticeCase(
     // The daemon refuses it too: the CLI is not the only caller.
     let daemonRefused = false;
     try {
-      await session.client.call({ type: "session.describe", payload: { sessionId: id, text: "two\nlines" } });
+      await session.client.call({ type: "session.updateMeta", payload: { sessionId: id, text: "two\nlines" } });
     } catch {
       daemonRefused = true;
     }

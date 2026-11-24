@@ -97,7 +97,7 @@ function acceptedEvidence(run, candidate) {
   return { signature, cases: new Set(selected) };
 }
 
-export function evaluateCompletion(checks, { candidate, staticReport, runs, delivery }) {
+export function evaluateCompletion(checks, { candidate, staticReport, runs, delivery, localCases }) {
   const evidence = [];
   const rejectedRuns = [];
   for (const run of runs) {
@@ -121,7 +121,16 @@ export function evaluateCompletion(checks, { candidate, staticReport, runs, deli
     return { ...base, state: missing.length ? "缺证据" : "通过", missing, runs: matched };
   });
   const clean = candidate.clean === true;
-  return { ok: clean && results.every(row => row.state === "通过"), candidate, results, rejectedRuns };
+  const local = localCases && {
+    missing: localCases.filter(id => !evidence.some(run => run.cases.has(id))),
+    testedBy: evidence.map(run => run.run),
+    sameArtifacts: evidence.length > 0 && !mixed,
+  };
+  if (local) {
+    local.ok = clean && staticReport.ok && local.sameArtifacts && local.missing.length === 0
+      && checks.every((check, index) => check.check !== "cases" || results[index].state === "通过");
+  }
+  return { ok: clean && results.every(row => row.state === "通过"), candidate, results, rejectedRuns, local };
 }
 
 function command(name, args, cwd) {
@@ -178,13 +187,22 @@ function loadRun(space, id) {
 }
 
 function main(args) {
-  const checks = checksFromPolicy(readJson(policyUrl));
+  const policy = readJson(policyUrl);
+  const checks = checksFromPolicy(policy);
+  const local = args.includes("--local");
+  args = args.filter(arg => arg !== "--local");
+  const localCases = policy.localEngineeringCases;
+  if (!Array.isArray(localCases) || localCases.length < 57 || new Set(localCases).size !== localCases.length
+      || localCases.some(id => typeof id !== "string" || !id)) {
+    throw Error("invalid local engineering regression inventory");
+  }
   if (args.length === 1 && args[0] === "--plan") {
-    const cases = [...new Set(checks.filter(item => item.check === "cases").flatMap(item => item.cases))];
+    const required = checks.filter(item => item.check === "cases").flatMap(item => item.cases);
+    const cases = [...new Set(local ? [...required, ...localCases] : required)];
     console.log(JSON.stringify({ cases, requirements: checks.length, unwired: checks.filter(item => item.check === "unwired").map(item => item.id) }, null, 2));
     return;
   }
-  if (args[0] !== "--space" || !args[1]) throw Error("usage: node scripts/sync-kernel-completion.mjs --space <dev-3 Space> [test run IDs...]");
+  if (args[0] !== "--space" || !args[1]) throw Error("usage: node scripts/sync-kernel-completion.mjs [--local] --space <dev-3 Space> [test run IDs...]");
   const space = realpathSync(args[1]);
   const ctx = requiredJson("python3", [".agents/skills/genethub-dev-development/scripts/dev-context.py"], space);
   const openRoot = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
@@ -195,10 +213,11 @@ function main(args) {
     candidate,
     staticReport: checkSyncContract(readSyncContractSources()),
     runs: args.slice(2).map(id => loadRun(space, id)),
-    delivery: verifyDelivery(space, candidate),
+    localCases,
+    delivery: local ? { state: "待验", reason: "本地工程运行不探测共享入口" } : verifyDelivery(space, candidate),
   });
   console.log(JSON.stringify(report, null, 2));
-  if (!report.ok) process.exitCode = 1;
+  if (!(local ? report.local.ok : report.ok)) process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

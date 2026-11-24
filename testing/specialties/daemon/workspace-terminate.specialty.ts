@@ -229,7 +229,7 @@ defineSpecialty({
     const busyRoot = path.join(t.env.root, "spaces", "busy-target");
     const stoppedSid = await waitingSession(t, opened, stopped);
     const busySid = await waitingSession(t, opened, busy);
-    await opened.client.call({ type: "session.rename", payload: { sessionId: stoppedSid, title: "Removal bystander conversation" } });
+    await opened.client.call({ type: "session.updateMeta", payload: { sessionId: stoppedSid, title: "Removal bystander conversation" } });
     browser = await openWorkbenchPage(t.openRoot, () => daemonEndpoint(opened.daemon), opened.workspaceId, stoppedSid, { viewport: { width: 1280, height: 900 } }, { trace: false }, {
       targets: () => [{ id: "terminate-source", deviceHandle: opened.client.identity!.machineId, fingerprint: opened.client.identity!.fingerprint, label: "Terminate source", kind: "local", online: true }],
       endpoint: () => daemonEndpoint(opened.daemon),

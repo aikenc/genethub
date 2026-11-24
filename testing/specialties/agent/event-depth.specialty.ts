@@ -116,8 +116,8 @@ eventCase("failure-snapshot-readable", "A failed turn leaves a readable session 
 
 eventCase("archived-session-can-resume", "An archived idle session resumes after restoration", "unarchive preserves id and a new turn completes", ["archive poisons Agent state", "restore creates replacement"], async (t, opened) => {
   const { id, events } = await create(opened, t);
-  await opened.client.call({ type: "session.archive", payload: { sessionId: id, archived: true } });
-  await opened.client.call({ type: "session.archive", payload: { sessionId: id, archived: false } });
+  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, archived: true } });
+  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, archived: false } });
   await complete(opened, t, id, events, "Resume restored session.", "resumed");
   t.assertions.assert(terminals(events).at(-1)?.type === "turnCompleted", "restored session did not complete");
 });
@@ -127,7 +127,7 @@ eventCase("rename-during-turn-safe", "Renaming during an active turn does not ca
   const { id, events } = await create(opened, t);
   await t.flows.main.sendPrompt(opened.client, id, "Run while renamed.");
   await t.tools.waitUntil(() => events.some((event) => event.type === "turnStarted"), 30_000);
-  await opened.client.call({ type: "session.rename", payload: { sessionId: id, title: "renamed-mid-turn" } });
+  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title: "renamed-mid-turn" } });
   await t.tools.waitUntil(() => terminals(events).length === 1, 60_000);
   const snap = await snapshot(opened, id);
   t.assertions.assert(terminals(events)[0]?.type === "turnCompleted" && snap.data.summary.title === "renamed-mid-turn", "rename/turn did not converge");
@@ -145,7 +145,7 @@ eventCase("late-client-reads-completion", "A client connecting after completion 
 
 eventCase("title-stable-after-turn", "Completing a turn does not overwrite an explicit title", "session.list retains the exact pre-turn title", ["automatic title races explicit rename", "completion resets metadata"], async (t, opened) => {
   const { id, events } = await create(opened, t);
-  await opened.client.call({ type: "session.rename", payload: { sessionId: id, title: "explicit-stable-title" } });
+  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title: "explicit-stable-title" } });
   await complete(opened, t, id, events, "Do not retitle.", "completed");
   const listed = await opened.client.call({ type: "session.list", payload: { workspaceId: opened.workspaceId, includeArchived: true, lean: true } });
   const found = listed?.type === "sessions" ? listed.data.find((item) => item.id === id) : undefined;

@@ -32,7 +32,7 @@ def source_group(path, content):
         return "generated"
     if TEST_DIRS.intersection(file.parts[:-1]) or TEST_FILE.search(file.stem):
         return "test"
-    if file.suffix in SOURCE:
+    if file.suffix in SOURCE or path == "packages/proto/src/view-routes.json":
         if {"examples", "example", "docs", "benchmarks", "benches"}.intersection(file.parts[:-1]):
             return "example_or_documentation"
         return "production"

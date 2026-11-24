@@ -1089,12 +1089,20 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   async configureAgentSpace(workspaceId, expectedRevision, operation) {
-    const reply = await require_(get().client).call({
-        type: "agentSpace.configure",
-        payload: { workspaceId, expectedRevision, operation },
-      });
+    const client = require_(get().client);
+    const request = {
+      type: "agentSpace.configure",
+      payload: { workspaceId, expectedRevision, operation, actionId: crypto.randomUUID() },
+    } as const;
+    const reply = await client.call(request).catch((error: unknown) => {
+      if (get().client === client &&
+          (error instanceof ConnectionOutcomeUnknownError || error instanceof ClientRequestTimeoutError)) {
+        return client.call(request);
+      }
+      throw error;
+    });
     if (reply?.type !== "workspace") throw new Error("未收到项目配置更新结果");
-    await get().refreshWorkspaces();
+    if (get().client === client) await get().refreshWorkspaces();
   },
 
   newSession(workspaceId, agentId, options) {
@@ -2042,7 +2050,7 @@ return create<WorkbenchState>((set, get) => ({
     if (!sessionId) return false;
     const reply = await asked(set, () =>
       require_(get().client).call({
-        type: "session.forkRouted",
+        type: "session.fork",
         payload: { sessionId, turnId, workspaceId, tags },
       }),
     );
@@ -2091,7 +2099,7 @@ return create<WorkbenchState>((set, get) => ({
     const sessionId = get().activeSessionId;
     if (!sessionId) return void onDraft(get, set, { modelId });
     await switched(get, set, sessionId, "modelId", modelId, () =>
-      require_(get().client).call({ type: "session.setModel", payload: { sessionId, modelId } }),
+      require_(get().client).call({ type: "session.configure", payload: { sessionId, modelId } }),
     );
   },
 
@@ -2226,7 +2234,7 @@ return create<WorkbenchState>((set, get) => ({
       return;
     }
     const applied = await switched(get, set, sessionId, "modeId", modeId, () =>
-      require_(get().client).call({ type: "session.setMode", payload: { sessionId, modeId } }),
+      require_(get().client).call({ type: "session.configure", payload: { sessionId, modeId } }),
     );
     if (
       applied &&
@@ -2245,7 +2253,7 @@ return create<WorkbenchState>((set, get) => ({
       return;
     }
     const applied = await switched(get, set, sessionId, "effortId", effortId, () =>
-      require_(get().client).call({ type: "session.setEffort", payload: { sessionId, effortId } }),
+      require_(get().client).call({ type: "session.configure", payload: { sessionId, effortId } }),
     );
     if (
       applied &&
@@ -2264,7 +2272,7 @@ return create<WorkbenchState>((set, get) => ({
       return;
     }
     const applied = await switched(get, set, sessionId, "fast", fast, () =>
-      require_(get().client).call({ type: "session.setFast", payload: { sessionId, fast } }),
+      require_(get().client).call({ type: "session.configure", payload: { sessionId, fast } }),
     );
     if (
       applied &&
@@ -2297,7 +2305,7 @@ return create<WorkbenchState>((set, get) => ({
     }));
     try {
       await require_(get().client).call({
-        type: "session.setRuntimeAxis",
+        type: "session.configure",
         payload: { sessionId, axisId, valueId },
       });
       await rememberMachineRuntime(get, {
@@ -2322,7 +2330,7 @@ return create<WorkbenchState>((set, get) => ({
     const wanted = title.trim();
     if (!wanted) return false;
     const reply = await asked(set, () =>
-      require_(get().client).call({ type: "session.rename", payload: { sessionId, title: wanted } }),
+      require_(get().client).call({ type: "session.updateMeta", payload: { sessionId, title: wanted } }),
     );
     if (reply?.type !== "session") return false;
     // From the reply rather than from what was typed: the daemon trims and
@@ -2333,7 +2341,7 @@ return create<WorkbenchState>((set, get) => ({
 
   async labelSession(sessionId, { add = [], remove = [] }) {
     const reply = await asked(set, () =>
-      require_(get().client).call({ type: "session.label", payload: { sessionId, add, remove } }),
+      require_(get().client).call({ type: "session.updateMeta", payload: { sessionId, add, remove } }),
     );
     if (reply?.type !== "session") return false;
     const labels = reply.data.labels ?? [];
@@ -2345,7 +2353,7 @@ return create<WorkbenchState>((set, get) => ({
 
   async archiveSession(sessionId, archived) {
     const client = require_(get().client);
-    const reply = await asked(set, () => client.call({type: "session.archive", payload: {sessionId, archived}}));
+    const reply = await asked(set, () => client.call({type: "session.updateMeta", payload: {sessionId, archived}}));
     if (!reply || reply.type !== "session" || reply.data.id !== sessionId || reply.data.archived !== archived) return false;
     set(state => ({sessions: upsertBy(state.sessions,reply.data,s => s.id), sessionObservations: {...state.sessionObservations,[sessionId]:Date.now()}}));
     acceptSessionSummary(client, reply.data);

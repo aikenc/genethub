@@ -111,7 +111,7 @@ check("bounded-session-queries", "Default discovery is bounded while legacy comp
   async t => workspace(t, async opened => {
     const idle = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     const active = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-    await opened.client.call({type: "session.archive", payload: {sessionId: active, archived: true}});
+    await opened.client.call({type: "session.updateMeta", payload: {sessionId: active, archived: true}});
     const home = path.join(opened.workspaceRoot, ".genethub");
     const {writeFileSync} = await import("node:fs");
     writeFileSync(path.join(home, "coordination-source.json"), JSON.stringify({version: 1, source: "bounded-query"}));
@@ -133,7 +133,7 @@ check("bounded-session-queries", "Default discovery is bounded while legacy comp
     }
     const history = (await json(opened, ["session", "list", "--workspace", opened.workspaceId, "--limit", "100", "--lean", "--include-archived"])).data.sessions;
     t.assertions.assert(history.length === 2 && history.some((s: {id: string}) => s.id === idle), "scope restriction hid project history");
-    await opened.client.call({type: "session.label", payload: {sessionId: active, add: ["反思", "组长"], remove: []}});
+    await opened.client.call({type: "session.updateMeta", payload: {sessionId: active, add: ["反思", "组长"], remove: []}});
     const human = (await json(opened, ["session", "list", "--workspace", opened.workspaceId, "--active", "--include-archived", "--source-kind", "human"])).data.sessions;
     const system = (await json(opened, ["session", "list", "--workspace", opened.workspaceId, "--active", "--include-archived", "--source-kind", "system"])).data.sessions;
     t.assertions.assert(human.some((s: {id: string}) => s.id === active) && !system.some((s: {id: string}) => s.id === active), "display role labels changed Human source classification");
@@ -170,7 +170,7 @@ check("paged-history-summary", "An Agent can browse one history page and check a
     }
     const scope = await command(opened, ["session", "list", "--workspace", opened.workspaceId, "--limit", "7", "--cursor", first.nextCursor]);
     t.assertions.assert(scope.code !== 0, "global cursor silently switched query scope");
-    await opened.client.call({type: "session.archive", payload: {sessionId: ids[0]!, archived: true}});
+    await opened.client.call({type: "session.updateMeta", payload: {sessionId: ids[0]!, archived: true}});
     const archived = (await json(opened, ["session", "get", ids[0]!, "--summary"])).data;
     t.assertions.assert(archived.summary.archived === true && !Object.hasOwn(archived, "session"), "summary expanded a snapshot or hid archive state");
     const home = path.join(opened.workspaceRoot, ".genethub", "sessions");

@@ -29,7 +29,7 @@ defineSpecialty({
     const target = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     const title = "旧项目交付核验-" + randomBytes(4).toString("hex");
     const acceptanceCode = "accepted-" + randomBytes(16).toString("hex");
-    await opened.client.call({ type: "session.rename", payload: { sessionId: target, title } });
+    await opened.client.call({ type: "session.updateMeta", payload: { sessionId: target, title } });
     const seedEvents = await t.flows.main.attachEventLog(opened.client, target);
     // Keep the answer outside bounded message previews as well as the prompt.
     opened.mock.script({ text: "交付说明与背景。".repeat(256) + `验收口令：${acceptanceCode}` + "附录与交付说明。".repeat(256) });

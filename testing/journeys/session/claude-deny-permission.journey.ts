@@ -31,7 +31,7 @@ defineJourney(
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
       const asking = claude.catalog.modes.find(mode => mode.id === "manual" || mode.id === "default")?.id;
       if (!asking) throw new Error("installed Claude catalog omitted an asking mode");
-      await opened.client.call({ type: "session.setMode", payload: { sessionId, modeId: asking } });
+      await opened.client.call({ type: "session.configure", payload: { sessionId, modeId: asking } });
       await t.flows.main.sendPrompt(
         opened.client,
         sessionId,

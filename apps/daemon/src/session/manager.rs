@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine as _;
 use genehub_proto::{
     Attachment, BlobOverview, BlobPayload, BlobRef, Catalog, ForkMethod, ForkTarget, ForkTransfer,
@@ -19,9 +19,9 @@ use genehub_proto::{
     RoundLayer, RoundLayerOutcome, RoundSummary, RoundTrunk, SequencedEvent, SessionAgentTarget,
     SessionArtifactBundle, SessionArtifactFile, SessionArtifactUpload, SessionContext,
     SessionEvent, SessionImportCandidate, SessionImportListing, SessionImportSource,
-    SessionInspection, SessionLineage, SessionNarrativePage, SessionReadSource, SessionRoundPage,
-    SessionSnapshot, SessionStatus, SessionSummary, TimelineItem, ToolStatus, TrunkLocator,
-    TurnErrorCode, TurnOutcome, TurnStats, Usage,
+    SessionInspection, SessionLineage, SessionMetaPatch, SessionNarrativePage, SessionReadSource,
+    SessionRoundPage, SessionRuntimeChange, SessionSnapshot, SessionStatus, SessionSummary,
+    TimelineItem, ToolStatus, TrunkLocator, TurnErrorCode, TurnOutcome, TurnStats, Usage,
 };
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -867,26 +867,7 @@ impl SessionManager {
             .await
     }
 
-    pub(crate) async fn fork_routed(
-        &self,
-        session_id: &str,
-        turn_id: &str,
-        target: ForkTarget,
-        providers: &ProviderMap,
-        routing_tags: Vec<String>,
-        media_tags: Vec<String>,
-    ) -> Result<SessionSummary> {
-        self.fork_with_routing(
-            session_id,
-            turn_id,
-            Some(target),
-            providers,
-            Some((routing_tags, media_tags)),
-        )
-        .await
-    }
-
-    async fn fork_with_routing(
+    pub(crate) async fn fork_with_routing(
         &self,
         session_id: &str,
         turn_id: &str,
@@ -1170,53 +1151,8 @@ impl SessionManager {
         })
     }
 
-    pub async fn fork_import(
-        &self,
-        workspace_id: &str,
-        cwd: PathBuf,
-        transfer: ForkTransfer,
-        target: ForkTarget,
-        providers: &ProviderMap,
-        source_accessible: bool,
-    ) -> Result<SessionSummary> {
-        self.fork_import_with_routing(
-            workspace_id,
-            cwd,
-            transfer,
-            target,
-            providers,
-            source_accessible,
-            None,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn fork_import_routed(
-        &self,
-        workspace_id: &str,
-        cwd: PathBuf,
-        transfer: ForkTransfer,
-        target: ForkTarget,
-        providers: &ProviderMap,
-        source_accessible: bool,
-        routing_tags: Vec<String>,
-        media_tags: Vec<String>,
-    ) -> Result<SessionSummary> {
-        self.fork_import_with_routing(
-            workspace_id,
-            cwd,
-            transfer,
-            target,
-            providers,
-            source_accessible,
-            Some((routing_tags, media_tags)),
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn fork_import_with_routing(
+    pub(crate) async fn fork_import_with_routing(
         &self,
         workspace_id: &str,
         cwd: PathBuf,
@@ -4043,55 +3979,6 @@ impl SessionManager {
         Ok(adapter.catalog(providers).await)
     }
 
-    /// Records a model choice, once whoever has to accept it has.
-    ///
-    /// Order matters both ways. The running agent goes first, so a value it
-    /// refuses is not left recorded as if it had taken (Claude Code's own model
-    /// list is the only thing that can reject a model name, and it does). And the
-    /// event goes out even when there is no process yet — which is the ordinary
-    /// case, since one only starts on the first prompt. Without it a client that
-    /// renders the picker from session state watched its own choice spring back:
-    /// the pick reached us, nothing said so, and the next repaint drew the old
-    /// value again.
-    pub async fn set_model(
-        &self,
-        session_id: &str,
-        model_id: &str,
-        providers: &ProviderMap,
-    ) -> Result<()> {
-        let live = self.live(session_id).await?;
-        let offered = self.offered(&live, providers).await?;
-        listed(
-            "model",
-            model_id,
-            offered.models.iter().map(|model| model.id.as_str()),
-        )?;
-        if let Some(agent) = live.agent().await {
-            agent.set_model(model_id).await?;
-        }
-        {
-            let mut meta = live.meta.lock().await;
-            meta.model_id = Some(model_id.to_string());
-            if let Some(model) = offered.models.iter().find(|m| m.id == model_id) {
-                if !model.supports_fast && meta.fast == Some(true) {
-                    meta.fast = Some(false);
-                }
-                if let Some(effort) = &meta.effort_id {
-                    if !model.efforts.iter().any(|e| e == effort) {
-                        meta.effort_id = offered.default_effort.clone();
-                    }
-                }
-            }
-            meta.updated_at_ms = now_ms();
-            self.store.save_meta(&meta)?;
-        }
-        live.publish(SessionEvent::ModelChanged {
-            model_id: model_id.to_string(),
-        })
-        .await;
-        Ok(())
-    }
-
     pub async fn drafts(&self, session_id: &str) -> Result<Vec<genehub_proto::SessionDraft>> {
         let live = self.live(session_id).await?;
         let drafts = live.meta.lock().await.drafts.clone();
@@ -4475,162 +4362,164 @@ impl SessionManager {
         Ok(next.summary(status))
     }
 
-    /// Same shape as `set_model`, and for the same two reasons.
-    pub async fn set_effort(
+    /// Apply an accepted selection to durable metadata before announcing it.
+    /// A running Agent can refuse its native controls. For an idle Session
+    /// the catalog supplies the allowable selections before first prompt.
+    pub async fn configure_runtime(
         &self,
         session_id: &str,
-        effort_id: &str,
+        change: SessionRuntimeChange,
         providers: &ProviderMap,
     ) -> Result<()> {
+        use SessionRuntimeChange::*;
         let live = self.live(session_id).await?;
-        let offered = self.offered(&live, providers).await?;
-        let current_model_id = live.meta.lock().await.model_id.clone();
-        let model = current_model_id
-            .as_deref()
-            .or(offered.default_model.as_deref())
-            .and_then(|id| offered.models.iter().find(|m| m.id == id));
-        match model {
-            Some(model) => listed(
-                "effort level",
-                effort_id,
-                model.efforts.iter().map(String::as_str),
-            )?,
-            None => listed(
-                "effort level",
-                effort_id,
-                offered
+        if matches!(change, Mode { .. }) {
+            ensure!(
+                live.pending_permissions.lock().await.is_empty(),
+                "answer or cancel the pending Agent interaction before changing mode"
+            );
+        }
+        let agent = live.agent().await;
+        let offered = if matches!(change, Mode { .. }) && agent.is_some() {
+            None
+        } else {
+            Some(self.offered(&live, providers).await?)
+        };
+        let offered = || offered.as_ref().expect("catalog required for this control");
+        match &change {
+            Model { model_id } => {
+                listed(
+                    "model",
+                    model_id,
+                    offered().models.iter().map(|model| model.id.as_str()),
+                )?;
+                if let Some(agent) = &agent {
+                    agent.set_model(model_id).await?;
+                }
+            }
+            Mode { mode_id } => {
+                if let Some(agent) = &agent {
+                    agent.set_mode(mode_id).await?;
+                } else {
+                    listed(
+                        "mode",
+                        mode_id,
+                        offered().modes.iter().map(|mode| mode.id.as_str()),
+                    )?;
+                }
+            }
+            Effort { effort_id } => {
+                let current = live.meta.lock().await.model_id.clone();
+                let model = current
+                    .as_deref()
+                    .or(offered().default_model.as_deref())
+                    .and_then(|id| offered().models.iter().find(|model| model.id == id));
+                if let Some(model) = model {
+                    listed(
+                        "effort level",
+                        effort_id,
+                        model.efforts.iter().map(String::as_str),
+                    )?;
+                } else {
+                    listed(
+                        "effort level",
+                        effort_id,
+                        offered()
+                            .models
+                            .iter()
+                            .flat_map(|model| model.efforts.iter().map(String::as_str)),
+                    )?;
+                }
+                if let Some(agent) = &agent {
+                    agent.set_effort(effort_id).await?;
+                }
+            }
+            Fast { fast } => {
+                let meta = live.meta.lock().await;
+                let adapter = self.registry.require(&meta.agent_id)?;
+                ensure!(
+                    !fast || adapter.capabilities().set_fast,
+                    "the {} agent does not support fast mode",
+                    adapter.label()
+                );
+                if let Some(model) = offered()
                     .models
                     .iter()
-                    .flat_map(|model| model.efforts.iter().map(String::as_str)),
-            )?,
-        }
-        if let Some(agent) = live.agent().await {
-            agent.set_effort(effort_id).await?;
-        }
-        {
-            let mut meta = live.meta.lock().await;
-            meta.effort_id = Some(effort_id.to_string());
-            meta.updated_at_ms = now_ms();
-            self.store.save_meta(&meta)?;
-        }
-        live.publish(SessionEvent::EffortChanged {
-            effort_id: effort_id.to_string(),
-        })
-        .await;
-        Ok(())
-    }
-
-    pub async fn set_fast(
-        &self,
-        session_id: &str,
-        fast: bool,
-        providers: &ProviderMap,
-    ) -> Result<()> {
-        let live = self.live(session_id).await?;
-        let offered = self.offered(&live, providers).await?;
-        let agent_id = live.meta.lock().await.agent_id.clone();
-        let adapter = self.registry.require(&agent_id)?;
-        if fast && !adapter.capabilities().set_fast {
-            bail!("the {} agent does not support fast mode", adapter.label());
-        }
-        let current_model_id = live.meta.lock().await.model_id.clone();
-        let model = current_model_id
-            .as_deref()
-            .and_then(|id| offered.models.iter().find(|m| m.id == id));
-        if let Some(model) = model {
-            if fast && !model.supports_fast {
-                bail!(
-                    "the selected model '{}' does not support fast mode",
-                    model.id
-                );
+                    .find(|m| Some(m.id.as_str()) == meta.model_id.as_deref())
+                {
+                    ensure!(
+                        !fast || model.supports_fast,
+                        "the selected model '{}' does not support fast mode",
+                        model.id
+                    );
+                }
+                drop(meta);
+                if let Some(agent) = &agent {
+                    agent.set_fast(*fast).await?;
+                }
             }
-        }
-        if let Some(agent) = live.agent().await {
-            agent.set_fast(fast).await?;
-        }
-        {
-            let mut meta = live.meta.lock().await;
-            meta.fast = Some(fast);
-            meta.updated_at_ms = now_ms();
-            self.store.save_meta(&meta)?;
-        }
-        live.publish(SessionEvent::FastChanged { fast }).await;
-        Ok(())
-    }
-
-    pub async fn set_runtime_axis(
-        &self,
-        session_id: &str,
-        axis_id: &str,
-        value_id: &str,
-        providers: &ProviderMap,
-    ) -> Result<()> {
-        let live = self.live(session_id).await?;
-        let offered = self.offered(&live, providers).await?;
-        let axis = offered
-            .runtime_axes
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .find(|axis| axis.id == axis_id)
-            .ok_or_else(|| anyhow!("agent did not offer runtime axis '{axis_id}'"))?;
-        listed(
-            &format!("value for {}", axis.label),
-            value_id,
-            axis.values.iter().map(|value| value.id.as_str()),
-        )?;
-        if let Some(agent) = live.agent().await {
-            agent.set_runtime_axis(axis_id, value_id).await?;
-        }
-        {
-            let mut meta = live.meta.lock().await;
-            meta.runtime_values
-                .insert(axis_id.to_string(), value_id.to_string());
-            meta.updated_at_ms = now_ms();
-            self.store.save_meta(&meta)?;
-        }
-        live.publish(SessionEvent::RuntimeAxisChanged {
-            axis_id: axis_id.to_string(),
-            value_id: value_id.to_string(),
-        })
-        .await;
-        Ok(())
-    }
-
-    /// Same shape as `set_model`, and for the same two reasons.
-    pub async fn set_mode(
-        &self,
-        session_id: &str,
-        mode_id: &str,
-        providers: &ProviderMap,
-    ) -> Result<()> {
-        let live = self.live(session_id).await?;
-        if !live.pending_permissions.lock().await.is_empty() {
-            return Err(anyhow!(
-                "answer or cancel the pending Agent interaction before changing mode"
-            ));
-        }
-        match live.agent().await {
-            Some(agent) => agent.set_mode(mode_id).await?,
-            None => {
-                let offered = self.offered(&live, providers).await?;
+            Axis { axis_id, value_id } => {
+                let axis = offered()
+                    .runtime_axes
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|axis| axis.id == *axis_id)
+                    .ok_or_else(|| anyhow!("agent did not offer runtime axis '{axis_id}'"))?;
                 listed(
-                    "mode",
-                    mode_id,
-                    offered.modes.iter().map(|mode| mode.id.as_str()),
+                    &format!("value for {}", axis.label),
+                    value_id,
+                    axis.values.iter().map(|value| value.id.as_str()),
                 )?;
+                if let Some(agent) = &agent {
+                    agent.set_runtime_axis(axis_id, value_id).await?;
+                }
             }
         }
-        {
+        let event = {
             let mut meta = live.meta.lock().await;
-            meta.mode_id = Some(mode_id.to_string());
-            meta.updated_at_ms = now_ms();
-            self.store.save_meta(&meta)?;
-        }
-        live.publish(SessionEvent::ModeChanged {
-            mode_id: mode_id.to_string(),
-        })
-        .await;
+            let mut next = meta.clone();
+            let event = match change {
+                Model { model_id } => {
+                    next.model_id = Some(model_id.clone());
+                    if let Some(model) = offered().models.iter().find(|m| m.id == model_id) {
+                        if !model.supports_fast && next.fast == Some(true) {
+                            next.fast = Some(false);
+                        }
+                        if next
+                            .effort_id
+                            .as_ref()
+                            .is_some_and(|effort| !model.efforts.contains(effort))
+                        {
+                            next.effort_id = offered().default_effort.clone();
+                        }
+                    }
+                    SessionEvent::ModelChanged { model_id }
+                }
+                Mode { mode_id } => {
+                    next.mode_id = Some(mode_id.clone());
+                    SessionEvent::ModeChanged { mode_id }
+                }
+                Effort { effort_id } => {
+                    next.effort_id = Some(effort_id.clone());
+                    SessionEvent::EffortChanged { effort_id }
+                }
+                Fast { fast } => {
+                    next.fast = Some(fast);
+                    SessionEvent::FastChanged { fast }
+                }
+                Axis { axis_id, value_id } => {
+                    next.runtime_values
+                        .insert(axis_id.clone(), value_id.clone());
+                    SessionEvent::RuntimeAxisChanged { axis_id, value_id }
+                }
+            };
+            next.updated_at_ms = now_ms();
+            self.store.save_meta(&next)?;
+            *meta = next;
+            event
+        };
+        live.publish(event).await;
         Ok(())
     }
 
@@ -5207,79 +5096,61 @@ impl SessionManager {
         Ok(answer)
     }
 
-    pub async fn archive(&self, session_id: &str, archived: bool) -> Result<SessionSummary> {
-        let live = self.live(session_id).await?;
-        let mut meta = live.meta.lock().await;
-        meta.archived = archived;
-        meta.updated_at_ms = now_ms();
-        self.store.save_meta(&meta)?;
-        let status = *live.status.lock().await;
-        Ok(meta.summary(status))
-    }
-
-    /// Gives a session the name the user typed.
-    ///
-    /// Safe from being undone: later prompts do not rename a session that
-    /// already has a title, and Agent-extracted titles skip a name typed here
-    /// (`title_locked`). A title overwritten a second after typing it would be
-    /// worse than no rename at all.
-    pub async fn rename(&self, session_id: &str, title: &str) -> Result<SessionSummary> {
-        let title =
-            normalize_session_title(title).ok_or_else(|| anyhow!("a session needs a name"))?;
-
+    pub async fn update_meta(
+        &self,
+        session_id: &str,
+        patch: SessionMetaPatch,
+    ) -> Result<SessionSummary> {
+        let title = patch
+            .title
+            .map(|title| {
+                normalize_session_title(&title).ok_or_else(|| anyhow!("a session needs a name"))
+            })
+            .transpose()?;
+        let description = patch
+            .text
+            .map(|text| {
+                super::store::normalize_session_description(&text)
+                    .map_err(|error| anyhow!("invalid session description: {error}"))
+            })
+            .transpose()?;
         let live = self.live(session_id).await?;
         let summary = {
             let mut meta = live.meta.lock().await;
-            meta.title = Some(title.clone());
-            meta.title_locked = true;
-            meta.updated_at_ms = now_ms();
-            self.store.save_meta(&meta)?;
+            let mut next = meta.clone();
+            if patch.add.is_some() || patch.remove.is_some() {
+                next.labels = super::store::apply_session_labels(
+                    &next.labels,
+                    patch.add.as_deref().unwrap_or_default(),
+                    patch.remove.as_deref().unwrap_or_default(),
+                )
+                .map_err(|error| anyhow!("invalid session label: {error}"))?;
+            }
+            if let Some(description) = description {
+                next.description = description;
+            }
+            if let Some(title) = &title {
+                next.title = Some(title.clone());
+                next.title_locked = true;
+            }
+            if let Some(archived) = patch.archived {
+                next.archived = archived;
+            }
+            if title.is_some()
+                || patch.archived.is_some()
+                || meta.labels != next.labels
+                || meta.description != next.description
+            {
+                next.updated_at_ms = now_ms();
+                self.store.save_meta(&next)?;
+                *meta = next;
+            }
             meta.summary(*live.status.lock().await)
         };
-        // The same push the daemon sends when it names a session itself, so a
-        // phone watching this conversation renames it too instead of keeping
-        // the old name until something else forces a refetch.
-        live.publish(SessionEvent::TitleChanged { title }).await;
+        if let Some(title) = title {
+            live.publish(SessionEvent::TitleChanged { title }).await;
+        }
         Ok(summary)
-    }
-
-    /// Applies a label change under the meta lock, so concurrent writers from
-    /// different devices compose instead of overwriting one another.
-    pub async fn label(
-        &self,
-        session_id: &str,
-        add: &[String],
-        remove: &[String],
-    ) -> Result<SessionSummary> {
-        let live = self.live(session_id).await?;
-        let mut meta = live.meta.lock().await;
-        let labels = super::store::apply_session_labels(&meta.labels, add, remove)
-            .map_err(|error| anyhow!("invalid session label: {error}"))?;
-        if labels != meta.labels {
-            meta.labels = labels;
-            meta.updated_at_ms = now_ms();
-            self.store.save_meta(&meta)?;
-        }
-        let status = *live.status.lock().await;
-        Ok(meta.summary(status))
-    }
-
-    /// Sets, replaces or clears the one-line description under the meta lock.
-    ///
-    /// Bumps `updated_at_ms` like a label change does: a client that refreshes
-    /// summaries by that stamp would otherwise keep showing the old line.
-    pub async fn describe(&self, session_id: &str, text: &str) -> Result<SessionSummary> {
-        let description = super::store::normalize_session_description(text)
-            .map_err(|error| anyhow!("invalid session description: {error}"))?;
-        let live = self.live(session_id).await?;
-        let mut meta = live.meta.lock().await;
-        if description != meta.description {
-            meta.description = description;
-            meta.updated_at_ms = now_ms();
-            self.store.save_meta(&meta)?;
-        }
-        let status = *live.status.lock().await;
-        Ok(meta.summary(status))
     }
 
     /// Erases a session: timeline, metadata and scratch space.
@@ -9523,7 +9394,7 @@ mod tests {
             16,
         );
         let forked = target
-            .fork_import(
+            .fork_import_with_routing(
                 "target-workspace",
                 target_dir.path().to_path_buf(),
                 transfer,
@@ -9538,6 +9409,7 @@ mod tests {
                 },
                 &ProviderMap::new(),
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -9797,7 +9669,7 @@ mod tests {
             16,
         );
         let mismatch = target
-            .fork_import(
+            .fork_import_with_routing(
                 "other-workspace",
                 target_dir.path().to_path_buf(),
                 transfer.clone(),
@@ -9812,13 +9684,14 @@ mod tests {
                 },
                 &ProviderMap::new(),
                 false,
+                None,
             )
             .await
             .unwrap_err();
         assert!(mismatch.to_string().contains("validated workspace"));
 
         let forked = target
-            .fork_import(
+            .fork_import_with_routing(
                 "target-workspace",
                 target_dir.path().to_path_buf(),
                 transfer,
@@ -9833,6 +9706,7 @@ mod tests {
                 },
                 &ProviderMap::new(),
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -10525,7 +10399,16 @@ mod tests {
         let sessions = manager(dir.path());
         sessions.store.save_meta(&meta()).unwrap();
 
-        let summary = sessions.rename("s1", "  收尾发布  ").await.unwrap();
+        let summary = sessions
+            .update_meta(
+                "s1",
+                SessionMetaPatch {
+                    title: Some("  收尾发布  ".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
 
         assert_eq!(summary.title.as_deref(), Some("收尾发布"));
         assert_eq!(
@@ -10548,12 +10431,26 @@ mod tests {
         let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
 
         sessions
-            .label("s1", &words(&[" 4090 ", "pm"]), &[])
+            .update_meta(
+                "s1",
+                SessionMetaPatch {
+                    add: Some(words(&[" 4090 ", "pm"])),
+                    remove: None,
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         // A second writer that only knows its own change must not drop "pm".
         let summary = sessions
-            .label("s1", &words(&["评审", "4090"]), &words(&["4090"]))
+            .update_meta(
+                "s1",
+                SessionMetaPatch {
+                    add: Some(words(&["评审", "4090"])),
+                    remove: Some(words(&["4090"])),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         assert_eq!(summary.labels, words(&["pm", "评审", "4090"]));
@@ -10564,13 +10461,40 @@ mod tests {
         );
 
         let error = sessions
-            .label("s1", &words(&["十一个字符的标签名称呀"]), &[])
+            .update_meta(
+                "s1",
+                SessionMetaPatch {
+                    add: Some(words(&["十一个字符的标签名称呀"])),
+                    remove: None,
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("invalid session label"));
-        assert!(sessions.label("s1", &words(&["  "]), &[]).await.is_err());
+        assert!(sessions
+            .update_meta(
+                "s1",
+                SessionMetaPatch {
+                    add: Some(words(&["  "])),
+                    remove: None,
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err());
         let too_many: Vec<String> = (0..16).map(|n| format!("l{n}")).collect();
-        assert!(sessions.label("s1", &too_many, &[]).await.is_err());
+        assert!(sessions
+            .update_meta(
+                "s1",
+                SessionMetaPatch {
+                    add: Some(too_many),
+                    remove: None,
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err());
         assert_eq!(
             sessions.summary("s1").await.unwrap().labels,
             words(&["pm", "评审", "4090"]),
@@ -10585,7 +10509,16 @@ mod tests {
         sessions.store.save_meta(&meta()).unwrap();
 
         assert!(
-            sessions.rename("s1", "   ").await.is_err(),
+            sessions
+                .update_meta(
+                    "s1",
+                    SessionMetaPatch {
+                        title: Some("   ".into()),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .is_err(),
             "a blank name is a row with nothing on it, and no way back to a real one"
         );
     }
@@ -10711,7 +10644,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sessions = manager(dir.path());
         sessions.store.save_meta(&meta()).unwrap();
-        sessions.rename("s1", "我起的名字").await.unwrap();
+        sessions
+            .update_meta(
+                "s1",
+                SessionMetaPatch {
+                    title: Some("我起的名字".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         let live = sessions.live("s1").await.unwrap();
 
         apply(
@@ -10743,7 +10685,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sessions = manager(dir.path());
         sessions.store.save_meta(&meta()).unwrap();
-        sessions.rename("s1", "我起的名字").await.unwrap();
+        sessions
+            .update_meta(
+                "s1",
+                SessionMetaPatch {
+                    title: Some("我起的名字".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
 
         // The condition `send` uses before naming a session from what was said.
         let named = sessions
@@ -11680,7 +11631,13 @@ mod tests {
             .push(interaction(PermissionRequestKind::Question));
 
         let error = sessions
-            .set_mode("s1", "agent", &ProviderMap::new())
+            .configure_runtime(
+                "s1",
+                SessionRuntimeChange::Mode {
+                    mode_id: "agent".into(),
+                },
+                &ProviderMap::new(),
+            )
             .await
             .expect_err("the question must be resolved first");
         assert!(error.to_string().contains("pending Agent interaction"));
@@ -14035,7 +13992,11 @@ mod tests {
 
         // Amnesiac does not have set_fast capability
         let err = sessions
-            .set_fast(&summary.id, true, &ProviderMap::new())
+            .configure_runtime(
+                &summary.id,
+                SessionRuntimeChange::Fast { fast: true },
+                &ProviderMap::new(),
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("does not support fast mode"));

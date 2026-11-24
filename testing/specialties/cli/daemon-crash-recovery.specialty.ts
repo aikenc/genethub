@@ -29,7 +29,7 @@ defineSpecialty({
   const first = await status(), oldPid = Number(first.pid);
   const initialEndpoint = daemonEndpoint(opened.daemon);
   const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-  await opened.client.call({ type: "session.rename", payload: { sessionId, title: "Saved before real Host crash" } });
+  await opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: "Saved before real Host crash" } });
   const pidFile = path.join(t.env.workspace, "detached.pid");
   const sentinel = spawn("/bin/sleep", ["120"], { env: opened.daemon.env, stdio: "ignore" });
   let detachedPid = 0;

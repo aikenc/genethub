@@ -22,7 +22,7 @@ defineJourney(
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
       await t.flows.main.sendPrompt(opened.client, sessionId, "hello");
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnCompleted"), 45_000);
-      await opened.client.call({ type: "session.setEffort", payload: { sessionId, effortId: "low" } });
+      await opened.client.call({ type: "session.configure", payload: { sessionId, effortId: "low" } });
       const got = await opened.client.call({ type: "session.get", payload: { sessionId } });
       t.assertions.assert(got?.type === "snapshot", `session.get returned ${got?.type}`);
       t.assertions.assert(

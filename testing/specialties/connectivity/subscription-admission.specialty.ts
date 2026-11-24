@@ -16,7 +16,7 @@ defineSpecialty({
   timeoutMs: 120_000,
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 1, browser: 0, pool: "standard" },
   surfaces: ["daemon", "workbench-client"],
-  productInterfaces: ["@genehub/workbench/client", "session.create", "subscribe", "session.rename"],
+  productInterfaces: ["@genehub/workbench/client", "session.create", "subscribe", "session.updateMeta"],
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
 }, async t => {
   registerControlledAgent(t.env, { id: "admission-agent", profile: "normal", chunks: 1 });
@@ -60,13 +60,13 @@ defineSpecialty({
     t.assertions.assert(refused.length > 0, "the workload did not reach the subscription boundary");
     for (let offset = 0; offset < accepted.length; offset += 32) {
       await Promise.all(accepted.slice(offset, offset + 32).map(id =>
-        client.call({ type: "session.rename", payload: { sessionId: id, title: marker } })));
+        client.call({ type: "session.updateMeta", payload: { sessionId: id, title: marker } })));
     }
     await t.tools.waitUntil(() => accepted.every(id => seen.has(id)), 15_000);
     await client.unsubscribe(accepted[0]!);
     const recovered = refused[0]!;
     await subscribe(recovered);
-    await client.call({ type: "session.rename", payload: { sessionId: recovered, title: marker } });
+    await client.call({ type: "session.updateMeta", payload: { sessionId: recovered, title: marker } });
     await t.tools.waitUntil(() => seen.has(recovered), 5_000);
     t.assertions.assert(client.logicalConnectionId === owner, "capacity recovery replaced a healthy connection");
     t.note(JSON.stringify({ accepted: accepted.length, refused: refused.length, delivered: seen.size, slotReused: true }));

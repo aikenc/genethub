@@ -13,7 +13,7 @@ const common = {
   llm: { default: "none" as const },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   surfaces: ["daemon", "filesystem", "genet-cli"],
-  productInterfaces: ["session.page", "session.rename", "session list --active", "meta.json", "daemon.log"],
+  productInterfaces: ["session.page", "session.updateMeta", "session list --active", "meta.json", "daemon.log"],
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 2, browser: 0 },
 };
 
@@ -47,7 +47,7 @@ defineSpecialty({ ...common,
     // Local public mutations keep a sizeable part of the other home hot. This
     // makes the overlapping scan repeatable even after the cold-watch spread.
     for (let first = 0; first < 3_000; first += 8) {
-      await Promise.all(Array.from({ length: 8 }, (_, n) => o.client.call({ type: "session.rename", payload: {
+      await Promise.all(Array.from({ length: 8 }, (_, n) => o.client.call({ type: "session.updateMeta", payload: {
         sessionId: `s_isolation_${first + n}`, title: "hot unrelated record",
       } })));
     }
@@ -114,7 +114,7 @@ defineSpecialty({ ...common,
       }
       return observed;
     }, 30_000, { intervalMs: 2 });
-    const renamed = await o.client.call({ type: "session.rename", payload: { sessionId: seed, title: "changed between CLI pages" } });
+    const renamed = await o.client.call({ type: "session.updateMeta", payload: { sessionId: seed, title: "changed between CLI pages" } });
     t.assertions.assert(renamed?.type === "session", "public rename failed");
     const result = await reading;
     const value = parseJson(result.stdout) as { data?: { sessions?: Array<{ id: string }>; complete?: boolean } };
@@ -136,7 +136,7 @@ defineSpecialty({ ...common,
         if (stopped) throw new Error(`CLI ended before witnessed activity attempt ${attempt}: exit=${stopped.code}`);
         return false;
       }, 30_000, { intervalMs: 2 });
-      const changed = await o.client.call({ type: "session.rename", payload: { sessionId: seed, title: `activity churn ${attempt}` } });
+      const changed = await o.client.call({ type: "session.updateMeta", payload: { sessionId: seed, title: `activity churn ${attempt}` } });
       t.assertions.assert(changed?.type === "session", "public churn rename failed");
     }
     const exhausted = await churning;

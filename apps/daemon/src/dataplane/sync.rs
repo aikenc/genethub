@@ -3,9 +3,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::Result;
-use genehub_proto::{
-    BackgroundProcess, ErrorCode, ExchangeResponseHead, SyncBatch, SyncEdit, SyncOp, SyncRead,
-};
+use genehub_proto::{ErrorCode, ExchangeResponseHead, SyncBatch, SyncEdit, SyncOp, SyncRead};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Mutex};
@@ -13,7 +11,6 @@ use tokio::sync::{watch, Mutex};
 use super::endpoint::{send_error, PeerServices, ServerStream};
 use super::sync_publication::Publication;
 use crate::authz::{Principal, StreamMethod};
-use crate::state::Shared;
 
 pub(super) type Objects = BTreeMap<String, Value>;
 
@@ -147,48 +144,6 @@ fn diff_fields(
     true
 }
 
-async fn agents(state: &Shared) -> Result<Objects> {
-    let agents = crate::router::agent_infos(state, false).await;
-    let order: Vec<_> = agents.iter().map(|agent| agent.id.clone()).collect();
-    let mut objects = Objects::new();
-    objects.insert("order".into(), serde_json::to_value(order)?);
-    for agent in agents {
-        objects.insert(format!("agent/{}", agent.id), serde_json::to_value(agent)?);
-    }
-    Ok(objects)
-}
-
-fn agent_requests(state: &Shared) -> Result<Objects> {
-    let mut objects = Objects::new();
-    let mut order = Vec::new();
-    for request in state.registry.requests() {
-        let key = serde_json::to_string(&(&request.agent_id, &request.id))?;
-        order.push(key.clone());
-        objects.insert(key, serde_json::to_value(request)?);
-    }
-    objects.insert("order".into(), serde_json::to_value(order)?);
-    Ok(objects)
-}
-
-fn process_objects(rows: Vec<BackgroundProcess>) -> Result<Objects> {
-    let mut objects = Objects::new();
-    let mut order = Vec::with_capacity(rows.len());
-    for row in rows {
-        let key = json!([
-            row.workspace_id,
-            row.session_id,
-            row.pid,
-            row.service.as_ref().map(|service| &service.run_id),
-            row.service.as_ref().map(|service| &service.entry_path),
-        ])
-        .to_string();
-        order.push(key.clone());
-        objects.insert(key, serde_json::to_value(row)?);
-    }
-    objects.insert("order".into(), serde_json::to_value(order)?);
-    Ok(objects)
-}
-
 fn may_publish(services: &PeerServices) -> bool {
     services.admission_valid()
         && Principal::of(&services.state, &services.access).permits_stream(StreamMethod::Sync)
@@ -208,7 +163,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     match request.scope.as_str() {
         "file-tree" | "git-status" => handle_workspace_view(stream, services, request).await,
         scope if genehub_proto::session_views::is_session_view(scope) => {
-            handle_session_view(stream, services, request).await
+            handle_read_view(stream, services, request).await
         }
         "agents" if request.known_items.is_none() && !has_query => {
             handle_projection(
@@ -216,7 +171,12 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 services,
                 &services.state.agent_sync,
                 request,
-                || agents(&services.state),
+                || async {
+                    let agents = crate::router::agent_infos(&services.state, false).await;
+                    Ok(genehub_proto::session_views::project_reply(
+                        genehub_proto::Reply::Agents(agents),
+                    )?)
+                },
             )
             .await
         }
@@ -238,7 +198,11 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 services,
                 &services.state.registry.request_sync.view,
                 request,
-                || async { agent_requests(&services.state) },
+                || async {
+                    let reply =
+                        genehub_proto::Reply::AgentRequests(services.state.registry.requests());
+                    Ok(genehub_proto::session_views::project_reply(reply)?)
+                },
             )
             .await
         }
@@ -260,7 +224,9 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 let rows = super::service_preview::process_snapshot(&services.state, &caller, None)
                     .await?;
                 observation.published(&rows);
-                process_objects(rows)
+                Ok(genehub_proto::session_views::project_reply(
+                    genehub_proto::Reply::Processes(rows),
+                )?)
             })
             .await
         }
@@ -285,7 +251,12 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 services,
                 &services.state.hub_sync,
                 request,
-                || async { result(crate::router::hub_status(&services.state).await) },
+                || async {
+                    let reply = genehub_proto::Reply::HubStatus(
+                        crate::router::hub_status(&services.state).await,
+                    );
+                    Ok(genehub_proto::session_views::project_reply(reply)?)
+                },
             )
             .await
         }
@@ -297,16 +268,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 request,
                 || async {
                     let (devices, remote) = crate::router::device_view(&services.state).await;
-                    let mut order = Vec::with_capacity(devices.len());
-                    let mut objects = Objects::new();
-                    for row in devices {
-                        let key = format!("device/{}", row.id);
-                        order.push(key.clone());
-                        objects.insert(key, serde_json::to_value(row)?);
-                    }
-                    objects.insert("order".into(), serde_json::to_value(order)?);
-                    objects.insert("remote".into(), serde_json::to_value(remote)?);
-                    Ok(objects)
+                    let reply = genehub_proto::Reply::Devices { devices, remote };
+                    Ok(genehub_proto::session_views::project_reply(reply)?)
                 },
             )
             .await
@@ -318,10 +281,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 &services.state.settings_sync,
                 request,
                 || async {
-                    Ok(Objects::from([(
-                        "result".into(),
-                        serde_json::to_value(services.state.settings().await)?,
-                    )]))
+                    let reply = genehub_proto::Reply::Settings(services.state.settings().await);
+                    Ok(genehub_proto::session_views::project_reply(reply)?)
                 },
             )
             .await
@@ -329,39 +290,18 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         "directory" if request.known.is_none() && !has_query => {
             handle_directory(stream, services, request).await
         }
-        "workspace-list"
-        | "session-pages"
-        | "session-list"
-        | "session-changes"
-        | "processes"
-        | "hub-machines"
-        | "providers"
-        | "access"
-        | "file-access"
-        | "speech-capabilities"
-        | "space-children"
-            if !request.watch && request.known.is_none() && request.known_items.is_none() =>
+        scope
+            if genehub_proto::session_views::is_view_scope(scope)
+                && !request.watch
+                && request.known.is_none()
+                && request.known_items.is_none() =>
         {
             handle_read_view(stream, services, request).await
         }
-        "agents"
-        | "agent-requests"
-        | "update"
-        | "directory"
-        | "workspace-list"
-        | "settings"
-        | "session-pages"
-        | "session-list"
-        | "session-changes"
-        | "processes"
-        | "hub-status"
-        | "hub-machines"
-        | "devices"
-        | "providers"
-        | "access"
-        | "file-access"
-        | "speech-capabilities"
-        | "space-children" => {
+        scope
+            if matches!(scope, "update" | "directory")
+                || genehub_proto::session_views::is_view_scope(scope) =>
+        {
             send_error(
                 stream,
                 400,
@@ -374,195 +314,68 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WorkspaceQuery {
-    workspace_id: String,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PagesQuery {
-    requests: Vec<genehub_proto::SessionPageRequest>,
-    #[serde(default)]
-    include_archived: bool,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SessionsQuery {
-    workspace_id: Option<String>,
-    #[serde(default)]
-    include_archived: bool,
-    lean: bool,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SessionChangesQuery {
-    workspace_ids: Vec<String>,
-    since: Option<String>,
-    #[serde(default)]
-    include_archived: bool,
-    lean: bool,
-    limit: u32,
-}
-
-fn result(value: impl serde::Serialize) -> Result<Objects> {
-    Ok(Objects::from([(
-        "result".into(),
-        serde_json::to_value(value)?,
-    )]))
-}
-
 async fn handle_read_view(
     stream: &mut ServerStream,
     services: &PeerServices,
-    request: SyncRead,
-) -> Result<()> {
-    let state = &services.state;
-    let query = match (request.scope.as_str(), request.query) {
-        ("processes", None) => Ok(genehub_proto::Request::ProcessList),
-        ("processes", Some(query)) => serde_json::from_value::<WorkspaceQuery>(query).map(|q| {
-            genehub_proto::Request::ProcessWorkspaceList {
-                workspace_id: q.workspace_id,
-            }
-        }),
-        ("providers", None) => Ok(genehub_proto::Request::ProviderList),
-        ("access", None) => Ok(genehub_proto::Request::AccessList),
-        ("file-access", None) => Ok(genehub_proto::Request::FileAccessList),
-        ("speech-capabilities", None) => Ok(genehub_proto::Request::SpeechCapabilities),
-        ("space-children", Some(query)) => {
-            serde_json::from_value::<WorkspaceQuery>(query).map(|query| {
-                genehub_proto::Request::AgentSpaceChildren {
-                    workspace_id: query.workspace_id,
-                }
-            })
-        }
-        ("hub-machines", None) => Ok(genehub_proto::Request::HubMachines),
-        ("workspace-list", None) => Ok(genehub_proto::Request::WorkspaceList),
-        ("session-pages", Some(query)) => serde_json::from_value::<PagesQuery>(query).map(|q| {
-            genehub_proto::Request::SessionPage {
-                requests: q.requests,
-                include_archived: q.include_archived,
-            }
-        }),
-        ("session-list", Some(query)) => serde_json::from_value::<SessionsQuery>(query).map(|q| {
-            genehub_proto::Request::SessionList {
-                workspace_id: q.workspace_id,
-                include_archived: q.include_archived,
-                lean: q.lean,
-            }
-        }),
-        ("session-changes", Some(query)) => serde_json::from_value::<SessionChangesQuery>(query)
-            .map(|q| genehub_proto::Request::SessionChanges {
-                workspace_ids: q.workspace_ids,
-                since: q.since,
-                include_archived: q.include_archived,
-                lean: q.lean,
-                limit: q.limit,
-            }),
-        _ => return send_error(stream, 400, ErrorCode::BadRequest, "invalid view arguments").await,
-    };
-    let query = match query {
-        Ok(query) => query,
-        Err(_) => {
-            return send_error(stream, 400, ErrorCode::BadRequest, "invalid view query").await
-        }
-    };
-    let caller = Principal::of(state, &services.access);
-    let handled = crate::router::handle(state, services.access.transport, &caller, query).await;
-    let objects = match handled.reply {
-        Ok(genehub_proto::Reply::Processes(rows)) => process_objects(rows)?,
-        Ok(genehub_proto::Reply::Workspaces(rows)) => result(rows)?,
-        Ok(genehub_proto::Reply::Providers(value)) => result(value)?,
-        Ok(genehub_proto::Reply::Access(value)) => result(value)?,
-        Ok(genehub_proto::Reply::FileAccess(value)) => result(value)?,
-        Ok(genehub_proto::Reply::SpeechCapabilities(value)) => result(value)?,
-        Ok(genehub_proto::Reply::HubMachines(rows)) => result(rows)?,
-        Ok(genehub_proto::Reply::SessionPages(pages)) => result(pages)?,
-        Ok(genehub_proto::Reply::Sessions(sessions)) => result(sessions)?,
-        Ok(genehub_proto::Reply::SessionChanges(changes)) => result(changes)?,
-        Ok(_) => anyhow::bail!("view returned an unexpected result"),
-        Err(error) => return send_error(stream, 400, error.code, error.message).await,
-    };
-    if !may_publish(services) {
-        return send_error(
-            stream,
-            403,
-            ErrorCode::Forbidden,
-            "sync authorization revoked",
-        )
-        .await;
-    }
-    let snapshot = Snapshot::new(objects)?;
-    let batch = snapshot.batch(None, None);
-    if !respond_and_write(
-        stream,
-        services,
-        &batch,
-        genehub_proto::MAX_SYNC_MESSAGE_BYTES,
-    )
-    .await?
-    {
-        return Ok(());
-    }
-    stream.finish().await
-}
-
-async fn handle_session_view(
-    stream: &mut ServerStream,
-    services: &PeerServices,
-    request: SyncRead,
+    mut request: SyncRead,
 ) -> Result<()> {
     if request.known_items.is_some() {
         return send_error(
             stream,
             400,
             ErrorCode::BadRequest,
-            "invalid session read scope",
+            "invalid recovery hints for this scope",
         )
         .await;
     }
-    let query = match serde_json::from_value::<genehub_proto::Request>(json!({
-        "type": request.scope, "payload": request.query,
-    })) {
-        Ok(query) => query,
-        Err(_) => {
-            return send_error(
-                stream,
-                400,
-                ErrorCode::BadRequest,
-                "invalid session view query",
-            )
-            .await
-        }
-    };
+    let history = genehub_proto::session_views::is_session_view(&request.scope);
+    let query =
+        match genehub_proto::session_views::read_request(&request.scope, request.query.take()) {
+            Ok(query) => query,
+            Err(_) => {
+                return send_error(stream, 400, ErrorCode::BadRequest, "invalid view query").await
+            }
+        };
     let state = &services.state;
-    let principal = Principal::of(state, &services.access);
+    let caller = Principal::of(state, &services.access);
     if request.watch {
-        return follow_session_view(stream, services, &principal, request, query).await;
+        return follow_session_view(stream, services, &caller, request, query).await;
     }
-    let handled = crate::router::handle(state, services.access.transport, &principal, query).await;
+    let handled = crate::router::handle(state, services.access.transport, &caller, query).await;
     let reply = match handled.reply {
         Ok(reply) => reply,
-        Err(error) => return super::endpoint::send_protocol_error(stream, error).await,
+        Err(error) if history => return super::endpoint::send_protocol_error(stream, error).await,
+        Err(error) => return send_error(stream, 400, error.code, error.message).await,
     };
-    let snapshot = Snapshot::new(genehub_proto::session_views::session_view_reply(reply)?)?;
+    finish_snapshot(
+        stream,
+        services,
+        &request,
+        genehub_proto::session_views::project_reply(reply)?,
+    )
+    .await
+}
+
+async fn finish_snapshot(
+    stream: &mut ServerStream,
+    services: &PeerServices,
+    request: &SyncRead,
+    objects: Objects,
+) -> Result<()> {
+    let snapshot = Snapshot::new(objects)?;
     let batch = snapshot.batch(None, request.known.as_deref());
-    if !may_publish(services) {
-        return send_error(
-            stream,
-            403,
-            ErrorCode::Forbidden,
-            "sync authorization revoked",
-        )
-        .await;
+    if respond_and_write(stream, services, &batch, snapshot_limit(request)).await? {
+        stream.finish().await?;
     }
-    if !respond_and_write(stream, services, &batch, genehub_proto::MAX_SYNC_READ_BYTES).await? {
-        return Ok(());
+    Ok(())
+}
+
+fn snapshot_limit(request: &SyncRead) -> usize {
+    if genehub_proto::session_views::is_session_view(&request.scope) {
+        genehub_proto::MAX_SYNC_READ_BYTES
+    } else {
+        genehub_proto::MAX_SYNC_MESSAGE_BYTES
     }
-    stream.finish().await
 }
 
 async fn follow_session_view(
@@ -621,7 +434,7 @@ async fn follow_session_view(
                 .map(Reply::RoundLayer)
                 .unwrap_or(Reply::Ack),
         };
-        Ok(genehub_proto::session_views::session_view_reply(reply)?)
+        Ok(genehub_proto::session_views::project_reply(reply)?)
     })
     .await
 }
@@ -629,61 +442,61 @@ async fn follow_session_view(
 async fn handle_workspace_view(
     stream: &mut ServerStream,
     services: &PeerServices,
-    request: SyncRead,
+    mut request: SyncRead,
 ) -> Result<()> {
-    use super::workspace_views::{git_objects, tree_objects, TreeQuery, View};
+    use super::workspace_views::{tree_objects, TreeQuery, View};
+    use genehub_proto::{Reply, Request};
 
-    let view = match request.query.clone() {
-        Some(query) if request.scope == "file-tree" => serde_json::from_value::<TreeQuery>(query)
-            .map(|mut query| {
-                query.depth = Some(query.depth.unwrap_or(2).min(8));
-                View::Tree(query)
+    let mut query =
+        match genehub_proto::session_views::read_request(&request.scope, request.query.take()) {
+            Ok(query) => query,
+            Err(_) => {
+                return send_error(
+                    stream,
+                    400,
+                    ErrorCode::BadRequest,
+                    "invalid workspace view query",
+                )
+                .await
+            }
+        };
+    let view = match &mut query {
+        Request::FileTree {
+            workspace_id,
+            path,
+            depth,
+        } => {
+            *depth = Some(depth.unwrap_or(2).min(8));
+            View::Tree(TreeQuery {
+                workspace_id: workspace_id.clone(),
+                path: path.clone(),
+                depth: *depth,
             })
-            .map_err(|_| "invalid file tree query"),
-        Some(query) => serde_json::from_value::<WorkspaceQuery>(query)
-            .map(|query| View::Git(query.workspace_id))
-            .map_err(|_| "invalid Git status query"),
-        None => Err("workspace view needs a query"),
-    };
-    let view = match view {
-        Ok(view)
-            if request.known_items.is_none()
-                && (!request.watch
-                    || !matches!(&view, View::Tree(query) if query.depth != Some(1))) =>
-        {
-            view
         }
-        Err(message) => return send_error(stream, 400, ErrorCode::BadRequest, message).await,
-        Ok(_) => {
-            return send_error(
-                stream,
-                400,
-                ErrorCode::BadRequest,
-                "invalid workspace observation scope",
-            )
-            .await
-        }
+        Request::GitStatus { workspace_id } => View::Git(workspace_id.clone()),
+        _ => anyhow::bail!("unexpected workspace view request"),
     };
-    let query = || match &view {
-        View::Tree(query) => genehub_proto::Request::FileTree {
-            workspace_id: query.workspace_id.clone(),
-            path: query.path.clone(),
-            depth: query.depth,
-        },
-        View::Git(workspace) => genehub_proto::Request::GitStatus {
-            workspace_id: workspace.clone(),
-        },
-    };
+    if request.known_items.is_some()
+        || (request.watch && matches!(&view, View::Tree(query) if query.depth != Some(1)))
+    {
+        return send_error(
+            stream,
+            400,
+            ErrorCode::BadRequest,
+            "invalid workspace observation scope",
+        )
+        .await;
+    }
     let state = &services.state;
     let read = || async {
         let principal = Principal::of(state, &services.access);
-        crate::router::handle(state, services.access.transport, &principal, query())
+        crate::router::handle(state, services.access.transport, &principal, query.clone())
             .await
             .reply
     };
     let objects = |reply| match reply {
-        genehub_proto::Reply::FileTree(tree) => tree_objects(tree),
-        genehub_proto::Reply::GitStatus(status) => git_objects(status),
+        Reply::FileTree(tree) => tree_objects(tree),
+        reply @ Reply::GitStatus(_) => Ok(genehub_proto::session_views::project_reply(reply)?),
         _ => anyhow::bail!("unexpected workspace view result"),
     };
     if request.watch {
@@ -718,28 +531,7 @@ async fn handle_workspace_view(
         Ok(reply) => reply,
         Err(error) => return send_error(stream, 400, error.code, error.message).await,
     };
-    if !may_publish(services) {
-        return send_error(
-            stream,
-            403,
-            ErrorCode::Forbidden,
-            "sync authorization revoked",
-        )
-        .await;
-    }
-    let snapshot = Snapshot::new(objects(reply)?)?;
-    let batch = snapshot.batch(None, request.known.as_deref());
-    if !respond_and_write(
-        stream,
-        services,
-        &batch,
-        genehub_proto::MAX_SYNC_MESSAGE_BYTES,
-    )
-    .await?
-    {
-        return Ok(());
-    }
-    stream.finish().await
+    finish_snapshot(stream, services, &request, objects(reply)?).await
 }
 
 async fn handle_projection<Read, Reading>(
@@ -767,11 +559,7 @@ where
         )
         .await;
     }
-    let maximum = if genehub_proto::session_views::is_session_view(&request.scope) {
-        genehub_proto::MAX_SYNC_READ_BYTES
-    } else {
-        genehub_proto::MAX_SYNC_MESSAGE_BYTES
-    };
+    let maximum = snapshot_limit(&request);
     if !respond_and_write(
         stream,
         services,

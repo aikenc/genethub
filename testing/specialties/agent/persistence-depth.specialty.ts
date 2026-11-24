@@ -123,7 +123,7 @@ persistenceCase(
       const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       const events = await t.flows.main.attachEventLog(opened.client, id);
       const title = `持久会话 ${index} 🧬`;
-      await opened.client.call({ type: "session.rename", payload: { sessionId: id, title } });
+      await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title } });
       await completeTurn(t, opened, id, `Complete durable session ${index}.`, `durable-${index}`, events);
       sessions.push({ id, title });
     }
@@ -203,8 +203,8 @@ persistenceCase(
     const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     await completeTurn(t, opened, sessionId, "Persist before archive.", "before archive");
     const title = "归档后继续 🗃️";
-    await opened.client.call({ type: "session.rename", payload: { sessionId, title } });
-    await opened.client.call({ type: "session.archive", payload: { sessionId, archived: true } });
+    await opened.client.call({ type: "session.updateMeta", payload: { sessionId, title } });
+    await opened.client.call({ type: "session.updateMeta", payload: { sessionId, archived: true } });
     opened = await harness.restart(opened);
     const live = await opened.client.call({
       type: "session.list",
@@ -217,7 +217,7 @@ persistenceCase(
     t.assertions.assert(live?.type === "sessions" && !live.data.some((entry) => entry.id === sessionId), "archive state was lost");
     const archived = all?.type === "sessions" ? all.data.find((entry) => entry.id === sessionId) : undefined;
     t.assertions.assert(archived?.title === title, `archived title changed: ${JSON.stringify(archived)}`);
-    await opened.client.call({ type: "session.archive", payload: { sessionId, archived: false } });
+    await opened.client.call({ type: "session.updateMeta", payload: { sessionId, archived: false } });
     await completeTurn(t, opened, sessionId, "Continue after restore.", "continued after restore");
     const restored = await snapshot(opened, sessionId);
     t.assertions.assert(restored.data.summary.id === sessionId && restored.data.summary.title === title, "restored identity changed");

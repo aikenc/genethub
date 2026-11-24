@@ -913,9 +913,12 @@ async fn archive(
     archived: bool,
 ) -> Result<SessionSummary, CliFailure> {
     match rpc
-        .call(Request::SessionArchive {
+        .call(Request::SessionUpdateMeta {
             session_id: session_id.to_string(),
-            archived,
+            patch: genehub_proto::SessionMetaPatch {
+                archived: Some(archived),
+                ..Default::default()
+            },
         })
         .await
         .map_err(query::rpc_error)?
@@ -943,10 +946,13 @@ async fn label(
     remove: Vec<String>,
 ) -> Result<SessionSummary, CliFailure> {
     match rpc
-        .call(Request::SessionLabel {
+        .call(Request::SessionUpdateMeta {
             session_id: session_id.to_string(),
-            add,
-            remove,
+            patch: genehub_proto::SessionMetaPatch {
+                add: Some(add),
+                remove: Some(remove),
+                ..Default::default()
+            },
         })
         .await
         .map_err(query::rpc_error)?
@@ -958,9 +964,12 @@ async fn label(
 
 async fn describe(rpc: &Rpc, session_id: &str, text: &str) -> Result<SessionSummary, CliFailure> {
     match rpc
-        .call(Request::SessionDescribe {
+        .call(Request::SessionUpdateMeta {
             session_id: session_id.to_string(),
-            text: text.to_string(),
+            patch: genehub_proto::SessionMetaPatch {
+                text: Some(text.to_string()),
+                ..Default::default()
+            },
         })
         .await
         .map_err(query::rpc_error)?
@@ -1043,17 +1052,17 @@ async fn set_model(
         ));
     }
     if let Some(model_id) = model_id {
-        rpc.call(Request::SessionSetModel {
+        rpc.call(Request::SessionConfigure {
             session_id: session_id.to_string(),
-            model_id,
+            change: genehub_proto::SessionRuntimeChange::Model { model_id },
         })
         .await
         .map_err(query::rpc_error)?;
     }
     if let Some(effort_id) = effort_id {
-        rpc.call(Request::SessionSetEffort {
+        rpc.call(Request::SessionConfigure {
             session_id: session_id.to_string(),
-            effort_id,
+            change: genehub_proto::SessionRuntimeChange::Effort { effort_id },
         })
         .await
         .map_err(query::rpc_error)?;
@@ -1304,9 +1313,9 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
     if let Some(effort_id) = run.effort_id.clone() {
         // `session.create` has no field for it, so it rides immediately behind,
         // exactly as the workbench does.
-        rpc.call(Request::SessionSetEffort {
+        rpc.call(Request::SessionConfigure {
             session_id: session.id.clone(),
-            effort_id,
+            change: genehub_proto::SessionRuntimeChange::Effort { effort_id },
         })
         .await
         .map_err(query::rpc_error)?;
@@ -1445,41 +1454,31 @@ fn creation_operation(rpc: &Rpc, run: &Run) -> Result<Option<String>, CliFailure
 }
 
 async fn create(rpc: &Rpc, run: &Run, here: bool) -> Result<SessionSummary, CliFailure> {
-    if !run.tags.is_empty() {
-        let (workspace_id, cwd) = resolve_workspace(rpc, run, here).await?;
-        let Reply::Session(summary) = rpc
-            .call(Request::SessionCreateRouted {
-                creation_id: creation_operation(rpc, run)?,
-                workspace_id,
-                tags: run.tags.clone(),
-                media_tags: run.media_tags.clone(),
-                title: run.title.clone(),
-                cwd,
-            })
-            .await
-            .map_err(query::rpc_error)?
-        else {
-            return Err(CliFailure::protocol(
-                "the daemon answered session.createRouted with something other than a session",
-            ));
-        };
-        return Ok(summary);
-    }
-    let agent_id = run
-        .agent_id
-        .clone()
-        .ok_or_else(|| CliFailure::invalid_args("no agent named"))?;
+    let route = if run.tags.is_empty() {
+        let agent_id = run
+            .agent_id
+            .clone()
+            .ok_or_else(|| CliFailure::invalid_args("no agent named"))?;
+        genehub_proto::SessionCreationRoute::Concrete {
+            agent_id,
+            model_id: run.model_id.clone(),
+            mode_id: run.mode_id.clone(),
+            effort_id: None,
+            fast: None,
+            runtime_values: None,
+        }
+    } else {
+        genehub_proto::SessionCreationRoute::Tags {
+            tags: run.tags.clone(),
+            media_tags: run.media_tags.clone(),
+        }
+    };
     let (workspace_id, cwd) = resolve_workspace(rpc, run, here).await?;
     let Reply::Session(summary) = rpc
         .call(Request::SessionCreate {
             creation_id: creation_operation(rpc, run)?,
             workspace_id,
-            agent_id,
-            model_id: run.model_id.clone(),
-            effort_id: None,
-            fast: None,
-            mode_id: run.mode_id.clone(),
-            runtime_values: None,
+            route,
             title: run.title.clone(),
             cwd,
         })

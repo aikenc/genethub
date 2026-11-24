@@ -85,6 +85,26 @@ beforeEach(() => {
   });
 });
 
+describe("AgentSpace configuration receipts", () => {
+  it("repeats an interrupted call with the same revision and action id", async () => {
+    const call = vi.fn()
+      .mockRejectedValueOnce(new ConnectionOutcomeUnknownError())
+      .mockResolvedValueOnce({ type: "workspace", data: { id: "w1" } })
+      .mockResolvedValue(undefined);
+    useWorkbench.setState({ client: { call } as unknown as Client });
+    const operation = { kind: "setLifecycle", lifecycle: "persistent" } as const;
+
+    await useWorkbench.getState().configureAgentSpace("w1", 3, operation);
+
+    const request = call.mock.calls[0]?.[0];
+    expect(request).toEqual({
+      type: "agentSpace.configure",
+      payload: { workspaceId: "w1", expectedRevision: 3, operation, actionId: expect.any(String) },
+    });
+    expect(call.mock.calls[1]?.[0]).toEqual(request);
+  });
+});
+
 describe("warm chat tabs", () => {
   it("queues composer lines for their session until the composer consumes them", () => {
     const store = useWorkbench.getState();
@@ -892,7 +912,7 @@ describe("forking a completed turn", () => {
     await useWorkbench.getState().forkSessionRouted("turn-8", "w2", ["Max", "图片理解"]);
 
     expect(calls[0]).toEqual({
-      type: "session.forkRouted",
+      type: "session.fork",
       payload: {
         sessionId: SESSION.id,
         turnId: "turn-8",
@@ -1369,7 +1389,7 @@ describe("switching a runtime axis mid-conversation", () => {
 
     expect(useWorkbench.getState().timeline.runtimeValues).toEqual({ fast: "max" });
     expect(calls).toContainEqual({
-      type: "session.setRuntimeAxis",
+      type: "session.configure",
       payload: { sessionId: "s1", axisId: "fast", valueId: "max" },
     });
   });
@@ -1863,19 +1883,11 @@ describe("machine-global model selection", () => {
     // The daemon retargets model, effort and runtime axes on a live session
     // without rebinding the Agent-native context, so no switchAgent is issued.
     expect(calls.find((request) => request.type === "session.switchAgent")).toBeUndefined();
-    expect(calls.find((request) => request.type === "session.setModel")?.payload).toEqual({
-      sessionId: "s1",
-      modelId: "gpt-5.7",
-    });
-    expect(calls.find((request) => request.type === "session.setEffort")?.payload).toEqual({
-      sessionId: "s1",
-      effortId: "high",
-    });
-    expect(calls.find((request) => request.type === "session.setRuntimeAxis")?.payload).toEqual({
-      sessionId: "s1",
-      axisId: "verbosity",
-      valueId: "brief",
-    });
+    expect(calls.filter(request => request.type === "session.configure").map(request => request.payload)).toEqual([
+      { sessionId: "s1", modelId: "gpt-5.7" },
+      { sessionId: "s1", effortId: "high" },
+      { sessionId: "s1", axisId: "verbosity", valueId: "brief" },
+    ]);
     const preferencesWrite = [...calls]
       .filter((request) => request.type === "settings.setAgentPreferences")
       .at(-1)?.payload as { preferences: AgentSelectionPreferences };
@@ -1967,7 +1979,7 @@ describe("renaming and deleting a conversation", () => {
 
   it("shows the name the machine stored, in the list and on the tab", async () => {
     const { client } = answering((type) =>
-      type === "session.rename" ? { type: "session", data: { ...SESSION, title: "发布收尾" } } : undefined,
+      type === "session.updateMeta" ? { type: "session", data: { ...SESSION, title: "发布收尾" } } : undefined,
     );
     useWorkbench.setState({
       client,
@@ -1988,7 +2000,7 @@ describe("renaming and deleting a conversation", () => {
         if (request.type === "session.drafts.replace") {
           return { type: "sessionDrafts", data: request.payload?.drafts ?? [] };
         }
-        if (request.type === "session.rename") {
+        if (request.type === "session.updateMeta") {
           return { type: "session", data: { ...untitled, title: request.payload?.title } };
         }
         return undefined;
@@ -2052,7 +2064,7 @@ describe("renaming and deleting a conversation", () => {
       sourceTitle: "另一段",
     });
 
-    expect(asked).not.toContain("session.rename");
+    expect(asked).not.toContain("session.updateMeta");
     expect(useWorkbench.getState().sessions[0]?.title).toBe("既有会话");
   });
 

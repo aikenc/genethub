@@ -11,14 +11,14 @@ for (const width of [390, 1280]) defineSpecialty({
   expectedDurationMs: 40_000, timeoutMs: 180_000,
   resources: { environments: 1, cpu: 2, memoryMb: 1536, io: 1, browser: 1, pool: "browser" },
   surfaces: ["workbench-ui", "daemon"],
-  productInterfaces: ["@genehub/workbench", "session.rename", "session.get", "workspace.open", "directory.mkdir"],
+  productInterfaces: ["@genehub/workbench", "session.updateMeta", "session.get", "workspace.open", "directory.mkdir"],
 }, async t => {
   const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   let browser: Awaited<ReturnType<typeof openWorkbenchPage>> | undefined;
   try {
     await t.flows.main.configureMockProvider(opened.client, opened.mock);
     const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-    await opened.client.call({type: "session.rename", payload: {sessionId: id, title: "会话标题验收"}});
+    await opened.client.call({type: "session.updateMeta", payload: {sessionId: id, title: "会话标题验收"}});
     await opened.client.call({type: "workspace.rename", payload: {workspaceId: opened.workspaceId, name: "当前验收项目"}});
     browser = await openWorkbenchPage(t.openRoot, () => daemonEndpoint(opened.daemon), opened.workspaceId, id, { hasTouch: width < 768, isMobile: width < 768, viewport: { width, height: 844 } });
     const page = browser.page;

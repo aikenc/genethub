@@ -149,8 +149,8 @@ recoveryCase(
     let second: Awaited<ReturnType<typeof t.flows.main.openWorkspace>> | undefined;
     try {
       const sessionId = await t.flows.main.createBuiltinSession(first.client, first.workspaceId);
-      await first.client.call({ type: "session.rename", payload: { sessionId, title: "survives hard crash" } });
-      await first.client.call({ type: "session.archive", payload: { sessionId, archived: true } });
+      await first.client.call({ type: "session.updateMeta", payload: { sessionId, title: "survives hard crash" } });
+      await first.client.call({ type: "session.updateMeta", payload: { sessionId, archived: true } });
       const cli = cliFor(t);
       first.client.close();
       await hardKill(t, cli, pidOf(cli.json(["daemon", "status"])));

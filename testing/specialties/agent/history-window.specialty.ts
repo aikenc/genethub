@@ -11,7 +11,7 @@ for (const count of [13, 1003]) defineSpecialty({
   expectedDurationMs: count === 13 ? 15000 : 180000, timeoutMs: count === 13 ? 180000 : 600000,
   resources: { environments: 1, cpu: 2, memoryMb: 768, io: 2, browser: 0, pool: "standard" },
   surfaces: ["daemon", "agent", "workbench-client"],
-  productInterfaces: ["subscribe", "session.get", "session.narrative", "session.rename"],
+  productInterfaces: ["subscribe", "session.get", "session.narrative", "session.updateMeta"],
 }, async t => {
   const opened = await t.flows.main.openWorkspace({openRoot: t.openRoot, lease: t.env});
   try {
@@ -40,7 +40,7 @@ for (const count of [13, 1003]) defineSpecialty({
       const full = await reader.call({type: "session.get",payload:{sessionId}});
       t.assertions.assert(full?.type === "snapshot" && full.data.items.filter(i => i.type === "userMessage").length === count, "legacy full snapshot was changed");
       const preview = window.summary.messagePreview;
-      await reader.call({type:"session.rename",payload:{sessionId,title:"Renamed without new content"}});
+      await reader.call({type:"session.updateMeta",payload:{sessionId,title:"Renamed without new content"}});
       const renamed = await reader.call({type:"session.get",payload:{sessionId,recentRounds:10}});
       t.assertions.assert(renamed?.type === "snapshot"
         && renamed.data.summary.title === "Renamed without new content"

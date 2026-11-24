@@ -12,8 +12,8 @@ const fixture = {
     Subscribe,
 }
 `,
-  sessionViews: 'pub fn is_session_view(name: &str) -> bool {\n    matches!(name, "session.get")\n}',
-  calls: 'if crate::session_views::is_session_view(&self.name) { return Err(invalid("use sync")); }',
+  viewRoutes: '{"reads":{},"history":["session.get"]}',
+  calls: 'if crate::session_views::view_scope(&self.name).is_some() { return Err(invalid("use sync")); }',
   endpoint: "async fn serve_stream() {\n    if stream.head.method == CALL_METHOD {}\n}",
   streamMethods: "pub fn parse(method: &str) {\n    match method {}\n}",
   router: 'features: Some(vec!["fabric.channels.v1"].into_iter().collect())',
@@ -42,7 +42,7 @@ test("old transports and frames cannot return", () => {
 
 test("state reads cannot come back through the action decoder", () => {
   rejected("requests", '"session.page", rename_all = "camelCase", skip_deserializing', '"session.page", rename_all = "camelCase"', "state read session.page");
-  rejected("calls", "crate::session_views::is_session_view(&self.name)", "false", "state read session.get");
+  rejected("calls", "crate::session_views::view_scope(&self.name).is_some()", "false", "state read session.get");
   rejected("requests", '"subscribe", rename_all = "camelCase", skip_deserializing', '"subscribe", rename_all = "camelCase"', "retired wire operation subscribe");
   rejected("requests", "pub enum Request {", 'pub enum Request {\n    #[serde(rename = "pty.open")]\n    PtyOpen,', "retired request pty.open");
 });

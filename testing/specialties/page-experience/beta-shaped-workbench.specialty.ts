@@ -51,7 +51,7 @@ async function seed<Label extends string>(t: CaseContext, fixtures: FleetFixture
   daemons.push(daemon);
   const foreground = await t.flows.main.createBuiltinSession(daemon.client, daemon.workspaceId);
   const title = `Beta ${label} foreground`;
-  await daemon.client.call({ type: "session.rename", payload: { sessionId: foreground, title } });
+  await daemon.client.call({ type: "session.updateMeta", payload: { sessionId: foreground, title } });
   const example = JSON.parse(await readFile(join(lease.workspace, ".genethub/sessions", foreground, "meta.json"), "utf8"));
   const nameOf = (index: number) => `Beta-${label}-${String(index).padStart(3, "0")}`;
   const roots = new Map<number, string>();
@@ -156,7 +156,7 @@ defineSpecialty({
   tags: ["sync-kernel-gate", "page-experience", "beta-shape", "catalog-sync"], runner: "playwright", llm: { default: "none" },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   surfaces: ["workbench-ui", "daemon", "filesystem", "tcp", "browser-storage"],
-  productInterfaces: ["workspace.open", "workspace.list", "session.page", "session.rename", "session.delete", "sync", "session-coordination.json"],
+  productInterfaces: ["workspace.open", "workspace.list", "session.page", "session.updateMeta", "session.delete", "sync", "session-coordination.json"],
   resources: { environments: 2, cpu: 4, memoryMb: 4096, io: 2, browser: 2, pool: "browser" },
   expectedDurationMs: 150000, timeoutMs: 480000, retention: true,
 }, async t => {
@@ -258,7 +258,7 @@ defineSpecialty({
     const key = "Beta D history updated while closed";
     const first = pages[0]!;
     await first.browser.restart(async () => {
-      const changed = await d.daemon.client.call({ type: "session.rename", payload: { sessionId: changedRow.id, title: key } });
+      const changed = await d.daemon.client.call({ type: "session.updateMeta", payload: { sessionId: changedRow.id, title: key } });
       t.assertions.assert(changed?.type === "session", "editing Beta D did not update the source");
       await d.daemon.client.call({ type: "session.delete", payload: { sessionId: d.seeded[1]!.id } });
     });
@@ -274,7 +274,7 @@ defineSpecialty({
     await first.browser.restart();
     await first.ready();
     const freshTitle = "Beta B still writable during D outage";
-    const result = await b.daemon.client.call({ type: "session.rename", payload: { sessionId: b.foreground, title: freshTitle } });
+    const result = await b.daemon.client.call({ type: "session.updateMeta", payload: { sessionId: b.foreground, title: freshTitle } });
     t.assertions.assert(result?.type === "session", "healthy source could not commit");
     await first.browser.page.getByRole("heading", { name: freshTitle, exact: true }).waitFor({ timeout: 30000 });
     t.note(JSON.stringify({ layouts: sources.map(({label, seeded}) => ({ label, workspaces: layouts[label].workspaces.length, history: seeded.length, active: seeded.filter(row => row.active).length })),
@@ -293,7 +293,7 @@ defineSpecialty({
   tags: ["sync-kernel-gate", "beta-shape", "catalog-sync", "team-scale"], llm: { default: "none" },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   surfaces: ["workbench-client", "daemon", "filesystem", "tcp"],
-  productInterfaces: ["@genehub/workbench/client MachineConnections", "@genehub/workbench/client MachineSummaryDirectory", "session.get", "session.rename", "sync"],
+  productInterfaces: ["@genehub/workbench/client MachineConnections", "@genehub/workbench/client MachineSummaryDirectory", "session.get", "session.updateMeta", "sync"],
   resources: { environments: 1, cpu: 12, memoryMb: 18432, io: 2, browser: 0, pool: "exclusive" },
   expectedDurationMs: 300000, timeoutMs: 720000, retention: true,
 }, async t => {
@@ -377,7 +377,7 @@ defineSpecialty({
       const coldSourceWire = source.link.stats().forwardedBytes;
       const duplicate = source.seeded[0]!;
       const changedTitle = "Focused source history repaired after eviction";
-      const changed = await source.daemon.client.call({ type: "session.rename", payload: { sessionId: duplicate.id, title: changedTitle } });
+      const changed = await source.daemon.client.call({ type: "session.updateMeta", payload: { sessionId: duplicate.id, title: changedTitle } });
       t.assertions.assert(changed?.type === "session", "failed to edit retired source");
       for (const item of sources) item.link.resetTrafficStats();
       received = 0;

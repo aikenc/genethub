@@ -10,7 +10,7 @@ const base = {
   tags:["core","catalog-sync"],llm:{default:"none" as const},
   requiredArtifacts:["genet","genehub-host-local","genehub_guest.wasm"],
   surfaces:["daemon","filesystem","workbench-client"],
-  productInterfaces:["catalog.sync","session.page","session.rename","session.delete","@genehub/workbench/client"],
+  productInterfaces:["catalog.sync","session.page","session.updateMeta","session.delete","@genehub/workbench/client"],
   resources:{environments:1,cpu:2,memoryMb:2048,io:2,browser:0},
 };
 
@@ -57,7 +57,7 @@ defineSpecialty({...base,
     t.assertions.assert(first.length===13&&new Set(first.map(r=>r.summary.id)).size===13&&first.every(r=>r.active&&ids.includes(r.summary.id)),"initial current work is incomplete");
     const known=(rows:typeof first):CatalogKnownSession[]=>rows.map(r=>({id:r.summary.id,workspaceId:r.summary.workspaceId,etag:r.etag,active:r.active}));
     const target=ids[0]!,deleted=ids[1]!;
-    await o.client.call({type:"session.rename",payload:{sessionId:target,title:"one online change"}});
+    await o.client.call({type:"session.updateMeta",payload:{sessionId:target,title:"one online change"}});
     await t.tools.waitUntil(()=>frames.some(b=>!b.snapshot&&b.sessions.some(r=>r.summary.id===target&&r.summary.title==="one online change")),10000);
     const online=frames.filter(b=>!b.snapshot).flatMap(b=>b.sessions);
     t.assertions.assert(online.length===1,"one rename retransmitted unrelated summary rows");
@@ -68,7 +68,7 @@ defineSpecialty({...base,
     const unchanged=await follow(known(cache));
     t.assertions.assert(unchanged.length===0,"quiet reconnect retransmitted cached summaries");
     stop();
-    await o.client.call({type:"session.rename",payload:{sessionId:target,title:"changed while browser closed"}});
+    await o.client.call({type:"session.updateMeta",payload:{sessionId:target,title:"changed while browser closed"}});
     await o.client.call({type:"session.delete",payload:{sessionId:deleted}});
     const changed=await follow(known(cache));
     const removed=frames.filter(b=>b.snapshot).flatMap(b=>b.removedSessions);

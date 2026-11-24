@@ -1,0 +1,35 @@
+{
+  "reads": {
+    "agent.list": "agents",
+    "agent.requests": "agent-requests",
+    "workspace.list": "workspace-list",
+    "provider.list": "providers",
+    "access.list": "access",
+    "fileAccess.list": "file-access",
+    "speech.capabilities": "speech-capabilities",
+    "agentSpace.children": "space-children",
+    "file.tree": "file-tree",
+    "git.status": "git-status",
+    "hub.status": "hub-status",
+    "hub.machines": "hub-machines",
+    "device.list": "devices",
+    "process.list": "processes",
+    "process.workspaceList": "processes",
+    "settings.get": "settings",
+    "session.page": "session-pages",
+    "session.list": "session-list",
+    "session.changes": "session-changes"
+  },
+  "history": [
+    "session.get", "session.drafts", "session.previewAnnotations.get",
+    "session.components", "session.inspect", "session.narrative", "session.rounds",
+    "session.context", "round.trunk.list", "round.trunk.get", "round.trunk.batchGet"
+  ],
+  "call": {
+    "subjects": [["sessionId", "session"], ["workspaceId", "workspace"], ["agentId", "agent"],
+                 ["deviceId", "device"], ["ptyId", "pty"]],
+    "guards": ["agentSpace.configure", "agentSpace.changePlan", "fileAccess.configure",
+               "session.previewAnnotations.upsert", "session.previewAnnotations.remove"],
+    "receipts": { "session.create": "creationId", "session.send": "messageId", "agentSpace.configure": "actionId" }
+  }
+}

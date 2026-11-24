@@ -671,7 +671,13 @@ pub(crate) async fn route_session(
                     let providers = state.providers().await;
                     state
                         .sessions
-                        .set_model(session_id, model_id, &providers)
+                        .configure_runtime(
+                            session_id,
+                            genehub_proto::SessionRuntimeChange::Model {
+                                model_id: model_id.into(),
+                            },
+                            &providers,
+                        )
                         .await?;
                     return state.sessions.summary(session_id).await;
                 }

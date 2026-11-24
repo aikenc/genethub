@@ -33,7 +33,7 @@ describe("WebProtocol", () => {
     const codec = protocolCodec(WEB_PROTOCOL_VERSION);
     for (const request of [
       { type: "session.create" as const, payload: { creationId: "once", workspaceId: "w", agentId: "a", modelId: null, modeId: null, title: null, cwd: null } },
-      { type: "session.createRouted" as const, payload: { creationId: "once", workspaceId: "w", tags: ["code"], mediaTags: [], title: null, cwd: null } },
+      { type: "session.create" as const, payload: { creationId: "once", workspaceId: "w", tags: ["code"], mediaTags: [], title: null, cwd: null } },
     ]) {
       const call = JSON.parse(new TextDecoder().decode(codec.encodeRequest(request)));
       expect(call).toMatchObject({ key: '["workspace","w"]', name: request.type, opId: "once" });

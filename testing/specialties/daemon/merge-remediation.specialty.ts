@@ -20,7 +20,7 @@ check("source-and-authority", "ordinary Human text beginning 用途 stays conver
   await r.send(r.front, "用途: 普通人的一句话"); await idle(t, r, r.front);
   const item = (await r.snapshot(r.front)).items.find(item => item.type === "userMessage" && item.text === "用途: 普通人的一句话");
   t.assertions.assert(item?.type === "userMessage" && item.origin?.sessionId !== "system", "body prefix changed Human attribution");
-  await r.client.call({ type: "session.label", payload: { sessionId: r.front, add: ["反思", "组长"], remove: [] } });
+  await r.client.call({ type: "session.updateMeta", payload: { sessionId: r.front, add: ["反思", "组长"], remove: [] } });
   const listing = localGenetCli(t.openRoot, t.env)(["session", "list", "--workspace", r.project.id, "--limit", "100"]);
   const rows = listing.envelope?.data?.sessions as Array<{id:string}> | undefined;
   t.assertions.assert(rows?.some(row=>row.id === r.front), `display labels still classify business roles: ${listing.stderr}`);

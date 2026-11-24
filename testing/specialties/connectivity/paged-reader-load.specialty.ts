@@ -11,7 +11,7 @@ defineSpecialty({
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   resources: {environments: 1, cpu: 2, memoryMb: 2048, io: 2, browser: 0},
   surfaces: ["daemon", "filesystem", "workbench-client"],
-  productInterfaces: ["session.page", "connection.identity", "session.rename", "session.archive", "@genehub/workbench/client.close"],
+  productInterfaces: ["session.page", "connection.identity", "session.updateMeta", "@genehub/workbench/client.close"],
   expectedDurationMs: 30000, timeoutMs: 180000,
 }, async t => {
   const o = await t.flows.main.openWorkspace({openRoot: t.openRoot, lease: t.env});
@@ -70,10 +70,10 @@ defineSpecialty({
     const surviving = page(clients[1]!);
     clients[0]!.close(); await abandoned;
     t.assertions.assert((await surviving).sessions.length === 100, "closing one reader stranded a surviving page");
-    await o.client.call({type: "session.rename", payload: {sessionId: seed, title: "changed after shared history"}});
+    await o.client.call({type: "session.updateMeta", payload: {sessionId: seed, title: "changed after shared history"}});
     const renamed = await page(o.client);
     t.assertions.assert(renamed.sessions.some(s => s.id === seed && s.title === "changed after shared history"), "completed shared page hid a committed rename");
-    await o.client.call({type: "session.archive", payload: {sessionId: seed, archived: true}});
+    await o.client.call({type: "session.updateMeta", payload: {sessionId: seed, archived: true}});
     t.assertions.assert(!(await page(o.client, null, false)).sessions.some(s => s.id === seed), "shared archived page leaked into an unarchived query");
   } finally {clients.forEach(client => client.close()); o.client.close(); o.daemon.stop(); await o.mock.stop();}
 });
