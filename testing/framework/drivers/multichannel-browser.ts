@@ -9,7 +9,7 @@ import { BlockedError } from "../../infrastructure/public.ts";
 import { startRelay } from "./relay.ts";
 import { startFaultLink } from "./fault-link.ts";
 import { startHub } from "./hub.ts";
-import { connectProductClient } from "./client.ts";
+import { configureRelay, connectProductClient } from "./client.ts";
 import { allocatePort } from "../../infrastructure/public.ts";
 
 /** Public package browser consumer plus real rendezvous/Hosted services.
@@ -80,12 +80,12 @@ export async function openMultichannelBrowser(t: CaseContext, mode: "rendezvous"
     } else {
       relay = await startRelay({ openRoot: t.openRoot });
       opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
-      const remote = await opened.client.call({ type: "device.remoteAttach", payload: { relayUrl: relay.origin, joinToken: relay.joinToken, ...(nodeChannels > 1 ? {channelCount:nodeChannels} : {}) } });
-      if (remote?.type !== "remoteAccess" || !remote.data.rendezvousUrl) throw new Error("remote attachment failed");
-      const url = remote.data.rendezvousUrl;
+      const remote = await configureRelay(opened.client, { relayUrl: relay.origin, joinToken: relay.joinToken, ...(nodeChannels > 1 ? {channelCount:nodeChannels} : {}) });
+      if (typeof remote.online !== "boolean" || !remote.rendezvousUrl) throw new Error("remote attachment failed");
+      const url = remote.rendezvousUrl;
       await t.tools.waitUntil(async () => {
-        const r = await opened!.client.call({ type: "device.list" });
-        return r?.type === "devices" && r.data.remote.online;
+        const r = await opened!.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+        return Array.isArray(r?.devices) && r.remote.online;
       }, 20000);
       const invite = await opened.client.call({ type: "device.invite", payload: null });
       if (invite?.type !== "invite") throw new Error("invite failed");

@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { defineSpecialty, parseJson, runGenetAsync, startRelay } from "../../framework/public.ts";
+import { configureRelay, defineSpecialty, parseJson, runGenetAsync, startRelay } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.multichannel.native-cli-peer-lifetime",
@@ -22,12 +22,12 @@ defineSpecialty({
   try {
     if ((await cli(["daemon", "start"])).code !== 0) throw new Error("source coordinator failed to start");
     started = true;
-    const attached = await o.client.call({ type: "device.remoteAttach", payload: { relayUrl: relay.origin, joinToken: relay.joinToken } });
-    if (attached?.type !== "remoteAccess" || !attached.data.rendezvousUrl) throw new Error("target attach failed");
-    await t.tools.waitUntil(async () => { const d = await o.client.call({ type: "device.list" }); return d?.type === "devices" && d.data.remote.online; }, 20000);
+    const attached = await configureRelay(o.client, { relayUrl: relay.origin, joinToken: relay.joinToken });
+    if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("target attach failed");
+    await t.tools.waitUntil(async () => { const d = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20000);
     const invite = await o.client.call({ type: "device.invite", payload: null });
     if (invite?.type !== "invite") throw new Error("target invitation failed");
-    const pair = await cli(["machine", "pair", invite.data.code, "--endpoint", attached.data.rendezvousUrl, "--name", "peer-lifetime"]);
+    const pair = await cli(["machine", "pair", invite.data.code, "--endpoint", attached.rendezvousUrl, "--name", "peer-lifetime"]);
     if (pair.code !== 0) throw new Error("pairing failed");
     const machine = (parseJson(pair.stdout).data as any).machine.machineId;
     const start = Date.now();

@@ -5,6 +5,7 @@ import { AddressInfo } from "node:net";
 import { WebSocketServer } from "ws";
 
 import {
+  configureRelay,
   BlockedError,
   defineSpecialty,
   tryLocateDaemonComponent,
@@ -107,13 +108,10 @@ defineSpecialty(
 
     try {
       await withOpened(t, async (opened) => {
-        const attached = await opened.client.call({
-          type: "device.remoteAttach",
-          payload: { relayUrl, joinToken: null },
-        });
+        const attached = await configureRelay(opened.client, { relayUrl, joinToken: null });
         t.assertions.assert(
-          attached?.type === "remoteAccess",
-          `device.remoteAttach returned ${attached?.type}`,
+          typeof attached.online === "boolean",
+          `device.remote did not publish online state`,
         );
         await t.tools.waitUntil(() => upgrades.length > 0, 20_000);
         const upgrade = upgrades[0];
@@ -143,18 +141,18 @@ defineSpecialty(
         );
 
         await t.tools.waitUntil(async () => {
-          const devices = await opened.client.call({ type: "device.list" });
-          return devices?.type === "devices" && devices.data.remote.online === true;
+          const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+          return Array.isArray(devices?.devices) && devices.remote.online === true;
         }, 20_000);
-        const devices = await opened.client.call({ type: "device.list" });
-        if (devices?.type !== "devices") throw new Error("device.list failed");
+        const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+        if (!Array.isArray(devices?.devices)) throw new Error("device.list failed");
         t.assertions.assert(
-          devices.data.remote.online === true,
-          `the uplink never came online: ${JSON.stringify(devices.data.remote)}`,
+          devices.remote.online === true,
+          `the uplink never came online: ${JSON.stringify(devices.remote)}`,
         );
         t.assertions.assert(
-          devices.data.remote.relayUrl === relayUrl,
-          `remote.relayUrl is ${devices.data.remote.relayUrl}, expected ${relayUrl}`,
+          devices.remote.relayUrl === relayUrl,
+          `remote.relayUrl is ${devices.remote.relayUrl}, expected ${relayUrl}`,
         );
       });
     } finally {
@@ -217,13 +215,10 @@ defineSpecialty(
 
     try {
       await withOpened(t, async (opened) => {
-        const attached = await opened.client.call({
-          type: "device.remoteAttach",
-          payload: { relayUrl, joinToken: null },
-        });
+        const attached = await configureRelay(opened.client, { relayUrl, joinToken: null });
         t.assertions.assert(
-          attached?.type === "remoteAccess",
-          `device.remoteAttach returned ${attached?.type}`,
+          typeof attached.online === "boolean",
+          `device.remote did not publish online state`,
         );
         await t.tools.waitUntil(() => firstBytes.length > 0, 20_000);
         const opening = firstBytes[0];
@@ -240,11 +235,11 @@ defineSpecialty(
         // A handshake that cannot be verified must leave the machine offline
         // rather than half-attached: "the relay refused me" and "I am reachable"
         // are the two answers a user acts on differently.
-        const devices = await opened.client.call({ type: "device.list" });
-        if (devices?.type !== "devices") throw new Error("device.list failed");
+        const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+        if (!Array.isArray(devices?.devices)) throw new Error("device.list failed");
         t.assertions.assert(
-          devices.data.remote.online !== true,
-          `an unverifiable TLS peer was reported as online: ${JSON.stringify(devices.data.remote)}`,
+          devices.remote.online !== true,
+          `an unverifiable TLS peer was reported as online: ${JSON.stringify(devices.remote)}`,
         );
       });
     } finally {

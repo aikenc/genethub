@@ -43,7 +43,7 @@ import {
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncPart, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES } from "./sync";
 import type { DirectoryBatch } from "./sync-views";
-import { directoryBatchFromSync, isBulkRead, layoutData, readViewReply, syncReadForRequest, viewData, type ReplyData, type ReplyKind } from "./sync-views";
+import { directoryBatchFromSync, isBulkRead, layoutData, readViewReply, syncReadForRequest } from "./sync-views";
 import {
   CALL_METHOD,
   WEB_PROTOCOL_VERSION,
@@ -479,12 +479,6 @@ export class Client {
   onPty(listener: (ptyId: string, data: string | null) => void): () => void {
     this.ptyListeners.add(listener);
     return () => this.ptyListeners.delete(listener);
-  }
-
-  observeView<K extends ReplyKind>(
-    scope: string, type: K, listener: (value: ReplyData<K>, initial: boolean) => void, options?: ScopeOptions,
-  ): () => void {
-    return this.observeScope(scope, objects => viewData(objects, type), listener, options);
   }
 
   observeScope<T>(

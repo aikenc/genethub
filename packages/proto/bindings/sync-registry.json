@@ -73,6 +73,7 @@
     "agentSpace.receipt": "receipt",
     "agents": "agents",
     "caller.authority": "authority",
+    "devices": "inventory",
     "diagnostics.snapshot": "diagnostics",
     "directory.list": "directory",
     "file-access": "fileAccess",
@@ -91,9 +92,7 @@
     "speech.runtime.probe": "status",
     "update": "download"
   },
-  "queryReads": {},
   "reads": {
-    "device.list": "devices",
     "session.list": "session-list",
     "workspace.list": "workspace-list"
   },
@@ -140,5 +139,5 @@
     "update",
     "workspace-list"
   ],
-  "webProtocol": 23
+  "webProtocol": 24
 }

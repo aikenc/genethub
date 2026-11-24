@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::Reply;
 
-pub use crate::registry::{is_session_view, view_scope};
+pub use crate::registry::view_scope;
 use crate::registry::{view_registration, ViewMode};
 
 pub fn read_request(scope: &str, query: Option<Value>) -> serde_json::Result<crate::Request> {
@@ -13,11 +13,7 @@ pub fn read_request(scope: &str, query: Option<Value>) -> serde_json::Result<cra
     if view.mode == ViewMode::History {
         return crate::call::decode_request(view.scope.into(), query);
     }
-    let name = view
-        .reads
-        .get(usize::from(query.is_some()))
-        .or(view.reads.first())
-        .ok_or_else(invalid_layout)?;
+    let name = view.reads.first().ok_or_else(invalid_layout)?;
     let request = crate::call::decode_request((*name).into(), query.clone())?;
     // The typed request defines the accepted fields for this view.
     if let Some(query) = query {
@@ -40,7 +36,6 @@ pub fn project_reply(reply: Reply) -> serde_json::Result<BTreeMap<String, Value>
         Reply::SessionRounds(_) => &[("rounds", &["/roundId"])],
         Reply::RoundLayer(_) => &[("trunks", &["/index"])],
         Reply::SessionDrafts(_) => &[("", &["/id"])],
-        Reply::Devices { .. } => &[("devices", &["/id"])],
         Reply::PreviewAnnotations(_) => &[("annotations", &["/id"])],
         _ => &[],
     };
@@ -145,7 +140,7 @@ mod tests {
             before_item_id: None,
         })
         .unwrap();
-        assert!(is_session_view(&call.name));
+        assert_eq!(view_scope(&call.name), Some("session.get"));
         assert!(call.decode().is_err());
     }
 

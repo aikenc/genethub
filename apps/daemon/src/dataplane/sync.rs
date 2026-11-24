@@ -210,7 +210,6 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         ViewMode::Directory if request.known.is_none() && request.query.is_none() => {
             handle_directory(stream, services, request).await
         }
-        ViewMode::Devices if base_view => handle_devices(stream, services, request).await,
         mode if request.known_items.is_none()
             && (mode == ViewMode::History
                 || !request.watch
@@ -230,33 +229,6 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             .await
         }
     }
-}
-
-async fn handle_devices(
-    stream: &mut ServerStream,
-    services: &PeerServices,
-    request: SyncRead,
-) -> Result<()> {
-    let state = &services.state;
-    let caller = services.principal();
-    handle_projection(
-        stream,
-        services,
-        &state.devices.projection,
-        request,
-        || async {
-            let reply = crate::router::handle(
-                state,
-                services.access.transport,
-                &caller,
-                genehub_proto::Request::DeviceList,
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!(error.message))?;
-            Ok(genehub_proto::session_views::project_reply(reply)?)
-        },
-    )
-    .await
 }
 
 async fn handle_read_view(

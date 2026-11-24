@@ -1,3 +1,4 @@
+import { configureRelay } from "../../drivers/client.ts";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createLease, releaseLease } from "../../../infrastructure/public.ts";
@@ -59,10 +60,10 @@ export async function openScaleFleet(t: CaseContext, machines: number, members: 
       const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, `scale-manager-${machine}`);
       paired.client.close();
       const count = poolOptions.nodeChannels ?? 1;
-      const attached = await opened.client.call({ type: "device.remoteAttach", payload: { relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken, channelCount: count } });
-      if (attached?.type !== "remoteAccess" || !attached.data.rendezvousUrl) throw new Error("node did not attach to real Relay");
-      let lanes = attached.data.channels ?? [];
-      await t.tools.waitUntil(async () => { const r = await opened.client.call({ type: "device.list" }); if (r?.type === "devices") lanes = r.data.remote.channels ?? []; return lanes.length === count && lanes.every(l => l.online); },15000);
+      const attached = await configureRelay(opened.client, { relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken, channelCount: count });
+      if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("node did not attach to real Relay");
+      let lanes = attached.channels ?? [];
+      await t.tools.waitUntil(async () => { const r = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); if (Array.isArray(r?.devices)) lanes = r.remote.channels ?? []; return lanes.length === count && lanes.every(l => l.online); },15000);
       const laneUrl = (lane: number) => { const value = new URL(lanes[lane % count]!.url); value.host = new URL(relay.origin).host; return poolOptions.bothLegs ? link.urlFor(value.toString()) : value.toString(); };
       const url = new URL(laneUrl(poolOptions.automatic ? 0 : count > 1 ? 1 : 0));
       node.client = new Client({ onDiagnostic: event => poolOptions.onDiagnostic?.(machine, event), separateDataChannel: poolOptions.automatic ? undefined : false, url: url.toString(), credential: paired.credential, rtcEnabled: false, requestTimeoutMs: 10000,

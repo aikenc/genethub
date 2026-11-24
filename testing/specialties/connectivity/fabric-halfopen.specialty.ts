@@ -19,7 +19,7 @@ for(const nodes of [1,2])for(const direction of ["forward","reverse","both"] as 
     const target=pool.nodeFlowIds.at(-1)!,before=pool.link.stats().accepted,heldBefore=pool.link.connections().find(c=>c.id===target)!.bytes;
     pool.link.holdConnection(target,direction);const start=performance.now();let offlineObserved=false,newCarrierMs:number|null=null;
     while(performance.now()-start<145000){
-      const state=await o.client.call({type:"device.list"});if(state?.type==="devices"&&state.data.remote.channels?.at(-1)?.online===false)offlineObserved=true;
+      const state=await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices");if(Array.isArray(state?.devices)&&state.remote.channels?.at(-1)?.online===false)offlineObserved=true;
       if(pool.link.stats().accepted>before){newCarrierMs=Math.round(performance.now()-start);break;}await pause(500);
     }
     await t.tools.waitUntil(()=>affected.connectionState==="ready",15000).catch(()=>undefined);

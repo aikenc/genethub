@@ -25,6 +25,7 @@ const removedRequests = [
   "speech.context.preview", "catalog.sync", "update.downloadState", "pty.open", "pty.write", "pty.resize", "pty.close",
   "session.setModel", "session.setMode", "session.setEffort", "session.setFast", "session.setRuntimeAxis",
   "session.rename", "session.label", "session.describe", "session.archive",
+  "device.list", "device.remoteAttach", "device.remoteDetach",
   "process.list", "process.workspaceList", "process.kill", "process.killAll", "speech.runtime.probe", "workspace.remove", "workspace.terminate", "workspace.resume",
   "file.write", "file.mkdir", "file.move", "file.copy", "file.delete",
   "session.createRouted", "session.forkRouted", "session.forkImportRouted",

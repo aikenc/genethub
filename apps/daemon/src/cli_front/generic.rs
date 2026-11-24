@@ -1052,7 +1052,7 @@ commands! {
     }, [ machineId ];
     "machine.pair" (LocalOnly, Write) => "genet machine pair <code> --endpoint <url> [--name <label>]", { code: Text, endpoint: Text = "--endpoint", name: MaybeText = "--name" }, [ code, endpoint ];
     "machine.forget" (LocalOnly, Write) => "genet machine forget <machineId>", { machineId: Text }, [ machineId ];
-    "device.list" (Routable, Read) => "genet device list", {}, [] reads "devices" => ("devices", "");
+    "device.list" (Routable, Read) => "genet device list", {}, [] reads "devices" => ("", "");
     "device.invite" (Routable, Write) => "genet device invite", {}, [] calls "device.invite" => { AliasResult::Invite };
     "device.revoke" (Routable, Write) => "genet device revoke <deviceId>", { deviceId: Text }, [ deviceId ] calls "device.revoke" => { AliasResult::Revoked };
     "client.list" (Routable, Read) => "genet client list [--machine <coordinator>]", {}, [] calls "client.debug" => { AliasResult::DebugValue };

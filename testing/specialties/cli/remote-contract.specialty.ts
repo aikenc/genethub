@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { defineSpecialty, parseJson, runGenetAsync, startRelay, type CaseContext } from "../../framework/public.ts";
+import { configureRelay, defineSpecialty, parseJson, runGenetAsync, startRelay, type CaseContext } from "../../framework/public.ts";
 
 type Opened=Awaited<ReturnType<CaseContext["flows"]["main"]["openWorkspace"]>>;
 type Reply={type:string;data:any;error?:{code:string;message:string;retryable:boolean;details?:{stage?:string}}};
@@ -18,16 +18,16 @@ async function fixture(t:CaseContext,run:(f:{opened:Opened;caller:Opened;machine
     await t.flows.main.configureMockProvider(opened.client,opened.mock);
     const cli=(args:string[],stdin?:string)=>runGenetAsync(caller!.daemon.genet,args,caller!.daemon.env,{stdin});
     const json=async(args:string[])=>{const result=await cli(args);return parseJson(result.stdout) as unknown as Reply;};
-    await opened.client.call({type:"device.remoteAttach",payload:{relayUrl:relay.origin,joinToken:relay.joinToken,channelCount:1}});
+    await configureRelay(opened.client, {relayUrl:relay.origin,joinToken:relay.joinToken,channelCount:1});
     let endpoint="";
-    await t.tools.waitUntil(async()=>{const r=await opened.client.call({type:"device.list"});if(r?.type!=="devices")return false;endpoint=r.data.remote.rendezvousUrl??"";return r.data.remote.online&&endpoint!=="";},15000);
+    await t.tools.waitUntil(async()=>{const r=await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");if(!Array.isArray(r?.devices))return false;endpoint=r.remote.rendezvousUrl??"";return r.remote.online&&endpoint!=="";},15000);
     const invite=await opened.client.call({type:"device.invite",payload:null});if(invite?.type!=="invite")throw new Error("no invite");
     const paired=await cli(["machine","pair",invite.data.code,"--endpoint",endpoint,"--name","TS CLI parity"]);
     const pairedReply=parseJson(paired.stdout) as unknown as Reply;
     t.assertions.assert(paired.code===0,"CLI pairing failed");
     const machine=pairedReply.data.machine.machineId as string;
-    const listed=await opened.client.call({type:"device.list"});if(listed?.type!=="devices")throw new Error("no paired devices");
-    const device=listed.data.devices.find(d=>d.name==="TS CLI parity")?.id;if(!device)throw new Error("CLI device missing");
+    const listed=await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");if(!Array.isArray(listed?.devices))throw new Error("no paired devices");
+    const device=listed.devices.find(d=>d.name==="TS CLI parity")?.id;if(!device)throw new Error("CLI device missing");
     const settled=async(session:string)=>{let seq=0;await t.tools.waitUntil(async()=>{const r=await opened.client.call({type:"session.get",payload:{sessionId:session}});if(r?.type!=="snapshot")return false;seq=r.data.seq;return r.data.summary.status==="idle";},30000);return seq;};
     await run({opened,caller,machine,device,cli,json,settled});
   }finally{caller?.client.close();caller?.daemon.stop();await caller?.mock.stop();opened.client.close();opened.daemon.stop();await opened.mock.stop();relay.stop();}
@@ -40,7 +40,7 @@ check("identity-and-offline","A paired relay target answers as itself; offline i
   if(context.type!=="context")throw new Error("remote context failed");
   if(context.data.source!=="remoteDaemon"||context.data.target.machineId!==machine||context.data.target.credential!=="pairedDeviceSecret")throw new Error("target identity or credential attribution changed");
   if((await json(["session","list","--active","--machine",machine])).type!=="session.list")throw new Error("remote sessions failed");
-  await opened.client.call({type:"device.remoteDetach"});
+  await configureRelay(opened.client, null);
   let result:Reply|undefined;await new Promise(resolve=>setTimeout(resolve,300));
   for(let i=0;i<30;i++){const r=await cli(["session","list","--active","--machine",machine]);result=parseJson(r.stdout) as unknown as Reply;if(result.error?.code==="machineOffline"){if(r.code!==3||!result.error.retryable)throw new Error("offline exit/retry semantics changed");return;}await new Promise(resolve=>setTimeout(resolve,200));}
   throw new Error(`offline target returned ${result?.error?.code}`);

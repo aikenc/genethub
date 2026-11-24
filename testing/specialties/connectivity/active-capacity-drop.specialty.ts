@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { connectProductClient, defineSpecialty, startRelay, startShapedTcpProxy } from "../../framework/public.ts";
+import { configureRelay, connectProductClient, defineSpecialty, startRelay, startShapedTcpProxy } from "../../framework/public.ts";
 
 for (const fastMbps of [100, 20]) defineSpecialty({
   id: `specialty.neteff.active-capacity-drop-${fastMbps}`,
@@ -24,16 +24,16 @@ for (const fastMbps of [100, 20]) defineSpecialty({
   const clients: Array<Awaited<ReturnType<typeof connectProductClient>>> = [];
   const diagnostics: unknown[] = [];
   try {
-    const remote = await opened.client.call({ type: "device.remoteAttach", payload: { relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken } });
-    if (remote?.type !== "remoteAccess" || !remote.data.rendezvousUrl) throw new Error("relay attach failed");
+    const remote = await configureRelay(opened.client, { relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken });
+    if (typeof remote.online !== "boolean" || !remote.rendezvousUrl) throw new Error("relay attach failed");
     await t.tools.waitUntil(async () => {
-      const status = await opened.client.call({ type: "device.list" });
-      return status?.type === "devices" && status.data.remote.online;
+      const status = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      return Array.isArray(status?.devices) && status.remote.online;
     }, 20000);
     for (const name of ["bulk", "interactive"]) {
       const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, name);
       paired.client.close();
-      clients.push(await connectProductClient({ url: remote.data.rendezvousUrl, credential: paired.credential,
+      clients.push(await connectProductClient({ url: remote.rendezvousUrl, credential: paired.credential,
         onDiagnostic(event) {
           const d = event.detail;
           if (event.kind !== "error" && d.phase !== "carrier-lost" && d.state !== "reconnecting") return;

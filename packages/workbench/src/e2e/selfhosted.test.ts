@@ -82,20 +82,22 @@ describe.skipIf(
     owner.connect();
     await waitFor(() => owner.connectionState === "ready");
 
-    const attached = await owner.call({
-      type: "device.remoteAttach",
-      payload: { relayUrl: relayOrigin, joinToken: JOIN_TOKEN },
+    const changed = await owner.call({
+      type: "device.remote",
+      payload: { operation: "attach", relayUrl: relayOrigin, joinToken: JOIN_TOKEN },
     });
-    if (attached?.type !== "remoteAccess" || !attached.data.rendezvousUrl) {
+    if (changed?.type !== "ack") throw new Error("relay operation did not complete");
+    const attached = (await owner.readObject<import("@genehub/proto").DeviceInventory>("devices")).remote;
+    if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) {
       throw new Error("the machine would not attach to the relay");
     }
-    rendezvous = attached.data.rendezvousUrl;
+    rendezvous = attached.rendezvousUrl;
 
     // Dialling out is asynchronous, and a client cannot be introduced to a
     // machine that has not arrived yet.
     await waitFor(async () => {
-      const status = await owner.call({ type: "device.list" });
-      return status?.type === "devices" && status.data.remote.online;
+      const status = await owner.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      return Array.isArray(status?.devices) && status.remote.online;
     }, 15_000);
   }, 180_000);
 
@@ -297,16 +299,16 @@ describe.skipIf(
     // needs a visit to the desktop app, remote access is not dependable.
     relay.kill("SIGKILL");
     await waitFor(async () => {
-      const status = await owner.call({ type: "device.list" });
-      return status?.type === "devices" && !status.data.remote.online;
+      const status = await owner.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      return Array.isArray(status?.devices) && !status.remote.online;
     }, 20_000);
 
     const restarted = await startRelay(Number(new URL(relayOrigin).port));
     relay = restarted.process;
 
     await waitFor(async () => {
-      const status = await owner.call({ type: "device.list" });
-      return status?.type === "devices" && status.data.remote.online;
+      const status = await owner.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      return Array.isArray(status?.devices) && status.remote.online;
     }, 30_000);
 
     // Not just dialled in: usable, by a device paired before the outage.

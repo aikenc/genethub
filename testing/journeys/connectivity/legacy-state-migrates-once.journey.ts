@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import {
+  configureRelay,
   defineJourney,
   genetEnv,
   locateGenet,
@@ -96,10 +97,10 @@ defineJourney(
       t.assertions.assert(hub.hubUrl === "http://127.0.0.1:1", `Hub URL ${hub.hubUrl}`);
       t.assertions.assert(hub.machineId === "hm_legacy", `Hub machine ${hub.machineId}`);
 
-      const devices = await first.client.call({ type: "device.list" });
-      t.assertions.assert(devices?.type === "devices", `device.list returned ${devices?.type}`);
-      if (devices?.type !== "devices") throw new Error("device.list failed");
-      const remote = devices.data.remote;
+      const devices = await first.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      t.assertions.assert(Array.isArray(devices?.devices), `device.list returned ${typeof devices}`);
+      if (!Array.isArray(devices?.devices)) throw new Error("device.list failed");
+      const remote = devices.remote;
       t.assertions.assert(remote.relayUrl === "http://127.0.0.1:1", `Relay URL ${remote.relayUrl}`);
       t.assertions.assert(Boolean(remote.rendezvousUrl), "legacy rendezvous URL is missing");
       const rendezvous = new URL(remote.rendezvousUrl!);
@@ -125,9 +126,9 @@ defineJourney(
         unpaired?.type === "hubStatus" && unpaired.data.state === "unpaired",
         "Hub did not unpair",
       );
-      const detached = await first.client.call({ type: "device.remoteDetach" });
+      const detached = await configureRelay(first.client, null);
       t.assertions.assert(
-        detached?.type === "remoteAccess" && !detached.data.relayUrl,
+        typeof detached.online === "boolean" && !detached.relayUrl,
         "remote access did not detach",
       );
     } finally {
@@ -143,9 +144,9 @@ defineJourney(
         hub.state === "unpaired",
         "legacy Hub enrollment resurrected after unpair",
       );
-      const devices = await second.client.call({ type: "device.list" });
+      const devices = await second.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
       t.assertions.assert(
-        devices?.type === "devices" && !devices.data.remote.relayUrl,
+        Array.isArray(devices?.devices) && !devices.remote.relayUrl,
         "legacy remote access resurrected after detach",
       );
       const listed = cli(["machine", "list", "--paired"]);

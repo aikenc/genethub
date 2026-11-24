@@ -33,8 +33,8 @@ migration("devices", "Old full credentials survive; restricted and unknown crede
     const start=runGenet(opened.daemon.genet,["daemon","start"],opened.daemon.env);
     t.assertions.assert(start.code===0,"migration prevented startup");
     fresh=await connectProductClient({...daemonEndpoint(opened.daemon)});
-    const list=await fresh.call({type:"device.list"});
-    t.assertions.assert(list?.type==="devices"&&list.data.devices.length===1&&list.data.devices[0]?.id===full.deviceId,"old restricted authority widened or full identity lost");
+    const list=await fresh.readObject<import("@genehub/proto").DeviceInventory>("devices");
+    t.assertions.assert(Array.isArray(list?.devices)&&list.devices.length===1&&list.devices[0]?.id===full.deviceId,"old restricted authority widened or full identity lost");
     const preserved=await t.flows.main.connectDevice(opened.daemon,full.credential,"returning-full");
     try { t.assertions.assert(Array.isArray((await preserved.readObject<Settings>("settings")).providers),"full credential could not configure"); } finally {preserved.close();}
     await Promise.all([limited.credential,future.credential,unknown.credential].map(async credential => {
@@ -49,8 +49,8 @@ migration("devices", "Old full credentials survive; restricted and unknown crede
     fresh.close();opened.daemon.stop();
     t.assertions.assert(runGenet(opened.daemon.genet,["daemon","start"],opened.daemon.env).code===0,"second migration startup failed");
     fresh=await connectProductClient({...daemonEndpoint(opened.daemon)});
-    const again=await fresh.call({type:"device.list"});
-    t.assertions.assert(again?.type==="devices"&&again.data.devices.length===1&&again.data.devices[0]?.id===full.deviceId,"second startup changed migrated authority");
+    const again=await fresh.readObject<import("@genehub/proto").DeviceInventory>("devices");
+    t.assertions.assert(Array.isArray(again?.devices)&&again.devices.length===1&&again.devices[0]?.id===full.deviceId,"second startup changed migrated authority");
     t.assertions.assert(readdirSync(t.env.data).filter(name=>name.startsWith("devices.pre-full-access-")).length===backups.length,"second startup repeated migration or backup");
   } finally {fresh?.close();full.client.close();limited.client.close();future.client.close();unknown.client.close();opened.client.close();opened.daemon.stop();await opened.mock.stop();}
 });
@@ -132,8 +132,8 @@ migration("invitation-write-failure", "A failed credential write publishes no de
     let failed=false;
     try{await t.flows.main.claimDeviceInvite(opened.daemon,invite.data.code,"failed-claim");}catch{failed=true;}
     t.assertions.assert(failed,"claim reported success without a credential file");
-    const unchanged=await opened.client.call({type:"device.list"});
-    t.assertions.assert(unchanged?.type==="devices"&&unchanged.data.devices.length===1&&unchanged.data.devices[0]?.id===prior.deviceId,"failed write published a phantom device or discarded existing identity");
+    const unchanged=await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+    t.assertions.assert(Array.isArray(unchanged?.devices)&&unchanged.devices.length===1&&unchanged.devices[0]?.id===prior.deviceId,"failed write published a phantom device or discarded existing identity");
     rmdirSync(file);blocked=false;renameSync(backup,file);displaced=false;
     const retry=await t.flows.main.claimDeviceInvite(opened.daemon,invite.data.code,"successful-retry");
     const persisted=JSON.parse(readFileSync(file,"utf8"));

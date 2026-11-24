@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { Client, type WebSocketLike } from "@genehub/workbench/client";
 import { WebSocket } from "ws";
 import { openFabricPool } from "../../framework/flows/branches/fabric-pool.ts";
-import { collectShellResult, defineSpecialty, startRelay, startSharedBottleneck, startTcpPayloadServer, measureTcpTransfer } from "../../framework/public.ts";
+import { configureRelay, collectShellResult, defineSpecialty, startRelay, startSharedBottleneck, startTcpPayloadServer, measureTcpTransfer } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.fabric-pool.public-contract", title: "Independent same-daemon Fabric node channels retain device authority and legacy default",
@@ -20,16 +20,16 @@ defineSpecialty({
   const link = await startSharedBottleneck(relay.origin, { bandwidthMbps: 1000, rttMs: 0 });
   const peers: Client[] = [];
   try {
-    const attach = (channelCount?: number) => o.client.call({ type: "device.remoteAttach", payload: { relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken, ...(channelCount === undefined ? {} : { channelCount }) } });
+    const attach = (channelCount?: number) => configureRelay(o.client, { relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken, ...(channelCount === undefined ? {} : { channelCount }) });
     const old = await attach();
-    t.assertions.assert(old?.type === "remoteAccess" && !!old.data.rendezvousUrl, "legacy attachment stopped returning its primary route");
-    if (old?.type !== "remoteAccess") throw new Error("remote attach failed");
-    const primary = new URL(old.data.rendezvousUrl!).searchParams.get("route");
+    t.assertions.assert(typeof old.online === "boolean" && !!old.rendezvousUrl, "legacy attachment stopped returning its primary route");
+    if (typeof old.online !== "boolean") throw new Error("remote attach failed");
+    const primary = new URL(old.rendezvousUrl!).searchParams.get("route");
     await attach(2);
-    await t.tools.waitUntil(async () => { const r = await o.client.call({ type: "device.list" }); return r?.type === "devices" && r.data.remote.channels?.length === 2 && r.data.remote.channels.every(c => c.online); }, 15000);
+    await t.tools.waitUntil(async () => { const r = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.channels?.length === 2 && r.remote.channels.every(c => c.online); }, 15000);
     await attach(4);
     let lanes: Array<{ id: number; url: string; online: boolean }> = [];
-    await t.tools.waitUntil(async () => { const r = await o.client.call({ type: "device.list" }); if (r?.type === "devices") lanes = r.data.remote.channels ?? []; return lanes.length === 4 && lanes.every(c => c.online); }, 15000);
+    await t.tools.waitUntil(async () => { const r = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); if (Array.isArray(r?.devices)) lanes = r.remote.channels ?? []; return lanes.length === 4 && lanes.every(c => c.online); }, 15000);
     t.assertions.assert(new Set(lanes.map(c => c.url)).size === 4 && new URL(lanes[0]!.url).searchParams.get("route") === primary, "pool replaced the legacy slot or duplicated a node route");
     for (const channelCount of [0, 5]) await t.assertions.expectProtocolCode(() => attach(channelCount), "badRequest");
     const paired = await t.flows.main.pairDevice(o.client, o.daemon, "pool-authority"); paired.client.close();
@@ -44,12 +44,12 @@ defineSpecialty({
     }
     t.assertions.assert(new Set(peers.map(p => p.logicalConnectionId)).size === 4 && new Set(peers.map(p => p.identity?.machineId)).size === 1, "channels did not retain distinct endpoints and same source identity");
     const readOnly = await t.flows.main.pairDevice(o.client, o.daemon, "pool-read-only");
-    try { t.assertions.assert((await readOnly.client.call({type:"device.list"}))?.type === "devices", "paired pool peer lost identity"); }
+    try { t.assertions.assert(Array.isArray((await readOnly.client.readObject<import("@genehub/proto").DeviceInventory>("devices")).devices), "paired pool peer lost identity"); }
     finally { readOnly.client.close(); }
     await o.client.call({ type: "device.revoke", payload: { deviceId: paired.deviceId } });
     await t.tools.waitUntil(() => peers.every(p => p.connectionState !== "ready"), 5000);
-    const status = await o.client.call({ type: "device.list" });
-    t.assertions.assert(status?.type === "devices" && status.data.remote.channels?.length === 4, "invalid requests or revocation mutated node configuration");
+    const status = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+    t.assertions.assert(Array.isArray(status?.devices) && status.remote.channels?.length === 4, "invalid requests or revocation mutated node configuration");
     t.note(JSON.stringify({ legacyPrimaryStable: true, channels: 4, independentOwners: 4, machineIdentities: 1, nodeTcpBeforeClients: accepted, nodeTcpAfterClients: link.stats().accepted, invalidSizesRejected: true, pairedDeviceFull: true, revokedAllLanes: true }));
   } finally { peers.forEach(p => p.close()); await link.stop(); relay.stop(); o.client.close(); o.daemon.stop(); await o.mock.stop(); }
 });
@@ -95,8 +95,8 @@ defineSpecialty({
   const p=await openFabricPool(t,2,1);const original=p.link.connections().filter(c=>!c.closed).map(c=>c.id),owner=p.clients[0]!.logicalConnectionId;
   try{
     for(const size of [4,2]){
-      await p.opened.client.call({type:"device.remoteAttach",payload:{relayUrl:p.link.urlFor(p.relay.origin),joinToken:p.relay.joinToken,channelCount:size}});
-      await t.tools.waitUntil(async()=>{const r=await p.opened.client.call({type:"device.list"});return r?.type==="devices"&&r.data.remote.channels?.length===size&&r.data.remote.channels.every(c=>c.online);},15000);
+      await configureRelay(p.opened.client, {relayUrl:p.link.urlFor(p.relay.origin),joinToken:p.relay.joinToken,channelCount:size});
+      await t.tools.waitUntil(async()=>{const r=await p.opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");return Array.isArray(r?.devices)&&r.remote.channels?.length===size&&r.remote.channels.every(c=>c.online);},15000);
       t.assertions.assert(original.every(id=>p.link.connections().some(c=>c.id===id&&!c.closed)),"resize replaced an original node socket");
       t.assertions.assert((await p.clients[0]!.call({type:"workspace.list"}))?.type==="workspaces"&&p.clients[0]!.logicalConnectionId===owner,"resize replaced the control owner");
     }
@@ -123,7 +123,7 @@ defineSpecialty({
     await stream.finish();await stream.responseHead;
     const result=collectShellResult(stream);void result.catch(()=>{});
     p.link.setProfile({bandwidthMbps:2,rttMs:200});writeFileSync(join(p.opened.workspaceRoot,"resize-go"),"go");await new Promise(r=>setTimeout(r,500));
-    await p.opened.client.call({type:"device.remoteAttach",payload:{relayUrl:p.link.urlFor(p.relay.origin),joinToken:p.relay.joinToken,channelCount:1}});
+    await configureRelay(p.opened.client, {relayUrl:p.link.urlFor(p.relay.origin),joinToken:p.relay.joinToken,channelCount:1});
     p.link.setProfile({bandwidthMbps:1000,rttMs:0});
     await t.tools.waitUntil(()=>body.connectionState!=="ready",3000);
     await t.tools.waitUntil(()=>body.connectionState==="ready",15000);

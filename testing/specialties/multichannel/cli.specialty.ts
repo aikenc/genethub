@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { defineSpecialty, startRelay, startFaultLink, runGenetAsync, parseJson } from "../../framework/public.ts";
+import { configureRelay, defineSpecialty, startRelay, startFaultLink, runGenetAsync, parseJson } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.multichannel.native-cli-resume",
@@ -17,10 +17,10 @@ defineSpecialty({
   const o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   const cliEnv = { ...o.daemon.env, GENEHUB_DATA_DIR: cliData, GENEHUB_LOCAL_DATA_DIR: cliData };
   const relay = await startRelay({ openRoot: t.openRoot });
-  const attached = await o.client.call({ type: "device.remoteAttach", payload: { relayUrl: relay.origin, joinToken: relay.joinToken } });
-  if (attached?.type !== "remoteAccess" || !attached.data.rendezvousUrl) { relay.stop(); o.client.close(); o.daemon.stop(); await o.mock.stop(); throw new Error("rendezvous attachment failed"); }
-  await t.tools.waitUntil(async () => { const d = await o.client.call({type:"device.list"}); return d?.type === "devices" && d.data.remote.online; }, 20000);
-  const link = await startFaultLink(attached.data.rendezvousUrl);
+  const attached = await configureRelay(o.client, { relayUrl: relay.origin, joinToken: relay.joinToken });
+  if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) { relay.stop(); o.client.close(); o.daemon.stop(); await o.mock.stop(); throw new Error("rendezvous attachment failed"); }
+  await t.tools.waitUntil(async () => { const d = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20000);
+  const link = await startFaultLink(attached.rendezvousUrl);
   try {
     const started = await runGenetAsync(o.daemon.genet, ["daemon", "start"], cliEnv);
     if (started.code !== 0) throw new Error("CLI coordinator failed to start");

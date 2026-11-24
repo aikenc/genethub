@@ -111,7 +111,7 @@ defineSpecialty({
       );
       const restricted = await t.flows.main.pairDevice(opened.client, opened.daemon, "read-only");
       try {
-        t.assertions.assert((await restricted.client.call({ type: "device.list" }))?.type === "devices", "paired device lost administration");
+        t.assertions.assert(Array.isArray((await restricted.client.readObject<import("@genehub/proto").DeviceInventory>("devices")).devices), "paired device lost administration");
       } finally { restricted.client.close(); }
     });
   } finally {

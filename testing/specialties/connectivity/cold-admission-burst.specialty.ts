@@ -19,9 +19,9 @@ for (const nodes of [1, 2]) defineSpecialty({
   const sockets: WebSocket[] = [];
   try {
     const manager = pool.clients[0]!, owner = manager.logicalConnectionId;
-    const devices = await pool.opened.client.call({ type: "device.list" });
-    if (devices?.type !== "devices" || devices.data.remote.channels?.length !== nodes) throw new Error("admission fixture has no node routes");
-    const routes = devices.data.remote.channels.map(lane => { const u = new URL(lane.url); u.host = new URL(pool.relay.origin).host; return pool.link.urlFor(u.toString()); });
+    const devices = await pool.opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+    if (!Array.isArray(devices?.devices) || devices.remote.channels?.length !== nodes) throw new Error("admission fixture has no node routes");
+    const routes = devices.remote.channels.map(lane => { const u = new URL(lane.url); u.host = new URL(pool.relay.origin).host; return pool.link.urlFor(u.toString()); });
     const before = pool.link.stats().accepted;
     pool.link.setProfile({ bandwidthMbps: 5, rttMs: 200 });
     const began = performance.now(), connectMs: number[] = [], latencies: number[] = [];

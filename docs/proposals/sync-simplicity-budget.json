@@ -80,8 +80,8 @@
       "description": "协议包手写源：对象只定义一次，读取不再有逐族 Request/Reply",
       "main": 6817,
       "adopted": 7222,
-      "ceiling": 7096,
-      "target": 7096
+      "ceiling": 7094,
+      "target": 7094
     },
     "lines.daemon-sync": {
       "description": "daemon 同步入口与动作分派：由注册表驱动",
@@ -101,28 +101,28 @@
       "description": "工作台状态层：通用对象仓库替代逐族缓存、刷新与包装",
       "main": 17662,
       "adopted": 17832,
-      "ceiling": 17274,
+      "ceiling": 17256,
       "target": 16912
     },
     "protocol.requestNames": {
       "description": "Request 枚举的命名操作（含仅本机与受限解码的名字）",
       "main": 132,
       "adopted": 116,
-      "ceiling": 80,
+      "ceiling": 78,
       "target": 70
     },
     "protocol.replyVariants": {
       "description": "Reply 枚举变体。状态读取直接返回已注册对象，不再逐族包回复",
       "main": 63,
       "adopted": 63,
-      "ceiling": 42,
+      "ceiling": 40,
       "target": 24
     },
     "protocol.callNames": {
       "description": "线上可解码的 call 名称（主干时所有命名请求都可经 rpc 调用）",
       "main": 132,
       "adopted": 84,
-      "ceiling": 68,
+      "ceiling": 67,
       "target": 64
     },
     "registry.handwrittenTables": {

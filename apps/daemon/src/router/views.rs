@@ -108,6 +108,17 @@ async fn agent_requests(
     Ok(state.registry.requests())
 }
 
+async fn devices(
+    state: &Shared,
+    _: &Principal,
+    (): (),
+) -> Result<genehub_proto::DeviceInventory, ProtocolError> {
+    Ok(genehub_proto::DeviceInventory {
+        devices: state.devices.list(),
+        remote: super::remote_status(state).await,
+    })
+}
+
 async fn hub_status_view(
     state: &Shared,
     _: &Principal,

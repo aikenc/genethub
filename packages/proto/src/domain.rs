@@ -2312,6 +2312,31 @@ pub struct DeviceCredential {
     pub fingerprint: String,
 }
 
+/// The paired-device roster and this machine's relay state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct DeviceInventory {
+    pub devices: Vec<DeviceInfo>,
+    pub remote: RemoteAccess,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "operation", rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+#[ts(export, export_to = "index.ts")]
+pub enum DeviceRemoteChange {
+    #[serde(rename_all = "camelCase")]
+    Attach {
+        relay_url: String,
+        join_token: Option<String>,
+        /// Independent node uplinks, 1..4. Omission selects one channel.
+        #[ts(optional)]
+        channel_count: Option<u8>,
+    },
+    Detach,
+}
+
 /// Whether this machine is reachable through a rendezvous relay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

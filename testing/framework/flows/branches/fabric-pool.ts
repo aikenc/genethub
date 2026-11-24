@@ -1,3 +1,4 @@
+import { configureRelay } from "../../drivers/client.ts";
 import { Client, type ClientDiagnosticEvent, type WebSocketLike } from "@genehub/workbench/client";
 import { WebSocket } from "ws";
 import { startRelay } from "../../drivers/relay.ts";
@@ -21,10 +22,10 @@ export async function openFabricPool(t: CaseContext, nodeChannels: number, brows
   try {
     if (options.independentBrowserLeg) browserLink = await startSharedBottleneck(relay.origin, { bandwidthMbps: 1000, rttMs: 0 });
     const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "all-hop-pool"); paired.client.close();
-    const reply = await opened.client.call({ type: "device.remoteAttach", payload: { relayUrl: nativePath ? relay.origin : link.urlFor(relay.origin), joinToken: relay.joinToken, channelCount: nodeChannels } });
-    if (reply?.type !== "remoteAccess") throw new Error("node pool attachment did not return metadata");
-    let lanes = reply.data.channels ?? [];
-    await t.tools.waitUntil(async () => { const r = await opened.client.call({ type: "device.list" }); if (r?.type === "devices") lanes = r.data.remote.channels ?? []; return lanes.length === nodeChannels && lanes.every(l => l.online); }, 15000);
+    const reply = await configureRelay(opened.client, { relayUrl: nativePath ? relay.origin : link.urlFor(relay.origin), joinToken: relay.joinToken, channelCount: nodeChannels });
+    if (typeof reply.online !== "boolean") throw new Error("node pool attachment did not return metadata");
+    let lanes = reply.channels ?? [];
+    await t.tools.waitUntil(async () => { const r = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); if (Array.isArray(r?.devices)) lanes = r.remote.channels ?? []; return lanes.length === nodeChannels && lanes.every(l => l.online); }, 15000);
     const browserNodeFlowIds: number[] = [];
     const nodeFlowIds = link.connections().filter(c => !c.closed).map(c => c.id);
     for (let peer = 0; peer < browserChannels; peer++) {

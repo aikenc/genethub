@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { defineSpecialty, connectProductClient, registerControlledAgent, parseJson, runGenetAsync, startRelay } from "../../framework/public.ts";
+import { configureRelay, defineSpecialty, connectProductClient, registerControlledAgent, parseJson, runGenetAsync, startRelay } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.daemon.team-remote-dispatch",
@@ -58,13 +58,13 @@ defineSpecialty({
     if ((await sourceCli(["daemon", "start"])).code !== 0) throw new Error("caller daemon failed to start");
     sourceStarted = true;
     const targetRoot = await team("remote-team", true), sourceRoot = await team("source-team", false);
-    const attached = await o.client.call({ type: "device.remoteAttach", payload: { relayUrl: relay.origin, joinToken: relay.joinToken } });
-    if (attached?.type !== "remoteAccess" || !attached.data.rendezvousUrl) throw new Error("target relay attach failed");
-    await t.tools.waitUntil(async () => { const d = await o.client.call({ type: "device.list" }); return d?.type === "devices" && d.data.remote.online; }, 20000);
+    const attached = await configureRelay(o.client, { relayUrl: relay.origin, joinToken: relay.joinToken });
+    if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("target relay attach failed");
+    await t.tools.waitUntil(async () => { const d = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20000);
     const invite = await o.client.call({ type: "device.invite", payload: null });
     if (invite?.type !== "invite") throw new Error("invite failed");
     const otherRoot = await team("other-team", true);
-    const paired = await cliJson(["machine", "pair", invite.data.code, "--endpoint", attached.data.rendezvousUrl, "--name", "team-caller"]);
+    const paired = await cliJson(["machine", "pair", invite.data.code, "--endpoint", attached.rendezvousUrl, "--name", "team-caller"]);
     const machine = paired.machine.machineId;
     const listed = await cliJson(["workspace", "list"], true);
     const qa = listed.workspaces.find((w: any) => w.folders?.[0]?.root === path.join(targetRoot, "spaces/qa"));
@@ -288,12 +288,12 @@ sys.exit(r.returncode)
     if (!sourceProject || !sourceQa) throw new Error("source task workspaces missing");
     const sourceEndpoint = parseJson((await sourceCli(["daemon", "endpoint"])).stdout) as any;
     sourceClient = await connectProductClient({ url: sourceEndpoint.wsUrl, localServerProof: { proof: sourceEndpoint.serverProof, ...sourceEndpoint.admission } });
-    const sourceAccess = await sourceClient.call({ type: "device.remoteAttach", payload: { relayUrl: relay.origin, joinToken: relay.joinToken } });
-    if (sourceAccess?.type !== "remoteAccess" || !sourceAccess.data.rendezvousUrl) throw new Error("source reverse relay unavailable");
-    await t.tools.waitUntil(async () => { const d = await sourceClient!.call({ type: "device.list" }); return d?.type === "devices" && d.data.remote.online; }, 20000);
+    const sourceAccess = await configureRelay(sourceClient, { relayUrl: relay.origin, joinToken: relay.joinToken });
+    if (typeof sourceAccess.online !== "boolean" || !sourceAccess.rendezvousUrl) throw new Error("source reverse relay unavailable");
+    await t.tools.waitUntil(async () => { const d = await sourceClient!.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20000);
     const sourceInvite = await sourceClient.call({ type: "device.invite", payload: null });
     if (sourceInvite?.type !== "invite") throw new Error("source reverse invitation unavailable");
-    const reverse = await cliJson(["machine", "pair", sourceInvite.data.code, "--endpoint", sourceAccess.data.rendezvousUrl, "--name", "source-definition"], true);
+    const reverse = await cliJson(["machine", "pair", sourceInvite.data.code, "--endpoint", sourceAccess.rendezvousUrl, "--name", "source-definition"], true);
     writeFileSync(path.join(targetRoot, ".genethub/task-source.json"), JSON.stringify({ machineId: reverse.machine.machineId, workspaceId: sourceQa.id, role: "qa", command: [python, path.join(sourceRoot, "tools/team.py")] }));
     const caller = await cliJson(["agent", "run", "--agent", "ctl-cli-command", "--workspace", sourceProject.id, "--creation-id", "remote.owner.front", "--prepare-only", "--no-wait", "prepare front before dispatch"]);
     const callerSid = caller.sessionId;

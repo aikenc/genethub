@@ -2,7 +2,7 @@ import { Client, type WebSocketLike } from "@genehub/workbench/client";
 import { WebSocket } from "ws";
 import { writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { defineSpecialty, startRelay, startShapedTcpProxy } from "../../framework/public.ts";
+import { configureRelay, defineSpecialty, startRelay, startShapedTcpProxy } from "../../framework/public.ts";
 
 // The stimulus is timed and real. Do not require a large queue as a precondition:
 // a correct pacer should prevent that queue, and must still pass this regression.
@@ -25,10 +25,10 @@ for (const manualClose of [false, true]) defineSpecialty({
   let drain: Promise<void> | undefined;
   const diagnostics: Array<{ ms: number; state: unknown; reason: unknown }> = [];
   try {
-    const attached = await opened.client.call({ type: "device.remoteAttach", payload: { relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken } });
-    if (attached?.type !== "remoteAccess" || !attached.data.rendezvousUrl) throw new Error("relay attach failed");
-    const url = new URL(attached.data.rendezvousUrl); url.host = new URL(relay.origin).host;
-    await t.tools.waitUntil(async () => { const r = await opened.client.call({ type: "device.list" }); return r?.type === "devices" && r.data.remote.online; }, 15000);
+    const attached = await configureRelay(opened.client, { relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken });
+    if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("relay attach failed");
+    const url = new URL(attached.rendezvousUrl); url.host = new URL(relay.origin).host;
+    await t.tools.waitUntil(async () => { const r = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online; }, 15000);
     const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "extreme-uplink"); paired.client.close();
     const began = performance.now();
     peer = new Client({ url: url.toString(), credential: paired.credential, rtcEnabled: false,

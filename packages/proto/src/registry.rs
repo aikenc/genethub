@@ -10,7 +10,6 @@ pub enum ViewMode {
     NativeRead,
     NativeWatch,
     Processes,
-    Devices,
 }
 
 pub struct ViewRegistration {
@@ -32,7 +31,6 @@ const VIEWS: &[ViewRegistration] = &[
     view!("workspace-list", Read, "workspace.list"),
     view!("file-tree", FileTree),
     view!("git-status", Git),
-    view!("devices", Devices, "device.list"),
     view!("session-list", Read, "session.list"),
     view!("session.get", History),
     view!("session.drafts", History),
@@ -55,6 +53,7 @@ macro_rules! native_sync_views {
         $register! {
             "agents" => ((), agents, "agents", false, NativeWatch: agent_sync; &[("", &["/id"])]);
             "agent-requests" => ((), agent_requests, "requests", false, NativeWatch: registry.request_sync.view @ true; &[("", &["/agentId", "/id"])]);
+            "devices" => ((), devices, "inventory", false, NativeWatch: devices.projection; &[("devices", &["/id"])]);
             "processes" => (Option<WorkspaceQuery>, processes, "processes", false, Processes: processes.projection; PROCESS_ROWS);
             "access" => ((), access, "access", false);
             "file-access" => ((), file_access, "fileAccess", false);
@@ -110,10 +109,6 @@ impl ViewRegistration {
     pub fn bulk_read(&self) -> bool {
         self.mode == History || self.object.is_some_and(|(_, bulk)| bulk)
     }
-}
-
-pub fn is_session_view(scope: &str) -> bool {
-    view_registration(scope).is_some_and(|view| matches!(view.mode, History))
 }
 
 pub fn view_scope(name: &str) -> Option<&'static str> {
@@ -191,7 +186,6 @@ mod tests {
     #[test]
     fn export_bindings_sync_registry() {
         let mut reads = BTreeMap::new();
-        let mut query_reads = BTreeMap::new();
         let mut history = Vec::new();
         let mut bulk_reads = Vec::new();
         let mut native_keys = BTreeMap::new();
@@ -213,14 +207,11 @@ mod tests {
                     "duplicate read {request}"
                 );
             }
-            if let Some(&request) = view.reads.get(1) {
-                query_reads.insert(view.scope, request);
-            }
         }
         assert!(history.iter().all(|scope| !reads.contains_key(scope)));
         let routes = serde_json::json!({
             "webProtocol": crate::WEB_PROTOCOL_VERSION,
-            "scopes": scopes, "reads": reads, "queryReads": query_reads, "history": history, "bulkReads": bulk_reads, "nativeKeys": native_keys,
+            "scopes": scopes, "reads": reads, "history": history, "bulkReads": bulk_reads, "nativeKeys": native_keys,
             "call": {
                 "subjects": CALL_SUBJECTS,
                 "guards": CALL_GUARDS.iter().copied().chain(NATIVE_ACTIONS.iter().filter_map(|&(name, _, guard)| guard.then_some(name))).collect::<Vec<_>>(),

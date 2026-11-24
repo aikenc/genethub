@@ -479,8 +479,6 @@ pub enum Request {
 
     // -- devices -----------------------------------------------------------
     /// Who is allowed to reach this machine, and whether remote access is on.
-    #[serde(rename = "device.list")]
-    DeviceList,
     /// Mints a one-time invite to show as a link and a QR code.
     ///
     /// The new device names itself when it redeems the invite — it is the one
@@ -500,18 +498,9 @@ pub enum Request {
     /// Forgets a device. Its live connection drops with it.
     #[serde(rename = "device.revoke", rename_all = "camelCase")]
     DeviceRevoke { device_id: String },
-    /// Starts meeting clients at a rendezvous relay.
-    #[serde(rename = "device.remoteAttach", rename_all = "camelCase")]
-    DeviceRemoteAttach {
-        relay_url: String,
-        join_token: Option<String>,
-        /// Independent node uplinks, 1..4. Omission preserves one-channel access.
-        #[ts(optional)]
-        channel_count: Option<u8>,
-    },
-    /// Stops being reachable from outside. Authorized devices stay authorized.
-    #[serde(rename = "device.remoteDetach")]
-    DeviceRemoteDetach,
+    /// Updates this machine's own rendezvous relay.
+    #[serde(rename = "device.remote")]
+    DeviceRemote(DeviceRemoteChange),
 
     // -- workspaces --------------------------------------------------------
     #[serde(rename = "workspace.list")]
@@ -666,14 +655,8 @@ pub enum Reply {
         claim: HubClaim,
     },
     HubTicket(HubTicket),
-    #[serde(rename_all = "camelCase")]
-    Devices {
-        devices: Vec<DeviceInfo>,
-        remote: RemoteAccess,
-    },
     Invite(DeviceInvite),
     Claimed(DeviceCredential),
-    RemoteAccess(RemoteAccess),
     ProviderOperation(crate::ProviderOperationReceipt),
     SpeechCapabilities(SpeechCapabilities),
     SpeechFeedbackReceipt(SpeechFeedbackReceipt),

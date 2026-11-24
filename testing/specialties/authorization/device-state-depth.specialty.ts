@@ -12,12 +12,12 @@ function authStateCase(id: string, title: string, oracle: string, catches: strin
 }
 
 function devices(reply: unknown): Array<{ id: string; name: string; connected: boolean }> {
-  const value = reply as { type?: string; data?: { devices?: Array<{ id: string; name: string; connected: boolean }> } };
-  if (value.type !== "devices" || !Array.isArray(value.data?.devices)) throw new Error(`device.list failed: ${JSON.stringify(reply)}`);
-  return value.data.devices;
+  const value = reply as import("@genehub/proto").DeviceInventory | undefined;
+  if (!Array.isArray(value?.devices)) throw new Error(`device.list failed: ${JSON.stringify(reply)}`);
+  return value.devices;
 }
 
-async function list(opened: Opened) { return devices(await opened.client.call({ type: "device.list" })); }
+async function list(opened: Opened) { return devices(await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices")); }
 async function reject(action: () => Promise<unknown>, message: string) { try { await action(); } catch { return; } throw new Error(message); }
 async function invite(opened: Opened) { const reply = await opened.client.call({ type: "device.invite", payload: null }); if (reply?.type !== "invite") throw new Error("invite failed"); return reply.data.code; }
 
@@ -52,7 +52,7 @@ authStateCase("two-live-connections-one-entry", "Two live sockets for one creden
   ["socket mistaken for device identity", "second login invalidates first", "device state requires a polling read"],
   async (t, opened) => {
     let view: DeviceInfo[] | undefined;
-    const unwatch = opened.client.observeView("devices", "devices", update => { view = update.devices; });
+    const unwatch = opened.client.observeObject<import("@genehub/proto").DeviceInventory>("devices", update => { view = update.devices; });
     try {
       await t.tools.waitUntil(() => view !== undefined, 10000);
       const first = await t.flows.main.pairDevice(opened.client, opened.daemon, "multi-socket");

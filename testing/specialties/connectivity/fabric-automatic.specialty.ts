@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { WebSocket } from "ws";
 import type { HubStatus, RemoteAccess } from "@genehub/proto";
 import { Client, type WebSocketLike, type ProtocolDial } from "@genehub/workbench/client";
-import { allocatePort, defineSpecialty, startHub, startRelay, startSharedBottleneck } from "../../framework/public.ts";
+import { configureRelay, allocatePort, defineSpecialty, startHub, startRelay, startSharedBottleneck } from "../../framework/public.ts";
 
 for (const hosted of [false, true]) defineSpecialty({
   id: `specialty.fabric-pool.automatic-${hosted ? "hosted" : "paired"}`,
@@ -31,8 +31,8 @@ for (const hosted of [false, true]) defineSpecialty({
   let hubStatus: HubStatus | undefined;
   let remote: RemoteAccess | undefined;
   const unwatch = hosted
-    ? o.client.observeView("hub-status", "hubStatus", status => { hubStatus = status; })
-    : o.client.observeView("devices", "devices", view => { remote = view.remote; });
+    ? o.client.observeObject<import("@genehub/proto").HubStatus>("hub-status", status => { hubStatus = status; })
+    : o.client.observeObject<import("@genehub/proto").DeviceInventory>("devices", view => { remote = view.remote; });
   try {
     await t.tools.waitUntil(() => hosted ? hubStatus?.state === "unpaired" : remote?.online === false, 10000);
     const bytes = randomBytes(8 * 1024 * 1024); Buffer.from([137,80,78,71,13,10,26,10]).copy(bytes);
@@ -64,10 +64,10 @@ for (const hosted of [false, true]) defineSpecialty({
       revoke=async()=>{const r=await owner.fetch(`/app/machines/${machineId}/revoke`,{method:"POST"});await r.body?.cancel();t.assertions.assert(r.ok,"machine revocation failed");};
     } else {
       const pair = await t.flows.main.pairDevice(o.client,o.daemon,"automatic"); pair.client.close(); credential = pair.credential;
-      const attached = await o.client.call({type:"device.remoteAttach",payload:{relayUrl:link.urlFor(origin),joinToken:relay.joinToken,channelCount:2}});
-      if (attached?.type !== "remoteAccess" || !attached.data.rendezvousUrl) throw new Error("paired attachment failed");
+      const attached = await configureRelay(o.client, {relayUrl:link.urlFor(origin),joinToken:relay.joinToken,channelCount:2});
+      if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("paired attachment failed");
       await t.tools.waitUntil(() => remote?.channels?.length === 2 && remote.channels.every(lane => lane.online), 15000);
-      dial = {url:attached.data.rendezvousUrl}; redial = async()=>dial;
+      dial = {url:attached.rendezvousUrl}; redial = async()=>dial;
       revoke=async()=>{await o.client.call({type:"device.revoke",payload:{deviceId:credential!.deviceId}});};
     }
     client = new Client({...dial,credential,redial,rtcEnabled:false,onDiagnostic(e){if(e.kind === "connection"){events.push({state:e.detail.state,phase:e.detail.phase,lane:e.detail.lane});if(events.length>32)events.shift();}},socketFactory:u=>new WebSocket(u) as unknown as WebSocketLike});
@@ -109,7 +109,7 @@ for (const hosted of [false, true]) defineSpecialty({
         await o.client.call({ type: "hub.unpair" });
         await t.tools.waitUntil(() => hubStatus?.state === "unpaired", 10000);
       } else {
-        await o.client.call({ type: "device.remoteDetach" });
+        await configureRelay(o.client, null);
         await t.tools.waitUntil(() => remote?.online === false && !remote.channels?.length, 10000);
       }
       t.note(JSON.stringify({phase:"revoked",bothOwnersRejected:true,localOwnerRetained:true,presenceUpdatedBySubscription:true}));

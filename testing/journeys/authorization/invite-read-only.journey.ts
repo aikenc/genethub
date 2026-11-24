@@ -17,11 +17,11 @@ defineJourney(
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     const paired = await t.flows.main.pairDevice(opened.client, opened.daemon);
     try {
-      const before = await opened.client.call({ type: "device.list" });
+      const before = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
       await t.assertions.expectProtocolCode(
         () => opened.client.call({ type: "device.invite", payload: { grants: ["read"] } }), "badRequest");
-      const after = await opened.client.call({ type: "device.list" });
-      t.assertions.assert(before?.type === "devices" && after?.type === "devices" && before.data.devices.length === after.data.devices.length, "rejected narrowed invite changed authorizations");
+      const after = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      t.assertions.assert(Array.isArray(before?.devices) && Array.isArray(after?.devices) && before.devices.length === after.devices.length, "rejected narrowed invite changed authorizations");
       t.assertions.assert(Array.isArray((await paired.client.readObject<Settings>("settings")).providers), "complete paired device lost settings");
       await paired.client.call({ type: "file.edit", payload: { kind: "file", workspaceId: opened.workspaceId, path: opened.rootHandle + "/paired.txt", content: "paired" } });
       t.assertions.fileEquals(opened.workspaceRoot, "paired.txt", "paired");

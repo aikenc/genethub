@@ -108,10 +108,9 @@ export function directoryBatchFromSync(
 
 export const isBulkRead = (scope: string): boolean => routes.bulkReads.includes(scope);
 
-export function requestNameForView(scope: string, hasQuery: boolean): string | undefined {
+export function requestNameForView(scope: string): string | undefined {
   if (routes.history.includes(scope)) return scope;
-  const queryName = hasQuery && (routes.queryReads as Record<string, string>)[scope];
-  return queryName || Object.entries(routes.reads).find(([, value]) => value === scope)?.[0];
+  return Object.entries(routes.reads).find(([, value]) => value === scope)?.[0];
 }
 
 export function syncReadForRequest(request: CallRequest): SyncRead | undefined {
@@ -149,16 +148,4 @@ export function readViewReply(objects: ReadonlyMap<string, unknown>): Reply {
   if (!reply || typeof reply.type !== "string") throw new DataPlaneError("state view result missing");
   const data = layoutData(objects, "data" in reply ? reply.data : undefined);
   return data === undefined ? reply : { ...reply, data } as Reply;
-}
-
-type DataReply = Extract<Reply, { data: unknown }>;
-export type ReplyKind = DataReply["type"];
-export type ReplyData<K extends ReplyKind> = Extract<DataReply, { type: K }>["data"];
-
-export function viewData<K extends ReplyKind>(
-  objects: ReadonlyMap<string, unknown>, type: K,
-): ReplyData<K> {
-  const reply = readViewReply(objects);
-  if (reply.type !== type || !("data" in reply)) throw new DataPlaneError("unexpected view reply");
-  return reply.data as unknown as ReplyData<K>;
 }

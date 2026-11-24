@@ -1571,11 +1571,6 @@ async fn dispatch(
             }
         }).await,
 
-        Request::DeviceList => Box::pin(async move {
-            let (devices, remote) = device_view(state).await;
-            Ok(Reply::Devices { devices, remote })
-        }).await,
-
         Request::DeviceInvite(scope) => Box::pin(async move {
             if scope.is_some() {
                 return rejected(ErrorCode::BadRequest, "restricted invitations are no longer supported; pair for full machine access or use a preview share");
@@ -1595,43 +1590,28 @@ async fn dispatch(
             )
         }).await,
 
-        Request::DeviceRevoke { device_id } => Box::pin(async move {
-            match state.devices.revoke(&device_id) {
-                Ok(_) => Ok(Reply::Devices {
-                    devices: state.devices.list(),
-                    remote: remote_status(state).await,
-                }),
-                Err(error) => failed(error),
-            }
-        }).await,
+        Request::DeviceRevoke { device_id } => {
+            state.devices.revoke(&device_id).map(|_| Reply::Ack).map_err(protocol_failure)
+        },
 
-        Request::DeviceRemoteAttach {
-            relay_url,
-            join_token,
-            channel_count,
-        } => Box::pin(async move {
-            let Some(remote) = state.remote.get() else {
-                return rejected(ErrorCode::Internal, "the daemon is still starting up");
-            };
-            match remote.set_channels(&relay_url, join_token, channel_count.unwrap_or(1)).await {
-                Ok(status) => Ok(Reply::RemoteAccess(status)),
-                Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
+        Request::DeviceRemote(change) => Box::pin(async move {
+            use genehub_proto::DeviceRemoteChange::*;
+            let remote = state.remote.get();
+            match change {
+                Attach { relay_url, join_token, channel_count } => {
+                    let Some(remote) = remote else {
+                        return rejected(ErrorCode::Internal, "the daemon is still starting up");
+                    };
+                    remote.set_channels(&relay_url, join_token, channel_count.unwrap_or(1)).await
+                        .map_err(|error| ProtocolError { code: ErrorCode::BadRequest, message: format!("{error:#}") })?;
+                }
+                Detach => {
+                    if let Some(remote) = remote {
+                        remote.clear().await.map_err(protocol_failure)?;
+                    }
+                }
             }
-        }).await,
-
-        Request::DeviceRemoteDetach => Box::pin(async move {
-            match state.remote.get() {
-                Some(remote) => match remote.clear().await {
-                    Ok(status) => Ok(Reply::RemoteAccess(status)),
-                    Err(error) => failed(error),
-                },
-                None => Ok(Reply::RemoteAccess(genehub_proto::RemoteAccess {
-                    relay_url: None,
-                    rendezvous_url: None,
-                    channels: None,
-                    online: false,
-                })),
-            }
+            Ok(Reply::Ack)
         }).await,
 
         Request::AccessRequest { ids } => Box::pin(async move {
@@ -1845,8 +1825,7 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::DeviceInvite(..) => Some("device.invite"),
         Request::DeviceClaim { .. } => Some("device.claim"),
         Request::DeviceRevoke { .. } => Some("device.revoke"),
-        Request::DeviceRemoteAttach { .. } => Some("device.remoteAttach"),
-        Request::DeviceRemoteDetach => Some("device.remoteDetach"),
+        Request::DeviceRemote(_) => Some("device.remote"),
         Request::WorkspaceOpen { .. } => Some("workspace.open"),
         Request::WorkspaceAddRoot { .. } => Some("workspace.addRoot"),
         Request::WorkspaceCreate { .. } => Some("workspace.create"),
@@ -1878,12 +1857,6 @@ pub(crate) async fn hub_status(state: &Shared) -> genehub_proto::HubStatus {
         Some(link) => link.status().await,
         None => genehub_proto::HubStatus::Unpaired,
     }
-}
-
-pub(crate) async fn device_view(
-    state: &Shared,
-) -> (Vec<genehub_proto::DeviceInfo>, genehub_proto::RemoteAccess) {
-    (state.devices.list(), remote_status(state).await)
 }
 
 async fn remote_status(state: &Shared) -> genehub_proto::RemoteAccess {

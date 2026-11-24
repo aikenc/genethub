@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client, type WebSocketLike } from "@genehub/workbench/client";
 import { WebSocket } from "ws";
-import { defineSpecialty, daemonEndpoint, registerControlledAgent, readControlledAgentJournal,
+import { configureRelay, defineSpecialty, daemonEndpoint, registerControlledAgent, readControlledAgentJournal,
   startShapedTcpProxy, startRelay, connectProductClient } from "../../framework/public.ts";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -88,10 +88,10 @@ defineSpecialty({ ...meta(mode === "loopback" ? "stream-output-shaped-liveness" 
   let endpoint: { url: string; localServerProof?: ReturnType<typeof daemonEndpoint>["localServerProof"]; credential?: { deviceId: string; secret: string } } = daemonEndpoint(opened.daemon);
   if (mode !== "loopback") {
     relay = await startRelay({ openRoot: t.openRoot });
-    const remote = await opened.client.call({ type: "device.remoteAttach", payload: { relayUrl: relay.origin, joinToken: relay.joinToken } });
-    if (remote?.type !== "remoteAccess" || !remote.data.rendezvousUrl) throw new Error("real Fabric attachment failed");
-    const url = remote.data.rendezvousUrl;
-    await t.tools.waitUntil(async () => { const r = await opened.client.call({ type: "device.list" }); return r?.type === "devices" && r.data.remote.online; }, 15000);
+    const remote = await configureRelay(opened.client, { relayUrl: relay.origin, joinToken: relay.joinToken });
+    if (typeof remote.online !== "boolean" || !remote.rendezvousUrl) throw new Error("real Fabric attachment failed");
+    const url = remote.rendezvousUrl;
+    await t.tools.waitUntil(async () => { const r = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online; }, 15000);
     const invite = await opened.client.call({ type: "device.invite", payload: null });
     if (invite?.type !== "invite") throw new Error("pairing invitation failed");
     const separator = invite.data.code.indexOf(".");
@@ -189,12 +189,12 @@ defineSpecialty(meta(queuedKiB === 0 ? "fabric-congestion-heartbeat-eviction" : 
   const diagnostics: Array<{ atMs: number; state?: unknown; closeReason?: unknown }> = [];
   const began = performance.now();
   try {
-    const remote = await opened.client.call({ type: "device.remoteAttach", payload: { relayUrl: nodeLink.urlFor(relay.origin), joinToken: relay.joinToken } });
-    if (remote?.type !== "remoteAccess" || !remote.data.rendezvousUrl) throw new Error("node attachment failed");
-    await t.tools.waitUntil(async () => { const r = await opened.client.call({ type: "device.list" }); return r?.type === "devices" && r.data.remote.online; }, 15000);
+    const remote = await configureRelay(opened.client, { relayUrl: nodeLink.urlFor(relay.origin), joinToken: relay.joinToken });
+    if (typeof remote.online !== "boolean" || !remote.rendezvousUrl) throw new Error("node attachment failed");
+    await t.tools.waitUntil(async () => { const r = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online; }, 15000);
     // Only the daemon uplink is shaped. Keep the browser's independent leg
     // at the actual Relay address, preserving its issued path and ticket.
-    const url = new URL(remote.data.rendezvousUrl);
+    const url = new URL(remote.rendezvousUrl);
     const real = new URL(relay.origin); url.host = real.host;
     const invite = await opened.client.call({ type: "device.invite", payload: null });
     if (invite?.type !== "invite") throw new Error("invite failed");

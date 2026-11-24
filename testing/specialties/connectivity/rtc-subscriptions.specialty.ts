@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
+  configureRelay,
   BlockedError,
   connectProductClient,
   defineSpecialty,
@@ -39,16 +40,13 @@ defineSpecialty(
     let server: { close(): Promise<void> } | undefined;
     try {
       await t.flows.main.configureMockProvider(opened.client, opened.mock);
-      const attached = await opened.client.call({
-        type: "device.remoteAttach",
-        payload: { relayUrl: relay.origin, joinToken: relay.joinToken },
-      });
-      if (attached?.type !== "remoteAccess" || !attached.data.rendezvousUrl)
+      const attached = await configureRelay(opened.client, { relayUrl: relay.origin, joinToken: relay.joinToken });
+      if (typeof attached.online !== "boolean" || !attached.rendezvousUrl)
         throw new Error("Relay attachment did not return a rendezvous URL");
-      const url = attached.data.rendezvousUrl;
+      const url = attached.rendezvousUrl;
       await t.tools.waitUntil(async () => {
-        const devices = await opened.client.call({ type: "device.list" });
-        return devices?.type === "devices" && devices.data.remote.online;
+        const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+        return Array.isArray(devices?.devices) && devices.remote.online;
       }, 20000);
       const invite = await opened.client.call({ type: "device.invite", payload: null });
       if (invite?.type !== "invite") throw new Error("device.invite failed");

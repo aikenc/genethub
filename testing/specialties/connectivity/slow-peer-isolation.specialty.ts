@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  configureRelay,
   connectProductClient, defineSpecialty, startFaultLink, startRelay,
   startShapedTcpProxy,
 } from "../../framework/public.ts";
@@ -39,28 +40,25 @@ defineSpecialty({
   let release: ReturnType<typeof setTimeout> | undefined;
   const extra: Array<Awaited<ReturnType<typeof connectProductClient>>> = [];
   try {
-    const attached = await opened.client.call({
-      type: "device.remoteAttach",
-      payload: { relayUrl: uplink.urlFor(relay.origin), joinToken: relay.joinToken },
-    });
-    if (attached?.type !== "remoteAccess" || !attached.data.rendezvousUrl) throw new Error("relay attach failed");
+    const attached = await configureRelay(opened.client, { relayUrl: uplink.urlFor(relay.origin), joinToken: relay.joinToken });
+    if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("relay attach failed");
     await t.tools.waitUntil(async () => {
-      const result = await opened.client.call({ type: "device.list" });
-      return result?.type === "devices" && result.data.remote.online;
+      const result = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      return Array.isArray(result?.devices) && result.remote.online;
     }, 20000);
     const first = await t.flows.main.pairDevice(opened.client, opened.daemon, "stalled-client");
     first.client.close();
     const second = await t.flows.main.pairDevice(opened.client, opened.daemon, "healthy-client");
     second.client.close();
     a = await connectProductClient({
-      url: stalledLeg.urlFor(attached.data.rendezvousUrl), credential: first.credential,
+      url: stalledLeg.urlFor(attached.rendezvousUrl), credential: first.credential,
     });
-    b = await connectProductClient({ url: attached.data.rendezvousUrl, credential: second.credential });
+    b = await connectProductClient({ url: attached.rendezvousUrl, credential: second.credential });
     // Independent browser connections may share one paired device identity.
     // Seed additional authenticated peers directly; each owns only its live
     // physical carrier, with no retained recovery slot after closure.
     for (let i = 1; i < peers; i++) {
-      extra.push(await connectProductClient({ url: attached.data.rendezvousUrl, credential: second.credential }));
+      extra.push(await connectProductClient({ url: attached.rendezvousUrl, credential: second.credential }));
     }
     const healthy = [b, ...extra];
     const ids = healthy.map(client => client.logicalConnectionId);

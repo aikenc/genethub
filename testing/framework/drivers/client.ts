@@ -1,3 +1,4 @@
+import type { DeviceInventory, DeviceRemoteChange } from "@genehub/proto";
 import { WebSocket } from "ws";
 
 import {
@@ -16,6 +17,17 @@ export function act<Name extends NamedRequest["type"]>(
   client: Client, name: Name, args: Extract<NamedRequest, { type: Name }>["payload"],
 ) {
   return client.call({ type: name, payload: args } as NamedRequest);
+}
+
+type RelaySettings = Omit<Extract<DeviceRemoteChange, { operation: "attach" }>, "operation">;
+
+export async function configureRelay(client: Client, settings: RelaySettings | null) {
+  const change: DeviceRemoteChange = settings
+    ? { operation: "attach", ...settings }
+    : { operation: "detach" };
+  const reply = await act(client, "device.remote", change);
+  if (reply?.type !== "ack") throw new Error("relay operation did not complete");
+  return (await client.readObject<DeviceInventory>("devices")).remote;
 }
 
 export async function connectProductClient(input: ProtocolDial & {

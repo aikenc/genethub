@@ -4,6 +4,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 
 import {
+  configureRelay,
   BlockedError,
   connectProductClient,
   daemonEndpoint,
@@ -789,24 +790,21 @@ defineSpecialty(
     const samples: UtilizationSample[] = [];
     let busyRpcMs: number | null = null;
     try {
-      const attached = await opened.client.call({
-        type: "device.remoteAttach",
-        payload: { relayUrl: daemonLink.urlFor(relay.origin), joinToken: relay.joinToken },
-      });
+      const attached = await configureRelay(opened.client, { relayUrl: daemonLink.urlFor(relay.origin), joinToken: relay.joinToken });
       t.assertions.assert(
-        attached?.type === "remoteAccess" && typeof attached.data.rendezvousUrl === "string",
-        `device.remoteAttach returned ${attached?.type}`,
+        typeof attached.online === "boolean" && typeof attached.rendezvousUrl === "string",
+        `device.remote did not publish online state`,
       );
-      if (attached?.type !== "remoteAccess") {
-        throw new Error(`device.remoteAttach returned ${attached?.type}`);
+      if (typeof attached.online !== "boolean") {
+        throw new Error(`device.remote did not publish online state`);
       }
-      const rendezvous = attached.data.rendezvousUrl;
+      const rendezvous = attached.rendezvousUrl;
       if (typeof rendezvous !== "string") {
-        throw new Error("device.remoteAttach omitted its rendezvous URL");
+        throw new Error("device.remote omitted its rendezvous URL");
       }
       await t.tools.waitUntil(async () => {
-        const devices = await opened.client.call({ type: "device.list" });
-        return devices?.type === "devices" && devices.data.remote.online === true;
+        const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+        return Array.isArray(devices?.devices) && devices.remote.online === true;
       }, 20_000);
 
       const invite = await opened.client.call({ type: "device.invite", payload: null });
@@ -1044,13 +1042,13 @@ defineSpecialty({
   const opened = await t.flows.main.openWorkspace({openRoot: t.openRoot, lease: t.env});
   let client: ProductClient | undefined;
   try {
-    const attached = await opened.client.call({type: "device.remoteAttach", payload: {relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken}});
-    if (attached?.type !== "remoteAccess" || !attached.data.rendezvousUrl) throw new Error("remote attach failed");
+    const attached = await configureRelay(opened.client, {relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken});
+    if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("remote attach failed");
     await t.tools.waitUntil(async () => {
-      const devices = await opened.client.call({type: "device.list"});
-      return devices?.type === "devices" && devices.data.remote.online;
+      const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      return Array.isArray(devices?.devices) && devices.remote.online;
     }, 20000);
-    const url = attached.data.rendezvousUrl;
+    const url = attached.rendezvousUrl;
     const credential = await pairRelayedDevice(opened, url, "cancel-review");
     client = await connectProductClient({url, credential});
     link.resetStats();
@@ -1102,17 +1100,14 @@ defineSpecialty(
     let bulk: ProductSample | null = null;
     let probedUnderLoad = false;
     try {
-      const attached = await opened.client.call({
-        type: "device.remoteAttach",
-        payload: { relayUrl: daemonLink.urlFor(relay.origin), joinToken: relay.joinToken },
-      });
-      if (attached?.type !== "remoteAccess" || typeof attached.data.rendezvousUrl !== "string") {
-        throw new Error(`device.remoteAttach returned ${attached?.type}`);
+      const attached = await configureRelay(opened.client, { relayUrl: daemonLink.urlFor(relay.origin), joinToken: relay.joinToken });
+      if (typeof attached.online !== "boolean" || typeof attached.rendezvousUrl !== "string") {
+        throw new Error(`device.remote did not publish online state`);
       }
-      const routed = clientLink.urlFor(attached.data.rendezvousUrl);
+      const routed = clientLink.urlFor(attached.rendezvousUrl);
       await t.tools.waitUntil(async () => {
-        const devices = await opened.client.call({ type: "device.list" });
-        return devices?.type === "devices" && devices.data.remote.online === true;
+        const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+        return Array.isArray(devices?.devices) && devices.remote.online === true;
       }, 20_000);
       const bulkCredential = await pairRelayedDevice(opened, routed, "neteff-bulk");
       const interactiveCredential = await pairRelayedDevice(opened, routed, "neteff-interactive");
@@ -1217,17 +1212,14 @@ defineSpecialty(
         try {
           let routed = retained?.routed;
           if (!routed) {
-          const attached = await opened.client.call({
-            type: "device.remoteAttach",
-            payload: { relayUrl: daemonLink.urlFor(relay.origin), joinToken: relay.joinToken },
-          });
-          if (attached?.type !== "remoteAccess" || typeof attached.data.rendezvousUrl !== "string") {
-            throw new Error(`device.remoteAttach returned ${attached?.type}`);
+          const attached = await configureRelay(opened.client, { relayUrl: daemonLink.urlFor(relay.origin), joinToken: relay.joinToken });
+          if (typeof attached.online !== "boolean" || typeof attached.rendezvousUrl !== "string") {
+            throw new Error(`device.remote did not publish online state`);
           }
-          routed = clientLink.urlFor(attached.data.rendezvousUrl);
+          routed = clientLink.urlFor(attached.rendezvousUrl);
           await t.tools.waitUntil(async () => {
-            const devices = await opened.client.call({ type: "device.list" });
-            return devices?.type === "devices" && devices.data.remote.online === true;
+            const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+            return Array.isArray(devices?.devices) && devices.remote.online === true;
           }, 20_000);
           if (sameSocket) retained = {daemonLink, clientLink, routed};
           }
@@ -1269,7 +1261,7 @@ defineSpecialty(
           }
         } finally {
           if (!sameSocket) {
-            await opened.client.call({ type: "device.remoteDetach" }).catch(() => undefined);
+            await configureRelay(opened.client, null).catch(() => undefined);
             await clientLink.stop();
             await daemonLink.stop();
           }
@@ -1289,7 +1281,7 @@ defineSpecialty(
       throw error;
     } finally {
       if (retained) {
-        await opened.client.call({ type: "device.remoteDetach" }).catch(() => undefined);
+        await configureRelay(opened.client, null).catch(() => undefined);
         await retained.clientLink.stop(); await retained.daemonLink.stop();
       }
       opened.client.close();

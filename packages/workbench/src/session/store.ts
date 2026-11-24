@@ -10,6 +10,7 @@ import type {
   Attachment,
   BackgroundProcess,
   DeviceInfo,
+  DeviceInventory,
   DeviceInvite,
   ForkTarget,
   HubClaim,
@@ -2456,7 +2457,7 @@ return create<WorkbenchState>((set, get) => ({
 
   watchDevices() {
     const client = get().client;
-    return client?.observeView("devices", "devices", view => {
+    return client?.observeObject<DeviceInventory>("devices", view => {
       if (get().client === client) set(view);
     });
   },
@@ -2498,13 +2499,13 @@ return create<WorkbenchState>((set, get) => ({
 
   async attachRelay(relayUrl, joinToken, channelCount) {
     await require_(get().client).call({
-      type: "device.remoteAttach",
-      payload: { relayUrl, joinToken: joinToken || null, ...(channelCount === undefined ? {} : { channelCount }) },
+      type: "device.remote",
+      payload: {operation: "attach",  relayUrl, joinToken: joinToken || null, ...(channelCount === undefined ? {} : { channelCount }) },
     });
   },
 
   async detachRelay() {
-    await require_(get().client).call({ type: "device.remoteDetach" });
+    await require_(get().client).call({ type: "device.remote", payload: { operation: "detach" } });
   },
 
   async answerPermission(outcome) {

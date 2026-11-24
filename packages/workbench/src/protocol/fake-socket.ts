@@ -314,7 +314,7 @@ export class FakeSocket implements WebSocketLike {
     if (method === "sync") {
       const request = JSON.parse(new TextDecoder().decode(body)) as SyncRead;
       this.sent.push({
-        id, type: request.watch ? method : requestNameForView(request.scope, request.query != null) ?? request.scope,
+        id, type: request.watch ? method : requestNameForView(request.scope) ?? request.scope,
         payload: request.query && typeof request.query === "object" ? request.query as Record<string, unknown> : { ...request },
       });
       this.streams.set(id, stream);

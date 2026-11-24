@@ -94,16 +94,12 @@ impl Remote {
         }
     }
 
-    pub async fn set(&self, relay_url: &str, join_token: Option<String>) -> Result<RemoteAccess> {
-        self.set_channels(relay_url, join_token, 1).await
-    }
-
     pub async fn set_channels(
         &self,
         relay_url: &str,
         join_token: Option<String>,
         channel_count: u8,
-    ) -> Result<RemoteAccess> {
+    ) -> Result<()> {
         if !(1..=4).contains(&channel_count) {
             return Err(anyhow!("remote channel count must be from 1 through 4"));
         }
@@ -133,6 +129,7 @@ impl Remote {
             channel_count,
         };
         let mut attached = self.attached.lock().await;
+        self.persist(Some(config.clone())).await?;
         if let Some(previous) = attached.as_mut().filter(|a| {
             a.config.relay_url == config.relay_url && a.config.join_token == config.join_token
         }) {
@@ -152,31 +149,28 @@ impl Remote {
                 }
             }
             let uplinks = dial(&state, &config, &state.machine);
-            *attached = Some(Attached {
-                config: config.clone(),
-                uplinks,
-            });
+            *attached = Some(Attached { config, uplinks });
         }
         drop(attached);
         state.devices.projection.invalidate();
-
-        self.persist(Some(config)).await?;
-        Ok(self.status().await)
+        Ok(())
     }
 
     /// Stops being reachable from outside. Authorized devices stay authorized:
     /// turning the door off is not the same as changing the locks.
-    pub async fn clear(&self) -> Result<RemoteAccess> {
-        if let Some(previous) = self.attached.lock().await.take() {
+    pub async fn clear(&self) -> Result<()> {
+        let mut attached = self.attached.lock().await;
+        self.persist(None).await?;
+        if let Some(previous) = attached.take() {
             for uplink in previous.uplinks {
                 uplink.stop();
             }
         }
+        drop(attached);
         if let Some(state) = self.state.upgrade() {
             state.devices.projection.invalidate();
         }
-        self.persist(None).await?;
-        Ok(self.status().await)
+        Ok(())
     }
 
     /// Drops the connection without forgetting the setting.
@@ -393,7 +387,7 @@ mod tests {
             "秘密".to_string(),
         ] {
             assert!(remote
-                .set("http://127.0.0.1:8787", Some(token))
+                .set_channels("http://127.0.0.1:8787", Some(token), 1)
                 .await
                 .is_err());
         }
@@ -401,6 +395,32 @@ mod tests {
             .unwrap()
             .rendezvous
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_relay_write_keeps_the_visible_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::new(dir.path());
+        let path = paths.state_file();
+        let saved = path.with_extension("saved");
+        let state = crate::AppState::build(paths).await.unwrap();
+        let mut remote = Remote::new();
+        remote.attach(&state).await;
+        let origin = "http://127.0.0.1:8787";
+
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(remote.set_channels(origin, None, 1).await.is_err());
+        assert!(remote.status().await.relay_url.is_none());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&saved, &path).unwrap();
+
+        remote.set_channels(origin, None, 1).await.unwrap();
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(remote.clear().await.is_err());
+        assert_eq!(remote.status().await.relay_url.as_deref(), Some(origin));
+        remote.stop().await;
     }
 
     #[test]

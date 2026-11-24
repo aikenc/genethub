@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { defineSpecialty, parseJson, runGenetAsync, startFaultLink, startRelay } from "../../framework/public.ts";
+import { configureRelay, defineSpecialty, parseJson, runGenetAsync, startFaultLink, startRelay } from "../../framework/public.ts";
 
 const MIB = 1024 * 1024;
 const scrub = (text: string): string => text.replace(/https?:\/\/\S+|wss?:\/\/\S+/g, "[endpoint]").slice(-1200);
@@ -38,10 +38,10 @@ defineSpecialty({
   const receiverEnv = { ...o.daemon.env, GENEHUB_DATA_DIR: receiverData, GENEHUB_LOCAL_DATA_DIR: receiverData };
   const genet = (args: string[]) => runGenetAsync(o.daemon.genet, args, receiverEnv);
   const relay = await startRelay({ openRoot: t.openRoot });
-  const attached = await o.client.call({ type: "device.remoteAttach", payload: { relayUrl: relay.origin, joinToken: relay.joinToken } });
-  if (attached?.type !== "remoteAccess" || !attached.data.rendezvousUrl) { relay.stop(); o.client.close(); o.daemon.stop(); await o.mock.stop(); throw new Error("rendezvous attachment failed"); }
-  await t.tools.waitUntil(async () => { const d = await o.client.call({ type: "device.list" }); return d?.type === "devices" && d.data.remote.online; }, 20_000);
-  const link = await startFaultLink(attached.data.rendezvousUrl);
+  const attached = await configureRelay(o.client, { relayUrl: relay.origin, joinToken: relay.joinToken });
+  if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) { relay.stop(); o.client.close(); o.daemon.stop(); await o.mock.stop(); throw new Error("rendezvous attachment failed"); }
+  await t.tools.waitUntil(async () => { const d = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20_000);
+  const link = await startFaultLink(attached.rendezvousUrl);
 
   // The source sits outside every registered workspace on purpose.
   const sourceDir = join(t.env.root, "source-outside-workspaces"); mkdirSync(sourceDir, { recursive: true });

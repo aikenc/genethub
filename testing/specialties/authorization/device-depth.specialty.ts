@@ -41,11 +41,11 @@ function authCase(
 }
 
 function devicesOf(reply: unknown): Array<{ id: string; name: string; connected: boolean }> {
-  const typed = reply as { type?: string; data?: { devices?: Array<{ id: string; name: string; connected: boolean }> } };
-  if (typed.type !== "devices" || !Array.isArray(typed.data?.devices)) {
+  const typed = reply as import("@genehub/proto").DeviceInventory | undefined;
+  if (!Array.isArray(typed?.devices)) {
     throw new Error(`device.list failed: ${JSON.stringify(reply)}`);
   }
-  return typed.data.devices;
+  return typed.devices;
 }
 
 async function inviteCode(opened: Opened): Promise<string> {
@@ -81,7 +81,7 @@ authCase(
     const second = await t.flows.main.pairDevice(opened.client, opened.daemon, "shared-name");
     try {
       t.assertions.assert(first.deviceId !== second.deviceId, "duplicate display names reused a device id");
-      const listed = devicesOf(await opened.client.call({ type: "device.list" }));
+      const listed = devicesOf(await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"));
       const a = listed.find((entry) => entry.id === first.deviceId);
       const b = listed.find((entry) => entry.id === second.deviceId);
       t.assertions.assert(a?.name === "shared-name" && b?.name === "shared-name", `missing devices: ${JSON.stringify(listed)}`);
@@ -152,7 +152,7 @@ authCase(
     try {
       const reply = await returning.call({ type: "workspace.list" });
       t.assertions.assert(reply?.type === "workspaces", "stored credential did not survive restart");
-      const listed = devicesOf(await opened.client.call({ type: "device.list" }).catch(() => { throw new Error("fresh credential read succeeded after restart, but original owner failed to recover; state=" + opened.client.connectionState); }));
+      const listed = devicesOf(await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices").catch(() => { throw new Error("fresh credential read succeeded after restart, but original owner failed to recover; state=" + opened.client.connectionState); }));
       t.assertions.assert(listed.some((entry) => entry.id === paired.deviceId), "restart replaced device identity");
     } finally { returning.close(); }
   },
@@ -200,7 +200,7 @@ authCase(
   async (t, opened) => {
     const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "private");
     try {
-      const reply = await opened.client.call({ type: "device.list" });
+      const reply = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
       const serialized = JSON.stringify(reply);
       t.assertions.assert(serialized.includes(paired.deviceId), "listing omitted paired identity");
       t.assertions.assert(!serialized.includes(paired.credential.secret), "device.list leaked credential secret");
@@ -217,12 +217,12 @@ authCase(
   async (t, opened) => {
     const narrow = await t.flows.main.pairDevice(opened.client, opened.daemon, "narrow");
     try {
-      t.assertions.assert((await narrow.client.call({type:"device.list"}))?.type === "devices", "paired device lost administration");
+      t.assertions.assert(Array.isArray((await narrow.client.readObject<import("@genehub/proto").DeviceInventory>("devices")).devices), "paired device lost administration");
       t.assertions.assert((await narrow.client.call({type:"device.invite",payload:null}))?.type === "invite", "paired device lost invitation");
       // Revocation fences the caller socket before an ACK can arrive. Observe
       // the durable effect through the independent owner, not that socket.
       const revoke = narrow.client.call({type:"device.revoke",payload:{deviceId:narrow.deviceId}}).then(() => undefined, () => undefined);
-      await t.tools.waitUntil(async () => !devicesOf(await opened.client.call({type:"device.list"})).some(d=>d.id===narrow.deviceId), 10000);
+      await t.tools.waitUntil(async () => !devicesOf(await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices")).some(d=>d.id===narrow.deviceId), 10000);
       narrow.client.close();
       await revoke;
       await mustReject(() => t.flows.main.connectDevice(opened.daemon, narrow.credential, "revoked-self"), "self-revoked credential reconnected");
@@ -243,7 +243,7 @@ authCase(
     ]);
     const winners = settled.filter((entry) => entry.status === "fulfilled");
     t.assertions.assert(winners.length === 1, `expected one claim winner: ${JSON.stringify(settled)}`);
-    const listed = devicesOf(await opened.client.call({ type: "device.list" }));
+    const listed = devicesOf(await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"));
     const racers = listed.filter((entry) => entry.name === "racer-a" || entry.name === "racer-b");
     t.assertions.assert(racers.length === 1, `claim race created ${racers.length} devices`);
   },

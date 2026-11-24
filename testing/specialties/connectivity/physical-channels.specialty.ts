@@ -2,7 +2,7 @@ import { Client, ClientRequestTimeoutError, type WebSocketLike } from "@genehub/
 import { WebSocket } from "ws";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { defineSpecialty, daemonEndpoint, startRelay, startSharedBottleneck } from "../../framework/public.ts";
+import { configureRelay, defineSpecialty, daemonEndpoint, startRelay, startSharedBottleneck } from "../../framework/public.ts";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 for (const route of ["direct", "fabric"] as const) for (const peers of [1, 2]) {
@@ -29,10 +29,10 @@ for (const route of ["direct", "fabric"] as const) for (const peers of [1, 2]) {
       if (route === "fabric") {
         relay = await startRelay({ openRoot: t.openRoot });
         link = await startSharedBottleneck(relay.origin, { rttMs: 0, bandwidthMbps: 1000 });
-        const reply = await opened.client.call({ type: "device.remoteAttach", payload: { relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken } });
-        if (reply?.type !== "remoteAccess" || !reply.data.rendezvousUrl) throw new Error("real Relay attachment failed");
-        const url = new URL(reply.data.rendezvousUrl); url.host = new URL(relay.origin).host; fabricUrl = url.toString();
-        await t.tools.waitUntil(async () => { const r = await opened.client.call({ type: "device.list" }); return r?.type === "devices" && r.data.remote.online; }, 15000);
+        const reply = await configureRelay(opened.client, { relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken });
+        if (typeof reply.online !== "boolean" || !reply.rendezvousUrl) throw new Error("real Relay attachment failed");
+        const url = new URL(reply.rendezvousUrl); url.host = new URL(relay.origin).host; fabricUrl = url.toString();
+        await t.tools.waitUntil(async () => { const r = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online; }, 15000);
       } else link = await startSharedBottleneck(daemonEndpoint(opened.daemon).url, { rttMs: 0, bandwidthMbps: 1000 });
       for (let n = 0; n < peers; n++) {
         const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, `network-lane-${n}`);

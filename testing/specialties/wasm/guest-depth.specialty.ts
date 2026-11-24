@@ -686,11 +686,11 @@ defineSpecialty(
     await withOpened(t, async (opened) => {
       const hub = await opened.client.readObject<HubStatus>("hub-status");
       t.assertions.assert(hub.state === "unpaired", `hub ${JSON.stringify(hub)}`);
-      const devices = await opened.client.call({ type: "device.list" });
-      t.assertions.assert(devices?.type === "devices", `device.list ${devices?.type}`);
-      if (devices?.type !== "devices") throw new Error("device.list failed");
-      t.assertions.assert(devices.data.remote.online !== true, `fabric claimed online: ${JSON.stringify(devices.data.remote)}`);
-      t.assertions.assert(!devices.data.remote.relayUrl, `unenrolled relayUrl ${devices.data.remote.relayUrl}`);
+      const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      t.assertions.assert(Array.isArray(devices?.devices), `device.list ${typeof devices}`);
+      if (!Array.isArray(devices?.devices)) throw new Error("device.list failed");
+      t.assertions.assert(devices.remote.online !== true, `fabric claimed online: ${JSON.stringify(devices.remote)}`);
+      t.assertions.assert(!devices.remote.relayUrl, `unenrolled relayUrl ${devices.remote.relayUrl}`);
     });
   },
 );

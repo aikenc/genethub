@@ -17,7 +17,7 @@ defineSpecialty({
   const sourceSockets = new Set<WebSocket>();
   const active=new Set<string>();
   const targets:Target[]=fleet.nodes.map((n,i)=>({id:String(i),deviceHandle:n.opened.client.identity!.machineId,label:`Team ${i}`,kind:"remote",online:true}));
-  const endpoints=await Promise.all(fleet.nodes.map(async n=>{const r=await n.opened.client.call({type:"device.list"});if(r?.type!=="devices"||!r.data.remote.channels?.[0])throw new Error("primary node missing");const u=new URL(r.data.remote.channels[0].url);u.host=new URL(fleet.relay.origin).host;return {url:fleet.link.urlFor(u.toString())};}));
+  const endpoints=await Promise.all(fleet.nodes.map(async n=>{const r=await n.opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");if(!Array.isArray(r?.devices)||!r.remote.channels?.[0])throw new Error("primary node missing");const u=new URL(r.remote.channels[0].url);u.host=new URL(fleet.relay.origin).host;return {url:fleet.link.urlFor(u.toString())};}));
   // Derive a fresh paired authority through the public invitation path for
   // the real product consumer, independently of the body's existing viewers.
   const credentials=await Promise.all(fleet.nodes.map(async n=>{const p=await t.flows.main.pairDevice(n.opened.client,n.opened.daemon,"summary-viewer");p.client.close();return p.credential;}));
