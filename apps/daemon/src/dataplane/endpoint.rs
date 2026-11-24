@@ -5,7 +5,7 @@ use std::time::Instant;
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
     ErrorCode, ExchangeRequestHead, ExchangeResponseHead, ProtocolError, ProtocolIdentity,
-    Request, TransportKind, CALL_METHOD, WEB_PROTOCOL_VERSION,
+    TransportKind, CALL_METHOD, WEB_PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -1066,7 +1066,6 @@ async fn handle_protocol_identity(
 
 async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     let body = stream.read_body(MAX_RPC_BODY_BYTES).await?;
-    use genehub_proto::CallOperation;
     let call = match serde_json::from_slice::<genehub_proto::Call>(&body)
         .and_then(genehub_proto::Call::decode)
     {
@@ -1090,7 +1089,7 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
         "call request decoded"
     );
     if let Some(invite_id) = services.access.bootstrap_invite.as_deref() {
-        let CallOperation::Native(genehub_proto::registry::NativeAction::DeviceClaim(args)) = call
+        let genehub_proto::registry::NativeAction::DeviceClaim(args) = call
         else {
             return send_error(
                 stream,
@@ -1154,32 +1153,9 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
         transport = services.carrier_kind.as_str(),
         stream_id = stream.id,
     );
-    let handled = async {
-        let mut request = match call {
-            CallOperation::Legacy(request) => request,
-            CallOperation::Native(action) => {
-                return router::views::execute_action(&services.state, &caller, services.access.transport, action).await
-            }
-        };
-        let Request::PreviewFeedback(feedback) = request.as_mut();
-        if caller.is_full()
-            && services.access.workspace_handle.as_deref() == Some(feedback.workspace_id.as_str())
-        {
-            if let Some(local) = &services.access.workspace_id {
-                feedback.workspace_id = local.clone();
-            }
-        }
-        router::handle_in_workspace(
-            &services.state,
-            &caller,
-            Some(&services.access),
-            *request,
-        )
-        .await
-        .and_then(router::views::reply_body)
-    }
-    .instrument(span)
-    .await;
+    let handled = router::views::execute_action(
+        &services.state, &caller, services.access.transport, call, Some(&services.access),
+    ).instrument(span).await;
     send_reply(stream, handled).await
 }
 

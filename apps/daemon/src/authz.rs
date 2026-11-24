@@ -3,7 +3,6 @@
 //! Complete Agent connections use the daemon OS account's authority. Identity
 //! remains attributable; pairing and preview sharing never inherit execution.
 use crate::{dataplane::endpoint::PeerAccess, state::Shared};
-use genehub_proto::Request;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Principal {
@@ -51,14 +50,6 @@ impl Principal {
             | Self::Pairing
             | Self::RevokedDevice { .. }
             | Self::Unauthenticated => false,
-        }
-    }
-
-    pub fn permits(&self, request: &Request) -> bool {
-        match self {
-            Self::PreviewShare { .. } => matches!(request, Request::PreviewFeedback(_)),
-            Self::Pairing | Self::RevokedDevice { .. } | Self::Unauthenticated => false,
-            _ => self.is_full(),
         }
     }
 

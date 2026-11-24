@@ -4,10 +4,7 @@ import { ConnectionOutcomeUnknownError, type Client } from "../protocol/client";
 import type { RuntimeArtifactSubmission } from "./PreviewRuntimeControls";
 import type { ArtifactUploadProgress } from "./sessionArtifactUpload";
 export async function previewFeedback(client: Client, workspaceId: string, operation: PreviewFeedbackOperation, visitorKey?: string): Promise<PreviewFeedbackResponse> {
-    const reply = await client.call({ type: "preview.feedback", payload: { workspaceId, operation, ...(visitorKey ? { visitorKey } : {}) } });
-    if (reply?.type !== "previewFeedback")
-        throw new Error("设备没有确认预览反馈请求");
-    return reply.data;
+    return client.act("preview.feedback", { workspaceId, operation, visitorKey });
 }
 // This key stays on the trusted shell origin. A share grants access to the
 // work, while this key grants access to the browser's own feedback drafts.

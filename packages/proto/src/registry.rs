@@ -159,6 +159,7 @@ macro_rules! native_sync_actions {
             "session.close" => (SessionClose, SessionQuery, close_session, "", false => ());
             "session.delete" => (SessionDelete, SessionQuery, delete_session, "", false => ());
             "session.drafts.replace" => (SessionDraftsReplace, SessionDraftsArgs, replace_session_drafts, "", false => ());
+            "preview.feedback" => (PreviewFeedback, Box<PreviewFeedbackRequest>, preview_feedback, "", false [preview] => PreviewFeedbackResponse);
             "session.previewAnnotations.edit" => (SessionPreviewAnnotationsEdit, SessionPreviewEditArgs, edit_preview_annotations, "", true => ());
             "session.artifact.begin" => (SessionArtifactBegin, SessionArtifactBegin, begin_artifact, "", false => SessionArtifactUpload);
             "session.artifact.finish" => (SessionArtifactFinish, SessionArtifactKey, finish_artifact, "", false => SessionArtifactBundle);
@@ -197,7 +198,7 @@ macro_rules! result_name {
 }
 
 macro_rules! register_actions {
-    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $(=> $output:ty)?);)+) => {
+    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? $(=> $output:ty)?);)+) => {
         #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
         #[serde(tag = "type", content = "payload")]
         #[ts(export, export_to = "index.ts")]
@@ -220,7 +221,7 @@ macro_rules! register_actions {
 use crate::{
     AccessRequestArgs, AgentActionArgs, AgentRequestAnswerArgs, AgentRestartArgs, AgentSelectionPreferences, AgentSpaceConfigureArgs, AgentTestArgs, ClientDebugRequest, DeviceClaimArgs, DeviceRemoteChange,
     DeviceRevokeArgs, DirectoryMkdirArgs, FileAccessConfigureArgs, FileMutationArgs, ForkArgs, GitCommitArgs, HubConnectionTarget, HubEnrollment,
-    PermissionAnswerArgs, ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
+    PermissionAnswerArgs, PreviewFeedbackRequest, ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
     SessionArtifactBegin, SessionArtifactKey, SessionCreateArgs, SessionDraftsArgs, SessionImportArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuestionArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs, SessionSendArgs,
     SessionSwitchAgentArgs, SpeechPreferences, SpeechRuntimeChange, SpeechSelection, UpdateComponent, WorkspaceAddRootArgs,
     WorkspaceLifecycleArgs, WorkspaceOpenArgs, WorkspaceRenameArgs,
@@ -282,7 +283,7 @@ mod tests {
             };
         }
         macro_rules! actions {
-            ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $(=> $output:ty)?);)+) => {
+            ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? $(=> $output:ty)?);)+) => {
                 vec![$($({
                     types.visit::<$output>();
                     format!("  {:?}: {};", $name, <$output as TS>::name())

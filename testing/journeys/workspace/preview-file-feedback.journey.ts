@@ -30,9 +30,8 @@ defineJourney({
     await act(opened.client, "workspace.rename", {workspaceId, name: "Friendly project"});
     const sourcePath = `${ws.folders[1]!.rootHandle}/notes.md`;
     const call = async (operation: PreviewFeedbackOperation): Promise<PreviewFeedbackResponse> => {
-      const reply = await opened.client.call({ type: "preview.feedback", payload: { workspaceId, operation } });
-      if (reply?.type !== "previewFeedback") throw new Error("missing preview feedback response");
-      return reply.data;
+      const reply = await act(opened.client, "preview.feedback", { workspaceId, operation });
+      return reply;
     };
     const hadFeedbackHome = existsSync(path.join(opened.workspaceRoot, ".genethub/preview-feedback"));
     const source = await call({ kind: "source", path: sourcePath });

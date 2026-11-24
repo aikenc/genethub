@@ -49,6 +49,7 @@
       "session.close",
       "session.delete",
       "session.drafts.replace",
+      "preview.feedback",
       "session.previewAnnotations.edit",
       "session.artifact.begin",
       "session.artifact.finish",
@@ -110,6 +111,7 @@
       "session.close",
       "session.delete",
       "session.drafts.replace",
+      "preview.feedback",
       "session.previewAnnotations.edit",
       "session.artifact.begin",
       "session.artifact.finish",
@@ -247,5 +249,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 59
+  "webProtocol": 60
 }

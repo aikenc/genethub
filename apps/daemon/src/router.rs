@@ -1,4 +1,4 @@
-//! Request dispatch: one `Request` in, one `Reply` or `ProtocolError` out.
+//! Registered actions and product error mapping.
 //!
 //! Kept free of transport concerns so the same routing serves loopback and
 //! forwarded connections without duplication. Legacy LAN is rejected at bind.
@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use genehub_proto::{ErrorCode, ProtocolError, Reply, Request, SessionAgentTarget, TransportKind};
+use genehub_proto::{ErrorCode, ProtocolError, Reply, SessionAgentTarget, TransportKind};
 
 pub(crate) mod views;
 
@@ -91,24 +91,21 @@ pub(crate) fn protocol_failure(error: anyhow::Error) -> ProtocolError {
     ProtocolError { code, message }
 }
 
-pub(crate) async fn handle_in_workspace(
+async fn preview_feedback(
     state: &Shared,
     caller: &crate::authz::Principal,
+    mut request: Box<genehub_proto::PreviewFeedbackRequest>,
     peer: Option<&crate::dataplane::endpoint::PeerAccess>,
-    request: Request,
-) -> ReplyResult {
-    if !caller.permits(&request) {
-        return rejected(
-            ErrorCode::Forbidden,
-            "this connection does not permit this operation",
-        );
+) -> Result<genehub_proto::PreviewFeedbackResponse, ProtocolError> {
+    if let Some(local) = peer.filter(|access| {
+        caller.is_full() && access.workspace_handle.as_deref() == Some(request.workspace_id.as_str())
+    }).and_then(|access| access.workspace_id.as_ref()) {
+        request.workspace_id = local.clone();
     }
-    let Request::PreviewFeedback(request) = request;
-    crate::preview_feedback::handle(state, caller, peer, *request).await
-        .map(Box::new).map(Reply::PreviewFeedback).map_err(|error| ProtocolError {
-            code: ErrorCode::BadRequest,
-            message: format!("{error:#}"),
-        })
+    Box::pin(crate::preview_feedback::handle(state, caller, peer, *request)).await.map_err(|error| ProtocolError {
+        code: ErrorCode::BadRequest,
+        message: format!("{error:#}"),
+    })
 }
 
 pub(crate) fn record_operation<T>(

@@ -1,5 +1,5 @@
 import type { NativeAction } from "@genehub/proto";
-import type { AgentInfo, ProviderInfo, Reply, Request } from "@genehub/proto";
+import type { AgentInfo, ProviderInfo, Reply } from "@genehub/proto";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -62,7 +62,7 @@ const SHIPPED = [
 ];
 
 function stub(providers: ProviderInfo[] = []) {
-  const calls: Array<Request | NativeAction> = [];
+  const calls: Array<NativeAction> = [];
   const settings = { lanEnabled: false, presets: SHIPPED, providers } as import("@genehub/proto").Settings;
   const client = {
     identity: { machineId: "m_test" },
@@ -70,7 +70,7 @@ function stub(providers: ProviderInfo[] = []) {
     onNotice: () => () => {},
     observeView: () => () => {},
     watchScope: (scope: string) => ({ snapshot: () => scope === "settings" ? settings : undefined, subscribe: () => () => {} }),
-    call: async (request: Request): Promise<Reply | undefined> => {
+    call: async (request: NativeAction): Promise<Reply | undefined> => {
       calls.push(request);
       return undefined;
     },

@@ -1,9 +1,9 @@
-import type { Call, NativeAction, Reply, Request } from "@genehub/proto";
+import type { Call, NativeAction, Reply } from "@genehub/proto";
 import routes from "@genehub/proto/sync-registry" with { type: "json" };
 
 export const WEB_PROTOCOL_VERSION = routes.webProtocol;
 export const CALL_METHOD = "call";
-export type CallRequest = Request | NativeAction;
+export type CallRequest = NativeAction;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 

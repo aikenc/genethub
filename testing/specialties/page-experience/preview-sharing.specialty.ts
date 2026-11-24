@@ -93,8 +93,8 @@ defineSpecialty({
     t.assertions.assert(text.includes("Visitor annotation") && text.includes("\n运行证据："), "receipt omitted selected notes or logs");
     await v.getByRole("button", { name: "复制编号和内容", exact: true }).click();
     t.assertions.assert(await v.evaluate(() => navigator.clipboard.readText()) === text, "feedback copy did not put the receipt on clipboard");
-    const stored = await opened.client.call({ type: "preview.feedback", payload: { workspaceId: opened.workspaceId, operation: { kind: "read", id } } });
-    t.assertions.assert(stored?.type === "previewFeedback" && stored.data.kind === "receipt" && stored.data.data.annotations.length === 1 && stored.data.data.bundles.length === 1, "owner could not retrieve visitor evidence");
+    const stored = await act(opened.client, "preview.feedback", { workspaceId: opened.workspaceId, operation: { kind: "read", id } });
+    t.assertions.assert(stored.kind === "receipt" && stored.data.annotations.length === 1 && stored.data.bundles.length === 1, "owner could not retrieve visitor evidence");
     await v.reload();
     await frame.locator("#target").waitFor();
     await v.getByRole("button", { name: "反馈", exact: true }).click();
@@ -129,8 +129,8 @@ defineSpecialty({
     const secondText = await receipt.inputValue();
     const secondId = secondText.match(/pf_[a-f0-9]{32}/)![0];
     t.assertions.assert(secondId !== id && secondText.includes("Second visitor annotation") && !secondText.includes("Visitor annotation") && !secondText.includes("\n运行证据："), `new feedback evidence mismatch: ${JSON.stringify({sameId: secondId === id, notes: secondText.split("\n").filter(line => line.startsWith("批注 ")), hasOldLog: secondText.includes("\n运行证据：")})}`);
-    const second = await opened.client.call({ type: "preview.feedback", payload: { workspaceId: opened.workspaceId, operation: { kind: "read", id: secondId } } });
-    t.assertions.assert(second?.type === "previewFeedback" && second.data.kind === "receipt" && second.data.data.annotations.length === 1 && second.data.data.bundles.length === 0, "new file feedback did not start with independent evidence");
+    const second = await act(opened.client, "preview.feedback", { workspaceId: opened.workspaceId, operation: { kind: "read", id: secondId } });
+    t.assertions.assert(second.kind === "receipt" && second.data.annotations.length === 1 && second.data.bundles.length === 0, "new file feedback did not start with independent evidence");
     const fragment = new URLSearchParams(new URL(shareUrl).hash.slice(1));
     const redeem = () => fetch(fragment.get("genehubPreviewRedeem")!, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: fragment.get("genehubPreviewShare") }) });
     const dial = await (await redeem()).json();
@@ -138,8 +138,8 @@ defineSpecialty({
     shared.connect(); await t.tools.waitUntil(() => shared!.connectionState === "ready", 45_000);
     let foreignDraftRejected = false;
     try {
-      await shared.call({ type: "preview.feedback", payload: { workspaceId: opened.workspaceId,
-        visitorKey: crypto.randomUUID(), operation: { kind: "draft", id: secondId } } });
+      await act(shared, "preview.feedback", { workspaceId: opened.workspaceId,
+        visitorKey: crypto.randomUUID(), operation: { kind: "draft", id: secondId } });
     } catch { foreignDraftRejected = true; }
     t.assertions.assert(foreignDraftRejected, "another browser with the same share received the visitor's feedback draft");
     for (const request of [{ type: "scope.read" as const, payload: { scope: "workspace-list", watch: false, known: null } }, { type: "scope.read" as const, payload: { scope: "session.page", query: { requests: [{ workspaceId: opened.workspaceId, cursor: null, limit: 10 }] }, watch: false, known: null } }]) {

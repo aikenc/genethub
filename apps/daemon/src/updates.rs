@@ -450,7 +450,7 @@ impl Downloader {
         self.state.lock().expect("download state").clone()
     }
 
-    /// Drops the answer without dropping the file. See `Request::UpdateDismiss`.
+    /// Drops the answer without dropping the file. Used by `update.dismiss`.
     pub fn dismiss(&self) {
         let mut current = self.state.lock().expect("download state");
         // A fetch in flight is not something a toast can cancel: the request is
@@ -1043,6 +1043,7 @@ mod tests {
             &crate::authz::Principal::LocalUser,
             genehub_proto::TransportKind::Loopback,
             genehub_proto::registry::NativeAction::UpdateCheck(genehub_proto::UpdateComponent::App),
+            None,
         )).await.expect("an app check answers");
         let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let status: genehub_proto::UpdateStatus = serde_json::from_value(envelope["data"].clone()).unwrap();

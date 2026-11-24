@@ -28,7 +28,8 @@ test("canonical sync routes satisfy the retirement contract", () => {
   assert.deepEqual(checkSyncContract(fixture).findings, []);
   const report = checkSyncContract(readSyncContractSources());
   assert.deepEqual(report.findings, []);
-  assert.ok(report.inventory.namedRequests > 0);
+  assert.equal(report.inventory.namedRequests, 0);
+  assert.ok(report.inventory.callNames.includes("preview.feedback"));
 });
 
 test("old transports and frames cannot return", () => {

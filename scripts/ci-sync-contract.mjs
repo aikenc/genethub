@@ -47,8 +47,9 @@ const retiredFeatures = new Set([
   "preview.feedback.media-time", "preview.share.view-only",
 ]);
 
-function bodyOf(source, declaration) {
+function bodyOf(source, declaration, optional = false) {
   const start = source.indexOf(declaration);
+  if (start < 0 && optional) return "";
   const end = source.indexOf("\n}", start);
   if (start < 0 || end < 0) throw Error(`mechanism inventory cannot find ${declaration}`);
   return source.slice(start, end);
@@ -57,7 +58,7 @@ function bodyOf(source, declaration) {
 export function checkSyncContract(input) {
   const findings = [];
   const requests = new Map();
-  const requestBody = bodyOf(input.requests, "pub enum Request {");
+  const requestBody = bodyOf(input.requests, "pub enum Request {", true);
   for (const [, name, args] of requestBody.matchAll(/#\[serde\(\s*rename\s*=\s*"([^"]+)"([^\]]*)\)\]/g)) {
     requests.set(name, args);
   }

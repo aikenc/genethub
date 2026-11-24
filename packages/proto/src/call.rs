@@ -2,10 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use ts_rs::TS;
 
-use crate::{
-    registry::{native_action, NativeAction},
-    Request,
-};
+use crate::registry::{native_action, NativeAction};
 
 pub const CALL_METHOD: &str = "call";
 
@@ -31,13 +28,6 @@ pub struct Call {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub op_id: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-pub enum CallOperation {
-    Native(NativeAction),
-    Legacy(Box<Request>),
 }
 
 impl Call {
@@ -72,7 +62,7 @@ impl Call {
         Ok(Self::new(name.into(), args, if_token, op_id))
     }
 
-    pub fn decode(self) -> serde_json::Result<CallOperation> {
+    pub fn decode(self) -> serde_json::Result<NativeAction> {
         if self.key != subject(self.args.as_ref()) {
             return Err(invalid("call subject does not match its arguments"));
         }
@@ -83,16 +73,11 @@ impl Call {
             id_field(&self.name),
             self.op_id.map(Value::String),
         )?;
-        let native = native_action(&self.name).is_some();
         let body = match args {
             Some(payload) => json!({"type": self.name, "payload": payload}),
             None => json!({"type": self.name}),
         };
-        if native {
-            serde_json::from_value(body).map(CallOperation::Native)
-        } else {
-            serde_json::from_value(body).map(CallOperation::Legacy)
-        }
+        serde_json::from_value(body)
     }
 }
 
@@ -159,7 +144,7 @@ mod tests {
         assert_eq!(call.key, r#"["workspace","w_1"]"#);
         assert_eq!(call.if_token, Some(json!(7)));
         assert_eq!(call.op_id.as_deref(), Some("save-7"));
-        assert!(matches!(call.decode().unwrap(), CallOperation::Native(_)));
+        assert_eq!(call.decode().unwrap().name(), "agentSpace.configure");
         let duplicate = Call::new(
             "agentSpace.configure".into(),
             Some(args),
@@ -184,11 +169,7 @@ mod tests {
         ] {
             let name = typed["type"].as_str().unwrap();
             let call = Call::from_payload(name, typed.get("payload").cloned()).unwrap();
-            let expected = if native_action(name).is_some() {
-                serde_json::to_value(serde_json::from_value::<NativeAction>(typed).unwrap()).unwrap()
-            } else {
-                serde_json::to_value(serde_json::from_value::<Request>(typed).unwrap()).unwrap()
-            };
+            let expected = serde_json::to_value(serde_json::from_value::<NativeAction>(typed).unwrap()).unwrap();
             assert_eq!(call.key, key);
             let encoded = serde_json::to_vec(&call).unwrap();
             let decoded = serde_json::from_slice::<Call>(&encoded).unwrap().decode().unwrap();

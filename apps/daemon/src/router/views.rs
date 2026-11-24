@@ -109,27 +109,36 @@ macro_rules! action_response {
     ($result:expr, $output:ty) => { $result.and_then(|value: $output| action_body(value)) };
 }
 
-use genehub_proto::{AccessSetupResult, AgentTestResult, ClientDebugValue, DeviceCredential, DeviceInvite, HubClaimResult, HubTicket, ProviderOperationReceipt, SessionArtifactBundle, SessionArtifactUpload, SpeechCapabilities, SpeechFeedbackReceipt, UpdateDownload, UpdateStatus};
+use genehub_proto::{AccessSetupResult, AgentTestResult, ClientDebugValue, DeviceCredential, DeviceInvite, HubClaimResult, HubTicket, PreviewFeedbackResponse, ProviderOperationReceipt, SessionArtifactBundle, SessionArtifactUpload, SpeechCapabilities, SpeechFeedbackReceipt, UpdateDownload, UpdateStatus};
+
+macro_rules! scoped_peer {
+    (preview, $caller:expr) => { matches!($caller, Principal::PreviewShare { .. }) };
+}
+
+macro_rules! peer_arg {
+    (preview, $peer:expr) => { $peer };
+}
 
 macro_rules! action_handlers {
-    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $(=> $output:ty)?);)+) => {
+    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? $(=> $output:ty)?);)+) => {
         pub(crate) async fn execute_action(
             state: &Shared, caller: &Principal, transport: genehub_proto::TransportKind,
             action: genehub_proto::registry::NativeAction,
+            peer: Option<&crate::dataplane::endpoint::PeerAccess>,
         ) -> Result<Vec<u8>, ProtocolError> {
-            if !caller.is_full() {
-                return super::rejected(ErrorCode::Forbidden, "this connection does not permit this operation");
-            }
             let name = action.name();
             let result = match action {
                 $(genehub_proto::registry::NativeAction::$variant(args) => {
+                    if !caller.is_full() $(&& !scoped_peer!($scope, caller))? {
+                        return super::rejected(ErrorCode::Forbidden, "this connection does not permit this operation");
+                    }
                     $(if transport != genehub_proto::TransportKind::$transport {
                         super::rejected(ErrorCode::Forbidden, $denial)
                     } else)?
-                    { action_response!(super::$handler(state, caller, args).await $(, $output)?) }
+                    { action_response!(super::$handler(state, caller, args $(, peer_arg!($scope, peer))?).await $(, $output)?) }
                 },)+
             };
-            if name != "client.debug" { super::record_operation(state, name, &result); }
+            if !matches!(name, "client.debug" | "preview.feedback") { super::record_operation(state, name, &result); }
             result
         }
     };
@@ -671,12 +680,12 @@ mod tests {
             args: None,
         });
         let denied = Box::pin(execute_action(
-            &state, &Principal::LocalUser, TransportKind::Forwarded, change(),
+            &state, &Principal::LocalUser, TransportKind::Forwarded, change(), None,
         )).await.unwrap_err();
         assert_eq!(denied.code, ErrorCode::Forbidden);
         assert_eq!(denied.message, "语音 runtime 只能由这台电脑上的本地用户注册或移除");
         Box::pin(execute_action(
-            &state, &Principal::LocalUser, TransportKind::Loopback, change(),
+            &state, &Principal::LocalUser, TransportKind::Loopback, change(), None,
         )).await.expect("a local caller can unregister the speech adapter");
     }
 }

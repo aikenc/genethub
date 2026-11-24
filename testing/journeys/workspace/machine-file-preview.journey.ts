@@ -83,39 +83,39 @@ defineJourney({
     await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: second.id});
     await denied(external);
 
-    const info = await client.call({type: "preview.feedback", payload: {workspaceId: "", operation: {kind: "source", path: entry}}});
-    if (info?.type !== "previewFeedback" || info.data.kind !== "source") throw new Error("absolute feedback source absent");
-    const draft = await client.call({type: "preview.feedback", payload: {workspaceId: "", operation: {kind: "open", path: entry, version: loaded.metadata.version, draftId: null}}});
-    if (draft?.type !== "previewFeedback" || draft.data.kind !== "draft") throw new Error("machine feedback draft absent");
+    const info = await act(client, "preview.feedback", {workspaceId: "", operation: {kind: "source", path: entry}});
+    if (info.kind !== "source") throw new Error("absolute feedback source absent");
+    const draft = await act(client, "preview.feedback", {workspaceId: "", operation: {kind: "open", path: entry, version: loaded.metadata.version, draftId: null}});
+    if (draft.kind !== "draft") throw new Error("machine feedback draft absent");
     const records = await readdir(path.join(t.env.data, "preview-feedback", "machine-files", "drafts"));
-    t.assertions.assert(records.includes(draft.data.data.id), "draft was not saved in machine-owned storage");
-    const persisted = JSON.parse(await readFile(path.join(t.env.data, "preview-feedback", "machine-files", "drafts", draft.data.data.id, "draft.json"), "utf8"));
+    t.assertions.assert(records.includes(draft.data.id), "draft was not saved in machine-owned storage");
+    const persisted = JSON.parse(await readFile(path.join(t.env.data, "preview-feedback", "machine-files", "drafts", draft.data.id, "draft.json"), "utf8"));
     t.assertions.assert(persisted.data.source.path === entry, "machine feedback lost the absolute identity");
-    const submitted = await client.call({type: "preview.feedback", payload: {workspaceId: "", operation: {kind: "submit", id: draft.data.data.id, description: "Machine feedback proof", annotationIds: [], bundlePaths: []}}});
-    if (submitted?.type !== "previewFeedback" || submitted.data.kind !== "receipt") throw new Error("machine feedback receipt absent");
-    const receiptFile = await read(submitted.data.data.workspacePath);
-    t.assertions.assert(JSON.parse(new TextDecoder().decode(receiptFile.bytes)).id === draft.data.data.id, "ordinary preview cannot open the returned feedback link");
-    await denied(path.join(path.dirname(submitted.data.data.workspacePath), "draft.json"));
+    const submitted = await act(client, "preview.feedback", {workspaceId: "", operation: {kind: "submit", id: draft.data.id, description: "Machine feedback proof", annotationIds: [], bundlePaths: []}});
+    if (submitted.kind !== "receipt") throw new Error("machine feedback receipt absent");
+    const receiptFile = await read(submitted.data.workspacePath);
+    t.assertions.assert(JSON.parse(new TextDecoder().decode(receiptFile.bytes)).id === draft.data.id, "ordinary preview cannot open the returned feedback link");
+    await denied(path.join(path.dirname(submitted.data.workspacePath), "draft.json"));
     await denied(path.join(t.env.data, "config.json"));
-    await symlink(secret, path.join(path.dirname(submitted.data.data.workspacePath), "unpublished.txt"));
-    await denied(path.join(path.dirname(submitted.data.data.workspacePath), "unpublished.txt"));
-    await unlink(path.join(path.dirname(submitted.data.data.workspacePath), "unpublished.txt"));
-    t.assertions.assert(JSON.parse(await readFile(submitted.data.data.workspacePath, "utf8")).id === draft.data.data.id, "receipt points to a retired project path");
-    const feedbackCli = await runGenetAsync(opened.daemon.genet, ["preview", "feedback", "show", draft.data.data.id], opened.daemon.env);
+    await symlink(secret, path.join(path.dirname(submitted.data.workspacePath), "unpublished.txt"));
+    await denied(path.join(path.dirname(submitted.data.workspacePath), "unpublished.txt"));
+    await unlink(path.join(path.dirname(submitted.data.workspacePath), "unpublished.txt"));
+    t.assertions.assert(JSON.parse(await readFile(submitted.data.workspacePath, "utf8")).id === draft.data.id, "receipt points to a retired project path");
+    const feedbackCli = await runGenetAsync(opened.daemon.genet, ["preview", "feedback", "show", draft.data.id], opened.daemon.env);
     t.assertions.assert(feedbackCli.code === 0 && feedbackCli.stdout.includes("Machine feedback proof"), "machine feedback CLI still requires a workspace locator");
     // Golden v1 on-disk Draft shape from the pre-migration product. Keep the
     // source directory intact while repeated public reads import it once.
-    const legacySource = await client.call({type: "preview.feedback", payload: {workspaceId: opened.workspaceId, operation: {kind: "source", path: `${opened.rootHandle}/entry.txt`}}});
-    if (legacySource?.type !== "previewFeedback" || legacySource.data.kind !== "source") throw new Error("legacy source absent");
+    const legacySource = await act(client, "preview.feedback", {workspaceId: opened.workspaceId, operation: {kind: "source", path: `${opened.rootHandle}/entry.txt`}});
+    if (legacySource.kind !== "source") throw new Error("legacy source absent");
     const oldId = `pf_${"1".repeat(32)}`;
     const oldDirectory = path.join(opened.workspaceRoot, ".genethub", "preview-feedback", "drafts", oldId);
     await mkdir(oldDirectory, {recursive: true});
-    const oldRecord = JSON.stringify({data: {id: oldId, source: legacySource.data.data, review: {revision: 0, annotations: []}, bundles: [], receipt: null}, shareId: null, kind: "text", snapshot: "source.txt"});
+    const oldRecord = JSON.stringify({data: {id: oldId, source: legacySource.data, review: {revision: 0, annotations: []}, bundles: [], receipt: null}, shareId: null, kind: "text", snapshot: "source.txt"});
     await writeFile(path.join(oldDirectory, "draft.json"), oldRecord);
     await writeFile(path.join(oldDirectory, "source.txt"), "exact machine bytes");
     for (let index = 0; index < 2; index++) {
-      const restored = await client.call({type: "preview.feedback", payload: {workspaceId: opened.workspaceId, operation: {kind: "draft", id: oldId}}});
-      t.assertions.assert(restored?.type === "previewFeedback" && restored.data.kind === "draft" && restored.data.data.id === oldId && restored.data.data.source.version === loaded.metadata.version, "legacy feedback failed idempotent import");
+      const restored = await act(client, "preview.feedback", {workspaceId: opened.workspaceId, operation: {kind: "draft", id: oldId}});
+      t.assertions.assert(restored.kind === "draft" && restored.data.id === oldId && restored.data.source.version === loaded.metadata.version, "legacy feedback failed idempotent import");
     }
     t.assertions.assert(await readFile(path.join(oldDirectory, "draft.json"), "utf8") === oldRecord, "migration modified the original feedback record");
     const refresh = await runGenetAsync(opened.daemon.genet, ["workspace", "open", definition], opened.daemon.env);
@@ -128,15 +128,14 @@ defineJourney({
     // It must retain directory confinement without inventing a project ACL.
     await act(client, "workspace.open", {root: extra});
     const foreign = await read(external);
-    const foreignDraft = await client.call({type: "preview.feedback", payload: {workspaceId: "", operation: {kind: "open", path: external, version: foreign.metadata.version, draftId: null}}});
-    if (foreignDraft?.type !== "previewFeedback" || foreignDraft.data.kind !== "draft") throw new Error("foreign draft absent");
-    const foreignId = foreignDraft.data.data.id;
+    const foreignDraft = await act(client, "preview.feedback", {workspaceId: "", operation: {kind: "open", path: external, version: foreign.metadata.version, draftId: null}});
+    if (foreignDraft.kind !== "draft") throw new Error("foreign draft absent");
+    const foreignId = foreignDraft.data.id;
     peer = await openWorkspacePeer({openRoot: t.openRoot, lease: t.env, client, workspaceId: opened.workspaceId});
     const scoped = peer.client;
     const call = async (operation: PreviewFeedbackOperation) => {
-      const reply = await scoped.call({type: "preview.feedback", payload: {workspaceId: "", operation}});
-      if (reply?.type !== "previewFeedback") throw new Error("scoped feedback absent");
-      return reply.data;
+      const reply = await act(scoped, "preview.feedback", {workspaceId: "", operation});
+      return reply;
     };
     const refuse = async (action: () => Promise<unknown>) => {
       let rejected = false; try { await action(); } catch { rejected = true; }
@@ -171,13 +170,13 @@ defineJourney({
     const crossShare = await call({kind: "share", path: entry, ttlSeconds: 3600, resources: [external]});
     if (crossShare.kind !== "share") throw new Error("full connection could not select registered resources across projects");
     await call({kind: "revoke", shareId: crossShare.data.shareId});
-    const otherShare = await client.call({type: "preview.feedback", payload: {workspaceId: "", operation: {kind: "share", path: external, ttlSeconds: 3600, resources: []}}});
-    if (otherShare?.type !== "previewFeedback" || otherShare.data.kind !== "share") throw new Error("foreign share absent");
-    const otherShareId = otherShare.data.data.shareId;
+    const otherShare = await act(client, "preview.feedback", {workspaceId: "", operation: {kind: "share", path: external, ttlSeconds: 3600, resources: []}});
+    if (otherShare.kind !== "share") throw new Error("foreign share absent");
+    const otherShareId = otherShare.data.shareId;
     t.assertions.assert((await call({kind: "revoke", shareId: otherShareId})).kind === "ack", "full connection could not revoke another project’s share");
     await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: opened.workspaceId});
     await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: second.id});
-    await denied(submitted.data.data.workspacePath);
+    await denied(submitted.data.workspacePath);
     await refuse(() => fetchPreview(scoped, "", scopeReceipt.data.workspacePath));
     t.note("Real public Client/CLI with local WASI: v2/v3 file identity, manual roots, live source union/revocation, CAS, prefix/symlink confinement, cross-project full connection feedback and bounded explicit share manifests. Anonymous share rejection and revocation are exercised independently by specialty.page-experience.preview-sharing.");
   } finally { await peer?.close(); opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }

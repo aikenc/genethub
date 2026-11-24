@@ -145,14 +145,14 @@ mod tests {
             "metadata": {"schema": "genehub.preview-runtime.v2"}
         })).unwrap();
         assert!(matches!(artifact.decode().unwrap(),
-            CallOperation::Native(registry::NativeAction::SessionArtifactBegin(_))));
+            registry::NativeAction::SessionArtifactBegin(_)));
         for destination in [json!({}), json!({"workspaceId": "w", "tags": ["Max"]})] {
             let call = Call::from_arguments("session.fork", json!({
                 "source": {"kind": "local", "data": {"sessionId": "s", "turnId": "t"}},
                 "destination": destination,
             })).unwrap();
             assert!(matches!(call.decode().unwrap(),
-                CallOperation::Native(registry::NativeAction::SessionFork(_))));
+                registry::NativeAction::SessionFork(_)));
         }
         assert!(serde_json::from_value::<ForkRead>(json!({"sessionId": "s", "turnId": "t"})).is_ok());
         let rename = Call::from_arguments(
@@ -162,13 +162,13 @@ mod tests {
         .unwrap();
         assert!(matches!(
             rename.decode().unwrap(),
-            CallOperation::Native(registry::NativeAction::WorkspaceRename(_))
+            registry::NativeAction::WorkspaceRename(_)
         ));
         let send = Call::from_arguments("session.send", json!({"sessionId": "s", "text": "go"}))
             .unwrap();
         assert!(matches!(
             send.decode().unwrap(),
-            CallOperation::Native(registry::NativeAction::SessionSend(args))
+            registry::NativeAction::SessionSend(args)
                 if args.attachments.is_empty() && args.message_id.is_none()
         ));
         let commit =
@@ -176,7 +176,7 @@ mod tests {
                 .unwrap();
         assert!(matches!(
             commit.decode().unwrap(),
-            CallOperation::Native(registry::NativeAction::GitCommit(args)) if args.paths.is_empty()
+            registry::NativeAction::GitCommit(args) if args.paths.is_empty()
         ));
     }
 
@@ -190,7 +190,7 @@ mod tests {
         ] {
             let call = Call::from_arguments(name, args).unwrap();
             let decoded = call.decode();
-            assert!(matches!(&decoded, Ok(CallOperation::Native(_))), "{name} {decoded:?}");
+            assert!(decoded.is_ok(), "{name} {decoded:?}");
         }
         let bad = json!({"sessionId": "s", "modelId": "gpt", "effortId": "high"});
         assert!(Call::from_arguments("session.configure", bad).unwrap().decode().is_err());
@@ -203,11 +203,11 @@ mod tests {
         })).unwrap();
         assert_eq!(call.if_token, Some(json!(8)));
         let decoded = call.decode().unwrap();
-        assert!(matches!(decoded, CallOperation::Native(
+        assert!(matches!(decoded,
             registry::NativeAction::SessionPreviewAnnotationsEdit(SessionPreviewEditArgs {
                 change: PreviewAnnotationEdit::Remove { expected_revision: Some(8), .. }, ..
             })
-        )));
+        ));
     }
 
     #[test]
@@ -369,12 +369,12 @@ mod tests {
         assert_eq!(unrestricted.key, "machine");
         assert!(matches!(
             unrestricted.decode().unwrap(),
-            CallOperation::Native(registry::NativeAction::DeviceInvite(None))
+            registry::NativeAction::DeviceInvite(None)
         ));
         let payload = json!({"grants": ["read", "session"]});
         let restricted = Call::from_arguments("device.invite", payload.clone()).unwrap();
         assert!(matches!(restricted.decode().unwrap(),
-            CallOperation::Native(registry::NativeAction::DeviceInvite(Some(requested))) if requested == payload));
+            registry::NativeAction::DeviceInvite(Some(requested)) if requested == payload));
     }
 }
 

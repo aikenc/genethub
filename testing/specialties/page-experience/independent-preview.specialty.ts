@@ -526,9 +526,9 @@ async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | 
       await receipt.waitFor();
       const id = (await receipt.inputValue()).match(/pf_[a-f0-9]{32}/)?.[0];
       if (!id) throw new Error("review did not return a feedback receipt");
-      const stored = await opened.client.call({ type: "preview.feedback", payload: { workspaceId: opened.workspaceId, operation: { kind: "read", id } } });
-      if (stored?.type !== "previewFeedback" || stored.data.kind !== "receipt") throw new Error("owner cannot retrieve the review");
-      const { annotations, bundles } = stored.data.data;
+      const stored = await act(opened.client, "preview.feedback", { workspaceId: opened.workspaceId, operation: { kind: "read", id } });
+      if (stored.kind !== "receipt") throw new Error("owner cannot retrieve the review");
+      const { annotations, bundles } = stored.data;
       t.assertions.assert(annotations[0]?.comment === "Independent visitor annotation" && bundles.length === 1, "review did not persist annotations and evidence");
       const log = await readFile(path.join(bundles[0]!.workspacePath, "events.jsonl"), "utf8");
       const dom = await readFile(path.join(bundles[0]!.workspacePath, "dom.jsonl"), "utf8");

@@ -10,7 +10,6 @@ import type {
   LiveOpen,
   PeerWelcome,
   ProtocolError,
-  Request,
   NativeAction,
   SequencedEvent,
   SyncRead,
@@ -265,7 +264,7 @@ interface Subscription extends Recovery {
   recentRounds?: number;
 }
 
-type ClientRequest = Request | NativeAction | { type: "scope.read"; payload: SyncRead } | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } };
+type ClientRequest = NativeAction | { type: "scope.read"; payload: SyncRead } | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } };
 type FiniteTransfer = Omit<ExchangeRequestHead, "version" | "bodyLength"> & { body: Uint8Array; response?: "json" };
 type QueuedRequest = ClientRequest | { type: "action"; envelope: Call } | { type: "transfer"; transfer: FiniteTransfer };
 export type ClientReply = CallReply | { type: "ack" } | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> };
@@ -712,8 +711,8 @@ export class Client {
     this.setState("closed");
   }
 
-  async act<Name extends RegisteredAction>(name: Name, args: ActionArgs<Name>): Promise<RegisteredActionResults[Name]> {
-    const reply = await this.submit({ type: "action", envelope: actionCall(name, args) }, {});
+  async act<Name extends RegisteredAction>(name: Name, args: ActionArgs<Name>, options: CallOptions = {}): Promise<RegisteredActionResults[Name]> {
+    const reply = await this.submit({ type: "action", envelope: actionCall(name, args) }, options);
     if (reply?.type !== "action") throw new DataPlaneError("invalid action result");
     return reply.data as RegisteredActionResults[Name];
   }

@@ -1,5 +1,5 @@
 import { fixtureSessionPage } from "../protocol/fake-socket";
-import type { AgentInfo, NativeAction, Reply, Request, WorkspaceInfo } from "@genehub/proto";
+import type { AgentInfo, NativeAction, Reply, WorkspaceInfo } from "@genehub/proto";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -27,7 +27,7 @@ vi.mock("../protocol/summary-directory", async (original) => {
 
 type PickerReply = Reply | { type: "ack" } | { type: "workspace"; data: WorkspaceInfo } | { type: "hubStatus"; data: import("@genehub/proto").HubStatus } | { type: "workspace-list"; data: WorkspaceInfo[] } | { type: "directory"; data: import("@genehub/proto").DirectoryListing } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "agents"; data: AgentInfo[] } | { type: "session.page"; data: import("@genehub/proto").SessionPageResult[] };
 
-type PickerRequest = Request | NativeAction | { type: "hub-status" | "settings" | "agents" | "session.page" | "workspace-list" } | { type: "directory.list"; payload: { path: string | null } };
+type PickerRequest = NativeAction | { type: "hub-status" | "settings" | "agents" | "session.page" | "workspace-list" } | { type: "directory.list"; payload: { path: string | null } };
 
 function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: never) => PickerReply>>) {
   const calls: PickerRequest[] = [];

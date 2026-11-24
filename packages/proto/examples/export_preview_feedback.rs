@@ -3,7 +3,6 @@ use genehub_proto::*;
 use ts_rs::TS;
 fn main() -> Result<(), ts_rs::ExportError> {
     let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/bindings");
-    Request::export_all_to(directory)?;
     Reply::export_all_to(directory)?;
     AgentCapability::export_all_to(directory)?;
     AssetPreviewError::export_all_to(directory)?;

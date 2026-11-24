@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { fetchPreview } from "../../framework/public.ts";
 import { access, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -21,15 +22,15 @@ defineSpecialty({
     const entry = path.join(opened.workspaceRoot, "entry.txt");
     await writeFile(entry, "machine feedback source");
     const source = await fetchPreview(opened.client, "", entry);
-    const draft = await opened.client.call({ type: "preview.feedback", payload: {
+    const draft = await act(opened.client, "preview.feedback", {
       workspaceId: "", operation: { kind: "open", path: entry, version: source.metadata.version, draftId: null },
-    } });
-    if (draft?.type !== "previewFeedback" || draft.data.kind !== "draft") throw new Error("machine feedback draft absent");
-    const id = draft.data.data.id;
-    const submitted = await opened.client.call({ type: "preview.feedback", payload: {
+    });
+    if (draft.kind !== "draft") throw new Error("machine feedback draft absent");
+    const id = draft.data.id;
+    const submitted = await act(opened.client, "preview.feedback", {
       workspaceId: "", operation: { kind: "submit", id, description: "Agent machine feedback proof", annotationIds: [], bundlePaths: [] },
-    } });
-    t.assertions.assert(submitted?.type === "previewFeedback" && submitted.data.kind === "receipt", "feedback was not submitted");
+    });
+    t.assertions.assert(submitted.kind === "receipt", "feedback was not submitted");
     await t.flows.main.configureMockProvider(opened.client, opened.mock);
     const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     opened.mock.script({ tool: { name: "bash", arguments: { command: [

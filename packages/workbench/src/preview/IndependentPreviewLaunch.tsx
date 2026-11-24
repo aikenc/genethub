@@ -122,24 +122,19 @@ export function IndependentPreviewLaunch({ source, client, host, staticOnly = fa
         return;
       }
       const serviceRunId = descriptor?.runId;
-      const reply = await connection.call({
-        type: "preview.feedback",
-        payload: {
-          workspaceId: serviceWorkspace,
-          operation: {
-            kind: "openStatic", path,
-            ...(serviceRunId ? { serviceRunId } : {}),
-            ...(player ? { playerAllowTurn: true } : {}),
-            ...(review ? { review } : {}),
-          },
+      const reply = await connection.act("preview.feedback", {
+        workspaceId: serviceWorkspace,
+        operation: {
+          kind: "openStatic", path,
+          ...(serviceRunId ? { serviceRunId } : {}),
+          ...(player ? { playerAllowTurn: true } : {}),
+          ...(review ? { review } : {}),
         },
       }, { timeoutMs: 30_000 });
       signal.throwIfAborted();
-      if (reply?.type !== "previewFeedback" || reply.data.kind !== "staticPreview") {
-        throw new Error("设备未签发独立预览凭证");
-      }
+      if (reply?.kind !== "staticPreview") throw new Error("设备未签发独立预览凭证");
       if (active) {
-        const validated = validateStaticPreviewGrant(reply.data.data);
+        const validated = validateStaticPreviewGrant(reply.data);
         if (review) {
           retainClient = true;
           setReviewClient(connection);

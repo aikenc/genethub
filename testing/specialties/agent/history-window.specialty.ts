@@ -47,7 +47,7 @@ for (const count of [13, 1003]) defineSpecialty({
         && renamed.summary.title === "Renamed without new content"
         && preview !== undefined
         && isDeepStrictEqual(renamed.summary.messagePreview, preview), "rename did not update the title while preserving the content cursor and preview fields");
-      await t.flows.main.sendPrompt(opened.client,sessionId,"Request arriving while reading history");
+      await t.flows.main.sendPrompt(opened.client,sessionId,"NativeAction arriving while reading history");
       await t.tools.waitUntil(() => log.filter(e => e.type === "turnCompleted").length === count+1,45000);
       const earlier = await reader.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId, recentRounds:10, beforeItemId:window.historyBefore! });
       t.assertions.assert(Boolean(earlier?.summary?.id), "history page reply missing");
@@ -69,7 +69,7 @@ for (const count of [13, 1003]) defineSpecialty({
         const restored=await cold.client.subscribe(sessionId,{onEvent(){},onResync(){}},{recentRounds:10,expandLastRound:false});
         const coldMs=performance.now()-coldStart;
         const snapshot=restored.snapshot as SessionSnapshot;
-        t.assertions.assert(snapshot.rounds?.length===10 && snapshot.items.some(item=>item.type==="userMessage" && item.text==="Request arriving while reading history"), "cold open lost the latest window");
+        t.assertions.assert(snapshot.rounds?.length===10 && snapshot.items.some(item=>item.type==="userMessage" && item.text==="NativeAction arriving while reading history"), "cold open lost the latest window");
         t.assertions.assert(Boolean(snapshot.summary.messagePreview) && snapshot.items.some(item=>item.id===snapshot.summary.messagePreview?.itemId), "durable message preview was lost on restart");
         t.note(`snapshotBytes=${Buffer.byteLength(JSON.stringify(window))}; warmOpenMs=${Math.round(openMs)}; coldOpenMs=${Math.round(coldMs)}; userRequests=${count}; uniqueRequests=${users.length}`);
       } finally { cold.client.close(); cold.daemon.stop(); await cold.mock.stop(); }

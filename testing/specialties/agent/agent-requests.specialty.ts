@@ -67,7 +67,7 @@ async function act(t: CaseContext, opened: Opened, agent: ScriptAgentHandle, act
   t.assertions.assert(ran.ok, `${actionId}: ${ran.ok ? "" : ran.error}`);
 }
 
-/** Request ids and titles the script says it opened, in order. */
+/** NativeAction ids and titles the script says it opened, in order. */
 const journaled = (agent: ScriptAgentHandle) =>
   readScriptAgentJournal(agent)
     .filter((entry) => entry.event === "request-opened")

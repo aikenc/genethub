@@ -128,7 +128,7 @@ impl std::fmt::Debug for ProviderOperationCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{registry::NativeAction, Call, CallOperation};
+    use crate::{registry::NativeAction, Call};
     use serde_json::json;
 
     #[test]
@@ -141,7 +141,7 @@ mod tests {
         .unwrap();
         assert_eq!(call.op_id.as_deref(), Some("approve-1"));
         assert!(call.args.as_ref().unwrap().get("actionId").is_none());
-        let CallOperation::Native(NativeAction::ProviderOperation(args)) = call.decode().unwrap() else {
+        let NativeAction::ProviderOperation(args) = call.decode().unwrap() else {
             panic!("provider action did not use the registry");
         };
         assert!(!format!("{args:?}").contains("fixture-key"));

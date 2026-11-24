@@ -61,15 +61,6 @@ pub enum ProviderSettingsChange {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "type", content = "payload", rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub enum Request {
-    #[serde(rename = "preview.feedback")]
-    PreviewFeedback(Box<crate::PreviewFeedbackRequest>),
-
-}
-
 macro_rules! action_arguments {
     ($($(#[$doc:meta])* $name:ident { $($fields:tt)* })+) => {
         $(
@@ -350,7 +341,6 @@ pub enum WorkspaceLifecycle {
 #[serde(tag = "type", content = "data", rename_all = "camelCase")]
 #[ts(export, export_to = "index.ts")]
 pub enum Reply {
-    PreviewFeedback(Box<crate::PreviewFeedbackResponse>),
     Session(Box<SessionSummary>),
 }
 

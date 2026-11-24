@@ -446,7 +446,7 @@ async fn call_alias(
         })),
         AliasResult::Accepted => Err(query::unexpected_type("action", tag)),
         AliasResult::PreviewReceipt
-            if tag == "previewFeedback" && reply["data"]["kind"] == "receipt" =>
+            if tag == "action" && reply["data"]["kind"] == "receipt" =>
         {
             Ok(json!({"feedback": reply["data"]["data"].take()}))
         }
