@@ -108,14 +108,14 @@
       "description": "Request 枚举的命名操作（含仅本机与受限解码的名字）",
       "main": 132,
       "adopted": 116,
-      "ceiling": 85,
+      "ceiling": 83,
       "target": 70
     },
     "protocol.replyVariants": {
       "description": "Reply 枚举变体。状态读取直接返回已注册对象，不再逐族包回复",
       "main": 63,
       "adopted": 63,
-      "ceiling": 45,
+      "ceiling": 44,
       "target": 24
     },
     "protocol.callNames": {

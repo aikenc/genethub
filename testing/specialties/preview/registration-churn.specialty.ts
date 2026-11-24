@@ -30,8 +30,8 @@ defineSpecialty({
       try { return Number(readFileSync(observed, "utf8")) >= 1; } catch { return false; }
     }, 5000);
     for (let i=0; i<256; i++) {
-      const result = await opened.client.call({type: "process.workspaceList", payload: {workspaceId: opened.workspaceId}});
-      t.assertions.assert(result?.type === "processes", `query ${i} did not return inventory`);
+      const result = await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId: opened.workspaceId});
+      t.assertions.assert(Array.isArray(result), `query ${i} did not return inventory`);
     }
     t.assertions.assert(Number(readFileSync(observed, "utf8")) > 1, "registration publisher did not run concurrently");
     t.note("256 process inventories completed during real registration-directory churn");

@@ -1,3 +1,4 @@
+import type { BackgroundProcess } from "@genehub/proto";
 import { useEffect } from "react";
 import { useWorkbench } from "../session/store";
 
@@ -12,7 +13,7 @@ export function useProcessObservation(enabled = true): void {
         stop?.();
         stop = undefined;
       } else {
-        stop ??= client.observeView("processes", "processes", rows => {
+        stop ??= client.observeObject<BackgroundProcess[]>("processes", rows => {
           if (useWorkbench.getState().client === client) {
             useWorkbench.setState({ backgroundProcesses: rows });
           }

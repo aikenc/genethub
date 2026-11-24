@@ -2478,9 +2478,9 @@ return create<WorkbenchState>((set, get) => ({
   async refreshBackgroundProcesses() {
     const client = require_(get().client);
     const previous = get().backgroundProcesses;
-    const reply = await client.call({ type: "process.list" });
-    if (reply?.type === "processes" && get().client === client && get().backgroundProcesses === previous) {
-      set({ backgroundProcesses: reply.data });
+    const rows = await client.readObject<BackgroundProcess[]>("processes");
+    if (get().client === client && get().backgroundProcesses === previous) {
+      set({ backgroundProcesses: rows });
     }
   },
 

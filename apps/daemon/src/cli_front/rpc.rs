@@ -298,10 +298,11 @@ impl Rpc {
         let (key, _) = genehub_proto::registry::view_registration(scope)
             .and_then(|view| view.object)
             .ok_or_else(|| RpcError::Transport(format!("unknown object view {scope}")))?;
-        self.read_scope(&once(scope, query))
-            .await?
+        let mut objects = self.read_scope(&once(scope, query)).await?;
+        let value = objects
             .remove(key)
-            .ok_or_else(|| RpcError::Transport(format!("sync object missing in {scope}")))
+            .ok_or_else(|| RpcError::Transport(format!("sync object missing in {scope}")))?;
+        genehub_proto::session_views::restore_rows(value, objects).map_err(decode_error)
     }
 
     pub async fn read_data<T: serde::de::DeserializeOwned>(

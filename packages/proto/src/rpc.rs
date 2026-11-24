@@ -584,15 +584,6 @@ pub enum Request {
     },
 
     // -- background processes ----------------------------------------------
-    /// What every session's agent has left running.
-    ///
-    /// Not scoped to one session: the count belongs on screen wherever the
-    /// person is, and a process forgotten by the conversation they have since
-    /// navigated away from is the one most worth showing.
-    #[serde(rename = "process.list")]
-    ProcessList,
-    #[serde(rename = "process.workspaceList", rename_all = "camelCase")]
-    ProcessWorkspaceList { workspace_id: String },
     /// Authenticated application shutdown; never signals a caller-supplied PID.
     #[serde(rename = "process.serviceStop", rename_all = "camelCase")]
     ProcessServiceStop {
@@ -731,7 +722,6 @@ pub enum Reply {
     GitCommit {
         commit: String,
     },
-    Processes(Vec<BackgroundProcess>),
     /// Nothing to return, but the call succeeded.
     Ack,
 }

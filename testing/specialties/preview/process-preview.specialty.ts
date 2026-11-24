@@ -43,8 +43,8 @@ with av.open(sys.argv[1],'w') as out:
     app.stdout?.on('data', retainOutput); app.stderr?.on('data', retainOutput);
     await t.tools.waitUntil(async()=>{
       if(app!.exitCode!==null)throw new Error('Python media application exited');
-      const r=await opened.client.call({type:'process.workspaceList',payload:{workspaceId:opened.workspaceId}});
-      return r?.type==='processes'&&r.data.some(p=>p.service?.reachable);
+      const r=await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:opened.workspaceId});
+      return Array.isArray(r)&&r.some(p=>p.service?.reachable);
     },15000);
     const listed = await opened.client.call({ type: 'workspace.list' });
     const target = listed?.type === 'workspaces' ? listed.data.find(w => w.id === opened.workspaceId) : undefined;
@@ -52,8 +52,8 @@ with av.open(sys.argv[1],'w') as out:
     consumer=await openPreviewBrowser({openRoot:t.openRoot,lease:t.env,page,endpoint:daemonEndpoint(opened.daemon),refreshEndpoint:()=>daemonEndpoint(opened.daemon),workspaceId:opened.workspaceId,workspaceLabel:target.name,entryPath:`${opened.rootHandle}/index.html`,surface:'processes'});
     await page.getByRole('button').filter({hasText:'内容过程预览（Python 示例）'}).click({timeout:30000}).catch(async () => {
       const controls = await page.getByRole("button").allTextContents();
-      const rows = await opened.client.call({ type: "process.workspaceList", payload: { workspaceId: opened.workspaceId } });
-      const services = rows?.type === "processes" ? rows.data.filter(p => p.service).map(p => ({ name: p.service!.name, reachable: p.service!.reachable })) : [];
+      const rows = await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: opened.workspaceId });
+      const services = Array.isArray(rows) ? rows.filter(p => p.service).map(p => ({ name: p.service!.name, reachable: p.service!.reachable })) : [];
       throw new Error("registered service missing from process UI: " + JSON.stringify({ services, controls: controls.slice(0, 30), errors: consumer?.errors, body: (await page.locator("body").innerText()).slice(-1800) }));
     });
     await page.getByRole('button',{name:'打开预览',exact:true}).click();

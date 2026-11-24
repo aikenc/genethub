@@ -43,7 +43,7 @@ import {
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncPart, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES } from "./sync";
 import type { DirectoryBatch } from "./sync-views";
-import { directoryBatchFromSync, isBulkRead, readViewReply, syncReadForRequest, viewData, type ReplyData, type ReplyKind } from "./sync-views";
+import { directoryBatchFromSync, isBulkRead, layoutData, readViewReply, syncReadForRequest, viewData, type ReplyData, type ReplyKind } from "./sync-views";
 import {
   CALL_METHOD,
   WEB_PROTOCOL_VERSION,
@@ -517,7 +517,7 @@ export class Client {
   private scopeObject<T>(scope: keyof typeof registry.nativeKeys, objects: ReadonlyMap<string, unknown>): T {
     const value = objects.get(registry.nativeKeys[scope]);
     if (value === undefined) throw new DataPlaneError("sync object missing");
-    return value as T;
+    return layoutData(objects, value) as T;
   }
 
   /** Share one source stream per scope and query. The last consumer releases it. */

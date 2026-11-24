@@ -23,7 +23,7 @@
 /// WebProtocol version spoken by Web/CLI clients. It deliberately does not
 /// inherit the binary carrier version: either side may evolve without turning
 /// a protocol adapter into a data-plane upgrade.
-pub const WEB_PROTOCOL_VERSION: u32 = 21;
+pub const WEB_PROTOCOL_VERSION: u32 = 22;
 
 /// Generation of the binary carrier that frames the typed protocol above.
 ///
@@ -46,7 +46,7 @@ mod tests {
         // implementation detail. Failing here is the prompt to also ship the
         // refusal path and say which peers are being cut off.
         //
-        assert_eq!(WEB_PROTOCOL_VERSION, 21);
+        assert_eq!(WEB_PROTOCOL_VERSION, 22);
         assert_eq!(DATA_PLANE_VERSION, 4);
     }
 

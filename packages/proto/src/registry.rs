@@ -36,12 +36,6 @@ const VIEWS: &[ViewRegistration] = &[
     view!("file-tree", FileTree),
     view!("git-status", Git),
     view!("devices", Devices, "device.list"),
-    view!(
-        "processes",
-        Processes,
-        "process.list",
-        "process.workspaceList"
-    ),
     view!("session-list", Read, "session.list"),
     view!("session.get", History),
     view!("session.drafts", History),
@@ -62,11 +56,12 @@ const VIEWS: &[ViewRegistration] = &[
 macro_rules! native_sync_views {
     ($register:ident) => {
         $register! {
+            "processes" => (Option<WorkspaceQuery>, processes, "processes", false, Processes: processes.projection; PROCESS_ROWS);
             "access" => ((), access, "access", false);
             "file-access" => ((), file_access, "fileAccess", false);
-            "hub-status" => ((), hub_status_view, "status", false, hub_sync);
-            "settings" => ((), settings, "settings", false, settings_sync);
-            "update" => ((), update, "download", false, updates.projection);
+            "hub-status" => ((), hub_status_view, "status", false, NativeWatch: hub_sync);
+            "settings" => ((), settings, "settings", false, NativeWatch: settings_sync);
+            "update" => ((), update, "download", false, NativeWatch: updates.projection);
             "hub-machines" => ((), hub_machines, "machines", false);
             "providers" => ((), providers, "providers", false);
             "session.creationReceipt" => (SessionCreateArgs, session_creation_receipt, "receipt", false);
@@ -91,15 +86,15 @@ macro_rules! native_mode {
     () => {
         NativeRead
     };
-    ($($source:ident).+) => {
-        NativeWatch
+    ($mode:ident) => {
+        $mode
     };
 }
 
 macro_rules! registrations {
-    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal $(, $($source:ident).+)?);)+) => {
+    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $(; $rows:expr)?);)+) => {
         const NATIVE_READS: &[ViewRegistration] = &[$(ViewRegistration {
-            scope: $scope, mode: native_mode!($($($source).+)?), reads: &[], object: Some(($key, $bulk)),
+            scope: $scope, mode: native_mode!($($mode)?), reads: &[], object: Some(($key, $bulk)),
         },)+];
     };
 }

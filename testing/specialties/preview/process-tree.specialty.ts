@@ -17,10 +17,10 @@ defineSpecialty({
     t.assertions.assert(created!==undefined,'external agent did not create tree');
     if(!created)throw new Error('no tree');
     const root=Number(created.rootPid),leaf=Number(created.leafPid),sibling=Number(created.siblingPid);
-    const snapshot=await opened.client.call({type:'process.workspaceList',payload:{workspaceId:opened.workspaceId}});
-    t.assertions.assert(snapshot?.type==='processes','no process inventory');
-    if(snapshot?.type!=='processes')throw new Error('wrong snapshot');
-    t.assertions.assert(snapshot.data.some(p=>p.pid===leaf&&p.parentPid===root&&p.workspaceId===opened.workspaceId),'missing child ancestry');
+    const snapshot=await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:opened.workspaceId});
+    t.assertions.assert(Array.isArray(snapshot),'no process inventory');
+    if(!Array.isArray(snapshot))throw new Error('wrong snapshot');
+    t.assertions.assert(snapshot.some(p=>p.pid===leaf&&p.parentPid===root&&p.workspaceId===opened.workspaceId),'missing child ancestry');
     const stopped = await runGenetAsync(opened.daemon.genet, ["process", "kill", String(root)], opened.daemon.env);
     t.assertions.assert(stopped.code === 0 && parseJson(stopped.stdout).type === "process.kill",
       `CLI failed to resolve and stop the process tree: ${stopped.stderr}`);

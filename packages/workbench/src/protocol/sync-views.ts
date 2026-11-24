@@ -122,7 +122,7 @@ export function syncReadForRequest(request: CallRequest): SyncRead | undefined {
   }
 }
 
-function layoutData(objects: ReadonlyMap<string, unknown>, metadata: unknown): unknown {
+export function layoutData(objects: ReadonlyMap<string, unknown>, metadata: unknown): unknown {
   const layout = objects.get("layout") as Record<string, string[]> | undefined;
   if (!layout) return metadata;
   if (typeof metadata !== "object") throw new DataPlaneError("invalid state view metadata");

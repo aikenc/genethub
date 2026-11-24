@@ -13,13 +13,13 @@ defineSpecialty({
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   resources: { environments: 1, cpu: 4, memoryMb: 4096, io: 2, browser: 0 },
   surfaces: ["daemon", "agent", "filesystem", "workbench-client"],
-  productInterfaces: ["workspace.open", "session.create", "session.send", "session.list", "process.list", "process.workspaceList", "process.stop", "Client.observeView"],
+  productInterfaces: ["workspace.open", "session.create", "session.send", "session.list", "processes", "process.stop", "Client.observeObject"],
 }, async t => {
   const o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   const projects = [{ id: o.workspaceId, root: t.env.workspace }];
   const owners: Array<{ id: string; workspace: string; pid: number; events: Array<{ type?: string; raw: unknown }> }> = [];
   let watched: BackgroundProcess[] | undefined;
-  const unwatch = o.client.observeView("processes", "processes", rows => { watched = rows; });
+  const unwatch = o.client.observeObject<import("@genehub/proto").BackgroundProcess[]>("processes", rows => { watched = rows; });
   try {
     await t.tools.waitUntil(() => watched !== undefined, 10000);
     t.assertions.assert(watched!.length === 0, "initial process snapshot was not empty");
@@ -52,12 +52,12 @@ defineSpecialty({
     mkdirSync(join(t.env.data, "service-previews"), { recursive: true });
     for (let round = 0; round < 6; round++) {
       const start = performance.now();
-      const global = Array.from({ length: 20 }, () => o.client.call({ type: "process.list" }));
-      const scoped = owners.map(owner => o.client.call({ type: "process.workspaceList", payload: { workspaceId: owner.workspace } }));
+      const global = Array.from({ length: 20 }, () => o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes"));
+      const scoped = owners.map(owner => o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: owner.workspace }));
       const catalogs = Array.from({ length: 10 }, () => o.client.call({ type: "session.list", payload: { workspaceId: null, includeArchived: true, lean: true } }));
       const [inventories, subsets, lists] = await Promise.all([Promise.all(global), Promise.all(scoped), Promise.all(catalogs)]);
-      t.assertions.assert(inventories.every(reply => reply?.type === "processes" && owners.every(owner => reply.data.some(p => p.pid === owner.pid && p.sessionId === owner.id && p.workspaceId === owner.workspace))), "global inventory lost a real native descendant or its execution owner");
-      t.assertions.assert(subsets.every((reply, i) => reply?.type === "processes" && reply.data.some(p => p.pid === owners[i]!.pid && p.sessionId === owners[i]!.id) && reply.data.every(p => p.workspaceId === owners[i]!.workspace)), "scoped inventory was empty or included another project");
+      t.assertions.assert(inventories.every(reply => Array.isArray(reply) && owners.every(owner => reply.some(p => p.pid === owner.pid && p.sessionId === owner.id && p.workspaceId === owner.workspace))), "global inventory lost a real native descendant or its execution owner");
+      t.assertions.assert(subsets.every((reply, i) => Array.isArray(reply) && reply.some(p => p.pid === owners[i]!.pid && p.sessionId === owners[i]!.id) && reply.every(p => p.workspaceId === owners[i]!.workspace)), "scoped inventory was empty or included another project");
       t.assertions.assert(lists.every(reply => reply?.type === "sessions" && owners.every(owner => reply.data.some(s => s.id === owner.id && s.workspaceId === owner.workspace))), "inventory observers starved or corrupted conversation reads");
       samples.push(Math.round(performance.now() - start));
       t.assertions.assert(samples.at(-1)! < 5000, "concurrent process/catalog batch exceeded five seconds: " + samples.at(-1));
@@ -70,8 +70,8 @@ defineSpecialty({
     t.note(JSON.stringify({ nativeExitMs: Math.round(performance.now() - exitAt) }));
     for (const owner of owners) await o.client.call({ type: "process.stop", payload: { sessionId: owner.id } });
     await t.tools.waitUntil(() => !watched!.some(row => owners.some(owner => isOwner(row, owner))), 15000);
-    const after = await o.client.call({ type: "process.list" });
-    t.assertions.assert(after?.type === "processes" && !after.data.some(p => owners.some(owner => owner.pid === p.pid)), "completed cleanup reused an old in-flight inventory");
+    const after = await o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes");
+    t.assertions.assert(Array.isArray(after) && !after.some(p => owners.some(owner => owner.pid === p.pid)), "completed cleanup reused an old in-flight inventory");
     o.mock.script({ text: "Continued after cleanup." });
     await t.flows.main.sendPrompt(o.client, owners[0]!.id, "Record one more observation after the background waiter ended.");
     await t.tools.waitUntil(() => owners[0]!.events.filter(e => e.type === "turnCompleted").length === 2, 15000);

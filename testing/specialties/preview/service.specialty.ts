@@ -115,11 +115,11 @@ defineSpecialty(
       if (!service) throw new Error("scoped absolute service discovery failed");
       const active = service;
       phase = "inventory";
-      const inventory = await opened.client.call({type:"process.workspaceList",payload:{workspaceId:opened.workspaceId}});
-      t.assertions.assert(inventory?.type === "processes", "missing workspace process tree");
-      if(inventory?.type === "processes") {
-        t.assertions.assert(inventory.data.some(p=>p.pid===runner.pid&&p.service?.runId===active.descriptor.runId), "runner missing service metadata");
-        t.assertions.assert(inventory.data.some(p=>p.parentPid===runner.pid), "backend missing from runner process tree");
+      const inventory = await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:opened.workspaceId});
+      t.assertions.assert(Array.isArray(inventory), "missing workspace process tree");
+      if(Array.isArray(inventory)) {
+        t.assertions.assert(inventory.some(p=>p.pid===runner.pid&&p.service?.runId===active.descriptor.runId), "runner missing service metadata");
+        t.assertions.assert(inventory.some(p=>p.parentPid===runner.pid), "backend missing from runner process tree");
       }
       phase = "paired-access";
       const narrow = await t.flows.main.pairDevice(

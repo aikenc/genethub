@@ -11,7 +11,7 @@ defineSpecialty({
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   resources: { environments: 1, cpu: 4, memoryMb: 4096, io: 2, browser: 0 },
   surfaces: ["daemon", "agent", "filesystem", "workbench-client"],
-  productInterfaces: ["workspace.open", "session.create", "session.send", "session.list", "session.updateMeta", "session.delete", "process.workspaceList"],
+  productInterfaces: ["workspace.open", "session.create", "session.send", "session.list", "session.updateMeta", "session.delete", "processes"],
   expectedDurationMs: 90000, timeoutMs: 240000,
 }, async t => {
   const o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
@@ -58,11 +58,11 @@ defineSpecialty({
       }));
       const [all, subsets, processes] = await Promise.all([
         Promise.all(bulk), Promise.all(scoped),
-        o.client.call({ type: "process.workspaceList", payload: { workspaceId: o.workspaceId } }),
+        o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: o.workspaceId }),
       ]);
       t.assertions.assert(all.every(reply => reply?.type === "sessions" && reply.data.length === 400 && reply.data.every(s => expected.has(s.id)) && new Set(reply.data.map(s => s.id)).size === 400), "a complete catalog lost rows under resident Agent load");
       t.assertions.assert(subsets.every((reply, i) => reply?.type === "sessions" && reply.data.length === 4 && reply.data.every(s => s.workspaceId === workspaces[i])), "scoped readers received another project snapshot");
-      t.assertions.assert(processes?.type === "processes", "process query failed during catalog load");
+      t.assertions.assert(Array.isArray(processes), "process query failed during catalog load");
       samples.push(Math.round(performance.now() - at));
       t.assertions.assert(samples.at(-1)! < 10000, `61-way read batch exceeded 10s: ${samples.at(-1)}ms`);
       await new Promise(resolve => setTimeout(resolve, 2500));

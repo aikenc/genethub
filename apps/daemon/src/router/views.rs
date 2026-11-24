@@ -18,8 +18,28 @@ macro_rules! projection {
     ($state:ident, $($source:ident).+) => { Some(&$state.$($source).+) };
 }
 
+macro_rules! rows {
+    () => {
+        &[][..]
+    };
+    ($rows:expr) => {
+        $rows
+    };
+}
+
+const PROCESS_ROWS: &[(&str, &[&str])] = &[(
+    "",
+    &[
+        "/workspaceId",
+        "/sessionId",
+        "/pid",
+        "/service/runId",
+        "/service/entryPath",
+    ],
+)];
+
 macro_rules! handlers {
-    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal $(, $($source:ident).+)?);)+) => {
+    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $(; $rows:expr)?);)+) => {
         pub(crate) fn registered_projection<'a>(
             state: &'a Shared, scope: &str,
         ) -> Option<&'a crate::dataplane::sync::Projection> {
@@ -32,19 +52,22 @@ macro_rules! handlers {
             state: &Shared, caller: &Principal, scope: &str, query: Option<Value>,
         ) -> Result<BTreeMap<String, Value>, ProtocolError> {
             let query = query.unwrap_or_default();
-            let (key, result) = match scope {
+            let (key, result, rows) = match scope {
                 $($scope => {
                     let query: $query = serde_json::from_value(query).map_err(|_| ProtocolError {
                         code: ErrorCode::BadRequest,
                         message: "invalid view query".into(),
                     })?;
-                    ($key, serde_json::to_value($handler(state, caller, query).await?))
+                    ($key, serde_json::to_value($handler(state, caller, query).await?), rows!($($rows)?))
                 },)+
                 _ => unreachable!("native views use the same registration for lookup and dispatch"),
             };
-            Ok(BTreeMap::from([(key.into(), result.map_err(|error| ProtocolError {
+            let mut result = result.map_err(|error| ProtocolError {
                 code: ErrorCode::Internal, message: error.to_string(),
-            })?)]))
+            })?;
+            let mut objects = genehub_proto::session_views::project_rows(&mut result, rows);
+            objects.insert(key.into(), result);
+            Ok(objects)
         }
     };
 }
@@ -226,6 +249,24 @@ async fn providers(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WorkspaceQuery {
     workspace_id: String,
+}
+
+async fn processes(
+    state: &Shared,
+    caller: &Principal,
+    query: Option<WorkspaceQuery>,
+) -> Result<Vec<genehub_proto::BackgroundProcess>, ProtocolError> {
+    let workspace = query.as_ref().map(|query| query.workspace_id.as_str());
+    let rows = crate::dataplane::service_preview::process_snapshot(state, caller, workspace)
+        .await
+        .map_err(protocol_failure)?;
+    if workspace.is_none() {
+        state
+            .processes
+            .observation
+            .published(caller.is_full(), &rows);
+    }
+    Ok(rows)
 }
 
 async fn space_children(

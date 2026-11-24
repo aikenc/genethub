@@ -10,7 +10,7 @@ defineSpecialty({
   tags: ["core", "session-catalog", "team-urgent-recovery"], llm: { default: "none" },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 1, browser: 0 },
-  surfaces: ["daemon", "filesystem", "workbench-client"], productInterfaces: ["session.create", "session.list", "process.workspaceList", "workspace.open"],
+  surfaces: ["daemon", "filesystem", "workbench-client"], productInterfaces: ["session.create", "session.list", "processes", "workspace.open"],
   expectedDurationMs: 45000, timeoutMs: 180000,
 }, async t => {
   const o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
@@ -36,7 +36,7 @@ defineSpecialty({
         const reply = await o.client.call({ type: "session.list", payload: { workspaceId, includeArchived: true, lean: true } });
         t.assertions.assert(reply?.type === "sessions" && reply.data.length === 100 && reply.data.every(s => expected.get(workspaceId)!.has(s.id)), "scoped catalog lost or borrowed a conversation");
       }));
-      const processes = o.client.call({ type: "process.workspaceList", payload: { workspaceId: o.workspaceId } });
+      const processes = o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: o.workspaceId });
       const [catalog] = await Promise.all([global, scoped, processes]);
       if (catalog?.type !== "sessions") throw Error("global catalog did not return sessions");
       const all = new Set([...expected.values()].flatMap(v => [...v]));

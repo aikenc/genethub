@@ -852,7 +852,7 @@ commands! {
     }, [ from, source, destination ];
     "file.transfer.status" (LocalOnly, Read) => "genet file transfer status [<transferId>]", { transferId: MaybeText }, [];
     "file.transfer.cancel" (LocalOnly, Write) => "genet file transfer cancel <transferId>", { transferId: Text }, [ transferId ];
-    "process.list" (Routable, Read) => "genet process list [--machine <id>]", {}, [] reads "processes" => ("processes", "processes");
+    "process.list" (Routable, Read) => "genet process list [--machine <id>]", {}, [] reads "processes" => ("", "processes");
     "hook.list" (LocalOnly, Read) => "genet hook list [--workspace <id>]", {
         workspaceId: MaybeText @ ["description" => "--workspace; defaults to the project the working directory is in"],
     }, [];

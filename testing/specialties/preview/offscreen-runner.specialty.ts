@@ -89,8 +89,8 @@ defineSpecialty(
       await t.tools.waitUntil(() => existsSync(marker), 5000);
       appPid = Number(await readFile(marker, "utf8"));
       t.assertions.assert(appPid > 0, "origin-less app process did not start");
-      const inventory = await opened.client.call({ type: "process.workspaceList", payload: { workspaceId: opened.workspaceId } });
-      t.assertions.assert(inventory?.type === "processes" && inventory.data.some(p => p.pid === appPid), "origin-less app process missing from the runner process tree");
+      const inventory = await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: opened.workspaceId });
+      t.assertions.assert(Array.isArray(inventory) && inventory.some(p => p.pid === appPid), "origin-less app process missing from the runner process tree");
 
       const open = async () => {
         const received: Uint8Array[] = [];

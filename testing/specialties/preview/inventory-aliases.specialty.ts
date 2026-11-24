@@ -18,7 +18,7 @@ defineSpecialty({
   ],
   requiredArtifacts: ["genehub-host-local", "genehub_guest.wasm"],
   surfaces: ["daemon", "service-preview", "filesystem", "workbench-client"],
-  productInterfaces: ["@genehub/workbench/client", "workspace.open", "process.list", "process.workspaceList", "process.serviceStop"],
+  productInterfaces: ["@genehub/workbench/client", "workspace.open", "processes", "process.serviceStop"],
 }, async t => {
   const python = process.env.GENEHUB_PREVIEW_MEDIA_PYTHON;
   if (!python) throw new BlockedError("Python preview runtime required");
@@ -51,12 +51,12 @@ defineSpecialty({
     }, 15000);
     const service = discovered as unknown as ServicePreviewClient;
     const runId = service.descriptor.runId; service.close();
-    const list = () => o.client.call({ type: "process.list" });
+    const list = () => o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes");
     const checkAliases = async (reachable: boolean) => {
       const reply = await list();
-      t.assertions.assert(reply?.type === "processes", "no real process inventory");
-      if (reply?.type !== "processes") throw new Error("wrong process response");
-      const rows = reply.data.filter(p => p.service?.runId === runId);
+      t.assertions.assert(Array.isArray(reply), "no real process inventory");
+      if (!Array.isArray(reply)) throw new Error("wrong process response");
+      const rows = reply.filter(p => p.service?.runId === runId);
       t.assertions.assert(rows.length === aliases.length && aliases.every(alias => rows.some(p => p.workspaceId === alias.id && p.pid === app.pid && p.service?.entryPath === alias.entryPath && p.service.reachable === reachable && p.service.canStop === reachable)), "native Run lost aliases, changed scope or retained a stale health result");
       t.assertions.assert(!JSON.stringify(reply).includes('"secret"') && !JSON.stringify(reply).includes('"port"'), "process inventory exposed registration credentials");
     };
@@ -70,15 +70,15 @@ defineSpecialty({
     t.assertions.assert(unavailableMs < 3000, "same Run timeout multiplied across aliases: " + unavailableMs);
     t.assertions.assert(app.kill("SIGCONT"), "could not resume actual SDK app");
     await checkAliases(true);
-    const isolated = await o.client.call({ type: "process.workspaceList", payload: { workspaceId: other.data.id } });
-    t.assertions.assert(isolated?.type === "processes" && !isolated.data.some(p => p.service?.runId === runId), "preview crossed an unrelated project scope");
+    const isolated = await o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: other.data.id });
+    t.assertions.assert(Array.isArray(isolated) && !isolated.some(p => p.service?.runId === runId), "preview crossed an unrelated project scope");
     const alias = aliases.at(-1)!;
-    const scoped = await o.client.call({ type: "process.workspaceList", payload: { workspaceId: alias.id } });
-    t.assertions.assert(scoped?.type === "processes" && scoped.data.some(p => p.service?.runId === runId) && scoped.data.every(p => p.workspaceId === alias.id), "scoped alias inventory returned other project entries");
+    const scoped = await o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: alias.id });
+    t.assertions.assert(Array.isArray(scoped) && scoped.some(p => p.service?.runId === runId) && scoped.every(p => p.workspaceId === alias.id), "scoped alias inventory returned other project entries");
     await o.client.call({ type: "process.serviceStop", payload: { workspaceId: alias.id, entryPath: alias.entryPath, runId } });
     await t.tools.waitUntil(() => app.exitCode !== null, 10000);
     const stopped = await list();
-    t.assertions.assert(stopped?.type === "processes" && !stopped.data.some(p => p.service?.runId === runId), "authenticated alias stop left a retained Run");
+    t.assertions.assert(Array.isArray(stopped) && !stopped.some(p => p.service?.runId === runId), "authenticated alias stop left a retained Run");
     t.note(JSON.stringify({ realRuns: 1, legitimateProjectAliases: aliases.length, unavailableMs, resumedFresh: true, isolated: true, stopped: true }));
   } finally { app.kill("SIGCONT"); app.kill("SIGTERM"); o.client.close(); o.daemon.stop(); await o.mock.stop(); }
 });

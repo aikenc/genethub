@@ -8,8 +8,8 @@ import { useWorkbench } from "../session/store";
 import { BackgroundBadge } from "./BackgroundBadge";
 import { ProcessesPanel } from "./ProcessesPanel";
 
-function stubDaemon(answers: Partial<Record<Request["type"], (payload: never) => Reply>>) {
-  const calls: Request[] = [];
+function stubDaemon(inventory: () => BackgroundProcess[], answers: Partial<Record<Request["type"], (payload: never) => Reply>> = {}) {
+  const calls: Array<Request | { type: "processes" }> = [];
   const client = {
     call: async (request: Request) => {
       calls.push(request);
@@ -18,10 +18,14 @@ function stubDaemon(answers: Partial<Record<Request["type"], (payload: never) =>
     },
     onPty: () => () => {},
     onNotice: () => () => {},
-    observeView: (scope: string, _type: string, listen: (rows: BackgroundProcess[]) => void) => {
+    readObject: async (scope: string) => {
+      if (scope !== "processes") throw new Error(`unexpected scope ${scope}`);
+      calls.push({ type: "processes" });
+      return inventory();
+    },
+    observeObject: (scope: string, listen: (rows: BackgroundProcess[]) => void) => {
       if (scope !== "processes") return () => {};
-      const snapshot = answers["process.list"]?.(undefined as never);
-      if (snapshot?.type === "processes") listen(snapshot.data);
+      listen(inventory());
       return () => {};
     },
     onStateChange: () => () => {},
@@ -54,7 +58,7 @@ describe("the background process panel", () => {
   it("says which conversation left a process running, not just that one is", async () => {
     // A command line on its own is not enough to judge by. "Is this still
     // needed" is a question about what somebody was doing.
-    const { client } = stubDaemon({ "process.list": () => ({ type: "processes", data: [server] }) });
+    const { client } = stubDaemon(() => [server]);
     useWorkbench.setState({
       client,
       sessions: [
@@ -76,8 +80,7 @@ describe("the background process panel", () => {
   });
 
   it("shows the whole of what is known once a process is picked, and ends that one", async () => {
-    const { client, calls } = stubDaemon({
-      "process.list": () => ({ type: "processes", data: [server] }),
+    const { client, calls } = stubDaemon(() => [server], {
       "process.stop": () => ({ type: "ack" }),
     });
     useWorkbench.setState({ client });
@@ -98,8 +101,7 @@ describe("the background process panel", () => {
   });
 
   it("offers to end everything one conversation left, which is the usual wish", async () => {
-    const { client, calls } = stubDaemon({
-      "process.list": () => ({ type: "processes", data: [server] }),
+    const { client, calls } = stubDaemon(() => [server], {
       "process.stop": () => ({ type: "ack" }),
     });
     useWorkbench.setState({ client });
@@ -114,7 +116,7 @@ describe("the background process panel", () => {
 
   it("does one fresh inventory read when the user clicks refresh", async () => {
     let rows: BackgroundProcess[] = [];
-    const { client, calls } = stubDaemon({ "process.list": () => ({ type: "processes", data: rows }) });
+    const { client, calls } = stubDaemon(() => rows);
     useWorkbench.setState({ client });
 
     render(<ProcessesPanel />);
@@ -123,7 +125,7 @@ describe("the background process panel", () => {
     rows = [server];
     await userEvent.click(screen.getByRole("button", { name: "刷新" }));
     expect(await screen.findByText(server.command)).toBeInTheDocument();
-    expect(calls.map(call => call.type)).toEqual(["process.list"]);
+    expect(calls.map(call => call.type)).toEqual(["processes"]);
   });
 });
 

@@ -172,12 +172,25 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         ViewMode::FileTree | ViewMode::Git => {
             handle_workspace_view(stream, services, request, view.mode).await
         }
-        ViewMode::NativeWatch if base_view => {
+        mode if base_view
+            && (mode == ViewMode::NativeWatch || mode == ViewMode::Processes && request.watch) =>
+        {
             let state = &services.state;
             let caller = services.principal();
             let scope = request.scope.clone();
             let source = crate::router::views::registered_projection(state, &scope)
                 .expect("a registered watch supplies its projection");
+            let _observation = (mode == ViewMode::Processes).then(|| {
+                // External registrations can change while nobody watches.
+                if source.invalidation.receiver_count() == 0 {
+                    source.invalidate();
+                }
+                state.processes.observation.open(
+                    &state.processes,
+                    caller.is_full(),
+                    &state.paths.root.join("service-previews"),
+                )
+            });
             handle_projection(stream, services, source, request, || async {
                 crate::router::views::snapshot(state, &caller, &scope, None)
                     .await
@@ -188,18 +201,14 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         ViewMode::Directory if request.known.is_none() && request.query.is_none() => {
             handle_directory(stream, services, request).await
         }
-        source @ (ViewMode::Agents
-        | ViewMode::AgentRequests
-        | ViewMode::Processes
-        | ViewMode::Devices)
-            if base_view && (source != ViewMode::Processes || request.watch) =>
-        {
+        source @ (ViewMode::Agents | ViewMode::AgentRequests | ViewMode::Devices) if base_view => {
             handle_machine_view(stream, services, request, source).await
         }
         mode if request.known_items.is_none()
             && (mode == ViewMode::History
                 || !request.watch
                     && (mode == ViewMode::NativeRead
+                        || mode == ViewMode::Processes && request.known.is_none()
                         || !view.reads.is_empty() && request.known.is_none())) =>
         {
             handle_read_view(stream, services, request, mode).await
@@ -238,21 +247,9 @@ async fn handle_machine_view(
     let source = match kind {
         Agents => &state.agent_sync,
         AgentRequests => &state.registry.request_sync.view,
-        Processes => &state.processes.projection,
         Devices => &state.devices.projection,
         _ => anyhow::bail!("unregistered projection source"),
     };
-    let observation = (kind == Processes).then(|| {
-        // External registrations and the OS can change when no one watches.
-        if source.invalidation.receiver_count() == 0 {
-            source.invalidate();
-        }
-        state.processes.observation.open(
-            &state.processes,
-            caller.is_full(),
-            &state.paths.root.join("service-previews"),
-        )
-    });
     let query = match kind {
         AgentRequests => None,
         _ => Some(genehub_proto::session_views::read_request(
@@ -275,9 +272,6 @@ async fn handle_machine_view(
                 Err(error) => anyhow::bail!("{}", error.message),
             },
         };
-        if let (Some(observation), Reply::Processes(rows)) = (&observation, &reply) {
-            observation.published(rows);
-        }
         Ok(genehub_proto::session_views::project_reply(reply)?)
     })
     .await
@@ -293,7 +287,7 @@ async fn handle_read_view(
     let state = &services.state;
     let caller = services.principal();
     let query = request.query.take();
-    let result = if mode == ViewMode::NativeRead {
+    let result = if matches!(mode, ViewMode::NativeRead | ViewMode::Processes) {
         crate::router::views::snapshot(state, &caller, &request.scope, query).await
     } else {
         let Ok(query) = session_views::read_request(&request.scope, query) else {

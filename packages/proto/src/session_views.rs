@@ -41,16 +41,6 @@ pub fn project_reply(reply: Reply) -> serde_json::Result<BTreeMap<String, Value>
         Reply::RoundLayer(_) => &[("trunks", &["/index"])],
         Reply::SessionDrafts(_) | Reply::Agents(_) => &[("", &["/id"])],
         Reply::AgentRequests(_) => &[("", &["/agentId", "/id"])],
-        Reply::Processes(_) => &[(
-            "",
-            &[
-                "/workspaceId",
-                "/sessionId",
-                "/pid",
-                "/service/runId",
-                "/service/entryPath",
-            ],
-        )],
         Reply::Devices { .. } => &[("devices", &["/id"])],
         Reply::PreviewAnnotations(_) => &[("annotations", &["/id"])],
         _ => &[],
@@ -109,24 +99,34 @@ pub fn restore_reply(
     mut objects: std::collections::HashMap<String, Value>,
 ) -> serde_json::Result<Value> {
     let mut reply = objects.remove("result").ok_or_else(invalid_layout)?;
-    if let Some(layout) = objects.remove("layout") {
-        let layout: BTreeMap<String, Vec<String>> = serde_json::from_value(layout)?;
-        for (field, ids) in layout {
-            let values = ids
-                .iter()
-                .map(|key| objects.remove(key).ok_or_else(invalid_layout))
-                .collect::<Result<Vec<_>, _>>()?;
-            let data = reply.get_mut("data").ok_or_else(invalid_layout)?;
-            if field.is_empty() {
-                *data = Value::Array(values);
-            } else {
-                data.as_object_mut()
-                    .ok_or_else(invalid_layout)?
-                    .insert(field, Value::Array(values));
-            }
-        }
+    if objects.contains_key("layout") {
+        let data = reply.get_mut("data").ok_or_else(invalid_layout)?;
+        *data = restore_rows(data.take(), objects)?;
     }
     Ok(reply)
+}
+
+pub fn restore_rows(
+    mut data: Value,
+    mut objects: std::collections::HashMap<String, Value>,
+) -> serde_json::Result<Value> {
+    let Some(layout) = objects.remove("layout") else {
+        return Ok(data);
+    };
+    let layout: BTreeMap<String, Vec<String>> = serde_json::from_value(layout)?;
+    for (field, ids) in layout {
+        let values = ids
+            .iter()
+            .map(|key| objects.remove(key).ok_or_else(invalid_layout))
+            .collect::<Result<Vec<_>, _>>()?;
+        if field.is_empty() {
+            return Ok(Value::Array(values));
+        }
+        data.as_object_mut()
+            .ok_or_else(invalid_layout)?
+            .insert(field, Value::Array(values));
+    }
+    Ok(data)
 }
 
 fn invalid_layout() -> serde_json::Error {

@@ -77,6 +77,7 @@
     "hub-machines": "machines",
     "hub-status": "status",
     "log.tail": "log",
+    "processes": "processes",
     "providers": "providers",
     "session.changes": "changes",
     "session.creationReceipt": "receipt",
@@ -88,15 +89,11 @@
     "speech.runtime.probe": "status",
     "update": "download"
   },
-  "queryReads": {
-    "processes": "process.workspaceList"
-  },
+  "queryReads": {},
   "reads": {
     "agent.list": "agents",
     "agent.requests": "agent-requests",
     "device.list": "devices",
-    "process.list": "processes",
-    "process.workspaceList": "processes",
     "session.list": "session-list",
     "workspace.list": "workspace-list"
   },
@@ -143,5 +140,5 @@
     "update",
     "workspace-list"
   ],
-  "webProtocol": 21
+  "webProtocol": 22
 }

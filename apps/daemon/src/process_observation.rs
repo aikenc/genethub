@@ -21,6 +21,13 @@ use crate::processes::Processes;
 pub(crate) struct ObservedProcesses(Mutex<[Weak<Observation>; 2]>);
 
 impl ObservedProcesses {
+    pub(crate) fn published(&self, full: bool, rows: &[BackgroundProcess]) {
+        let observation = self.0.lock().unwrap()[usize::from(full)].upgrade();
+        if let Some(observation) = observation {
+            observation.published(rows);
+        }
+    }
+
     pub(crate) fn open(
         &self,
         owner: &Arc<Processes>,

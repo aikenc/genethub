@@ -1778,8 +1778,6 @@ async fn dispatch(
             Ok(Reply::GitCommit { commit })
         }).await,
 
-        Request::ProcessList => process_snapshot(state, caller, None).await,
-        Request::ProcessWorkspaceList { workspace_id } => process_snapshot(state, caller, Some(&workspace_id)).await,
         Request::ProcessServiceStop { workspace_id, entry_path, run_id } => Box::pin(async move {
             crate::dataplane::service_preview::stop_registered(state, &workspace_id, &entry_path, &run_id)
                 .await.map(|()| Reply::Ack).map_err(protocol_failure)
@@ -1813,17 +1811,6 @@ async fn dispatch(
         }).await,
 
     }
-}
-
-async fn process_snapshot(
-    state: &Shared,
-    caller: &crate::authz::Principal,
-    workspace_id: Option<&str>,
-) -> ReplyResult {
-    crate::dataplane::service_preview::process_snapshot(state, caller, workspace_id)
-        .await
-        .map(Reply::Processes)
-        .map_err(protocol_failure)
 }
 
 /// Only operations useful during support triage enter the automatic record.

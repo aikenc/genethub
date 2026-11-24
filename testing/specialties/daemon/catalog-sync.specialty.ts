@@ -131,11 +131,11 @@ defineSpecialty({...base,
       if(!batch.snapshot)return;const size=Buffer.byteLength(JSON.stringify(batch));bytes+=size;maxPart=Math.max(maxPart,size);parts++;
       for(const row of batch.sessions){rows++;received.add(row.summary.id);}
     }});stop=sub.stop;
-    const process=o.client.call({type:"process.workspaceList",payload:{workspaceId:o.workspaceId}},{timeoutMs:30000});
+    const process=o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:o.workspaceId}, {timeoutMs:30000});
     void process.catch(()=>{});
     await sub.ready;
     const control=await process;
-    t.assertions.assert(control?.type==="processes","catalog blocked control traffic");
+    t.assertions.assert(Array.isArray(control),"catalog blocked control traffic");
     t.note(JSON.stringify({activities:rows,parts,bytes,maxPart,elapsedMs:Math.round(performance.now()-began)}));
     t.assertions.assert(bytes>4*1024*1024&&maxPart<140000&&parts>32,"fixture did not cross the Writer/event/RPC capacity boundary");
     t.assertions.assert(rows===3500&&received.size===3500&&[...received].every(id=>expected.has(id)),"large initial activity set is incomplete or duplicated");
