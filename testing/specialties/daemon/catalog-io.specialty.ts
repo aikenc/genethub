@@ -26,8 +26,8 @@ for (const mode of ["idle-receipts", "project-descriptors"] as const) {
         for (let n = 0; n < 96; n++) {
           const id = await t.flows.main.createBuiltinSession(o.client, o.workspaceId);
           ids.push(id);
-          const snapshot = await o.client.call({ type: "session.get", payload: { sessionId: id } });
-          t.assertions.assert(snapshot?.type === "snapshot", "idle session did not become readable");
+          const snapshot = await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
+          t.assertions.assert(Boolean(snapshot?.summary?.id), "idle session did not become readable");
         }
       } else {
         for (let n = 0; n < 32; n++) {
@@ -37,7 +37,7 @@ for (const mode of ["idle-receipts", "project-descriptors"] as const) {
           const opened = await o.client.call({ type: "workspace.open", payload: { root } });
           t.assertions.assert(opened?.type === "workspace", "descriptor project did not open");
         }
-        await o.client.call({ type: "workspace.list" });
+        await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       }
       await new Promise(resolve => setTimeout(resolve, 1000));
       observer = await observeFileOpens(process.env.GENEHUB_STRACE!, daemonEndpoint(o.daemon).localServerProof.pid, join(t.env.root, "file-opens.trace"), mode === "idle-receipts" ? "%file" : "openat");
@@ -46,8 +46,8 @@ for (const mode of ["idle-receipts", "project-descriptors"] as const) {
       const end = Date.now() + 5000; let reads = 0;
       while (Date.now() < end) {
         if (mode === "project-descriptors") {
-          const reply = await o.client.call({ type: "workspace.list" });
-          t.assertions.assert(reply?.type === "workspaces" && descriptors.every(root => reply.data.some(w => w.root === root)), "cached project query lost a registered project");
+          const reply = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+          t.assertions.assert(Array.isArray(reply) && descriptors.every(root => reply.some(w => w.root === root)), "cached project query lost a registered project");
           reads++;
         }
         await new Promise(resolve => setTimeout(resolve, 100));

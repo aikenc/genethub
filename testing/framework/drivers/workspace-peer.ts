@@ -19,8 +19,8 @@ export async function openWorkspacePeer(input: {openRoot: string; lease: Environ
     const pair = await input.client.call({type: "hub.pair", payload: {hubUrl: hub.origin, displayName: "Scoped preview machine"}});
     if (pair?.type !== "hubStatus" || pair.data.state !== "pairing") throw new Error("workspace peer pairing did not start");
     const owner = hub.browser(); await hub.signInOwner(owner); await hub.approvePairing(owner, pair.data.userCode);
-    const local = await input.client.call({type: "workspace.list"});
-    const name = local?.type === "workspaces" ? local.data.find(w => w.id === input.workspaceId)?.name : undefined;
+    const local = await input.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const name = Array.isArray(local) ? local.find(w => w.id === input.workspaceId)?.name : undefined;
     if (!name) throw new Error("fixture workspace absent");
     let workspaceId = "";
     await waitUntil(async () => {

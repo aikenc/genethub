@@ -30,8 +30,8 @@ defineSpecialty({
     for (let i = 0; i < count; i++) {
       await t.flows.main.sendPrompt(opened.client, source, `request ${i}`);
       await t.tools.waitUntil(async () => {
-        const r = await opened.client.call({ type: "session.get", payload: { sessionId: source } });
-        return r?.type === "snapshot" && r.data.summary.status === "idle";
+        const r = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: source });
+        return Boolean(r?.summary?.id) && r.summary.status === "idle";
       }, 10_000);
     }
     const history = await opened.client.readObject<import("@genehub/proto").SessionNarrativePage>("session.narrative", { sessionId: source, itemId: null, cursor: null, limit: 100, throughRoundId: null });

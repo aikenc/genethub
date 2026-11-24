@@ -29,9 +29,9 @@ defineJourney({
     for(const round of rounds.rounds){
       let cursor:string|null=null;
       do{
-        const layer=await opened.client.call({type:"round.trunk.list",payload:{sessionId:session,roundId:round.roundId,cursor,limit:100}});
-        if(layer?.type!=="roundLayer")throw new Error("missing trunk layer");
-        for(const summary of layer.data.trunks){
+        const layer: import("@genehub/proto").RoundLayer = await opened.client.readObject<import("@genehub/proto").RoundLayer>("round.trunk.list", {sessionId:session,roundId:round.roundId,cursor,limit:100});
+        if(!Array.isArray(layer?.trunks))throw new Error("missing trunk layer");
+        for(const summary of layer.trunks){
           const detail=await readTrunk(opened.client, session, round.roundId, summary.index);
           if(!Array.isArray(detail?.batches))throw new Error("missing trunk detail");
           for(const row of detail.batches.flatMap(b=>b.blobs)){
@@ -40,7 +40,7 @@ defineJourney({
             items.push(blob.value as TimelineItem);
           }
         }
-        cursor=layer.data.nextCursor??null;
+        cursor=layer.nextCursor??null;
       }while(cursor);
     }
     const dispatched=items.filter((item):item is Extract<TimelineItem,{type:"toolCall"}>=>item.type==="toolCall").filter(item=>item.detail.kind==="subAgent");

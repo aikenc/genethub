@@ -42,10 +42,10 @@ for (const width of [390,744,768,820,1280]) defineSpecialty({
     const pending=await create(spaces[1]!.id,"验证待确认");
     o.mock.script({tool:{name:"request_user_input",arguments:{questions:[{id:"review",header:"验收",question:"选择验收范围",options:[{label:"桌面",description:"桌面"},{label:"手机",description:"手机"}]}]}}});
     await t.flows.main.sendPrompt(o.client,pending,"请确认验收范围");
-    await t.tools.waitUntil(async()=>{const r=await o.client.call({type:"session.get",payload:{sessionId:pending}});return r?.type==="snapshot"&&r.data.summary.interactionSummary?.count===1;},30_000);
+    await t.tools.waitUntil(async()=>{const r=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:pending });return Boolean(r?.summary?.id)&&r.summary.interactionSummary?.count===1;},30_000);
     const failed=await create(spaces[1]!.id,"执行受阻");
     o.mock.script({status:400}); await t.flows.main.sendPrompt(o.client,failed,"执行失败场景");
-    await t.tools.waitUntil(async()=>{const r=await o.client.call({type:"session.get",payload:{sessionId:failed}});return r?.type==="snapshot"&&r.data.summary.status==="failed";},30_000);
+    await t.tools.waitUntil(async()=>{const r=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:failed });return Boolean(r?.summary?.id)&&r.summary.status==="failed";},30_000);
     const ordinaryRoot=join(t.env.root,"ordinary");mkdirSync(ordinaryRoot);
     const ordinary=await o.client.call({type:"workspace.open",payload:{root:ordinaryRoot}});
     if(ordinary?.type!=="workspace") throw new Error("ordinary open failed");
@@ -169,13 +169,13 @@ for (const width of [390,744,768,820,1280]) defineSpecialty({
     await list.getByRole("checkbox",{name:"选择会话 普通会话直接可见",exact:true}).check();
     await list.getByRole("button",{name:"归档",exact:true}).click();
     await page.getByRole("dialog",{name:"归档所选会话",exact:true}).getByRole("button",{name:"确认处理 1 项",exact:true}).click();
-    await t.tools.waitUntil(async()=>{const r=await o.client.call({type:"session.get",payload:{sessionId:ordinaryId}});return r?.type==="snapshot"&&r.data.summary.archived;},10_000);
+    await t.tools.waitUntil(async()=>{const r=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:ordinaryId });return Boolean(r?.summary?.id)&&r.summary.archived;},10_000);
     await list.getByRole("button",{name:"列表选项",exact:true}).click();
     await list.getByRole("menuitem",{name:"查看已归档",exact:true}).click();
     await list.getByRole("checkbox",{name:"选择会话 普通会话直接可见",exact:true}).check();
     await list.getByRole("button",{name:"恢复",exact:true}).click();
     await page.getByRole("dialog",{name:"恢复所选会话",exact:true}).getByRole("button",{name:"确认处理 1 项",exact:true}).click();
-    await t.tools.waitUntil(async()=>{const r=await o.client.call({type:"session.get",payload:{sessionId:ordinaryId}});return r?.type==="snapshot"&&!r.data.summary.archived;},10_000);
+    await t.tools.waitUntil(async()=>{const r=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:ordinaryId });return Boolean(r?.summary?.id)&&!r.summary.archived;},10_000);
     await list.getByRole("button",{name:"已归档会话 · 返回当前",exact:true}).click();
     await list.getByRole("button",{name:"完成",exact:true}).click();
     phase="session header actions";

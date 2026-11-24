@@ -4,7 +4,6 @@ import { pathToFileURL } from "node:url";
 const sources = {
   requests: "packages/proto/src/rpc.rs",
   viewRoutes: "packages/proto/bindings/sync-registry.json",
-  calls: "packages/proto/src/call.rs",
   endpoint: "apps/daemon/src/dataplane/endpoint.rs",
   streamMethods: "apps/daemon/src/authz.rs",
   router: "apps/daemon/src/router.rs",
@@ -29,9 +28,10 @@ const removedRequests = [
   "round.trunk.get", "round.trunk.batchGet",
   "settings.setProvider", "settings.forgetProvider",
   "session.importList",
-  "session.list",
+  "session.list", "session.get", "workspace.list",
   "session.drafts",
   "session.previewAnnotations.get", "session.previewAnnotations.upsert", "session.previewAnnotations.remove",
+  "round.trunk.list",
   "blob.get", "blob.batchGet",
   "device.list", "device.remoteAttach", "device.remoteDetach",
   "process.list", "process.workspaceList", "process.kill", "process.killAll", "speech.runtime.probe", "workspace.remove", "workspace.terminate", "workspace.resume",
@@ -65,12 +65,9 @@ export function checkSyncContract(input) {
   for (const name of nativeActions) {
     if (requests.has(name)) findings.push(`native action ${name} also has a handwritten Request`);
   }
-  const routedReads = new Set([...Object.keys(routes.reads), ...routes.history]);
-  const callChecksViews = /if\s+crate::session_views::view_scope\(&self\.name\)\.is_some\(\)\s*\{\s*return Err\(/.test(input.calls);
   for (const name of syncReads) {
     const attrs = requests.get(name);
-    if (attrs !== undefined && !attrs.includes("skip_deserializing") &&
-        !(callChecksViews && routedReads.has(name))) {
+    if (attrs !== undefined && !attrs.includes("skip_deserializing")) {
       findings.push(`state read ${name} can be decoded on call; use sync`);
     }
   }
@@ -110,8 +107,7 @@ export function checkSyncContract(input) {
     findings,
     inventory: {
       namedRequests: requests.size,
-      callNames: [...nativeActions, ...[...requests].filter(([name, attrs]) => !attrs.includes("skip_deserializing")
-        && !(callChecksViews && routedReads.has(name))).map(([name]) => name)].sort(),
+      callNames: [...nativeActions, ...[...requests].filter(([name, attrs]) => !attrs.includes("skip_deserializing")).map(([name]) => name)].sort(),
       syncScopes: [...routes.scopes].sort(),
       advertisedLiteralFeatures: advertised,
       guardedReadOperations: syncReads.length,

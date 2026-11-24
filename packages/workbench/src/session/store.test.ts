@@ -691,13 +691,11 @@ describe("live session status in the sidebar", () => {
     const client = {
       readObject: async (scope: string) => {
         calls.push(scope);
+        if (scope === "workspace-list") return [root, executor];
         return scope === "session.page" ? fixtureSessionPage([{ ...running, status: "idle" }]) : [];
       },
       call: async (request: { type: string }) => {
         calls.push(request.type);
-        if (request.type === "workspace.list") {
-          return { type: "workspaces", data: [root, executor] };
-        }
         return undefined;
       },
     } as unknown as Client;
@@ -705,7 +703,7 @@ describe("live session status in the sidebar", () => {
 
     await useWorkbench.getState().refreshSessions();
 
-    expect(calls).toEqual(["workspace.list", "session.page"]);
+    expect(calls).toEqual(["workspace-list", "session.page"]);
     expect(useWorkbench.getState().workspaces.map(({ id }) => id)).toEqual(["w1", "w2"]);
   });
 
@@ -2121,10 +2119,7 @@ describe("asking the machine about rounds", () => {
       },
     };
     const client = {
-      call: async () => ({
-        type: "roundLayer",
-        data: { round, trunks: [trunk(2), trunk(3)], nextCursor: "before:2" },
-      }),
+      readObject: async () => ({ round, trunks: [trunk(2), trunk(3)], nextCursor: "before:2" }),
     } as unknown as Client;
     useWorkbench.setState({
       client,
@@ -2178,10 +2173,7 @@ describe("asking the machine about rounds", () => {
       roundTrunks: { "r1:0": detail },
     };
     const client = {
-      call: async () => ({
-        type: "roundLayer",
-        data: { round, trunks: [nextSummary] },
-      }),
+      readObject: async () => ({ round, trunks: [nextSummary] }),
     } as unknown as Client;
     useWorkbench.setState({
       client,
@@ -2221,10 +2213,7 @@ describe("asking the machine about rounds", () => {
       roundTrunks: { "r1:0": detail },
     };
     const client = {
-      call: async () => ({
-        type: "roundLayer",
-        data: { round: settled, trunks: [{ ...summary, durationMs: 8 }] },
-      }),
+      readObject: async () => ({ round: settled, trunks: [{ ...summary, durationMs: 8 }] }),
     } as unknown as Client;
     useWorkbench.setState({
       client,
@@ -2273,10 +2262,7 @@ describe("asking the machine about rounds", () => {
       ],
     };
     const client = {
-      call: async () => ({
-        type: "roundLayer",
-        data: { round, trunks: [summary], expandedTrunk: expanded },
-      }),
+      readObject: async () => ({ round, trunks: [summary], expandedTrunk: expanded }),
     } as unknown as Client;
     useWorkbench.setState({
       client,
@@ -2295,25 +2281,22 @@ describe("asking the machine about rounds", () => {
     let peak = 0;
     const waiting: (() => void)[] = [];
     const client = {
-      call: async (request: { type: string; payload: { roundId?: string } }) => {
+      readObject: async (scope: string, query: { roundId?: string }) => {
         inFlight += 1;
         peak = Math.max(peak, inFlight);
         await new Promise<void>((resolve) => waiting.push(resolve));
         inFlight -= 1;
-        if (request.type !== "round.trunk.list") return undefined;
+        if (scope !== "round.trunk.list") return undefined;
         return {
-          type: "roundLayer",
-          data: {
-            round: {
-              roundId: request.payload.roundId,
-              userItemId: "u1",
-              startedAtMs: 1,
-              endedAtMs: 2,
-              outcome: "completed",
-              trunkCount: 0,
-            },
-            trunks: [],
+          round: {
+            roundId: query.roundId,
+            userItemId: "u1",
+            startedAtMs: 1,
+            endedAtMs: 2,
+            outcome: "completed",
+            trunkCount: 0,
           },
+          trunks: [],
         };
       },
     } as unknown as Client;
@@ -2446,7 +2429,7 @@ describe("returning after a disconnection", () => {
   it("withdraws the connection-loss sentence once the connection is back", async () => {
     const { client, go } = reconnectable({ code: 1006, reason: "" });
     // The requests the drop took down reject the way a lost request does.
-    (client as { call: unknown }).call = async () => {
+    (client as { readObject: unknown }).readObject = async () => {
       throw new ConnectionOutcomeUnknownError({ code: 1006 });
     };
     await useWorkbench.getState().attach(client);
@@ -2459,7 +2442,7 @@ describe("returning after a disconnection", () => {
 
   it("keeps a failure that is not the connection speaking", async () => {
     const { client, go } = reconnectable({ code: 1006, reason: "" });
-    (client as { call: unknown }).call = async () => {
+    (client as { readObject: unknown }).readObject = async () => {
       throw new Error("session.list 失败：磁盘已满");
     };
     await useWorkbench.getState().attach(client);
@@ -2515,12 +2498,10 @@ describe("removing a workspace registration", () => {
     const client = {
       unsubscribe,
       readObject: async (scope: string) => {
+        if (scope === "workspace-list") return [first, second];
         return scope === "session.page" ? fixtureSessionPage([SESSION, other]) : [];
       },
       call: async (request: Request) => {
-        if (request.type === "workspace.list") {
-          return { type: "workspaces", data: [first, second] };
-        }
         if (request.type === "workspace.lifecycle" && request.payload.operation === "remove") {
           return { type: "workspaces", data: [second] };
         }
@@ -2565,24 +2546,8 @@ describe("landing from a bookmark", () => {
       observeView: () => () => {},
       observeObject: () => () => {},
       readObject: async (scope: string) => {
+        if (scope === "workspace-list") return [docsWorkspace()];
         return scope === "session.page" ? fixtureSessionPage([older, newer]) : [];
-      },
-      call: async (request: { type: string }) => {
-        if (request.type === "workspace.list") {
-          return {
-            type: "workspaces",
-            data: [
-              {
-                id: "w1",
-                name: "docs",
-                root: "/tmp/docs",
-                isGitRepo: false,
-                folders: [{ name: "docs", root: "/tmp/docs", rootHandle: "r_docs" }],
-              },
-            ],
-          };
-        }
-        return undefined;
       },
       subscribe: async () => ({
         snapshot: { seq: 0, items: [], pendingPermission: undefined, summary: older },
@@ -2617,24 +2582,8 @@ describe("landing from a bookmark", () => {
       observeView: () => () => {},
       observeObject: () => () => {},
       readObject: async (scope: string) => {
+        if (scope === "workspace-list") return [docsWorkspace()];
         return scope === "session.page" ? fixtureSessionPage([talk]) : [];
-      },
-      call: async (request: { type: string }) => {
-        if (request.type === "workspace.list") {
-          return {
-            type: "workspaces",
-            data: [
-              {
-                id: "w1",
-                name: "docs",
-                root: "/tmp/docs",
-                isGitRepo: false,
-                folders: [{ name: "docs", root: "/tmp/docs", rootHandle: "r_docs" }],
-              },
-            ],
-          };
-        }
-        return undefined;
       },
       subscribe: async () => ({
         snapshot: { seq: 0, items: [], pendingPermission: undefined, summary: talk },
@@ -2669,26 +2618,12 @@ describe("landing from a bookmark", () => {
       onNotice: () => {},
       observeView: () => () => {},
       observeObject: () => () => {},
-      readObject: vi.fn(async (scope: string) => scope === "agents" ? [] : [
-        { workspaceId: "w1", nextCursor: null, sessions: [first, second] },
-      ]),
-      call: async (request: { type: string }) => {
-        if (request.type === "workspace.list") {
-          return {
-            type: "workspaces",
-            data: [
-              {
-                id: "w1",
-                name: "docs",
-                root: "/tmp/docs",
-                isGitRepo: false,
-                folders: [{ name: "docs", root: "/tmp/docs", rootHandle: "r_docs" }],
-              },
-            ],
-          };
-        }
-        return undefined;
-      },
+      readObject: vi.fn(async (scope: string) => {
+        if (scope === "workspace-list") return [docsWorkspace()];
+        return scope === "agents" ? [] : [
+          { workspaceId: "w1", nextCursor: null, sessions: [first, second] },
+        ];
+      }),
       subscribe: async () => ({
         snapshot: { seq: 0, items: [], pendingPermission: undefined, summary: second },
         replayed: [],
@@ -2770,13 +2705,8 @@ function catalogClient(
     observeView: () => () => {},
     observeObject: () => () => {},
     readObject: async (scope: string) => {
+      if (scope === "workspace-list") return workspaces;
       return scope === "session.page" ? fixtureSessionPage(sessions) : [];
-    },
-    call: async (request: { type: string }) => {
-      if (request.type === "workspace.list") {
-        return { type: "workspaces", data: workspaces };
-      }
-      return undefined;
     },
     subscribe: async () => ({
       snapshot: {

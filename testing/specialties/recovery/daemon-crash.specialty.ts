@@ -122,8 +122,8 @@ recoveryCase(
       await first.mock.stop();
       firstMockLive = false;
       second = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
-      const listed = await second.client.call({ type: "workspace.list" });
-      const found = listed?.type === "workspaces" ? listed.data.find((item) => item.id === originalId) : undefined;
+      const listed = await second.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const found = Array.isArray(listed) ? listed.find((item) => item.id === originalId) : undefined;
       t.assertions.assert(found?.folders.some((folder) => folder.root === first.workspaceRoot) === true, "workspace identity was lost");
       t.assertions.assert(readFileSync(sentinel, "utf8") === "durable bytes\n", "user bytes changed across crash");
     } finally {
@@ -158,10 +158,10 @@ recoveryCase(
       await first.mock.stop();
       firstMockLive = false;
       second = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
-      const snapshot = await second.client.call({ type: "session.get", payload: { sessionId } });
-      t.assertions.assert(snapshot?.type === "snapshot", `session.get returned ${snapshot?.type}`);
-      t.assertions.assert(snapshot?.type === "snapshot" && snapshot.data.summary.id === sessionId, "session id changed");
-      t.assertions.assert(snapshot?.type === "snapshot" && snapshot.data.summary.title === "survives hard crash", "title was lost");
+      const snapshot = await second.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      t.assertions.assert(Boolean(snapshot?.summary?.id), `session.get returned ${typeof snapshot}`);
+      t.assertions.assert(Boolean(snapshot?.summary?.id) && snapshot.summary.id === sessionId, "session id changed");
+      t.assertions.assert(Boolean(snapshot?.summary?.id) && snapshot.summary.title === "survives hard crash", "title was lost");
       const live = await readAllSessions(second.client, first.workspaceId, false);
       t.assertions.assert(Array.isArray(live) && !live.some((item) => item.id === sessionId), "archive state was lost");
     } finally {

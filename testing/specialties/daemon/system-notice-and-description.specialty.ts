@@ -89,9 +89,9 @@ function refusedWithUsage(t: CaseContext, result: GenetCliResult, what: string):
 }
 
 async function snapshot(session: Session): Promise<SessionSnapshot> {
-  const reply = await session.client.call({ type: "session.get", payload: { sessionId: session.sessionId } });
-  if (reply?.type !== "snapshot") throw new Error(`session.get returned ${reply?.type}`);
-  return reply.data;
+  const reply = await session.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+  if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
+  return reply;
 }
 
 async function sessionIds(session: Session): Promise<string[]> {
@@ -321,11 +321,11 @@ noticeCase(
       fresh = (await sessionIds(session)).find((s) => !before.includes(s)) ?? "";
       return fresh !== "";
     }, 20_000);
-    const first = await session.client.call({ type: "session.get", payload: { sessionId: fresh } });
+    const first = await session.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: fresh });
     t.assertions.assert(
-      first?.type === "snapshot" && first.data.summary.description === created
-        && first.data.items.some((item) => item.type === "userMessage" && item.text === "hello"),
-      `agent run --description: ${JSON.stringify(first?.type === "snapshot" ? first.data.summary.description : first)}`,
+      Boolean(first?.summary?.id) && first.summary.description === created
+        && first.items.some((item) => item.type === "userMessage" && item.text === "hello"),
+      `agent run --description: ${JSON.stringify(Boolean(first?.summary?.id) ? first.summary.description : first)}`,
     );
 
     // A restart keeps both, and clearing works on the restarted daemon.
@@ -334,9 +334,9 @@ noticeCase(
     const reopened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       for (const [sessionId, expected] of [[id, line], [fresh, created]] as const) {
-        const reply = await reopened.client.call({ type: "session.get", payload: { sessionId } });
+        const reply = await reopened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
         t.assertions.assert(
-          reply?.type === "snapshot" && reply.data.summary.description === expected,
+          Boolean(reply?.summary?.id) && reply.summary.description === expected,
           `a restart lost the description of ${sessionId}`,
         );
       }

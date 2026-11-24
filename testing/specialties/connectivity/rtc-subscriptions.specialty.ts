@@ -158,16 +158,16 @@ client.connect();
         await page.waitForTimeout(5_000);
         const held = await page.evaluate(async () => {
           const p = (window as any).probe;
-          const reply = await p.client.call({ type: "workspace.list" });
+          const reply = await p.client.readObject("workspace-list");
           return {
-            reply: reply?.type,
+            catalog: Array.isArray(reply),
             state: p.client.connectionState,
             rtc: p.client.rtcState,
             logicalId: p.client.logicalConnectionId,
           };
         }).catch(diagnosticFailure);
         t.assertions.assert(
-          held.reply === "workspaces" && held.state === "ready" &&
+          held.catalog && held.state === "ready" &&
           held.rtc === "connected" && held.logicalId === rtcId,
           `RTC did not stay usable for 20 seconds (sample ${sample + 1}): ${JSON.stringify(held)}`,
         );
@@ -178,7 +178,7 @@ client.connect();
       await page.evaluate(async (id) => {
         const p = (window as any).probe;
         await p.attach(id);
-        await p.client.call({ type: "workspace.list" });
+        await p.client.readObject("workspace-list");
       }, sessionId);
       opened.mock.script({ text: "subscription result" });
       await t.flows.main.sendPrompt(opened.client, sessionId, "Respond briefly.");
@@ -209,7 +209,7 @@ client.connect();
       await page.waitForFunction(offset => (window as any).probe.repairs.length > offset, beforeUpgrade, { timeout: 10000 });
       relay.process.kill("SIGSTOP");
       try {
-        await page.evaluate(() => (window as any).probe.client.call({ type: "workspace.list" }));
+        await page.evaluate(() => (window as any).probe.client.readObject("workspace-list"));
         await opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: "during-baseline-outage" } });
         await page.waitForFunction(() => (window as any).probe.events.some((e: any) => e.event.type === "titleChanged" && e.event.title === "during-baseline-outage"), null, { timeout: 10000 });
         t.assertions.assert(await page.evaluate(() => (window as any).probe.client.connectionState === "ready"), "healthy RTC was lost with the relay");
@@ -230,10 +230,10 @@ client.connect();
       }, beforeFault, { timeout: 30000 }).catch(diagnosticFailure);
       const afterFault = await page.evaluate(async () => {
         const p = (window as any).probe;
-        const reply = await p.client.call({ type: "workspace.list" });
-        return { reply: reply?.type, state: p.client.connectionState };
+        const reply = await p.client.readObject("workspace-list");
+        return { catalog: Array.isArray(reply), state: p.client.connectionState };
       }).catch(diagnosticFailure);
-      t.assertions.assert(afterFault.reply === "workspaces" && afterFault.state === "ready", "new connection did not recover ordinary RPC");
+      t.assertions.assert(afterFault.catalog && afterFault.state === "ready", "new connection did not recover ordinary RPC");
       await opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: "after-reconnect" } });
       await page.waitForFunction(() => (window as any).probe.events.some((e: any) => e.event.type === "titleChanged" && e.event.title === "after-reconnect"));
       await page.evaluate(async (id) => {
@@ -242,7 +242,7 @@ client.connect();
         p.events.length = 0;
       }, sessionId);
       await opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: "while-unsubscribed" } });
-      await page.evaluate(() => (window as any).probe.client.call({ type: "workspace.list" }));
+      await page.evaluate(() => (window as any).probe.client.readObject("workspace-list"));
       const evidence = await page.evaluate(() => {
         const p = (window as any).probe;
         return { count: p.events.length, operations: p.operations };

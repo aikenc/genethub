@@ -76,9 +76,9 @@ defineJourney(
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       const listed = await (async (): Promise<Info[]> => {
-        const reply = await opened.client.call({ type: "workspace.list" });
-        if (reply?.type !== "workspaces") throw new Error(`workspace.list returned ${reply?.type}`);
-        return reply.data as unknown as Info[];
+        const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        if (!Array.isArray(reply)) throw new Error(`workspace.list returned ${typeof reply}`);
+        return reply as unknown as Info[];
       })();
       const root = listed.find((space) => space.name === "alice");
       t.assertions.assert(root, `alice is not registered: ${JSON.stringify(listed.map((s) => s.name))}`);
@@ -90,9 +90,9 @@ defineJourney(
         return reply as unknown as Listed[];
       };
       const snapshot = async (sessionId: string): Promise<{ items: Item[]; summary: { status: string } }> => {
-        const reply = await opened.client.call({ type: "session.get", payload: { sessionId } });
-        if (reply?.type !== "snapshot") throw new Error(`session.get returned ${reply?.type}`);
-        return reply.data as unknown as { items: Item[]; summary: { status: string } };
+        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
+        return reply as unknown as { items: Item[]; summary: { status: string } };
       };
       const reflections = () => sessionsOf(reflectSpace!.id);
       // The timer ticks once a second and the host may be busy with other cases: waits are generous and say which one gave up.

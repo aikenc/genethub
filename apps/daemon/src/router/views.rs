@@ -9,7 +9,7 @@ use genehub_proto::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{agent_error, error_code_name, hub_status, protocol_failure, remote_status};
+use super::{agent_error, hub_status, protocol_failure, record_operation, remote_status};
 use crate::{authz::Principal, state::Shared};
 use std::collections::BTreeMap;
 
@@ -310,7 +310,7 @@ async fn session_counts(
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SessionQuery {
     pub(crate) session_id: String,
 }
@@ -335,6 +335,89 @@ async fn preview_annotations(
     state
         .sessions
         .preview_annotations(&query.session_id)
+        .await
+        .map_err(protocol_failure)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoundLayerQuery {
+    session_id: String,
+    round_id: String,
+    cursor: Option<String>,
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SnapshotQuery {
+    session_id: String,
+    recent_rounds: Option<u32>,
+    before_item_id: Option<String>,
+}
+
+async fn session_summary(
+    state: &Shared,
+    _: &Principal,
+    query: SessionQuery,
+) -> Result<genehub_proto::SessionSummary, ProtocolError> {
+    state
+        .sessions
+        .metadata_summary(&query.session_id)
+        .await
+        .map_err(protocol_failure)
+}
+
+async fn session_snapshot(
+    state: &Shared,
+    _: &Principal,
+    query: SnapshotQuery,
+) -> Result<genehub_proto::SessionSnapshot, ProtocolError> {
+    match query.recent_rounds {
+        Some(limit) => {
+            state
+                .sessions
+                .history_snapshot(&query.session_id, limit, query.before_item_id.as_deref())
+                .await
+        }
+        None => state.sessions.snapshot(&query.session_id).await,
+    }
+    .map_err(protocol_failure)
+}
+
+async fn workspaces(
+    state: &Shared,
+    _: &Principal,
+    (): (),
+) -> Result<Vec<WorkspaceInfo>, ProtocolError> {
+    Ok(state.workspaces.list().await)
+}
+
+async fn round_layer(
+    state: &Shared,
+    _: &Principal,
+    query: RoundLayerQuery,
+) -> Result<genehub_proto::RoundLayer, ProtocolError> {
+    state
+        .sessions
+        .round_layer(
+            &query.session_id,
+            &query.round_id,
+            query.cursor.as_deref(),
+            query.limit,
+        )
+        .await
+        .map_err(protocol_failure)
+}
+
+async fn latest_round(
+    state: &Shared,
+    _: &Principal,
+    query: SessionQuery,
+) -> Result<Option<genehub_proto::RoundLayer>, ProtocolError> {
+    state
+        .sessions
+        .observed_latest_round(&query.session_id)
         .await
         .map_err(protocol_failure)
 }
@@ -479,15 +562,7 @@ async fn space_children(
             code: ErrorCode::BadRequest,
             message: format!("{error:#}"),
         });
-    state.diagnostics.record(
-        "rpc",
-        "agentSpace.children",
-        if result.is_ok() { "ok" } else { "error" },
-        result
-            .as_ref()
-            .err()
-            .map(|error| error_code_name(error.code)),
-    );
+    record_operation(state, "agentSpace.children", &result);
     result
 }
 
@@ -625,13 +700,7 @@ async fn directory_list(
 ) -> Result<DirectoryListing, ProtocolError> {
     let result = crate::workspace::list_directory(query.path.as_deref().map(Path::new))
         .map_err(protocol_failure);
-    let (outcome, code) = match &result {
-        Ok(_) => ("ok", None),
-        Err(error) => ("error", Some(error_code_name(error.code))),
-    };
-    state
-        .diagnostics
-        .record("rpc", "directory.list", outcome, code);
+    record_operation(state, "directory.list", &result);
     result
 }
 

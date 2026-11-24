@@ -47,8 +47,8 @@ defineSpecialty({
     t.assertions.assert(result.complete && result.sources.length === 2 && result.sources[0]!.sessions.some(s => s.id === sessionA) && result.sources[1]!.sessions.some(s => s.id === sessionB), "shared directory omitted source facts");
     t.assertions.assert(sockets === 2 && pageReads === 2 && peak <= 2, "summary opened duplicate clients or repeated the first page");
     directory.close(); directory = undefined;
-    const reply = await first.client.call({ type: "workspace.list" });
-    t.assertions.assert(reply?.type === "workspaces", "closing directory closed the active machine");
+    const reply = await first.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    t.assertions.assert(Array.isArray(reply), "closing directory closed the active machine");
     const borrower = await pool.acquire(original[1]!);
     borrower.release();
     t.assertions.assert(sockets === 2, "message consumer failed to reuse directory connection");
@@ -93,8 +93,8 @@ defineSpecialty({
     const began=performance.now();const front=await pool.acquire(targets[3]!,{foreground:true});borrowed.push(front);
     t.assertions.assert(performance.now()-began<4000&&sockets===4,"new foreground target was blocked by slow background holders");
     controller.abort();t.assertions.assert(await waiting==="cancelled","queued cancellation was not observed");
-    const reply=await front.client.call({type:"workspace.list"});
-    t.assertions.assert(reply?.type==="workspaces"&&front.client.connectionState==="ready","cancelled reader closed the foreground connection");
+    const reply=await front.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    t.assertions.assert(Array.isArray(reply)&&front.client.connectionState==="ready","cancelled reader closed the foreground connection");
     t.note(JSON.stringify({sockets,backgroundHeld:3,foregroundMs:Math.round(performance.now()-began)}));
   }finally{borrowed.forEach(lease=>lease.release());pool?.close();for(const node of nodes){node.client.close();node.daemon.stop();await node.mock.stop();}leases.slice(1).forEach(releaseLease);}
 });

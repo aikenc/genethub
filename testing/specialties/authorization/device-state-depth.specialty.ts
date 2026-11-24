@@ -34,8 +34,8 @@ authStateCase("long-name", "Long device names are not silently truncated", "a 51
 
 authStateCase("disconnect-preserves-authorization", "Disconnecting a device preserves its authorization record", "after a successful read and socket close, the same authenticated id and name remain listed exactly once", ["socket close revokes credential", "disconnect duplicates record", "authorization lost on cleanup"], async (t, opened) => {
   const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "connection-state");
-  const read = await paired.client.call({ type: "workspace.list" });
-  t.assertions.assert(read?.type === "workspaces", "paired device was not usable");
+  const read = await paired.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+  t.assertions.assert(Array.isArray(read), "paired device was not usable");
   paired.client.close();
   const matches = (await list(opened)).filter((item) => item.id === paired.deviceId);
   t.assertions.assert(matches.length === 1 && matches[0]?.name === "connection-state" && !("grants" in matches[0]), `authorization changed: ${JSON.stringify(matches)}`);
@@ -63,8 +63,8 @@ authStateCase("two-live-connections-one-entry", "Two live sockets for one creden
         t.assertions.assert(view!.filter(item => item.id === first.deviceId).length === 1, "two sockets made two devices");
         t.assertions.assert(!JSON.stringify(view).includes(first.credential.secret), "device subscription leaked the credential");
         first.client.close();
-        const reply = await second.call({ type: "workspace.list" });
-        t.assertions.assert(reply?.type === "workspaces" && device()?.connected === true, "closing one socket took the device offline");
+        const reply = await second.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        t.assertions.assert(Array.isArray(reply) && device()?.connected === true, "closing one socket took the device offline");
       } finally {
         first.client.close();
         second.close();
@@ -95,7 +95,7 @@ authStateCase("repeated-forgeries-preserve-code", "Repeated forged secrets do no
 });
 
 authStateCase("revoke-live-immediate", "Revoking a live credential takes effect immediately", "the connected client loses read access without reconnecting", ["revoke only applies on next dial", "authorization cached per socket"], async (t, opened) => {
-  const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "live-revoke"); try { await opened.client.call({ type: "device.revoke", payload: { deviceId: paired.deviceId } }); await reject(() => paired.client.call({ type: "workspace.list" }), "revoked live socket still read"); } finally { paired.client.close(); }
+  const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "live-revoke"); try { await opened.client.call({ type: "device.revoke", payload: { deviceId: paired.deviceId } }); await reject(() => paired.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"), "revoked live socket still read"); } finally { paired.client.close(); }
 });
 
 authStateCase("revoke-removes-list-entry", "Revocation removes the authorization record", "the revoked id disappears from device.list", ["revoke leaves reusable tombstone", "list reports stale authorization"], async (t, opened) => {
@@ -103,11 +103,11 @@ authStateCase("revoke-removes-list-entry", "Revocation removes the authorization
 });
 
 authStateCase("default-invite-can-read", "A default invitation includes usable read access", "the claimed full device lists workspaces with its stable identity and no live grant projection", ["default invite mints unusable credential", "effective read omitted from listing"], async (t, opened) => {
-  const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "default-invite"); try { const reply = await paired.client.call({ type: "workspace.list" }); t.assertions.assert(reply?.type === "workspaces", "default invite could not read"); const found = (await list(opened)).find((item) => item.id === paired.deviceId); t.assertions.assert(found?.id === paired.deviceId && !("grants" in found), `default device ${JSON.stringify(found)}`); } finally { paired.client.close(); }
+  const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "default-invite"); try { const reply = await paired.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); t.assertions.assert(Array.isArray(reply), "default invite could not read"); const found = (await list(opened)).find((item) => item.id === paired.deviceId); t.assertions.assert(found?.id === paired.deviceId && !("grants" in found), `default device ${JSON.stringify(found)}`); } finally { paired.client.close(); }
 });
 
 authStateCase("read-cannot-rename", "Paired credentials rename workspaces", "paired rename succeeds and the owner observes the new name", ["paired mutation remains unnecessarily restricted", "rename loses target identity"], async (t, opened) => {
-  const before = (await opened.client.call({ type: "workspace.list" })); const original = before?.type === "workspaces" ? before.data.find((item) => item.id === opened.workspaceId)?.name : undefined; const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "read-only-rename"); try { await paired.client.call({ type: "workspace.rename", payload: { workspaceId: opened.workspaceId, name: "paired-name" } }); const after = await opened.client.call({ type: "workspace.list" }); t.assertions.assert(after?.type === "workspaces" && after.data.find((item) => item.id === opened.workspaceId)?.name === "paired-name" && original !== "paired-name", "paired rename was not visible"); } finally { paired.client.close(); }
+  const before = (await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")); const original = Array.isArray(before) ? before.find((item) => item.id === opened.workspaceId)?.name : undefined; const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "read-only-rename"); try { await paired.client.call({ type: "workspace.rename", payload: { workspaceId: opened.workspaceId, name: "paired-name" } }); const after = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); t.assertions.assert(Array.isArray(after) && after.find((item) => item.id === opened.workspaceId)?.name === "paired-name" && original !== "paired-name", "paired rename was not visible"); } finally { paired.client.close(); }
 });
 
 authStateCase("read-cannot-write-file", "Paired credentials write files", "paired file.write produces exact disk bytes", ["paired file write remains unnecessarily restricted", "write targets the wrong file"], async (t, opened) => {
@@ -135,7 +135,7 @@ authStateCase("read-grants-survive-recovery", "A recovered full device retains i
       const old = client.logicalConnectionId, count = link.connections(); link.cut();
       await t.tools.waitUntil(() => link.connections() > count && client.connectionState === "ready", 15000);
       t.assertions.assert(client.logicalConnectionId !== old, "physical loss retained the old endpoint");
-      t.assertions.assert((await client.call({ type: "workspace.list" }))?.type === "workspaces", "legal read lost after recovery");
+      t.assertions.assert(Array.isArray((await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "legal read lost after recovery");
       await pairedWrite();
       t.assertions.fileEquals(opened.workspaceRoot,"recovery-forbidden.txt","bad");
     } finally { client.close(); await link.stop(); }

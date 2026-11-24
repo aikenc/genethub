@@ -1,5 +1,4 @@
-import type { SessionPageResult, SessionSummary } from "@genehub/proto";
-import { requestNameForView } from "./sync-views";
+import type { SessionPageResult, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type {
   Call,
   HelloResult,
@@ -168,10 +167,6 @@ export class FakeSocket implements WebSocketLike {
       this.background(source.pending);
       return;
     }
-    if (stream?.requestHead.method === "sync" && payload) {
-      this.replyScope(id, new Map([["result", payload]]));
-      return;
-    }
     const bytes = payload === undefined
       ? new Uint8Array()
       : new TextEncoder().encode(JSON.stringify(payload));
@@ -315,7 +310,7 @@ export class FakeSocket implements WebSocketLike {
     if (method === "sync") {
       const request = JSON.parse(new TextDecoder().decode(body)) as SyncRead;
       this.sent.push({
-        id, type: request.watch ? method : requestNameForView(request.scope) ?? request.scope,
+        id, type: request.watch ? method : request.scope,
         payload: request.query && typeof request.query === "object" ? request.query as Record<string, unknown> : { ...request },
       });
       this.streams.set(id, stream);
@@ -460,12 +455,12 @@ export function fixtureSessionPage(sessions: SessionSummary[]): SessionPageResul
 /** Unit-only projection for narrow store clients that do not construct a carrier. */
 export async function fixtureCatalogSource(client: Client): Promise<MachineSummary> {
   const [projects, history] = await Promise.all([
-    client.call({ type: "workspace.list" }),
+    client.readObject?.<WorkspaceInfo[]>("workspace-list"),
     client.readObject?.<SessionPageResult[]>("session.page", {
       requests: [{ workspaceId: null, cursor: null, limit: 100 }], includeArchived: true,
     }),
   ]);
-  const workspaces = projects?.type === "workspaces" ? projects.data : [];
+  const workspaces = projects ?? [];
   const sessions = history?.[0]?.sessions ?? [];
   const id = client.identity?.machineId ?? "test-machine";
   const at = new Date().toISOString();

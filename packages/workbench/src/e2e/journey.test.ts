@@ -127,12 +127,12 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
      * the user has not seen working yet.
      */
     it("comes with somewhere to work before the user has picked anything", async () => {
-      const reply = await client.call({ type: "workspace.list" });
-      expect(reply?.type).toBe("workspaces");
-      if (reply?.type !== "workspaces") return;
+      const reply = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      expect(Array.isArray(reply)).toBe(true);
+      if (!Array.isArray(reply)) return;
 
       const expected = realpathSync(path.join(homeDir, "GeneHub"));
-      expect(reply.data.map((entry) => entry.root)).toContain(expected);
+      expect(reply.map((entry) => entry.root)).toContain(expected);
       expect(
         existsSync(expected),
         "the folder is created, not just recorded",

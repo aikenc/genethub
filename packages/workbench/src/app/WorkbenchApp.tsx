@@ -723,17 +723,12 @@ export function App({
         return onMachine(machine, async (client) => {
           const [agents, workspaces, settings] = await Promise.all([
             client.readObject<import("@genehub/proto").AgentInfo[]>("agents"),
-            client.call({ type: "workspace.list" }),
+            client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"),
             client.readObject<Settings>("settings"),
           ]);
-          if (
-            workspaces?.type !== "workspaces"
-          ) {
-            throw new Error("目标机器没有返回标签配置、执行引擎和项目列表。");
-          }
           return {
             agents,
-            workspaces: workspaces.data,
+            workspaces,
             agentPreferences: settings.agentPreferences,
           };
         });

@@ -85,9 +85,9 @@ defineSpecialty({
     const nextEndpoint = daemonEndpoint(opened.daemon);
     t.assertions.assert(nextEndpoint.localServerProof.machineId === initialEndpoint.localServerProof.machineId, "recovery replaced machine identity");
     recoveredClient = await connectProductClient(nextEndpoint);
-    const snapshot = await recoveredClient.call({ type: "session.get", payload: { sessionId } });
-    t.assertions.assert(snapshot?.type === "snapshot" && snapshot.data.summary.title === "Saved before real Host crash", "saved conversation did not survive crash");
-    t.assertions.assert(snapshot?.type === "snapshot" && snapshot.data.summary.status === "idle", "idle history was unexpectedly executed on recovery");
+    const snapshot = await recoveredClient.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+    t.assertions.assert(Boolean(snapshot?.summary?.id) && snapshot.summary.title === "Saved before real Host crash", "saved conversation did not survive crash");
+    t.assertions.assert(Boolean(snapshot?.summary?.id) && snapshot.summary.status === "idle", "idle history was unexpectedly executed on recovery");
     const starts = await Promise.all(Array.from({ length: 4 }, () => cli(["daemon", "start"])));
     t.assertions.assert(starts.every(r => r.code === 0 && Number(parseJson(r.stdout).pid) === Number(replacement.pid)), "concurrent starts did not preserve one Host");
     recoveredClient.close(); recoveredClient = undefined;

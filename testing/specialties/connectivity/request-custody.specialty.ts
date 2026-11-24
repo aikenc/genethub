@@ -26,15 +26,15 @@ defineSpecialty({
     await t.tools.waitUntil(() => link.stats().forwardedBytes[1]! - before.forwardedBytes[1]! >= 16 * 1024, 3000);
     const cancelled = performance.now(); stream.reset(1);
     const began = performance.now();
-    const reply = await client.call({ type: "workspace.list" }), queryMs = Math.round(performance.now() - began);
+    const reply = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"), queryMs = Math.round(performance.now() - began);
     await new Promise(resolve => setTimeout(resolve, 1500));
-    const next = performance.now(), second = await client.call({ type: "workspace.list" });
+    const next = performance.now(), second = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     const secondQueryMs = Math.round(performance.now() - next), observationMs = Math.round(performance.now() - cancelled);
     const sourceStarted = existsSync(join(o.workspaceRoot, "custody-started"));
-    t.note(JSON.stringify({ sourceStarted, observationMs, queryMs, secondQueryMs, secondReplyOk: second?.type === "workspaces", replyOk: reply?.type === "workspaces", writeState,
+    t.note(JSON.stringify({ sourceStarted, observationMs, queryMs, secondQueryMs, secondReplyOk: Array.isArray(second), replyOk: Array.isArray(reply), writeState,
       ownerRetained: !!owner && client.logicalConnectionId === owner,
       nodeFlows: pool.nodeFlowIds.length, physical: link.stats().accepted, browserConnections: pool.browserFaults[0]!.connections(), wire: link.stats() }));
-    t.assertions.assert(!sourceStarted && secondQueryMs <= 1500 && reply?.type === "workspaces" && second?.type === "workspaces",
+    t.assertions.assert(!sourceStarted && secondQueryMs <= 1500 && Array.isArray(reply) && Array.isArray(second),
       "cancel or management never recovered behind the uploaded body");
     t.assertions.assert(!!owner && client.logicalConnectionId === owner && pool.nodeFlowIds.length === 1 && link.stats().accepted === 1 && pool.browserFaults[0]!.connections() === 1, "cancel replaced a peer/socket");
   } finally { stream.reset(1); client.close(); await Promise.allSettled(write ? [write] : []); await pool.dispose(); }

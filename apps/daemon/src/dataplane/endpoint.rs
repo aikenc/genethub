@@ -1242,31 +1242,18 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
 }
 
 pub(super) fn diagnostic_id(metadata: &serde_json::Value) -> Option<String> {
-    metadata
-        .get("diagnosticId")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| {
-            !value.is_empty()
-                && value.len() <= 96
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-        })
-        .map(str::to_string)
+    diagnostic_field(metadata, "diagnosticId", 96)
 }
 
 fn diagnostic_operation(metadata: &serde_json::Value) -> Option<String> {
-    metadata
-        .get("operation")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| {
-            !value.is_empty()
-                && value.len() <= 128
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-        })
-        .map(str::to_string)
+    diagnostic_field(metadata, "operation", 128)
+}
+
+fn diagnostic_field(metadata: &serde_json::Value, key: &str, limit: usize) -> Option<String> {
+    let value = metadata.get(key)?.as_str()?;
+    (!value.is_empty() && value.len() <= limit
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')))
+        .then(|| value.to_owned())
 }
 
 fn support_stream_operation(method: &str) -> Option<&'static str> {
@@ -1336,15 +1323,7 @@ pub(super) async fn send_protocol_error(
         ErrorCode::WebProtocol => 426,
         ErrorCode::Internal => 500,
     };
-    stream
-        .respond(&ExchangeResponseHead {
-            status,
-            metadata: serde_json::Value::Null,
-            body_length: Some(0),
-            error: Some(error),
-        })
-        .await?;
-    stream.finish().await
+    send_error(stream, status, error.code, error.message).await
 }
 
 pub(crate) async fn send_error(

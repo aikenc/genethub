@@ -89,9 +89,9 @@ defineSpecialty({
     }, 5000);
     t.assertions.assert(!aDone, "A finished before the downstream fault");
     const controlStarted = performance.now();
-    const control = await b.call({ type: "workspace.list" });
+    const control = await b.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     const controlMs = performance.now() - controlStarted;
-    t.assertions.assert(control?.type === "workspaces" && controlMs < 1200, "independent B control path is unhealthy");
+    t.assertions.assert(Array.isArray(control) && controlMs < 1200, "independent B control path is unhealthy");
     const faultBytes = uplink.stats().clientToTargetBytes;
     const heldBytes = stalledLeg.heldBytes().server;
     let released = false;
@@ -118,8 +118,8 @@ defineSpecialty({
     void smallTask.catch(() => {});
     await new Promise(resolve => setTimeout(resolve, 100));
     const followingStarted = performance.now();
-    const following = b.call({ type: "workspace.list" }).then(reply => ({
-      replyType: reply?.type, elapsedMs: performance.now() - followingStarted,
+    const following = b.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").then(reply => ({
+      catalog: Array.isArray(reply), elapsedMs: performance.now() - followingStarted,
     }));
     void following.catch(() => {});
     const small = await smallTask;
@@ -143,7 +143,7 @@ defineSpecialty({
     const summary = JSON.stringify({ baselineMs, controlMs, busyMs, followingControl, completedBeforeRelease,
       peers, concurrent, heldBytes, faultBytes, retained, hashesMatch });
     t.note(summary);
-    t.assertions.assert(followingControl.replyType === "workspaces" && followingControl.elapsedMs < 1200,
+    t.assertions.assert(followingControl.catalog && followingControl.elapsedMs < 1200,
       `RPC behind a paced preview blocked: ${summary}`);
     t.assertions.assert(concurrent.every(row => row.ms < 1200 && row.hashes.every(hash => hash === smallHash)) &&
       healthy.every((client, i) => client.logicalConnectionId === ids[i]), `concurrent peers starved or replaced: ${summary}`);

@@ -22,8 +22,8 @@ for(const width of [744,1280])defineSpecialty({
     await a.client.call({type:"session.updateMeta",payload:{sessionId:sid,title:"源团队前台"}});
     writeFileSync(join(t.env.workspace,"agent-space.genet.json"),JSON.stringify({schema:"agent-space.v1",name:"源团队",description:"源团队",agents:[],skills:[],skillProviders:[],folders:[{path:"."}],members:[{machineId:b.client.identity!.machineId,workspaceId:b.workspaceId,name:"qa"}]}));
     await t.tools.waitUntil(async()=>{
-      const listed=await a.client.call({type:"workspace.list"});
-      return Boolean(listed?.type==="workspaces" && listed.data.find(w=>w.id===a.workspaceId)?.agentSpace?.members?.some(m=>m.machineId===b!.client.identity!.machineId && m.workspaceId===b!.workspaceId));
+      const listed=await a.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      return Boolean(Array.isArray(listed) && listed.find(w=>w.id===a.workspaceId)?.agentSpace?.members?.some(m=>m.machineId===b!.client.identity!.machineId && m.workspaceId===b!.workspaceId));
     },35000);
     const targets=[a,b].map((o,i)=>({id:o.client.identity!.machineId,deviceHandle:o.client.identity!.machineId,label:i?"机器乙 · Mac":"机器甲",online:true,kind:"remote" as const}));
     browser=await openWorkbenchPage(t.openRoot,()=>daemonEndpoint(a.daemon),a.workspaceId,sid,{viewport:{width,height:1133},hasTouch:width===744},{trace:false},{targets:()=>targets,endpoint:id=>daemonEndpoint(id===targets[0]!.id?a.daemon:b!.daemon)});

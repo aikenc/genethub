@@ -47,7 +47,7 @@ for(const nodes of [1,2])for(const outage of [false,true])defineSpecialty({
     const samples:Array<{atMs:number;ms:number;ok:boolean}>=[];
     while(performance.now()-start<26000){
       const atMs=Math.round(performance.now()-start),began=performance.now();let ok=false;
-      try{ok=(await control.call({type:"workspace.list"}))?.type==="workspaces";}catch{/* A full outage may exceed a single bounded RPC. */}
+      try{ok=Array.isArray((await control.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")));}catch{/* A full outage may exceed a single bounded RPC. */}
       samples.push({atMs,ms:Math.round(performance.now()-began),ok});await pause(250);
     }
     const kernel=netem.stats();netem.restore();
@@ -60,10 +60,10 @@ for(const nodes of [1,2])for(const outage of [false,true])defineSpecialty({
     };
     const exact=results?.length===3&&results.every((r,i)=>r!==null&&exactBody(r,i));
     const body=pool.clients[nodes===1?0:1]!;
-    const freshBody=(await body.call({type:"workspace.list"}))?.type==="workspaces";
+    const freshBody=Array.isArray((await body.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")));
     const starts=readFileSync(join(o.workspaceRoot,"kernel-starts"),"utf8").trim().split("\n").sort();
     let recoveryError:string|undefined;
-    const recovered=await control.call({type:"workspace.list"}).then(r=>r?.type==="workspaces",(error:unknown)=>{
+    const recovered=await control.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").then(r=>Array.isArray(r),(error:unknown)=>{
       recoveryError=error instanceof Error?`${error.name}: ${error.message.slice(0,200)}`:"non-Error rejection";return false;
     });
     const after=samples.filter(s=>s.atMs>12000),sorted=samples.filter(s=>s.ok).map(s=>s.ms).sort((a,b)=>a-b);

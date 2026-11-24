@@ -42,9 +42,9 @@ function contractCase(
 }
 
 async function snapshot(session: Session) {
-  const reply = await session.client.call({ type: "session.get", payload: { sessionId: session.sessionId } });
-  if (reply?.type !== "snapshot") throw new Error(`session.get returned ${reply?.type}`);
-  return reply.data;
+  const reply = await session.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+  if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
+  return reply;
 }
 
 const completed = (session: Session) => session.events.filter((event) => event.type === "turnCompleted").length;
@@ -79,12 +79,12 @@ contractCase(
       for (let i = 0; i < 2; i += 1) {
         await t.flows.main.sendPrompt(next.client, session.sessionId, `Disconnected execution ${i}.`);
         await t.tools.waitUntil(async () => {
-          const reply = await next!.client.call({ type: "session.get", payload: { sessionId: session.sessionId } });
-          return reply?.type === "snapshot" && reply.data.summary.status === "idle";
+          const reply = await next!.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+          return Boolean(reply?.summary?.id) && reply.summary.status === "idle";
         }, 15_000);
       }
-      const current = await next.client.call({ type: "session.get", payload: { sessionId: session.sessionId } });
-      t.assertions.assert(current?.type === "snapshot" && current.data.seq > oldSeq, "the new daemon did not overlap the old cursor");
+      const current = await next.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+      t.assertions.assert(Boolean(current?.summary?.id) && current.seq > oldSeq, "the new daemon did not overlap the old cursor");
       release();
       await t.tools.waitUntil(() => reset !== undefined, 20_000).catch(() => { throw new Error("original subscriber never resynced after new daemon: state=" + observer.connectionState); });
       t.assertions.assert(reset === true && recovered.includes("Disconnected execution 1."),
@@ -138,8 +138,8 @@ contractCase(
       for (let i = 0; i < 2; i += 1) {
         const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
         reopenings.push(opened);
-        const reply = await opened.client.call({ type: "session.get", payload: { sessionId: session.sessionId } });
-        const kept = reply?.type === "snapshot" ? reply.data.items.filter((item) => item.type === "assistantMessage"
+        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+        const kept = Boolean(reply?.summary?.id) ? reply.items.filter((item) => item.type === "assistantMessage"
           && item.text.includes("checkpoint-prefix") && item.text.includes("checkpoint-tail")) : [];
         t.assertions.assert(kept.length === 2 && new Set(kept.map(item => item.id)).size === 2
           && kept.some(item => item.id === firstId) && kept.some(item => item.id === secondId), `recovery ${i + 1} lost or duplicated an execution after an append failure`);
@@ -293,9 +293,9 @@ contractCase(
       for (let i = 0; i < 2; i += 1) {
         const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
         reopened.push(opened);
-        const reply = await opened.client.call({ type: "session.get", payload: { sessionId: session.sessionId } });
-        t.assertions.assert(reply?.type === "snapshot", "recovery did not return a snapshot");
-        const items = reply?.type === "snapshot" ? reply.data.items : [];
+        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+        t.assertions.assert(Boolean(reply?.summary?.id), "recovery did not return a snapshot");
+        const items = Boolean(reply?.summary?.id) ? reply.items : [];
         const matches = items.filter((item) => item.type === "assistantMessage" && item.text.includes("checkpoint-prefix") && item.text.includes("checkpoint-tail"));
         t.assertions.assert(matches.length === 1, `recovery ${i + 1} lost or duplicated the silent tail: ${JSON.stringify(items)}`);
         opened.client.close();

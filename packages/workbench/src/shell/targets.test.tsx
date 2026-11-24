@@ -247,13 +247,12 @@ describe("switching from the sidebar", () => {
         onEvent: () => () => {},
         onPty: () => () => {},
         readObject: async (scope: string) => scope === "session.page" ? fixtureSessionPage([summary])
+          : scope === "workspace-list" ? [remote ? remoteWorkspace : sourceWorkspace]
           : scope === "agents" ? [agent(remote ? "claude" : "codex", !remote)]
           : {presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor(remote ? "claude" : "codex")},
         call: async (request: Request): Promise<Reply | null> => {
           calls.push(request);
           switch (request.type) {
-            case "workspace.list":
-              return { type: "workspaces", data: [remote ? remoteWorkspace : sourceWorkspace] };
             case "session.forkExport":
               return {
                 type: "forkTransfer",
@@ -439,13 +438,12 @@ describe("switching from the sidebar", () => {
       onEvent: () => () => {},
       onPty: () => () => {},
       readObject: async (scope: string) => scope === "session.page" ? fixtureSessionPage([sourceSession])
+        : scope === "workspace-list" ? [workspace]
         : scope === "agents" ? [cursor]
         : {presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor("cursor")},
       call: async (request: Request): Promise<Reply | null> => {
         calls.push(request);
         switch (request.type) {
-          case "workspace.list":
-            return { type: "workspaces", data: [workspace] };
           case "session.fork":
             return { type: "session", data: forkedSession };
           default:

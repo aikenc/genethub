@@ -26,15 +26,15 @@ defineJourney(
     await first.mock.stop();
     const second = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
-      const listed = await second.client.call({ type: "workspace.list" });
+      const listed = await second.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(
-        listed?.type === "workspaces" && listed.data.some((item) => item.id === first.workspaceId),
+        Array.isArray(listed) && listed.some((item) => item.id === first.workspaceId),
         "workspace id changed across restart",
       );
-      const got = await second.client.call({ type: "session.get", payload: { sessionId } });
+      const got = await second.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       t.assertions.assert(
-        got?.type === "snapshot" || got?.type === "session",
-        `session.get returned ${got?.type}`,
+        got?.summary?.id === sessionId,
+        `session.get returned ${typeof got}`,
       );
     } finally {
       second.client.close();

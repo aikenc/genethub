@@ -59,8 +59,8 @@ defineSpecialty({
       t.assertions.assert(reply?.type === "session" && reply.data.workspaceId === other.data.id, `${operation.type} lost its destination to the connection locator`);
       if (reply?.type !== "session") throw new Error(`${operation.type} returned no Session`);
       ids.add(reply.data.id);
-      const snapshot = await opened.client.call({type:"session.get",payload:{sessionId:reply.data.id}});
-      t.assertions.assert(snapshot?.type === "snapshot" && snapshot.data.summary.workspaceId === other.data.id && snapshot.data.summary.cwd === root, `${operation.type} persisted in the wrong workspace`);
+      const snapshot = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:reply.data.id });
+      t.assertions.assert(Boolean(snapshot?.summary?.id) && snapshot.summary.workspaceId === other.data.id && snapshot.summary.cwd === root, `${operation.type} persisted in the wrong workspace`);
     }
     t.assertions.assert(ids.size === operations.length, "independent create/fork/import operations reused a Session identity");
     t.note("Full Cloud connection: cross-project Space, actual Agent file effect, preview and all five routed/concrete create/fork/import destination paths. Share identity restrictions are covered separately.");

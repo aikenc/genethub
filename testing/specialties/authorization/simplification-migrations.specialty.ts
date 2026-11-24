@@ -70,8 +70,8 @@ migration("history", "Legacy Workflow context is readable and forkable but neith
     writeFileSync(file,JSON.stringify(meta));
     t.assertions.assert(runGenet(opened.daemon.genet,["daemon","start"],opened.daemon.env).code===0,"restart failed");
     client=await connectProductClient({...daemonEndpoint(opened.daemon)});
-    const history=await client.call({type:"session.get",payload:{sessionId:opened.sessionId}});
-    t.assertions.assert(history?.type==="snapshot"&&history.data.summary.historyOnly===true&&!("managed"in history.data.summary),"legacy execution became normal running metadata");
+    const history=await client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:opened.sessionId });
+    t.assertions.assert(Boolean(history?.summary?.id)&&history.summary.historyOnly===true&&!("managed"in history.summary),"legacy execution became normal running metadata");
     await t.assertions.expectProtocolCode(()=>client!.call({type:"session.send",payload:{sessionId:opened.sessionId,messageId:"must-not-replay",text:"must not execute",attachments:[],artifactPreviewBaseUrl:null,continuesRound:null}}),"badRequest");
     const fork=await client.call({type:"session.fork",payload:{sessionId:opened.sessionId,turnId:completed.turnId,target:{agentId:"genet",workspaceId:opened.workspaceId,runtimeValues:{}}}});
     t.assertions.assert(fork?.type==="session"&&!fork.data.historyOnly,"fork retained retired control binding");
@@ -107,12 +107,12 @@ migration("space-config", "Old Space records migrate once without losing new com
     writeFileSync(file,JSON.stringify(config));
     t.assertions.assert(runGenet(opened.daemon.genet,["daemon","start"],opened.daemon.env).code===0,"valid legacy migration failed");
     client=await connectProductClient({...daemonEndpoint(opened.daemon)});
-    const listed=await client.call({type:"workspace.list"});
-    if(listed?.type!=="workspaces")throw new Error("migrated workspace list missing");
-    const root=listed.data.find(w=>w.id===opened.workspaceId),child=listed.data.find(w=>w.id===second.data.id);
+    const listed=await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    if(!Array.isArray(listed))throw new Error("migrated workspace list missing");
+    const root=listed.find(w=>w.id===opened.workspaceId),child=listed.find(w=>w.id===second.data.id);
     t.assertions.assert(root?.agentSpace?.components.some(c=>c.componentId==="worker"&&c.role==="coder"),"legacy entry overwrote an existing component");
     t.assertions.assert(child?.agentSpace?.parentWorkspaceId===opened.workspaceId&&child.agentSpace.components.some(c=>c.role==="tester"),"legacy tree or role was lost");
-    t.assertions.assert(listed.data.every(w=>!("pipeSpace"in w)),"removed projection leaked into the current protocol");
+    t.assertions.assert(listed.every(w=>!("pipeSpace"in w)),"removed projection leaked into the current protocol");
     const saved=JSON.parse(readFileSync(file,"utf8"));
     t.assertions.assert(!("pipeSpaces"in saved)&&saved.agentSpaces.some((s:{workspaceId:string})=>s.workspaceId===second.data.id),"legacy data was not durably migrated");
   } finally {client?.close();opened.client.close();opened.daemon.stop();await opened.mock.stop();}

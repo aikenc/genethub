@@ -10,7 +10,7 @@ use tokio::sync::{watch, Mutex};
 
 use super::endpoint::{send_error, PeerServices, ServerStream};
 use super::sync_publication::Publication;
-use crate::authz::{Principal, StreamMethod};
+use crate::authz::StreamMethod;
 
 pub(super) type Objects = BTreeMap<String, Value>;
 
@@ -181,69 +181,51 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         ViewMode::FileTree | ViewMode::Git => {
             handle_workspace_view(stream, services, request, view.mode).await
         }
-        mode if base_view
-            && (mode == ViewMode::NativeWatch || mode == ViewMode::Processes && request.watch) =>
-        {
+        mode if request.known_items.is_none() && (
+            base_view && (mode == ViewMode::NativeWatch || mode == ViewMode::Processes && request.watch)
+            || request.watch && matches!(mode, ViewMode::SessionWatch(_))
+        ) => {
             let state = &services.state;
             let caller = services.principal();
             let scope = request.scope.clone();
-            let source = crate::router::views::registered_projection(state, &scope)
-                .expect("a registered watch supplies its projection");
+            let query = request.query.clone();
+            let session_source;
+            let source = if let ViewMode::SessionWatch(view) = mode {
+                let Ok(session) = serde_json::from_value::<crate::router::views::SessionQuery>(query.clone().unwrap_or_default()) else {
+                    return send_error(stream, 400, ErrorCode::BadRequest, "invalid view query").await;
+                };
+                session_source = match state.sessions.observe_view(&session.session_id, view).await {
+                    Ok(source) => source,
+                    Err(error) => return send_error(stream, 404, ErrorCode::NotFound, error.to_string()).await,
+                };
+                &*session_source
+            } else {
+                crate::router::views::registered_projection(state, &scope)
+                    .expect("a registered watch supplies its projection")
+            };
             let _observation = (mode == ViewMode::Processes).then(|| {
                 // External registrations can change while nobody watches.
                 if source.invalidation.receiver_count() == 0 {
                     source.invalidate();
                 }
                 state.processes.observation.open(
-                    &state.processes,
-                    caller.is_full(),
-                    &state.paths.root.join("service-previews"),
+                    &state.processes, caller.is_full(), &state.paths.root.join("service-previews"),
                 )
             });
             handle_projection(stream, services, source, request, || async {
-                crate::router::views::snapshot(state, &caller, &scope, None)
-                    .await
-                    .map_err(|error| anyhow::anyhow!(error.message))
-            })
-            .await
-        }
-        ViewMode::SessionWatch(view) if request.watch && request.known_items.is_none() => {
-            let state = &services.state;
-            let caller = services.principal();
-            let query = request.query.clone().unwrap_or_default();
-            let session: crate::router::views::SessionQuery = match serde_json::from_value(query) {
-                Ok(session) => session,
-                Err(_) => {
-                    return send_error(stream, 400, ErrorCode::BadRequest, "invalid view query")
-                        .await
-                }
-            };
-            let source = match state.sessions.observe_view(&session.session_id, view).await {
-                Ok(source) => source,
-                Err(error) => {
-                    return send_error(stream, 404, ErrorCode::NotFound, error.to_string()).await
-                }
-            };
-            let scope = request.scope.clone();
-            let query = request.query.clone();
-            handle_projection(stream, services, &source, request, || async {
                 crate::router::views::snapshot(state, &caller, &scope, query.clone())
                     .await
                     .map_err(|error| anyhow::anyhow!(error.message))
-            })
-            .await
+            }).await
         }
         ViewMode::Directory if request.known.is_none() && request.query.is_none() => {
             handle_directory(stream, services, request).await
         }
-        mode if request.known_items.is_none()
-            && (mode == ViewMode::History
-                || !request.watch
-                    && (matches!(mode, ViewMode::NativeRead | ViewMode::SessionWatch(_))
-                        || mode == ViewMode::Processes && request.known.is_none()
-                        || !view.reads.is_empty() && request.known.is_none())) =>
+        mode if !request.watch && request.known_items.is_none()
+            && (matches!(mode, ViewMode::NativeRead | ViewMode::SessionWatch(_))
+                || request.known.is_none() && mode == ViewMode::Processes) =>
         {
-            handle_read_view(stream, services, request, mode).await
+            handle_read_view(stream, services, request).await
         }
         _ => {
             send_error(
@@ -261,30 +243,9 @@ async fn handle_read_view(
     stream: &mut ServerStream,
     services: &PeerServices,
     mut request: SyncRead,
-    mode: genehub_proto::registry::ViewMode,
 ) -> Result<()> {
-    use genehub_proto::{registry::ViewMode, session_views};
-    let state = &services.state;
-    let caller = services.principal();
     let query = request.query.take();
-    let result = if matches!(
-        mode,
-        ViewMode::NativeRead | ViewMode::SessionWatch(_) | ViewMode::Processes
-    ) {
-        crate::router::views::snapshot(state, &caller, &request.scope, query).await
-    } else {
-        let Ok(query) = session_views::read_request(&request.scope, query) else {
-            return send_error(stream, 400, ErrorCode::BadRequest, "invalid view query").await;
-        };
-        if request.watch {
-            return follow_session_view(stream, services, &caller, request, query).await;
-        }
-        match crate::router::handle(state, services.access.transport, &caller, query).await {
-            Ok(reply) => Ok(session_views::project_reply(reply)?),
-            Err(error) if mode == ViewMode::History => Err(error),
-            Err(error) => return send_error(stream, 400, error.code, error.message).await,
-        }
-    };
+    let result = crate::router::views::snapshot(&services.state, &services.principal(), &request.scope, query).await;
     read_snapshot(stream, services, &request, result).await
 }
 
@@ -294,18 +255,10 @@ async fn read_snapshot(
     request: &SyncRead,
     result: Result<Objects, genehub_proto::ProtocolError>,
 ) -> Result<()> {
-    match result {
-        Ok(objects) => finish_snapshot(stream, services, request, objects).await,
-        Err(error) => super::endpoint::send_protocol_error(stream, error).await,
-    }
-}
-
-async fn finish_snapshot(
-    stream: &mut ServerStream,
-    services: &PeerServices,
-    request: &SyncRead,
-    objects: Objects,
-) -> Result<()> {
+    let objects = match result {
+        Ok(objects) => objects,
+        Err(error) => return super::endpoint::send_protocol_error(stream, error).await,
+    };
     let snapshot = Snapshot::new(objects)?;
     let batch = snapshot.batch(None, request.known.as_deref());
     if respond_and_write(stream, services, &batch, snapshot_limit(request)).await? {
@@ -322,56 +275,6 @@ fn snapshot_limit(request: &SyncRead) -> usize {
     } else {
         genehub_proto::MAX_SYNC_MESSAGE_BYTES
     }
-}
-
-async fn follow_session_view(
-    stream: &mut ServerStream,
-    services: &PeerServices,
-    caller: &Principal,
-    request: SyncRead,
-    query: genehub_proto::Request,
-) -> Result<()> {
-    use genehub_proto::registry::ObservedSessionView;
-    use genehub_proto::{Reply, Request};
-    let (session_id, view) = match &query {
-        Request::RoundTrunkList {
-            session_id,
-            round_id,
-            cursor: None,
-            limit: Some(20),
-        } if round_id == "latest" => (session_id, ObservedSessionView::LatestRound),
-        _ => {
-            return send_error(
-                stream,
-                400,
-                ErrorCode::BadRequest,
-                "view cannot be observed",
-            )
-            .await
-        }
-    };
-    if !caller.permits(&query) || !may_publish(services) {
-        return send_revoked(stream).await;
-    }
-    let sessions = &services.state.sessions;
-    let source = match sessions.observe_view(session_id, view).await {
-        Ok(source) => source,
-        Err(error) => return send_error(stream, 404, ErrorCode::NotFound, error.to_string()).await,
-    };
-    handle_projection(stream, services, &source, request, || async {
-        let reply = match view {
-            ObservedSessionView::Drafts | ObservedSessionView::Annotations => {
-                unreachable!("session state uses registered observers")
-            }
-            ObservedSessionView::LatestRound => sessions
-                .observed_latest_round(session_id)
-                .await?
-                .map(Reply::RoundLayer)
-                .unwrap_or(Reply::Ack),
-        };
-        Ok(genehub_proto::session_views::project_reply(reply)?)
-    })
-    .await
 }
 
 async fn handle_workspace_view(
@@ -477,7 +380,7 @@ where
         if !may_publish(services) {
             break;
         }
-        if request.scope == "round.trunk.list" {
+        if request.scope == "round.latest" {
             // Bound recompute while the visible trunk receives a burst of tool items.
             tokio::time::sleep(std::time::Duration::from_millis(125)).await;
             changes.borrow_and_update();

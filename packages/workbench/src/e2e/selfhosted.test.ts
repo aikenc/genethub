@@ -158,8 +158,8 @@ describe.skipIf(
 
     // Being in means being all the way in: the same workbench, over a relay
     // that was never asked whether this was allowed.
-    const workspaces = await paired.call({ type: "workspace.list" });
-    expect(workspaces?.type).toBe("workspaces");
+    const workspaces = await paired.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    expect(Array.isArray(workspaces)).toBe(true);
     expect(paired.identity?.fingerprint).toBe(machine.fingerprint);
 
     const stranger = new Client({
@@ -185,9 +185,9 @@ describe.skipIf(
     const opened = await owner.call({ type: "workspace.open", payload: { root: workspaceRoot } });
     if (opened?.type !== "workspace") throw new Error("the preview workspace was not opened");
     const first = await pairedClient("预览浏览器一");
-    const workspaces = await first.call({ type: "workspace.list" });
-    const offered = workspaces?.type === "workspaces"
-      ? workspaces.data.find(workspace => workspace.id === opened.data.id) : undefined;
+    const workspaces = await first.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const offered = Array.isArray(workspaces)
+      ? workspaces.find(workspace => workspace.id === opened.data.id) : undefined;
     if (!offered) throw new Error("the paired browser could not see the preview workspace");
     const workspace = offered.id;
     const rootHandle = offered.folders[0]!.rootHandle;
@@ -226,15 +226,15 @@ describe.skipIf(
     // subscriptions and streamed deltas, not just a request and a reply.
     const guest = await pairedClient("远程浏览器");
 
-    const workspaces = await guest.call({ type: "workspace.list" });
-    if (workspaces?.type !== "workspaces" || !workspaces.data[0]) {
+    const workspaces = await guest.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    if (!Array.isArray(workspaces) || !workspaces[0]) {
       throw new Error("the machine offered no workspace to work in");
     }
 
     const created = await guest.call({
       type: "session.create",
       payload: {
-        workspaceId: workspaces.data[0].id,
+        workspaceId: workspaces[0].id,
         agentId: "genet",
         modelId: null,
         modeId: null,
@@ -313,9 +313,7 @@ describe.skipIf(
 
     // Not just dialled in: usable, by a device paired before the outage.
     const guest = await pairedClient("重连后的浏览器");
-    expect((await guest.call({ type: "workspace.list" }))?.type).toBe(
-      "workspaces",
-    );
+    expect(Array.isArray(await guest.readObject("workspace-list"))).toBe(true);
     guest.close();
   }, 70_000);
 

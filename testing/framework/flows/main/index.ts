@@ -464,11 +464,11 @@ export async function selectRealModel(
   // Confirmed from the Session's own snapshot rather than from the call
   // returning: the point of this helper is that the turn afterwards really
   // runs on the real model.
-  const snapshot = await client.call({ type: "session.get", payload: { sessionId } });
-  if (snapshot?.type !== "snapshot" || snapshot.data.summary.modelId !== modelId) {
+  const snapshot = await client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+  if (!Boolean(snapshot?.summary?.id) || snapshot.summary.modelId !== modelId) {
     throw new Error(
       `the Session did not move onto ${modelId}: ${JSON.stringify(
-        snapshot?.type === "snapshot" ? snapshot.data.summary.modelId : snapshot?.type,
+        snapshot?.summary?.modelId,
       )}`,
     );
   }
@@ -708,7 +708,7 @@ export async function handshakeAndList(input: {
 }) {
   const started = await startLocalEnvironment(input);
   try {
-    return await started.client.call({ type: "workspace.list" });
+    return await started.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
   } finally {
     started.client.close();
     started.daemon.stop();

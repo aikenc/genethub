@@ -60,25 +60,25 @@ defineSpecialty({
     });
     const during = await stack.page.evaluate(async () => {
       const m = (window as any).mc, started = performance.now();
-      const reply = await m.client.call({ type: "workspace.list" });
-      return { type: reply?.type, ms: performance.now() - started, rtc: m.client.rtcState };
+      const reply = await m.client.readObject("workspace-list");
+      return { catalog: Array.isArray(reply), ms: performance.now() - started, rtc: m.client.rtcState };
     });
     await stack.page.waitForFunction(() => {const m=(window as any).mc;return m.client.rtcState === "connected" && m.diagnostics.filter((e:any)=>e.kind === "rtc" && e.detail.milestone === "transportReady").length >= 2;}, null, { timeout: 40000 });
     const result = await stack.page.evaluate(async () => {
       const m = (window as any).mc;
-      const reply = await m.client.call({ type: "workspace.list" });
-      return { type: reply?.type, path: m.operations.findLast((op: any) => op.operation === "workspace.list")?.transport,
+      const reply = await m.client.readObject("workspace-list");
+      return { catalog: Array.isArray(reply), path: m.operations.findLast((op: any) => op.operation === "workspace.list")?.transport,
         diagnostics: m.diagnostics.filter((e: any) => e.kind === "rtc").map((e: any) => e.detail),
         localSrflx: (window as any).nativePeers.map((peer: RTCPeerConnection) => (peer.localDescription?.sdp.match(/ typ srflx /g) ?? []).length) };
     });
     const ready = result.diagnostics.filter((d: any) => d.milestone === "transportReady");
     const remote = result.diagnostics.filter((d: any) => d.milestone === "remoteCandidates");
-    t.note(JSON.stringify({ during, fast: fast.stats(), late: late.stats(), type: result.type, path: result.path, localSrflx: result.localSrflx, ready, remote }));
-    t.assertions.assert(during.type === "workspaces" && during.ms < 1500 && during.rtc !== "connected", "candidate gathering blocked baseline RPC");
+    t.note(JSON.stringify({ during, fast: fast.stats(), late: late.stats(), catalog: result.catalog, path: result.path, localSrflx: result.localSrflx, ready, remote }));
+    t.assertions.assert(during.catalog && during.ms < 1500 && during.rtc !== "connected", "candidate gathering blocked baseline RPC");
     t.assertions.assert(ready.length === 2 && ready.every((d: any) => d.gatherMs < 3000), "one browser channel waited for the late STUN reply");
     t.assertions.assert(result.localSrflx.length === 2 && result.localSrflx.every((n: number) => n >= 1), "the immediate browser srflx was absent from the signaled offer");
     t.assertions.assert(remote.length === 2 && remote.every((d: any) => d.remoteCandidateSrflx >= 1), "the immediate native srflx was absent from the signaled answer");
-    t.assertions.assert(result.type === "workspaces" && result.path === "rtc", "RTC business path did not activate");
+    t.assertions.assert(result.catalog && result.path === "rtc", "RTC business path did not activate");
   } finally {
     await stack?.stop();
     keys.forEach((key, i) => { if (previous[i] === undefined) delete process.env[key]; else process.env[key] = previous[i]; });

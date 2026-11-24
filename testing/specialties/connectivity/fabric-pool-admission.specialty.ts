@@ -30,7 +30,7 @@ for(const lanes of [1,4])defineSpecialty({
     }
     t.note(JSON.stringify({phase:"saturated",lanes,remoteOwners:pool.clients.length,totalOwners:pool.clients.length+1,exhausted}));
     t.assertions.assert(exhausted&&pool.clients.length+1===32,"four lanes did not preserve the global owner ceiling");
-    for(const peer of pool.clients)t.assertions.assert((await peer.call({type:"workspace.list"}))?.type==="workspaces","saturation evicted a previously admitted owner");
+    for(const peer of pool.clients)t.assertions.assert(Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),"saturation evicted a previously admitted owner");
     refused?.close();
     pool.clients.pop()!.close();
     const start=performance.now();const replacement=await connect(0);pool.clients.push(replacement.peer);
@@ -65,12 +65,12 @@ defineSpecialty({
     const owner=automatic.logicalConnectionId, began=performance.now();
     t.assertions.assert(await automatic.prepareDataChannel()===automatic,"a body owner was admitted beyond the global budget");
     const elapsed=performance.now()-began;
-    t.assertions.assert(elapsed<4500 && (await automatic.call({type:"workspace.list"}))?.type==="workspaces","body refusal blocked control");
+    t.assertions.assert(elapsed<4500 && Array.isArray((await automatic.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),"body refusal blocked control");
     await new Promise(r=>setTimeout(r,250));const before=pool.link.stats().accepted;
     for(let i=0;i<10;i++)t.assertions.assert(await automatic.prepareDataChannel()===automatic,"cooldown unexpectedly admitted a body owner");
     await new Promise(r=>setTimeout(r,1000));
     t.assertions.assert(pool.link.stats().accepted===before && automatic.logicalConnectionId===owner,"capacity cooldown leaked dials or replaced control");
-    for(const peer of pool.clients)t.assertions.assert((await peer.call({type:"workspace.list"}))?.type==="workspaces","body refusal evicted another owner");
+    for(const peer of pool.clients)t.assertions.assert(Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),"body refusal evicted another owner");
     t.note(JSON.stringify({totalOwners:32,fallbackMs:Math.round(elapsed),retainedControl:true,cooldownDials:0}));
   } finally {automatic?.close();await pool.dispose();}
 });

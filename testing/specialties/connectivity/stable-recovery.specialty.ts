@@ -19,7 +19,7 @@ defineSpecialty({
     for (let n = 0; n < 3; n++) {
       const until = Date.now() + 31000;
       while (Date.now() < until) {
-        t.assertions.assert((await client.call({ type: "workspace.list" }))?.type === "workspaces", "stable interval lost business access");
+        t.assertions.assert(Array.isArray((await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "stable interval lost business access");
         await new Promise(r => setTimeout(r, 500));
       }
       retries.length = 0; const connections = link.connections(); const start = performance.now(); link.cut();

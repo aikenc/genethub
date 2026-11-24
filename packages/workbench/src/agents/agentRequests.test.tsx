@@ -78,7 +78,6 @@ function fakeClient(answers: Partial<Record<Request["type"], (request: Request) 
       calls.push(request);
       const answer = answers[request.type];
       if (answer) return answer(request);
-      if (request.type === "workspace.list") return { type: "workspaces", data: [] };
       return undefined;
     },
   } as unknown as Client;

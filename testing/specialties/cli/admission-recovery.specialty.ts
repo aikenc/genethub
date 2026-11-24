@@ -27,9 +27,9 @@ defineSpecialty({
   let actualAdmissionRefusal = false, absentBeforeRetry = false;
   const errors: string[] = [];
   const workspaces = async () => {
-    const reply = await opened.client.call({ type: "workspace.list" });
-    if (reply?.type !== "workspaces") throw new Error("workspace list absent");
-    return reply.data;
+    const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    if (!Array.isArray(reply)) throw new Error("workspace list absent");
+    return reply;
   };
   // This external transport fault does not mint proofs or fabricate replies.
   // The original private endpoint and all request credentials stay in memory.

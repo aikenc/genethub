@@ -39,8 +39,8 @@ defineSpecialty({
       const peer = new Client({ separateDataChannel: false, url: url.toString(), credential: paired.credential, rtcEnabled: false,
         socketFactory: u => new WebSocket(u) as unknown as WebSocketLike });
       peers.push(peer); peer.connect(); await t.tools.waitUntil(() => peer.connectionState === "ready", 10000);
-      const reply = await peer.call({ type: "workspace.list" });
-      t.assertions.assert(reply?.type === "workspaces" && reply.data.some(w => w.id === o.workspaceId), "pool lane did not reach the original daemon workspace");
+      const reply = await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      t.assertions.assert(Array.isArray(reply) && reply.some(w => w.id === o.workspaceId), "pool lane did not reach the original daemon workspace");
     }
     t.assertions.assert(new Set(peers.map(p => p.logicalConnectionId)).size === 4 && new Set(peers.map(p => p.identity?.machineId)).size === 1, "channels did not retain distinct endpoints and same source identity");
     const readOnly = await t.flows.main.pairDevice(o.client, o.daemon, "pool-read-only");
@@ -98,7 +98,7 @@ defineSpecialty({
       await configureRelay(p.opened.client, {relayUrl:p.link.urlFor(p.relay.origin),joinToken:p.relay.joinToken,channelCount:size});
       await t.tools.waitUntil(async()=>{const r=await p.opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");return Array.isArray(r?.devices)&&r.remote.channels?.length===size&&r.remote.channels.every(c=>c.online);},15000);
       t.assertions.assert(original.every(id=>p.link.connections().some(c=>c.id===id&&!c.closed)),"resize replaced an original node socket");
-      t.assertions.assert((await p.clients[0]!.call({type:"workspace.list"}))?.type==="workspaces"&&p.clients[0]!.logicalConnectionId===owner,"resize replaced the control owner");
+      t.assertions.assert(Array.isArray((await p.clients[0]!.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")))&&p.clients[0]!.logicalConnectionId===owner,"resize replaced the control owner");
     }
   }finally{await p.dispose();}
 });
@@ -130,7 +130,7 @@ defineSpecialty({
     const interrupted=await result.then(()=>false,()=>true);
     t.assertions.assert(interrupted,"removed data lane silently continued the old shell response");
     t.assertions.assert(readFileSync(join(p.opened.workspaceRoot,"resize-starts"),"utf8")==="once\n"&&client.logicalConnectionId===owners[0]&&body.logicalConnectionId!==owners[1],"resize replayed source or replaced the healthy primary");
-    t.assertions.assert((await body.call({type:"workspace.list"}))?.type==="workspaces","fresh body endpoint cannot use surviving primary");
+    t.assertions.assert(Array.isArray((await body.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),"fresh body endpoint cannot use surviving primary");
     // A new finite business command independently proves byte correctness.
     const fresh=client.openShellStream({workspaceId:p.opened.workspaceId,cwd:p.opened.workspaceRoot,timeoutMs:15000,argv:["python3","-c","import sys;sys.stdout.write('R'*8388608)"]});
     await fresh.finish();const r=await collectShellResult(fresh),text=t.flows.main.shellText(r.frames,"stdout");

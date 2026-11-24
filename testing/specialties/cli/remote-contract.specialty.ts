@@ -28,7 +28,7 @@ async function fixture(t:CaseContext,run:(f:{opened:Opened;caller:Opened;machine
     const machine=pairedReply.data.machine.machineId as string;
     const listed=await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");if(!Array.isArray(listed?.devices))throw new Error("no paired devices");
     const device=listed.devices.find(d=>d.name==="TS CLI parity")?.id;if(!device)throw new Error("CLI device missing");
-    const settled=async(session:string)=>{let seq=0;await t.tools.waitUntil(async()=>{const r=await opened.client.call({type:"session.get",payload:{sessionId:session}});if(r?.type!=="snapshot")return false;seq=r.data.seq;return r.data.summary.status==="idle";},30000);return seq;};
+    const settled=async(session:string)=>{let seq=0;await t.tools.waitUntil(async()=>{const r=await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:session });if(!Boolean(r?.summary?.id))return false;seq=r.seq;return r.summary.status==="idle";},30000);return seq;};
     await run({opened,caller,machine,device,cli,json,settled});
   }finally{caller?.client.close();caller?.daemon.stop();await caller?.mock.stop();opened.client.close();opened.daemon.stop();await opened.mock.stop();relay.stop();}
 }
@@ -128,7 +128,9 @@ check("generic-protocol", "Generic CLI exchanges preserve source, guarded receip
   };
 
   const snapshot = (await compare(["sync", "workspace-list"]))[0];
-  if (snapshot?.type !== "sync" || !snapshot.data?.result?.data.some((item: { id: string }) => item.id === opened.workspaceId)) {
+  const roster = snapshot?.data?.layout?.[""];
+  if (snapshot?.type !== "sync" || !Array.isArray(roster) ||
+      !roster.some((key: string) => snapshot.data[key]?.id === opened.workspaceId)) {
     throw new Error("sync snapshot did not identify the requested source workspace");
   }
   const receipt = ["call", "agentSpace.configure", "--if-token", "0", "--op-id", "generic-action"];
@@ -257,7 +259,9 @@ check("history-aliases", "History aliases keep paging, projection and paired CLI
   if (started.code !== 0 || !id) throw new Error(`fixture did not create a session: ${started.stderr}`);
   await settled(id);
 
-  await compare(["session", "get", id, "--summary"], "summary");
+  const summary = await compare(["session", "get", id], "summary");
+  const explicitSummary = await compare(["session", "get", id, "--summary"], "summary");
+  if (JSON.stringify(summary) !== JSON.stringify(explicitSummary)) throw new Error("--summary changed the output");
   const componentArgs = ["session", "components", id];
   const componentResult = await local(componentArgs);
   const components = parseJson(componentResult.stdout) as unknown as Reply;

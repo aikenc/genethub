@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -83,7 +82,7 @@ pub struct Transfer {
 
 struct Live {
     record: Mutex<Transfer>,
-    cancel: AtomicBool,
+    cancel: tokio::sync::watch::Sender<bool>,
 }
 
 struct Registry {
@@ -292,7 +291,7 @@ fn start(ask: Ask) -> Result<(Transfer, Arc<Live>), CliFailure> {
     })?;
     let live = Arc::new(Live {
         record: Mutex::new(transfer.clone()),
-        cancel: AtomicBool::new(false),
+        cancel: tokio::sync::watch::channel(false).0,
     });
     live_map.insert(transfer.transfer_id.clone(), live.clone());
     drop(live_map);
@@ -328,9 +327,7 @@ fn classify(error: RpcError) -> Stop {
 }
 
 async fn canceled(live: &Live) {
-    while !live.cancel.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    let _ = live.cancel.subscribe().wait_for(|canceled| *canceled).await;
 }
 
 fn local(error: std::io::Error) -> Stop {
@@ -422,7 +419,7 @@ async fn receive(registry: &Registry, live: &Live) -> Result<Arc<Rpc>, Stop> {
     let mut received = offset;
     let mut persisted = offset;
     while received < total {
-        if live.cancel.load(Ordering::SeqCst) {
+        if *live.cancel.borrow() {
             return Err(Stop::Canceled);
         }
         // A stalled stream must not keep a cancel waiting for its next byte.
@@ -547,7 +544,7 @@ async fn run(registry: &'static Registry, live: Arc<Live>) {
     } else {
         None
     };
-    if live.cancel.load(Ordering::SeqCst) {
+    if *live.cancel.borrow() {
         settle(registry, &live, Stop::Canceled);
         return;
     }
@@ -569,7 +566,7 @@ async fn run(registry: &'static Registry, live: Arc<Live>) {
         }
     };
     if !published {
-        if live.cancel.load(Ordering::SeqCst) {
+        if *live.cancel.borrow() {
             settle(registry, &live, Stop::Canceled);
             return;
         }
@@ -599,13 +596,10 @@ async fn receive_with_retries(registry: &Registry, live: &Live) -> Result<Arc<Rp
                     record.retries += 1;
                     record.error = Some(message);
                 });
-                let resume_at =
-                    tokio::time::Instant::now() + Duration::from_secs(1 << failures.min(5));
-                while tokio::time::Instant::now() < resume_at {
-                    if live.cancel.load(Ordering::SeqCst) {
-                        return Err(Stop::Canceled);
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::select! {
+                    biased;
+                    () = canceled(live) => return Err(Stop::Canceled),
+                    () = tokio::time::sleep(Duration::from_secs(1 << failures.min(5))) => {}
                 }
             }
             Err(other) => return Err(other),
@@ -844,7 +838,7 @@ fn cancel(args: &[String]) -> i32 {
         .cloned();
     match live {
         Some(live) if live.record.lock().expect("transfer").state.active() => {
-            live.cancel.store(true, Ordering::SeqCst);
+            live.cancel.send_replace(true);
         }
         // Known to this daemon but no longer moving: settle it here, where
         // `status` reads it, rather than only on disk.

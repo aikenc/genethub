@@ -81,11 +81,11 @@ defineJourney(
       });
       // Asking stops the old execution before publishing permissionRequested.
       // An earlier turnCanceled is not evidence that the denial was applied.
-      const snapshot = await opened.client.call({ type: "session.get", payload: { sessionId } });
-      t.assertions.assert(snapshot?.type === "snapshot", "denied session is readable");
-      if (snapshot?.type !== "snapshot") throw new Error("expected session snapshot");
-      t.assertions.assert(snapshot.data.pendingPermissions.length === 0, "denial left a pending permission");
-      t.assertions.assert(snapshot.data.summary.status === "idle", "denial resumed the stopped execution");
+      const snapshot = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      t.assertions.assert(Boolean(snapshot?.summary?.id), "denied session is readable");
+      if (!Boolean(snapshot?.summary?.id)) throw new Error("expected session snapshot");
+      t.assertions.assert(snapshot.pendingPermissions.length === 0, "denial left a pending permission");
+      t.assertions.assert(snapshot.summary.status === "idle", "denial resumed the stopped execution");
       t.assertions.assert(!events.some(item => item.type === "turnFailed"), "a denial should not itself fail the turn");
       t.assertions.assert(
         !existsSync(path.join(t.env.workspace, "denied.txt")),

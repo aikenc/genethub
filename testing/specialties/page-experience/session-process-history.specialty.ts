@@ -40,17 +40,17 @@ defineSpecialty({
     await page.getByRole("heading", { name: "旁观会话", exact: true }).waitFor();
 
     await t.tools.waitUntil(async () => {
-      const reply = await opened.client.call({ type: "session.get", payload: { sessionId: target } });
-      return reply?.type === "snapshot" && reply.data.summary.status === "idle";
+      const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target });
+      return Boolean(reply?.summary?.id) && reply.summary.status === "idle";
     }, 45_000);
     const rounds = await opened.client.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId: target, limit: 20, throughRoundId: null, cursor: null });
     if (!Array.isArray(rounds?.rounds)) throw new Error("missing completed round");
     const roundId = rounds.rounds.at(-1)?.roundId;
     if (!roundId) throw new Error("missing completed round id");
-    const layer = await opened.client.call({ type: "round.trunk.list", payload: { sessionId: target, roundId, limit: 20, cursor: null } });
-    if (layer?.type !== "roundLayer") throw new Error("missing completed process layer");
-    const storedTools = layer.data.trunks.reduce((count, trunk) => count + trunk.blobCount, 0);
-    t.assertions.assert(storedTools === 2, `daemon stored ${storedTools} process rows instead of two: ${JSON.stringify({ rounds: rounds.rounds.map((round) => ({ id: round.roundId, outcome: round.outcome })), trunks: layer.data.trunks.map((trunk) => ({ index: trunk.index, blobCount: trunk.blobCount })), mockRequests: opened.mock.requests.length })}`);
+    const layer = await opened.client.readObject<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId: target, roundId, limit: 20, cursor: null });
+    if (!Array.isArray(layer?.trunks)) throw new Error("missing completed process layer");
+    const storedTools = layer.trunks.reduce((count, trunk) => count + trunk.blobCount, 0);
+    t.assertions.assert(storedTools === 2, `daemon stored ${storedTools} process rows instead of two: ${JSON.stringify({ rounds: rounds.rounds.map((round) => ({ id: round.roundId, outcome: round.outcome })), trunks: layer.trunks.map((trunk) => ({ index: trunk.index, blobCount: trunk.blobCount })), mockRequests: opened.mock.requests.length })}`);
 
     await list.locator(".conversation-row").filter({ hasText: "过程记录目标" }).getByRole("button").first().click();
     await page.getByRole("heading", { name: "过程记录目标", exact: true }).waitFor();

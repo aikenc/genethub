@@ -21,35 +21,24 @@ pub async fn hub(args: &[String]) -> i32 {
     let Some(verb) = args.first().map(String::as_str) else {
         return super::usage();
     };
-    match verb {
-        "status" => {
-            if args.len() != 1 {
-                return super::usage();
-            }
-            status().await
-        }
-        "login" => login(&args[1..]).await,
-        "link" => {
-            if args.len() != 1 {
-                return super::usage();
-            }
-            link().await
-        }
-        "unpair" => {
-            if args.len() != 1 {
-                return super::usage();
-            }
-            unpair().await
-        }
-        _ => super::usage(),
+    if verb == "login" {
+        return login(&args[1..]).await;
     }
-}
-
-async fn status() -> i32 {
+    if args.len() != 1 || !matches!(verb, "status" | "link" | "unpair") {
+        return super::usage();
+    }
     let rpc = match Rpc::connect_or_exit().await {
         Ok(rpc) => rpc,
         Err(code) => return code,
     };
+    match verb {
+        "status" => status(&rpc).await,
+        "link" => link(&rpc).await,
+        _ => unpair(&rpc).await,
+    }
+}
+
+async fn status(rpc: &Rpc) -> i32 {
     match rpc.read_object("hub-status", None).await {
         Ok(status) => ok(status),
         Err(error) => fail("internal", &format!("{error:#}"), EXIT_FAILED),
@@ -121,11 +110,7 @@ async fn login(args: &[String]) -> i32 {
     wait_until_settled(&rpc, payload).await
 }
 
-async fn link() -> i32 {
-    let rpc = match Rpc::connect_or_exit().await {
-        Ok(rpc) => rpc,
-        Err(code) => return code,
-    };
+async fn link(rpc: &Rpc) -> i32 {
     match rpc.hub_claim().await {
         Ok(result) => {
             let payload = login_payload(&result.status, Some(&result.claim));
@@ -161,11 +146,7 @@ fn bare(message: &str) -> &str {
     }
 }
 
-async fn unpair() -> i32 {
-    let rpc = match Rpc::connect_or_exit().await {
-        Ok(rpc) => rpc,
-        Err(code) => return code,
-    };
+async fn unpair(rpc: &Rpc) -> i32 {
     match rpc
         .action::<HubStatus>("hub.unpair", serde_json::Value::Null, "hubStatus")
         .await

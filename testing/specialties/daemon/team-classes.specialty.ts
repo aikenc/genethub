@@ -153,8 +153,8 @@ defineSpecialty({ ...common, id: "specialty.daemon.team-classes.real-task-resour
     r.ok(["tick"]);
     const update = JSON.parse(readFileSync(r.state("platform-check.json"), "utf8"));
     t.assertions.assert(update.status === "available" && update.sourcePath === r.source && update.appliedDigest !== update.availableDigest && !existsSync(join(r.root, ".git")), "deployed update check did not report the intentional timer patch from the read-only unique source: " + JSON.stringify(update));
-    const catalog = await r.client.call({type:"workspace.list"});
-    t.assertions.assert(catalog?.type === "workspaces" && !catalog.data.some(s => s.root === r.source), "offline definition source was registered as another running Team");
+    const catalog = await r.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    t.assertions.assert(Array.isArray(catalog) && !catalog.some(s => s.root === r.source), "offline definition source was registered as another running Team");
     rmSync(r.source, {recursive:true});
     write(join(r.root, "accepted"), "QA passed"); write(join(r.root, "slot/dirty"), "uncommitted work");
     const supportDone = await cli(support, ["task", "finish", task.taskId, "--outcome", "success", "Independent support accepted"]);

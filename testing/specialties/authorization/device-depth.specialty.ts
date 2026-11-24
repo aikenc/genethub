@@ -150,8 +150,8 @@ authCase(
     );
     const returning = await t.flows.main.connectDevice(opened.daemon, paired.credential, "persistent");
     try {
-      const reply = await returning.call({ type: "workspace.list" });
-      t.assertions.assert(reply?.type === "workspaces", "stored credential did not survive restart");
+      const reply = await returning.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      t.assertions.assert(Array.isArray(reply), "stored credential did not survive restart");
       const listed = devicesOf(await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices").catch(() => { throw new Error("fresh credential read succeeded after restart, but original owner failed to recover; state=" + opened.client.connectionState); }));
       t.assertions.assert(listed.some((entry) => entry.id === paired.deviceId), "restart replaced device identity");
     } finally { returning.close(); }
@@ -185,9 +185,9 @@ authCase(
     const survivor = await t.flows.main.pairDevice(opened.client, opened.daemon, "survivor");
     try {
       await opened.client.call({ type: "device.revoke", payload: { deviceId: target.deviceId } });
-      await mustReject(() => target.client.call({ type: "workspace.list" }), "revoked target still acted");
-      const reply = await survivor.client.call({ type: "workspace.list" });
-      t.assertions.assert(reply?.type === "workspaces", "unrelated device was disrupted by revoke");
+      await mustReject(() => target.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"), "revoked target still acted");
+      const reply = await survivor.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      t.assertions.assert(Array.isArray(reply), "unrelated device was disrupted by revoke");
     } finally { target.client.close(); survivor.client.close(); }
   },
 );

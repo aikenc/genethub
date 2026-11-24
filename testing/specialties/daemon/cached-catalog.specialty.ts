@@ -37,8 +37,8 @@ defineSpecialty({
     // Older artifacts enrich the opened project on workspace.list. Wait for
     // this public readiness contract before timing either implementation.
     await t.tools.waitUntil(async () => {
-      const reply = await o.client.call({ type: "workspace.list" });
-      return reply?.type === "workspaces" && reply.data.some(w => w.root === root && w.agentSpace?.members?.[0]?.name === "original");
+      const reply = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      return Array.isArray(reply) && reply.some(w => w.root === root && w.agentSpace?.members?.[0]?.name === "original");
     }, 15000);
     const request = { requests: [{ workspaceId: o.project.id, cursor: null, limit: 20 }], includeArchived: true };
     await o.client.readObject<SessionPageResult[]>("session.page", request);
@@ -63,8 +63,8 @@ defineSpecialty({
         t.assertions.assert(Array.isArray(reply) && !reply[0]?.error && reply[0]?.sessions.length === 20
           && reply[0].sessions.every(s => expected.has(s.id)), "concurrent page lost IDs, scope or readiness");
         if (worker === 0) foreground.push(elapsed);
-        const projects = await o.client.call({ type: "workspace.list" });
-        t.assertions.assert(projects?.type === "workspaces", "directory unavailable during reconciliation");
+        const projects = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        t.assertions.assert(Array.isArray(projects), "directory unavailable during reconciliation");
         await new Promise(resolve => setTimeout(resolve, worker === 0 ? 100 : 500));
       }
     };
@@ -102,8 +102,8 @@ defineSpecialty({
       cursor = reply[0]!.nextCursor;
     } while (cursor);
     t.assertions.assert(found.size === 512 && ids.every(id => found.has(id)) && edited === 96, "external metadata never converged or lost original sessions");
-    const projects = await o.client.call({ type: "workspace.list" });
-    t.assertions.assert(projects?.type === "workspaces" && projects.data.some(w => w.agentSpace?.members?.some(m => m.name === "externally-updated")), "external descriptor never converged");
+    const projects = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    t.assertions.assert(Array.isArray(projects) && projects.some(w => w.agentSpace?.members?.some(m => m.name === "externally-updated")), "external descriptor never converged");
     t.note(JSON.stringify({ sessions: 512, readers: 13, externallyEdited: edited, samples: foreground.length, p95Ms: Math.round(p95), maxMs: Math.round(foreground.at(-1)!), catalogSubscriptions: 0, hooks, boards, builtinAgentCompleted: true, reflectionCheckSeconds: 60 }));
   } finally { await o.dispose(); }
 });

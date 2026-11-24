@@ -102,14 +102,14 @@ async function completeTurn(
   return events;
 }
 
-async function snapshot(opened: Opened, sessionId: string): Promise<Extract<Awaited<ReturnType<Opened["client"]["call"]>>, { type: "snapshot" }>> {
-  const reply = await opened.client.call({ type: "session.get", payload: { sessionId } });
-  if (reply?.type !== "snapshot") throw new Error(`session.get ${sessionId} returned ${reply?.type}`);
+async function snapshot(opened: Opened, sessionId: string): Promise<import("@genehub/proto").SessionSnapshot> {
+  const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+  if (!Boolean(reply?.summary?.id)) throw new Error(`session.get ${sessionId} returned ${typeof reply}`);
   return reply;
 }
 
 function itemCount(reply: Awaited<ReturnType<typeof snapshot>>): number {
-  return reply.data.items.length;
+  return reply.items.length;
 }
 
 persistenceCase(
@@ -212,7 +212,7 @@ persistenceCase(
     await opened.client.call({ type: "session.updateMeta", payload: { sessionId, archived: false } });
     await completeTurn(t, opened, sessionId, "Continue after restore.", "continued after restore");
     const restored = await snapshot(opened, sessionId);
-    t.assertions.assert(restored.data.summary.id === sessionId && restored.data.summary.title === title, "restored identity changed");
+    t.assertions.assert(restored.summary.id === sessionId && restored.summary.title === title, "restored identity changed");
   },
 );
 
@@ -313,12 +313,9 @@ function midTurnDurabilityCase(
       const reopen = async (): Promise<unknown[]> => {
         const next = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
         opened.push(next);
-        const reply = await next.client.call({
-          type: "session.get",
-          payload: { sessionId: session.sessionId },
-        });
-        if (reply?.type !== "snapshot") throw new Error(`session.get returned ${reply?.type}`);
-        return reply.data.items;
+        const reply = await next.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+        if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
+        return reply.items;
       };
       try {
         await t.flows.main.sendPrompt(session.client, session.sessionId, "Say something, then stall.");

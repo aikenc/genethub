@@ -23,9 +23,9 @@ defineJourney({
     s.mock.script({ tool: { name: "bash", arguments: { command } } });
     await t.flows.main.sendPrompt(s.client, sessionId, "给 GeneHub 添加模型 provider，密钥我来输入。", null, "u_" + randomBytes(16).toString("hex"));
     const snapshot = async () => {
-      const reply = await s.client.call({ type: "session.get", payload: { sessionId } });
-      if (reply?.type !== "snapshot") throw new Error("no snapshot");
-      return reply.data;
+      const reply = await s.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      if (!Boolean(reply?.summary?.id)) throw new Error("no snapshot");
+      return reply;
     };
     await t.tools.waitUntil(async () => (await snapshot()).pendingPermissions.some(p => p.kind === "providerConfiguration"), 30_000);
     const original = await snapshot();
@@ -65,9 +65,9 @@ defineJourney({
     const original = existsSync(claude) ? readFileSync(claude, "utf8") : null;
     await t.flows.main.sendPrompt(s.client, sessionId, `帮忙配置 GeneHub 的 genet Agent：添加一个叫 discovery-provider 的自定义 provider，Claude API 风格（Anthropic），地址 ${s.mock.origin}，模型 mock-llm。密钥我来输入。请通过平台提供的能力完成，验证后告诉我结果。`, null, "u_" + randomBytes(16).toString("hex"));
     const snapshot = async () => {
-      const reply = await s.client.call({ type: "session.get", payload: { sessionId } });
-      if (reply?.type !== "snapshot") throw new Error("no snapshot");
-      return reply.data;
+      const reply = await s.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      if (!Boolean(reply?.summary?.id)) throw new Error("no snapshot");
+      return reply;
     };
     await t.tools.waitUntil(async () => {
       const snap = await snapshot();

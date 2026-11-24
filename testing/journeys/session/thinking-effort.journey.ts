@@ -23,14 +23,14 @@ defineJourney(
       await t.flows.main.sendPrompt(opened.client, sessionId, "hello");
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnCompleted"), 45_000);
       await opened.client.call({ type: "session.configure", payload: { sessionId, effortId: "low" } });
-      const got = await opened.client.call({ type: "session.get", payload: { sessionId } });
-      t.assertions.assert(got?.type === "snapshot", `session.get returned ${got?.type}`);
+      const got = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      t.assertions.assert(Boolean(got?.summary?.id), `session.get returned ${typeof got}`);
       t.assertions.assert(
-        got?.type === "snapshot" && got.data.summary.effortId === "low",
-        `effortId is ${got?.type === "snapshot" ? got.data.summary.effortId : "?"}`,
+        Boolean(got?.summary?.id) && got.summary.effortId === "low",
+        `effortId is ${Boolean(got?.summary?.id) ? got.summary.effortId : "?"}`,
       );
       t.assertions.assert(
-        got?.type === "snapshot" && (got.data.summary.modeId == null || got.data.summary.modeId === ""),
+        Boolean(got?.summary?.id) && (got.summary.modeId == null || got.summary.modeId === ""),
         "thinking was stored as a mode",
       );
     } finally {

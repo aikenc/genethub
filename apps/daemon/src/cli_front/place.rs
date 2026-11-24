@@ -44,10 +44,7 @@ pub async fn locate(
                 "--workspace and --cwd are two answers to the same question; give one",
             ));
         }
-        let known = query::list_workspaces(rpc).await?;
-        if !known.iter().any(|workspace| workspace.id == workspace_id) {
-            return Err(CliFailure::target_not_found("workspace", &workspace_id));
-        }
+        query::require_workspace(rpc, &workspace_id).await?;
         return Ok(Located::In {
             workspace_id,
             cwd: None,
@@ -108,8 +105,10 @@ pub fn deepest_containing<'a>(
     workspaces
         .iter()
         .filter_map(|workspace| {
-            roots_of(workspace)
-                .into_iter()
+            std::iter::once(workspace.root.as_str())
+                .chain(workspace.folders.iter().filter_map(|folder| {
+                    (folder.root != workspace.root).then_some(folder.root.as_str())
+                }))
                 .filter_map(|root| {
                     let root = PathBuf::from(root);
                     let root = if here {
@@ -125,17 +124,6 @@ pub fn deepest_containing<'a>(
         })
         .max_by_key(|(_, depth)| *depth)
         .map(|(workspace, _)| workspace)
-}
-
-/// Every physical directory a workspace covers, first folder included.
-fn roots_of(workspace: &WorkspaceInfo) -> Vec<&str> {
-    let mut roots = vec![workspace.root.as_str()];
-    for folder in &workspace.folders {
-        if folder.root != workspace.root {
-            roots.push(folder.root.as_str());
-        }
-    }
-    roots
 }
 
 #[cfg(test)]

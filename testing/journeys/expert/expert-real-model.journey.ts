@@ -83,9 +83,9 @@ defineJourney(
 
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
-      const listReply = await opened.client.call({ type: "workspace.list" });
-      if (listReply?.type !== "workspaces") throw new Error(`workspace.list returned ${listReply?.type}`);
-      const spaces = listReply.data as unknown as Info[];
+      const listReply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      if (!Array.isArray(listReply)) throw new Error(`workspace.list returned ${typeof listReply}`);
+      const spaces = listReply as unknown as Info[];
       const root = spaces.find((space) => space.name === "alice")!;
       const work = spaces.find((space) => space.name === "leader" && space.agentSpace?.parentWorkspaceId === root?.id)!;
       t.assertions.assert(root && work, "alice is not registered with its work Space");
@@ -96,9 +96,9 @@ defineJourney(
         return reply as unknown as Array<{ id: string; labels?: string[]; description?: string; status: string }>;
       };
       const snapshot = async (sessionId: string) => {
-        const reply = await opened.client.call({ type: "session.get", payload: { sessionId } });
-        if (reply?.type !== "snapshot") throw new Error(`session.get returned ${reply?.type}`);
-        return reply.data as unknown as { items: Item[]; summary: { status: string; modelId?: string | null } };
+        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
+        return reply as unknown as { items: Item[]; summary: { status: string; modelId?: string | null } };
       };
       const usage = async (sessionId: string) => {
         const items = (await snapshot(sessionId)).items.filter((item) => item.type === "turnSummary");

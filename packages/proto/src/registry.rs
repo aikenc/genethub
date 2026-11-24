@@ -9,8 +9,6 @@ pub enum ObservedSessionView {
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum ViewMode {
-    Read,
-    History,
     FileTree,
     Git,
     Directory,
@@ -23,24 +21,20 @@ pub enum ViewMode {
 pub struct ViewRegistration {
     pub scope: &'static str,
     pub mode: ViewMode,
-    pub reads: &'static [&'static str],
     pub object: Option<(&'static str, bool)>,
     pub human_only: bool,
 }
 
 macro_rules! view {
-    ($scope:literal, $mode:expr $(, $read:literal)*) => {
-        ViewRegistration { scope: $scope, mode: $mode, reads: &[$($read),*], object: None, human_only: false }
+    ($scope:literal, $mode:expr) => {
+        ViewRegistration { scope: $scope, mode: $mode, object: None, human_only: false }
     };
 }
 
 use ViewMode::*;
 const VIEWS: &[ViewRegistration] = &[
-    view!("workspace-list", Read, "workspace.list"),
     view!("file-tree", FileTree),
     view!("git-status", Git),
-    view!("session.get", History),
-    view!("round.trunk.list", History),
     view!("directory", Directory),
 ];
 
@@ -61,6 +55,9 @@ macro_rules! native_sync_views {
             "hub-machines" => ((), hub_machines, "machines", false);
             "providers" => ((), providers, "providers", false);
             "session.creationReceipt" => (SessionCreateArgs, session_creation_receipt, "receipt", false);
+            "workspace-list" => ((), workspaces, "workspaces", false; &[("", &["/id"])]);
+            "session.summary" => (SessionQuery, session_summary, "summary", false);
+            "session.history" => (SnapshotQuery, session_snapshot, "snapshot", true; &[("items", &["/id"]), ("rounds", &["/roundId"])]);
             "session.components" => (HistoryQuery, history_components, "components", true);
             "session.inspect" => (HistoryQuery, history_inspect, "inspection", true);
             "session.narrative" => (HistoryQuery, history_narrative, "page", true; &[("items", &["/id"])]);
@@ -71,6 +68,8 @@ macro_rules! native_sync_views {
             "workspace.sessionCounts" => (WorkspaceQuery, session_counts, "counts", false);
             "session.drafts" => (SessionQuery, session_drafts, "drafts", true, SessionWatch: Drafts; &[("", &["/id"])]);
             "session.previewAnnotations.get" => (SessionQuery, preview_annotations, "review", true, SessionWatch: Annotations; &[("annotations", &["/id"])]);
+            "round.trunk.list" => (RoundLayerQuery, round_layer, "layer", true; &[("trunks", &["/index"])]);
+            "round.latest" => (SessionQuery, latest_round, "layer", true, SessionWatch: LatestRound; &[("trunks", &["/index"])]);
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);
@@ -103,7 +102,7 @@ macro_rules! native_mode {
 macro_rules! registrations {
     ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)?);)+) => {
         const NATIVE_READS: &[ViewRegistration] = &[$(ViewRegistration {
-            scope: $scope, mode: native_mode!($($mode: $($source).+)?), reads: &[], object: Some(($key, $bulk)), human_only: false $(|| $human)?,
+            scope: $scope, mode: native_mode!($($mode: $($source).+)?), object: Some(($key, $bulk)), human_only: false $(|| $human)?,
         },)+];
     };
 }
@@ -118,17 +117,8 @@ pub fn view_registration(scope: &str) -> Option<&'static ViewRegistration> {
 
 impl ViewRegistration {
     pub fn bulk_read(&self) -> bool {
-        self.mode == History || self.object.is_some_and(|(_, bulk)| bulk)
+        self.object.is_some_and(|(_, bulk)| bulk)
     }
-}
-
-pub fn view_scope(name: &str) -> Option<&'static str> {
-    VIEWS
-        .iter()
-        .find(|view| {
-            view.reads.contains(&name) || (matches!(view.mode, History) && view.scope == name)
-        })
-        .map(|view| view.scope)
 }
 
 /// Registration owns the wire name, typed arguments, handler and durable id.
@@ -193,8 +183,6 @@ mod tests {
 
     #[test]
     fn export_bindings_sync_registry() {
-        let mut reads = BTreeMap::new();
-        let mut history = Vec::new();
         let mut bulk_reads = Vec::new();
         let mut native_keys = BTreeMap::new();
         let mut scopes = std::collections::BTreeSet::new();
@@ -206,20 +194,10 @@ mod tests {
             if view.bulk_read() {
                 bulk_reads.push(view.scope);
             }
-            if matches!(view.mode, History) {
-                history.push(view.scope);
-            }
-            for &request in view.reads {
-                assert!(
-                    reads.insert(request, view.scope).is_none(),
-                    "duplicate read {request}"
-                );
-            }
         }
-        assert!(history.iter().all(|scope| !reads.contains_key(scope)));
         let routes = serde_json::json!({
             "webProtocol": crate::WEB_PROTOCOL_VERSION,
-            "scopes": scopes, "reads": reads, "history": history, "bulkReads": bulk_reads, "nativeKeys": native_keys,
+            "scopes": scopes, "bulkReads": bulk_reads, "nativeKeys": native_keys,
             "call": {
                 "subjects": CALL_SUBJECTS,
                 "guards": CALL_GUARDS.iter().copied().chain(NATIVE_ACTIONS.iter().filter_map(|&(name, _, guard)| guard.then_some(name))).collect::<Vec<_>>(),

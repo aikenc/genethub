@@ -30,7 +30,7 @@ defineSpecialty({
         t.assertions.assert(transitions.every(v=>v.sources[0]?.state==="ready"&&v.sources[0].sessions.some(s=>s.id===id)),"normal refresh temporarily replaced confirmed online data with an uncertain state");
       }
     }
-    t.assertions.assert(sockets===1&&body===0&&operations.filter(x=>x==="session.page").length===1&&!operations.includes("session.list")&&operations.filter(x=>x==="workspace.list").length===0&&!operations.some(x=>x==="subscribe"||x==="session.get"),"summary path multiplied owners or fetched bodies");
+    t.assertions.assert(sockets===1&&body===0&&operations.filter(x=>x==="session.page").length===1&&!operations.includes("session.list")&&operations.filter(x=>x==="workspace.list").length===0&&!operations.some(x=>x==="subscribe"||x==="session.history"),"summary path multiplied owners or fetched bodies");
     await o.client.call({type:"device.revoke",payload:{deviceId:pool.credential.deviceId}});
     await t.tools.waitUntil(()=>closed===1,5000);
     latest=await directory.refresh(()=>{});

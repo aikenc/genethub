@@ -1,10 +1,9 @@
 import type {
   FileNode, GitStatus, CatalogSessionRef,
-  CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncRead, Reply,
+  CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch,
 } from "@genehub/proto";
 import routes from "@genehub/proto/sync-registry" with { type: "json" };
 import { DataPlaneError } from "../dataplane";
-import type { CallRequest } from "./codec";
 import { applySyncUpdate } from "./sync";
 
 export function fileTreeFromSync(objects: ReadonlyMap<string, unknown>): FileNode {
@@ -108,19 +107,6 @@ export function directoryBatchFromSync(
 
 export const isBulkRead = (scope: string): boolean => routes.bulkReads.includes(scope);
 
-export function requestNameForView(scope: string): string | undefined {
-  if (routes.history.includes(scope)) return scope;
-  return Object.entries(routes.reads).find(([, value]) => value === scope)?.[0];
-}
-
-export function syncReadForRequest(request: CallRequest): SyncRead | undefined {
-  const scope = (routes.reads as Record<string, string>)[request.type]
-    ?? (routes.history.includes(request.type) ? request.type : undefined);
-  if (typeof scope === "string") {
-    return { scope, watch: false, known: null, query: "payload" in request ? request.payload : undefined };
-  }
-}
-
 export function layoutData(objects: ReadonlyMap<string, unknown>, metadata: unknown): unknown {
   const layout = objects.get("layout") as Record<string, string[]> | undefined;
   if (!layout) return metadata;
@@ -141,11 +127,4 @@ export function gitStatusFromSync(objects: ReadonlyMap<string, unknown>): GitSta
   const status = layoutData(objects, objects.get("status")) as GitStatus | undefined;
   if (!Array.isArray(status?.changes)) throw new DataPlaneError("git status scope result missing");
   return status;
-}
-
-export function readViewReply(objects: ReadonlyMap<string, unknown>): Reply {
-  const reply = objects.get("result") as Reply | undefined;
-  if (!reply || typeof reply.type !== "string") throw new DataPlaneError("state view result missing");
-  const data = layoutData(objects, "data" in reply ? reply.data : undefined);
-  return data === undefined ? reply : { ...reply, data } as Reply;
 }

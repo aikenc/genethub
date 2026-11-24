@@ -9,9 +9,9 @@ import type { ProviderOperationCommand, Settings } from "@genehub/proto";
 
 type Opened = Awaited<ReturnType<typeof openProviderSession>>;
 async function snapshot(s: Opened, client = s.client) {
-  const reply = await client.call({ type: "session.get", payload: { sessionId: s.sessionId } });
-  if (reply?.type !== "snapshot") throw new Error("session snapshot missing");
-  return reply.data;
+  const reply = await client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: s.sessionId });
+  if (!Boolean(reply?.summary?.id)) throw new Error("session snapshot missing");
+  return reply;
 }
 async function operation(s: Opened, command: ProviderOperationCommand, client = s.client) {
   const reply = await client.call({ type: "provider.operation", payload: { sessionId: s.sessionId, operation: command } });

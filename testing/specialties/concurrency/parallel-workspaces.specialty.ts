@@ -117,9 +117,10 @@ for(const profile of profiles)defineSpecialty({
           ));
           const round = rounds.rounds.find(r => r.trunkCount > 0);
           if(round){
-            const layer=await sampled(client,{type:"round.trunk.list",payload:{sessionId:entry.session,roundId:round.roundId,cursor:null,limit:20}});
-            if(layer?.type!=="roundLayer")throw new Error("trunk list failed");
-            const summary=layer.data.trunks.find(s=>s.blobCount>0);
+            const layer = await measure("round.trunk.list", () => client.readObject<import("@genehub/proto").RoundLayer>(
+              "round.trunk.list", { sessionId: entry.session, roundId: round.roundId, limit: 20 },
+            ));
+            const summary = layer.trunks.find(s => s.blobCount > 0);
             if(summary){
               const trunk = await measure("round.trunk.read", () => readTrunk(client, entry.session, round.roundId, summary.index));
               const blob=trunk.batches.flatMap(b=>b.blobs).find(b=>b.kind==="toolCall"&&b.blob)?.blob;
@@ -178,7 +179,7 @@ for(const profile of profiles)defineSpecialty({
             await Promise.all(entries.map(entry=>t.flows.main.sendPrompt(opened.client,entry.session,token)));
             await Promise.race([allArrived,new Promise<never>((_,reject)=>setTimeout(()=>reject(new Error(`model overlap barrier ${firstRequests}/${count}`)),60_000).unref())]);
             const started=Date.now();
-            t.assertions.assert((await opened.client.call({type:"workspace.list"}))?.type==="workspaces","in-flight list failed");
+            t.assertions.assert(Array.isArray((await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),"in-flight list failed");
             t.assertions.assert(Date.now()-started<3000,"in-flight list blocked");
             t.assertions.assert(firstRequests===count,`only ${firstRequests}/${count} concurrent models started`);
           } finally {release();}

@@ -65,10 +65,10 @@ defineSpecialty({
         const before = performance.now();
         const [settings, detail] = await Promise.all([
           opened.client.readObject<Settings>("settings"),
-          opened.client.call({ type: "session.get", payload: { sessionId: target, recentRounds: 1 } }),
+          opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target, recentRounds: 1 }),
         ]);
         samples.push(performance.now() - before);
-        t.assertions.assert(Array.isArray(settings.providers) && detail?.type === "snapshot" && detail.data.summary.id === target, "small request lost its result");
+        t.assertions.assert(Array.isArray(settings.providers) && detail?.summary.id === target, "small request lost its result");
         await new Promise(resolve => setTimeout(resolve, 100));
       } while (performance.now() - started < 12_000);
     })();
@@ -76,10 +76,10 @@ defineSpecialty({
     const readers = Array.from({ length: 3 }, async () => {
       do {
         const [spaces, list] = await Promise.all([
-          opened.client.call({ type: "workspace.list" }),
+          opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"),
           readAllSessions(opened.client, null, true),
         ]);
-        t.assertions.assert(spaces?.type === "workspaces" && spaces.data.some(w => w.id === first.id), "registered project disappeared");
+        t.assertions.assert(spaces.some(w => w.id === first.id), "registered project disappeared");
         t.assertions.assert(Array.isArray(list) && list.length === expected.size && list.every(s => expected.has(s.id)), "parallel query returned partial or wrong history");
         completedLists++;
         await new Promise(resolve => setTimeout(resolve, 150));
@@ -101,13 +101,13 @@ defineSpecialty({
     // inspect the removed entry after that scan instead of sleeping blindly.
     lay(roots[2]!, "load-2-edited");
     await t.tools.waitUntil(() => saved().some(w => w.name === "load-2-edited"), 30_000);
-    const final = await opened.client.call({ type: "workspace.list" });
-    t.assertions.assert(final?.type === "workspaces", "workspace list missing after edits");
-    if (final?.type !== "workspaces") return;
-    const refreshed = final.data.find(w => w.id === first.id);
-    const child = final.data.find(w => w.name === "load-0-actor");
+    const final = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    t.assertions.assert(Array.isArray(final), "workspace list missing after edits");
+    if (!Array.isArray(final)) return;
+    const refreshed = final.find(w => w.id === first.id);
+    const child = final.find(w => w.name === "load-0-actor");
     t.assertions.assert(refreshed?.name === "load-0-edited" && refreshed.folders.map(f => f.name).join(",") === "assets,src,new", "descriptor edit lost identity, names or order");
     t.assertions.assert(child?.agentSpace?.parentWorkspaceId === first.id, "directory edit lost child parent");
-    t.assertions.assert(!final.data.some(w => w.id === removed.id || w.agentSpace?.parentWorkspaceId === removed.id), "background discovery resurrected a removed team");
+    t.assertions.assert(!final.some(w => w.id === removed.id || w.agentSpace?.parentWorkspaceId === removed.id), "background discovery resurrected a removed team");
   } finally { opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
 });

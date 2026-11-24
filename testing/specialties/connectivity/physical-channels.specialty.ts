@@ -58,7 +58,7 @@ for (const route of ["direct", "fabric"] as const) for (const peers of [1, 2]) {
       const interactive = clients.at(-1)!;
       while (performance.now() - began < 40000) {
         const start = performance.now();
-        try { const reply = await interactive.call({ type: "workspace.list" }); samples.push({ ms: Math.round(performance.now() - start), ok: reply?.type === "workspaces" }); }
+        try { const reply = await interactive.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); samples.push({ ms: Math.round(performance.now() - start), ok: Array.isArray(reply) }); }
         catch (error) { samples.push({ ms: Math.round(performance.now() - start), ok: false, timeout: error instanceof ClientRequestTimeoutError }); }
         await pause(500);
       }
@@ -71,8 +71,8 @@ for (const route of ["direct", "fabric"] as const) for (const peers of [1, 2]) {
       const stdout = result ? t.flows.main.shellText(result.frames, "stdout") : "";
       const log = relay?.logTail() ?? "";
       const daemonLog = readFileSync(join(t.env.data, "logs/daemon.log"), "utf8");
-      const afterRestore = await interactive.call({ type: "workspace.list" })
-        .then(reply => reply?.type === "workspaces").catch(() => false);
+      const afterRestore = await interactive.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")
+        .then(reply => Array.isArray(reply)).catch(() => false);
       const summary = { route, peers, physicalConnectionsAtBottleneck: busy.accepted, logicalOwners: owners.length, afterRestore,
         initialPhysicalConnections: before.accepted,
         sharedMbps: 2, rttMs: 200, windowMs: Math.round(windowMs),

@@ -128,7 +128,7 @@ for (const v of variants) defineSpecialty({
       const began = performance.now();
       try {
         if (rpc.length % 2) await readAllSessions(control, null, false);
-        else if ((await control.call({ type: "workspace.list" }))?.type !== "workspaces") errors++;
+        else if (!Array.isArray((await control.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")))) errors++;
       }
       catch { errors++; }
       rpc.push(performance.now()-began);
@@ -222,7 +222,7 @@ for (const v of variants) defineSpecialty({
       streams.forEach(s => s.reset(1));
       await t.tools.waitUntil(() => [0,1,2].every(i => { const pid = Number(readFileSync(join(o.workspaceRoot,`pool-pid-${i}`),"utf8")); return !existsSync(`/proc/${pid}`); }),5000).catch(() => { canceledPids = false; });
     }
-    const localAt = performance.now(); const local = await o.client.call({ type: "workspace.list" }); const localMs = Math.round(performance.now()-localAt);
+    const localAt = performance.now(); const local = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); const localMs = Math.round(performance.now()-localAt);
     const support = await o.client.diagnostics();
     const ingress=support.events.filter(e=>e.operation==="peer.ingress");t.note(JSON.stringify({nativeIngress:ingress}));
     if(["node-cut","browser-cut","all-cut"].includes(v.scenario))t.assertions.assert(!ingress.some(e=>e.code?.endsWith("full")),"ordinary recovery produced ingress-overflow disconnects");
@@ -232,24 +232,24 @@ for (const v of variants) defineSpecialty({
     const remoteRecoverAt = performance.now();
     let remoteRecoverOk = false;
     while (performance.now() - remoteRecoverAt < 15000) {
-      try { const reply = await control.call({ type: "workspace.list" }); if (reply?.type === "workspaces") { remoteRecoverOk = true; break; } } catch {}
+      try { const reply = await control.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); if (Array.isArray(reply)) { remoteRecoverOk = true; break; } } catch {}
       await pause(250);
     }
     const remoteRecoverMs = Math.round(performance.now() - remoteRecoverAt);
     t.note(JSON.stringify({ phase: "remote-recovery", ok: remoteRecoverOk, ms: remoteRecoverMs, lane: `${v.browsers} browser / ${v.nodes} node` }));
-    const stopped = controlSession ? await control.call({ type: "session.get", payload: { sessionId: controlSession } }) : undefined;
-    const observedPaused = stopped?.type === "snapshot" && !!stopped.data.summary.inputSummary?.paused;
+    const stopped = controlSession ? await control.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: controlSession }) : undefined;
+    const observedPaused = stopped?.summary.inputSummary?.paused === true;
     const summary = { phase: "result", variant: v.name, rpc: quantiles(rpc), errors, exact24MiB: exact, outputContract, failedStreams, streamErrors, uploadOk, uploadRecoverySafe, canceledPids,
       interruptMs, interruptOk, interruptError, observedPaused, ackHoldMs, ackFault, remoteRecoverOk, remoteRecoverMs,
       sourceStarts: starts, sourceExactlyOnce: starts.join(",") === "0,1,2", retained: clients.map((c,i) => c.logicalConnectionId === owners[i]),
-      localOk: local?.type === "workspaces", localMs, lateFrameTail: (pool.relay.logTail().match(/lateFrameOverflow/g)??[]).length, diagnostics: pool.diagnostics.slice(-10) };
+      localOk: Array.isArray(local), localMs, lateFrameTail: (pool.relay.logTail().match(/lateFrameOverflow/g)??[]).length, diagnostics: pool.diagnostics.slice(-10) };
     t.note(JSON.stringify(summary));
     t.assertions.assert(pool.nodeFlowIds.length === v.nodes && new Set(owners).size === v.browsers, "physical node channels or independent client connections did not match the requested topology");
     if (v.interactiveP95Ms !== undefined) {
       // The 2Mbps shared bottleneck may delay management past the request
       // budget; the degraded contract is that the owner and topology survive
       // and the path recovers once bulk stops.
-      t.assertions.assert(local?.type === "workspaces",
+      t.assertions.assert(Array.isArray(local),
         "management never recovered after the shared-bottleneck load");
       t.assertions.assert(clients.every((c, i) => c.logicalConnectionId === owners[i]) && pool.browserFaults.length === v.browsers && pool.browserFaults.every(fault => fault.connections() === 1), "interactive topology replaced an owner or browser TCP");
     }
@@ -265,7 +265,7 @@ for (const v of variants) defineSpecialty({
     // or 100Mbps -> 2Mbps for hot-drop). Without an application in-flight
     // window a small request may consume its timeout budget; the contract
     // retained here is recovery, ownership and exactness, not a 10s bound.
-    t.assertions.assert(local?.type === "workspaces",
+    t.assertions.assert(Array.isArray(local),
       "management never recovered under the shared bottleneck");
     // A bounded slow consumer may lose its own stream, but every topology
     // must recover a fresh management request through the remote client.
@@ -278,7 +278,7 @@ for (const v of variants) defineSpecialty({
       // still prove the real Human pause through the remote business read.
       // No retry is issued and a genuine refusal still fails this contract.
       const uncertainReceipt = interruptError === "ClientRequestTimeoutError" || interruptError === "ConnectionOutcomeUnknownError";
-      t.assertions.assert((interruptOk || uncertainReceipt) && stopped?.type === "snapshot" && !!stopped.data.summary.inputSummary?.paused,
+      t.assertions.assert((interruptOk || uncertainReceipt) && stopped?.summary.inputSummary?.paused === true,
         `remote interrupt failed to retain the Human pause (ok=${interruptOk}, ms=${interruptMs})`);
     }
     t.assertions.assert(v.scenario !== "hot-drop" || hotBusy, "hot-drop happened only after bulk output had already completed");

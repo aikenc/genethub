@@ -22,7 +22,7 @@ for (const [browsers,nodes,automatic,members] of [[1,1,false,20],[2,1,false,20],
   const observeTimings = automatic || browsers > 1;
   const fleet=await t.stage("fleet",()=>openScaleFleet(t,10,members,!automatic && browsers > 1,{ nodeChannels:nodes,dataChannels:browsers === 4 ? 3 : 1,automatic,bothLegs:automatic,
     ...(observeTimings ? { nativeLog: "warn,diagnostic=debug", onDiagnostic(machine, event) {
-      if (event.kind !== "operation" || !["workspace.list", "session.get"].includes(String(event.detail.operation)) || typeof event.detail.requestId !== "string") return;
+      if (event.kind !== "operation" || !["workspace.list", "session.history"].includes(String(event.detail.operation)) || typeof event.detail.requestId !== "string") return;
       const id=event.detail.requestId;
       if (event.detail.phase === "start") started.set(id,{ machine, at: Date.parse(event.at), operation: String(event.detail.operation) });
       else if (event.detail.phase === "finish") { const first=started.get(id); started.delete(id); if(first && measured.length<512) measured.push({ machine,requestId:id,operation:first.operation,outcome:event.detail.outcome,start:first.at,finish:Date.parse(event.at),duration:Number(event.detail.durationMs??0) }); }
@@ -42,7 +42,7 @@ for (const [browsers,nodes,automatic,members] of [[1,1,false,20],[2,1,false,20],
     const sends=Promise.allSettled(Array.from({length:members},(_,i)=>fleet.nodes.map(node=>t.flows.main.sendPrompt(node.control,node.sessions[i]!,"Emit the deterministic 200-chunk reply."))).flat());
     await t.stage("burst",async()=>{
       while (performance.now()-start<30000) {
-        await Promise.all(fleet.nodes.map(async node=>{const began=performance.now();let bytes=0,elapsed:number;try{const r=await node.control.call({type:"workspace.list"});elapsed=performance.now()-began;if(r?.type!=="workspaces")errors++;bytes=Buffer.byteLength(JSON.stringify(r)??"");}catch{elapsed=performance.now()-began;errors++;}rpc.push(elapsed);replyBytes.push(bytes);}));
+        await Promise.all(fleet.nodes.map(async node=>{const began=performance.now();let bytes=0,elapsed:number;try{const r=await node.control.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");elapsed=performance.now()-began;if(!Array.isArray(r))errors++;bytes=Buffer.byteLength(JSON.stringify(r)??"");}catch{elapsed=performance.now()-began;errors++;}rpc.push(elapsed);replyBytes.push(bytes);}));
         await pause(500);
       }
     });
@@ -79,8 +79,8 @@ for (const [browsers,nodes,automatic,members] of [[1,1,false,20],[2,1,false,20],
         const r=await readAllSessions(node.control, null, false);
         if(Array.isArray(r)) remoteCompleted+=r.filter(s=>s.status==="idle"&&!!s.latestReply).length;
         for(let i=0;i<node.sessions.length;i++) {
-          const reply=await node.dataClients[i%node.dataClients.length]!.call({type:"session.get",payload:{sessionId:node.sessions[i]!,recentRounds:1}});
-          if(reply?.type==="snapshot") { const text=reply.data.items.filter(item=>item.type==="assistantMessage").map(item=>item.type==="assistantMessage"?item.text:"").join(""); if(createHash("sha256").update(text).digest("hex")===createHash("sha256").update(expected).digest("hex"))exactReplies++; }
+          const reply=await node.dataClients[i%node.dataClients.length]!.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:node.sessions[i]!, recentRounds:1 });
+          if(Boolean(reply?.summary?.id)) { const text=reply.items.filter(item=>item.type==="assistantMessage").map(item=>item.type==="assistantMessage"?item.text:"").join(""); if(createHash("sha256").update(text).digest("hex")===createHash("sha256").update(expected).digest("hex"))exactReplies++; }
         }
       }));
     }).catch(error=>{verificationError=error instanceof Error?error.message:String(error);});
@@ -94,7 +94,7 @@ for (const [browsers,nodes,automatic,members] of [[1,1,false,20],[2,1,false,20],
         try {return stripVTControlCharacters(readFileSync(join(node.lease.data,"logs","daemon.log"),"utf8")).split("\n");}
         catch {return [] as string[];}
       });
-      const bodyTimings=measured.filter(call=>call.operation==="session.get").sort((a,b)=>b.duration-a.duration).slice(0,4).map(call=>{
+      const bodyTimings=measured.filter(call=>call.operation==="session.history").sort((a,b)=>b.duration-a.duration).slice(0,4).map(call=>{
         const lines=recentLogs[call.machine]!.filter(line=>line.includes(call.requestId));
         const at=(label:string)=>{const line=lines.find(row=>row.includes(label));const value=line?Date.parse(line.split(" ")[0]!):NaN;return Number.isFinite(value)?Math.round(value-call.start):null;};
         const prepared=lines.find(line=>line.includes("RPC response prepared"));
@@ -103,8 +103,8 @@ for (const [browsers,nodes,automatic,members] of [[1,1,false,20],[2,1,false,20],
           responseBytes:prepared?Number(/response_bytes=(\d+)/.exec(prepared)?.[1]??0):null};
       });
       const recovery=fleet.nodes.map((_,machine)=>({machine,
-        settled:measured.filter(call=>call.machine===machine&&call.operation==="session.get").length,
-        pending:[...started.values()].filter(call=>call.machine===machine&&call.operation==="session.get").length}));
+        settled:measured.filter(call=>call.machine===machine&&call.operation==="session.history").length,
+        pending:[...started.values()].filter(call=>call.machine===machine&&call.operation==="session.history").length}));
       t.note(JSON.stringify({phase:"snapshot-recovery-causal",bodyTimings,recovery}));
     }
     t.assertions.assert(sourceCounts.every(s=>s.prompt===members&&s.answered===members)&&exactReplies===10*members&&remoteCompleted===10*members&&!verificationError,"source uniqueness or remote final body recovery failed");

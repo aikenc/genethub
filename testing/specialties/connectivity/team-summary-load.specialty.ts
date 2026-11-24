@@ -25,7 +25,7 @@ defineSpecialty({
     socketFactory:u=>{sockets++;const ws=new WebSocket(u);sourceSockets.add(ws);ws.on("open",()=>{liveSockets++;peakClosingSockets=Math.max(peakClosingSockets,liveSockets);peakSockets=Math.max(peakSockets,[...sourceSockets].filter(socket=>socket.readyState===WebSocket.OPEN).length);});ws.on("close",()=>{liveSockets--;sourceSockets.delete(ws);});return ws as unknown as WebSocketLike;},
     onDiagnostic(e){
       if(e.kind!=="operation")return;const op=e.detail.operation,phase=e.detail.phase,key=String(e.detail.connectionAttemptId);
-      if(op==="session.get"&&phase==="finish")gets++;if(op==="subscribe"&&phase==="finish")subscribes++;
+      if(op==="session.history"&&phase==="finish")gets++;if(op==="subscribe"&&phase==="finish")subscribes++;
       if(op!=="session.page"&&op!=="workspace.list")return;
       if(phase==="start"){active.add(key);peak=Math.max(peak,active.size);}
       if(phase==="finish"){if(op==="session.page")lists++;else workspaces++;active.delete(key);}
@@ -49,7 +49,7 @@ defineSpecialty({
     await t.tools.waitUntil(()=>fleet.nodes.every(n=>readControlledAgentJournal(n.agent).filter(e=>e.event==="answered").length===20),30000);
     await t.tools.waitUntil(()=>completed.size===200,30000);
     let exactBodies=0;const expectedBody=Array.from({length:200},(_,i)=>`f${i} `).join("");
-    await Promise.all(fleet.nodes.map(async n=>{for(const id of n.sessions){const r=await n.client.call({type:"session.get",payload:{sessionId:id,recentRounds:1}});if(r?.type==="snapshot"){const text=r.data.items.filter(v=>v.type==="assistantMessage").map(v=>v.type==="assistantMessage"?v.text:"").join("");if(createHash("sha256").update(text).digest("hex")===createHash("sha256").update(expectedBody).digest("hex"))exactBodies++;}}}));
+    await Promise.all(fleet.nodes.map(async n=>{for(const id of n.sessions){const r=await n.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:id, recentRounds:1 });if(Boolean(r?.summary?.id)){const text=r.items.filter(v=>v.type==="assistantMessage").map(v=>v.type==="assistantMessage"?v.text:"").join("");if(createHash("sha256").update(text).digest("hex")===createHash("sha256").update(expectedBody).digest("hex"))exactBodies++;}}}));
     t.note(JSON.stringify({bodyEvents,repairs,bodyCompletions:completed.size,exactBodies,nativeSources:10,members:200,refreshes:3,sockets,socketsAfter,peakSockets,peakClosingSockets,sessionPages:lists,workspaceLists:workspaces,summaryBodyGets:gets,summarySubscriptions:subscribes,maxConcurrentSources:peak,refreshMs:times.map(Math.round),firstReadyMs:firstReadyMs.map(Math.round),sourceCounts:fleet.nodes.map(n=>({prompt:readControlledAgentJournal(n.agent).filter(e=>e.event==="prompt").length,answered:readControlledAgentJournal(n.agent).filter(e=>e.event==="answered").length}))}));
     t.assertions.assert(exactBodies===200&&completed.size===200,"summary pressure lost a source body or completion");
     // Once every source has been read, background refreshes keep the live

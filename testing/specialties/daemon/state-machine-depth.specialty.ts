@@ -44,16 +44,16 @@ stateCase("workspace-unicode-rename", "Workspace names preserve full Unicode", "
   await opened.client.call({ type: "workspace.rename", payload: { workspaceId: opened.workspaceId, name } });
   const observer = await t.flows.main.openSecondClient(opened, "unicode-workspace-observer");
   try {
-    const reply = await observer.call({ type: "workspace.list" });
-    const found = reply?.type === "workspaces" ? reply.data.find((item) => item.id === opened.workspaceId) : undefined;
+    const reply = await observer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const found = Array.isArray(reply) ? reply.find((item) => item.id === opened.workspaceId) : undefined;
     t.assertions.assert(found?.name === name, `renamed workspace changed: ${JSON.stringify(found)}`);
   } finally { observer.close(); }
 });
 
 stateCase("workspace-rename-idempotent", "Repeating the same workspace rename is idempotent", "three identical renames leave exactly one workspace with the original id", ["duplicate registration", "id changes on no-op rename"], async (t, opened) => {
   for (let index = 0; index < 3; index += 1) await opened.client.call({ type: "workspace.rename", payload: { workspaceId: opened.workspaceId, name: "stable-name" } });
-  const reply = await opened.client.call({ type: "workspace.list" });
-  const matches = reply?.type === "workspaces" ? reply.data.filter((item) => item.id === opened.workspaceId) : [];
+  const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+  const matches = Array.isArray(reply) ? reply.filter((item) => item.id === opened.workspaceId) : [];
   t.assertions.assert(matches.length === 1 && matches[0]?.name === "stable-name", `workspace duplicated: ${JSON.stringify(matches)}`);
 });
 
@@ -61,8 +61,8 @@ stateCase("session-unicode-rename", "Session titles preserve full Unicode", "ses
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
   const title = "会话 Ελληνικά 🧬 e\u0301";
   await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title } });
-  const reply = await opened.client.call({ type: "session.get", payload: { sessionId: id } });
-  t.assertions.assert(reply?.type === "snapshot" && reply.data.summary.id === id && reply.data.summary.title === title, `title changed: ${JSON.stringify(reply)}`);
+  const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
+  t.assertions.assert(Boolean(reply?.summary?.id) && reply.summary.id === id && reply.summary.title === title, `title changed: ${JSON.stringify(reply)}`);
 });
 
 stateCase("session-last-rename-wins", "Sequential session renames converge to the final value", "both clients observe only the third title for the same id", ["stale rename wins", "client cache diverges"], async (t, opened) => {
@@ -70,8 +70,8 @@ stateCase("session-last-rename-wins", "Sequential session renames converge to th
   for (const title of ["first", "second", "third"]) await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title } });
   const observer = await t.flows.main.openSecondClient(opened, "last-rename-observer");
   try {
-    const reply = await observer.call({ type: "session.get", payload: { sessionId: id } });
-    t.assertions.assert(reply?.type === "snapshot" && reply.data.summary.title === "third", `last rename lost: ${JSON.stringify(reply)}`);
+    const reply = await observer.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
+    t.assertions.assert(Boolean(reply?.summary?.id) && reply.summary.title === "third", `last rename lost: ${JSON.stringify(reply)}`);
   } finally { observer.close(); }
 });
 
@@ -161,8 +161,8 @@ stateCase("bulk-delete-mixed-tree", "Bulk delete removes files and a populated d
 stateCase("parallel-read-snapshot-consistent", "Parallel clients read one converged session snapshot", "eight simultaneous gets return the same id and title", ["per-client stale cache", "concurrent read mutates snapshot"], async (t, opened) => {
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
   await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title: "converged" } });
-  const replies = await Promise.all(Array.from({ length: 8 }, () => opened.client.call({ type: "session.get", payload: { sessionId: id } })));
-  t.assertions.assert(replies.every((reply) => reply?.type === "snapshot" && reply.data.summary.id === id && reply.data.summary.title === "converged"), `snapshots diverged: ${JSON.stringify(replies)}`);
+  const replies = await Promise.all(Array.from({ length: 8 }, () => opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id })));
+  t.assertions.assert(replies.every((reply) => reply?.summary.id === id && reply.summary.title === "converged"), `snapshots diverged: ${JSON.stringify(replies)}`);
 });
 
 defineSpecialty({
@@ -272,9 +272,9 @@ defineSpecialty({
     await opened.mock.stop();
   };
   const state = async () => {
-    const reply = await opened.client.call({ type: "workspace.list" });
-    return reply?.type === "workspaces"
-      ? reply.data.find(row => row.id === opened.workspaceId)?.agentSpace : undefined;
+    const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    return Array.isArray(reply)
+      ? reply.find(row => row.id === opened.workspaceId)?.agentSpace : undefined;
   };
   const request = {
     type: "agentSpace.configure" as const,

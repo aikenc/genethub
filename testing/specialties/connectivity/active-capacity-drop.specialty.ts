@@ -63,8 +63,8 @@ for (const fastMbps of [100, 20]) defineSpecialty({
       samples = await Promise.all([0, 2000, 8000, 10000].map(async delayMs => {
         await new Promise(resolve => setTimeout(resolve, delayMs));
         const began = performance.now();
-        const result = await interactive!.call({ type: "workspace.list" });
-        t.assertions.assert(result?.type === "workspaces", "RPC failed during capacity change");
+        const result = await interactive!.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        t.assertions.assert(Array.isArray(result), "RPC failed during capacity change");
         return { atMs: began - droppedAt, ms: performance.now() - began };
       }));
     } finally {
@@ -72,8 +72,8 @@ for (const fastMbps of [100, 20]) defineSpecialty({
       link.setProfile({ rttMs: 40, bandwidthMbps: fastMbps });
     }
     const result = await preview;
-    const recovered = await interactive!.call({ type: "workspace.list" });
-    t.assertions.assert(recovered?.type === "workspaces", "fresh post-restoration query failed");
+    const recovered = await interactive!.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    t.assertions.assert(Array.isArray(recovered), "fresh post-restoration query failed");
     const stats = link.stats();
     t.note(JSON.stringify({ fastMbps, samples: samples.map(s => ({ atMs: Math.round(s.atMs), ms: Math.round(s.ms) })),
       activeAtRestore, peakQueuedBytes: stats.peakQueuedBytes, degradedSharedCarrier: true, productLatencyQualified: false }));

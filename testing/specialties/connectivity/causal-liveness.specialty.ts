@@ -27,15 +27,15 @@ defineSpecialty(meta("multi-agent-burst-liveness",
   });
   const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   const sessions: string[] = [];
-  const samples: Array<{ ms: number; type?: string; error?: string }> = [];
+  const samples: Array<{ ms: number; catalog?: boolean; error?: string }> = [];
   const owner = opened.client.logicalConnectionId;
   let monitoring = true;
   const monitor = (async () => {
     while (monitoring) {
       const began = performance.now();
       try {
-        const reply = await opened.client.call({ type: "workspace.list" });
-        samples.push({ ms: Math.round(performance.now() - began), type: reply?.type });
+        const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        samples.push({ ms: Math.round(performance.now() - began), catalog: Array.isArray(reply) });
       } catch (error) {
         samples.push({ ms: Math.round(performance.now() - began), error: error instanceof Error ? error.name : "unknown" });
       }
@@ -52,8 +52,8 @@ defineSpecialty(meta("multi-agent-burst-liveness",
     await Promise.all(sessions.map(id => t.flows.main.sendPrompt(opened.client, id, "bounded event burst")));
     await pause(38000);
     const states = await Promise.all(sessions.map(async sessionId => {
-      const r = await opened.client.call({ type: "session.get", payload: { sessionId } });
-      return r?.type === "snapshot" ? r.data.summary.status : r?.type;
+      const r = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      return r?.summary?.status;
     }));
     const log = readFileSync(join(t.env.data, "logs/daemon.log"), "utf8");
     const pumpWarnings = (log.match(/pump fell behind/g) ?? []).length;
@@ -67,7 +67,7 @@ defineSpecialty(meta("multi-agent-burst-liveness",
     t.note(JSON.stringify(summary));
     t.assertions.assert(summary.sourcePrompts === 14 && summary.sourceAnswers === 14, "Agent burst path did not execute all turns");
     t.assertions.assert(states.every(x => x === "idle"), "event bursts did not settle all sessions");
-    t.assertions.assert(samples.every(x => x.type === "workspaces" && x.ms < 10000), "event bursts blocked a small RPC past its liveness budget");
+    t.assertions.assert(samples.every(x => x.catalog === true && x.ms < 10000), "event bursts blocked a small RPC past its liveness budget");
     t.assertions.assert(summary.ownerRetained && summary.ready, "event burst discarded the logical owner");
   } finally {
     monitoring = false; await monitor;
@@ -120,7 +120,7 @@ defineSpecialty({ ...meta(mode === "loopback" ? "stream-output-shaped-liveness" 
   let drain: Promise<void> | undefined;
   let responseBytes = 0, streamError: string | null = null;
   const abort = new AbortController();
-  const samples: Array<{ ms: number; type?: string; error?: string }> = [];
+  const samples: Array<{ ms: number; catalog?: boolean; error?: string }> = [];
   try {
     peer.connect(); await t.tools.waitUntil(() => peer.connectionState === "ready", 15000);
     const owner = peer.logicalConnectionId;
@@ -144,7 +144,7 @@ defineSpecialty({ ...meta(mode === "loopback" ? "stream-output-shaped-liveness" 
     const until = performance.now() + 38000;
     while (performance.now() < until) {
       const start = performance.now();
-      try { const r = await peer.call({ type: "workspace.list" }); samples.push({ ms: Math.round(performance.now() - start), type: r?.type }); }
+      try { const r = await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); samples.push({ ms: Math.round(performance.now() - start), catalog: Array.isArray(r) }); }
       catch (e) { samples.push({ ms: Math.round(performance.now() - start), error: e instanceof Error ? e.name : "unknown" }); }
       await pause(500);
     }
@@ -153,8 +153,8 @@ defineSpecialty({ ...meta(mode === "loopback" ? "stream-output-shaped-liveness" 
     let afterStop = false;
     for (let attempt = 0; attempt < 5 && !afterStop; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 5000));
-      afterStop = await peer.call({ type: "workspace.list" })
-        .then(reply => reply?.type === "workspaces").catch(() => false);
+      afterStop = await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")
+        .then(reply => Array.isArray(reply)).catch(() => false);
       t.note(JSON.stringify({ phase: "after-stop", mode, attempt, afterStop, elapsedMs: Math.round(performance.now() - began), diagnostics }));
     }
     const relayCounts = relay ? { lateFrameOverflow: (relay.logTail().match(/lateFrameOverflow/g) ?? []).length,

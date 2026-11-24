@@ -55,8 +55,8 @@ defineSpecialty({
     const send = async (prompt: string) => {
       await t.flows.main.sendPrompt(client, sessionId, prompt);
       await t.tools.waitUntil(async () => {
-        const state = await client.call({ type: "session.get", payload: { sessionId } });
-        return state?.type === "snapshot" && state.data.summary.status === "idle";
+        const state = await client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        return Boolean(state?.summary?.id) && state.summary.status === "idle";
       }, 30_000);
       const history = await client.readObject<import("@genehub/proto").SessionNarrativePage>("session.narrative", { itemId: null, sessionId, limit: 100, throughRoundId: null, cursor: null });
       if (!Array.isArray(history?.items)) throw new Error("missing narrative");
@@ -71,16 +71,16 @@ defineSpecialty({
     if (!Array.isArray(rounds?.rounds) || !rounds.rounds[0]) throw new Error("missing first round");
     const roundId = rounds.rounds[0].roundId;
     const readProcess = async (id: string) => {
-      const layer = await client.call({ type: "round.trunk.list", payload: { sessionId: id, roundId, limit: 100, cursor: null } });
-      if (layer?.type !== "roundLayer") throw new Error("missing process layer");
+      const layer = await client.readObject<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId: id, roundId, limit: 100, cursor: null });
+      if (!Array.isArray(layer?.trunks)) throw new Error("missing process layer");
       const rows = [];
-      for (const summary of layer.data.trunks) {
+      for (const summary of layer.trunks) {
         const trunk = await readTrunk(client, id, roundId, summary.index);
         if (!Array.isArray(trunk?.batches)) throw new Error("missing trunk");
         rows.push(...trunk.batches.flatMap((batch) => batch.blobs));
       }
-      t.assertions.assert(layer.data.trunks.length === 3, `two compactions did not close exactly two trunks: ${JSON.stringify(layer.data.trunks)}`);
-      t.assertions.assert(layer.data.trunks.reduce((sum, trunk) => sum + (trunk.llmRounds ?? 0), 0) === 5,
+      t.assertions.assert(layer.trunks.length === 3, `two compactions did not close exactly two trunks: ${JSON.stringify(layer.trunks)}`);
+      t.assertions.assert(layer.trunks.reduce((sum, trunk) => sum + (trunk.llmRounds ?? 0), 0) === 5,
         "trunk request counts do not reconcile with turn usage");
       t.assertions.assert(rows.length === 3 && rows.some((row) => row.itemId === "before-tool") && rows.some((row) => row.itemId === "middle-tool") && rows.some((row) => row.itemId === "after-tool"),
         "lost tool before or after compaction");
@@ -105,13 +105,13 @@ defineSpecialty({
     if (!Array.isArray(laterRounds?.rounds)) throw new Error("missing later rounds");
     const laterId = laterRounds.rounds.at(-1)!.roundId;
     let rejected = false;
-    try { await client.call({ type: "round.trunk.list", payload: { sessionId: forkId, roundId: laterId, limit: 100, cursor: null } }); }
+    try { await client.readObject<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId: forkId, roundId: laterId, limit: 100, cursor: null }); }
     catch { rejected = true; }
     t.assertions.assert(rejected, "fork exposed a later parent round");
     const laterTrunk = await readTrunk(client, sessionId, laterId, 0);
     if (!Array.isArray(laterTrunk?.batches)) throw new Error("missing later trunk");
-    const laterLayer = await client.call({ type: "round.trunk.list", payload: { sessionId, roundId: laterId, limit: 100, cursor: null } });
-    t.assertions.assert(laterLayer?.type === "roundLayer" && laterLayer.data.trunks.length === 2,
+    const laterLayer = await client.readObject<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId, roundId: laterId, limit: 100, cursor: null });
+    t.assertions.assert(Array.isArray(laterLayer?.trunks) && laterLayer.trunks.length === 2,
       "item-first compaction notification created a duplicate trunk");
     const laterBlob = laterTrunk.batches.flatMap((batch) => batch.blobs)[0]?.blob;
     if (!laterBlob) throw new Error("missing later tool blob");

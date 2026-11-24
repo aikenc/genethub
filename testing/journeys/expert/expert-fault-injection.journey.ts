@@ -76,9 +76,9 @@ defineJourney(
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       const listed = (async () => {
-        const reply = await opened.client.call({ type: "workspace.list" });
-        if (reply?.type !== "workspaces") throw new Error(`workspace.list returned ${reply?.type}`);
-        return reply.data as unknown as Info[];
+        const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        if (!Array.isArray(reply)) throw new Error(`workspace.list returned ${typeof reply}`);
+        return reply as unknown as Info[];
       })();
       const spaces = await listed;
       const root = spaces.find((space) => space.name === "alice")!;
@@ -93,9 +93,9 @@ defineJourney(
       const front = (created.data as unknown as { id: string }).id;
 
       const itemsOf = async (sessionId: string): Promise<Item[]> => {
-        const reply = await opened.client.call({ type: "session.get", payload: { sessionId } });
-        if (reply?.type !== "snapshot") throw new Error(`session.get returned ${reply?.type}`);
-        return (reply.data as unknown as { items: Item[] }).items;
+        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
+        return (reply as unknown as { items: Item[] }).items;
       };
       const notices = async (needle: string, kind: RegExp): Promise<Item[]> =>
         (await itemsOf(front)).filter((item) => isSystem(item) && (item.text ?? "").includes(needle) && kind.test(item.text ?? ""));
@@ -135,8 +135,8 @@ defineJourney(
       // paused: the person interrupts a running session.
       const paused = await spawnWith("ctl-accept-then-silent", "will be interrupted");
       await t.tools.waitUntil(async () => {
-        const reply = await opened.client.call({ type: "session.get", payload: { sessionId: paused } });
-        return reply?.type === "snapshot" && (reply.data as unknown as { summary: { status: string } }).summary.status === "running";
+        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: paused });
+        return Boolean(reply?.summary?.id) && (reply as unknown as { summary: { status: string } }).summary.status === "running";
       }, 30_000);
       await opened.client.call({ type: "session.interrupt", payload: { sessionId: paused } });
       await exactlyOnce(paused, /被暂停/, "paused");
@@ -198,14 +198,14 @@ defineJourney(
         `quiet session ${stuck} did not retain one internal diagnostic`,
       );
       t.assertions.assert((await notices(stuck, /没有进展/)).length === 0, "quiet diagnosis woke the front");
-      const stillRunning = await opened.client.call({ type: "session.get", payload: { sessionId: stuck } });
-      t.assertions.assert(stillRunning?.type === "snapshot" && stillRunning.data.summary.status === "running" && pendingIds().includes(stuck), "silence ended work or retired its pending receipt");
+      const stillRunning = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: stuck });
+      t.assertions.assert(Boolean(stillRunning?.summary?.id) && stillRunning.summary.status === "running" && pendingIds().includes(stuck), "silence ended work or retired its pending receipt");
 
       // gone: deleted behind the hook's back, after it has already reported the pause.
       const gone = await spawnWith("ctl-accept-then-silent", "will be deleted");
       await t.tools.waitUntil(async () => {
-        const reply = await opened.client.call({ type: "session.get", payload: { sessionId: gone } });
-        return reply?.type === "snapshot" && (reply.data as unknown as { summary: { status: string } }).summary.status === "running";
+        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: gone });
+        return Boolean(reply?.summary?.id) && (reply as unknown as { summary: { status: string } }).summary.status === "running";
       }, 30_000);
       await opened.client.call({ type: "session.interrupt", payload: { sessionId: gone } });
       await exactlyOnce(gone, /被暂停/, "paused before deletion");
@@ -228,8 +228,8 @@ defineJourney(
       const target = await spawnWith("ctl-accept-then-silent", "queue target");
       setEnv("ctl-accept-then-silent", 3600); // Keep watchdog timeout out of this capacity scenario.
       await t.tools.waitUntil(async () => {
-        const reply = await opened.client.call({ type: "session.get", payload: { sessionId: target } });
-        return reply?.type === "snapshot" && (reply.data as unknown as { summary: { status: string } }).summary.status === "running";
+        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target });
+        return Boolean(reply?.summary?.id) && (reply as unknown as { summary: { status: string } }).summary.status === "running";
       }, 30_000);
       let platformRefused = false;
       for (let n = 0; n < 40; n += 1) {

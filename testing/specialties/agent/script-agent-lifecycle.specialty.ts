@@ -134,9 +134,9 @@ async function waitForTerminal(t: CaseContext, events: EventLog, after: number, 
 }
 
 async function assistantText(opened: Opened, sessionId: string): Promise<string> {
-  const reply = await opened.client.call({ type: "session.get", payload: { sessionId } });
-  if (reply?.type !== "snapshot") throw new Error(`session.get returned ${reply?.type}`);
-  return reply.data.items
+  const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+  if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
+  return reply.items
     .filter((item) => item.type === "assistantMessage")
     .map((item) => (item as { text: string }).text)
     .join("\n");
@@ -426,8 +426,8 @@ lifecycleCase(
         `no daemon note about the missed deadline: ${logs.slice(-8).join(" | ")}`);
       await t.flows.branches.waitForAgent(opened.client, agent.agentId, t.flows.branches.agentReady, { what: "ready after the restart" });
       await t.tools.waitUntil(async () => {
-        const reply = await opened.client.call({ type: "session.get", payload: { sessionId } });
-        return reply?.type === "snapshot" && reply.data.summary.status !== "running";
+        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        return Boolean(reply?.summary?.id) && reply.summary.status !== "running";
       }, 20_000);
 
       const mark = events.length;

@@ -38,12 +38,12 @@ defineSpecialty({
     const background = Array.from({ length: 12 }, () => readAllSessions(opened.client, null, true));
     await new Promise(resolve => setTimeout(resolve, 50));
     const start = performance.now();
-    const reply = await opened.client.call({ type: "session.get", payload: { sessionId: target, recentRounds: 1 } });
+    const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target, recentRounds: 1 });
     const elapsed = performance.now() - start;
     const lists = await Promise.all(background);
     t.note(`coldSessionGetMs=${Math.round(elapsed)} unrelatedMetadataBytes=${64 * extension.length}`);
     t.assertions.assert(lists.every(list => Array.isArray(list) && list.some(session => session.id === target)), "background queries lost the native conversation");
-    t.assertions.assert(reply?.type === "snapshot" && reply.data.summary.id === target, "wrong native conversation opened");
+    t.assertions.assert(Boolean(reply?.summary?.id) && reply.summary.id === target, "wrong native conversation opened");
     t.assertions.assert(elapsed < 1000, `small cold conversation took ${Math.round(elapsed)}ms with unrelated metadata`);
     const [drafts, annotations] = await Promise.all([
       opened.client.readObject<import("@genehub/proto").SessionDraft[]>("session.drafts", { sessionId: target }),
@@ -100,15 +100,15 @@ defineSpecialty({
     mkdirSync(join(t.env.workspace, ".genethub", "sessions", deleted), { recursive: true });
     writeFileSync(metaPath(t.env.workspace, deleted), removed);
     o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
-    const selected = await o.client.call({ type: "session.get", payload: { sessionId: target } });
-    t.assertions.assert(selected?.type === "snapshot" && selected.data.summary.workspaceId === opened.data.id && selected.data.summary.title === copy.title, "cold lookup changed the newest copied conversation's project");
-    const retained = await o.client.call({ type: "session.get", payload: { sessionId: foreign } });
-    t.assertions.assert(retained?.type === "snapshot" && retained.data.summary.workspaceId === o.workspaceId && retained.data.summary.title !== wrongOwner.title, `foreign project key moved the original conversation: ${JSON.stringify({type:retained?.type, source:o.workspaceId, destination:opened.data.id, actual:retained?.type === "snapshot" ? retained.data.summary.workspaceId : null, foreignTitle:retained?.type === "snapshot" && retained.data.summary.title === wrongOwner.title, distinctKeys:wrongOwner.projectKey !== destination.projectKey, sourceKeyPresent:typeof wrongOwner.projectKey === "string"})}`);
-    const second = await o.client.call({ type: "session.get", payload: { sessionId: other } });
-    t.assertions.assert(second?.type === "snapshot" && second.data.summary.workspaceId === opened.data.id, "second project's own conversation was lost");
+    const selected = await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target });
+    t.assertions.assert(Boolean(selected?.summary?.id) && selected.summary.workspaceId === opened.data.id && selected.summary.title === copy.title, "cold lookup changed the newest copied conversation's project");
+    const retained = await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: foreign });
+    t.assertions.assert(Boolean(retained?.summary?.id) && retained.summary.workspaceId === o.workspaceId && retained.summary.title !== wrongOwner.title, `foreign project key moved the original conversation: ${JSON.stringify({sessionId:retained?.summary.id, source:o.workspaceId, destination:opened.data.id, actual:Boolean(retained?.summary?.id) ? retained.summary.workspaceId : null, foreignTitle:Boolean(retained?.summary?.id) && retained.summary.title === wrongOwner.title, distinctKeys:wrongOwner.projectKey !== destination.projectKey, sourceKeyPresent:typeof wrongOwner.projectKey === "string"})}`);
+    const second = await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: other });
+    t.assertions.assert(Boolean(second?.summary?.id) && second.summary.workspaceId === opened.data.id, "second project's own conversation was lost");
     for (const id of [future, deleted, "../outside", "..", "\\outside"]) {
       let refused = false;
-      try { await o.client.call({ type: "session.get", payload: { sessionId: id } }); }
+      try { await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id }); }
       catch (error) { refused = error instanceof ProtocolError_; }
       t.assertions.assert(refused, "invalid, deleted or unsupported conversation did not return a public protocol refusal");
     }

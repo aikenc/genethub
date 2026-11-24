@@ -100,16 +100,16 @@ for (const [runningPerMachine, watchedPerMachine] of [[5, 5], [8, 8], [20, 8]] a
           try {
             const reply = sessions
               ? await readAllSessions(node.control, null, false)
-              : await node.control.call({ type: "workspace.list" });
+              : await node.control.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
             elapsed = performance.now() - began;
             bytes = Buffer.byteLength(JSON.stringify(reply) ?? "");
             if (sessions) {
               if (!Array.isArray(reply)) errors++;
               else {
                 if (reply.length !== 20 || node.sessions.some(id => !reply.some(s => s.id === id))) wrongCatalogs++;
-                running = reply.filter(s => s.status === "running").length;
+                running = reply.filter(s => "status" in s && s.status === "running").length;
               }
-            } else if (Array.isArray(reply) || reply?.type !== "workspaces") errors++;
+            } else if (!Array.isArray(reply)) errors++;
           } catch { elapsed = performance.now() - began; errors++; }
           timings[sessions ? "sessions" : "workspaces"].push(elapsed);
           replyBytes[sessions ? "sessions" : "workspaces"].push(bytes);
@@ -201,12 +201,12 @@ for (const [runningPerMachine, watchedPerMachine] of [[5, 5], [8, 8], [20, 8]] a
         const catalog = await readAllSessions(node.control, null, false);
         if (Array.isArray(catalog)) catalogCount += catalog.length;
         for (let i = 0; i < node.sessions.length; i++) {
-          const reply = await node.client.call({ type: "session.get", payload: { sessionId: node.sessions[i]!, recentRounds: 1 } });
-          if (reply?.type !== "snapshot") continue;
-          const text = reply.data.items.filter(item => item.type === "assistantMessage")
+          const reply = await node.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: node.sessions[i]!, recentRounds: 1 });
+          if (!Boolean(reply?.summary?.id)) continue;
+          const text = reply.items.filter(item => item.type === "assistantMessage")
             .map(item => item.type === "assistantMessage" ? item.text : "").join("");
-          if (i < runningPerMachine) { if (reply.data.summary.status === "idle" && hash(text) === expectedBody) exactBodies++; }
-          else if (reply.data.summary.status === "idle" && text === "") idleUntouched++;
+          if (i < runningPerMachine) { if (reply.summary.status === "idle" && hash(text) === expectedBody) exactBodies++; }
+          else if (reply.summary.status === "idle" && text === "") idleUntouched++;
         }
       }));
     });

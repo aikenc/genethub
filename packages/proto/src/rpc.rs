@@ -102,17 +102,6 @@ pub enum Request {
     },
 
     // -- sessions ----------------------------------------------------------
-    #[serde(rename = "session.get", rename_all = "camelCase")]
-    SessionGet {
-        session_id: String,
-        /// Metadata and current state only; replies with Session, not Snapshot.
-        #[ts(optional)]
-        summary_only: Option<bool>,
-        #[ts(optional)]
-        recent_rounds: Option<u32>,
-        #[ts(optional)]
-        before_item_id: Option<String>,
-    },
     #[serde(rename = "session.drafts.replace", rename_all = "camelCase")]
     SessionDraftsReplace {
         session_id: String,
@@ -123,13 +112,6 @@ pub enum Request {
         session_id: String,
         #[serde(flatten)]
         change: PreviewAnnotationEdit,
-    },
-    #[serde(rename = "round.trunk.list", rename_all = "camelCase")]
-    RoundTrunkList {
-        session_id: String,
-        round_id: String,
-        cursor: Option<String>,
-        limit: Option<u32>,
     },
     /// Reads the full payloads in locator order, or fails the whole request.
     #[serde(rename = "blob.read", rename_all = "camelCase")]
@@ -427,8 +409,6 @@ pub enum Request {
     DeviceRemote(DeviceRemoteChange),
 
     // -- workspaces --------------------------------------------------------
-    #[serde(rename = "workspace.list")]
-    WorkspaceList,
     #[serde(rename = "workspace.open", rename_all = "camelCase")]
     WorkspaceOpen { root: String },
     /// Append a directory to a saved code-workspace; preserves workspace identity.
@@ -585,10 +565,8 @@ pub enum Reply {
     SpeechCapabilities(SpeechCapabilities),
     SpeechFeedbackReceipt(SpeechFeedbackReceipt),
     Update(UpdateStatus),
-    Session(SessionSummary),
+    Session(Box<SessionSummary>),
     ForkTransfer(ForkTransfer),
-    Snapshot(SessionSnapshot),
-    RoundLayer(RoundLayer),
     Blobs(Vec<BlobPayload>),
     SessionArtifactUpload(SessionArtifactUpload),
     SessionArtifact(SessionArtifactBundle),

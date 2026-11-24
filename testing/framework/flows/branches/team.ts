@@ -45,9 +45,9 @@ export async function openTeam(t: CaseContext, name = "review-team", extraAgents
   await opened.client.call({ type: "workspace.open", payload: { root } });
   let spaces: WorkspaceInfo[] = [];
   await t.tools.waitUntil(async () => {
-    const reply = await opened.client.call({ type: "workspace.list" });
-    if (reply?.type !== "workspaces") throw new Error("workspace.list did not return workspaces");
-    spaces = reply.data;
+    const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    if (!Array.isArray(reply)) throw new Error("workspace.list did not return workspaces");
+    spaces = reply;
     const parent = spaces.find(row => row.root === root);
     return Boolean(parent && spaces.some(row => row.name === "leader" && row.agentSpace?.parentWorkspaceId === parent.id));
   }, 30_000);
@@ -61,9 +61,9 @@ export async function openTeam(t: CaseContext, name = "review-team", extraAgents
   };
   const front = await create();
   const snapshot = async (id: string): Promise<SessionSnapshot> => {
-    const reply = await opened.client.call({ type: "session.get", payload: { sessionId: id } });
-    if (reply?.type !== "snapshot") throw new Error("session.get did not return snapshot");
-    return reply.data;
+    const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
+    if (!Boolean(reply?.summary?.id)) throw new Error("session.get did not return snapshot");
+    return reply;
   };
   const send = async (id: string, text: string) => {
     const messageId = `human.${randomUUID()}`;

@@ -1220,12 +1220,11 @@ return create<WorkbenchState>((set, get) => ({
           const stopReview = source.observeObject<PreviewReviewDraft>("session.previewAnnotations.get", review => {
             if (ownsSelection()) set({ previewReview: review });
           }, options);
-          return () => { stopDrafts(); stopReview(); };
+          const stopRound = source.observeObject<RoundLayer | null>("round.latest", layer => {
+            if (ownsSelection() && layer) applyRoundLayer(sessionId, set, layer);
+          }, options);
+          return () => { stopDrafts(); stopReview(); stopRound(); };
         },
-        onView: reply => {
-          if (ownsSelection() && reply.type === "roundLayer") applyRoundLayer(sessionId, set, reply.data);
-        },
-        onViewError: problem => { if (ownsSelection()) reportError(set, problem); },
         onEvent: (event) => {
         if (!ownsSelection()) return;
         if (event.event.type === "titleChanged") {
@@ -1333,9 +1332,8 @@ return create<WorkbenchState>((set, get) => ({
     const client = get().client;
     const beforeItemId = get().timeline.historyBefore;
     if (!sessionId || !client || !beforeItemId) return;
-    const reply = await client.call({type: "session.get", payload: {sessionId, recentRounds: 10, beforeItemId}});
-    if (get().client !== client || reply?.type !== "snapshot") return;
-    const page = reply.data;
+    const page = await client.readObject<SessionSnapshot>("session.history", { sessionId, recentRounds: 10, beforeItemId });
+    if (get().client !== client) return;
     if (!page.historyWindowed) throw new Error("此服务尚不支持历史窗口，请更新服务后重试。");
     patchTimeline(sessionId, set, timeline => ({
       items: insertHistoryPage(timeline.items, page.items, beforeItemId),
@@ -1346,30 +1344,22 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   async loadRound(roundId) {
-    const sessionId = get().activeSessionId;
-    if (!sessionId) return;
+    const { activeSessionId: sessionId, client } = get();
+    if (!sessionId || !client) return;
     return oneAtATime(async () => {
-      const reply = await require_(get().client).call({
-        type: "round.trunk.list",
-        payload: { sessionId, roundId, cursor: null, limit: 20 },
-      });
-      if (reply?.type !== "roundLayer") return;
-      const layer = reply.data;
-      applyRoundLayer(sessionId, set, layer);
+      if (get().client !== client || get().activeSessionId !== sessionId) return;
+      const layer = await client.readObject<RoundLayer>("round.trunk.list", { sessionId, roundId, limit: 20 });
+      if (get().client === client) applyRoundLayer(sessionId, set, layer);
     });
   },
 
   async loadOlderTrunks(roundId) {
-    const sessionId = get().activeSessionId;
-    if (!sessionId) return;
+    const { activeSessionId: sessionId, client } = get();
+    if (!sessionId || !client) return;
     const cursor = timelineOf(get(), sessionId).roundLayers[roundId]?.nextCursor;
     if (!cursor) return;
-    const reply = await require_(get().client).call({
-      type: "round.trunk.list",
-      payload: { sessionId, roundId, cursor, limit: 20 },
-    });
-    if (reply?.type !== "roundLayer") return;
-    const older = reply.data;
+    const older = await client.readObject<RoundLayer>("round.trunk.list", { sessionId, roundId, cursor, limit: 20 });
+    if (get().client !== client) return;
     patchTimeline(sessionId, set, (timeline) => {
       const existing = timeline.roundLayers[roundId];
       if (!existing) return {};

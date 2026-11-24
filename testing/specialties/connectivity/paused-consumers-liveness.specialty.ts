@@ -72,13 +72,13 @@ defineSpecialty({
       progress: [progress(0), progress(1)], heartbeats: heartbeats.length };
     for (const stream of streams) stream.reset(1);
     const recoveryStarted = performance.now();
-    const reply = await peer.call({ type: "workspace.list" }).then(
-      value => ({ type: value?.type, error: null }),
-      error => ({ type: null, error: error instanceof Error ? error.name : "unknown" }),
+    const reply = await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").then(
+      value => ({ catalog: Array.isArray(value), error: null }),
+      error => ({ catalog: false, error: error instanceof Error ? error.name : "unknown" }),
     );
     t.note(JSON.stringify({ paused, beforeCancel, reply,
       recoveryMs: Math.round(performance.now() - recoveryStarted), diagnostics }));
-    t.assertions.assert(reply.type === "workspaces", "cancelling the paused streams did not restore RPC");
+    t.assertions.assert(reply.catalog, "cancelling the paused streams did not restore RPC");
     t.assertions.assert(beforeCancel.ownerRetained && heartbeats.length === 0,
       "paused consumers caused heartbeat-timeout recovery without an injected physical failure");
   } finally {

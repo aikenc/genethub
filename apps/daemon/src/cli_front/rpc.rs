@@ -290,10 +290,6 @@ impl Rpc {
         read_scope(&self.endpoint, read).await
     }
 
-    pub async fn read_view(&self, scope: &str, query: Option<Value>) -> Result<Value, RpcError> {
-        read_result(&self.endpoint, &once(scope, query)).await
-    }
-
     pub async fn read_object(&self, scope: &str, query: Option<Value>) -> Result<Value, RpcError> {
         let (key, _) = genehub_proto::registry::view_registration(scope)
             .and_then(|view| view.object)
@@ -683,11 +679,6 @@ async fn read_scope(
     .await?;
     decode_sync_snapshot(&body)
         .map_err(|error| RpcError::Transport(format!("decode sync view {}: {error:#}", read.scope)))
-}
-
-async fn read_result(endpoint: &ClientEndpoint, read: &SyncRead) -> Result<Value, RpcError> {
-    genehub_proto::session_views::restore_reply(read_scope(endpoint, read).await?)
-        .map_err(decode_error)
 }
 
 async fn exchange(

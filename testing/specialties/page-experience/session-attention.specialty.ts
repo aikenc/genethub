@@ -33,9 +33,9 @@ for (const scenario of ["pending-entry", "reply-read"] as const) {
       };
       const target = await create("需要关注的会话");
       const snapshot = async (): Promise<SessionSnapshot> => {
-        const reply = await opened.client.call({ type: "session.get", payload: { sessionId: target } });
-        if (reply?.type !== "snapshot") throw new Error("missing target snapshot");
-        return reply.data;
+        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target });
+        if (!Boolean(reply?.summary?.id)) throw new Error("missing target snapshot");
+        return reply;
       };
       const send = (text: string) => t.flows.main.sendPrompt(opened.client, target, text);
       await send("请处理本次要求。");

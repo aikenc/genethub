@@ -195,9 +195,9 @@ async function waitForTerminal(t: CaseContext, events: EventLog, after: number, 
 }
 
 async function assistantText(opened: Opened, sessionId: string): Promise<string[]> {
-  const reply = await opened.client.call({ type: "session.get", payload: { sessionId } });
-  if (reply?.type !== "snapshot") throw new Error(`session.get returned ${reply?.type}`);
-  return reply.data.items
+  const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+  if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
+  return reply.items
     .filter((item) => item.type === "assistantMessage")
     .map((item) => (item as { text: string }).text.trim());
 }
@@ -382,8 +382,8 @@ installCase(
         await t.flows.main.sendPrompt(opened.client, first!.id, "我们正在调试Agent对话，你能给我一个输入框+一个选择给我试试吗？");
         let requestId = "";
         await t.tools.waitUntil(async () => {
-          const reply = await opened.client.call({ type: "session.get", payload: { sessionId: first!.id } });
-          const pending = reply?.type === "snapshot" ? reply.data.pendingPermissions.find(p => p.kind === "question") : undefined;
+          const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: first!.id });
+          const pending = Boolean(reply?.summary?.id) ? reply.pendingPermissions.find(p => p.kind === "question") : undefined;
           requestId = pending?.id ?? "";
           const found = pending?.questions?.some(q => q.id === questionId && q.allowFreeform && q.options.length === 2) ?? false;
           if (!found && first!.events.slice(began).some(e => e.type === "turnCompleted" || e.type === "turnFailed")) throw new Error("native turn ended without a question");
@@ -478,9 +478,9 @@ installCase(
           if (imported?.type !== "session") throw new Error(`session.import of the ${label} returned ${imported?.type}`);
           t.assertions.assert(imported.data.agentId === CODEX && imported.data.imported?.continuation === "native",
             `imported ${label} ${JSON.stringify({ agentId: imported.data.agentId, imported: imported.data.imported })}`);
-          const snapshot = await opened.client.call({ type: "session.get", payload: { sessionId: imported.data.id } });
-          if (snapshot?.type !== "snapshot") throw new Error(`session.get returned ${snapshot?.type}`);
-          const items = snapshot.data.items as Array<{ type: string; text?: string }>;
+          const snapshot = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: imported.data.id });
+          if (!Boolean(snapshot?.summary?.id)) throw new Error(`session.get returned ${typeof snapshot}`);
+          const items = snapshot.items as Array<{ type: string; text?: string }>;
           const user = items.findIndex((item) => item.type === "userMessage" && (item.text ?? "").includes(turn.prompt));
           const answer = items.findIndex((item) => item.type === "assistantMessage" && (item.text ?? "").trim() === turn.reply);
           t.assertions.assert(user >= 0 && answer > user, `imported ${label} timeline ${JSON.stringify(items.map((item) => item.type))}`);

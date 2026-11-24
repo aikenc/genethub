@@ -59,14 +59,14 @@ for (const relayed of [false, true]) for (const bandwidthMbps of [0.5, 5]) defin
       if (!finished) underBody++;
       const began = performance.now();
       try {
-        const r = await client.call({ type: "workspace.list" });
-        t.assertions.assert(r?.type === "workspaces", "cold-link RPC failed");
+        const r = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        t.assertions.assert(Array.isArray(r), "cold-link RPC failed");
       } catch { rpcErrors++; }
       latency.push(performance.now() - began);
     }
     const result = await preview;
-    const recovered = await client.call({ type: "workspace.list" })
-      .then(reply => reply?.type === "workspaces").catch(() => false);
+    const recovered = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")
+      .then(reply => Array.isArray(reply)).catch(() => false);
     t.note(JSON.stringify({ relayed, bandwidthMbps, connectMs: Math.round(connectMs), rpcMs: latency.map(Math.round), rpcErrors, recovered, underBody, bytes: result.bytes.length , physical, additionalPhysical: links.map(link => link.stats().acceptedConnections) }));
     t.assertions.assert(result.bytes.length === bytes.length && hash(result.bytes) === hash(bytes), "cold-link preview changed bytes");
     t.assertions.assert(!!owner && client.logicalConnectionId === owner && client.connectionState === "ready", "cold link replaced its logical owner");

@@ -39,13 +39,13 @@ defineSpecialty({
       writeFileSync(join(root, "spaces", "qa", "agent-space.genet.json"), JSON.stringify({ schema: "agent-space.v1", name: "qa", folders: [{ path: "." }] }));
       const opened = await o.client.call({ type: "workspace.open", payload: { root } });
       t.assertions.assert(opened?.type === "workspace", "Team workspace did not open");
-      const listed = await o.client.call({ type: "workspace.list" });
-      if (listed?.type !== "workspaces") throw new Error("workspace.list did not return workspaces");
-      const leader = listed.data.find(w => w.folders[0]?.root === join(root, "spaces", "leader"));
+      const listed = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      if (!Array.isArray(listed)) throw new Error("workspace.list did not return workspaces");
+      const leader = listed.find(w => w.folders[0]?.root === join(root, "spaces", "leader"));
       t.assertions.assert(leader, "actual leader workspace missing");
       const session = await t.flows.main.createBuiltinSession(o.client, leader!.id);
       declareActivity(join(root, "spaces", "leader"), session);
-      const qa = listed.data.find(w => w.folders[0]?.root === join(root, "spaces", "qa"));
+      const qa = listed.find(w => w.folders[0]?.root === join(root, "spaces", "qa"));
       t.assertions.assert(qa, "actual QA workspace missing");
       if (teams.length === 0) {
         const pending = await t.flows.main.createBuiltinSession(o.client, qa!.id);
@@ -115,9 +115,9 @@ sys.stdout.write(out);sys.stderr.write(r.stderr);sys.exit(r.returncode)
     cpSync(join(teams[0]!.root, "tools/genet_builtin"), join(source, "tools/genet_builtin"), { recursive: true });
     const sourceOpened = await o.client.call({ type: "workspace.open", payload: { root: source } });
     t.assertions.assert(sourceOpened?.type === "workspace", "same-name source did not open");
-    const sourceCatalog = await o.client.call({ type: "workspace.list" });
-    if (sourceCatalog?.type !== "workspaces") throw new Error("source catalog unavailable");
-    const sourceLeader = sourceCatalog.data.find(w => w.folders[0]?.root === join(source, "spaces", "leader"));
+    const sourceCatalog = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    if (!Array.isArray(sourceCatalog)) throw new Error("source catalog unavailable");
+    const sourceLeader = sourceCatalog.find(w => w.folders[0]?.root === join(source, "spaces", "leader"));
     t.assertions.assert(sourceLeader, "same-name source leader workspace absent");
     const sourceSession = await t.flows.main.createBuiltinSession(o.client, sourceLeader!.id);
     declareActivity(join(source, "spaces", "leader"), sourceSession);

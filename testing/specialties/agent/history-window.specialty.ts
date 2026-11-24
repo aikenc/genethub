@@ -37,27 +37,27 @@ for (const count of [13, 1003]) defineSpecialty({
       t.assertions.assert(Boolean(excerpt), "large message was transferred without an excerpt marker");
       const exact = await reader.readObject<import("@genehub/proto").SessionNarrativePage>("session.narrative", {sessionId, itemId:excerpt!, throughRoundId:null, cursor:null, limit:null});
       t.assertions.assert(Array.isArray(exact?.items) && exact.items.some(i => i.type === "userMessage" && i.text === longPrompt), "exact message lookup lost content");
-      const full = await reader.call({type: "session.get",payload:{sessionId}});
-      t.assertions.assert(full?.type === "snapshot" && full.data.items.filter(i => i.type === "userMessage").length === count, "legacy full snapshot was changed");
+      const full = await reader.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      t.assertions.assert(Boolean(full?.summary?.id) && full.items.filter(i => i.type === "userMessage").length === count, "legacy full snapshot was changed");
       const preview = window.summary.messagePreview;
       await reader.call({type:"session.updateMeta",payload:{sessionId,title:"Renamed without new content"}});
-      const renamed = await reader.call({type:"session.get",payload:{sessionId,recentRounds:10}});
-      t.assertions.assert(renamed?.type === "snapshot"
-        && renamed.data.summary.title === "Renamed without new content"
+      const renamed = await reader.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId, recentRounds:10 });
+      t.assertions.assert(Boolean(renamed?.summary?.id)
+        && renamed.summary.title === "Renamed without new content"
         && preview !== undefined
-        && isDeepStrictEqual(renamed.data.summary.messagePreview, preview), "rename did not update the title while preserving the content cursor and preview fields");
+        && isDeepStrictEqual(renamed.summary.messagePreview, preview), "rename did not update the title while preserving the content cursor and preview fields");
       await t.flows.main.sendPrompt(opened.client,sessionId,"Request arriving while reading history");
       await t.tools.waitUntil(() => log.filter(e => e.type === "turnCompleted").length === count+1,45000);
-      const earlier = await reader.call({type:"session.get",payload:{sessionId,recentRounds:10,beforeItemId:window.historyBefore!}});
-      t.assertions.assert(earlier?.type === "snapshot", "history page reply missing");
-      if(earlier?.type !== "snapshot") return;
-      const allItems = [...earlier.data.items, ...window.items];
-      let cursor = earlier.data.historyBefore;
+      const earlier = await reader.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId, recentRounds:10, beforeItemId:window.historyBefore! });
+      t.assertions.assert(Boolean(earlier?.summary?.id), "history page reply missing");
+      if(!Boolean(earlier?.summary?.id)) return;
+      const allItems = [...earlier.items, ...window.items];
+      let cursor = earlier.historyBefore;
       while (cursor) {
-        const older = await reader.call({type:"session.get",payload:{sessionId,recentRounds:10,beforeItemId:cursor}});
-        t.assertions.assert(older?.type === "snapshot", "older history response missing");
-        if (older?.type !== "snapshot") break;
-        allItems.unshift(...older.data.items); cursor = older.data.historyBefore;
+        const older = await reader.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId, recentRounds:10, beforeItemId:cursor });
+        t.assertions.assert(Boolean(older?.summary?.id), "older history response missing");
+        if (!Boolean(older?.summary?.id)) break;
+        allItems.unshift(...older.items); cursor = older.historyBefore;
       }
       const users=allItems.filter(i=>i.type === "userMessage");
       t.assertions.assert(users.length===count && new Set(users.map(i=>i.id)).size===count, "concurrent append shifted the older page");

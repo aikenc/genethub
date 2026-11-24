@@ -22,14 +22,10 @@ pub async fn hook(args: &[String], selection: &Selection) -> i32 {
             "hook 命令只在当前机器执行，不能使用 --machine",
         ));
     }
-    let workspace = match parse(args) {
-        Ok(workspace) => workspace,
-        Err(error) => return output::fail(error),
-    };
-    match list(selection, workspace).await {
-        Ok(value) => output::succeed("hook.list", value),
-        Err(error) => output::fail(error),
-    }
+    async { list(selection, parse(args)?).await }
+        .await
+        .map(|data| output::succeed("hook.list", data))
+        .unwrap_or_else(output::fail)
 }
 
 /// `list` is the only verb and the default one, so the bare `genet hook` works.
@@ -70,11 +66,7 @@ async fn list(
             .hooks
             .list(&workspace_id, std::path::Path::new(&entry.root))
     } else {
-        let known = query::list_workspaces(&rpc).await?;
-        let info = known
-            .into_iter()
-            .find(|w| w.id == workspace_id)
-            .ok_or_else(|| CliFailure::target_not_found("workspace", &workspace_id))?;
+        let info = query::require_workspace(&rpc, &workspace_id).await?;
         crate::hooks::list_on_disk(&info.id, std::path::Path::new(&info.root))
     };
     Ok(json!(list))

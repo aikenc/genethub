@@ -141,10 +141,10 @@ defineSpecialty(
         opened,
         "root-restart",
       );
-      const durable = await afterRestart.call({ type: "workspace.list" });
+      const durable = await afterRestart.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(
-        durable?.type === "workspaces" &&
-          JSON.stringify(durable.data.find((w) => w.id === id)?.folders) ===
+        Array.isArray(durable) &&
+          JSON.stringify(durable.find((w) => w.id === id)?.folders) ===
             JSON.stringify(added.data.folders),
         "restart lost directory membership",
       );

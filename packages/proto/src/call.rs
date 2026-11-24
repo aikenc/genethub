@@ -83,9 +83,6 @@ impl Call {
     }
 
     pub fn decode(self) -> serde_json::Result<CallOperation> {
-        if crate::session_views::view_scope(&self.name).is_some() {
-            return Err(invalid("state views use sync"));
-        }
         if self.key != subject(self.args.as_ref()) {
             return Err(invalid("call subject does not match its arguments"));
         }
@@ -104,10 +101,6 @@ impl Call {
             serde_json::from_value(body).map(CallOperation::Legacy)
         }
     }
-}
-
-pub(crate) fn decode_request(name: String, args: Option<Value>) -> serde_json::Result<Request> {
-    serde_json::from_value(named_payload(name, args))
 }
 
 fn named_payload(name: String, args: Option<Value>) -> Value {

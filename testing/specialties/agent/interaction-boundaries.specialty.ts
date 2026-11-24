@@ -24,9 +24,9 @@ for (const scenario of ["consultation", "two-questions", "history-restart", "ans
         questionCount: scenario === "two-questions" ? 2 : 1, expectedResume: marker, usage } });
     let client = session.client, second: typeof client | undefined;
     const snapshot = async (): Promise<SessionSnapshot> => {
-      const reply = await client.call({ type: "session.get", payload: { sessionId: session.sessionId } });
-      if (reply?.type !== "snapshot") throw new Error("no snapshot");
-      return reply.data;
+      const reply = await client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+      if (!Boolean(reply?.summary?.id)) throw new Error("no snapshot");
+      return reply;
     };
     const restart = async () => {
       client.close(); session.daemon.stop();
@@ -138,7 +138,7 @@ defineSpecialty({
     const marker = "recorded-answer-" + randomBytes(8).toString("hex");
     opened.mock.script({ tool: { name: "request_user_input", arguments: { questions: [{ header: "选择", id: "choice", question: "选择并补充", options: [{ label: "A", description: "甲" }, { label: "B", description: "乙" }] }] } } },
       { respond: body => { t.assertions.assert(JSON.stringify(body).includes(marker), "recorded Human answer did not reach real provider"); return { text: "answer received" }; } });
-    const snapshot = async () => { const r = await opened.client.call({ type: "session.get", payload: { sessionId } }); if (r?.type !== "snapshot") throw new Error("no snapshot"); return r.data; };
+    const snapshot = async () => { const r = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId }); if (!Boolean(r?.summary?.id)) throw new Error("no snapshot"); return r; };
     await t.flows.main.sendPrompt(opened.client, sessionId, "请先问一个问题");
     await t.tools.waitUntil(async () => !!(await snapshot()).pendingPermissions?.length, 30_000);
     const request = (await snapshot()).pendingPermissions![0]!;

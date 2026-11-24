@@ -48,13 +48,13 @@ pressureCase(
   ["request id reuse", "response dropped under burst", "connection closes after queue drain"],
   async (t, opened) => {
     const replies = await Promise.all(
-      Array.from({ length: 128 }, () => opened.client.call({ type: "workspace.list" })),
+      Array.from({ length: 128 }, () => opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")),
     );
-    t.assertions.assert(replies.every((reply) => reply?.type === "workspaces"), "read burst lost a response");
+    t.assertions.assert(replies.every((reply) => Array.isArray(reply)), "read burst lost a response");
     const identities = replies.map((reply) => JSON.stringify(reply)).filter((value, index, all) => all.indexOf(value) === index);
     t.assertions.assert(identities.length === 1, `read burst observed ${identities.length} workspace states`);
-    const after = await opened.client.call({ type: "workspace.list" });
-    t.assertions.assert(after?.type === "workspaces", "connection was unusable after burst");
+    const after = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    t.assertions.assert(Array.isArray(after), "connection was unusable after burst");
   },
 );
 
@@ -69,13 +69,13 @@ pressureCase(
     )];
     try {
       const groups = await Promise.all(
-        clients.map((client) => Promise.all(Array.from({ length: 32 }, () => client.call({ type: "workspace.list" })))),
+        clients.map((client) => Promise.all(Array.from({ length: 32 }, () => client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")))),
       );
       for (const [index, replies] of groups.entries()) {
-        t.assertions.assert(replies.length === 32 && replies.every((reply) => reply?.type === "workspaces"), `client ${index} starved`);
+        t.assertions.assert(replies.length === 32 && replies.every((reply) => Array.isArray(reply)), `client ${index} starved`);
       }
-      const final = await Promise.all(clients.map((client) => client.call({ type: "workspace.list" })));
-      t.assertions.assert(final.every((reply) => reply?.type === "workspaces"), "a client died after shared burst");
+      const final = await Promise.all(clients.map((client) => client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")));
+      t.assertions.assert(final.every((reply) => Array.isArray(reply)), "a client died after shared burst");
     } finally {
       clients.forEach((client) => client.close());
     }
@@ -121,8 +121,8 @@ pressureCase(
     t.assertions.assert(replies.every((reply) => reply?.type === "ack"), "contended write was not acknowledged");
     const final = readFileSync(`${opened.workspaceRoot}/contended.txt`, "utf8");
     t.assertions.assert(payloads.includes(final), `final file was torn (${final.length} bytes)`);
-    const listed = await opened.client.call({ type: "workspace.list" });
-    t.assertions.assert(listed?.type === "workspaces", "daemon stalled after contended writes");
+    const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    t.assertions.assert(Array.isArray(listed), "daemon stalled after contended writes");
   },
 );
 
@@ -137,9 +137,9 @@ pressureCase(
       argv: ["sh", "-c", "sleep 2; printf finished"],
     });
     const started = Date.now();
-    const listed = await opened.client.call({ type: "workspace.list" });
+    const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     const elapsed = Date.now() - started;
-    t.assertions.assert(listed?.type === "workspaces", "read failed during slow shell");
+    t.assertions.assert(Array.isArray(listed), "read failed during slow shell");
     t.assertions.assert(elapsed < 750, `read waited ${elapsed}ms for slow shell`);
     const result = await shell.result;
     t.assertions.assert(result.status === 200, `slow shell status ${result.status}`);
@@ -164,8 +164,8 @@ pressureCase(
     t.assertions.assert(stdout.length === 1_048_576, `large stream delivered ${stdout.length} bytes`);
     t.assertions.assert(/^z+$/.test(stdout), "large stream contained corrupt bytes");
     t.assertions.assert(t.flows.main.shellExit(result.frames)?.code === 0, "large stream lacked successful exit");
-    const listed = await opened.client.call({ type: "workspace.list" });
-    t.assertions.assert(listed?.type === "workspaces", "connection died after large stream");
+    const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    t.assertions.assert(Array.isArray(listed), "connection died after large stream");
   },
 );
 
@@ -178,14 +178,14 @@ pressureCase(
     const doomed = await t.flows.main.openSecondClient(opened, "doomed-burst");
     const survivor = await t.flows.main.openSecondClient(opened, "surviving-burst");
     try {
-      const pending = Array.from({ length: 96 }, () => doomed.call({ type: "workspace.list" }));
+      const pending = Array.from({ length: 96 }, () => doomed.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"));
       const settled = Promise.allSettled(pending);
       doomed.close();
-      const during = await survivor.call({ type: "workspace.list" });
-      t.assertions.assert(during?.type === "workspaces", "survivor failed during peer cleanup");
+      const during = await survivor.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      t.assertions.assert(Array.isArray(during), "survivor failed during peer cleanup");
       await settled;
-      const after = await survivor.call({ type: "workspace.list" });
-      t.assertions.assert(after?.type === "workspaces", "survivor failed after peer cleanup");
+      const after = await survivor.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      t.assertions.assert(Array.isArray(after), "survivor failed after peer cleanup");
     } finally {
       doomed.close(); survivor.close();
     }
@@ -209,9 +209,9 @@ pressureCase(
     const latencies: number[] = [];
     for (let index = 0; index < 24; index += 1) {
       const started = Date.now();
-      const reply = await opened.client.call({ type: "workspace.list" });
+      const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       latencies.push(Date.now() - started);
-      t.assertions.assert(reply?.type === "workspaces", `read ${index} failed during Agent burst`);
+      t.assertions.assert(Array.isArray(reply), `read ${index} failed during Agent burst`);
     }
     await t.tools.waitUntil(
       () => logs.every((events) => events.some((event) => event.type === "turnCompleted")),
@@ -248,14 +248,14 @@ pressureCase(
       const outcome = pending.then(() => null, error => error as Error);
       for (let n = 0; n < 5; n++) {
         const started = performance.now();
-        const reply = await peer.call({ type: "workspace.list" });
-        t.assertions.assert(reply?.type === "workspaces" && performance.now() - started < 2000, "preview flood blocked independent peer");
+        const reply = await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        t.assertions.assert(Array.isArray(reply) && performance.now() - started < 2000, "preview flood blocked independent peer");
       }
       const failure = await outcome;
       if (failure) throw failure;
       t.assertions.assert(completed === 128, "preview did not complete every response");
       t.assertions.assert(opened.client.logicalConnectionId === owner, "preview flood replaced original owner");
-      t.assertions.assert((await opened.client.call({ type: "workspace.list" }))?.type === "workspaces", "original peer unusable after preview flood");
+      t.assertions.assert(Array.isArray((await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "original peer unusable after preview flood");
     } finally { peer.close(); }
   },
 );
@@ -286,10 +286,10 @@ pressureCase(
           const deadline=Date.now()+(mode==="paused"?5000:0);
           do{
             const start=Date.now();
-            const list=await opened.client.call({type:"workspace.list"});
+            const list=await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
             const tree=fileTreeFromSync(await opened.client.readScope("file-tree",{workspaceId:opened.workspaceId,path:null,depth:1}));
             latencies.push(Date.now()-start);
-            t.assertions.assert(list?.type==="workspaces"&&tree.isDir,"independent reads failed during flood");
+            t.assertions.assert(Array.isArray(list)&&tree.isDir,"independent reads failed during flood");
             if(mode==="paused")await new Promise(resolve=>setTimeout(resolve,100));
           }while(Date.now()<deadline);
         }finally{link.clearBlackhole();}

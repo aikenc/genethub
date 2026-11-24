@@ -102,9 +102,9 @@ const MESSAGES: CapsuleMessage[] = [
 
 function stubClient() {
   return {
-    call: async (request: { type: string }) => {
-      if (request.type === "round.trunk.list") {
-        return { type: "roundLayer", data: { trunks: [], nextCursor: null } };
+    readObject: async (scope: string) => {
+      if (scope === "round.trunk.list") {
+        return { trunks: [], nextCursor: null };
       }
       return undefined;
     },
@@ -266,10 +266,10 @@ describe("ForwardDialog", () => {
     ];
     let trunkLists = 0;
     const countingClient = {
-      call: async (request: { type: string }) => {
-        if (request.type === "round.trunk.list") {
+      readObject: async (scope: string) => {
+        if (scope === "round.trunk.list") {
           trunkLists += 1;
-          return { type: "roundLayer", data: { trunks: [], nextCursor: null } };
+          return { trunks: [], nextCursor: null };
         }
         return undefined;
       },

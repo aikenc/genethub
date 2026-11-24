@@ -50,9 +50,9 @@ for (const width of [390, 1280]) defineSpecialty({
       return id;
     };
     const snapshot = async (sessionId: string): Promise<SessionSnapshot> => {
-      const r = await opened.client.call({ type: "session.get", payload: { sessionId } });
-      if (r?.type !== "snapshot") throw new Error("snapshot missing");
-      return r.data;
+      const r = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      if (!Boolean(r?.summary?.id)) throw new Error("snapshot missing");
+      return r;
     };
     const front = await create(project.id, "入口沟通一");
     await create(project.id, "入口沟通二");

@@ -56,9 +56,9 @@ async function expectProtocolClose(opened: Opened, request: unknown): Promise<vo
 }
 
 async function assertLive(t: CaseContext, opened: Opened): Promise<void> {
-  const listed = await opened.client.call({ type: "workspace.list" });
+  const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
   t.assertions.assert(
-    listed?.type === "workspaces" && listed.data.some((workspace) => workspace.id === opened.workspaceId),
+    Array.isArray(listed) && listed.some((workspace) => workspace.id === opened.workspaceId),
     `daemon did not remain live after rejection: ${JSON.stringify(listed)}`,
   );
 }
@@ -102,11 +102,11 @@ protocolCase(
   "workspace.open with an empty object is refused as badRequest without creating a phantom workspace",
   ["missing root becomes empty path", "decoder accepts partial struct", "phantom workspace created"],
   async (t, opened) => {
-    const before = await opened.client.call({ type: "workspace.list" });
+    const before = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     await expectProtocolClose(opened, { type: "workspace.open", payload: {} });
-    const after = await opened.client.call({ type: "workspace.list" });
+    const after = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(
-      before?.type === "workspaces" && after?.type === "workspaces" && after.data.length === before.data.length,
+      Array.isArray(before) && Array.isArray(after) && after.length === before.length,
       `invalid open changed workspace count: ${JSON.stringify({ before, after })}`,
     );
   },
@@ -171,10 +171,10 @@ protocolCase(
           type: index % 2 === 0 ? "workspace.open" : "workspace.create",
           payload: index % 2 === 0 ? { root: { invalid: index } } : { root: [], name: index },
         });
-        const observed = observer.call({ type: "workspace.list" });
+        const observed = observer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         const [, listed] = await Promise.all([invalid, observed]);
         t.assertions.assert(
-          listed?.type === "workspaces" && listed.data.some((workspace) => workspace.id === opened.workspaceId),
+          listed.some((workspace) => workspace.id === opened.workspaceId),
           `observer failed during rejection ${index}: ${JSON.stringify(listed)}`,
         );
       }

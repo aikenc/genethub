@@ -43,7 +43,7 @@ import {
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncPart, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES } from "./sync";
 import type { DirectoryBatch } from "./sync-views";
-import { directoryBatchFromSync, isBulkRead, layoutData, readViewReply, syncReadForRequest } from "./sync-views";
+import { directoryBatchFromSync, isBulkRead, layoutData } from "./sync-views";
 import {
   CALL_METHOD,
   WEB_PROTOCOL_VERSION,
@@ -292,8 +292,6 @@ interface Subscription extends Recovery {
   onEvent(event: SequencedEvent): void;
   onResync(snapshot: unknown, replayed: SequencedEvent[], reset: boolean): void;
   observeViews?(source: Client): () => void;
-  onView?(reply: Reply): void;
-  onViewError?(problem: string): void;
   stopViews?: () => void;
   expandLastRound: boolean;
   recentRounds?: number;
@@ -1133,7 +1131,7 @@ export class Client {
 
   async subscribe(
     sessionId: string,
-    handlers: Pick<Subscription, "onEvent" | "onResync" | "observeViews" | "onView" | "onViewError">,
+    handlers: Pick<Subscription, "onEvent" | "onResync" | "observeViews">,
     options: { expandLastRound?: boolean; recentRounds?: number } = {},
   ): Promise<{ snapshot: unknown; replayed: SequencedEvent[]; reset: boolean }> {
     const body = this.bulkSubscriptions.has(sessionId) && this.bulkClient
@@ -1178,19 +1176,7 @@ export class Client {
     subscription.initializing = false;
     // Let the caller install the initial snapshot before delivering a repair.
     if (subscription.needsResync) this.retrySubscription(sessionId, subscription, 0);
-    const dispose = handlers.observeViews?.(this);
-    if (handlers.onView) {
-      const onError = (problem: string) => handlers.onViewError?.(problem);
-      const sources = [
-        ["round.trunk.list", { sessionId, roundId: "latest", cursor: null, limit: 20 }],
-      ] as const;
-      const stop = sources.map(([scope, query]) => this.followSync(
-        scope, objects => handlers.onView?.(readViewReply(objects)), { query, onError },
-      ));
-      subscription.stopViews = () => { dispose?.(); for (const release of stop) release(); };
-    } else {
-      subscription.stopViews = dispose;
-    }
+    subscription.stopViews = handlers.observeViews?.(this);
     return reply.data;
   }
 
@@ -1650,9 +1636,9 @@ export class Client {
       this.closeLive(request.payload.sessionId);
       return { type: "ack" };
     }
-    const view = request.type === "scope.read" ? request.payload : syncReadForRequest(request);
-    const body = request.type === "scope.read" || view
-      ? encoder.encode(JSON.stringify(view)) : this.businessCodec.encodeRequest(request);
+    const view = request.type === "scope.read" ? request.payload : undefined;
+    const body = request.type === "scope.read"
+      ? encoder.encode(JSON.stringify(request.payload)) : this.businessCodec.encodeRequest(request);
     const stream = endpoint.open({
       version: DATA_PLANE_VERSION,
       method: view ? "sync" : CALL_METHOD,
@@ -1672,7 +1658,7 @@ export class Client {
           complete = batch.complete;
         }
         if (!complete) throw new DataPlaneError("incomplete sync snapshot");
-        return request.type === "scope.read" ? { type: "scope" as const, data: snapshot } : readViewReply(snapshot);
+        return { type: "scope" as const, data: snapshot };
       }
       if (body.byteLength > 0) await stream.write(body);
       await stream.finish();

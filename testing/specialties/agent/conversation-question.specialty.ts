@@ -20,9 +20,9 @@ defineSpecialty({
     agent: { profile: "cli-question", once: true, expectedResume: nonce, processTree: true } });
   let client = session.client;
   const snapshot = async () => {
-    const reply = await client.call({ type: "session.get", payload: { sessionId: session.sessionId } });
-    if (reply?.type !== "snapshot") throw new Error("no snapshot");
-    return reply.data;
+    const reply = await client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+    if (!Boolean(reply?.summary?.id)) throw new Error("no snapshot");
+    return reply;
   };
   const browser = await openWorkbenchPage(t.openRoot, () => daemonEndpoint(session.daemon), session.workspaceId, session.sessionId, {}, { trace: false });
   try {

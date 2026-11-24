@@ -88,24 +88,30 @@ pub enum Command {
         media_tags: Vec<String>,
     },
     Run(Box<Run>),
-    Respond {
-        session_id: String,
-        request_id: String,
-        choose: Option<String>,
-        /// The person's own answer, submitted without picking any option.
-        text: Option<String>,
-        /// Which question `--text` answers, when the request has more than one.
-        question: Option<String>,
-    },
-    /// `genet session model`: pin a model or effort on a concrete session, or
-    /// move a session to other tiers.
-    Model {
-        session_id: String,
-        model_id: Option<String>,
-        effort_id: Option<String>,
-        tags: Vec<String>,
-        media_tags: Vec<String>,
-    },
+    Respond(RespondArgs),
+    Model(ModelArgs),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RespondArgs {
+    session_id: String,
+    request_id: String,
+    option_id: Option<String>,
+    text: Option<String>,
+    question_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelArgs {
+    session_id: String,
+    model_id: Option<String>,
+    effort_id: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    media: Vec<String>,
 }
 
 /// `genet agent …` and the `genet <agentId> …` sugar.
@@ -231,65 +237,25 @@ fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliF
             Ok(Command::Run(Box::new(run)))
         }
         "respond" => {
-            #[derive(serde::Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Respond {
-                request_id: String,
-                option_id: Option<String>,
-                text: Option<String>,
-                question_id: Option<String>,
+            let respond: RespondArgs = command_arguments("session.respond", &args[1..])?;
+            if respond.option_id.is_some() == respond.text.is_some() {
+                return Err(CliFailure::invalid_args("give either --choose <optionId> or --text"));
             }
-            let Respond {
-                request_id,
-                option_id,
-                text,
-                question_id,
-            } = command_arguments("session.respond", &args[1..])?;
-            if option_id.is_some() == text.is_some() {
-                return Err(CliFailure::invalid_args(
-                    "give either --choose <optionId> or --text",
-                ));
-            }
-            Ok(Command::Respond {
-                session_id,
-                request_id,
-                choose: option_id,
-                text,
-                question: question_id,
-            })
+            Ok(Command::Respond(respond))
         }
         "model" => {
-            #[derive(serde::Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Model {
-                model_id: Option<String>,
-                effort_id: Option<String>,
-                #[serde(default)]
-                tags: Vec<String>,
-                #[serde(default)]
-                media: Vec<String>,
-            }
-            let Model {
-                model_id,
-                effort_id,
-                tags,
-                media,
-            } = command_arguments("session.model", &args[1..])?;
-            let routed = !tags.is_empty();
-            if routed == (model_id.is_some() || effort_id.is_some())
-                || (!routed && !media.is_empty())
+            let mut model: ModelArgs = command_arguments("session.model", &args[1..])?;
+            let routed = !model.tags.is_empty();
+            if routed == (model.model_id.is_some() || model.effort_id.is_some())
+                || (!routed && !model.media.is_empty())
             {
-                return Err(CliFailure::invalid_args(
-                    super::generic::command_input("session.model").0,
-                ));
+                return Err(CliFailure::invalid_args(super::generic::command_input("session.model").0));
             }
-            Ok(Command::Model {
-                session_id,
-                model_id,
-                effort_id,
-                tags: if routed { tiers(&tags)? } else { tags },
-                media_tags: media_tags(&media)?,
-            })
+            if routed {
+                model.tags = tiers(&model.tags)?;
+            }
+            model.media = media_tags(&model.media)?;
+            Ok(Command::Model(model))
         }
         _ => Err(CliFailure::invalid_args(format!(
             "unknown session command: {verb}"
@@ -429,42 +395,12 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
             output::succeed("agent.list", data)
         }),
         Command::Run(run) => run_conversation(&rpc, *run, selection.machine.is_none()).await,
-        Command::Respond {
-            session_id,
-            request_id,
-            choose,
-            text,
-            question,
-        } => respond(
-            &rpc,
-            &session_id,
-            &request_id,
-            choose.as_deref(),
-            text.as_deref(),
-            question.as_deref(),
-        )
-        .await
-        .map(|data| {
-            output::succeed("session.respond", data);
-            EXIT_OK
-        }),
-        Command::Model {
-            session_id,
-            model_id,
-            effort_id,
-            tags,
-            media_tags,
-        } => set_model(&rpc, &session_id, model_id, effort_id, tags, media_tags)
-            .await
-            .map(|data| {
-                output::succeed("session.model", data);
-                EXIT_OK
-            }),
+        Command::Respond(args) => respond(&rpc, args).await
+            .map(|data| output::succeed("session.respond", data)),
+        Command::Model(args) => set_model(&rpc, args).await
+            .map(|data| output::succeed("session.model", data)),
     };
-    match result {
-        Ok(code) => code,
-        Err(error) => output::fail(error),
-    }
+    result.unwrap_or_else(output::fail)
 }
 
 async fn update_meta(
@@ -483,20 +419,13 @@ async fn call_data<T: serde::de::DeserializeOwned>(
     args: Value,
     expected: &str,
 ) -> Result<T, CliFailure> {
-    decode_data(invoke(rpc, name, args).await?, expected)
+    super::rpc::tagged_data(invoke(rpc, name, args).await?, expected).map_err(query::rpc_error)
 }
 
 async fn invoke(rpc: &Rpc, name: &str, args: Value) -> Result<Value, CliFailure> {
     let call = genehub_proto::Call::from_arguments(name, args)
         .map_err(|error| CliFailure::protocol(error.to_string()))?;
     rpc.call_envelope(&call).await.map_err(query::rpc_error)
-}
-
-fn decode_data<T: serde::de::DeserializeOwned>(
-    reply: Value,
-    expected: &str,
-) -> Result<T, CliFailure> {
-    super::rpc::tagged_data(reply, expected).map_err(query::rpc_error)
 }
 
 /// One line per route, in the shape the router uses, so an Agent can choose
@@ -536,22 +465,15 @@ fn routes_of(data: &Value, tags: &[String], media_tags: &[String]) -> Value {
 /// `genet session model`. A concrete model is pinned on the session's own
 /// Agent; a routed session is refused, because its model is decided again at
 /// every send and the pin would be undone by the next one.
-async fn set_model(
-    rpc: &Rpc,
-    session_id: &str,
-    model_id: Option<String>,
-    effort_id: Option<String>,
-    tags: Vec<String>,
-    media_tags: Vec<String>,
-) -> Result<Value, CliFailure> {
+async fn set_model(rpc: &Rpc, args: ModelArgs) -> Result<Value, CliFailure> {
+    let ModelArgs { ref session_id, model_id, effort_id, tags, media: media_tags } = args;
     if !tags.is_empty() {
         let summary = call_data(
             rpc,
             "session.route",
             json!({"sessionId": session_id, "tags": tags, "mediaTags": media_tags}),
             "session",
-        )
-        .await?;
+        ).await?;
         return Ok(model_view(&summary));
     }
     let current = session_summary(rpc, session_id).await?;
@@ -580,22 +502,15 @@ async fn set_model(
 }
 
 async fn session_summary(rpc: &Rpc, session_id: &str) -> Result<SessionSummary, CliFailure> {
-    Ok(session_snapshot(rpc, session_id, Some(0)).await?.summary)
+    Ok(session_snapshot(rpc, session_id).await?.summary)
 }
 
 async fn session_snapshot(
     rpc: &Rpc,
     session_id: &str,
-    recent_rounds: Option<u32>,
 ) -> Result<SessionSnapshot, CliFailure> {
-    let result = rpc
-        .read_view(
-            "session.get",
-            Some(json!({"sessionId": session_id, "recentRounds": recent_rounds})),
-        )
-        .await
-        .map_err(query::rpc_error)?;
-    decode_data(result, "snapshot")
+    rpc.read_data("session.history", Some(json!({"sessionId": session_id, "recentRounds": 0})))
+        .await.map_err(query::rpc_error)
 }
 
 async fn set_effort(rpc: &Rpc, session_id: &str, effort_id: &str) -> Result<(), CliFailure> {
@@ -632,14 +547,9 @@ async fn agent_list(rpc: &Rpc) -> Result<Value, CliFailure> {
     Ok(json!({"agents": agents.into_iter().map(without_icon).collect::<Vec<_>>()}))
 }
 
-async fn respond(
-    rpc: &Rpc,
-    session_id: &str,
-    request_id: &str,
-    choose: Option<&str>,
-    text: Option<&str>,
-    question: Option<&str>,
-) -> Result<Value, CliFailure> {
+async fn respond(rpc: &Rpc, args: RespondArgs) -> Result<Value, CliFailure> {
+    let RespondArgs { ref session_id, ref request_id, option_id, text, question_id } = args;
+    let (choose, text, question) = (option_id.as_deref(), text.as_deref(), question_id.as_deref());
     let outcome = match (choose, text) {
         (Some(option_id), None) => PermissionOutcome::Selected {
             option_id: option_id.to_string(),
@@ -704,7 +614,7 @@ async fn pending_questions(
     session_id: &str,
     request_id: &str,
 ) -> Result<Vec<genehub_proto::InteractionQuestion>, CliFailure> {
-    let snapshot = session_snapshot(rpc, session_id, Some(0)).await?;
+    let snapshot = session_snapshot(rpc, session_id).await?;
     Ok(snapshot
         .pending_permissions
         .into_iter()
@@ -890,7 +800,7 @@ async fn attach(
     session_id: &str,
     expected_agent: Option<&str>,
 ) -> Result<SessionSummary, CliFailure> {
-    let snapshot = session_snapshot(rpc, session_id, Some(0)).await?;
+    let snapshot = session_snapshot(rpc, session_id).await?;
     if let Some(expected) = expected_agent {
         if expected != snapshot.summary.agent_id {
             return Err(CliFailure::invalid_args(format!(
@@ -1254,13 +1164,13 @@ mod tests {
                 &selection(None)
             )
             .unwrap(),
-            Command::Respond {
+            Command::Respond(RespondArgs {
                 session_id: "s_1".into(),
                 request_id: "r_1".into(),
-                choose: Some("allow".into()),
+                option_id: Some("allow".into()),
                 text: None,
-                question: None,
-            }
+                question_id: None,
+            })
         );
         assert_eq!(
             parse_session(
@@ -1275,13 +1185,13 @@ mod tests {
                 &selection(None)
             )
             .unwrap(),
-            Command::Respond {
+            Command::Respond(RespondArgs {
                 session_id: "s_1".into(),
                 request_id: "r_1".into(),
-                choose: None,
+                option_id: None,
                 text: Some("ship to beta".into()),
-                question: None,
-            }
+                question_id: None,
+            })
         );
         assert_eq!(
             parse_session(

@@ -55,7 +55,7 @@ for (const manualClose of [false, true]) defineSpecialty({
       await new Promise(resolve => setTimeout(resolve, 2000));
       while (performance.now() - loadAt < 45000) {
         const start = performance.now();
-        try { const r = await peer.call({ type: "workspace.list" }); rpcSamples.push({ ms: Math.round(performance.now() - start), ok: r?.type === "workspaces" }); }
+        try { const r = await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); rpcSamples.push({ ms: Math.round(performance.now() - start), ok: Array.isArray(r) }); }
         catch { rpcSamples.push({ ms: Math.round(performance.now() - start), ok: false }); }
         await new Promise(resolve => setTimeout(resolve, 500));
       }

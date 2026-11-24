@@ -116,20 +116,14 @@ export async function openControlledAgentSession(input: {
         throw new Error(`no turnCompleted or turnFailed within ${timeoutMs}ms`);
       },
       async daemonStatus() {
-        const reply = await opened.client.call({
-          type: "session.get",
-          payload: { sessionId },
-        });
-        if (reply?.type !== "snapshot") throw new Error(`session.get returned ${reply?.type}`);
-        return String(reply.data.summary.status);
+        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
+        return String(reply.summary.status);
       },
       async daemonLastActivityMs() {
-        const reply = await opened.client.call({
-          type: "session.get",
-          payload: { sessionId },
-        });
-        if (reply?.type !== "snapshot") throw new Error(`session.get returned ${reply?.type}`);
-        const at = reply.data.summary.lastActivityAtMs;
+        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
+        const at = reply.summary.lastActivityAtMs;
         return typeof at === "number" ? at : null;
       },
       async dispose() {

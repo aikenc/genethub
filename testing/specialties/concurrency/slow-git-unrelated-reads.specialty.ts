@@ -46,12 +46,12 @@ defineSpecialty(
       const gitStatus = opened.client.readScope("git-status", { workspaceId }).then(gitStatusFromSync);
       await t.tools.waitUntil(() => existsSync(marker), 10_000);
       const readStarted = Date.now();
-      const listed = await reader.call({ type: "workspace.list" });
+      const listed = await reader.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       const readMs = Date.now() - readStarted;
       const treeStarted = Date.now();
       const tree = fileTreeFromSync(await reader.readScope("file-tree", { workspaceId, path: null, depth: 1 }));
       const treeMs = Date.now() - treeStarted;
-      t.assertions.assert(listed?.type === "workspaces", `workspace.list returned ${listed?.type}`);
+      t.assertions.assert(Array.isArray(listed), `workspace.list returned ${typeof listed}`);
       t.assertions.assert(tree.isDir, "file.tree result has no root directory");
       t.assertions.assert(readMs < 500, `unrelated read during slow git took ${readMs}ms`);
       t.assertions.assert(treeMs < 500, `unrelated file.tree during slow git took ${treeMs}ms`);

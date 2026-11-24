@@ -199,9 +199,9 @@ defineSpecialty({...base,
     socket!.pause();const start=performance.now();let foregroundMax=0;
     for(let revision=2;revision<=5;revision++){
       project(revision);
-      await t.tools.waitUntil(async()=>{const r=await o.client.call({type:"session.get",payload:{sessionId:ids[0]!}});return r?.type==="snapshot"&&r.data.summary.coordination?.pending===revision;},6000);
-      const at=performance.now();const r=await o.client.call({type:"workspace.list"});foregroundMax=Math.max(foregroundMax,performance.now()-at);
-      t.assertions.assert(r?.type==="workspaces","paused directory blocked an independent foreground reader");
+      await t.tools.waitUntil(async()=>{const r=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:ids[0]! });return Boolean(r?.summary?.id)&&r.summary.coordination?.pending===revision;},6000);
+      const at=performance.now();const r=await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");foregroundMax=Math.max(foregroundMax,performance.now()-at);
+      t.assertions.assert(Array.isArray(r),"paused directory blocked an independent foreground reader");
     }
     // No writes after this point. Recovery cannot rely on another event.
     socket!.resume();clearInterval(keepAlive);keepAlive=undefined;

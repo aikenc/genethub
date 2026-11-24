@@ -53,9 +53,9 @@ daemonCase(
           payload: { workspaceId: opened.workspaceId, name: "renamed-by-specialty" },
         });
         t.assertions.assert(renamed?.type === "workspace", `workspace.rename returned ${renamed?.type}`);
-        const listed = await observer.call({ type: "workspace.list" });
-        const found = listed?.type === "workspaces"
-          ? listed.data.find((item) => item.id === opened.workspaceId)
+        const listed = await observer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        const found = Array.isArray(listed)
+          ? listed.find((item) => item.id === opened.workspaceId)
           : undefined;
         t.assertions.assert(found?.name === "renamed-by-specialty", `observer saw ${found?.name}`);
         t.assertions.assert(
@@ -81,9 +81,9 @@ daemonCase(
       await opened.client.call({
         type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: opened.workspaceId },
       });
-      const listed = await opened.client.call({ type: "workspace.list" });
+      const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(
-        listed?.type === "workspaces" && !listed.data.some((item) => item.id === opened.workspaceId),
+        Array.isArray(listed) && !listed.some((item) => item.id === opened.workspaceId),
         "removed workspace stayed in workspace.list",
       );
       t.assertions.assert(readFileSync(sentinel, "utf8") === "user data must survive\n", "project data changed");
@@ -171,11 +171,11 @@ daemonCase(
           type: "session.updateMeta",
           payload: { sessionId, title: "durable title" },
         });
-        const fetched = await observer.call({ type: "session.get", payload: { sessionId } });
-        t.assertions.assert(fetched?.type === "snapshot", `session.get returned ${fetched?.type}`);
-        t.assertions.assert(fetched?.type === "snapshot" && fetched.data.summary.id === sessionId, "session id changed");
+        const fetched = await observer.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        t.assertions.assert(Boolean(fetched?.summary?.id), `session.get returned ${typeof fetched}`);
+        t.assertions.assert(Boolean(fetched?.summary?.id) && fetched.summary.id === sessionId, "session id changed");
         t.assertions.assert(
-          fetched?.type === "snapshot" && fetched.data.summary.title === "durable title",
+          Boolean(fetched?.summary?.id) && fetched.summary.title === "durable title",
           "title did not converge",
         );
       } finally {
@@ -226,8 +226,8 @@ daemonCase(
           "deleted session remained listed",
         );
         try {
-          const fetched = await observer.call({ type: "session.get", payload: { sessionId } });
-          t.assertions.assert(fetched?.type !== "snapshot", "deleted session was still readable");
+          const fetched = await observer.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+          t.assertions.assert(!Boolean(fetched?.summary?.id), "deleted session was still readable");
         } catch {
           // An explicit not-found protocol error is also correct.
         }
@@ -305,8 +305,8 @@ daemonCase(
         t.assertions.assert(encoded.length < 256_000, `diagnostics grew to ${encoded.length} bytes`);
         t.assertions.assert(!encoded.includes("sk-test"), "diagnostics exposed provider credentials");
       }
-      const listed = await opened.client.call({ type: "workspace.list" });
-      t.assertions.assert(listed?.type === "workspaces", "daemon stopped serving reads after diagnostics");
+      const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      t.assertions.assert(Array.isArray(listed), "daemon stopped serving reads after diagnostics");
     });
   },
 );

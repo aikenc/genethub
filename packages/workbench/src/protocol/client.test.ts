@@ -523,19 +523,19 @@ describe("RPC exchanges are independent logical streams", () => {
       rtcEnabled: false,
     });
     const first = client.readObject<unknown[]>("agents");
-    const second = client.call({ type: "workspace.list" });
+    const second = client.readObject("workspace-list");
     client.connect();
     queue.latest().open();
     await waitFor(() => queue.latest().sent.length === 1);
     queue.latest().acceptHandshake();
-    await waitFor(() => queue.latest().sent.some((message) => message.type === "workspace.list"));
+    await waitFor(() => queue.latest().sent.some((message) => message.type === "workspace-list"));
 
     const agent = queue.latest().lastOf("agents");
-    const workspace = queue.latest().lastOf("workspace.list");
-    queue.latest().reply(workspace.id, { type: "workspaces", data: [] });
+    const workspace = queue.latest().lastOf("workspace-list");
+    queue.latest().replyScope(workspace.id, new Map([["workspaces", []]]));
     queue.latest().replyScope(agent.id, new Map([["agents", []]]));
 
-    expect(await second).toEqual({ type: "workspaces", data: [] });
+    expect(await second).toEqual([]);
     expect(await first).toEqual([]);
     client.close();
   });
@@ -578,15 +578,15 @@ describe("RPC exchanges are independent logical streams", () => {
   it("maps one response error without closing unrelated streams", async () => {
     const { client, socket } = await connected();
     const denied = client.readObject<unknown[]>("agents");
-    const healthy = client.call({ type: "workspace.list" });
-    await waitFor(() => socket.sent.some((message) => message.type === "workspace.list"));
+    const healthy = client.readObject("workspace-list");
+    await waitFor(() => socket.sent.some((message) => message.type === "workspace-list"));
     socket.fail(socket.lastOf("agents").id, "forbidden", "not yours");
-    socket.reply(socket.lastOf("workspace.list").id, { type: "workspaces", data: [] });
+    socket.replyScope(socket.lastOf("workspace-list").id, new Map([["workspaces", []]]));
 
     await expect(denied).rejects.toMatchObject({
       detail: { code: "forbidden", message: "not yours" },
     });
-    await expect(healthy).resolves.toEqual({ type: "workspaces", data: [] });
+    await expect(healthy).resolves.toEqual([]);
     expect(client.connectionState).toBe("ready");
     client.close();
   });

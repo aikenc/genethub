@@ -29,8 +29,8 @@ for (const width of [390, 1280]) defineSpecialty({
     a.mock.script({ respond: () => ({ text: `[远端产物](/assets/preview/v3/${b!.client.identity!.machineId}?path=${encodeURIComponent(note)})` }) });
     await t.flows.main.sendPrompt(a.client, first, "提供这次交付的产物。");
     await t.tools.waitUntil(async () => {
-      const reply = await a.client.call({ type: "session.get", payload: { sessionId: first } });
-      return reply?.type === "snapshot" && reply.data.summary.status === "idle" && reply.data.items.some(item => item.type === "assistantMessage");
+      const reply = await a.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: first });
+      return Boolean(reply?.summary?.id) && reply.summary.status === "idle" && reply.items.some(item => item.type === "assistantMessage");
     }, 15_000);
     const entries = [a,b].map((o,i) => ({ id: o.client.identity!.machineId, deviceHandle: o.client.identity!.machineId,
       label: i===0 ? "机器甲" : "机器乙 · 4090-工作站-远程开发与创作环境-很长的机器名称用于检查省略与换行", kind: "remote" as const, online: true }));
@@ -153,8 +153,8 @@ for (const width of [390, 1280]) defineSpecialty({
     await projects.getByRole("button",{name:"关闭列表选项",exact:true}).click();
     const refreshFailures=await page.evaluate(()=>{const check=(window as unknown as {feedbackRefresh:{failures:string[];observer:MutationObserver}}).feedbackRefresh;check.observer.disconnect();return check.failures;});
     t.assertions.assert(refreshFailures.length===0,`normal manual/timer refresh changed project status: ${refreshFailures.slice(0,5).join(", ")}`);
-    const snapshot = await b.client.call({ type: "session.get", payload: { sessionId: second } });
-    t.assertions.assert(snapshot?.type === "snapshot" && snapshot.data.summary.title === "乙机器专属会话", "remote source was mutated by navigation");
+    const snapshot = await b.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: second });
+    t.assertions.assert(Boolean(snapshot?.summary?.id) && snapshot.summary.title === "乙机器专属会话", "remote source was mutated by navigation");
     t.note(JSON.stringify({ width, sources: 2, filterPreservedActive: true, sourceSafeNavigation: true, geometry, selectedGeometry, directoryReads, manualAndTimerRefreshNoFlash:true }));
   } catch (error) {
     if (browser) t.note(`UI failure: ${await browser.page.locator("body").innerText().then(text=>text.slice(-5000)).catch(()=>"unavailable")}`);

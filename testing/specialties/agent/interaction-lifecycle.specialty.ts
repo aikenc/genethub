@@ -22,9 +22,9 @@ for (const scenario of ["waiting", "restart-waiting", "answer-round", "cancel", 
       agent: { profile: scenario === "missing-usage" ? "normal" : "cli-question", once: true, expectedResume: nonce } });
     let client = session.client;
     const snapshot = async (): Promise<SessionSnapshot> => {
-      const reply = await client.call({ type: "session.get", payload: { sessionId: session.sessionId } });
-      if (reply?.type !== "snapshot") throw new Error("no snapshot");
-      return reply.data;
+      const reply = await client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+      if (!Boolean(reply?.summary?.id)) throw new Error("no snapshot");
+      return reply;
     };
     try {
       const messageId = "u_" + randomBytes(16).toString("hex");

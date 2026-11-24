@@ -101,7 +101,7 @@ defineSpecialty({
     await o.client.call({type:"device.revoke",payload:{deviceId:paired.deviceId}});
     await t.tools.waitUntil(async()=>!(await cache()).some(r=>r.key.includes("cache-owner-b")),15000);
     await t.tools.waitUntil(async()=>await browser!.page.getByRole("heading",{name:"缓存会话29",exact:true}).count()===0,15000);
-    let rejected=false;try {const revoked=await t.flows.main.connectDevice(o.daemon,paired.credential);try{await revoked.call({type:"workspace.list"});}finally{revoked.close();}}catch{rejected=true;}
+    let rejected=false;try {const revoked=await t.flows.main.connectDevice(o.daemon,paired.credential);try{await revoked.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");}finally{revoked.close();}}catch{rejected=true;}
     t.assertions.assert(rejected,"revoked cached browser could still read the machine");
     t.note(JSON.stringify({realBrowserRelaunches:7,revokeEvicted:true,quiet,changed,cold,otherNamespace:totals("other-namespace"),damaged:totals("damaged"),storageDenied:totals("storage-denied"),pageErrors:errors.length}));
   }finally{await browser?.close();o.client.close();o.daemon.stop();await o.mock.stop();}

@@ -46,8 +46,8 @@ with av.open(sys.argv[1],'w') as out:
       const r=await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:opened.workspaceId});
       return Array.isArray(r)&&r.some(p=>p.service?.reachable);
     },15000);
-    const listed = await opened.client.call({ type: 'workspace.list' });
-    const target = listed?.type === 'workspaces' ? listed.data.find(w => w.id === opened.workspaceId) : undefined;
+    const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const target = Array.isArray(listed) ? listed.find(w => w.id === opened.workspaceId) : undefined;
     if (!target) throw new Error('media workspace missing from the public project directory');
     consumer=await openPreviewBrowser({openRoot:t.openRoot,lease:t.env,page,endpoint:daemonEndpoint(opened.daemon),refreshEndpoint:()=>daemonEndpoint(opened.daemon),workspaceId:opened.workspaceId,workspaceLabel:target.name,entryPath:`${opened.rootHandle}/index.html`,surface:'processes'});
     await page.getByRole('button').filter({hasText:'内容过程预览（Python 示例）'}).click({timeout:30000}).catch(async () => {

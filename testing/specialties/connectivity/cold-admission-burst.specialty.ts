@@ -39,7 +39,7 @@ for (const nodes of [1, 2]) defineSpecialty({
     while (settled < 20 && performance.now() - began < 45000) {
       duringJoin++;
       const at = performance.now();
-      try { if ((await manager.call({ type: "workspace.list" }))?.type !== "workspaces") errors++; }
+      try { if (!Array.isArray((await manager.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")))) errors++; }
       catch { errors++; }
       latencies.push(performance.now() - at);
       await new Promise(resolve => setTimeout(resolve, 100));
@@ -47,11 +47,11 @@ for (const nodes of [1, 2]) defineSpecialty({
     await joins;
     const accepted = pool.link.stats().accepted - before;
     const owners = peers.map(peer => peer.logicalConnectionId);
-    const replies = failedJoins ? [] : await Promise.all(peers.map(peer => peer.call({ type: "workspace.list" }).catch(() => undefined)));
+    const replies = failedJoins ? [] : await Promise.all(peers.map(peer => peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").catch(() => undefined)));
     t.note(JSON.stringify({ nodes, peers: peers.length, failedJoins, errors, duringJoin,
       rpcMs: latencies.map(Math.round), connectMs: connectMs.map(Math.round), accepted,
       distinctOwners: new Set([owner, ...owners]).size, peakQueuedBytes: pool.link.stats().peakQueuedBytes }));
-    t.assertions.assert(failedJoins === 0 && replies.length === 20 && replies.every(r => r?.type === "workspaces"), "cold admission burst did not admit twenty usable owners");
+    t.assertions.assert(failedJoins === 0 && replies.length === 20 && replies.every(r => Array.isArray(r)), "cold admission burst did not admit twenty usable owners");
     t.assertions.assert(accepted === 20 && manager.connectionState === "ready" && manager.logicalConnectionId === owner && owners.every(Boolean) && new Set([owner, ...owners]).size === 21, "admission burst replaced a physical carrier or logical owner");
     t.assertions.assert(duringJoin >= 3 && errors === 0 && latencies.every(ms => ms <= 1500), "cold admission burst blocked existing management beyond 1500ms");
     // Exercise mixed early cancellations, then prove the complete original
@@ -69,7 +69,7 @@ for (const nodes of [1, 2]) defineSpecialty({
     const stillClosing = socketsAtClose.filter(socket => socket.readyState !== WebSocket.CLOSED).length;
     await t.tools.waitUntil(() => socketsAtClose.every(socket => socket.readyState === WebSocket.CLOSED), 10000);
     t.note(JSON.stringify({ phase: "physical-close-witness", stillClosing, closeMs: Math.round(performance.now()-closeAt) }));
-    t.assertions.assert((await manager.call({ type: "workspace.list" }))?.type === "workspaces", "early cancellation evicted the retained manager");
+    t.assertions.assert(Array.isArray((await manager.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "early cancellation evicted the retained manager");
     const replacement = Array.from({ length: 30 }, (_, i) => newPeer(i));
     peers.push(...replacement);
     const replacementBefore = pool.link.stats().accepted;
@@ -77,7 +77,7 @@ for (const nodes of [1, 2]) defineSpecialty({
       peer.connect();
       try {
         await t.tools.waitUntil(() => peer.connectionState === "ready", 45000);
-        return (await peer.call({ type: "workspace.list" }))?.type === "workspaces";
+        return Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")));
       } catch { return false; }
     }));
     const replacementPhysical = pool.link.stats().accepted - replacementBefore;

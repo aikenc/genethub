@@ -60,9 +60,9 @@ defineSpecialty({
 
     const root = opened.workspaceRoot;
     const snapshot = async (sessionId: string): Promise<SessionSnapshot> => {
-      const reply = await opened.client.call({ type: "session.get", payload: { sessionId } });
-      if (reply?.type !== "snapshot") throw new Error(`missing Session ${sessionId}`);
-      return reply.data;
+      const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      if (!Boolean(reply?.summary?.id)) throw new Error(`missing Session ${sessionId}`);
+      return reply;
     };
     const otherRoot=join(t.env.workspace,"other-project");mkdirSync(otherRoot,{recursive:true});
     const other=await opened.client.call({type:"workspace.open",payload:{root:otherRoot}});

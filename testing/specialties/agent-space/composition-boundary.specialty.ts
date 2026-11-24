@@ -256,11 +256,11 @@ defineSpecialty(
         `the cycle-forming reparent changed the project despite rejection: ${afterCycle.text}`,
       );
 
-      const listed = await opened.client.call({ type: "workspace.list" });
-      t.assertions.assert(listed?.type === "workspaces", "workspace.list failed");
+      const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      t.assertions.assert(Array.isArray(listed), "workspace.list failed");
       const projectInfo =
-        listed?.type === "workspaces"
-          ? listed.data.find((workspace) => workspace.id === ids.project)
+        Array.isArray(listed)
+          ? listed.find((workspace) => workspace.id === ids.project)
           : undefined;
       t.assertions.assert(
         projectInfo?.agentSpace?.components?.length === 2,

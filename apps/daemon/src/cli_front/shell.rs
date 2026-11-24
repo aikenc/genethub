@@ -48,18 +48,12 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_STDIN_BYTES: usize = 1024 * 1024;
 
 pub async fn shell(args: &[String], selection: &Selection) -> i32 {
-    let request = match parse(args) {
-        Ok(request) => request,
-        Err(error) => return output::fail(error),
+    let result = async {
+        let request = parse(args)?;
+        let rpc = query::connect_selected(selection).await?;
+        run(&rpc, request, selection).await
     };
-    let rpc = match query::connect_selected(selection).await {
-        Ok(rpc) => rpc,
-        Err(error) => return output::fail(error),
-    };
-    match run(&rpc, request, selection).await {
-        Ok(code) => code,
-        Err(error) => output::fail(error),
-    }
+    result.await.unwrap_or_else(output::fail)
 }
 
 /// What was asked for, before a workspace has been resolved for it.

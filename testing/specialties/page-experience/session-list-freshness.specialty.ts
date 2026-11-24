@@ -25,7 +25,7 @@ defineSpecialty({
     const background:string[]=[];
     for (let n = 0; n < 50; n++) background.push(...await Promise.all(Array.from({ length: 20 }, () => t.flows.main.createBuiltinSession(o.client, o.workspaceId))));
     await t.flows.main.sendPrompt(o.client, target, "请确认本次工作范围");
-    await t.tools.waitUntil(async () => { const r = await o.client.call({ type: "session.get", payload: { sessionId: target } }); return r?.type === "snapshot" && r.data.summary.interactionSummary?.count === 1; }, 15000);
+    await t.tools.waitUntil(async () => { const r = await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target }); return Boolean(r?.summary?.id) && r.summary.interactionSummary?.count === 1; }, 15000);
     link = await startSharedBottleneck(daemonEndpoint(o.daemon).url, { bandwidthMbps: 100, rttMs: 0 });
     browser = await openWorkbenchPage(t.openRoot, () => {
       const control = daemonEndpoint(o.daemon), body = daemonEndpoint(o.daemon);
@@ -78,9 +78,9 @@ defineSpecialty({
     // A second authenticated consumer answers while this page's catalog is
     // delayed, matching a live row update independent of a list refresh.
     // This does not claim that a UI command crosses a 20kbps saturated link.
-    const current = await o.client.call({ type: "session.get", payload: { sessionId: target } });
-    if (current?.type !== "snapshot" || !current.data.pendingPermissions[0]) throw Error("real question missing");
-    const request = current.data.pendingPermissions[0];
+    const current = await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target });
+    if (!Boolean(current?.summary?.id) || !current.pendingPermissions[0]) throw Error("real question missing");
+    const request = current.pendingPermissions[0];
     await o.client.call({ type: "session.respondPermission", payload: { sessionId: target, requestId: request.id,
       outcome: { outcome: "answered", answers: (request.questions ?? []).map(q => ({ questionId: q.id, selectedOptionIds: q.options[0] ? [q.options[0].id] : [] })) } } });
     await row.getByRole("button").first().click();
@@ -88,14 +88,14 @@ defineSpecialty({
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.getByRole("navigation", { name: "工作台导航" }).getByRole("button", { name: "会话", exact: true }).click();
     await row.waitFor();
-    let completed=await o.client.call({type:"session.get",payload:{sessionId:target}});
+    let completed=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:target });
     await t.tools.waitUntil(async()=>{
-      if(completed?.type === "snapshot" && completed.data.summary.status === "idle" &&
-        (completed.data.summary.interactionSummary?.count ?? 0) === 0) return true;
-      completed=await o.client.call({type:"session.get",payload:{sessionId:target}}); return false;
+      if(Boolean(completed?.summary?.id) && completed.summary.status === "idle" &&
+        (completed.summary.interactionSummary?.count ?? 0) === 0) return true;
+      completed=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:target }); return false;
     },15000);
-    t.note(JSON.stringify({phase:"independent-body-recovered",native:completed?.type === "snapshot" ?
-      {status:completed.data.summary.status,pending:completed.data.summary.interactionSummary?.count ?? 0}:null,
+    t.note(JSON.stringify({phase:"independent-body-recovered",native:Boolean(completed?.summary?.id) ?
+      {status:completed.summary.status,pending:completed.summary.interactionSummary?.count ?? 0}:null,
       row:await row.innerText(),icons:await row.getByRole("img").evaluateAll(nodes=>nodes.map(n=>n.getAttribute("aria-label"))),
       sourceStillCached:await staleSource.count()>0}));
     await t.tools.waitUntil(async () => await row.getByRole("img",{name:/上次确认/}).count() === 0, 15000);

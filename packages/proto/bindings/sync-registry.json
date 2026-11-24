@@ -1,7 +1,6 @@
 {
   "bulkReads": [
-    "session.get",
-    "round.trunk.list",
+    "session.history",
     "session.components",
     "session.inspect",
     "session.narrative",
@@ -11,6 +10,8 @@
     "session.importList",
     "session.drafts",
     "session.previewAnnotations.get",
+    "round.trunk.list",
+    "round.latest",
     "agent-logs"
   ],
   "call": {
@@ -51,10 +52,6 @@
       ]
     ]
   },
-  "history": [
-    "session.get",
-    "round.trunk.list"
-  ],
   "nativeKeys": {
     "access": "access",
     "agent-logs": "lines",
@@ -72,28 +69,30 @@
     "log.tail": "log",
     "processes": "processes",
     "providers": "providers",
+    "round.latest": "layer",
+    "round.trunk.list": "layer",
     "round.trunk.read": "trunks",
     "session.changes": "changes",
     "session.components": "components",
     "session.context": "context",
     "session.creationReceipt": "receipt",
     "session.drafts": "drafts",
+    "session.history": "snapshot",
     "session.importList": "listing",
     "session.inspect": "inspection",
     "session.narrative": "page",
     "session.page": "pages",
     "session.previewAnnotations.get": "review",
     "session.rounds": "page",
+    "session.summary": "summary",
     "settings": "settings",
     "space-children": "children",
     "speech-capabilities": "capabilities",
     "speech.context.preview": "context",
     "speech.runtime.probe": "status",
     "update": "download",
+    "workspace-list": "workspaces",
     "workspace.sessionCounts": "counts"
-  },
-  "reads": {
-    "workspace.list": "workspace-list"
   },
   "scopes": [
     "access",
@@ -115,6 +114,7 @@
     "log.tail",
     "processes",
     "providers",
+    "round.latest",
     "round.trunk.list",
     "round.trunk.read",
     "session.changes",
@@ -122,13 +122,14 @@
     "session.context",
     "session.creationReceipt",
     "session.drafts",
-    "session.get",
+    "session.history",
     "session.importList",
     "session.inspect",
     "session.narrative",
     "session.page",
     "session.previewAnnotations.get",
     "session.rounds",
+    "session.summary",
     "settings",
     "space-children",
     "speech-capabilities",
@@ -138,5 +139,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 32
+  "webProtocol": 33
 }

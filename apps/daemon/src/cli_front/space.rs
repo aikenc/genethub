@@ -21,20 +21,8 @@ enum Command {
     Open {
         root: String,
     },
-    Inspect {
-        workspace_id: Option<String>,
-    },
-    Children {
-        workspace_id: Option<String>,
-    },
-    Configure {
-        workspace_id: Option<String>,
-        revision: Option<u64>,
-        operation: AgentSpaceOperation,
-        plan: bool,
-        plan_digest: Option<String>,
-        action_id: Option<String>,
-    },
+    Read { workspace_id: Option<String>, children: bool },
+    Configure { options: Box<ChangeOptions>, operation: AgentSpaceOperation },
 }
 
 pub async fn space(args: &[String], selection: &Selection) -> i32 {
@@ -43,18 +31,11 @@ pub async fn space(args: &[String], selection: &Selection) -> i32 {
             "space 命令只在当前根会话所在机器执行，不能使用 --machine",
         ));
     }
-    let command = match parse(args) {
-        Ok(command) => command,
-        Err(error) => return output::fail(error),
-    };
-    let rpc = match query::connect_selected(selection).await {
-        Ok(rpc) => rpc,
-        Err(error) => return output::fail(error),
-    };
-    match execute(&rpc, command).await {
-        Ok(code) => code,
-        Err(error) => output::fail(error),
-    }
+    async {
+        let command = parse(args)?;
+        let rpc = query::connect_selected(selection).await?;
+        execute(&rpc, command).await
+    }.await.unwrap_or_else(output::fail)
 }
 
 async fn execute(rpc: &Rpc, command: Command) -> Result<i32, CliFailure> {
@@ -66,52 +47,21 @@ async fn execute(rpc: &Rpc, command: Command) -> Result<i32, CliFailure> {
             output::succeed("space.open", json!({"workspace": workspace}));
             Ok(EXIT_OK)
         }
-        Command::Inspect { workspace_id } => {
-            let workspace_id = resolve_workspace(rpc, workspace_id).await?;
-            let space = query::require_workspace(rpc, &workspace_id).await?;
-            output::succeed(
-                "space.inspect",
-                json!({
-                    "workspaceId": space.id,
-                    "name": space.name,
-                    // Absent rather than empty: a folder that was never
-                    // registered is a neutral filesystem fact, and saying
-                    // "revision 0, no components" would read like a decision.
-                    "agentSpace": space.agent_space,
-                }),
-            );
-            Ok(EXIT_OK)
+        Command::Read { workspace_id, children } => {
+            let id = resolve_workspace(rpc, workspace_id).await?;
+            if !children {
+                let space = query::require_workspace(rpc, &id).await?;
+                return Ok(output::succeed("space.inspect", space_summary(&space)));
+            }
+            let children: Vec<WorkspaceInfo> = rpc
+                .read_data("space-children", Some(json!({"workspaceId": id})))
+                .await.map_err(query::rpc_error)?;
+            Ok(output::succeed("space.children", json!({
+                "workspaceId": id, "children": children.iter().map(space_summary).collect::<Vec<_>>(),
+            })))
         }
-        Command::Children { workspace_id } => {
-            let workspace_id = resolve_workspace(rpc, workspace_id).await?;
-            let children = rpc
-                .read_data::<Vec<genehub_proto::WorkspaceInfo>>(
-                    "space-children",
-                    Some(json!({"workspaceId": workspace_id})),
-                )
-                .await
-                .map_err(query::rpc_error)?;
-            output::succeed(
-                "space.children",
-                json!({
-                    "workspaceId": workspace_id,
-                    "children": children.iter().map(|child| json!({
-                        "workspaceId": child.id,
-                        "name": child.name,
-                        "agentSpace": child.agent_space,
-                    })).collect::<Vec<_>>(),
-                }),
-            );
-            Ok(EXIT_OK)
-        }
-        Command::Configure {
-            workspace_id,
-            revision,
-            operation,
-            plan,
-            plan_digest,
-            action_id,
-        } => {
+        Command::Configure { options, operation } => {
+            let ChangeOptions { workspace: workspace_id, revision, plan, plan_digest, action_id, .. } = *options;
             let workspace_id = resolve_workspace(rpc, workspace_id).await?;
             let expected_revision = match revision {
                 Some(revision) => revision,
@@ -143,6 +93,10 @@ async fn execute(rpc: &Rpc, command: Command) -> Result<i32, CliFailure> {
     }
 }
 
+fn space_summary(space: &WorkspaceInfo) -> serde_json::Value {
+    json!({"workspaceId": space.id, "name": space.name, "agentSpace": space.agent_space})
+}
+
 fn parse(args: &[String]) -> Result<Command, CliFailure> {
     let verb = args.first().map(String::as_str).unwrap_or_default();
     let sub = args.get(1).map(String::as_str).unwrap_or_default();
@@ -155,26 +109,22 @@ fn parse(args: &[String]) -> Result<Command, CliFailure> {
         }
         ("open", _) => Err(CliFailure::invalid_args("usage: genet space open <absolute-directory-or-code-workspace>")),
         ("inspect" | "children", _) => {
-            let values: Values = command_arguments(&format!("space.{verb}"), rest(1))?;
-            Ok(if verb == "inspect" {
-                Command::Inspect { workspace_id: values.workspace }
-            } else {
-                Command::Children { workspace_id: values.workspace }
-            })
+            let values: ChangeOptions = command_arguments(&format!("space.{verb}"), rest(1))?;
+            Ok(Command::Read { workspace_id: values.workspace, children: verb == "children" })
         }
         ("component", "set" | "remove") | ("parent" | "lifecycle", "set") => {
             let name = format!("space.{verb}.{sub}");
-            let values: Values = command_arguments(&name, rest(2))?;
+            let mut values: ChangeOptions = command_arguments(&name, rest(2))?;
             values.validate_change_mode()?;
             let required = |value: Option<String>, field| {
                 value.ok_or_else(|| CliFailure::invalid_args(format!("{name} 需要 {field}")))
             };
             let operation = match verb {
                 "component" => {
-                    let component_id = required(values.component, "--component")?;
+                    let component_id = required(values.component.take(), "--component")?;
                     if sub == "set" {
                         AgentSpaceOperation::SetComponent {
-                            component_id, enabled: !values.disabled, role: values.role,
+                            component_id, enabled: !values.disabled, role: values.role.take(),
                         }
                     } else {
                         AgentSpaceOperation::RemoveComponent { component_id }
@@ -188,20 +138,13 @@ fn parse(args: &[String]) -> Result<Command, CliFailure> {
                             "space parent set 需要 --parent <id> 或 --detach"
                         }));
                     }
-                    AgentSpaceOperation::SetParent { parent_workspace_id: values.parent }
+                    AgentSpaceOperation::SetParent { parent_workspace_id: values.parent.take() }
                 }
                 _ => AgentSpaceOperation::SetLifecycle {
-                    lifecycle: required(values.lifecycle, "--lifecycle <persistent|pooled|ephemeral>")?,
+                    lifecycle: required(values.lifecycle.take(), "--lifecycle <persistent|pooled|ephemeral>")?,
                 },
             };
-            Ok(Command::Configure {
-                workspace_id: values.workspace,
-                revision: values.revision,
-                plan: values.plan,
-                plan_digest: values.plan_digest,
-                action_id: values.action_id,
-                operation,
-            })
+            Ok(Command::Configure { options: Box::new(values), operation })
         }
         _ => Err(CliFailure::invalid_args(
             "usage: genet space open <dir>|inspect|children|component set|component remove|parent set|lifecycle set",
@@ -209,9 +152,9 @@ fn parse(args: &[String]) -> Result<Command, CliFailure> {
     }
 }
 
-#[derive(Default, serde::Deserialize)]
+#[derive(Debug, Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct Values {
+struct ChangeOptions {
     workspace: Option<String>,
     component: Option<String>,
     role: Option<String>,
@@ -225,7 +168,7 @@ struct Values {
     detach: bool,
 }
 
-impl Values {
+impl ChangeOptions {
     fn validate_change_mode(&self) -> Result<(), CliFailure> {
         if self.plan && (self.plan_digest.is_some() || self.action_id.is_some()) {
             return Err(CliFailure::invalid_args(
@@ -258,14 +201,14 @@ mod tests {
         .unwrap();
 
         let Command::Configure {
-            revision,
+            options,
             operation,
             ..
         } = command
         else {
             panic!("wrong command")
         };
-        assert_eq!(revision, None);
+        assert_eq!(options.revision, None);
         assert_eq!(
             operation,
             AgentSpaceOperation::SetComponent {
@@ -290,14 +233,14 @@ mod tests {
         .unwrap();
 
         let Command::Configure {
-            revision,
+            options,
             operation,
             ..
         } = command
         else {
             panic!("wrong command")
         };
-        assert_eq!(revision, Some(4));
+        assert_eq!(options.revision, Some(4));
         assert_eq!(
             operation,
             AgentSpaceOperation::SetComponent {

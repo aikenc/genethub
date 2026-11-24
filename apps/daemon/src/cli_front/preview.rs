@@ -41,10 +41,7 @@ pub async fn preview(args: &[String], selection: &Selection) -> i32 {
             "preview {other} is not a command; {USAGE}"
         ))),
     };
-    match result {
-        Ok((kind, value)) => output::succeed(kind, value),
-        Err(error) => output::fail(error),
-    }
+    result.map(|(kind, data)| output::succeed(kind, data)).unwrap_or_else(output::fail)
 }
 
 async fn workspace(

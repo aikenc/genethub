@@ -118,9 +118,9 @@ async function seed<Label extends string>(t: CaseContext, fixtures: FleetFixture
     t.assertions.assert(opened?.type === "workspace", `opening sampled project ${label}/${index} failed`);
   }
   await renewActivity();
-  const projects = await daemon.client.call({ type: "workspace.list" });
-  if (projects?.type !== "workspaces") throw Error("missing workspace catalog");
-  const byName = new Map(projects.data.map(project => [project.name, project]));
+  const projects = await daemon.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+  if (!Array.isArray(projects)) throw Error("missing workspace catalog");
+  const byName = new Map(projects.map(project => [project.name, project]));
   for (const [index, [parent]] of layout.workspaces.entries()) {
     const item = byName.get(nameOf(index));
     t.assertions.assert(Boolean(item) && (item?.agentSpace?.parentWorkspaceId ?? null) === (parent === null ? null : byName.get(nameOf(parent))?.id),
@@ -357,10 +357,10 @@ defineSpecialty({
     const foreground = await pool.acquire(focus.target, { foreground: true });
     try {
       const refresh = directory.refresh();
-      const body = await foreground.client.call({ type: "session.get", payload: { sessionId: focus.foreground, recentRounds: 1 } });
+      const body = await foreground.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: focus.foreground, recentRounds: 1 });
       const foregroundMs = Math.round(performance.now() - started);
       const checkedAtForeground = directory.value.checked;
-      t.assertions.assert(body?.type === "snapshot" && body.data.summary?.id === focus.foreground
+      t.assertions.assert(Boolean(body?.summary?.id) && body.summary?.id === focus.foreground
         && foregroundMs < 4000 && checkedAtForeground < sources.length,
         `focus did not produce the authoritative body within 4 seconds (${foregroundMs} ms)`);
       const cold = await refresh;

@@ -326,8 +326,8 @@ async function measureRepeatedRpc(
   const pending: Array<Promise<number>> = [];
   for (let index = 0; index < count; index += 1) {
     const began = performance.now();
-    pending.push(client.call({ type: "workspace.list" }).then((reply) => {
-      t.assertions.assert(reply?.type === "workspaces", `workspace.list ${index} returned ${reply?.type}`);
+    pending.push(client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").then((reply) => {
+      t.assertions.assert(Array.isArray(reply), `workspace roster ${index} missing`);
       return performance.now() - began;
     }));
     await new Promise<void>((resolve) => setTimeout(resolve, spacingMs));
@@ -703,11 +703,11 @@ defineSpecialty(
             await t.tools.waitUntil(() => productLink.stats().targetToClientBytes >= 64 * 1024, 10000);
             t.assertions.assert(!previewFinished, "bulk preview completed before the fairness probe");
             const rpcBegan = performance.now();
-            const workspaces = await client.call({ type: "workspace.list" });
+            const workspaces = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
             busyRpcMs = performance.now() - rpcBegan;
             t.assertions.assert(
-              workspaces?.type === "workspaces",
-              `workspace.list during Preview returned ${workspaces?.type}`,
+              Array.isArray(workspaces),
+              `workspace.list during Preview returned ${typeof workspaces}`,
             );
             t.assertions.assert(
               busyRpcMs <= 1_500,
@@ -904,11 +904,11 @@ defineSpecialty(
             await t.tools.waitUntil(() => clientLink.stats().targetToClientBytes >= 64 * 1024, 10000);
             t.assertions.assert(!previewFinished, "relayed bulk preview completed before the fairness probe");
             const rpcBegan = performance.now();
-            const workspaces = await client.call({ type: "workspace.list" });
+            const workspaces = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
             busyRpcMs = performance.now() - rpcBegan;
             t.assertions.assert(
-              workspaces?.type === "workspaces",
-              `workspace.list during relayed Preview returned ${workspaces?.type}`,
+              Array.isArray(workspaces),
+              `workspace.list during relayed Preview returned ${typeof workspaces}`,
             );
             t.assertions.assert(
               busyRpcMs <= 1_500,
@@ -1067,12 +1067,12 @@ defineSpecialty({
     await new Promise(r => setTimeout(r, 1500));
     const after = link.stats();
     const managementBegan = performance.now();
-    const listed = await opened.client.call({type: "workspace.list"});
+    const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     const managementMs = Math.round(performance.now() - managementBegan);
     const summary = `closeAfterMs=${elapsed.toFixed(0)} sentWireBytes=${before.clientToTargetBytes} afterCloseWireBytes=${after.clientToTargetBytes} completedBeforeClose=${completed} outcome=${outcome} managementMs=${managementMs}`;
     t.note(summary);
     t.assertions.assert(!completed && elapsed < 3000, `preview cancellation precondition not met: ${summary}`);
-    t.assertions.assert(listed?.type === "workspaces" && managementMs <= 1500, `management stalled after cancelling the preview: ${summary}`);
+    t.assertions.assert(Array.isArray(listed) && managementMs <= 1500, `management stalled after cancelling the preview: ${summary}`);
   } finally { client?.close(); opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); await link.stop(); relay.stop(); }
 });
 
@@ -1122,8 +1122,8 @@ defineSpecialty(
       });
       const timedList = async (): Promise<number> => {
         const began = performance.now();
-        const reply = await interactive.call({ type: "workspace.list" });
-        t.assertions.assert(reply?.type === "workspaces", `workspace.list from client B returned ${reply?.type}`);
+        const reply = await interactive.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        t.assertions.assert(Array.isArray(reply), `workspace.list from client B returned ${typeof reply}`);
         return performance.now() - began;
       };
       try {
@@ -1245,15 +1245,15 @@ defineSpecialty(
             probedUnderLoad = !previewFinished;
             busy.push(...await Promise.all(Array.from({ length: 3 }, async () => {
               const began = performance.now();
-              const reply = await interactive.call({ type: "workspace.list" });
-              t.assertions.assert(reply?.type === "workspaces", `workspace.list returned ${reply?.type}`);
+              const reply = await interactive.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+              t.assertions.assert(Array.isArray(reply), `workspace.list returned ${typeof reply}`);
               return performance.now() - began;
             })));
             const sample = await preview;
             t.assertions.assert(ids[0] === bulkClient.logicalConnectionId && ids[1] === interactive.logicalConnectionId,
               "ordinary shared-uplink pressure replaced a healthy endpoint");
-            const recovered = await interactive.call({ type: "workspace.list" });
-            t.assertions.assert(recovered?.type === "workspaces", "fresh post-load query failed");
+            const recovered = await interactive.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+            t.assertions.assert(Array.isArray(recovered), "fresh post-load query failed");
             bulk = `${(sample.elapsedMs / 1000).toFixed(1)}s ${sample.mibPerSec.toFixed(2)}MiB/s`;
           } finally {
             interactive.close();

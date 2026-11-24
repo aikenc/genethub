@@ -72,9 +72,9 @@ function modelCase(
       try {
         await t.flows.main.configureMockProvider(opened.client, opened.mock);
         const snapshot = async (id: string): Promise<SessionSnapshot> => {
-          const reply = await opened.client.call({ type: "session.get", payload: { sessionId: id } });
-          if (reply?.type !== "snapshot") throw new Error(`session.get returned ${reply?.type}`);
-          return reply.data;
+          const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
+          if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
+          return reply;
         };
         const sessionIds = async (): Promise<string[]> => {
           const reply = await readAllSessions(opened.client, opened.workspaceId, false);

@@ -38,9 +38,9 @@ defineSpecialty({
     await t.tools.waitUntil(() => seedEvents.some(e => e.type === "turnCompleted" || e.type === "turnFailed"), 30_000);
     t.assertions.assert(!seedEvents.some(e => e.type === "turnFailed"), "historical fixture did not complete");
     const snapshot = async (sessionId: string) => {
-      const reply = await opened.client.call({ type: "session.get", payload: { sessionId } });
-      if (reply?.type !== "snapshot") throw new Error("missing public snapshot");
-      return reply.data;
+      const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      if (!Boolean(reply?.summary?.id)) throw new Error("missing public snapshot");
+      return reply;
     };
     const original = await snapshot(target);
     t.assertions.assert(original.summary.status === "idle" && original.items.some(item => item.type === "assistantMessage" && item.text.includes(acceptanceCode)), "oracle is not a saved completed delivery");
@@ -78,9 +78,9 @@ defineSpecialty({
     if (!Array.isArray(rounds?.rounds) || rounds.nextCursor) throw new Error("missing complete source rounds");
     const tools: TimelineItem[] = [];
     for (const round of rounds.rounds) {
-      const layer = await opened.client.call({ type: "round.trunk.list", payload: { sessionId: observer, roundId: round.roundId, cursor: null, limit: 100 } });
-      if (layer?.type !== "roundLayer" || layer.data.nextCursor) throw new Error("missing complete source trunks");
-      for (const trunk of layer.data.trunks) {
+      const layer = await opened.client.readObject<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId: observer, roundId: round.roundId, cursor: null, limit: 100 });
+      if (!Array.isArray(layer?.trunks) || layer.nextCursor) throw new Error("missing complete source trunks");
+      for (const trunk of layer.trunks) {
         const detail = await readTrunk(opened.client, observer, round.roundId, trunk.index);
         if (!Array.isArray(detail?.batches)) throw new Error("missing source trunk");
         for (const row of detail.batches.flatMap(batch => batch.blobs)) {

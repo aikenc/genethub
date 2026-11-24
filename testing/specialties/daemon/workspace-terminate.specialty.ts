@@ -55,8 +55,8 @@ async function waitingSession(t: CaseContext, opened: Opened, workspaceId: strin
 }
 
 async function status(client: Client, sid: string): Promise<string | undefined> {
-  const got = await client.call({ type: "session.get", payload: { sessionId: sid, summaryOnly: true } });
-  return got?.type === "session" ? got.data.status : got?.type === "snapshot" ? got.data.summary.status : undefined;
+  const got = await client.readObject<import("@genehub/proto").SessionSummary>("session.summary", { sessionId: sid });
+  return got?.status;
 }
 
 async function refused(call: () => Promise<unknown>): Promise<string> {
@@ -65,8 +65,8 @@ async function refused(call: () => Promise<unknown>): Promise<string> {
 }
 
 async function terminatedIds(client: Client): Promise<string[]> {
-  const listed = await client.call({ type: "workspace.list" });
-  return listed?.type === "workspaces" ? listed.data.filter(w => w.terminatedAtMs !== undefined).map(w => w.id) : [];
+  const listed = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+  return Array.isArray(listed) ? listed.filter(w => w.terminatedAtMs !== undefined).map(w => w.id) : [];
 }
 
 const ticks = (root: string) => existsSync(path.join(root, "ticks.log")) ? readFileSync(path.join(root, "ticks.log"), "utf8").split("\n").filter(Boolean).length : 0;
@@ -156,8 +156,8 @@ defineSpecialty({
     opened.mock.script({ text: "resumed-reply-marker" });
     await t.flows.main.sendPrompt(opened.client, sid, "恢复后继续");
     await t.tools.waitUntil(async () => {
-      const got = await opened.client.call({ type: "session.get", payload: { sessionId: sid } });
-      return got?.type === "snapshot" && got.data.summary.status === "idle" && JSON.stringify(got.data).includes("resumed-reply-marker");
+      const got = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });
+      return Boolean(got?.summary?.id) && got.summary.status === "idle" && JSON.stringify(got).includes("resumed-reply-marker");
     }, 45_000);
     for (const item of [root, child, nested]) t.assertions.assert(readFileSync(path.join(item.root, "sentinel.txt"), "utf8") !== "", "termination changed user files");
   } finally { opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
@@ -199,8 +199,8 @@ defineSpecialty({
     const forgotten = await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: deleted.id, stop: true } });
     t.assertions.assert(forgotten?.type === "workspaces" && !forgotten.data.some(w => w.id === deleted.id), "a project whose folder was deleted could not be removed");
     t.assertions.assert(!existsSync(deleted.root), "removal recreated the deleted project folder");
-    const history = await opened.client.call({ type: "session.get", payload: { sessionId: sid } });
-    t.assertions.assert(history?.type === "snapshot" && history.data.summary.status !== "waiting" && history.data.summary.status !== "running", "the member session still waited when it was removed");
+    const history = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });
+    t.assertions.assert(Boolean(history?.summary?.id) && history.summary.status !== "waiting" && history.summary.status !== "running", "the member session still waited when it was removed");
   } finally { opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
 });
 
@@ -262,13 +262,13 @@ defineSpecialty({
     await projects.getByText("1 项已移除", { exact: true }).waitFor({ timeout: 5_000 });
     await page.getByRole("navigation", { name: "工作台导航" }).getByRole("button", { name: "会话", exact: true }).click();
     await page.getByRole("heading", { name: "Removal bystander conversation", exact: true }).waitFor();
-    const listed = await opened.client.call({ type: "workspace.list" });
-    t.assertions.assert(listed?.type === "workspaces" && !listed.data.some(w => w.id === busy), "the busy project is still registered");
+    const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    t.assertions.assert(Array.isArray(listed) && !listed.some(w => w.id === busy), "the busy project is still registered");
     const reopened = await opened.client.call({ type: "workspace.open", payload: { root: busyRoot } });
     t.assertions.assert(reopened?.type === "workspace" && reopened.data.id === busy && reopened.data.terminatedAtMs === undefined, "the removal left the busy project terminated");
     t.assertions.assert(!["waiting", "running"].includes((await status(opened.client, busySid)) ?? ""), "the removed project's session still waited");
-    const history = await opened.client.call({ type: "session.get", payload: { sessionId: busySid } });
-    t.assertions.assert(history?.type === "snapshot" && history.data.items.some(item => item.type === "userMessage" && item.text.includes("请先确认再继续")), "registration removal erased conversation history");
+    const history = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: busySid });
+    t.assertions.assert(Boolean(history?.summary?.id) && history.items.some(item => item.type === "userMessage" && item.text.includes("请先确认再继续")), "registration removal erased conversation history");
   } finally { await browser?.close(); opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
 });
 
@@ -327,8 +327,8 @@ defineSpecialty({
     peer.mock.script({ text: "peer-resumed-marker" }, { text: "team-notice-read" });
     await t.flows.main.sendPrompt(peer.client, sid, "恢复后继续");
     await t.tools.waitUntil(async () => {
-      const got = await peer!.client.call({ type: "session.get", payload: { sessionId: sid } });
-      return got?.type === "snapshot" && got.data.summary.status === "idle" && JSON.stringify(got.data).includes("peer-resumed-marker");
+      const got = await peer!.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });
+      return Boolean(got?.summary?.id) && got.summary.status === "idle" && JSON.stringify(got).includes("peer-resumed-marker");
     }, 45_000);
   } finally {
     if (peer) { peer.client.close(); peer.daemon.stop(); await peer.mock.stop(); }
@@ -375,8 +375,8 @@ defineSpecialty({
     const send = await refused(() => peer!.client.call({ type: "session.send", payload: { sessionId: sid, text: "恢复后继续", attachments: [], artifactPreviewBaseUrl: null, continuesRound: null } }));
     t.assertions.assert(send === "", `the other channel could not continue the session: ${send}`);
     await t.tools.waitUntil(async () => {
-      const got = await peer!.client.call({ type: "session.get", payload: { sessionId: sid } });
-      return got?.type === "snapshot" && got.data.summary.status === "idle" && JSON.stringify(got.data).includes("continued-elsewhere-marker");
+      const got = await peer!.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });
+      return Boolean(got?.summary?.id) && got.summary.status === "idle" && JSON.stringify(got).includes("continued-elsewhere-marker");
     }, 45_000);
   } finally {
     if (peer) { peer.client.close(); peer.daemon.stop(); await peer.mock.stop(); }

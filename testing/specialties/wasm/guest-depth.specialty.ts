@@ -118,8 +118,8 @@ defineSpecialty(
         cmd.includes(path.basename(artifacts.component)) || cmd.includes(artifacts.component),
         `host loaded a different component: ${cmd}`,
       );
-      const listed = await opened.client.call({ type: "workspace.list" });
-      t.assertions.assert(listed?.type === "workspaces", `workspace.list returned ${listed?.type}`);
+      const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      t.assertions.assert(Array.isArray(listed), `workspace.list returned ${typeof listed}`);
     });
   },
 );
@@ -627,10 +627,10 @@ defineSpecialty(
       });
       const other = await t.flows.main.openSecondClient(opened);
       const began = Date.now();
-      const listed = await other.call({ type: "workspace.list" });
+      const listed = await other.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       const elapsed = Date.now() - began;
       other.close();
-      t.assertions.assert(listed?.type === "workspaces", `second client ${listed?.type}`);
+      t.assertions.assert(Array.isArray(listed), `second client ${typeof listed}`);
       t.assertions.assert(elapsed < 2_000, `workspace.list blocked ${elapsed}ms behind the sleep`);
       await sleeper.result;
     });
@@ -766,11 +766,11 @@ defineSpecialty(
       const preview = opened.client.preview(opened.workspaceId, `${opened.rootHandle}/blob.bin`);
       const other = await t.flows.main.openSecondClient(opened);
       const began = Date.now();
-      const listed = await other.call({ type: "workspace.list" });
+      const listed = await other.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       const elapsed = Date.now() - began;
       other.close();
       const body = await preview;
-      t.assertions.assert(listed?.type === "workspaces", `list ${listed?.type}`);
+      t.assertions.assert(Array.isArray(listed), `list ${typeof listed}`);
       t.assertions.assert(elapsed < 2_000, `workspace.list blocked ${elapsed}ms behind preview`);
       t.assertions.assert(body.bytes.byteLength === payload.length, `preview size ${body.bytes.byteLength}`);
     });
@@ -975,9 +975,9 @@ defineSpecialty(
       t.assertions.assert(Array.isArray(listed), `session.list ${typeof listed}`);
       const ids = Array.isArray(listed) ? listed.map((row: { id: string }) => row.id) : [];
       t.assertions.assert(ids.includes(sessionId), `session ${sessionId} missing after restart: ${ids.join(",")}`);
-      const got = await again.client.call({ type: "session.get", payload: { sessionId } });
-      t.assertions.assert(got?.type === "snapshot", `session.get ${got?.type}`);
-      const timeline = JSON.stringify(got?.type === "snapshot" ? got.data : {});
+      const got = await again.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      t.assertions.assert(Boolean(got?.summary?.id), `session.get ${typeof got}`);
+      const timeline = JSON.stringify(Boolean(got?.summary?.id) ? got : {});
       t.assertions.assert(
         timeline.includes("first-reply-marker") && timeline.includes("second-reply-marker"),
         `restart kept only the last written batch: ${timeline.slice(0, 400)}`,

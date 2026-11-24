@@ -125,9 +125,9 @@ defineSpecialty({
     await t.flows.main.sendPrompt(opened.client, ids[0]!, "foreground-second-task");
     await page.getByText("foreground-second-task", { exact: true }).first().waitFor();
     await t.tools.waitUntil(() => readControlledAgentJournal(agent).filter(e => e.event === "answered").length === 2, 25000);
-    const snapshot = await opened.client.call({ type: "session.get", payload: { sessionId: ids[0]!, recentRounds: 2 } });
+    const snapshot = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: ids[0]!, recentRounds: 2 });
     const expected = Array.from({ length: 120 }, (_, i) => `f${i} `).join("");
-    t.assertions.assert(snapshot?.type === "snapshot" && snapshot.data.items.filter(item => item.type === "assistantMessage" && item.text === expected).length === 2,
+    t.assertions.assert(Boolean(snapshot?.summary?.id) && snapshot.items.filter(item => item.type === "assistantMessage" && item.text === expected).length === 2,
       "hidden/foreground tasks did not retain two exact final bodies");
     const journal = readControlledAgentJournal(agent);
     t.assertions.assert(journal.filter(e => e.event === "prompt").length === 2 && journal.filter(e => e.event === "answered").length === 2, "visibility changes repeated or stopped source tasks");

@@ -20,9 +20,9 @@ defineJourney(
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
       await opened.client.call({ type: "session.configure", payload: { sessionId, effortId: "high" } });
       await t.tools.waitUntil(() => events.some((item) => item.type === "effortChanged"), 10_000);
-      const got = await opened.client.call({ type: "session.get", payload: { sessionId } });
+      const got = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       t.assertions.assert(
-        got?.type === "snapshot" && got.data.summary.effortId === "high",
+        Boolean(got?.summary?.id) && got.summary.effortId === "high",
         "the choice was not stored",
       );
       await t.assertions.expectProtocolCode(

@@ -192,8 +192,8 @@ defineSpecialty({ ...shared,
       const id=await t.flows.main.createBuiltinSession(o.client,o.workspaceId);rootIds.push(id);
       await o.client.call({type:"session.updateMeta",payload:{sessionId:id,title:`分页根会话${i}`}});
     }
-    const before=await o.client.call({type:"session.get",payload:{sessionId:old}});
-    if(before?.type!=="snapshot") throw Error("old child snapshot missing");
+    const before=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:old });
+    if(!Boolean(before?.summary?.id)) throw Error("old child snapshot missing");
     let directoryReads=0;
     browser=await openWorkbenchPage(t.openRoot,()=>{directoryReads++;return daemonEndpoint(o.daemon);},o.workspaceId,rootIds.at(-1)!,{viewport:{width:1280,height:900}});
     const page=browser.page,nav=page.getByRole("navigation",{name:"工作台导航",exact:true});
@@ -224,9 +224,9 @@ defineSpecialty({ ...shared,
     await project.getByText("隐藏旧会话",{exact:true}).click();
     await page.getByRole("heading",{name:"隐藏旧会话",exact:true}).waitFor();
     t.assertions.assert(page.url().includes(old.slice(2,10)),"member search opened another conversation");
-    const after=await o.client.call({type:"session.get",payload:{sessionId:old}});
-    t.assertions.assert(after?.type==="snapshot" && after.data.summary.status==="idle" &&
-      after.data.summary.updatedAtMs===before.data.summary.updatedAtMs,"history lookup resumed or changed the saved conversation");
+    const after=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:old });
+    t.assertions.assert(Boolean(after?.summary?.id) && after.summary.status==="idle" &&
+      after.summary.updatedAtMs===before.summary.updatedAtMs,"history lookup resumed or changed the saved conversation");
     await page.getByRole("button",{name:"当前项目",exact:true}).click();
     const search=project.getByRole("textbox",{name:"搜索当前项目会话",exact:true});
     if(await search.count()){

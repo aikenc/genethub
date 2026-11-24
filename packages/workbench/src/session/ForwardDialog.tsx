@@ -1,4 +1,4 @@
-import type { RoundSummary, RoundTrunkSummary, SessionSummary } from "@genehub/proto";
+import type { RoundLayer, RoundSummary, RoundTrunkSummary, SessionSummary } from "@genehub/proto";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -185,13 +185,11 @@ export function ForwardDialog({
           const trunks: RoundTrunkSummary[] = [];
           let cursor: string | null = null;
           do {
-            const reply = await client.call({
-              type: "round.trunk.list",
-              payload: { sessionId: stableSource.sessionId, roundId: round.roundId, cursor, limit: 100 },
-            });
-            if (reply?.type !== "roundLayer") break;
-            trunks.push(...reply.data.trunks);
-            cursor = reply.data.nextCursor ?? null;
+            const layer: RoundLayer = await client.readObject<RoundLayer>(
+              "round.trunk.list", { sessionId: stableSource.sessionId, roundId: round.roundId, cursor, limit: 100 },
+            );
+            trunks.push(...layer.trunks);
+            cursor = layer.nextCursor ?? null;
           } while (cursor);
           layers[round.roundId] = trunks;
         }

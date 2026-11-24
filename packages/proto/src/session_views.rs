@@ -3,46 +3,6 @@
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-use crate::Reply;
-
-pub use crate::registry::view_scope;
-use crate::registry::{view_registration, ViewMode};
-
-pub fn read_request(scope: &str, query: Option<Value>) -> serde_json::Result<crate::Request> {
-    let view = view_registration(scope).ok_or_else(invalid_layout)?;
-    if view.mode == ViewMode::History {
-        return crate::call::decode_request(view.scope.into(), query);
-    }
-    let name = view.reads.first().ok_or_else(invalid_layout)?;
-    let request = crate::call::decode_request((*name).into(), query.clone())?;
-    // The typed request defines the accepted fields for this view.
-    if let Some(query) = query {
-        let typed = serde_json::to_value(&request)?;
-        let allowed = typed["payload"].as_object().ok_or_else(invalid_layout)?;
-        if !query
-            .as_object()
-            .is_some_and(|fields| fields.keys().all(|key| allowed.contains_key(key)))
-        {
-            return Err(invalid_layout());
-        }
-    }
-    Ok(request)
-}
-
-pub fn project_reply(reply: Reply) -> serde_json::Result<BTreeMap<String, Value>> {
-    let collections: &[(&str, &[&str])] = match &reply {
-        Reply::Snapshot(_) => &[("items", &["/id"]), ("rounds", &["/roundId"])],
-        Reply::RoundLayer(_) => &[("trunks", &["/index"])],
-        _ => &[],
-    };
-    let mut result = serde_json::to_value(reply)?;
-    let mut rows = result
-        .get_mut("data")
-        .map_or_else(BTreeMap::new, |data| project_rows(data, collections));
-    rows.insert("result".into(), result);
-    Ok(rows)
-}
-
 pub fn project_rows(data: &mut Value, collections: &[(&str, &[&str])]) -> BTreeMap<String, Value> {
     let mut rows = BTreeMap::new();
     let mut layout = serde_json::Map::new();
@@ -85,17 +45,6 @@ pub fn project_rows(data: &mut Value, collections: &[(&str, &[&str])]) -> BTreeM
     rows
 }
 
-pub fn restore_reply(
-    mut objects: std::collections::HashMap<String, Value>,
-) -> serde_json::Result<Value> {
-    let mut reply = objects.remove("result").ok_or_else(invalid_layout)?;
-    if objects.contains_key("layout") {
-        let data = reply.get_mut("data").ok_or_else(invalid_layout)?;
-        *data = restore_rows(data.take(), objects)?;
-    }
-    Ok(reply)
-}
-
 pub fn restore_rows(
     mut data: Value,
     mut objects: std::collections::HashMap<String, Value>,
@@ -129,15 +78,19 @@ mod tests {
 
     #[test]
     fn session_reads_are_not_calls() {
-        let call = crate::Call::encode(crate::Request::SessionGet {
-            session_id: "s1".into(),
-            summary_only: None,
-            recent_rounds: Some(8),
-            before_item_id: None,
-        })
-        .unwrap();
-        assert_eq!(view_scope(&call.name), Some("session.get"));
-        assert!(call.decode().is_err());
+        let args = json!({"sessionId": "s1", "recentRounds": 8});
+        for name in [
+            "session.get",
+            "session.history",
+            "session.summary",
+            "workspace.list",
+            "workspace-list",
+        ] {
+            assert!(crate::Call::from_arguments(name, args.clone())
+                .unwrap()
+                .decode()
+                .is_err());
+        }
     }
 
     #[test]

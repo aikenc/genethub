@@ -18,9 +18,9 @@ defineSpecialty({
     await t.flows.main.sendPrompt(flow.client, flow.sessionId, "Please prepare your native plan.");
     let requestId = "";
     await t.tools.waitUntil(async () => {
-      const snapshot = await flow.client.call({ type: "session.get", payload: { sessionId: flow.sessionId } });
-      if (snapshot?.type !== "snapshot") return false;
-      requestId = snapshot.data.pendingPermissions?.[0]?.id ?? "";
+      const snapshot = await flow.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: flow.sessionId });
+      if (!Boolean(snapshot?.summary?.id)) return false;
+      requestId = snapshot.pendingPermissions?.[0]?.id ?? "";
       return Boolean(requestId);
     }, 15_000);
     const native = flow.journal().find(e => e.event === "plan-request")?.sessionId;

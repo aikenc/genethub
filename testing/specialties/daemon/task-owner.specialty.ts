@@ -26,8 +26,8 @@ defineSpecialty({
     t.assertions.assert(prepared.code === 0, "public CLI could not prepare: " + prepared.stderr);
     t.assertions.assert(prepared.stdout.trim().split("\n").map(line => JSON.parse(line)).filter(row => row.type === "session.created").length === 1, "one prepare produced duplicate creation notifications");
     const preparedData = (parseJson(prepared.stdout) as any).data;
-    const snapshot = await o.client.call({ type: "session.get", payload: { sessionId: preparedData.sessionId } });
-    t.assertions.assert(preparedData.prepared === true && snapshot?.type === "snapshot" && !snapshot.data.items.length && !snapshot.data.summary.inputSummary?.pendingMessageIds.length, "prepare sent business before the caller could persist its relationship");
+    const snapshot = await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: preparedData.sessionId });
+    t.assertions.assert(preparedData.prepared === true && Boolean(snapshot?.summary?.id) && !snapshot.items.length && !snapshot.summary.inputSummary?.pendingMessageIds.length, "prepare sent business before the caller could persist its relationship");
     const retryPrepare = await runGenetAsync(o.daemon.genet, prepareArgs, o.daemon.env);
     t.assertions.assert(retryPrepare.code === 0 && (parseJson(retryPrepare.stdout) as any).data.sessionId === preparedData.sessionId, "repeated preparation did not retain one SID");
     const payload = { workspaceId: o.workspaceId, agentId: "genet", modelId: null, modeId: null, title: "original creation", cwd: null, creationId: "task.create.original" };

@@ -85,14 +85,10 @@ fn decode_page_cursor(raw: &str, source: &HelloResult) -> Result<String, CliFail
 }
 
 pub async fn run(args: &[String], selection: &Selection) -> i32 {
-    let command = match parse(args) {
-        Ok(command) => command,
-        Err(error) => return output::fail(error),
-    };
-    match execute(command, selection).await {
-        Ok((kind, data)) => output::succeed(kind, data),
-        Err(error) => output::fail(error),
-    }
+    async { execute(parse(args)?, selection).await }
+        .await
+        .map(|(kind, data)| output::succeed(kind, data))
+        .unwrap_or_else(output::fail)
 }
 
 /// Only a command path followed by a help flag is help. In particular, do
@@ -448,11 +444,7 @@ pub(super) async fn open_workspace(
 /// The workspace catalogue, shared with the conversation surface so both
 /// resolve `--workspace` and `--cwd` against exactly the same list.
 pub async fn list_workspaces(rpc: &Rpc) -> Result<Vec<WorkspaceInfo>, CliFailure> {
-    let reply = rpc
-        .read_view("workspace-list", None)
-        .await
-        .map_err(rpc_error)?;
-    super::rpc::tagged_data(reply, "workspaces").map_err(rpc_error)
+    rpc.read_data("workspace-list", None).await.map_err(rpc_error)
 }
 
 pub(super) async fn require_workspace(rpc: &Rpc, id: &str) -> Result<WorkspaceInfo, CliFailure> {
@@ -517,7 +509,13 @@ pub fn connect_error(error: ConnectError) -> CliFailure {
 /// connect", but an agent should wait out the first and stop on the second,
 /// and it can only do that if the two arrive under different codes.
 pub fn remote_connect_error(machine_id: &str, error: ConnectError) -> CliFailure {
-    let details = Some(json!({"machineId": machine_id}));
+    let unavailable = |code, message| CliFailure {
+        code,
+        message,
+        retryable: true,
+        details: Some(json!({"machineId": machine_id})),
+        exit: super::EXIT_UNREACHABLE,
+    };
     match error {
         ConnectError::Rejected(ProtocolError {
             code: ErrorCode::WebProtocol,
@@ -552,13 +550,7 @@ pub fn remote_connect_error(machine_id: &str, error: ConnectError) -> CliFailure
         ConnectError::Refused {
             reason: Refusal::Offline,
             ..
-        } => CliFailure {
-            code: "machineOffline",
-            message: format!("{machine_id} is not currently connected to its relay"),
-            retryable: true,
-            details,
-            exit: super::EXIT_UNREACHABLE,
-        },
+        } => unavailable("machineOffline", format!("{machine_id} is not currently connected to its relay")),
         ConnectError::Refused {
             reason: Refusal::Revoked,
             message,
@@ -591,20 +583,13 @@ pub fn remote_connect_error(machine_id: &str, error: ConnectError) -> CliFailure
             ),
             exit: super::EXIT_UNREACHABLE,
         },
-        ConnectError::Refused { message, .. } => CliFailure {
-            code: "relayUnavailable",
-            message: format!("the relay in front of {machine_id} refused this call: {message}"),
-            retryable: true,
-            details,
-            exit: super::EXIT_UNREACHABLE,
-        },
-        ConnectError::Unavailable(message) => CliFailure {
-            code: "relayUnavailable",
-            message: format!("could not reach {machine_id}: {message}"),
-            retryable: true,
-            details,
-            exit: super::EXIT_UNREACHABLE,
-        },
+        ConnectError::Refused { message, .. } => unavailable(
+            "relayUnavailable",
+            format!("the relay in front of {machine_id} refused this call: {message}"),
+        ),
+        ConnectError::Unavailable(message) => unavailable(
+            "relayUnavailable", format!("could not reach {machine_id}: {message}"),
+        ),
     }
 }
 
@@ -1117,8 +1102,13 @@ mod tests {
         for (argv, view, query) in [
             (
                 &["session", "get", "s_1"][..],
-                "session.get",
-                json!({"sessionId": "s_1", "summaryOnly": true}),
+                "session.summary",
+                json!({"sessionId": "s_1"}),
+            ),
+            (
+                &["session", "get", "s_1", "--summary"][..],
+                "session.summary",
+                json!({"sessionId": "s_1"}),
             ),
             (
                 &[

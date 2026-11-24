@@ -80,12 +80,12 @@ defineSpecialty({
     });
     const restored = await stack.page.evaluate(async () => {
       const mc = (window as any).mc;
-      const reply = await mc.client.call({ type: "workspace.list" });
+      const reply = await mc.client.readObject("workspace-list");
       return { reply, rtc: mc.client.rtcState, states: mc.states };
     });
     t.assertions.assert(restored.rtc === "disabled", "test unexpectedly relied on RTC");
     t.assertions.assert(restored.states.includes("reconnecting"), "browser did not traverse recovery");
-    t.assertions.assert(restored.reply?.type === "workspaces" && restored.reply.data.some((w: any) => w.id === stack.opened.workspaceId),
+    t.assertions.assert(Array.isArray(restored.reply) && restored.reply.some((w: any) => w.id === stack.opened.workspaceId),
       "new logical owner could not read the original workspace");
     t.note("Real Hosted/Fabric, public Workbench store, opaque TCP blackhole, frozen Chromium, expired logical owner, and automatic fresh admission; RTC disabled throughout.");
   } finally {

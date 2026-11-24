@@ -43,10 +43,10 @@ defineSpecialty({
     o.client.close();o.daemon.stop();await o.mock.stop();o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
     await measure("10000 metadata cold recovery");
     publish(2,Date.now()-130000);
-    await t.tools.waitUntil(async()=>{const r=await o.client.call({type:"session.get",payload:{sessionId:ids[0]!}});return r?.type==="snapshot"&&r.data.summary.coordination?.stale===true;},10000);
+    await t.tools.waitUntil(async()=>{const r=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:ids[0]! });return Boolean(r?.summary?.id)&&r.summary.coordination?.stale===true;},10000);
     // Re-reading does not extend receiving-side freshness despite future source time.
     const stale=await readActivitySessions(o.client);t.assertions.assert(stale.find(s=>s.id===ids[0])?.coordination?.stale,"cache read renewed a stale projection");
-    publish(3);await t.tools.waitUntil(async()=>{const r=await o.client.call({type:"session.get",payload:{sessionId:ids[0]!}});return r?.type==="snapshot"&&r.data.summary.coordination?.stale===false;},10000);
+    publish(3);await t.tools.waitUntil(async()=>{const r=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:ids[0]! });return Boolean(r?.summary?.id)&&r.summary.coordination?.stale===false;},10000);
     await o.client.call({type:"session.delete",payload:{sessionId:ids[1]!}});
     const after=await readActivitySessions(o.client);t.assertions.assert(after.length===129&&!after.some(s=>s.id===ids[1]),"deleted activity remained in a warm result");
     t.note("130 older sessions, complete multi-page activity, 1k/10k warm and 10k cold metadata, concurrent cursor rejection, archived obligations, deletion and clock-independent staleness");

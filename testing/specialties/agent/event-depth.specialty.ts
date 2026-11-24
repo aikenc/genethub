@@ -46,8 +46,8 @@ async function complete(opened: Opened, t: CaseContext, id: string, events: Even
 }
 
 async function snapshot(opened: Opened, id: string) {
-  const reply = await opened.client.call({ type: "session.get", payload: { sessionId: id } });
-  if (reply?.type !== "snapshot") throw new Error(`session.get returned ${reply?.type}`);
+  const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
+  if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
   return reply;
 }
 
@@ -66,9 +66,9 @@ eventCase("one-terminal-per-success", "A successful turn emits exactly one termi
 
 eventCase("snapshot-grows-after-turn", "A completed turn grows the public snapshot", "the item count increases and never shrinks after completion", ["completion before persistence", "timeline replacement"], async (t, opened) => {
   const { id, events } = await create(opened, t);
-  const before = (await snapshot(opened, id)).data.items.length;
+  const before = (await snapshot(opened, id)).items.length;
   await complete(opened, t, id, events, "Grow snapshot.", "growth");
-  const after = (await snapshot(opened, id)).data.items.length;
+  const after = (await snapshot(opened, id)).items.length;
   t.assertions.assert(after > before, `snapshot did not grow ${before} -> ${after}`);
 });
 
@@ -76,7 +76,7 @@ eventCase("empty-provider-reply-settles", "An empty provider reply still settles
   const { id, events } = await create(opened, t);
   await complete(opened, t, id, events, "Accept empty output.", "");
   t.assertions.assert(terminals(events).length === 1 && terminals(events)[0]?.type === "turnCompleted", "empty reply did not complete");
-  t.assertions.assert((await snapshot(opened, id)).data.summary.id === id, "session unreadable after empty reply");
+  t.assertions.assert((await snapshot(opened, id)).summary.id === id, "session unreadable after empty reply");
 });
 
 eventCase("unicode-reply-persists", "Unicode model output survives the Agent timeline", "the exact CJK, emoji, Greek, and combining sequence appears in the snapshot", ["stream decoding corruption", "Unicode normalization"], async (t, opened) => {
@@ -111,7 +111,7 @@ eventCase("failure-snapshot-readable", "A failed turn leaves a readable session 
   await t.flows.main.sendPrompt(opened.client, id, "Fail but persist.");
   await t.tools.waitUntil(() => terminals(events).length === 1, 60_000);
   t.assertions.assert(terminals(events)[0]?.type === "turnFailed", "turn did not fail");
-  t.assertions.assert((await snapshot(opened, id)).data.summary.id === id, "failed session unreadable");
+  t.assertions.assert((await snapshot(opened, id)).summary.id === id, "failed session unreadable");
 });
 
 eventCase("archived-session-can-resume", "An archived idle session resumes after restoration", "unarchive preserves id and a new turn completes", ["archive poisons Agent state", "restore creates replacement"], async (t, opened) => {
@@ -130,7 +130,7 @@ eventCase("rename-during-turn-safe", "Renaming during an active turn does not ca
   await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title: "renamed-mid-turn" } });
   await t.tools.waitUntil(() => terminals(events).length === 1, 60_000);
   const snap = await snapshot(opened, id);
-  t.assertions.assert(terminals(events)[0]?.type === "turnCompleted" && snap.data.summary.title === "renamed-mid-turn", "rename/turn did not converge");
+  t.assertions.assert(terminals(events)[0]?.type === "turnCompleted" && snap.summary.title === "renamed-mid-turn", "rename/turn did not converge");
 });
 
 eventCase("late-client-reads-completion", "A client connecting after completion reads the final timeline", "the late client obtains the same session id and nonempty items", ["timeline only exists in subscriber cache", "late hydration empty"], async (t, opened) => {
@@ -138,8 +138,8 @@ eventCase("late-client-reads-completion", "A client connecting after completion 
   await complete(opened, t, id, events, "Complete before observer.", "persist for observer");
   const observer = await t.flows.main.openSecondClient(opened, "late-agent-observer");
   try {
-    const reply = await observer.call({ type: "session.get", payload: { sessionId: id } });
-    t.assertions.assert(reply?.type === "snapshot" && reply.data.summary.id === id && reply.data.items.length > 0, "late client saw no completed timeline");
+    const reply = await observer.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
+    t.assertions.assert(Boolean(reply?.summary?.id) && reply.summary.id === id && reply.items.length > 0, "late client saw no completed timeline");
   } finally { observer.close(); }
 });
 
