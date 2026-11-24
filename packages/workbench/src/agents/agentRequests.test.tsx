@@ -1,10 +1,11 @@
+import { fixtureAgentInventory, setAgentFixtureState } from "../fixtures/agent-inventory";
 import type { AgentInfo, AgentSelectionPreferences, AgentUserRequest, NativeAction } from "@genehub/proto";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Client } from "../protocol/client";
 import { ModelPicker } from "../session/ModelPicker";
-import { agentRepairPrompt, useWorkbench } from "../session/store";
+import { agentRepairPrompt, readAgents, useWorkbench } from "../session/store";
 
 import { AgentRequestCard, AgentRequestDialog } from "./AgentRequestDialog";
 
@@ -98,13 +99,14 @@ function fakeClient(answers: Partial<Record<AgentFixture["type"], (request: Agen
       return null;
     },
   } as unknown as Client;
+  fixtureAgentInventory(client);
   return { client, listeners, calls };
 }
 
 beforeEach(() => {
   useWorkbench.setState({
     client: null,
-    agents: [],
+
     hiddenAgentRequests: [],
     repairingAgentIds: [],
     notice: null,
@@ -168,7 +170,7 @@ describe("Agent-level user requests in the store", () => {
     const count = calls.length;
     const agents = [{ id: "codex", label: "Codex", pendingRequests: [{ id: LOGIN.id, title: LOGIN.title }] }] as unknown as AgentInfo[];
     act(() => listeners.agents?.(agents));
-    expect(useWorkbench.getState().agents).toBe(agents);
+    expect(readAgents(useWorkbench.getState().client)).toBe(agents);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(calls).toHaveLength(count);
     act(() => listeners.requests?.([LOGIN], false));
@@ -207,10 +209,10 @@ describe("Agent-level user requests in the store", () => {
     });
     await useWorkbench.getState().attach(client);
     await useWorkbench.getState().resetAgent("codex");
-    expect(useWorkbench.getState().agents).toBe(after);
-    useWorkbench.setState({ agents: [] });
+    expect(readAgents(useWorkbench.getState().client)).toBe(after);
+    setAgentFixtureState({ agents: [] });
     await useWorkbench.getState().reloadAgent("codex");
-    expect(useWorkbench.getState().agents).toBe(after);
+    expect(readAgents(useWorkbench.getState().client)).toBe(after);
     expect(calls.slice(-2)).toEqual([
       { type: "agent.restart", payload: { agentId: "codex", reset: true } },
       { type: "agent.restart", payload: { agentId: "codex", reset: false } },
@@ -263,7 +265,7 @@ describe("Agent-level user requests in the store", () => {
     listeners.agents?.(fresh);
     release(null);
     await reloading;
-    expect(useWorkbench.getState().agents).toBe(fresh);
+    expect(readAgents(useWorkbench.getState().client)).toBe(fresh);
   });
 
   it("repairs through a built-in Agent session carrying the logs and directory", async () => {
@@ -280,7 +282,7 @@ describe("Agent-level user requests in the store", () => {
       probe: { state: "ready" },
       catalog: { models: [{ id: "m" }] },
     };
-    useWorkbench.setState({
+    setAgentFixtureState({
       client,
       agents: [codex, genet] as unknown as AgentInfo[],
       activeWorkspaceId: "w1",
@@ -325,7 +327,7 @@ describe("Agent-level user requests in the store", () => {
 
   it("refuses to repair while the built-in Agent cannot start", async () => {
     const newSession = vi.fn();
-    useWorkbench.setState({
+    setAgentFixtureState({
       agents: [
         { id: "genet", label: "GeneHub", builtin: true, probe: { state: "ready" }, catalog: { models: [] } },
       ] as unknown as AgentInfo[],
@@ -460,7 +462,7 @@ describe("AgentRequestDialog", () => {
   it("shows the oldest pending request and goes away once it is answered", async () => {
     const { client, calls, listeners } = fakeClient({ "agent.requestAnswer": () => ({ type: "ack" }) });
     await useWorkbench.getState().attach(client);
-    useWorkbench.setState({ agents: [{ id: "cursor", label: "Cursor" }] as unknown as AgentInfo[] });
+    setAgentFixtureState({ agents: [{ id: "cursor", label: "Cursor" }] as unknown as AgentInfo[] });
     listeners.requests?.([INSTALL, LOGIN], false);
     render(<AgentRequestDialog />);
     expect(screen.getByRole("dialog", { name: "安装 Cursor" })).toBeInTheDocument();
@@ -495,7 +497,7 @@ describe("AgentRequestDialog", () => {
     const { client, calls, listeners } = fakeClient({});
     await useWorkbench.getState().attach(client);
     listeners.requests?.([INSTALL, LOGIN], false);
-    useWorkbench.setState({ agents: [{ id: "cursor", label: "Cursor" }] as unknown as AgentInfo[] });
+    setAgentFixtureState({ agents: [{ id: "cursor", label: "Cursor" }] as unknown as AgentInfo[] });
     render(<AgentRequestDialog />);
     expect(screen.getByRole("dialog", { name: "安装 Cursor" })).toBeInTheDocument();
     act(() => {

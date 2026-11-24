@@ -1,3 +1,4 @@
+import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type { SessionSummary } from "@genehub/proto";
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -5,7 +6,6 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { SessionHeading } from "./SessionHeading";
 import { sessionPinned } from "./session-preferences";
-import { useWorkbench } from "./store";
 
 const session = {
   id: "s1", workspaceId: "w1", title: "地图试玩", agentId: "genet", status: "idle",
@@ -14,7 +14,7 @@ const session = {
 
 beforeEach(() => {
   localStorage.clear();
-  useWorkbench.setState({ client: {identity: {machineId: "m1"}} as never, workspaces: [], sessions: [], agents: [], tabs: [], activeTabId: null });
+  setAgentFixtureState({ client: {identity: {machineId: "m1"}} as never, workspaces: [], sessions: [], agents: [], tabs: [], activeTabId: null });
 });
 
 afterEach(() => cleanup());

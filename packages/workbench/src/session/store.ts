@@ -142,27 +142,6 @@ export interface Draft {
   runtimeValues: Record<string, string>;
 }
 
-/**
- * The agent a new conversation can actually send a first turn through.
- *
- * Prefer our own adapter when it is usable, but do not require every external
- * CLI to publish a model catalog before its first session. OpenCode and ACP
- * Agents may intentionally use their own default and discover choices only
- * after startup; Genet still needs a provider-backed catalog. A ready Agent
- * with a concrete catalog remains the least surprising default when both kinds
- * are installed, while the catalog-less Agent stays selectable and usable.
- */
-export function defaultAgent(agents: AgentInfo[]): AgentInfo | undefined {
-  const usable = agents.filter(canStartAgent);
-  const catalogued = usable.filter((agent) => agent.catalog.models.length > 0);
-  return (
-    catalogued.find((agent) => agent.builtin) ??
-    catalogued[0] ??
-    usable.find((agent) => agent.builtin) ??
-    usable[0]
-  );
-}
-
 /** The tab an unstarted conversation lives in. There is only ever one. */
 const DRAFT_TAB = "chat:draft";
 
@@ -236,7 +215,6 @@ export interface AgentConfigState {
 interface WorkbenchState {
   client: Client | null;
   connection: ConnectionState;
-  agents: AgentInfo[];
   /** Agent-level user requests waiting for a person, oldest first. In memory only. */
   /** Requests this window set aside (`agentRequestKey`); still pending on the daemon. */
   hiddenAgentRequests: string[];
@@ -690,7 +668,6 @@ let selectedSessionLoad: { client: Client; sessionId: string } | null = null;
 return create<WorkbenchState>((set, get) => ({
   client: null,
   connection: "connecting",
-  agents: [],
   hiddenAgentRequests: [],
   agentConfig: null,
   repairingAgentIds: [],
@@ -747,7 +724,7 @@ return create<WorkbenchState>((set, get) => ({
     // subscribed to anything, and saying otherwise is how a session opened
     // before a machine switch ends up with no live stream at all.
     set({ client, connection: client.connectionState, notice: null,
-      agents: [], workspaces: [], activeWorkspaceId: null, activeSessionId: null, draft: null,
+      workspaces: [], activeWorkspaceId: null, activeSessionId: null, draft: null,
       tabs: [], activeTabId: null, timeline: emptyTimeline(), sessionTimelines: {},
       rightPanel: null, previewFloat: null, forwardDraft: null,
       preferenceEdit: null, claim: null,
@@ -813,7 +790,6 @@ return create<WorkbenchState>((set, get) => ({
     } }).subscribe(agents => {
       if (get().client !== client) return;
       inventoryLoaded = true;
-      set({ agents });
       if (landWhenAgentsReady && agents.some(canStartAgent)) landWhenAgentsReady();
     }));
     let previousRequests = new Set<string>();
@@ -847,7 +823,7 @@ return create<WorkbenchState>((set, get) => ({
         landWhenAgentsReady = undefined;
         if (mayLand()) void land(get).catch(unattended(client, get, set));
       };
-      if (landWhenAgentsReady && get().agents.some(canStartAgent)) landWhenAgentsReady();
+      if (landWhenAgentsReady && readAgents(get().client).some(canStartAgent)) landWhenAgentsReady();
     } catch (error) {
       // A connection can disappear halfway through being asked things: the tab
       // is closing, or the daemon restarted and the shell has already pointed
@@ -994,9 +970,10 @@ return create<WorkbenchState>((set, get) => ({
     );
     const explicitTarget = options?.target;
     const preferences = normalizedPreferences;
-    const resolvedRoute = resolveTagRoute(preferences, tags, state.agents);
+    const agents = readAgents(state.client);
+    const resolvedRoute = resolveTagRoute(preferences, tags, agents);
     const chosenAgentId = explicitTarget?.agentId ?? agentId ?? cachedDraft?.agentId ?? resolvedRoute?.agent.id ?? null;
-    const chosenAgent = state.agents.find((candidate) => candidate.id === chosenAgentId);
+    const chosenAgent = agents.find((candidate) => candidate.id === chosenAgentId);
     const resolvedRuntime =
       chosenAgent && chosenAgent.id === resolvedRoute?.agent.id
         ? resolvedRoute
@@ -1155,7 +1132,7 @@ return create<WorkbenchState>((set, get) => ({
           applyTitle(sessionId, event.event.title, set);
         }
         applySessionStatus(sessionId, event.event, set);
-        if (endsATurn(event.event.type) && get().agents.some((agent) => !canStartAgent(agent))) {
+        if (endsATurn(event.event.type) && readAgents(get().client).some((agent) => !canStartAgent(agent))) {
           void get().refreshAgents();
         }
         set((state) => {
@@ -1799,7 +1776,8 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   async setAgentPreferences(preferences) {
-    const {client, agents, preferenceEdit: beforeEdit} = get();
+    const { client, preferenceEdit: beforeEdit } = get();
+    const agents = readAgents(client);
     const before = agentPreferencesOf(get());
     // Routing and the editor only expose currently usable catalog entries.
     // Saving that view must not erase models hidden by a failed probe/login
@@ -2024,7 +2002,8 @@ return create<WorkbenchState>((set, get) => ({
 
   async repairAgent(agentId) {
     const state = get();
-    const builtin = state.agents.find((agent) => agent.builtin);
+    const agents = readAgents(state.client);
+    const builtin = agents.find((agent) => agent.builtin);
     if (!builtin || !canStartAgent(builtin)) {
       set({ notice: "请先给内置 Agent 配置模型" });
       return false;
@@ -2040,7 +2019,7 @@ return create<WorkbenchState>((set, get) => ({
     const logs = await asked(set, () => client.readScope<string[]>("agent-logs", { agentId }));
     const listed = await asked(set, () => client.readScope<AgentInfo[]>("agents"));
     const dir =
-      (listed ?? state.agents).find((agent) => agent.id === agentId)
+      (listed ?? agents).find((agent) => agent.id === agentId)
         ?.dir ?? null;
     if (!dir) {
       set({ notice: "找不到这个 Agent 的目录，无法开始修复会话。" });
@@ -2132,7 +2111,18 @@ export function agentPreferencesOf(state: WorkbenchState) {
 }
 
 function preferencesFor(state: WorkbenchState) {
-  return normalizeAgentPreferences(agentPreferencesOf(state), state.agents);
+  return normalizeAgentPreferences(agentPreferencesOf(state), readAgents(state.client));
+}
+
+const noAgents: AgentInfo[] = [];
+
+export function readAgents(client: Client | null): AgentInfo[] {
+  return client?.watchScope("agents").snapshot() ?? noAgents;
+}
+
+export function useAgents() {
+  const client = useWorkbench(state => state.connection === "closed" ? null : state.client);
+  return useScope(client, "agents") ?? noAgents;
 }
 
 export function useAgentPreferences() {
@@ -2177,7 +2167,7 @@ function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchS
     get().pauseSessionBody();
     set({sessions:[],workspaces:[],activitySessions:[],activityComplete:false,sessionsLoaded:false,
       activeSessionId:null,activeWorkspaceId:null,timeline:emptyTimeline(),sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
-      draft:null,forwardDraft:null,preferenceEdit:null,agents:[],
+      draft:null,forwardDraft:null,preferenceEdit:null,
       hiddenAgentRequests: client.watchScope("agent-requests").snapshot()?.map(request => agentRequestKey(request.agentId, request.id)) ?? []});
     return;
   }
@@ -2252,7 +2242,7 @@ async function land(get: () => WorkbenchState): Promise<void> {
   // past FirstRun's actionable key prompt into an unusable composer. A usable
   // Agent with no matching tag is different: that draft is where the person
   // can open the global Agent configuration and repair the route.
-  if (!state.agents.some(canStartAgent)) return;
+  if (!readAgents(state.client).some(canStartAgent)) return;
 
   // An empty conversation, not a stored one. Landing somewhere used to write a
   // session on every first visit to a project, whether or not anything was ever

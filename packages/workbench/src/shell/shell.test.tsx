@@ -1,3 +1,4 @@
+import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -63,7 +64,7 @@ beforeEach(() => {
   localStorage.clear();
   document.documentElement.className = "dark";
   useTheme.setState({ preference: "system", resolved: "dark" });
-  useWorkbench.setState({
+  setAgentFixtureState({
     connection: "ready",
     workspaces: [workspace("w1", "genethub"), workspace("w2", "paseo"), workspace("w3", "demo")],
     activeWorkspaceId: "w1",

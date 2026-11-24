@@ -10,7 +10,7 @@ import { createPortal } from "react-dom";
 
 import { QrCode } from "../devices/QrCode";
 import { useScope } from "../protocol/scopes";
-import { agentRequestKey, useWorkbench } from "../session/store";
+import { agentRequestKey, useAgents, useWorkbench } from "../session/store";
 
 /**
  * The one place an Agent-level user request reaches a person (proposal §7):
@@ -24,9 +24,7 @@ export function AgentRequestDialog() {
   const hidden = useWorkbench(state => state.hiddenAgentRequests);
   const requests = useScope(client, "agent-requests");
   const request = requests?.find(entry => !hidden.includes(agentRequestKey(entry.agentId, entry.id)));
-  const agentLabel = useWorkbench((state) =>
-    request ? state.agents.find((agent) => agent.id === request.agentId)?.label : undefined,
-  );
+  const agentLabel = useAgents().find(agent => agent.id === request?.agentId)?.label;
   const answerAgentRequest = useWorkbench((state) => state.answerAgentRequest);
   const hideAgentRequest = useWorkbench((state) => state.hideAgentRequest);
   if (!request || typeof document === "undefined") return null;

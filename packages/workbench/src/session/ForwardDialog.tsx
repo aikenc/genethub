@@ -19,7 +19,7 @@ import {
   type CapsuleMessage,
   type ForwardSource,
 } from "./forwardCapsule";
-import { useAgentPreferences, useWorkbench } from "./store";
+import { useAgentPreferences, useAgents, useWorkbench } from "./store";
 import type { ForwardController } from "./TimelineView";
 
 const BUDGET_LABELS: Record<number, string> = {
@@ -68,7 +68,7 @@ export function ForwardDialog({
   onNewSession?(): void;
 }) {
   const client = useWorkbench((state) => state.client);
-  const agents = useWorkbench((state) => state.agents);
+  const agents = useAgents();
   const workspaces = useWorkbench((state) => state.workspaces);
   const agentPreferences = useAgentPreferences();
   const sessions = useWorkbench((state) => state.sessions);

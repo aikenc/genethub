@@ -1,6 +1,6 @@
 import { ChevronRight, Settings2 } from "lucide-react";
 
-import { useWorkbench } from "../session/store";
+import { useAgents, useWorkbench } from "../session/store";
 import { agentConfigSummary } from "./agentConfig";
 
 /**
@@ -9,7 +9,7 @@ import { agentConfigSummary } from "./agentConfig";
  */
 export function AgentConfigEntry({ variant }: { variant: "link" | "row" }) {
   const openAgentConfig = useWorkbench((state) => state.openAgentConfig);
-  const agents = useWorkbench((state) => state.agents);
+  const agents = useAgents();
 
   if (variant === "link") {
     return (

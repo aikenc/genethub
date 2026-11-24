@@ -1,3 +1,4 @@
+import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type {
   AgentInfo,
   AgentSelectionPreferences,
@@ -120,7 +121,7 @@ function stubClient() {
 
 beforeEach(() => {
   localStorage.clear();
-  useWorkbench.setState({
+  setAgentFixtureState({
     client: stubClient(),
     agents: [agent("codex", "Codex")],
     workspaces: [workspace("w1", "GeneHub")],
@@ -282,7 +283,7 @@ describe("ForwardDialog", () => {
       }),
       unsubscribe: async () => {},
     } as unknown as Client;
-    useWorkbench.setState({ client: countingClient });
+    setAgentFixtureState({ client: countingClient, agents: [agent("codex", "Codex")] });
 
     const props = {
       source: SOURCE,

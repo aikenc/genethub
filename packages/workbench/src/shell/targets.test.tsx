@@ -231,6 +231,7 @@ describe("switching from the sidebar", () => {
     const client = (remote: boolean) => {
       const summary = remote ? forkedSession : sourceSession;
       const calls = remote ? remoteCalls : sourceCalls;
+      const inventory = [agent(remote ? "claude" : "codex", !remote)];
       return {
         connectionState: "ready",
         identity: { machineId: remote ? "m_far" : "m_here" },
@@ -242,9 +243,9 @@ describe("switching from the sidebar", () => {
         onNotice: () => () => {},
         observeView: () => () => {},
         watchScope: (scope: string) => ({
-          snapshot: () => undefined,
+          snapshot: () => scope === "agents" ? inventory : undefined,
           subscribe: (listener: (agents: AgentInfo[]) => void) => {
-            if (scope === "agents") listener([agent(remote ? "claude" : "codex", !remote)]);
+            if (scope === "agents") listener(inventory);
             return () => {};
           },
         }),
@@ -419,6 +420,7 @@ describe("switching from the sidebar", () => {
       },
     ];
     const calls: Array<{ type: string; payload?: unknown }> = [];
+    const inventory = [cursor];
     const client = {
       connectionState: "ready",
       identity: { machineId: "m_here" },
@@ -430,9 +432,9 @@ describe("switching from the sidebar", () => {
       onNotice: () => () => {},
       observeView: () => () => {},
       watchScope: (scope: string) => ({
-        snapshot: () => undefined,
+        snapshot: () => scope === "agents" ? inventory : undefined,
         subscribe: (listener: (agents: AgentInfo[]) => void) => {
-          if (scope === "agents") listener([cursor]);
+          if (scope === "agents") listener(inventory);
           return () => {};
         },
       }),

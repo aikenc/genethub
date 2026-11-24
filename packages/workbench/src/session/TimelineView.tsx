@@ -65,7 +65,7 @@ import {
 } from "./roundGallery";
 import { buildSelectionCopy } from "./selectionCopy";
 import { localValue, saveLocalValue, markContentRead, type ReadingPosition } from "./localConversation";
-import { useAgentPreferences, useWorkbench } from "./store";
+import { useAgentPreferences, useAgents, useWorkbench } from "./store";
 import { resolveArtifactRef } from "../preview/resolveArtifactRef";
 import type { PendingMessage, TimelineState } from "./timeline";
 import { kindEmoji, kindLabel, ToolCallView } from "./ToolCall";
@@ -300,7 +300,7 @@ export function TimelineView({
   const roundLayers = useWorkbench((workbench) => workbench.timeline.roundLayers);
   const activeSessionId = useWorkbench((workbench) => workbench.activeSessionId);
   const sessions = useWorkbench((workbench) => workbench.sessions);
-  const agents = useWorkbench((workbench) => workbench.agents);
+  const agents = useAgents();
   const workspaces = useWorkbench((workbench) => workbench.workspaces);
   const agentPreferences = useAgentPreferences();
   const activeSession = sessions.find((entry) => entry.id === activeSessionId);
@@ -319,10 +319,7 @@ export function TimelineView({
       ])
     : [];
   const canFork = Boolean(activeSession && agents.some(canStartAgent));
-  const agentLabel = useWorkbench((workbench) => {
-    const session = workbench.sessions.find((entry) => entry.id === activeSessionId);
-    return workbench.agents.find((entry) => entry.id === session?.agentId)?.label ?? null;
-  });
+  const agentLabel = agents.find(agent => agent.id === activeSession?.agentId)?.label ?? null;
   const turns = turnBlocks(state.items);
   const contextualTurns = contextualizeTurns(turns, rounds, state.items);
   // Compactions any loaded round layer carries as marker batches render

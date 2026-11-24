@@ -1,3 +1,4 @@
+import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type { NativeAction } from "@genehub/proto";
 import type { AgentInfo, ProviderInfo } from "@genehub/proto";
 import { render, screen, waitFor, within } from "@testing-library/react";
@@ -96,14 +97,14 @@ function provider(over: Partial<ProviderInfo> & { id: string }): ProviderInfo {
 
 function open(agents: AgentInfo[], target?: string | null, providers: ProviderInfo[] = []) {
   const { client, calls } = stub(providers);
-  useWorkbench.setState({ client, agents, preferenceEdit: null, agentConfig: null });
+  setAgentFixtureState({ client, agents, preferenceEdit: null, agentConfig: null });
   useWorkbench.getState().openAgentConfig(target);
   render(<AgentConfigDialog />);
   return calls;
 }
 
 beforeEach(() => {
-  useWorkbench.setState({ client: null, agents: [], preferenceEdit: null, agentConfig: null });
+  useWorkbench.setState({ client: null, preferenceEdit: null, agentConfig: null });
 });
 
 describe("the 模型与 Agent dialog", () => {
@@ -362,7 +363,7 @@ describe("model providers", () => {
 describe("the two doors into 模型与 Agent", () => {
   it("system settings has one row that opens the same dialog", async () => {
     const { client } = stub();
-    useWorkbench.setState({ client, agents: [READY, NEEDS_LOGIN], preferenceEdit: null, agentConfig: null });
+    setAgentFixtureState({ client, agents: [READY, NEEDS_LOGIN], preferenceEdit: null, agentConfig: null });
     render(
       <>
         <SettingsPanel host={browserHost()} />
@@ -381,7 +382,7 @@ describe("the two doors into 模型与 Agent", () => {
   });
 
   it("the link variant opens it too", async () => {
-    useWorkbench.setState({ agents: [READY], agentConfig: null });
+    setAgentFixtureState({ agents: [READY], agentConfig: null });
     render(
       <>
         <AgentConfigEntry variant="link" />

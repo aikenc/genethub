@@ -1,3 +1,4 @@
+import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type { AgentInfo, AgentSelectionPreferences } from "@genehub/proto";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -5,7 +6,6 @@ import { describe, expect, it, vi } from "vitest";
 
 import { AgentConfigDialog } from "../agents/AgentConfigDialog";
 import { ComposerControls } from "./ComposerControls";
-import { useWorkbench } from "./store";
 
 const AGENTS: AgentInfo[] = [
   {
@@ -123,7 +123,7 @@ function seedStore(
     onRefreshAgents(): void;
   },
 ) {
-  useWorkbench.setState({
+  setAgentFixtureState({
     agents,
     preferenceEdit: preferences,
     agentConfig: null,
@@ -350,7 +350,7 @@ describe("the exact model composer control", () => {
     };
     // The daemon answers a refresh with equal data in new objects.
     act(() => {
-      useWorkbench.setState({
+      setAgentFixtureState({
         agents: refreshedAgents,
         preferenceEdit: refreshedPreferences,
       });

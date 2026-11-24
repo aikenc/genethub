@@ -1,3 +1,5 @@
+import { normalizeAgentPreferences, resolveTagRoute } from "./capability-preferences";
+import { fixtureAgentInventory, setAgentFixtureState } from "../fixtures/agent-inventory";
 import { fixtureSessionPage } from "../protocol/fake-socket";
 import type { AgentInfo, AgentSelectionPreferences, SequencedEvent, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,7 +8,7 @@ import { Client } from "../protocol/client";
 import { ConnectionOutcomeUnknownError } from "../protocol/client";
 import { setLandingIntent } from "../location/landing";
 import { resolveComposerPhase } from "./Composer";
-import { agentPreferencesOf, defaultAgent, useWorkbench } from "./store";
+import { agentPreferencesOf, readAgents, useWorkbench } from "./store";
 import { emptyTimeline } from "./timeline";
 
 
@@ -54,6 +56,7 @@ function stubClient() {
     },
     unsubscribe: async () => {},
   } as unknown as Client;
+  fixtureAgentInventory(client);
   return { client, fire: (event: SequencedEvent) => onEvent?.(event) };
 }
 
@@ -64,7 +67,7 @@ beforeEach(() => {
   localStorage.clear();
   useWorkbench.setState({
     client: null,
-    agents: [],
+
     workspaces: [],
     sessions: [SESSION],
     activeSessionId: null,
@@ -285,6 +288,7 @@ describe("re-probing agents after they may have been installed", () => {
         return null;
       },
     } as unknown as Client;
+    fixtureAgentInventory(probing);
     await useWorkbench.getState().attach(probing);
     useWorkbench.setState({ sessions: [SESSION] });
     return { client: probing, fire, calls };
@@ -307,6 +311,7 @@ describe("re-probing agents after they may have been installed", () => {
       }),
     } as unknown as Client;
 
+    fixtureAgentInventory(client);
     await useWorkbench.getState().attach(client);
     expect(useWorkbench.getState().draft).toBeNull();
     publish?.([cursorReady]);
@@ -316,15 +321,15 @@ describe("re-probing agents after they may have been installed", () => {
 
   it("replaces the cached catalog when refreshAgents is asked", async () => {
     const { client, calls } = await probingClient();
-    useWorkbench.setState({ client, agents: [cursorMissing] });
+    setAgentFixtureState({ client, agents: [cursorMissing] });
     await useWorkbench.getState().refreshAgents();
     expect(calls).toEqual(["agent.refresh"]);
-    expect(useWorkbench.getState().agents[0]?.probe.state).toBe("ready");
+    expect(readAgents(useWorkbench.getState().client)[0]?.probe.state).toBe("ready");
   });
 
   it("re-probes after a turn when some Agent is still unusable", async () => {
     const { client, fire, calls } = await probingClient();
-    useWorkbench.setState({ client, agents: [cursorMissing] });
+    setAgentFixtureState({ client, agents: [cursorMissing] });
     await useWorkbench.getState().selectSession("s1");
     fire({
       seq: 1,
@@ -346,14 +351,14 @@ describe("re-probing agents after they may have been installed", () => {
       },
     });
     await vi.waitFor(() => {
-      expect(useWorkbench.getState().agents[0]?.probe.state).toBe("ready");
+      expect(readAgents(useWorkbench.getState().client)[0]?.probe.state).toBe("ready");
     });
     expect(calls).toContain("agent.refresh");
   });
 
   it("does not re-probe after a turn when every Agent is already startable", async () => {
     const { client, fire, calls } = await probingClient();
-    useWorkbench.setState({ client, agents: [cursorReady] });
+    setAgentFixtureState({ client, agents: [cursorReady] });
     await useWorkbench.getState().selectSession("s1");
     fire({
       seq: 1,
@@ -1200,7 +1205,7 @@ describe("opening a new conversation", () => {
         },
       },
     ] as AgentInfo[];
-    useWorkbench.setState({
+    setAgentFixtureState({
       client: recording,
       agents,
       sessions: [],
@@ -1249,7 +1254,8 @@ describe("opening a new conversation", () => {
         defaultEffort: undefined,
       },
     } as AgentInfo;
-    expect(defaultAgent([external])?.id).toBe("opencode");
+    const route = (agents: AgentInfo[]) => resolveTagRoute(normalizeAgentPreferences(undefined, agents), [], agents);
+    expect(route([external])).toMatchObject({ agent: { id: "opencode" }, modelId: null });
 
     const catalogued = {
       ...external,
@@ -1260,14 +1266,14 @@ describe("opening a new conversation", () => {
         models: [{ id: "gpt-5.6-sol", label: "GPT-5.6-Sol", reasoning: true, efforts: [], supportsFast: false }],
       },
     } as AgentInfo;
-    expect(defaultAgent([external, catalogued])?.id).toBe("codex");
+    expect(route([catalogued])).toMatchObject({ agent: { id: "codex" }, modelId: "gpt-5.6-sol" });
 
     const unconfiguredGenet = {
       ...external,
       id: "genet",
       builtin: true,
     } as AgentInfo;
-    expect(defaultAgent([unconfiguredGenet])).toBeUndefined();
+    expect(route([unconfiguredGenet])).toBeNull();
   });
 
   it("remembers selected filters while creating the exact chosen model", async () => {
@@ -1325,7 +1331,7 @@ describe("opening a new conversation", () => {
       },
       catalog: { models: [], modes: [], commands: [] },
     } as AgentInfo;
-    useWorkbench.setState({
+    setAgentFixtureState({
       client,
       agents: [claude],
       sessions: [{ ...SESSION, agentId: "claude" }],
@@ -1511,7 +1517,7 @@ describe("machine-global model selection", () => {
   };
 
   beforeEach(() => {
-    useWorkbench.setState({
+    setAgentFixtureState({
       agents: [claude, codex],
       sessions: [],
       workspaces: [],
@@ -1549,7 +1555,7 @@ describe("machine-global model selection", () => {
     Object.assign(client, {
       watchScope: () => ({ snapshot: () => before, subscribe: () => () => {} }),
     });
-    useWorkbench.setState({ client, preferenceEdit: null });
+    setAgentFixtureState({ agents: [claude, codex], client, preferenceEdit: null });
 
     expect(await useWorkbench.getState().setAgentPreferences(preferences)).toBe(true);
 
@@ -1575,7 +1581,7 @@ describe("machine-global model selection", () => {
       const hiddenAgent = hiddenBy === "unavailable"
         ? { ...claude, probe: { state: "unavailable" } }
         : { ...claude, catalog: { ...claude.catalog, models: [] } };
-      useWorkbench.setState({
+      setAgentFixtureState({
         client,
         agents: hiddenBy === "absent" ? [codex] : [hiddenAgent as AgentInfo, codex],
       });
@@ -1592,7 +1598,7 @@ describe("machine-global model selection", () => {
 
   it("removes visible catalog models without resurrecting them as hidden settings", async () => {
     const calls: AgentSelectionPreferences[] = [];
-    useWorkbench.setState({ client: {
+    setAgentFixtureState({ agents: [claude, codex], client: {
       act: async (_name: string, preferences: AgentSelectionPreferences) => {
         calls.push(preferences);
         return null;
@@ -1606,7 +1612,7 @@ describe("machine-global model selection", () => {
 
   it("restores hidden profiles and visible edits together when a save is refused", async () => {
     const before = agentPreferencesOf(useWorkbench.getState());
-    useWorkbench.setState({
+    setAgentFixtureState({
       agents: [codex],
       client: { act: async () => { throw new Error("save refused"); } } as unknown as Client,
     });
@@ -1627,7 +1633,7 @@ describe("machine-global model selection", () => {
         return undefined;
       },
     } as unknown as Client;
-    useWorkbench.setState({ client });
+    setAgentFixtureState({ agents: [claude, codex], client });
     useWorkbench.getState().newSession("w1");
 
     await useWorkbench.getState().setTags(["Flash"]);
@@ -1663,7 +1669,7 @@ describe("machine-global model selection", () => {
       }),
       unsubscribe: async () => {},
     } as unknown as Client;
-    useWorkbench.setState({ client });
+    setAgentFixtureState({ agents: [claude, codex], client });
     useWorkbench.getState().newSession("w1");
 
     const reordered: AgentSelectionPreferences = {
@@ -1727,7 +1733,8 @@ describe("machine-global model selection", () => {
       }),
       unsubscribe: async () => {},
     } as unknown as Client;
-    useWorkbench.setState({
+    setAgentFixtureState({
+      agents: [claude, codex],
       client,
       preferenceEdit: preferences,
     });
@@ -1765,7 +1772,8 @@ describe("machine-global model selection", () => {
         return undefined;
       },
     } as unknown as Client;
-    useWorkbench.setState({
+    setAgentFixtureState({
+      agents: [claude, codex],
       client,
       sessions: [{ ...SESSION, agentId: "claude" }],
       activeSessionId: "s1",
@@ -1796,7 +1804,8 @@ describe("machine-global model selection", () => {
         return null;
       },
     } as unknown as Client;
-    useWorkbench.setState({
+    setAgentFixtureState({
+      agents: [claude, codex],
       client,
       sessions: [{ ...SESSION, agentId: "claude", modelId: "opus" }],
       activeSessionId: "s1",
@@ -1842,7 +1851,8 @@ describe("machine-global model selection", () => {
         return null;
       },
     } as unknown as Client;
-    useWorkbench.setState({
+    setAgentFixtureState({
+      agents: [claude, codex],
       client,
       sessions: [
         {
@@ -1910,7 +1920,8 @@ describe("machine-global model selection", () => {
         return { type: "ok" };
       },
     } as unknown as Client;
-    useWorkbench.setState({
+    setAgentFixtureState({
+      agents: [claude, codex],
       client,
       sessions: [{ ...SESSION, agentId: "claude" }],
       activeSessionId: "s1",
@@ -2682,7 +2693,7 @@ describe("landing from a bookmark", () => {
 
   it("opens the workspace homepage when the sidebar picks a project", async () => {
     const newer = { ...SESSION, id: "s_new", updatedAtMs: 9 };
-    useWorkbench.setState({
+    setAgentFixtureState({
       client: catalogClient([SESSION, newer]),
       agents: [],
       workspaces: [docsWorkspace()],

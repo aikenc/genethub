@@ -1,3 +1,4 @@
+import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type {
   AgentInfo,
   AgentSelectionPreferences,
@@ -101,7 +102,7 @@ afterEach(() => {
     timeline: emptyTimeline(),
     sessions: [],
     activeSessionId: null,
-    agents: [],
+
     workspaces: [],
     draft: null,
     retryPending,
@@ -119,7 +120,7 @@ function showRounds(state: TimelineState, layer: Partial<TimelineState>): Timeli
 }
 
 function showDefaultRuntime() {
-  useWorkbench.setState({
+  setAgentFixtureState({
     sessions: [
       {
         id: "s1",
@@ -444,7 +445,7 @@ describe("what the user sees in a session", () => {
    * next question, which only a slow agent start ever raises.
    */
   it("shows an unconfirmed message straight away and names a slow agent start", async () => {
-    useWorkbench.setState({
+    setAgentFixtureState({
       sessions: [
         {
           id: "s1",
@@ -3200,7 +3201,7 @@ describe("the controls offered to the user", () => {
 
 describe("a whole turn as the timeline sees it", () => {
   it("shows the resolved Agent and model before revealing metrics on demand", async () => {
-    useWorkbench.setState({
+    setAgentFixtureState({
       sessions: [
         {
           id: "s1",
@@ -3324,7 +3325,7 @@ describe("a whole turn as the timeline sees it", () => {
   });
 
   it("keeps the starting model in the live TurnFooter when model changes mid-turn", async () => {
-    useWorkbench.setState({
+    setAgentFixtureState({
       sessions: [
         {
           id: "s1",
@@ -3387,7 +3388,7 @@ describe("a whole turn as the timeline sees it", () => {
   });
 
   it("opens tag selection for a completed turn without a native checkpoint", async () => {
-    useWorkbench.setState({
+    setAgentFixtureState({
       sessions: [
         {
           id: "s1",
@@ -3485,7 +3486,7 @@ describe("a whole turn as the timeline sees it", () => {
   });
 
   it("lets a running turn open a reconstruct-only Fork dialog", async () => {
-    useWorkbench.setState({
+    setAgentFixtureState({
       sessions: [
         {
           id: "s1",
@@ -3552,7 +3553,7 @@ describe("a whole turn as the timeline sees it", () => {
   });
 
   it("keeps touch hold native and enters multi-select from a turn's 选择 button", async () => {
-    useWorkbench.setState({
+    setAgentFixtureState({
       sessions: [
         {
           id: "s1",
@@ -3661,7 +3662,7 @@ describe("a whole turn as the timeline sees it", () => {
   });
 
   it("keeps 选择 on fully loaded turns when another message is only an excerpt", async () => {
-    useWorkbench.setState({
+    setAgentFixtureState({
       sessions: [
         {
           id: "s1",
@@ -3781,7 +3782,7 @@ describe("an unstarted conversation", () => {
   });
 
   function draft() {
-    useWorkbench.setState({
+    setAgentFixtureState({
       workspaces: [
         workspace("w1", "genethub", "/srv/genethub"),
         workspace("w2", "console", "/srv/console"),

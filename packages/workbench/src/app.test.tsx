@@ -44,7 +44,7 @@ beforeEach(() => {
   vi.stubGlobal("WebSocket", CountingSocket);
   useWorkbench.setState({
     client: null,
-    agents: [],
+
     workspaces: [],
     sessions: [],
     tabs: [],

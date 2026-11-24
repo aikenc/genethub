@@ -61,7 +61,7 @@ beforeEach(() => {
   localStorage.clear();
   vi.clearAllMocks();
   useWorkbench.setState({
-    client: null, connection: "ready", sessions: [], workspaces: [], agents: [],
+    client: null, connection: "ready", sessions: [], workspaces: [],
     activeSessionId: null, sessionsCheckedAtMs: 0, sessionObservations: {},
   });
   vi.useFakeTimers({shouldAdvanceTime: true});

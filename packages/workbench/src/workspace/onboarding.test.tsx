@@ -1,3 +1,4 @@
+import { fixtureAgentInventory } from "../fixtures/agent-inventory";
 import { fixtureSessionPage } from "../protocol/fake-socket";
 import type { AgentInfo, NativeAction, WorkspaceInfo } from "@genehub/proto";
 import { act, render, screen, waitFor } from "@testing-library/react";
@@ -7,7 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import type { Host } from "../host";
 import { Client } from "../protocol/client";
-import { useWorkbench } from "../session/store";
+import { readAgents, useWorkbench } from "../session/store";
 
 
 vi.mock("../protocol/summary-directory", async (original) => {
@@ -96,6 +97,7 @@ function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: nev
       return () => {};
     },
   } as unknown as Client;
+  fixtureAgentInventory(client);
   return { client, calls };
 }
 
@@ -165,7 +167,7 @@ function workspace(
 /** Renders the app against a stubbed daemon, with no socket anywhere. */
 async function start(client: Client, host: Host) {
   render(<App host={host} connect={() => client} />);
-  await waitFor(() => expect(useWorkbench.getState().agents.length).toBeGreaterThan(0));
+  await waitFor(() => expect(readAgents(useWorkbench.getState().client).length).toBeGreaterThan(0));
 }
 
 beforeEach(() => {
@@ -182,7 +184,7 @@ beforeEach(() => {
     tabs: [],
     activeTabId: null,
     rightPanel: null,
-    agents: [],
+
     preferenceEdit: null,
     notice: null,
   });

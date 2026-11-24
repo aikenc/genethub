@@ -1,3 +1,4 @@
+import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type { FileNode, GitStatus, NativeAction, UpdateComponent, UpdateStatus } from "@genehub/proto";
 import type { ProviderInfo } from "@genehub/proto";
 import { render, screen, waitFor, within } from "@testing-library/react";
@@ -153,7 +154,7 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
 }
 
 function install(client: Client) {
-  useWorkbench.setState({
+  setAgentFixtureState({
     client,
     workspaces: [{
       id: "w1",
@@ -1154,7 +1155,7 @@ describe("the Agent windows of the 模型与 Agent dialog", () => {
   it("lists what cannot be used yet below the models, and keeps repair inside the Agent's own window", async () => {
     const { client } = stubDaemon({});
     install(client);
-    useWorkbench.setState({
+    setAgentFixtureState({
       agents: [
         agent("cursor", {
           source: "builtin",

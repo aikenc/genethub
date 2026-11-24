@@ -48,7 +48,7 @@ import type {
 } from "../session/TimelineView";
 import type { ForkMachineOption } from "../session/ForkDialog";
 import type { MachineCatalog } from "../session/MachineCatalogPicker";
-import { agentPreferencesOf, useAgentPreferences, useWorkbench, workbenchForClient } from "../session/store";
+import { agentPreferencesOf, readAgents, useAgentPreferences, useAgents, useWorkbench, workbenchForClient } from "../session/store";
 import {
   mediaTagsForTimeline,
   normalizeTags,
@@ -257,6 +257,7 @@ export function App({
 
   useEffect(() => host.onTargetRequested?.(pickTarget), [host, pickTarget]);
   const workbench = useWorkbench();
+  const agents = useAgents();
   const visiblePage = usePageVisible();
   const sessionId = workbench.activeSessionId;
   const chatSource = sessionId && visiblePage && section === "sessions" && workbench.activeTabId === `chat:${sessionId}`
@@ -340,10 +341,10 @@ export function App({
   // the choices held on the draft until there is a session to hold them.
   const draft = workbench.draft;
   const agentId = session?.agentId ?? draft?.agentId ?? null;
-  const currentAgent = workbench.agents.find((agent) => agent.id === agentId);
+  const currentAgent = agents.find((agent) => agent.id === agentId);
   const agentPreferences = normalizeAgentPreferences(
     useAgentPreferences(),
-    workbench.agents,
+    agents,
   );
   const selectedTags = normalizeTags(
     session?.routingTags?.length
@@ -723,7 +724,7 @@ export function App({
         if (machine.id === sourceMachine.id) {
           const state = useWorkbench.getState();
           return {
-            agents: state.agents,
+            agents: readAgents(state.client),
             workspaces: state.workspaces,
             agentPreferences: agentPreferencesOf(state),
           };
@@ -1155,7 +1156,7 @@ export function App({
                             ? "这是只读导入历史：原项目没有提供可恢复会话。"
                             : undefined
                         }
-                        agents={workbench.agents}
+                        agents={agents}
                         preferences={agentPreferences}
                         tags={selectedTags}
                         mediaTags={automaticMediaTags}
@@ -1349,12 +1350,12 @@ function FirstRun({
   const {
     workspaces,
     activeWorkspaceId,
-    agents,
     newSession,
     connection,
     client,
     notice,
   } = useWorkbench();
+  const agents = useAgents();
   const workspace =
     workspaces.find((entry) => entry.id === activeWorkspaceId) ?? workspaces[0];
   const preferences = normalizeAgentPreferences(useAgentPreferences(), agents);

@@ -7,7 +7,7 @@ import { canStartAgent } from "../presentation/catalog/resolve";
 import { AgentMark } from "../presentation/AgentMark";
 import { normalizeAgentPreferences } from "../session/capability-preferences";
 import { RuntimeSettings } from "../session/RuntimeSettings";
-import { PROVIDERS_TARGET, useAgentPreferences, useWorkbench } from "../session/store";
+import { PROVIDERS_TARGET, useAgentPreferences, useAgents, useWorkbench } from "../session/store";
 import { AgentCard } from "./AgentCard";
 import { agentStatus, sortAgentsForConfig, type AgentStatusKind } from "./agentConfig";
 import { ProviderManager } from "./ProviderManager";
@@ -105,7 +105,7 @@ function trapTab(panel: RefObject<HTMLElement>, event: ReactKeyboardEvent) {
 function ModelList({ covered }: { covered: boolean }) {
   const panel = useRef<HTMLElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
-  const agents = useWorkbench((state) => state.agents);
+  const agents = useAgents();
   const agentPreferences = useAgentPreferences();
   const refreshAgents = useWorkbench((state) => state.refreshAgents);
   const openAgentConfig = useWorkbench((state) => state.openAgentConfig);
@@ -242,7 +242,7 @@ function WaitingAgent({ agent, onConfigure }: { agent: AgentInfo; onConfigure():
 function ConfigWindow({ target }: { target: string }) {
   const panel = useRef<HTMLElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
-  const agents = useWorkbench((state) => state.agents);
+  const agents = useAgents();
   const closeTarget = useWorkbench((state) => state.closeAgentConfigTarget);
   useWindowFocus(panel, closeButton, closeTarget, true);
 
