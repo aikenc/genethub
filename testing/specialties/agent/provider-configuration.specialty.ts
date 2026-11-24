@@ -1,3 +1,4 @@
+import { act } from "../../framework/public.ts";
 import type { ProviderInfo } from "@genehub/proto";
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -99,7 +100,7 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.authoriz
     const bad = runGenet(s.daemon.genet, ["provider", "configure", "new", "--api-key", "masked"], s.daemon.env);
     t.assertions.assert(bad.code === 2, "credential argument accepted by CLI");
     const existingKey = "existing-" + randomBytes(16).toString("hex");
-    await reader.client.call({ type: "settings.setProvider", payload: { providerId: "fixture-provider", apiKey: existingKey, baseUrl: s.mock.origin, label: "Manual change", dialect: "openai", models: ["mock-llm"] } });
+    await act(reader.client, "settings.provider", { operation: "set", providerId: "fixture-provider", apiKey: existingKey, baseUrl: s.mock.origin, label: "Manual change", dialect: "openai", models: ["mock-llm"] });
     await t.assertions.expectProtocolCode(() => operation(s, { type: "submit", actionId: s.actionId, approved: true, apiKey: "replacement" }), "badRequest");
     t.assertions.assert((await operation(s, { type: "get", actionId: s.actionId })).state === "stale", "changed settings did not fence the plan");
     await operation(s, { type: "submit", actionId: s.actionId, approved: false });
@@ -119,7 +120,7 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.endpoint
   let stopSettings = () => {};
   try {
     const oldKey = "old-" + randomBytes(16).toString("hex");
-    await s.client.call({ type: "settings.setProvider", payload: { providerId: "fixture-provider", apiKey: oldKey, baseUrl: old.origin, label: "Old", dialect: "openai", models: ["mock-llm"] } });
+    await act(s.client, "settings.provider", { operation: "set", providerId: "fixture-provider", apiKey: oldKey, baseUrl: old.origin, label: "Old", dialect: "openai", models: ["mock-llm"] });
     reader = await t.flows.main.pairDevice(s.client, s.daemon, "provider-settings-observer");
     const settings: Settings[] = [];
     stopSettings = reader.client.observeObject<Settings>("settings", value => settings.push(value));
@@ -202,9 +203,9 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.stop",
     await t.assertions.expectProtocolCode(() => operation(s, { type: "submit", actionId: humanCancel, approved: true, apiKey: "late-canceled-input" }), "badRequest");
     const providers = await s.client.readObject<ProviderInfo[]>("providers");
     t.assertions.assert(Array.isArray(providers) && !providers.some(p => p.id === "fixture-provider"), "stopped plan created a provider");
-    await s.client.call({ type: "settings.setProvider", payload: { providerId: "legacy", apiKey: "old-legacy", baseUrl: s.mock.origin, label: "Legacy", dialect: "openai", models: ["mock-llm"] } });
+    await act(s.client, "settings.provider", { operation: "set", providerId: "legacy", apiKey: "old-legacy", baseUrl: s.mock.origin, label: "Legacy", dialect: "openai", models: ["mock-llm"] });
     const nextUrl = s.mock.origin + "/another-endpoint";
-    const changed = await s.client.call({ type: "settings.setProvider", payload: { providerId: "legacy", apiKey: null, baseUrl: nextUrl, label: null, dialect: null, models: null } });
+    const changed = await act(s.client, "settings.provider", { operation: "set", providerId: "legacy", apiKey: null, baseUrl: nextUrl, label: null, dialect: null, models: null });
     t.assertions.assert(changed?.type === "ack" && (await s.client.readObject<Settings>("settings")).providers.find(p => p.id === "legacy")?.hasApiKey === false && s.mock.calls.length === 0, "legacy endpoint update retained or sent the old key");
   } finally { await s.dispose(); }
 });

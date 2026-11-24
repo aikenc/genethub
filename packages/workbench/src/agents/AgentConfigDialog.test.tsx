@@ -279,7 +279,7 @@ describe("model providers", () => {
     await userEvent.type(within(form).getByLabelText("provider API Key"), "sk-ant-1");
     await userEvent.click(within(form).getByTestId("add-provider"));
     await waitFor(() =>
-      expect(calls.find((call) => call.type === "settings.setProvider")?.payload).toMatchObject({
+      expect(calls.find((call) => call.type === "settings.provider")?.payload).toMatchObject({
         providerId: "anthropic",
         baseUrl: "https://api.anthropic.com",
         dialect: "anthropic",
@@ -319,7 +319,7 @@ describe("model providers", () => {
 
     await userEvent.selectOptions(select, "adaptive");
     await waitFor(() => {
-      const sent = calls.find((call) => call.type === "settings.setProvider");
+      const sent = calls.find((call) => call.type === "settings.provider");
       expect(sent?.payload).toMatchObject({
         providerId: "gateway",
         modelCapabilities: { [model]: { thinking: "adaptive", reasoning: true, contextWindow: 200000 } },
@@ -334,12 +334,12 @@ describe("model providers", () => {
     ]);
     await userEvent.click(await screen.findByRole("button", { name: "移除 DeepSeek" }));
     await userEvent.click(screen.getByRole("button", { name: "取消移除 DeepSeek" }));
-    expect(calls.some((call) => call.type === "settings.setProvider" || call.type === "settings.forgetProvider")).toBe(false);
+    expect(calls.some((call) => call.type === "settings.provider")).toBe(false);
 
     await userEvent.click(screen.getByRole("button", { name: "移除 DeepSeek" }));
     await userEvent.click(screen.getByRole("button", { name: "确认移除 DeepSeek" }));
     await waitFor(() =>
-      expect(calls.find((call) => call.type === "settings.setProvider")?.payload).toMatchObject({
+      expect(calls.find((call) => call.type === "settings.provider")?.payload).toMatchObject({
         providerId: "deepseek",
         apiKey: "",
       }),
@@ -348,7 +348,7 @@ describe("model providers", () => {
     await userEvent.click(screen.getByRole("button", { name: "移除 公司网关" }));
     await userEvent.click(screen.getByRole("button", { name: "确认移除 公司网关" }));
     await waitFor(() =>
-      expect(calls).toContainEqual({ type: "settings.forgetProvider", payload: { providerId: "inhouse" } }),
+      expect(calls).toContainEqual({ type: "settings.provider", payload: { operation: "forget", providerId: "inhouse" } }),
     );
   });
 });

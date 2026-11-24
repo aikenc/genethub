@@ -1,3 +1,4 @@
+import { act } from "../../framework/public.ts";
 import type { Settings } from "@genehub/proto";
 import { BlockedError, defineJourney, hideHostAgentClis, seedScriptAgentRuntime } from "../../framework/public.ts";
 
@@ -5,7 +6,7 @@ defineJourney(
   {
     id: "journey.session.real-provider-rejects-key",
     title: "A real provider that rejects our key says so instead of hanging",
-    oracle: "settings.setProvider deepseek with a fake key and no override URL names deepseek and leaves models empty; the next turn fails naming deepseek",
+    oracle: "settings.provider deepseek with a fake key and no override URL names deepseek and leaves models empty; the next turn fails naming deepseek",
     catches: ["rejected key sent to the wrong host", "turn hangs on a dead key"],
     tags: ["core", "session", "parity"],
     expectedDurationMs: 40_000,
@@ -22,17 +23,15 @@ defineJourney(
     try {
       let saved;
       try {
-        saved = await opened.client.call({
-          type: "settings.setProvider",
-          payload: {
+        saved = await act(opened.client, "settings.provider", {
+            operation: "set",
             providerId: "deepseek",
             apiKey: "sk-0000000000000000000000000000000000000000",
             baseUrl: null,
             label: null,
             dialect: null,
             models: null,
-          },
-        });
+          });
       } catch (error) {
         throw new BlockedError(
           `real DeepSeek could not be reached: ${error instanceof Error ? error.message : String(error)}`,

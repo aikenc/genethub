@@ -1261,6 +1261,38 @@ export type ProviderPreset = { id: string, label: string, baseUrl: string,
  */
 dialect: string, };
 
+/**
+ * Human-authorized changes to one provider. Credentials are write-only.
+ */
+export type ProviderSettingsChange = { "operation": "set", providerId: string, 
+/**
+ * `None` preserves the key only at the same endpoint/protocol; changing
+ * either without a supplied key clears it. An empty string clears it.
+ */
+apiKey: string | null, baseUrl: string | null, 
+/**
+ * What to call it on screen, for a provider the user is adding.
+ */
+label: string | null, 
+/**
+ * `openai` | `anthropic`, when the address does not belong to a
+ * provider we already know the shape of.
+ */
+dialect: string | null, 
+/**
+ * Models by hand, for an endpoint that cannot list its own.
+ */
+models: Array<string> | null, 
+/**
+ * Explicit input support by model id. Entries override discovery.
+ */
+modelInputs?: { [key in string]?: Array<string> }, 
+/**
+ * Replaces the user's entry for each named model; an empty object
+ * removes it, returning that model to discovery and endpoint rules.
+ */
+modelCapabilities?: { [key in string]?: ModelCapabilities }, } | { "operation": "forget", providerId: string, };
+
 export type ProviderValidation = { 
 /**
  * unverified | missingCredential | authenticationFailed | modelUnavailable |
@@ -1337,34 +1369,7 @@ origin?: InputOrigin, } } | { "type": "session.artifact.begin", "payload": { ses
 /**
  * Empty text clears the description.
  */
-text?: string, add?: Array<string>, remove?: Array<string>, } } | { "type": "session.delete", "payload": { sessionId: string, } } | { "type": "session.configure", "payload": { sessionId: string, } & ({ modelId: string, } | { modeId: string, } | { effortId: string, } | { fast: boolean, } | { axisId: string, valueId: string, }) } | { "type": "session.switchAgent", "payload": { sessionId: string, target: SessionAgentTarget, } } | { "type": "session.route", "payload": { sessionId: string, tags: Array<string>, mediaTags: Array<string>, } } | { "type": "session.respondPermission", "payload": { sessionId: string, requestId: string, outcome: PermissionOutcome, } } | { "type": "session.ask", "payload": { sessionId: string, requestId: string, title: string, questions: Array<InteractionQuestion>, } } | { "type": "provider.operation", "payload": { sessionId: string, operation: ProviderOperationCommand, } } | { "type": "settings.setProvider", "payload": { providerId: string, 
-/**
- * `None` preserves the key only at the same endpoint/protocol; changing
- * either without a supplied key clears it. An empty string clears it.
- */
-apiKey: string | null, baseUrl: string | null, 
-/**
- * What to call it on screen, for a provider the user is adding.
- */
-label: string | null, 
-/**
- * `openai` | `anthropic`, when the address does not belong to a
- * provider we already know the shape of.
- */
-dialect: string | null, 
-/**
- * Models by hand, for an endpoint that cannot list its own.
- */
-models: Array<string> | null, 
-/**
- * Explicit input support by model id. Entries override discovery.
- */
-modelInputs?: { [key in string]?: Array<string> }, 
-/**
- * Replaces the user's entry for each named model; an empty object
- * removes it, returning that model to discovery and endpoint rules.
- */
-modelCapabilities?: { [key in string]?: ModelCapabilities }, } } | { "type": "settings.setAgentPreferences", "payload": { preferences: AgentSelectionPreferences, } } | { "type": "settings.forgetProvider", "payload": { providerId: string, } } | { "type": "speech.settings.setQwen3", "payload": { 
+text?: string, add?: Array<string>, remove?: Array<string>, } } | { "type": "session.delete", "payload": { sessionId: string, } } | { "type": "session.configure", "payload": { sessionId: string, } & ({ modelId: string, } | { modeId: string, } | { effortId: string, } | { fast: boolean, } | { axisId: string, valueId: string, }) } | { "type": "session.switchAgent", "payload": { sessionId: string, target: SessionAgentTarget, } } | { "type": "session.route", "payload": { sessionId: string, tags: Array<string>, mediaTags: Array<string>, } } | { "type": "session.respondPermission", "payload": { sessionId: string, requestId: string, outcome: PermissionOutcome, } } | { "type": "session.ask", "payload": { sessionId: string, requestId: string, title: string, questions: Array<InteractionQuestion>, } } | { "type": "provider.operation", "payload": { sessionId: string, operation: ProviderOperationCommand, } } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": { preferences: AgentSelectionPreferences, } } | { "type": "speech.settings.setQwen3", "payload": { 
 /**
  * Selects the deterministic no-model protocol Stub. Optional so an
  * older client changing prompt terms does not change runtime mode.

@@ -504,7 +504,7 @@ describe("the settings panel", () => {
         type: "settings",
         data: { lanEnabled: false, presets: PRESETS, providers: [provider({ id: "deepseek", hasApiKey: true })] },
       }),
-      "settings.setProvider": () => {
+      "settings.provider": () => {
         return {
           type: "settings",
           data: {
@@ -534,7 +534,7 @@ describe("the settings panel", () => {
     await userEvent.click(screen.getByTestId("save-deepseek"));
 
     await waitFor(() => {
-      const sent = calls.find((call) => call.type === "settings.setProvider");
+      const sent = calls.find((call) => call.type === "settings.provider");
       expect(sent?.payload).toMatchObject({ providerId: "deepseek", apiKey: "sk-secret" });
     });
     // The field empties and the placeholder becomes the only trace of the key.
@@ -612,7 +612,7 @@ describe("the settings panel", () => {
   it("takes a provider of the user's own, address and all", async () => {
     const { client, calls } = stubDaemon({
       "settings": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
-      "settings.setProvider": () => ({
+      "settings.provider": () => ({
         type: "settings",
         data: {
           lanEnabled: false,
@@ -637,7 +637,7 @@ describe("the settings panel", () => {
     await userEvent.click(add);
 
     await waitFor(() => {
-      const sent = calls.find((call) => call.type === "settings.setProvider");
+      const sent = calls.find((call) => call.type === "settings.provider");
       expect(sent?.payload).toMatchObject({
         providerId: "kimi",
         baseUrl: "https://api.moonshot.cn/v1",
@@ -721,7 +721,7 @@ describe("the settings panel", () => {
         type: "settings",
         data: { lanEnabled: false, presets: PRESETS, providers: [] },
       }),
-      "settings.setProvider": () => ({
+      "settings.provider": () => ({
         type: "settings",
         data: { lanEnabled: false, presets: PRESETS, providers: [provider({ id: "openai", hasApiKey: true })] },
       }),

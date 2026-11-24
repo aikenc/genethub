@@ -27,6 +27,41 @@ pub struct ProtocolIdentity {
     pub web_protocol: u32,
 }
 
+/// Human-authorized changes to one provider. Credentials are write-only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "operation",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export, export_to = "index.ts")]
+pub enum ProviderSettingsChange {
+    Set {
+        provider_id: String,
+        /// `None` preserves the key only at the same endpoint/protocol; changing
+        /// either without a supplied key clears it. An empty string clears it.
+        api_key: Option<String>,
+        base_url: Option<String>,
+        /// What to call it on screen, for a provider the user is adding.
+        label: Option<String>,
+        /// `openai` | `anthropic`, when the address does not belong to a
+        /// provider we already know the shape of.
+        dialect: Option<String>,
+        /// Models by hand, for an endpoint that cannot list its own.
+        models: Option<Vec<String>>,
+        /// Explicit input support by model id. Entries override discovery.
+        #[ts(optional)]
+        model_inputs: Option<std::collections::BTreeMap<String, Vec<String>>>,
+        /// Replaces the user's entry for each named model; an empty object
+        /// removes it, returning that model to discovery and endpoint rules.
+        #[ts(optional)]
+        model_capabilities: Option<std::collections::BTreeMap<String, crate::ModelCapabilities>>,
+    },
+    Forget {
+        provider_id: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", content = "payload", rename_all = "camelCase")]
 #[ts(export, export_to = "index.ts")]
@@ -284,32 +319,8 @@ pub enum Request {
     },
 
     // -- settings ----------------------------------------------------------
-    /// Stores a provider credential on the machine.
-    ///
-    /// Write-only by design: the value never comes back out, so a client that
-    /// gets read access later cannot exfiltrate keys it did not already have.
-    #[serde(rename = "settings.setProvider", rename_all = "camelCase")]
-    SettingsSetProvider {
-        provider_id: String,
-        /// `None` preserves the key only at the same endpoint/protocol; changing
-        /// either without a supplied key clears it. An empty string clears it.
-        api_key: Option<String>,
-        base_url: Option<String>,
-        /// What to call it on screen, for a provider the user is adding.
-        label: Option<String>,
-        /// `openai` | `anthropic`, when the address does not belong to a
-        /// provider we already know the shape of.
-        dialect: Option<String>,
-        /// Models by hand, for an endpoint that cannot list its own.
-        models: Option<Vec<String>>,
-        /// Explicit input support by model id. Entries override discovery.
-        #[ts(optional)]
-        model_inputs: Option<std::collections::BTreeMap<String, Vec<String>>>,
-        /// Replaces the user's entry for each named model; an empty object
-        /// removes it, returning that model to discovery and endpoint rules.
-        #[ts(optional)]
-        model_capabilities: Option<std::collections::BTreeMap<String, crate::ModelCapabilities>>,
-    },
+    #[serde(rename = "settings.provider")]
+    SettingsProvider(ProviderSettingsChange),
 
     /// Replaces machine-global Agent/model tag, cost and remembered runtime
     /// choices. These preferences are deliberately independent of workspaces.
@@ -317,10 +328,6 @@ pub enum Request {
     SettingsSetAgentPreferences {
         preferences: AgentSelectionPreferences,
     },
-
-    /// Removes a provider the user added, key and all.
-    #[serde(rename = "settings.forgetProvider", rename_all = "camelCase")]
-    SettingsForgetProvider { provider_id: String },
 
     // -- speech input ------------------------------------------------------
     /// Describes the stable GeneHub speech contract and this machine's

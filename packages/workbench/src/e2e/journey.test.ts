@@ -88,8 +88,8 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
 
       // The key the user would type in settings, pointed at the fake model.
       await client.call({
-        type: "settings.setProvider",
-        payload: {
+        type: "settings.provider",
+        payload: { operation: "set",
           providerId: "deepseek",
           apiKey: "sk-test",
           baseUrl: model.origin,

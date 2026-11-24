@@ -1,3 +1,4 @@
+import { act } from "../../drivers/client.ts";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
@@ -354,9 +355,8 @@ export async function configureMockProvider(
   client: ProductSession["client"],
   mock: MockLlmHandle,
 ): Promise<void> {
-  await client.call({
-    type: "settings.setProvider",
-    payload: {
+  await act(client, "settings.provider", {
+      operation: "set",
       providerId: "deepseek",
       apiKey: "sk-test",
       baseUrl: mock.origin,
@@ -367,8 +367,7 @@ export async function configureMockProvider(
         "deepseek-v4-flash": ["image", "video"],
         "deepseek-v4-pro": ["image", "video"],
       },
-    },
-  });
+    });
   // The synthetic catalog has no trustworthy vendor modality metadata. Give
   // the one fixture model an explicit machine-global profile so Workflow
   // role.v3 tests exercise tag routing instead of relying on inference.

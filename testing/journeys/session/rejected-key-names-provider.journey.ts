@@ -1,3 +1,4 @@
+import { act } from "../../framework/public.ts";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
@@ -16,17 +17,15 @@ defineJourney(
   async (t) => {
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
-      await opened.client.call({
-        type: "settings.setProvider",
-        payload: {
+      await act(opened.client, "settings.provider", {
+          operation: "set",
           providerId: "deepseek",
           apiKey: "sk-nope",
           baseUrl: "http://127.0.0.1:9/v1",
           label: null,
           dialect: null,
           models: null,
-        },
-      });
+        });
       const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
       await t.flows.main.sendPrompt(opened.client, sessionId, "Say hello.");

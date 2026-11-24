@@ -165,8 +165,7 @@ async fn authorize_session_request(
     if caller.session_controller_id().is_some()
         && matches!(
             request,
-            Request::SettingsSetProvider { .. }
-                | Request::SettingsForgetProvider { .. }
+            Request::SettingsProvider(_)
                 | Request::ProviderOperation {
                     operation: genehub_proto::ProviderOperationCommand::Submit { .. },
                     ..
@@ -1345,19 +1344,11 @@ async fn dispatch(
             }
         }).await,
 
-        Request::SettingsSetProvider {
-            provider_id,
-            api_key,
-            base_url,
-            label,
-            dialect,
-            models,
-            model_inputs,
-            model_capabilities,
-        } => Box::pin(async move {
-            state
-                .set_provider(
-                    &provider_id,
+        Request::SettingsProvider(change) => Box::pin(async move {
+            use genehub_proto::ProviderSettingsChange::*;
+            let result = match change {
+                Set {
+                    provider_id,
                     api_key,
                     base_url,
                     label,
@@ -1365,9 +1356,13 @@ async fn dispatch(
                     models,
                     model_inputs,
                     model_capabilities,
-                )
-                .await
-                .map(|()| Reply::Ack).map_err(protocol_failure)
+                } => state.set_provider(
+                    &provider_id, api_key, base_url, label, dialect, models,
+                    model_inputs, model_capabilities,
+                ).await,
+                Forget { provider_id } => state.forget_provider(&provider_id).await,
+            };
+            result.map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::UpdateCheck => Box::pin(async move {
@@ -1399,11 +1394,6 @@ async fn dispatch(
             state.updates.dismiss();
             Ok(Reply::Ack)
         }
-
-        Request::SettingsForgetProvider { provider_id } => Box::pin(async move {
-            state.forget_provider(&provider_id).await
-                .map(|()| Reply::Ack).map_err(protocol_failure)
-        }).await,
 
         Request::HubPair {
             hub_url,
@@ -1725,10 +1715,9 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::SessionRoute { .. } => Some("session.route"),
         Request::SessionRespondPermission { .. } => Some("session.respondPermission"),
         Request::SessionAsk { .. } => Some("session.ask"),
-        Request::SettingsSetProvider { .. } => Some("settings.setProvider"),
+        Request::SettingsProvider(_) => Some("settings.provider"),
         Request::ProviderOperation { .. } => Some("provider.operation"),
         Request::SettingsSetAgentPreferences { .. } => Some("settings.setAgentPreferences"),
-        Request::SettingsForgetProvider { .. } => Some("settings.forgetProvider"),
         Request::HubPair { .. } => Some("hub.pair"),
         Request::HubTrial { .. } => Some("hub.trial"),
         Request::HubClaimLink => Some("hub.claimLink"),

@@ -2292,7 +2292,7 @@ return create<WorkbenchState>((set, get) => ({
 
   async setProvider(input) {
     const { apiKey = null, baseUrl = null, label = null, dialect = null, models = null } = input;
-    await callWithNotice(get, set, {type: "settings.setProvider", payload: {
+    await callWithNotice(get, set, {type: "settings.provider", payload: { operation: "set",
       ...input, apiKey, baseUrl, label, dialect, models,
     }});
   },
@@ -2304,7 +2304,7 @@ return create<WorkbenchState>((set, get) => ({
     return await asked(set, () => require_(get().client).readObject<SpeechRuntimeStatus>("speech.runtime.probe")) ?? null;
   },
 
-  forgetProvider: providerId => callWithNotice(get, set, {type: "settings.forgetProvider", payload: {providerId}}),
+  forgetProvider: providerId => callWithNotice(get, set, {type: "settings.provider", payload: { operation: "forget",providerId}}),
 
   async refreshAgents() {
     const client = get().client;

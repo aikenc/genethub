@@ -108,8 +108,8 @@
       "description": "Request 枚举的命名操作（含仅本机与受限解码的名字）",
       "main": 132,
       "adopted": 116,
-      "ceiling": 70,
-      "target": 70
+      "ceiling": 69,
+      "target": 69
     },
     "protocol.replyVariants": {
       "description": "Reply 枚举变体。状态读取直接返回已注册对象，不再逐族包回复",
@@ -122,7 +122,7 @@
       "description": "线上可解码的 call 名称（主干时所有命名请求都可经 rpc 调用）",
       "main": 132,
       "adopted": 84,
-      "ceiling": 66,
+      "ceiling": 65,
       "target": 64
     },
     "registry.handwrittenTables": {

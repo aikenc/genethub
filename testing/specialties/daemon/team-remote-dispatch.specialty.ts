@@ -1,3 +1,4 @@
+import { act } from "../../framework/public.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -53,7 +54,7 @@ defineSpecialty({
   let sourceClient: Awaited<ReturnType<typeof connectProductClient>> | undefined;
   try {
     await t.flows.main.configureMockProvider(o.client, o.mock);
-    await o.client.call({ type: "settings.setProvider", payload: { providerId: "deepseek", apiKey: "sk-test", baseUrl: o.mock.origin, label: null, dialect: null, models: ["deepseek-v4-flash", "deepseek-v4-pro", "text-only"], modelInputs: { "deepseek-v4-flash": ["image", "video"], "deepseek-v4-pro": ["image", "video"], "text-only": [] } } });
+    await act(o.client, "settings.provider", { operation: "set",  providerId: "deepseek", apiKey: "sk-test", baseUrl: o.mock.origin, label: null, dialect: null, models: ["deepseek-v4-flash", "deepseek-v4-pro", "text-only"], modelInputs: { "deepseek-v4-flash": ["image", "video"], "deepseek-v4-pro": ["image", "video"], "text-only": [] } });
     cpSync(path.join(t.env.data, "agents"), path.join(sourceData, "agents"), { recursive: true });
     if ((await sourceCli(["daemon", "start"])).code !== 0) throw new Error("caller daemon failed to start");
     sourceStarted = true;

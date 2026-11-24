@@ -1,3 +1,4 @@
+import { act } from "../../framework/public.ts";
 import type { Settings } from "@genehub/proto";
 import { defineJourney, hideHostAgentClis, seedScriptAgentRuntime } from "../../framework/public.ts";
 
@@ -27,24 +28,22 @@ defineJourney(
       await t.flows.main.configureMockProvider(opened.client, opened.mock);
       await t.tools.waitUntil(() => catalog.lists.some(agents => agents.some(agent => agent.id === "genet")), 10_000);
       t.assertions.assert(!hasModel(), "the custom provider already appeared before saving");
-      const saved = await opened.client.call({
-        type: "settings.setProvider",
-        payload: {
+      const saved = await act(opened.client, "settings.provider", {
+          operation: "set",
           providerId: "inhouse",
           apiKey: "sk-inhouse",
           baseUrl: opened.mock.origin,
           label: "公司内网",
           dialect: "openai",
           models: null,
-        },
-      });
+        });
       t.assertions.assert(saved?.type === "ack", `setProvider returned ${saved?.type}`);
       const added = saved?.type === "ack" ? (await opened.client.readObject<Settings>("settings")).providers.find((item) => item.id === "inhouse") : undefined;
       t.assertions.assert(Boolean(added?.custom), "only ours are built in");
       t.assertions.assert(added?.label === "公司内网", `label ${added?.label}`);
       t.assertions.assert((added?.models.length ?? 0) > 0, "it was asked and it answered");
       await t.tools.waitUntil(hasModel, 15_000);
-      await opened.client.call({ type: "settings.forgetProvider", payload: { providerId: "inhouse" } });
+      await act(opened.client, "settings.provider", { operation: "forget",  providerId: "inhouse" });
       await t.tools.waitUntil(() => !hasModel(), 15_000);
       const after = await opened.client.readObject<Settings>("settings");
       t.assertions.assert(
@@ -52,7 +51,7 @@ defineJourney(
         "an added provider could not be removed",
       );
       await t.assertions.expectProtocolCode(
-        () => opened.client.call({ type: "settings.forgetProvider", payload: { providerId: "deepseek" } }),
+        () => act(opened.client, "settings.provider", { operation: "forget",  providerId: "deepseek" }),
         "badRequest",
       );
     } finally {

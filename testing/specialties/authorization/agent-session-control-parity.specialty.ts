@@ -18,13 +18,14 @@ defineSpecialty({
     "an Agent Session refused creating an ordinary Session",
     "an Agent's message recorded and delivered as Human input",
     "the remote route dropping the sender's identity",
+    "Session Controller changing Provider credentials without a Human decision",
   ],
   tags: ["authorization-depth", "cloud-server", "genet-cli"],
   llm: { default: "mock" },
   requiredRepos: ["cloud"],
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   surfaces: ["cloud-server", "daemon", "relay", "genet-cli", "agent"],
-  productInterfaces: ["hub-http", "genet-cli", "session.send", "session.create", "@genehub/workbench/client"],
+  productInterfaces: ["hub-http", "genet-cli", "session.send", "session.create", "settings.provider", "@genehub/workbench/client"],
   stages: ["pair-with-hub", "agent-runs-cli", "assert-effects"],
   expectedDurationMs: 40_000,
   timeoutMs: 150_000,
@@ -84,6 +85,8 @@ defineSpecialty({
         "echo $? > remote.exit",
         `"$GENEHUB_CLI" agent run --agent genet --model deepseek/deepseek-v4-flash --workspace ${opened.workspaceId} "parity created session" --no-wait < /dev/null > create.out 2> create.err`,
         "echo $? > create.exit",
+        ...["set", "forget"].map(operation =>
+          `"$GENEHUB_CLI" call settings.provider --args '{"operation":"${operation}","providerId":"fixture-controller-denied"}' < /dev/null > provider-${operation}.out 2> provider-${operation}.err; echo $? > provider-${operation}.exit`),
         "touch done",
       ].join("; ");
       let issued = false;
@@ -112,6 +115,13 @@ defineSpecialty({
           exit === "0",
           `the Agent's ${step} Session command failed: exit=${exit} stdout=${scrub(read(join(root, `${step}.out`)))} stderr=${scrub(read(join(root, `${step}.err`)))}`,
         );
+      }
+
+      for (const operation of ["set", "forget"]) {
+        const exit = read(join(root, `provider-${operation}.exit`)).trim();
+        const reply = JSON.parse(read(join(root, `provider-${operation}.out`)));
+        t.assertions.assert(exit === "4" && reply.error?.code === "forbidden",
+          `Session Controller Provider ${operation} did not require a Human`);
       }
 
       let messages: Array<Extract<TimelineItem, { type: "userMessage" }>> = [];

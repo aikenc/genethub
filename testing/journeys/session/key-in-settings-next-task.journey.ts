@@ -5,7 +5,7 @@ defineJourney(
   {
     id: "journey.session.key-in-settings-next-task",
     title: "A key entered in settings makes the very next task work",
-    oracle: "settings.setProvider then a write task lands result.txt without restarting the daemon",
+    oracle: "settings.provider then a write task lands result.txt without restarting the daemon",
     catches: ["key only takes effect after relaunch"],
     tags: ["core", "session", "parity"],
     llm: { default: "mock" },
