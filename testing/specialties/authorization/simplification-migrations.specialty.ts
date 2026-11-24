@@ -90,8 +90,8 @@ migration("space-config", "Old Space records migrate once without losing new com
   const opened=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
   let client:Awaited<ReturnType<typeof connectProductClient>>|undefined;
   try {
-    const configured=await opened.client.call({type:"agentSpace.configure",payload:{workspaceId:opened.workspaceId,expectedRevision:0,operation:{kind:"setComponent",componentId:"worker",enabled:true,role:"coder"}}});
-    t.assertions.assert(configured?.type==="workspace","normal component setup failed");
+    const configured=await act(opened.client, "agentSpace.configure", {workspaceId:opened.workspaceId,expectedRevision:0,operation:{kind:"setComponent",componentId:"worker",enabled:true,role:"coder"}});
+    t.assertions.assert(Boolean(configured),"normal component setup failed");
     const secondRoot=path.join(t.env.workspace,"legacy-child");
     mkdirSync(secondRoot,{recursive:true});
     const second=await act(opened.client, "workspace.open", {root:secondRoot});

@@ -175,12 +175,12 @@ defineSpecialty({ ...shared,
   try {
     await t.flows.main.configureMockProvider(o.client, o.mock);
     await act(o.client, "workspace.rename", {workspaceId:o.workspaceId,name:"分页验收"});
-    await o.client.call({type:"agentSpace.configure",payload:{workspaceId:o.workspaceId,expectedRevision:0,operation:{kind:"setLifecycle",lifecycle:"persistent"}}});
+    await act(o.client, "agentSpace.configure", {workspaceId:o.workspaceId,expectedRevision:0,operation:{kind:"setLifecycle",lifecycle:"persistent"}});
     const childRoot=join(t.env.root,"child-space");mkdirSync(childRoot);
     const child=await act(o.client, "workspace.open", {root:childRoot});
     if(!child) throw Error("child missing");
     await act(o.client, "workspace.rename", {workspaceId:child.id,name:"子岗位"});
-    await o.client.call({type:"agentSpace.configure",payload:{workspaceId:child.id,expectedRevision:0,operation:{kind:"setParent",parentWorkspaceId:o.workspaceId}}});
+    await act(o.client, "agentSpace.configure", {workspaceId:child.id,expectedRevision:0,operation:{kind:"setParent",parentWorkspaceId:o.workspaceId}});
     let old="";
     for(let i=0;i<15;i++){
       const id=await t.flows.main.createBuiltinSession(o.client,child.id);

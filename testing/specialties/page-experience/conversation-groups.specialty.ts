@@ -23,9 +23,9 @@ for (const width of [390, 1280]) defineSpecialty({
     const project = { id: opened.workspaceId };
     const root = opened.workspaceRoot;
     writeFileSync(path.join(root, "agent-space.genet.json"), JSON.stringify({ name: "observation-project", tags: [], folders: [{ path: "." }] }));
-    const registered = await opened.client.call({ type: "agentSpace.configure", payload: { workspaceId: project.id,
-      expectedRevision: 0, operation: { kind: "setLifecycle", lifecycle: "persistent" } } });
-    t.assertions.assert(registered?.type === "workspace", "root registration failed");
+    const registered = await act(opened.client, "agentSpace.configure", { workspaceId: project.id,
+      expectedRevision: 0, operation: { kind: "setLifecycle", lifecycle: "persistent" } });
+    t.assertions.assert(Boolean(registered), "root registration failed");
     // Supply Space sources through the real public Builder and composition APIs.
     const createSpace = async (name: string, parentWorkspaceId: string): Promise<WorkspaceInfo> => {
       const dir = path.join(root, "spaces", name);
@@ -33,10 +33,10 @@ for (const width of [390, 1280]) defineSpecialty({
       writeFileSync(path.join(dir, "agent-space.genet.json"), JSON.stringify({ name, tags: [], folders: [{ path: "." }] }));
       const reply = await act(opened.client, "workspace.open", { root: dir });
       if (!reply) throw new Error(`Could not open ${name}`);
-      const attached = await opened.client.call({ type: "agentSpace.configure", payload: { workspaceId: reply.id,
-        expectedRevision: reply.agentSpace?.revision ?? 0, operation: { kind: "setParent", parentWorkspaceId } } });
-      if (attached?.type !== "workspace" || attached.data.agentSpace?.parentWorkspaceId !== parentWorkspaceId) throw new Error(`Could not attach ${name}`);
-      return attached.data;
+      const attached = await act(opened.client, "agentSpace.configure", { workspaceId: reply.id,
+        expectedRevision: reply.agentSpace?.revision ?? 0, operation: { kind: "setParent", parentWorkspaceId } });
+      if (!attached || attached.agentSpace?.parentWorkspaceId !== parentWorkspaceId) throw new Error(`Could not attach ${name}`);
+      return attached;
     };
     const qa = await createSpace("verification", project.id);
     const work = await createSpace("delivery", qa.id);

@@ -88,32 +88,30 @@ beforeEach(() => {
 
 describe("AgentSpace configuration receipts", () => {
   it("recovers a committed reply without sending the mutation twice", async () => {
-    const call = vi.fn().mockRejectedValueOnce(new ConnectionOutcomeUnknownError());
+    const act = vi.fn().mockRejectedValueOnce(new ConnectionOutcomeUnknownError());
     const readObject = vi.fn().mockResolvedValue({ id: "w1", agentSpace: { revision: 4 } });
-    useWorkbench.setState({client: {call, readObject} as unknown as Client});
+    useWorkbench.setState({client: {act, readObject} as unknown as Client});
     await useWorkbench.getState().configureAgentSpace("w1", 3, {kind: "setLifecycle", lifecycle: "persistent"});
-    const mutations = call.mock.calls.filter(([args]) => args.type === "agentSpace.configure");
+    const mutations = act.mock.calls.filter(([name]) => name === "agentSpace.configure");
     expect(mutations).toHaveLength(1);
-    const { workspaceId, actionId } = mutations[0]?.[0].payload;
+    const { workspaceId, actionId } = mutations[0]?.[1];
     expect(readObject).toHaveBeenCalledWith("agentSpace.receipt", {workspaceId, actionId});
   });
 
   it("repeats an interrupted call with the same revision and action id", async () => {
-    const call = vi.fn()
+    const act = vi.fn()
       .mockRejectedValueOnce(new ConnectionOutcomeUnknownError())
-      .mockResolvedValueOnce({ type: "workspace", data: { id: "w1" } })
-      .mockResolvedValue(undefined);
-    useWorkbench.setState({ client: { call, readObject: vi.fn().mockResolvedValue(null) } as unknown as Client });
+      .mockResolvedValueOnce({ id: "w1" });
+    useWorkbench.setState({ client: { act, readObject: vi.fn().mockResolvedValue(null) } as unknown as Client });
     const operation = { kind: "setLifecycle", lifecycle: "persistent" } as const;
 
     await useWorkbench.getState().configureAgentSpace("w1", 3, operation);
 
-    const request = call.mock.calls[0]?.[0];
-    expect(request).toEqual({
-      type: "agentSpace.configure",
-      payload: { workspaceId: "w1", expectedRevision: 3, operation, actionId: expect.any(String) },
-    });
-    expect(call.mock.calls[1]?.[0]).toEqual(request);
+    const first = act.mock.calls[0];
+    expect(first).toEqual([
+      "agentSpace.configure", { workspaceId: "w1", expectedRevision: 3, operation, actionId: expect.any(String) },
+    ]);
+    expect(act.mock.calls[1]).toEqual(first);
   });
 });
 
@@ -712,6 +710,10 @@ describe("live session status in the sidebar", () => {
     };
     const calls: string[] = [];
     const client = {
+      onStateChange: () => () => {},
+      onPty: () => () => {},
+      onNotice: () => () => {},
+      observeObject: () => () => {},
       readObject: async (scope: string) => {
         calls.push(scope);
         if (scope === "workspace-list") return [root, executor];
@@ -722,9 +724,7 @@ describe("live session status in the sidebar", () => {
         return undefined;
       },
     } as unknown as Client;
-    useWorkbench.setState({ client, sessions: [running], workspaces: [root] });
-
-    await useWorkbench.getState().refreshSessions();
+    await useWorkbench.getState().attach(client);
 
     expect(calls).toEqual(["workspace-list", "session.page"]);
     expect(useWorkbench.getState().workspaces.map(({ id }) => id)).toEqual(["w1", "w2"]);

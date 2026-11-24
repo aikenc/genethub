@@ -1,3 +1,4 @@
+import { readScope } from "../protocol/scopes";
 import type { ProviderOperationReceipt } from "@genehub/proto";
 import { savedInputReceipts, saveInputReceipt, rememberDraftIdentity, draftIdentities, forgetDraftIdentity, saveLocalValue, localValue, hasUnreadReply } from "./localConversation";
 import type {
@@ -366,7 +367,6 @@ interface WorkbenchState {
   resumeSessionBody(): void;
   /** Refreshes AgentSpace composition, Parent tree, Pack and health facts. */
   /** Refreshes daemon-owned session status for the sidebar. */
-  refreshSessions(): Promise<void>;
   /** One more page for every project root that still has an older cursor. */
 
   openWorkspace(root: string): Promise<void>;
@@ -874,12 +874,6 @@ return create<WorkbenchState>((set, get) => ({
     }
   },
 
-  async refreshSessions() {
-    const client = get().client;
-    if (!client) return;
-    await readCatalogSource(client).then(row => adoptCatalog(client, row, get, set)).catch(unattended(client, get, set));
-  },
-
   pauseSessionBody() {
     const state = get(), client = state.client;
     const ids = new Set(state.subscriptionOwner === client ? state.subscribedSessionIds : []);
@@ -988,18 +982,15 @@ return create<WorkbenchState>((set, get) => ({
   async configureAgentSpace(workspaceId, expectedRevision, operation) {
     const client = require_(get().client);
     const actionId = crypto.randomUUID();
-    const request = {
-      type: "agentSpace.configure",
-      payload: { workspaceId, expectedRevision, operation, actionId },
-    } as const;
-    const result = await client.call(request).catch(async (error: unknown) => {
+    const submit = () => client.act("agentSpace.configure", { workspaceId, expectedRevision, operation, actionId });
+    await submit().catch(async (error: unknown) => {
       if (get().client !== client ||
           !(error instanceof ConnectionOutcomeUnknownError || error instanceof ClientRequestTimeoutError)) throw error;
-      const receipt = await client.readObject<WorkspaceInfo | null>("agentSpace.receipt", { workspaceId, actionId });
-      return receipt ? { type: "workspace" as const, data: receipt } : client.call(request);
+      const receipt = await readScope(client, "agentSpace.receipt", { workspaceId, actionId });
+      if (receipt) return receipt;
+      if (get().client !== client) throw error;
+      return submit();
     });
-    if (result?.type !== "workspace") throw new Error("未收到项目配置更新结果");
-    if (get().client === client) await get().refreshSessions();
   },
 
   newSession(workspaceId, agentId, options) {

@@ -399,6 +399,17 @@ action_arguments! {
         pub parent: String,
         pub name: String,
     }
+    AgentSpaceReceiptQuery {
+        pub workspace_id: String,
+        pub action_id: String,
+    }
+    #[derive(Eq)]
+    AgentSpacePlanQuery {
+        pub workspace_id: String,
+        #[ts(type = "number")]
+        pub expected_revision: u64,
+        pub operation: AgentSpaceOperation,
+    }
     AgentSpaceConfigureArgs {
         #[serde(flatten)]
         pub query: AgentSpacePlanQuery,
@@ -449,16 +460,6 @@ pub enum WorkspaceLifecycle {
     Resume,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[ts(export, export_to = "index.ts")]
-pub struct AgentSpacePlanQuery {
-    pub workspace_id: String,
-    #[ts(type = "number")]
-    pub expected_revision: u64,
-    pub operation: AgentSpaceOperation,
-}
-
 /// Successful payloads, one per request that returns something.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", content = "data", rename_all = "camelCase")]
@@ -480,7 +481,6 @@ pub enum Reply {
     Blobs(Vec<BlobPayload>),
     SessionArtifactUpload(SessionArtifactUpload),
     SessionArtifact(SessionArtifactBundle),
-    Workspace(WorkspaceInfo),
     FileAccess(FileAccessInfo),
     AccessSetup(AccessSetupResult),
     #[serde(rename_all = "camelCase")]

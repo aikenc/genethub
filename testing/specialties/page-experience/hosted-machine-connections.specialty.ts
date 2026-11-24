@@ -53,8 +53,8 @@ defineSpecialty({
     writeFileSync(join(childRoot,"agent-space.genet.json"),JSON.stringify({name:"共享验证",folders:[{path:"."}]}));
     const child=await act(a.client, "workspace.open", {root:childRoot});
     if(!child)throw new Error("local Space missing");
-    await a.client.call({type:"agentSpace.configure",payload:{workspaceId:a.workspaceId,expectedRevision:0,operation:{kind:"setLifecycle",lifecycle:"persistent"}}});
-    await a.client.call({type:"agentSpace.configure",payload:{workspaceId:child.id,expectedRevision:0,operation:{kind:"setParent",parentWorkspaceId:a.workspaceId}}});
+    await act(a.client, "agentSpace.configure", {workspaceId:a.workspaceId,expectedRevision:0,operation:{kind:"setLifecycle",lifecycle:"persistent"}});
+    await act(a.client, "agentSpace.configure", {workspaceId:child.id,expectedRevision:0,operation:{kind:"setParent",parentWorkspaceId:a.workspaceId}});
     const local=await t.flows.main.createBuiltinSession(a.client,child.id);
     await a.client.call({type:"session.updateMeta",payload:{sessionId:local,title:"Local same-name Space"}});
     await act(b.client, "workspace.rename", {workspaceId:b.workspaceId,name:"共享验证"});

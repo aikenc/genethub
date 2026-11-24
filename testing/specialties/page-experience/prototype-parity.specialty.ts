@@ -22,8 +22,8 @@ for (const width of [390,744,768,820,1280]) defineSpecialty({
     await t.flows.main.configureMockProvider(o.client,o.mock);
     await act(o.client, "workspace.rename", {workspaceId:o.workspaceId,name:"原型团队"});
     writeFileSync(join(o.workspaceRoot,"agent-space.genet.json"),JSON.stringify({name:"原型团队",folders:[{path:"."}]}));
-    const registered = await o.client.call({type:"agentSpace.configure",payload:{workspaceId:o.workspaceId,expectedRevision:0,operation:{kind:"setLifecycle",lifecycle:"persistent"}}});
-    t.assertions.assert(registered?.type === "workspace","root registration failed");
+    const registered = await act(o.client, "agentSpace.configure", {workspaceId:o.workspaceId,expectedRevision:0,operation:{kind:"setLifecycle",lifecycle:"persistent"}});
+    t.assertions.assert(Boolean(registered),"root registration failed");
     const create = async (workspaceId:string,title:string) => {
       const id = await t.flows.main.createBuiltinSession(o.client,workspaceId);
       await o.client.call({type:"session.updateMeta",payload:{sessionId:id,title}}); return id;
@@ -35,8 +35,8 @@ for (const width of [390,744,768,820,1280]) defineSpecialty({
       writeFileSync(join(root,"agent-space.genet.json"),JSON.stringify({name,folders:[{path:"."}]}));
       const opened=await act(o.client, "workspace.open", {root});
       if(!opened) throw new Error("child open failed");
-      const attached=await o.client.call({type:"agentSpace.configure",payload:{workspaceId:opened.id,expectedRevision:opened.agentSpace?.revision??0,operation:{kind:"setParent",parentWorkspaceId:o.workspaceId}}});
-      if(attached?.type!=="workspace") throw new Error("child attachment failed"); spaces.push(attached.data);
+      const attached=await act(o.client, "agentSpace.configure", {workspaceId:opened.id,expectedRevision:opened.agentSpace?.revision??0,operation:{kind:"setParent",parentWorkspaceId:o.workspaceId}});
+      if(!attached) throw new Error("child attachment failed"); spaces.push(attached);
     }
     const internalIds:string[]=[];
     for(let i=0;i<110;i++) internalIds.push(await create(spaces[i%2]!.id,`内部会话${i}`));

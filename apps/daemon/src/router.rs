@@ -459,7 +459,7 @@ pub(crate) async fn configure_agent_space(
         plan_digest,
         action_id,
     }: genehub_proto::AgentSpaceConfigureArgs,
-) -> ReplyResult {
+) -> Result<genehub_proto::WorkspaceInfo, ProtocolError> {
     let workspace_id = &query.workspace_id;
     let operation = &query.operation;
     let expected_revision = query.expected_revision;
@@ -498,7 +498,7 @@ pub(crate) async fn configure_agent_space(
         .configure_agent_space(workspace_id, expected_revision, operation, action, guard)
         .await
     {
-        Ok(workspace) => Ok(Reply::Workspace(workspace)),
+        Ok(workspace) => Ok(workspace),
         Err(error) if error.is::<AgentSpaceConflict>() => {
             rejected(ErrorCode::Conflict, error.to_string())
         }

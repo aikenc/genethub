@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use genehub_proto::{
-    AccessReport, AgentSpaceChangePlan, AgentSpacePlanQuery, BackgroundProcess, CallerAuthority, DeviceInventory,
+    AccessReport, AgentSpaceChangePlan, AgentSpacePlanQuery, AgentSpaceReceiptQuery, BackgroundProcess, CallerAuthority, DeviceInventory,
     DirectoryListing, ErrorCode, FileAccessInfo, HubMachine, HubStatus, LogEntry, LogTail, ProtocolError,
     SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery,
     SpeechContextPack, SupportDiagnostics, WorkspaceInfo, WorkspaceQuery,
@@ -576,13 +576,6 @@ async fn agent_space_change_plan(
         plan_digest,
         query,
     })
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AgentSpaceReceiptQuery {
-    workspace_id: String,
-    action_id: String,
 }
 
 async fn agent_space_receipt(

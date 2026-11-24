@@ -26,8 +26,8 @@ for (const busy of [false, true]) defineSpecialty({
       cpSync(path.join(source, "tools"), path.join(root, "tools"), { recursive: true });
       const w = await act(opened.client, "workspace.open", {root});
       if (!w) throw new Error("open failed");
-      const configured = await opened.client.call({type:"agentSpace.configure",payload:{workspaceId:w.id,expectedRevision:w.agentSpace?.revision ?? 0,operation: parent ? {kind:"setParent",parentWorkspaceId:parent} : {kind:"setLifecycle",lifecycle:"persistent"}}});
-      if (configured?.type !== "workspace") throw new Error("configure failed");
+      const configured = await act(opened.client, "agentSpace.configure", {workspaceId:w.id,expectedRevision:w.agentSpace?.revision ?? 0,operation: parent ? {kind:"setParent",parentWorkspaceId:parent} : {kind:"setLifecycle",lifecycle:"persistent"}});
+      if (!configured) throw new Error("configure failed");
       writeFileSync(path.join(root, "sentinel.txt"), name);
       return {id:w.id, root};
     };
@@ -93,12 +93,12 @@ defineSpecialty({
     fault = await startFaultLink(peerEndpoint.url); fault.blackhole("both");
     await t.flows.main.configureMockProvider(opened.client, opened.mock);
     await act(opened.client, "workspace.rename", {workspaceId:opened.workspaceId,name:"cleanup-target"});
-    await opened.client.call({type:"agentSpace.configure",payload:{workspaceId:opened.workspaceId,expectedRevision:0,operation:{kind:"setLifecycle",lifecycle:"persistent"}}});
+    await act(opened.client, "agentSpace.configure", {workspaceId:opened.workspaceId,expectedRevision:0,operation:{kind:"setLifecycle",lifecycle:"persistent"}});
     const childRoot = path.join(opened.workspaceRoot,"child"); mkdirSync(childRoot);
     writeFileSync(path.join(childRoot,"keep.txt"),"preserved");
     const child = await act(opened.client, "workspace.open", {root:childRoot});
     if (!child) throw new Error("child open failed");
-    await opened.client.call({type:"agentSpace.configure",payload:{workspaceId:child.id,expectedRevision:0,operation:{kind:"setParent",parentWorkspaceId:opened.workspaceId}}});
+    await act(opened.client, "agentSpace.configure", {workspaceId:child.id,expectedRevision:0,operation:{kind:"setParent",parentWorkspaceId:opened.workspaceId}});
     const sid = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     browser = await openWorkbenchPage(t.openRoot,()=>daemonEndpoint(opened.daemon),opened.workspaceId,sid,{viewport:{width:1280,height:900}},{trace:false},{
       targets:()=>{rosterReads++;return [

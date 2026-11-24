@@ -333,6 +333,8 @@ export type AgentSpaceOperation = { "kind": "setComponent", componentId: string,
 
 export type AgentSpacePlanQuery = { workspaceId: string, expectedRevision: number, operation: AgentSpaceOperation, };
 
+export type AgentSpaceReceiptQuery = { workspaceId: string, actionId: string, };
+
 /**
  * One machine-global mutually-exclusive tag group. Built-in Max/Pro/Flash
  * membership is fixed by the product; these rows describe Human-created
@@ -1363,7 +1365,7 @@ export type RemoteAccessChannel = { id: number, url: string, online: boolean, };
 /**
  * Successful payloads, one per request that returns something.
  */
-export type Reply = { "type": "previewFeedback", "data": PreviewFeedbackResponse } | { "type": "client.debug", "data": ClientDebugResponse } | { "type": "hello", "data": HelloResult } | { "type": "agentTestResult", "data": { passed: boolean, output: string, } } | { "type": "speechCapabilities", "data": SpeechCapabilities } | { "type": "speechFeedbackReceipt", "data": SpeechFeedbackReceipt } | { "type": "session", "data": SessionSummary } | { "type": "forkTransfer", "data": ForkTransfer } | { "type": "blobs", "data": Array<BlobPayload> } | { "type": "sessionArtifactUpload", "data": SessionArtifactUpload } | { "type": "sessionArtifact", "data": SessionArtifactBundle } | { "type": "workspace", "data": WorkspaceInfo } | { "type": "fileAccess", "data": FileAccessInfo } | { "type": "accessSetup", "data": AccessSetupResult } | { "type": "gitDiff", "data": { diff: string, } } | { "type": "gitCommit", "data": { commit: string, } } | { "type": "ack" };
+export type Reply = { "type": "previewFeedback", "data": PreviewFeedbackResponse } | { "type": "client.debug", "data": ClientDebugResponse } | { "type": "hello", "data": HelloResult } | { "type": "agentTestResult", "data": { passed: boolean, output: string, } } | { "type": "speechCapabilities", "data": SpeechCapabilities } | { "type": "speechFeedbackReceipt", "data": SpeechFeedbackReceipt } | { "type": "session", "data": SessionSummary } | { "type": "forkTransfer", "data": ForkTransfer } | { "type": "blobs", "data": Array<BlobPayload> } | { "type": "sessionArtifactUpload", "data": SessionArtifactUpload } | { "type": "sessionArtifact", "data": SessionArtifactBundle } | { "type": "fileAccess", "data": FileAccessInfo } | { "type": "accessSetup", "data": AccessSetupResult } | { "type": "gitDiff", "data": { diff: string, } } | { "type": "gitCommit", "data": { commit: string, } } | { "type": "ack" };
 
 export type Request = { "type": "preview.feedback", "payload": PreviewFeedbackRequest } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "connection.identity" } | { "type": "agent.refresh" } | { "type": "agent.action", "payload": { agentId: string, actionId: string, } } | { "type": "agent.restart", "payload": { agentId: string, reset: boolean, } } | { "type": "agent.test", "payload": { agentId: string, live: boolean, } } | { "type": "agent.requestAnswer", "payload": { agentId: string, requestId: string, outcome: AgentRequestOutcome, } } | { "type": "session.drafts.replace", "payload": { sessionId: string, drafts: Array<SessionDraft>, } } | { "type": "session.previewAnnotations.edit", "payload": { sessionId: string, } & ({ "operation": "upsert", annotation: PreviewAnnotation, expectedRevision: number, } | { "operation": "remove", ids: Array<string>, expectedRevision?: number, }) } | { "type": "blob.read", "payload": { sessionId: string, blobs: Array<BlobRef>, } } | { "type": "session.send", "payload": { 
 /**

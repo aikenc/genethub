@@ -79,7 +79,7 @@ macro_rules! native_sync_views {
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);
             "agentSpace.changePlan" => (AgentSpacePlanQuery, agent_space_change_plan, "plan", false);
-            "agentSpace.receipt" => (AgentSpaceReceiptQuery, agent_space_receipt, "receipt", false);
+            "agentSpace.receipt" => (AgentSpaceReceiptQuery, agent_space_receipt => Option<WorkspaceInfo>, "receipt", false);
             "speech.runtime.probe" => ((), speech_runtime_probe, "status", false);
             "speech-capabilities" => ((), (await speech_capabilities), "capabilities", false);
             "agent-logs" => (AgentLogQuery, agent_logs, "lines", true);
@@ -131,7 +131,7 @@ impl ViewRegistration {
 macro_rules! native_sync_actions {
     ($register:ident) => {
         $register! {
-            "agentSpace.configure" => (AgentSpaceConfigure, AgentSpaceConfigureArgs, configure_agent_space, "actionId", true);
+            "agentSpace.configure" => (AgentSpaceConfigure, AgentSpaceConfigureArgs, configure_agent_space, "actionId", true => WorkspaceInfo);
             "session.create" => (SessionCreate, Box<SessionCreateArgs>, create_session, "creationId", false);
             "device.invite" => (DeviceInvite, Option<serde_json::Value>, device_invite, "", false => DeviceInvite);
             "device.claim" => (DeviceClaim, DeviceClaimArgs, device_claim, "", false => DeviceCredential);

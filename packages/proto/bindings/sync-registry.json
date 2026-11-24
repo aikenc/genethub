@@ -53,6 +53,7 @@
       "session.send": "messageId"
     },
     "resultActions": [
+      "agentSpace.configure",
       "device.invite",
       "device.claim",
       "device.revoke",
@@ -186,5 +187,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 42
+  "webProtocol": 43
 }

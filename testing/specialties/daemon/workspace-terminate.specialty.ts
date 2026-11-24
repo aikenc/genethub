@@ -32,9 +32,9 @@ async function team(t: CaseContext, client: Client) {
     writeFileSync(path.join(root, "agent-space.genet.json"), JSON.stringify({ schema: "agent-space.v1", name, tags: ["team"], folders: [{ path: "." }] }));
     const opened = await act(client, "workspace.open", { root });
     if (!opened) throw new Error(`open ${name} failed`);
-    const configured = await client.call({ type: "agentSpace.configure", payload: { workspaceId: opened.id, expectedRevision: opened.agentSpace?.revision ?? 0,
-      operation: parent ? { kind: "setParent", parentWorkspaceId: parent } : { kind: "setLifecycle", lifecycle: "persistent" } } });
-    if (configured?.type !== "workspace") throw new Error(`configure ${name} failed`);
+    const configured = await act(client, "agentSpace.configure", { workspaceId: opened.id, expectedRevision: opened.agentSpace?.revision ?? 0,
+      operation: parent ? { kind: "setParent", parentWorkspaceId: parent } : { kind: "setLifecycle", lifecycle: "persistent" } });
+    if (!configured) throw new Error(`configure ${name} failed`);
     writeFileSync(path.join(root, "sentinel.txt"), name);
     return { id: opened.id, root };
   };

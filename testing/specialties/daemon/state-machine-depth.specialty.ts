@@ -274,11 +274,8 @@ defineSpecialty({
       ? reply.find(row => row.id === opened.workspaceId)?.agentSpace : undefined;
   };
   const request = {
-    type: "agentSpace.configure" as const,
-    payload: {
-      workspaceId: opened.workspaceId, expectedRevision: 0, actionId: "space-receipt",
-      operation: { kind: "setLifecycle" as const, lifecycle: "persistent" },
-    },
+    workspaceId: opened.workspaceId, expectedRevision: 0, actionId: "space-receipt",
+    operation: { kind: "setLifecycle" as const, lifecycle: "persistent" },
   };
   try {
     let socket: WebSocket | undefined;
@@ -292,7 +289,7 @@ defineSpecialty({
       if (!socket) throw Error("missing authenticated caller socket");
       socket.pause();
       let consumed = false;
-      const lost = writer.call(request).then(reply => { consumed = true; return reply; });
+      const lost = act(writer, "agentSpace.configure", request).then(reply => { consumed = true; return reply; });
       void lost.catch(() => {});
       await t.tools.waitUntil(async () => (await state())?.revision === 1, 10_000);
       t.assertions.assert(!consumed, "the caller received the supposedly lost reply");
@@ -305,13 +302,13 @@ defineSpecialty({
 
     const competitor = await t.flows.main.openSecondClient(opened, "competing-configuration");
     try {
-      const change = (actionId: string, lifecycle: string) => ({
-        ...request, payload: { ...request.payload, actionId, expectedRevision: 1,
-          operation: { kind: "setLifecycle" as const, lifecycle } },
+      const change = (actionId: string, lifecycle: "persistent" | "pooled") => ({
+        ...request, actionId, expectedRevision: 1,
+        operation: { kind: "setLifecycle" as const, lifecycle },
       });
       const replies = await Promise.allSettled([
-        opened.client.call(change("new-revision-a", "pooled")),
-        competitor.call(change("new-revision-b", "persistent")),
+        act(opened.client, "agentSpace.configure", change("new-revision-a", "pooled")),
+        act(competitor, "agentSpace.configure", change("new-revision-b", "persistent")),
       ]);
       t.assertions.assert(replies.filter(reply => reply.status === "fulfilled").length === 1,
         "two connections committed the same previous revision");
@@ -323,14 +320,14 @@ defineSpecialty({
     await stop();
     opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     const receipt = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo | null>("agentSpace.receipt", {
-      workspaceId: opened.workspaceId, actionId: request.payload.actionId,
+      workspaceId: opened.workspaceId, actionId: request.actionId,
     });
     t.assertions.assert(receipt?.agentSpace?.revision === 1 && receipt.agentSpace.lifecycle === "persistent",
       "reading the saved receipt after restart did not return the original registration");
     t.assertions.assert(await opened.client.readObject("agentSpace.receipt", {
       workspaceId: opened.workspaceId, actionId: "not-a-committed-action",
     }) === null, "an unknown receipt looked committed");
-    const { workspaceId, actionId, operation, expectedRevision } = request.payload;
+    const { workspaceId, actionId, operation, expectedRevision } = request;
     const cli = (args: string[]) => runGenetAsync(opened.daemon.genet, args, opened.daemon.env);
     const synced = await cli(["sync", "agentSpace.receipt", "--query", JSON.stringify({workspaceId, actionId})]);
     const fromSync = parseJson(synced.stdout) as { type?: string; data?: {receipt?: {agentSpace?: {revision?: number}}} };
@@ -339,10 +336,10 @@ defineSpecialty({
     const replay = await cli(["call", "agentSpace.configure", "--args", JSON.stringify({workspaceId, operation}),
       "--if-token", String(expectedRevision), "--op-id", actionId]);
     const fromCall = parseJson(replay.stdout) as {type?: string; data?: {agentSpace?: {revision?: number; lifecycle?: string}}};
-    t.assertions.assert(replay.code === 0 && fromCall.type === "workspace" && fromCall.data?.agentSpace?.revision === 1
+    t.assertions.assert(replay.code === 0 && fromCall.type === "action" && fromCall.data?.agentSpace?.revision === 1
       && fromCall.data.agentSpace.lifecycle === "persistent", "generic call did not return the original registration");
-    const [conflict] = await Promise.allSettled([opened.client.call({
-      ...request, payload: { ...request.payload, operation: { kind: "setLifecycle", lifecycle: "pooled" } },
+    const [conflict] = await Promise.allSettled([act(opened.client, "agentSpace.configure", {
+      ...request, operation: { kind: "setLifecycle", lifecycle: "pooled" },
     })]);
     t.assertions.assert(conflict?.status === "rejected" && String(conflict.reason).includes("bound to a different request"),
       "the daemon accepted a different request under the saved action ID");

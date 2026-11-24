@@ -23,12 +23,12 @@ defineSpecialty({
     t.assertions.assert(Buffer.from(selected.bytes).toString()==="selected workspace","opaque placement lost its local workspace");
     const root=path.join(t.env.workspace,"another-project");mkdirSync(root,{recursive:true});
     const other=await act(routed.client, "workspace.open", {root});if(!other)throw new Error("full channel could not open another project");
-    const configured=await routed.client.call({type:"agentSpace.configure",payload:{workspaceId:other.id,expectedRevision:0,operation:{kind:"setComponent",componentId:"worker",enabled:true,role:"coder"}}});
-    t.assertions.assert(configured?.type==="workspace","full Channel could not configure another Space");
+    const configured=await act(routed.client, "agentSpace.configure", {workspaceId:other.id,expectedRevision:0,operation:{kind:"setComponent",componentId:"worker",enabled:true,role:"coder"}});
+    t.assertions.assert(Boolean(configured),"full Channel could not configure another Space");
     const paired=await t.flows.main.pairDevice(opened.client,opened.daemon,"cross-project-device");
     try{
-      const next=await paired.client.call({type:"agentSpace.configure",payload:{workspaceId:other.id,expectedRevision:1,operation:{kind:"setLifecycle",lifecycle:"pooled"}}});
-      t.assertions.assert(next?.type==="workspace","full Device could not configure another Space");
+      const next=await act(paired.client, "agentSpace.configure", {workspaceId:other.id,expectedRevision:1,operation:{kind:"setLifecycle",lifecycle:"pooled"}});
+      t.assertions.assert(Boolean(next),"full Device could not configure another Space");
     }finally{paired.client.close();}
     opened.mock.script({tool:{name:"write",arguments:{path:"channel-result.txt",content:"written in second project"}}},{text:"Done"});
     const session=await t.flows.main.createBuiltinSession(routed.client,other.id);

@@ -81,7 +81,7 @@ async fn execute(rpc: &Rpc, command: Command) -> Result<i32, CliFailure> {
             args["planDigest"] = json!(plan_digest);
             args["actionId"] = json!(action_id);
             let updated: WorkspaceInfo = rpc
-                .action("agentSpace.configure", args, "workspace")
+                .action("agentSpace.configure", args, "action")
                 .await
                 .map_err(query::rpc_error)?;
             output::succeed(
