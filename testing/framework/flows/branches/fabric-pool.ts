@@ -25,7 +25,7 @@ export async function openFabricPool(t: CaseContext, nodeChannels: number, brows
     const reply = await configureRelay(opened.client, { relayUrl: nativePath ? relay.origin : link.urlFor(relay.origin), joinToken: relay.joinToken, channelCount: nodeChannels });
     if (typeof reply.online !== "boolean") throw new Error("node pool attachment did not return metadata");
     let lanes = reply.channels ?? [];
-    await t.tools.waitUntil(async () => { const r = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); if (Array.isArray(r?.devices)) lanes = r.remote.channels ?? []; return lanes.length === nodeChannels && lanes.every(l => l.online); }, 15000);
+    await t.tools.waitUntil(async () => { const r = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices"); if (Array.isArray(r?.devices)) lanes = r.remote.channels ?? []; return lanes.length === nodeChannels && lanes.every(l => l.online); }, 15000);
     const browserNodeFlowIds: number[] = [];
     const nodeFlowIds = link.connections().filter(c => !c.closed).map(c => c.id);
     for (let peer = 0; peer < browserChannels; peer++) {

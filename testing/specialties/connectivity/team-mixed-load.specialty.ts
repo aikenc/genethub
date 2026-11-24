@@ -100,7 +100,7 @@ for (const [runningPerMachine, watchedPerMachine] of [[5, 5], [8, 8], [20, 8]] a
           try {
             const reply = sessions
               ? await readAllSessions(node.control, null, false)
-              : await node.control.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+              : await node.control.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
             elapsed = performance.now() - began;
             bytes = Buffer.byteLength(JSON.stringify(reply) ?? "");
             if (sessions) {
@@ -201,7 +201,7 @@ for (const [runningPerMachine, watchedPerMachine] of [[5, 5], [8, 8], [20, 8]] a
         const catalog = await readAllSessions(node.control, null, false);
         if (Array.isArray(catalog)) catalogCount += catalog.length;
         for (let i = 0; i < node.sessions.length; i++) {
-          const reply = await node.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: node.sessions[i]!, recentRounds: 1 });
+          const reply = await node.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: node.sessions[i]!, recentRounds: 1 });
           if (!Boolean(reply?.summary?.id)) continue;
           const text = reply.items.filter(item => item.type === "assistantMessage")
             .map(item => item.type === "assistantMessage" ? item.text : "").join("");

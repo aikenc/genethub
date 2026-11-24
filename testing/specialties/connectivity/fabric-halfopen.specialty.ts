@@ -19,11 +19,11 @@ for(const nodes of [1,2])for(const direction of ["forward","reverse","both"] as 
     const target=pool.nodeFlowIds.at(-1)!,before=pool.link.stats().accepted,heldBefore=pool.link.connections().find(c=>c.id===target)!.bytes;
     pool.link.holdConnection(target,direction);const start=performance.now();let offlineObserved=false,newCarrierMs:number|null=null;
     while(performance.now()-start<145000){
-      const state=await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices");if(Array.isArray(state?.devices)&&state.remote.channels?.at(-1)?.online===false)offlineObserved=true;
+      const state=await o.client.readScope<import("@genehub/proto").DeviceInventory>("devices");if(Array.isArray(state?.devices)&&state.remote.channels?.at(-1)?.online===false)offlineObserved=true;
       if(pool.link.stats().accepted>before){newCarrierMs=Math.round(performance.now()-start);break;}await pause(500);
     }
     await t.tools.waitUntil(()=>affected.connectionState==="ready",15000).catch(()=>undefined);
-    let recovered=false;try{const r=await affected.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");recovered=Array.isArray(r)&&r.some(w=>w.id===o.workspaceId);}catch{/* Retain measured failure. */}
+    let recovered=false;try{const r=await affected.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");recovered=Array.isArray(r)&&r.some(w=>w.id===o.workspaceId);}catch{/* Retain measured failure. */}
     const heldAfter=pool.link.connections().find(c=>c.id===target)!.bytes;
     const log=readFileSync(join(t.env.data,"logs","daemon.log"),"utf8");
     const silentTimeout=(log.match(/the Fabric relay sent nothing for 120s/g)??[]).length;
@@ -43,7 +43,7 @@ defineSpecialty({
 },async t=>{
   const pool=await openFabricPool(t,2,2);try{
     const owners=pool.clients.map(c=>c.logicalConnectionId),before=pool.link.stats().accepted,start=performance.now();await pause(250000);
-    const replies=await Promise.all(pool.clients.map(c=>c.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),sameOwners=pool.clients.every((c,i)=>c.logicalConnectionId===owners[i]);
+    const replies=await Promise.all(pool.clients.map(c=>c.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),sameOwners=pool.clients.every((c,i)=>c.logicalConnectionId===owners[i]);
     t.note(JSON.stringify({idleMs:Math.round(performance.now()-start),nodeSocketsBefore:before,nodeSocketsAfter:pool.link.stats().accepted,sameOwners,repliesOk:replies.every(r=>Array.isArray(r))}));
     t.assertions.assert(pool.link.stats().accepted===before&&sameOwners&&replies.every(r=>Array.isArray(r)),"healthy idle carriers or owners were replaced");
   }finally{await pool.dispose();}

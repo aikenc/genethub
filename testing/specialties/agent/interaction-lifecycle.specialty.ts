@@ -22,7 +22,7 @@ for (const scenario of ["waiting", "restart-waiting", "answer-round", "cancel", 
       agent: { profile: scenario === "missing-usage" ? "normal" : "cli-question", once: true, expectedResume: nonce } });
     let client = session.client;
     const snapshot = async (): Promise<SessionSnapshot> => {
-      const reply = await client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+      const reply = await client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
       if (!Boolean(reply?.summary?.id)) throw new Error("no snapshot");
       return reply;
     };
@@ -44,7 +44,7 @@ for (const scenario of ["waiting", "restart-waiting", "answer-round", "cancel", 
       await t.tools.waitUntil(async () => (await snapshot()).pendingPermissions?.length === 1, 20_000);
       const paused = await snapshot(), request = paused.pendingPermissions![0]!;
       const rounds = async () => {
-        const reply = await client.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId: session.sessionId, throughRoundId: null, cursor: null, limit: 100 });
+        const reply = await client.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId: session.sessionId, throughRoundId: null, cursor: null, limit: 100 });
         if (!Array.isArray(reply?.rounds)) throw new Error("no round history");
         return reply.rounds;
       };

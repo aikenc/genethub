@@ -127,7 +127,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
      * the user has not seen working yet.
      */
     it("comes with somewhere to work before the user has picked anything", async () => {
-      const reply = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const reply = await client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       expect(Array.isArray(reply)).toBe(true);
       if (!Array.isArray(reply)) return;
 
@@ -140,7 +140,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
     });
 
     it("offers the built-in agent with the models the key unlocked", async () => {
-      const reply = await client.readObject<import("@genehub/proto").AgentInfo[]>("agents");
+      const reply = await client.readScope<import("@genehub/proto").AgentInfo[]>("agents");
       expect(Array.isArray(reply)).toBe(true);
       if (!Array.isArray(reply)) return;
 
@@ -360,7 +360,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
 
       const removed = await client.act("workspace.lifecycle", { operation: "remove", workspaceId });
       expect(removed).toBeNull();
-      const registered = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const registered = await client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       expect(registered.some((workspace) => workspace.id === workspaceId)).toBe(false);
 
       // An unregistered scope is unavailable, rather than a successful empty

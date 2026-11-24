@@ -20,7 +20,7 @@ export function AgentDetails({ workspace, deviceName, compact = false }: { works
     let cancelled = false;
     setResult(null);
     if (!client || connection !== "ready") return;
-    void client.readObject<SessionCounts>("workspace.sessionCounts", { workspaceId: workspace.id }).then((counts) => {
+    void client.readScope<SessionCounts>("workspace.sessionCounts", { workspaceId: workspace.id }).then((counts) => {
       if (!cancelled) setResult({ owner: workspace.id, counts });
     }).catch((e) => { if (!cancelled) setResult({ owner: workspace.id, error: e instanceof Error ? e.message : "读取失败" }); });
     return () => { cancelled = true; };

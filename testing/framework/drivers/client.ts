@@ -68,7 +68,7 @@ export async function readAllSessions(client: Client, workspaceId: string | null
   const seen = new Set<string>();
   let cursor: string | null = null;
   do {
-    const pages: SessionPageResult[] = await client.readObject<SessionPageResult[]>("session.page", {
+    const pages: SessionPageResult[] = await client.readScope<SessionPageResult[]>("session.page", {
       requests: [{ workspaceId, cursor, limit: 100 }],
       includeArchived,
     });
@@ -85,7 +85,7 @@ export async function readAllSessions(client: Client, workspaceId: string | null
 }
 
 export async function readTrunk(client: Client, sessionId: string, roundId: string, trunkIndex: number) {
-  const [trunk] = await client.readObject<RoundTrunk[]>("round.trunk.read", {
+  const [trunk] = await client.readScope<RoundTrunk[]>("round.trunk.read", {
     sessionId, refs: [{ roundId, trunkIndex }],
   });
   if (trunk?.summary.index !== trunkIndex) throw new Error("the daemon did not return the requested trunk");
@@ -107,7 +107,7 @@ export async function configureRelay(client: Client, settings: RelaySettings | n
     ? { operation: "attach", ...settings }
     : { operation: "detach" };
   await act(client, "device.remote", change);
-  return (await client.readObject<DeviceInventory>("devices")).remote;
+  return (await client.readScope<DeviceInventory>("devices")).remote;
 }
 
 export async function connectProductClient(input: ProtocolDial & {

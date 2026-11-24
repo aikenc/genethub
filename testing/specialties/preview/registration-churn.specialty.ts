@@ -30,7 +30,7 @@ defineSpecialty({
       try { return Number(readFileSync(observed, "utf8")) >= 1; } catch { return false; }
     }, 5000);
     for (let i=0; i<256; i++) {
-      const result = await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId: opened.workspaceId});
+      const result = await opened.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId: opened.workspaceId});
       t.assertions.assert(Array.isArray(result), `query ${i} did not return inventory`);
     }
     t.assertions.assert(Number(readFileSync(observed, "utf8")) > 1, "registration publisher did not run concurrently");

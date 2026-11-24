@@ -515,7 +515,7 @@ describe("the logical peer connection", () => {
 
   it("settles a fake peer reply that races with closing the carrier", async () => {
     const { client, socket } = await connected();
-    const pending = client.readObject<unknown[]>("agents");
+    const pending = client.readScope<unknown[]>("agents");
     await waitFor(() => socket.sent.some((message) => message.type === "agents"));
 
     socket.replyScope(socket.lastOf("agents").id, new Map([["agents", []]]));
@@ -538,8 +538,8 @@ describe("RPC exchanges are independent logical streams", () => {
       socketFactory: queue.factory,
       rtcEnabled: false,
     });
-    const first = client.readObject<unknown[]>("agents");
-    const second = client.readObject("workspace-list");
+    const first = client.readScope<unknown[]>("agents");
+    const second = client.readScope("workspace-list");
     client.connect();
     queue.latest().open();
     await waitFor(() => queue.latest().sent.length === 1);
@@ -561,7 +561,7 @@ describe("RPC exchanges are independent logical streams", () => {
     const { client, socket } = await connected({
       onDiagnostic: (event) => diagnostics.push(event),
     });
-    const request = client.readObject<unknown[]>("agents");
+    const request = client.readScope<unknown[]>("agents");
     await waitFor(() => socket.sent.some((message) => message.type === "agents"));
     socket.close(1006, "injected response loss");
 
@@ -593,8 +593,8 @@ describe("RPC exchanges are independent logical streams", () => {
 
   it("maps one response error without closing unrelated streams", async () => {
     const { client, socket } = await connected();
-    const denied = client.readObject<unknown[]>("agents");
-    const healthy = client.readObject("workspace-list");
+    const denied = client.readScope<unknown[]>("agents");
+    const healthy = client.readScope("workspace-list");
     await waitFor(() => socket.sent.some((message) => message.type === "workspace-list"));
     socket.fail(socket.lastOf("agents").id, "forbidden", "not yours");
     socket.replyScope(socket.lastOf("workspace-list").id, new Map([["workspaces", []]]));
@@ -621,8 +621,8 @@ describe("RPC exchanges are independent logical streams", () => {
         maxQueueAgeMs: 5,
         rtcEnabled: false,
       });
-      const waiting = offline.readObject<unknown[]>("agents");
-      await expect(offline.readObject<unknown[]>("agents")).rejects.toBeInstanceOf(
+      const waiting = offline.readScope<unknown[]>("agents");
+      await expect(offline.readScope<unknown[]>("agents")).rejects.toBeInstanceOf(
         ClientQueueFullError,
       );
       const queueExpired = expect(waiting).rejects.toBeInstanceOf(ClientRequestTimeoutError);
@@ -632,7 +632,7 @@ describe("RPC exchanges are independent logical streams", () => {
 
       const ready = await connected({ requestTimeoutMs: 5 });
       client = ready.client;
-      const unanswered = client.readObject<unknown[]>("agents");
+      const unanswered = client.readScope<unknown[]>("agents");
       const finished = vi.fn();
       void unanswered.then(finished, finished);
       const expired = expect(unanswered).rejects.toBeInstanceOf(ClientRequestTimeoutError);
@@ -679,7 +679,7 @@ describe("RPC exchanges are independent logical streams", () => {
 
   it("retrieves the daemon's typed bounded diagnostic snapshot", async () => {
     const { client, socket } = await connected();
-    const pending = client.diagnostics();
+    const pending = client.readScope("diagnostics.snapshot");
     await waitFor(() => socket.sent.some((message) => message.type === "diagnostics.snapshot"));
     socket.replyScope(socket.lastOf("diagnostics.snapshot").id, new Map([["diagnostics", {
         version: 1,

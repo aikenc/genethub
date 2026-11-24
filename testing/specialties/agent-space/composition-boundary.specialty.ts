@@ -221,7 +221,7 @@ defineSpecialty(
         !projectChildren.ids.includes(ids.helper),
         "the project reached past a subteam into its Workers",
       );
-      const syncedChildren = await opened.client.readObject<WorkspaceInfo[]>("space-children", { workspaceId: ids.project });
+      const syncedChildren = await opened.client.readScope<WorkspaceInfo[]>("space-children", { workspaceId: ids.project });
       t.assertions.assert(
         syncedChildren.map(row => row.id).sort().join(",") === projectChildren.ids.join(","),
         "network state view and local CLI disagreed about schedulable workers",
@@ -254,7 +254,7 @@ defineSpecialty(
         `the cycle-forming reparent changed the project despite rejection: ${afterCycle.text}`,
       );
 
-      const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(Array.isArray(listed), "workspace.list failed");
       const projectInfo =
         Array.isArray(listed)

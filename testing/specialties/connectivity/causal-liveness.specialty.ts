@@ -35,7 +35,7 @@ defineSpecialty(meta("multi-agent-burst-liveness",
     while (monitoring) {
       const began = performance.now();
       try {
-        const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        const reply = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         samples.push({ ms: Math.round(performance.now() - began), catalog: Array.isArray(reply) });
       } catch (error) {
         samples.push({ ms: Math.round(performance.now() - began), error: error instanceof Error ? error.name : "unknown" });
@@ -53,7 +53,7 @@ defineSpecialty(meta("multi-agent-burst-liveness",
     await Promise.all(sessions.map(id => t.flows.main.sendPrompt(opened.client, id, "bounded event burst")));
     await pause(38000);
     const states = await Promise.all(sessions.map(async sessionId => {
-      const r = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      const r = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       return r?.summary?.status;
     }));
     const log = readFileSync(join(t.env.data, "logs/daemon.log"), "utf8");
@@ -92,7 +92,7 @@ defineSpecialty({ ...meta(mode === "loopback" ? "stream-output-shaped-liveness" 
     const remote = await configureRelay(opened.client, { relayUrl: relay.origin, joinToken: relay.joinToken });
     if (typeof remote.online !== "boolean" || !remote.rendezvousUrl) throw new Error("real Fabric attachment failed");
     const url = remote.rendezvousUrl;
-    await t.tools.waitUntil(async () => { const r = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online; }, 15000);
+    await t.tools.waitUntil(async () => { const r = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online; }, 15000);
     const invite = await act(opened.client, "device.invite", null);
     if (!(Boolean(invite?.expiresAt))) throw new Error("pairing invitation failed");
     const separator = invite.code.indexOf(".");
@@ -145,7 +145,7 @@ defineSpecialty({ ...meta(mode === "loopback" ? "stream-output-shaped-liveness" 
     const until = performance.now() + 38000;
     while (performance.now() < until) {
       const start = performance.now();
-      try { const r = await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); samples.push({ ms: Math.round(performance.now() - start), catalog: Array.isArray(r) }); }
+      try { const r = await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); samples.push({ ms: Math.round(performance.now() - start), catalog: Array.isArray(r) }); }
       catch (e) { samples.push({ ms: Math.round(performance.now() - start), error: e instanceof Error ? e.name : "unknown" }); }
       await pause(500);
     }
@@ -154,7 +154,7 @@ defineSpecialty({ ...meta(mode === "loopback" ? "stream-output-shaped-liveness" 
     let afterStop = false;
     for (let attempt = 0; attempt < 5 && !afterStop; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 5000));
-      afterStop = await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")
+      afterStop = await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")
         .then(reply => Array.isArray(reply)).catch(() => false);
       t.note(JSON.stringify({ phase: "after-stop", mode, attempt, afterStop, elapsedMs: Math.round(performance.now() - began), diagnostics }));
     }
@@ -192,7 +192,7 @@ defineSpecialty(meta(queuedKiB === 0 ? "fabric-congestion-heartbeat-eviction" : 
   try {
     const remote = await configureRelay(opened.client, { relayUrl: nodeLink.urlFor(relay.origin), joinToken: relay.joinToken });
     if (typeof remote.online !== "boolean" || !remote.rendezvousUrl) throw new Error("node attachment failed");
-    await t.tools.waitUntil(async () => { const r = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online; }, 15000);
+    await t.tools.waitUntil(async () => { const r = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online; }, 15000);
     // Only the daemon uplink is shaped. Keep the browser's independent leg
     // at the actual Relay address, preserving its issued path and ticket.
     const url = new URL(remote.rendezvousUrl);

@@ -82,13 +82,13 @@ authCase(
     const second = await t.flows.main.pairDevice(opened.client, opened.daemon, "shared-name");
     try {
       t.assertions.assert(first.deviceId !== second.deviceId, "duplicate display names reused a device id");
-      const listed = devicesOf(await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"));
+      const listed = devicesOf(await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices"));
       const a = listed.find((entry) => entry.id === first.deviceId);
       const b = listed.find((entry) => entry.id === second.deviceId);
       t.assertions.assert(a?.name === "shared-name" && b?.name === "shared-name", `missing devices: ${JSON.stringify(listed)}`);
       t.assertions.assert(a && b && !("grants" in a) && !("grants" in b), "live devices retain obsolete grant levels");
       t.assertions.assert(first.credential.secret !== second.credential.secret, "distinct devices shared a credential");
-      const replies = await Promise.all([first.client.readObject<Settings>("settings"), second.client.readObject<Settings>("settings")]);
+      const replies = await Promise.all([first.client.readScope<Settings>("settings"), second.client.readScope<Settings>("settings")]);
       t.assertions.assert(replies.every(reply => Array.isArray(reply.providers)), "one full device could not read settings");
     } finally {
       first.client.close(); second.client.close();
@@ -151,9 +151,9 @@ authCase(
     );
     const returning = await t.flows.main.connectDevice(opened.daemon, paired.credential, "persistent");
     try {
-      const reply = await returning.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const reply = await returning.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(Array.isArray(reply), "stored credential did not survive restart");
-      const listed = devicesOf(await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices").catch(() => { throw new Error("fresh credential read succeeded after restart, but original owner failed to recover; state=" + opened.client.connectionState); }));
+      const listed = devicesOf(await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices").catch(() => { throw new Error("fresh credential read succeeded after restart, but original owner failed to recover; state=" + opened.client.connectionState); }));
       t.assertions.assert(listed.some((entry) => entry.id === paired.deviceId), "restart replaced device identity");
     } finally { returning.close(); }
   },
@@ -186,8 +186,8 @@ authCase(
     const survivor = await t.flows.main.pairDevice(opened.client, opened.daemon, "survivor");
     try {
       await act(opened.client, "device.revoke", { deviceId: target.deviceId });
-      await mustReject(() => target.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"), "revoked target still acted");
-      const reply = await survivor.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      await mustReject(() => target.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"), "revoked target still acted");
+      const reply = await survivor.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(Array.isArray(reply), "unrelated device was disrupted by revoke");
     } finally { target.client.close(); survivor.client.close(); }
   },
@@ -201,7 +201,7 @@ authCase(
   async (t, opened) => {
     const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "private");
     try {
-      const reply = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      const reply = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
       const serialized = JSON.stringify(reply);
       t.assertions.assert(serialized.includes(paired.deviceId), "listing omitted paired identity");
       t.assertions.assert(!serialized.includes(paired.credential.secret), "device.list leaked credential secret");
@@ -218,12 +218,12 @@ authCase(
   async (t, opened) => {
     const narrow = await t.flows.main.pairDevice(opened.client, opened.daemon, "narrow");
     try {
-      t.assertions.assert(Array.isArray((await narrow.client.readObject<import("@genehub/proto").DeviceInventory>("devices")).devices), "paired device lost administration");
+      t.assertions.assert(Array.isArray((await narrow.client.readScope<import("@genehub/proto").DeviceInventory>("devices")).devices), "paired device lost administration");
       t.assertions.assert((Boolean((await act(narrow.client, "device.invite", null))?.expiresAt)), "paired device lost invitation");
       // Revocation fences the caller socket before an ACK can arrive. Observe
       // the durable effect through the independent owner, not that socket.
       const revoke = act(narrow.client, "device.revoke", {deviceId:narrow.deviceId}).then(() => undefined, () => undefined);
-      await t.tools.waitUntil(async () => !devicesOf(await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices")).some(d=>d.id===narrow.deviceId), 10000);
+      await t.tools.waitUntil(async () => !devicesOf(await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices")).some(d=>d.id===narrow.deviceId), 10000);
       narrow.client.close();
       await revoke;
       await mustReject(() => t.flows.main.connectDevice(opened.daemon, narrow.credential, "revoked-self"), "self-revoked credential reconnected");
@@ -244,7 +244,7 @@ authCase(
     ]);
     const winners = settled.filter((entry) => entry.status === "fulfilled");
     t.assertions.assert(winners.length === 1, `expected one claim winner: ${JSON.stringify(settled)}`);
-    const listed = devicesOf(await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"));
+    const listed = devicesOf(await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices"));
     const racers = listed.filter((entry) => entry.name === "racer-a" || entry.name === "racer-b");
     t.assertions.assert(racers.length === 1, `claim race created ${racers.length} devices`);
   },

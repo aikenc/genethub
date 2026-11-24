@@ -104,7 +104,7 @@ async function completeTurn(
 }
 
 async function snapshot(opened: Opened, sessionId: string): Promise<import("@genehub/proto").SessionSnapshot> {
-  const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+  const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
   if (!Boolean(reply?.summary?.id)) throw new Error(`session.get ${sessionId} returned ${typeof reply}`);
   return reply;
 }
@@ -314,7 +314,7 @@ function midTurnDurabilityCase(
       const reopen = async (): Promise<unknown[]> => {
         const next = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
         opened.push(next);
-        const reply = await next.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+        const reply = await next.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
         if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
         return reply.items;
       };

@@ -2145,7 +2145,7 @@ describe("the controls offered to the user", () => {
     const onOpenSettings = vi.fn();
     const onSend = vi.fn();
     const client = {
-      readObject: vi.fn(async () => ({
+      readScope: vi.fn(async () => ({
         webProtocol: 2,
         runtimeStatus: { state: "unavailable", message: "Qwen3 runtime 尚未就绪" },
         runtime: {
@@ -2182,7 +2182,7 @@ describe("the controls offered to the user", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "语音输入" }));
     await waitFor(() => expect(onOpenSettings).toHaveBeenCalledOnce());
-    expect(client.readObject).toHaveBeenCalledWith("speech-capabilities");
+    expect(client.readScope).toHaveBeenCalledWith("speech-capabilities");
     expect(onSend).not.toHaveBeenCalled();
     expect(screen.getByText("Qwen3 runtime 尚未就绪")).toBeInTheDocument();
   });

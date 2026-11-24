@@ -77,7 +77,7 @@ defineJourney(
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       const listed = (async () => {
-        const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        const reply = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         if (!Array.isArray(reply)) throw new Error(`workspace.list returned ${typeof reply}`);
         return reply as unknown as Info[];
       })();
@@ -94,7 +94,7 @@ defineJourney(
       const front = (created.data as unknown as { id: string }).id;
 
       const itemsOf = async (sessionId: string): Promise<Item[]> => {
-        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
         if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
         return (reply as unknown as { items: Item[] }).items;
       };
@@ -136,7 +136,7 @@ defineJourney(
       // paused: the person interrupts a running session.
       const paused = await spawnWith("ctl-accept-then-silent", "will be interrupted");
       await t.tools.waitUntil(async () => {
-        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: paused });
+        const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: paused });
         return Boolean(reply?.summary?.id) && (reply as unknown as { summary: { status: string } }).summary.status === "running";
       }, 30_000);
       await act(opened.client, "session.interrupt", { sessionId: paused });
@@ -199,13 +199,13 @@ defineJourney(
         `quiet session ${stuck} did not retain one internal diagnostic`,
       );
       t.assertions.assert((await notices(stuck, /没有进展/)).length === 0, "quiet diagnosis woke the front");
-      const stillRunning = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: stuck });
+      const stillRunning = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: stuck });
       t.assertions.assert(Boolean(stillRunning?.summary?.id) && stillRunning.summary.status === "running" && pendingIds().includes(stuck), "silence ended work or retired its pending receipt");
 
       // gone: deleted behind the hook's back, after it has already reported the pause.
       const gone = await spawnWith("ctl-accept-then-silent", "will be deleted");
       await t.tools.waitUntil(async () => {
-        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: gone });
+        const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: gone });
         return Boolean(reply?.summary?.id) && (reply as unknown as { summary: { status: string } }).summary.status === "running";
       }, 30_000);
       await act(opened.client, "session.interrupt", { sessionId: gone });
@@ -229,7 +229,7 @@ defineJourney(
       const target = await spawnWith("ctl-accept-then-silent", "queue target");
       setEnv("ctl-accept-then-silent", 3600); // Keep watchdog timeout out of this capacity scenario.
       await t.tools.waitUntil(async () => {
-        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target });
+        const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target });
         return Boolean(reply?.summary?.id) && (reply as unknown as { summary: { status: string } }).summary.status === "running";
       }, 30_000);
       let platformRefused = false;

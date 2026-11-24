@@ -54,7 +54,7 @@ defineJourney(
       const trunkRaw = existsSync(trunkFile) ? readFileSync(trunkFile, "utf8") : "";
       t.assertions.assert(trunkRaw.includes(`"roundId":"${roundId}"`), "t-0000.jsonl lacks roundId");
       t.assertions.assert(trunkRaw.includes("hundred twenty characters for rg"), "t-0000.jsonl reasoning overview was truncated at 24 chars instead of 120 chars");
-      const layer = await opened.client.readObject<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId, roundId: roundId!, cursor: null, limit: 20 });
+      const layer = await opened.client.readScope<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId, roundId: roundId!, cursor: null, limit: 20 });
       t.assertions.assert(Array.isArray(layer?.trunks), "the completed round has no process layer");
       if (!Array.isArray(layer?.trunks)) return;
       const trunk = layer.trunks[0];

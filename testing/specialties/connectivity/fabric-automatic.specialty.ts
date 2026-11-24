@@ -85,7 +85,7 @@ for (const hosted of [false, true]) defineSpecialty({
     const preview = client.preview(o.workspaceId,`${o.rootHandle}/automatic.png`);
     const latency:number[]=[];
     await t.stage("control-under-preview", async () => {
-      for(let i=0;i<12;i++){const began=performance.now();const r=await client!.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); t.assertions.assert(Array.isArray(r),"control failed under body traffic");latency.push(performance.now()-began);await new Promise(r=>setTimeout(r,100));}
+      for(let i=0;i<12;i++){const began=performance.now();const r=await client!.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); t.assertions.assert(Array.isArray(r),"control failed under body traffic");latency.push(performance.now()-began);await new Promise(r=>setTimeout(r,100));}
     });
     const result=await t.stage("preview-complete", () => preview);
     t.assertions.assert(hash(result.bytes)===hash(bytes),"body bytes changed");
@@ -97,15 +97,15 @@ for (const hosted of [false, true]) defineSpecialty({
       for(const flow of link.connections().filter(c=>!c.closed)) link.cutConnection(flow.id);
       await t.tools.waitUntil(()=>client!.connectionState!=="ready" || body.connectionState!=="ready",3000);
       await t.tools.waitUntil(()=>client!.connectionState==="ready" && body.connectionState==="ready",20000);
-      const after=await client!.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
-      const bodyAfter=await body.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const after=await client!.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const bodyAfter=await body.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.note(JSON.stringify({phase:"recovered",primaryReplaced:client!.logicalConnectionId!==owners[0],bodyReplaced:body.logicalConnectionId!==owners[1],bodyReady:Array.isArray(bodyAfter)}));
       t.assertions.assert(Array.isArray(after) && Array.isArray(bodyAfter) && client!.logicalConnectionId!==owners[0] && body.logicalConnectionId!==owners[1],"new authenticated owners did not serve both control and body after physical loss");
     });
     await t.stage("revocation", async () => {
       await revoke();
       await t.tools.waitUntil(()=>client!.connectionState!=="ready" && body.connectionState!=="ready",8000);
-      t.assertions.assert(Array.isArray((await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),"revoking remote owners affected local authority");
+      t.assertions.assert(Array.isArray((await o.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),"revoking remote owners affected local authority");
       if (hosted) {
         await act(o.client, "hub.unpair", null);
         await t.tools.waitUntil(() => hubStatus?.state === "unpaired", 10000);

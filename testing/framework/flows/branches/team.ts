@@ -46,7 +46,7 @@ export async function openTeam(t: CaseContext, name = "review-team", extraAgents
   await act(opened.client, "workspace.open", { root });
   let spaces: WorkspaceInfo[] = [];
   await t.tools.waitUntil(async () => {
-    const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const reply = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     if (!Array.isArray(reply)) throw new Error("workspace.list did not return workspaces");
     spaces = reply;
     const parent = spaces.find(row => row.root === root);
@@ -62,7 +62,7 @@ export async function openTeam(t: CaseContext, name = "review-team", extraAgents
   };
   const front = await create();
   const snapshot = async (id: string): Promise<SessionSnapshot> => {
-    const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
+    const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
     if (!Boolean(reply?.summary?.id)) throw new Error("session.get did not return snapshot");
     return reply;
   };

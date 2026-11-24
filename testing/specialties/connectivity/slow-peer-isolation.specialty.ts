@@ -43,7 +43,7 @@ defineSpecialty({
     const attached = await configureRelay(opened.client, { relayUrl: uplink.urlFor(relay.origin), joinToken: relay.joinToken });
     if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("relay attach failed");
     await t.tools.waitUntil(async () => {
-      const result = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      const result = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
       return Array.isArray(result?.devices) && result.remote.online;
     }, 20000);
     const first = await t.flows.main.pairDevice(opened.client, opened.daemon, "stalled-client");
@@ -89,7 +89,7 @@ defineSpecialty({
     }, 5000);
     t.assertions.assert(!aDone, "A finished before the downstream fault");
     const controlStarted = performance.now();
-    const control = await b.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const control = await b.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     const controlMs = performance.now() - controlStarted;
     t.assertions.assert(Array.isArray(control) && controlMs < 1200, "independent B control path is unhealthy");
     const faultBytes = uplink.stats().clientToTargetBytes;
@@ -118,7 +118,7 @@ defineSpecialty({
     void smallTask.catch(() => {});
     await new Promise(resolve => setTimeout(resolve, 100));
     const followingStarted = performance.now();
-    const following = b.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").then(reply => ({
+    const following = b.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").then(reply => ({
       catalog: Array.isArray(reply), elapsedMs: performance.now() - followingStarted,
     }));
     void following.catch(() => {});

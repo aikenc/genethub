@@ -115,7 +115,7 @@ defineSpecialty(
       if (!service) throw new Error("scoped absolute service discovery failed");
       const active = service;
       phase = "inventory";
-      const inventory = await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:opened.workspaceId});
+      const inventory = await opened.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:opened.workspaceId});
       t.assertions.assert(Array.isArray(inventory), "missing workspace process tree");
       if(Array.isArray(inventory)) {
         t.assertions.assert(inventory.some(p=>p.pid===runner.pid&&p.service?.runId===active.descriptor.runId), "runner missing service metadata");

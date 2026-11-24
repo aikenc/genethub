@@ -37,7 +37,7 @@ defineSpecialty({
         const reply = await readAllSessions(o.client, workspaceId, true);
         t.assertions.assert(Array.isArray(reply) && reply.length === 100 && reply.every(s => expected.get(workspaceId)!.has(s.id)), "scoped catalog lost or borrowed a conversation");
       }));
-      const processes = o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: o.workspaceId });
+      const processes = o.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: o.workspaceId });
       const [catalog] = await Promise.all([global, scoped, processes]);
       if (!Array.isArray(catalog)) throw Error("global catalog did not return sessions");
       const all = new Set([...expected.values()].flatMap(v => [...v]));

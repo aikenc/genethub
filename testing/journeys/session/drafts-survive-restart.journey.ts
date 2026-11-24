@@ -23,7 +23,7 @@ defineJourney(
     try {
       const saved = await act(first.client, "session.drafts.replace", { sessionId, drafts });
       t.assertions.assert(saved?.type === "ack", "draft replacement was not acknowledged");
-      const rows = await first.client.readObject<SessionDraft[]>("session.drafts", { sessionId });
+      const rows = await first.client.readScope<SessionDraft[]>("session.drafts", { sessionId });
       t.assertions.assert(rows.length === 2, "draft view did not expose two drafts");
       const listed = await readAllSessions(first.client, first.workspaceId, false);
       t.assertions.assert(
@@ -38,7 +38,7 @@ defineJourney(
 
     const second = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
-      const restored = await second.client.readObject<SessionDraft[]>("session.drafts", { sessionId });
+      const restored = await second.client.readScope<SessionDraft[]>("session.drafts", { sessionId });
       t.assertions.assert(
         restored.map((item) => item.text).join("|") === "继续完善第一段|补充验收说明",
         "draft order or payload changed across restart",

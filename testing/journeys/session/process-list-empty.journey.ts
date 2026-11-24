@@ -16,7 +16,7 @@ defineJourney(
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-      const listed = await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes");
+      const listed = await opened.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes");
       t.assertions.assert(Array.isArray(listed) && listed.length === 0, "the process inventory was not empty");
       await t.assertions.expectProtocolCode(
         () => act(opened.client, "process.stop", { sessionId, pid: 1 }),

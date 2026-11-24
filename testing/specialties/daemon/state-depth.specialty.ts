@@ -51,7 +51,7 @@ daemonCase(
       try {
         const renamed = await act(opened.client, "workspace.rename", { workspaceId: opened.workspaceId, name: "renamed-by-specialty" });
         t.assertions.assert(Boolean(renamed?.id), "no workspace identity in the action result");
-        const listed = await observer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        const listed = await observer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         const found = Array.isArray(listed)
           ? listed.find((item) => item.id === opened.workspaceId)
           : undefined;
@@ -77,7 +77,7 @@ daemonCase(
     writeFileSync(sentinel, "user data must survive\n");
     await withWorkspace(t, async (opened) => {
       await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: opened.workspaceId });
-      const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(
         Array.isArray(listed) && !listed.some((item) => item.id === opened.workspaceId),
         "removed workspace stayed in workspace.list",
@@ -164,7 +164,7 @@ daemonCase(
       const observer = await t.flows.main.openSecondClient(opened, "session-rename-observer");
       try {
         await act(opened.client, "session.updateMeta", { sessionId, title: "durable title" });
-        const fetched = await observer.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        const fetched = await observer.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
         t.assertions.assert(Boolean(fetched?.summary?.id), `session.get returned ${typeof fetched}`);
         t.assertions.assert(Boolean(fetched?.summary?.id) && fetched.summary.id === sessionId, "session id changed");
         t.assertions.assert(
@@ -219,7 +219,7 @@ daemonCase(
           "deleted session remained listed",
         );
         try {
-          const fetched = await observer.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+          const fetched = await observer.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
           t.assertions.assert(!Boolean(fetched?.summary?.id), "deleted session was still readable");
         } catch {
           // An explicit not-found protocol error is also correct.
@@ -293,12 +293,12 @@ daemonCase(
   async (t) => {
     await withWorkspace(t, async (opened) => {
       for (let index = 0; index < 8; index += 1) {
-        const snapshot = await opened.client.diagnostics();
+        const snapshot = await opened.client.readScope("diagnostics.snapshot");
         const encoded = JSON.stringify(snapshot);
         t.assertions.assert(encoded.length < 256_000, `diagnostics grew to ${encoded.length} bytes`);
         t.assertions.assert(!encoded.includes("sk-test"), "diagnostics exposed provider credentials");
       }
-      const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(Array.isArray(listed), "daemon stopped serving reads after diagnostics");
     });
   },

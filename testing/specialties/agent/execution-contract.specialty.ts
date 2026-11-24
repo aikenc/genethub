@@ -43,7 +43,7 @@ function contractCase(
 }
 
 async function snapshot(session: Session) {
-  const reply = await session.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+  const reply = await session.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
   if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
   return reply;
 }
@@ -80,11 +80,11 @@ contractCase(
       for (let i = 0; i < 2; i += 1) {
         await t.flows.main.sendPrompt(next.client, session.sessionId, `Disconnected execution ${i}.`);
         await t.tools.waitUntil(async () => {
-          const reply = await next!.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+          const reply = await next!.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
           return Boolean(reply?.summary?.id) && reply.summary.status === "idle";
         }, 15_000);
       }
-      const current = await next.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+      const current = await next.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
       t.assertions.assert(Boolean(current?.summary?.id) && current.seq > oldSeq, "the new daemon did not overlap the old cursor");
       release();
       await t.tools.waitUntil(() => reset !== undefined, 20_000).catch(() => { throw new Error("original subscriber never resynced after new daemon: state=" + observer.connectionState); });
@@ -139,7 +139,7 @@ contractCase(
       for (let i = 0; i < 2; i += 1) {
         const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
         reopenings.push(opened);
-        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+        const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
         const kept = Boolean(reply?.summary?.id) ? reply.items.filter((item) => item.type === "assistantMessage"
           && item.text.includes("checkpoint-prefix") && item.text.includes("checkpoint-tail")) : [];
         t.assertions.assert(kept.length === 2 && new Set(kept.map(item => item.id)).size === 2
@@ -154,7 +154,7 @@ contractCase(
 );
 
 async function rounds(session: Session) {
-  const reply = await session.client.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", {
+  const reply = await session.client.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", {
     sessionId: session.sessionId, throughRoundId: null, cursor: null, limit: 10,
   });
   if (!Array.isArray(reply?.rounds)) throw new Error(`session.rounds returned ${typeof reply}`);
@@ -294,7 +294,7 @@ contractCase(
       for (let i = 0; i < 2; i += 1) {
         const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
         reopened.push(opened);
-        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+        const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
         t.assertions.assert(Boolean(reply?.summary?.id), "recovery did not return a snapshot");
         const items = Boolean(reply?.summary?.id) ? reply.items : [];
         const matches = items.filter((item) => item.type === "assistantMessage" && item.text.includes("checkpoint-prefix") && item.text.includes("checkpoint-tail"));

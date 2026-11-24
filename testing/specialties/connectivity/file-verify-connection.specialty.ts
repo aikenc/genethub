@@ -38,7 +38,7 @@ defineSpecialty({
     const started = await cli(["daemon", "start"]);
     t.assertions.assert(started.code === 0, `receiver startup failed: ${scrub(started.stderr)}`);
     const machine = await t.stage("pair", async () => {
-      await t.tools.waitUntil(async () => { const d = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20_000);
+      await t.tools.waitUntil(async () => { const d = await o.client.readScope<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20_000);
       const invite = await act(o.client, "device.invite", null);
       if (!(Boolean(invite?.expiresAt))) throw new Error("source invite failed");
       const paired = await cli(["machine", "pair", invite.code, "--endpoint", link.url, "--name", "verify-connection"]);

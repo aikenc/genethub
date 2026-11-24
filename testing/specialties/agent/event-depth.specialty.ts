@@ -47,7 +47,7 @@ async function complete(opened: Opened, t: CaseContext, id: string, events: Even
 }
 
 async function snapshot(opened: Opened, id: string) {
-  const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
+  const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
   if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
   return reply;
 }
@@ -139,7 +139,7 @@ eventCase("late-client-reads-completion", "A client connecting after completion 
   await complete(opened, t, id, events, "Complete before observer.", "persist for observer");
   const observer = await t.flows.main.openSecondClient(opened, "late-agent-observer");
   try {
-    const reply = await observer.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
+    const reply = await observer.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
     t.assertions.assert(Boolean(reply?.summary?.id) && reply.summary.id === id && reply.items.length > 0, "late client saw no completed timeline");
   } finally { observer.close(); }
 });

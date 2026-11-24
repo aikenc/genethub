@@ -23,7 +23,7 @@ defineJourney(
       await t.flows.main.sendPrompt(opened.client, sessionId, "hello");
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnCompleted"), 45_000);
       await opened.client.call({ type: "session.configure", payload: { sessionId, effortId: "low" } });
-      const got = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      const got = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       t.assertions.assert(Boolean(got?.summary?.id), `session.get returned ${typeof got}`);
       t.assertions.assert(
         Boolean(got?.summary?.id) && got.summary.effortId === "low",

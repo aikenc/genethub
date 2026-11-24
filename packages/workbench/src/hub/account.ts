@@ -1,5 +1,4 @@
 import { useWorkbench } from "../session/store";
-import { readScope } from "../protocol/scopes";
 import type { Host } from "../host";
 
 /**
@@ -24,7 +23,7 @@ import type { Host } from "../host";
 export async function openAccount(host: Host): Promise<void> {
   const { client, claimLink } = useWorkbench.getState();
   try {
-    const hub = client && await readScope(client, "hub-status");
+    const hub = client && await client.readScope("hub-status");
     if (useWorkbench.getState().client !== client) return;
     if (hub?.state !== "paired") {
       useWorkbench.setState({ notice: "这台机器还没有连到 Hub，还没有账户可以打开。" });

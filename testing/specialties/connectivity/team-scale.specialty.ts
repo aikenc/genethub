@@ -77,7 +77,7 @@ for (const bodies of ["all", "focused", "focused-separate-control", "focused-bud
       while (performance.now() - begin < 30000) {
         await Promise.all(fleet.nodes.map(async node => {
           const start = performance.now();
-          try { const reply = await node.control.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); if (!Array.isArray(reply)) rpcErrors++; }
+          try { const reply = await node.control.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); if (!Array.isArray(reply)) rpcErrors++; }
           catch { rpcErrors++; }
           samples.push(performance.now() - start);
         }));

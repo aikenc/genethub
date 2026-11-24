@@ -76,7 +76,7 @@ defineJourney(
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       const listed = await (async (): Promise<Info[]> => {
-        const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        const reply = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         if (!Array.isArray(reply)) throw new Error(`workspace.list returned ${typeof reply}`);
         return reply as unknown as Info[];
       })();
@@ -90,7 +90,7 @@ defineJourney(
         return reply as unknown as Listed[];
       };
       const snapshot = async (sessionId: string): Promise<{ items: Item[]; summary: { status: string } }> => {
-        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
         if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
         return reply as unknown as { items: Item[]; summary: { status: string } };
       };

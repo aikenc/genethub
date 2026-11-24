@@ -55,7 +55,7 @@ defineSpecialty({
       const scoped = workspaces.slice(0, 10).map(workspaceId => readAllSessions(o.client, workspaceId, true));
       const [all, subsets, processes] = await Promise.all([
         Promise.all(bulk), Promise.all(scoped),
-        o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: o.workspaceId }),
+        o.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: o.workspaceId }),
       ]);
       t.assertions.assert(all.every(reply => Array.isArray(reply) && reply.length === 400 && reply.every(s => expected.has(s.id)) && new Set(reply.map(s => s.id)).size === 400), "a complete catalog lost rows under resident Agent load");
       t.assertions.assert(subsets.every((reply, i) => Array.isArray(reply) && reply.length === 4 && reply.every(s => s.workspaceId === workspaces[i])), "scoped readers received another project snapshot");

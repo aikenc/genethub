@@ -130,7 +130,7 @@ defineSpecialty(
         opened,
         "root-restart",
       );
-      const durable = await afterRestart.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const durable = await afterRestart.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(
         Array.isArray(durable) &&
           JSON.stringify(durable.find((w) => w.id === id)?.folders) ===

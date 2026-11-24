@@ -108,7 +108,7 @@ defineSpecialty({
       `the cursor did not return exactly the renamed session: ${JSON.stringify(renamed.sessions.map((s: { id: string }) => s.id))}`);
 
     const page = async (workspaceId: string | null) => {
-      const [page] = await r.client.readObject<SessionPageResult[]>("session.page", { requests: [{ workspaceId, limit: 100, cursor: null }], includeArchived: false });
+      const [page] = await r.client.readScope<SessionPageResult[]>("session.page", { requests: [{ workspaceId, limit: 100, cursor: null }], includeArchived: false });
       if (!page || page.error) throw Error(page?.error ?? "missing session page");
       return page.sessions;
     };

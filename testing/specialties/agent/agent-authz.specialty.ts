@@ -93,7 +93,7 @@ async function startLogin(t: CaseContext, client: Client, agentId: string): Prom
 }
 
 const pendingIds = async (client: Client) => {
-  const reply = await client.readObject<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
+  const reply = await client.readScope<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
   if (!Array.isArray(reply)) throw new Error(`agent.requests returned ${typeof reply}`);
   return reply.map((item) => item.id);
 };

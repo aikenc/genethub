@@ -18,7 +18,7 @@ export function ProviderConfigurationCard({ request, sessionId }: { request: Per
     setKey(""); setOperation(null); setAuthority(null); setError(null);
     if (client) void Promise.all([
       client.act("provider.operation", { sessionId, type: "get", actionId }),
-      client.readObject<CallerAuthority>("caller.authority"),
+      client.readScope<CallerAuthority>("caller.authority"),
     ])
       .then(([reply, access]) => {
         if (disposed) return;

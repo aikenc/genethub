@@ -47,7 +47,7 @@ defineSpecialty({
     const account = hub.browser();
     await hub.signInOwner(account); await hub.approvePairing(account, pair.userCode);
     await t.tools.waitUntil(async () => {
-      const status = await opened!.client.readObject<HubStatus>("hub-status");
+      const status = await opened!.client.readScope<HubStatus>("hub-status");
       return status.state === "paired" && status.online;
     }, 45_000);
     // Share credentials stay in memory. Browser traces would capture fragment tokens.
@@ -147,11 +147,11 @@ defineSpecialty({
     }
     const sharedWorkspaceId = opened.workspaceId;
     await t.assertions.expectProtocolCode(
-      () => shared!.readObject("workspace.sessionCounts", { workspaceId: sharedWorkspaceId }),
+      () => shared!.readScope("workspace.sessionCounts", { workspaceId: sharedWorkspaceId }),
       "forbidden",
     );
     let settingsDenied = false;
-    try { await shared.readObject("settings"); } catch { settingsDenied = true; }
+    try { await shared.readScope("settings"); } catch { settingsDenied = true; }
     t.assertions.assert(settingsDenied, "share admitted the settings sync source");
     let denied = false;
     try { await shared.preview(opened.workspaceId, `${opened.rootHandle}/private.txt`); } catch { denied = true; }

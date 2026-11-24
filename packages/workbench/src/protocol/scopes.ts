@@ -6,10 +6,6 @@ import type { ActionArgs, Client, RegisteredAction } from "./client";
 
 type Scope = keyof RegisteredViews;
 
-export function readScope<Name extends Scope>(client: Client, name: Name, query?: RegisteredViews[Name]["query"]) {
-  return client.readObject<RegisteredViews[Name]["value"]>(name, query);
-}
-
 const absent = {
   snapshot: () => undefined,
   subscribe: () => () => {},
@@ -50,7 +46,7 @@ export async function* readPages<Page extends { nextCursor: string | null }>(rea
 
 /** A bounded group of pages from one authenticated source. */
 export async function readSessionPages(client: Client, requests: SessionPageRequest[], includeArchived: boolean) {
-  const pages = await client.readObject<SessionPageResult[]>("session.page", { requests, includeArchived }, { timeoutMs: 30_000 });
+  const pages = await client.readScope<SessionPageResult[]>("session.page", { requests, includeArchived }, { timeoutMs: 30_000 });
   if (!Array.isArray(pages) || pages.length !== requests.length ||
       pages.some((page, index) => page.workspaceId !== requests[index]!.workspaceId)) {
     throw new Error("目标机器没有返回所需的会话页。");

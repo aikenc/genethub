@@ -22,7 +22,7 @@ defineJourney(
       const logFile = path.join(t.env.data, "logs", "daemon.log");
       mkdirSync(path.dirname(logFile), { recursive: true });
       appendFileSync(logFile, "WARN claude: Invalid API key\n");
-      const log = await opened.client.readObject<LogTail>("log.tail", { name: null });
+      const log = await opened.client.readScope<LogTail>("log.tail", { name: null });
       t.assertions.assert(
         log.text.includes("Invalid API key"),
         `the log is missing what it was opened for: ${log.text.slice(-400)}`,

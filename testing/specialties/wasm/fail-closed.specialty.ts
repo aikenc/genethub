@@ -112,10 +112,10 @@ defineSpecialty(
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       const began = Date.now();
-      const reply = await opened.client.readObject<SpeechCapabilities>("speech-capabilities");
+      const reply = await opened.client.readScope<SpeechCapabilities>("speech-capabilities");
       t.assertions.assert(Date.now() - began < 5_000, "speech.capabilities blocked the guest");
       t.assertions.assert(typeof reply.protocolVersion === "number" && typeof reply.runtime?.id === "string", "speech-capabilities returned an invalid runtime");
-      const context = await opened.client.readObject<SpeechContextPack>("speech.context.preview", {
+      const context = await opened.client.readScope<SpeechContextPack>("speech.context.preview", {
         workspaceId: opened.workspaceId, draft: "请检查现有项目",
       });
       t.assertions.assert(Array.isArray(context.terms), "speech context source did not return a context pack");

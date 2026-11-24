@@ -69,7 +69,7 @@ for (const { warm, ackDelay, ackStart } of [{ warm: false, ackDelay: 0, ackStart
       const at = performance.now();
       const rows = i % 2
         ? await readAllSessions(control, null, false)
-        : await control.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        : await control.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       latency.push(Math.round(performance.now() - at));
       replyBytes.push({ operation: i % 2 ? "session.page" : "workspace.list", bytes: Buffer.byteLength(JSON.stringify(rows)) });
       t.assertions.assert(Array.isArray(rows), "weak reverse-link management failed");

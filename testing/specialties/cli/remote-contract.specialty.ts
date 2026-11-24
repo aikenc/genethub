@@ -21,15 +21,15 @@ async function fixture(t:CaseContext,run:(f:{opened:Opened;caller:Opened;machine
     const json=async(args:string[])=>{const result=await cli(args);return parseJson(result.stdout) as unknown as Reply;};
     await configureRelay(opened.client, {relayUrl:relay.origin,joinToken:relay.joinToken,channelCount:1});
     let endpoint="";
-    await t.tools.waitUntil(async()=>{const r=await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");if(!Array.isArray(r?.devices))return false;endpoint=r.remote.rendezvousUrl??"";return r.remote.online&&endpoint!=="";},15000);
+    await t.tools.waitUntil(async()=>{const r=await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");if(!Array.isArray(r?.devices))return false;endpoint=r.remote.rendezvousUrl??"";return r.remote.online&&endpoint!=="";},15000);
     const invite=await act(opened.client, "device.invite", null);if(!(Boolean(invite?.expiresAt)))throw new Error("no invite");
     const paired=await cli(["machine","pair",invite.code,"--endpoint",endpoint,"--name","TS CLI parity"]);
     const pairedReply=parseJson(paired.stdout) as unknown as Reply;
     t.assertions.assert(paired.code===0,"CLI pairing failed");
     const machine=pairedReply.data.machine.machineId as string;
-    const listed=await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");if(!Array.isArray(listed?.devices))throw new Error("no paired devices");
+    const listed=await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");if(!Array.isArray(listed?.devices))throw new Error("no paired devices");
     const device=listed.devices.find(d=>d.name==="TS CLI parity")?.id;if(!device)throw new Error("CLI device missing");
-    const settled=async(session:string)=>{let seq=0;await t.tools.waitUntil(async()=>{const r=await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:session });if(!Boolean(r?.summary?.id))return false;seq=r.seq;return r.summary.status==="idle";},30000);return seq;};
+    const settled=async(session:string)=>{let seq=0;await t.tools.waitUntil(async()=>{const r=await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:session });if(!Boolean(r?.summary?.id))return false;seq=r.seq;return r.summary.status==="idle";},30000);return seq;};
     await run({opened,caller,machine,device,cli,json,settled});
   }finally{caller?.client.close();caller?.daemon.stop();await caller?.mock.stop();opened.client.close();opened.daemon.stop();await opened.mock.stop();relay.stop();}
 }

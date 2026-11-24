@@ -31,9 +31,9 @@ defineJourney(
       onError: message => { observationError = message; },
     }).subscribe(objects => { directory = fileTreeFromSync(objects); });
     try {
-      const listing = await opened.client.readObject<DirectoryListing>("directory.list", { path: t.env.workspace });
+      const listing = await opened.client.readScope<DirectoryListing>("directory.list", { path: t.env.workspace });
       t.assertions.assert(listing.directories.some(entry => entry.name === "src"), "directory picker did not list src");
-      await t.assertions.expectProtocolCode(() => opened.client.readObject("directory.list", { path: [] }), "badRequest");
+      await t.assertions.expectProtocolCode(() => opened.client.readScope("directory.list", { path: [] }), "badRequest");
       const tree = fileTreeFromSync(await opened.client.readScope("file-tree", { workspaceId: opened.workspaceId, path: null, depth: 3 }));
       await t.tools.waitUntil(() => directory?.children?.some(node => node.name === "main.rs") ?? false, 10000);
       const children = tree.children ?? [];

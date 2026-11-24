@@ -108,7 +108,7 @@ defineSpecialty({
     await page.waitForTimeout(6500);
     const events = await page.evaluate(() => window.catalogEvidence);
     const afterCut = events.slice(beforeCut.length);
-    const body = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: ids[6]!, recentRounds: 1 });
+    const body = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: ids[6]!, recentRounds: 1 });
     t.assertions.assert(Boolean(body?.summary?.id), "last selected session disappeared");
     t.note(JSON.stringify({ catalog: 802, visited: 7, activeBody, burstWorkspacePeak: peak(beforeCut.filter(e => e.at >= mark), "workspace.list"),
       workspacePeak: peak(events, "workspace.list"), sessionPeak: peak(events, "session.page"), catalogSyncPeak: peak(events, "catalog.sync"),

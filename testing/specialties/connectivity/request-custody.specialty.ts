@@ -26,9 +26,9 @@ defineSpecialty({
     await t.tools.waitUntil(() => link.stats().forwardedBytes[1]! - before.forwardedBytes[1]! >= 16 * 1024, 3000);
     const cancelled = performance.now(); stream.reset(1);
     const began = performance.now();
-    const reply = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"), queryMs = Math.round(performance.now() - began);
+    const reply = await client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"), queryMs = Math.round(performance.now() - began);
     await new Promise(resolve => setTimeout(resolve, 1500));
-    const next = performance.now(), second = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const next = performance.now(), second = await client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     const secondQueryMs = Math.round(performance.now() - next), observationMs = Math.round(performance.now() - cancelled);
     const sourceStarted = existsSync(join(o.workspaceRoot, "custody-started"));
     t.note(JSON.stringify({ sourceStarted, observationMs, queryMs, secondQueryMs, secondReplyOk: Array.isArray(second), replyOk: Array.isArray(reply), writeState,

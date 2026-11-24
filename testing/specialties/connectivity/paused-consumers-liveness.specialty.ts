@@ -72,7 +72,7 @@ defineSpecialty({
       progress: [progress(0), progress(1)], heartbeats: heartbeats.length };
     for (const stream of streams) stream.reset(1);
     const recoveryStarted = performance.now();
-    const reply = await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").then(
+    const reply = await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").then(
       value => ({ catalog: Array.isArray(value), error: null }),
       error => ({ catalog: false, error: error instanceof Error ? error.name : "unknown" }),
     );

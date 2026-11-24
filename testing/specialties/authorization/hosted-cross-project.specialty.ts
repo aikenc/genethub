@@ -60,7 +60,7 @@ defineSpecialty({
       t.assertions.assert(reply?.type === "session" && reply.data.workspaceId === other.id, `${operation.type} lost its destination to the connection locator`);
       if (reply?.type !== "session") throw new Error(`${operation.type} returned no Session`);
       ids.add(reply.data.id);
-      const snapshot = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:reply.data.id });
+      const snapshot = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:reply.data.id });
       t.assertions.assert(Boolean(snapshot?.summary?.id) && snapshot.summary.workspaceId === other.id && snapshot.summary.cwd === root, `${operation.type} persisted in the wrong workspace`);
     }
     t.assertions.assert(ids.size === operations.length, "independent create/fork/import operations reused a Session identity");

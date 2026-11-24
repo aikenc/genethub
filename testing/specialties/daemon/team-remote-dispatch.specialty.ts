@@ -61,7 +61,7 @@ defineSpecialty({
     const targetRoot = await team("remote-team", true), sourceRoot = await team("source-team", false);
     const attached = await configureRelay(o.client, { relayUrl: relay.origin, joinToken: relay.joinToken });
     if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("target relay attach failed");
-    await t.tools.waitUntil(async () => { const d = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20000);
+    await t.tools.waitUntil(async () => { const d = await o.client.readScope<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20000);
     const invite = await act(o.client, "device.invite", null);
     if (!(Boolean(invite?.expiresAt))) throw new Error("invite failed");
     const otherRoot = await team("other-team", true);
@@ -291,7 +291,7 @@ sys.exit(r.returncode)
     sourceClient = await connectProductClient({ url: sourceEndpoint.wsUrl, localServerProof: { proof: sourceEndpoint.serverProof, ...sourceEndpoint.admission } });
     const sourceAccess = await configureRelay(sourceClient, { relayUrl: relay.origin, joinToken: relay.joinToken });
     if (typeof sourceAccess.online !== "boolean" || !sourceAccess.rendezvousUrl) throw new Error("source reverse relay unavailable");
-    await t.tools.waitUntil(async () => { const d = await sourceClient!.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20000);
+    await t.tools.waitUntil(async () => { const d = await sourceClient!.readScope<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20000);
     const sourceInvite = await act(sourceClient, "device.invite", null);
     if (!(Boolean(sourceInvite?.expiresAt))) throw new Error("source reverse invitation unavailable");
     const reverse = await cliJson(["machine", "pair", sourceInvite.code, "--endpoint", sourceAccess.rendezvousUrl, "--name", "source-definition"], true);

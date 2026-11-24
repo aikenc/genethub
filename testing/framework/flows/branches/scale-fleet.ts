@@ -64,7 +64,7 @@ export async function openScaleFleet(t: CaseContext, machines: number, members: 
       const attached = await configureRelay(opened.client, { relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken, channelCount: count });
       if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("node did not attach to real Relay");
       let lanes = attached.channels ?? [];
-      await t.tools.waitUntil(async () => { const r = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); if (Array.isArray(r?.devices)) lanes = r.remote.channels ?? []; return lanes.length === count && lanes.every(l => l.online); },15000);
+      await t.tools.waitUntil(async () => { const r = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices"); if (Array.isArray(r?.devices)) lanes = r.remote.channels ?? []; return lanes.length === count && lanes.every(l => l.online); },15000);
       const laneUrl = (lane: number) => { const value = new URL(lanes[lane % count]!.url); value.host = new URL(relay.origin).host; return poolOptions.bothLegs ? link.urlFor(value.toString()) : value.toString(); };
       const url = new URL(laneUrl(poolOptions.automatic ? 0 : count > 1 ? 1 : 0));
       node.client = new Client({ onDiagnostic: event => poolOptions.onDiagnostic?.(machine, event), separateDataChannel: poolOptions.automatic ? undefined : false, url: url.toString(), credential: paired.credential, rtcEnabled: false, requestTimeoutMs: 10000,

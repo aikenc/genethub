@@ -39,7 +39,7 @@ defineSpecialty({
     await t.tools.waitUntil(() => seedEvents.some(e => e.type === "turnCompleted" || e.type === "turnFailed"), 30_000);
     t.assertions.assert(!seedEvents.some(e => e.type === "turnFailed"), "historical fixture did not complete");
     const snapshot = async (sessionId: string) => {
-      const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       if (!Boolean(reply?.summary?.id)) throw new Error("missing public snapshot");
       return reply;
     };
@@ -75,11 +75,11 @@ defineSpecialty({
     t.assertions.assert(Object.values(reportProof.matches).every(Boolean), "real Agent confused current state, missing history or delivered result; "+JSON.stringify(reportProof));
     // Visible tool headers deliberately clip long commands. Resolve the existing
     // public process-detail blobs instead of drawing conclusions from that clip.
-    const rounds = await opened.client.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId: observer, cursor: null, throughRoundId: null, limit: 20 });
+    const rounds = await opened.client.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId: observer, cursor: null, throughRoundId: null, limit: 20 });
     if (!Array.isArray(rounds?.rounds) || rounds.nextCursor) throw new Error("missing complete source rounds");
     const tools: TimelineItem[] = [];
     for (const round of rounds.rounds) {
-      const layer = await opened.client.readObject<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId: observer, roundId: round.roundId, cursor: null, limit: 100 });
+      const layer = await opened.client.readScope<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId: observer, roundId: round.roundId, cursor: null, limit: 100 });
       if (!Array.isArray(layer?.trunks) || layer.nextCursor) throw new Error("missing complete source trunks");
       for (const trunk of layer.trunks) {
         const detail = await readTrunk(opened.client, observer, round.roundId, trunk.index);
@@ -99,7 +99,7 @@ defineSpecialty({
     }).join("\n");
     t.assertions.assert(toolInputs.includes("session") && (toolInputs.includes("GENEHUB_CLI") || toolInputs.includes("genet")), "audit did not exercise the public CLI discovery path; inputs=" + toolInputs.slice(-2500));
     const after = await snapshot(target);
-    const inventory = await opened.client.readObject<SessionPageResult[]>("session.page", { requests: [{ workspaceId: opened.workspaceId, cursor: null, limit: 100 }], includeArchived: true });
+    const inventory = await opened.client.readScope<SessionPageResult[]>("session.page", { requests: [{ workspaceId: opened.workspaceId, cursor: null, limit: 100 }], includeArchived: true });
     t.assertions.assert(JSON.stringify(after.items) === JSON.stringify(original.items) && after.summary.updatedAtMs === original.summary.updatedAtMs, "audit changed or resumed the original conversation");
     t.assertions.assert(Array.isArray(inventory) && inventory[0]?.nextCursor == null && inventory[0]?.sessions.length === 56, "read-only audit created duplicate work or lost sessions");
     t.note(`model=${model!.id}; beyondFirstPage=true; currentStateAndHistoricalResult=true; originalUnchanged=true; sessions=56`);

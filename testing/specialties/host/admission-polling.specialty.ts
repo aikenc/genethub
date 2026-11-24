@@ -45,7 +45,7 @@ defineSpecialty({
     }, 45000);
     const ticket = await owner.json<{ url: string; channelCapability: string; channelSecret: string; fabricRouteTicket: string; fabricAuthorizationExpiresAt: string }>(`/app/machines/${machineId}/connect`, { method: "POST" });
     remote = await connectProductClient({ url: ticket.url, channelCredential: { capabilityId: ticket.channelCapability, secret: ticket.channelSecret }, fabricRouteTicket: ticket.fabricRouteTicket, fabricAuthorizationExpiresAt: ticket.fabricAuthorizationExpiresAt });
-    t.assertions.assert(Array.isArray((await remote.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "real Hosted RPC failed");
+    t.assertions.assert(Array.isArray((await remote.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "real Hosted RPC failed");
     await new Promise(resolve => setTimeout(resolve, 22000));
     const gaps = checks.slice(1).map((time, i) => time - checks[i]!);
     t.assertions.assert(checks.length >= 1 && checks.length <= 3 && gaps.every(gap => gap >= 9000), "authority polling is missing or excessive: " + JSON.stringify({ count: checks.length, gaps }));
@@ -55,7 +55,7 @@ defineSpecialty({
     const refused = await owner.fetch(`/app/machines/${machineId}/connect`, { method: "POST" });
     t.assertions.assert(refused.status === 401 || refused.status === 403, "revoked session retained new admission"); await refused.body?.cancel();
     await t.tools.waitUntil(() => remote!.connectionState !== "ready", 15000);
-    t.assertions.assert(Array.isArray((await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "revocation affected independent local owner");
+    t.assertions.assert(Array.isArray((await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "revocation affected independent local owner");
     t.note(JSON.stringify({ idleChecks: checks.length, minimumGapMs: gaps.length ? Math.min(...gaps) : null, freshAdmissionDenied: true }));
   } finally {
     remote?.close(); opened.client.close(); opened.daemon.stop(); await opened.mock.stop();

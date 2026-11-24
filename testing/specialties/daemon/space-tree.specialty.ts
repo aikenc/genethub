@@ -41,7 +41,7 @@ function layTree(data: string): { admin: string; think: string; work: string } {
 type Info = { id: string; name: string; root?: string; folders?: Array<{ path: string }>; agentSpace?: { parentWorkspaceId?: string } };
 
 async function workspaces(opened: Opened): Promise<Info[]> {
-  const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+  const reply = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
   if (!Array.isArray(reply)) throw new Error(`workspace.list returned ${typeof reply}`);
   return reply as unknown as Info[];
 }

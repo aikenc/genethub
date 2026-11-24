@@ -544,7 +544,7 @@ export function useSpeechInput({
       // are in flight; awaiting the original promise below still surfaces it.
       void operation.capturePromise.catch(() => {});
       operation.stage = "capabilities";
-      const capabilities = await target.client.readObject<SpeechCapabilities>("speech-capabilities");
+      const capabilities = await target.client.readScope<SpeechCapabilities>("speech-capabilities");
       if (capabilities.runtimeStatus.state !== "ready") {
         emitSpeechDiagnostic({
           action: "runtime_unavailable",
@@ -581,7 +581,7 @@ export function useSpeechInput({
       });
 
       operation.stage = "context";
-      const context = await target.client.readObject<SpeechContextPack>("speech.context.preview", {
+      const context = await target.client.readScope<SpeechContextPack>("speech.context.preview", {
         workspaceId: target.workspaceId, sessionId: target.sessionId ?? null,
         draft: operation.snapshot.text || null,
       });

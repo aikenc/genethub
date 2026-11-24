@@ -135,7 +135,7 @@ export const OpenProject = forwardRef<
 
   const readDirectory = async (path?: string) => {
     if (!client) throw new Error("设备尚未连接");
-    return client.readObject<DirectoryListing>("directory.list", { path: path ?? null });
+    return client.readScope<DirectoryListing>("directory.list", { path: path ?? null });
   };
 
   const browse = async (path?: string) => {

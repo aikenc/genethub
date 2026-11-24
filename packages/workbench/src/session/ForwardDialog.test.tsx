@@ -102,7 +102,7 @@ const MESSAGES: CapsuleMessage[] = [
 
 function stubClient() {
   return {
-    readObject: async (scope: string) => {
+    readScope: async (scope: string) => {
       if (scope === "round.trunk.list") {
         return { trunks: [], nextCursor: null };
       }
@@ -266,7 +266,7 @@ describe("ForwardDialog", () => {
     ];
     let trunkLists = 0;
     const countingClient = {
-      readObject: async (scope: string) => {
+      readScope: async (scope: string) => {
         if (scope === "round.trunk.list") {
           trunkLists += 1;
           return { trunks: [], nextCursor: null };

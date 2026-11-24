@@ -16,7 +16,7 @@ const MACHINE = "办公室-Mac";
 const NAME = `${MACHINE}管理员`;
 
 async function list(opened: Opened): Promise<Info[]> {
-  const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+  const reply = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
   if (!Array.isArray(reply)) throw new Error(`workspace.list returned ${typeof reply}`);
   return reply as unknown as Info[];
 }

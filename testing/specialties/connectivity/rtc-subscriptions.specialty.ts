@@ -46,7 +46,7 @@ defineSpecialty(
         throw new Error("Relay attachment did not return a rendezvous URL");
       const url = attached.rendezvousUrl;
       await t.tools.waitUntil(async () => {
-        const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+        const devices = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
         return Array.isArray(devices?.devices) && devices.remote.online;
       }, 20000);
       const invite = await act(opened.client, "device.invite", null);
@@ -159,7 +159,7 @@ client.connect();
         await page.waitForTimeout(5_000);
         const held = await page.evaluate(async () => {
           const p = (window as any).probe;
-          const reply = await p.client.readObject("workspace-list");
+          const reply = await p.client.readScope("workspace-list");
           return {
             catalog: Array.isArray(reply),
             state: p.client.connectionState,
@@ -179,7 +179,7 @@ client.connect();
       await page.evaluate(async (id) => {
         const p = (window as any).probe;
         await p.attach(id);
-        await p.client.readObject("workspace-list");
+        await p.client.readScope("workspace-list");
       }, sessionId);
       opened.mock.script({ text: "subscription result" });
       await t.flows.main.sendPrompt(opened.client, sessionId, "Respond briefly.");
@@ -210,7 +210,7 @@ client.connect();
       await page.waitForFunction(offset => (window as any).probe.repairs.length > offset, beforeUpgrade, { timeout: 10000 });
       relay.process.kill("SIGSTOP");
       try {
-        await page.evaluate(() => (window as any).probe.client.readObject("workspace-list"));
+        await page.evaluate(() => (window as any).probe.client.readScope("workspace-list"));
         await act(opened.client, "session.updateMeta", { sessionId, title: "during-baseline-outage" });
         await page.waitForFunction(() => (window as any).probe.events.some((e: any) => e.event.type === "titleChanged" && e.event.title === "during-baseline-outage"), null, { timeout: 10000 });
         t.assertions.assert(await page.evaluate(() => (window as any).probe.client.connectionState === "ready"), "healthy RTC was lost with the relay");
@@ -231,7 +231,7 @@ client.connect();
       }, beforeFault, { timeout: 30000 }).catch(diagnosticFailure);
       const afterFault = await page.evaluate(async () => {
         const p = (window as any).probe;
-        const reply = await p.client.readObject("workspace-list");
+        const reply = await p.client.readScope("workspace-list");
         return { catalog: Array.isArray(reply), state: p.client.connectionState };
       }).catch(diagnosticFailure);
       t.assertions.assert(afterFault.catalog && afterFault.state === "ready", "new connection did not recover ordinary RPC");
@@ -243,7 +243,7 @@ client.connect();
         p.events.length = 0;
       }, sessionId);
       await act(opened.client, "session.updateMeta", { sessionId, title: "while-unsubscribed" });
-      await page.evaluate(() => (window as any).probe.client.readObject("workspace-list"));
+      await page.evaluate(() => (window as any).probe.client.readScope("workspace-list"));
       const evidence = await page.evaluate(() => {
         const p = (window as any).probe;
         return { count: p.events.length, operations: p.operations };

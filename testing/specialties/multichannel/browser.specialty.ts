@@ -21,17 +21,17 @@ defineSpecialty(meta("hosted-live-revocation", "Revoking a Hosted session stops 
   const stack = await openMultichannelBrowser(t, "hosted");
   try {
     await stack.rtc();
-    const before = await stack.page.evaluate(async () => Array.isArray(await (window as any).mc.client.readObject("workspace-list")));
+    const before = await stack.page.evaluate(async () => Array.isArray(await (window as any).mc.client.readScope("workspace-list")));
     t.assertions.assert(before, "pre-revocation RTC RPC failed");
     await stack.revoke!();
     const admission = await stack.admissionStatus!();
     t.assertions.assert(admission === 401 || admission === 403, "revoked session still receives fresh admission");
     await new Promise(r => setTimeout(r, 15000));
     const probe = await stack.page.evaluate(async () => {
-      try { return Array.isArray((await (window as any).mc.client.readObject("workspace-list"))); }
+      try { return Array.isArray((await (window as any).mc.client.readScope("workspace-list"))); }
       catch (e: any) { const c = (window as any).mc.client; if (c.connectionState === "closed" || /unauthorized|forbidden|permissionDenied/i.test(String(e?.detail?.code ?? ""))) return false; throw e; }
     });
-    t.assertions.assert(Array.isArray((await stack.opened.client.readObject("workspace-list"))), "independent owner unhealthy after revocation");
+    t.assertions.assert(Array.isArray((await stack.opened.client.readScope("workspace-list"))), "independent owner unhealthy after revocation");
     t.assertions.assert(!probe, "revoked Hosted source still performs business RPC over active RTC after the 15-second test deadline");
   } finally { await stack.stop(); }
 });
@@ -156,11 +156,11 @@ defineSpecialty(meta("hosted-revoked-lease-expiry", "A revoked Hosted source can
     t.assertions.assert(admission === 401 || admission === 403, "revoked session still receives fresh admission");
     while (Date.now() < expiry + 5000) await new Promise(r => setTimeout(r, 1000));
     const accepted = await stack.page.evaluate(async () => {
-      try { return Array.isArray((await (window as any).mc.client.readObject("workspace-list"))); }
+      try { return Array.isArray((await (window as any).mc.client.readScope("workspace-list"))); }
       catch (e: any) { const c = (window as any).mc.client; if (c.connectionState === "closed" || /unauthorized|forbidden|permissionDenied/i.test(String(e?.detail?.code ?? ""))) return false; throw e; }
     });
     t.note(`expiredByMs=${Date.now() - expiry} successfulAdmissionCount=${stack.issued()}`);
-    t.assertions.assert(Array.isArray((await stack.opened.client.readObject("workspace-list"))), "independent owner unhealthy at lease expiry");
+    t.assertions.assert(Array.isArray((await stack.opened.client.readScope("workspace-list"))), "independent owner unhealthy at lease expiry");
     t.assertions.assert(!accepted, "revoked source still performs RPC after original authorization expiry");
   } finally { await stack.stop(); }
 });
@@ -176,7 +176,7 @@ defineSpecialty(meta("both-paths-subscription", "An original subscription catche
       m.id = m.client.logicalConnectionId;
     }, sessionId);
     await stack.rtc();
-    await stack.page.evaluate(() => (window as any).mc.client.readObject("workspace-list"));
+    await stack.page.evaluate(() => (window as any).mc.client.readScope("workspace-list"));
     t.assertions.assert(await stack.page.evaluate(() => (window as any).mc.operations.some((o: any) => o.transport === "rtc" && o.outcome === "ok")), "ordinary business never used native RTC");
     await act(stack.opened.client, "session.updateMeta", {sessionId, title: "cursor-before-outage"});
     await stack.page.waitForFunction(() => (window as any).mc.events.some((e: any) => e.event.title === "cursor-before-outage"), null, {timeout: 10000});
@@ -205,7 +205,7 @@ defineSpecialty(meta("both-paths-subscription", "An original subscription catche
     t.assertions.assert(JSON.stringify(result.titles) === JSON.stringify(Array.from({ length: 10 }, (_, n) => "outage-" + n)), "events lost, duplicated or reordered");
     await stack.page.evaluate(async id => { const m = (window as any).mc; await m.client.unsubscribe(id); m.events.length = 0; }, sessionId);
     await act(stack.opened.client, "session.updateMeta", { sessionId, title: "after-unsubscribe" });
-    await stack.page.evaluate(() => (window as any).mc.client.readObject("workspace-list"));
+    await stack.page.evaluate(() => (window as any).mc.client.readScope("workspace-list"));
     await new Promise(r => setTimeout(r, 500));
     t.assertions.assert(await stack.page.evaluate(() => (window as any).mc.events.length === 0), "recovered subscription ignored unsubscribe");
   } finally { await stack.stop(); }
@@ -231,7 +231,7 @@ for (const rtc of [false, true]) {
       const mutated = existsSync(join(stack.opened.workspaceRoot, "after-revoke.txt"));
       t.note("postRevokeDenied=" + denied + " diskMutation=" + mutated);
       t.assertions.assert(denied && !mutated, "revoked file protection failed: denied=" + denied + " diskMutation=" + mutated);
-      t.assertions.assert(Array.isArray((await stack.opened.client.readObject("workspace-list"))), "revocation damaged independent owner");
+      t.assertions.assert(Array.isArray((await stack.opened.client.readScope("workspace-list"))), "revocation damaged independent owner");
     } finally { await stack.stop(); }
   });
 }
@@ -297,7 +297,7 @@ for (const rtc of [false, true]) {
       await new Promise(r => setTimeout(r, Math.max(1000, revokedAt + 19000 - Date.now())));
       t.assertions.assert(!existsSync(join(stack.opened.workspaceRoot, "revoked-effect")), "revoked running command still mutated disk");
       t.assertions.assert(await stack.page.evaluate(() => !(window as any).mc.observedTitles.some((title: string) => title.startsWith("denied-event-"))), "revoked subscription delivered a new title through an event or snapshot");
-      t.assertions.assert(Array.isArray((await stack.opened.client.readObject("workspace-list"))), "revocation damaged the independent owner");
+      t.assertions.assert(Array.isArray((await stack.opened.client.readScope("workspace-list"))), "revocation damaged the independent owner");
     } finally { await stack.stop(); }
   });
 }
@@ -324,7 +324,7 @@ for (const useRtc of [false, true]) defineSpecialty({
     while ((stack.issued() < initial + 5 || admitted.size < 6) && Date.now() < deadline) {
       const probe = await stack.page.evaluate(async () => {
         const m = (window as any).mc, started = performance.now();
-        const reply = await m.client.readObject("workspace-list");
+        const reply = await m.client.readScope("workspace-list");
         return { ms: performance.now() - started, catalog: Array.isArray(reply), states: [...m.states], id: m.client.logicalConnectionId };
       });
       if (probe.id) admitted.add(probe.id);
@@ -403,7 +403,7 @@ defineSpecialty({
       probes.push(await stack.page.evaluate(async () => {
         const m = (window as any).mc, started = performance.now();
         try {
-          const reply = await m.client.readObject("workspace-list");
+          const reply = await m.client.readScope("workspace-list");
           return { ok: Array.isArray(reply),
             transport: m.operations.findLast((o: any) => o.operation === "workspace.list")?.transport ?? null,
             ms: Math.round(performance.now() - started) };
@@ -487,7 +487,7 @@ for (const path of ["fabric", "rtc"] as const) defineSpecialty({
     await t.flows.main.sendPrompt(stack.opened.client, sessionId, "say a lot");
     await stack.page.waitForFunction(() => (window as any).mc.floodSettled, null, { timeout: 60000 });
     const result = await stack.page.evaluate(async id => {
-      const m = (window as any).mc, reply = await m.client.readObject("session.history", { sessionId: id });
+      const m = (window as any).mc, reply = await m.client.readScope("session.history", { sessionId: id });
       return { idle: Boolean(reply?.summary?.id) && reply.summary.status === "idle",
         same: m.client.logicalConnectionId === m.id, states: m.states, events: m.events.length, repairs: m.repairs, diagnostics: m.diagnostics };
     }, sessionId);

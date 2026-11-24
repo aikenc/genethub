@@ -41,7 +41,7 @@ export async function reconnectAfterStop(input: {
   if (!registered) throw new Error("pre-restart workspace registration failed");
   const workspaceId = registered.id;
   await act(firstClient, "workspace.rename", { workspaceId, name: "persisted-network-workspace" });
-  const before = await firstClient.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+  const before = await firstClient.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
   const oldLogicalId = firstClient.logicalConnectionId;
   firstClient.close();
   first.stop();
@@ -51,7 +51,7 @@ export async function reconnectAfterStop(input: {
     ...secondEndpoint,
     redial: async () => daemonEndpoint(second),
   });
-  const after = await secondClient.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+  const after = await secondClient.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
   const newLogicalId = secondClient.logicalConnectionId;
   secondClient.close();
   second.stop();

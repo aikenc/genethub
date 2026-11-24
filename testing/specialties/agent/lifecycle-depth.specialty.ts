@@ -136,7 +136,7 @@ lifecycleCase(
       await t.tools.waitUntil(() => logs.every((events) => events.some((event) => event.type === "turnStarted")), 30_000);
       clients.slice(0, 3).forEach((client) => client.close());
       await t.tools.waitUntil(() => logs.slice(3).every((events) => events.some((event) => event.type === "turnCompleted")), 45_000);
-      const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(Array.isArray(listed), "daemon failed after fanout cleanup");
     } finally {
       clients.forEach((client) => client.close());

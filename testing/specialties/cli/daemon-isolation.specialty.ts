@@ -128,6 +128,6 @@ defineSpecialty(meta("session-locks-release-in-wasm", "Deleting sessions and det
     await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: opened.workspaceId });
     await t.tools.waitUntil(() => openLockDescriptors(pid, owner) === 0 && openLockDescriptors(pid, secondWriter) === 0, 5000);
     t.assertions.assert(await externalLock(t, owner) === 0 && await externalLock(t, secondWriter) === 0, "detached workspace still excludes another lock owner");
-    t.assertions.assert(Array.isArray((await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "daemon died to release its locks");
+    t.assertions.assert(Array.isArray((await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "daemon died to release its locks");
   } finally { opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
 });

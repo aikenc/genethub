@@ -38,7 +38,7 @@ for (const hubEnabled of [false, true]) {
         if (pairing.state !== "pairing") throw new Error("Hub pairing did not start");
         await hub.approvePairing(owner, pairing.userCode);
         await t.tools.waitUntil(async () => {
-          const state = await opened.client.readObject<HubStatus>("hub-status");
+          const state = await opened.client.readScope<HubStatus>("hub-status");
           return state.state === "paired";
         }, 30000);
       }

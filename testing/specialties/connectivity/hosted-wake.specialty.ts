@@ -81,7 +81,7 @@ defineSpecialty({
     });
     const restored = await stack.page.evaluate(async () => {
       const mc = (window as any).mc;
-      const reply = await mc.client.readObject("workspace-list");
+      const reply = await mc.client.readScope("workspace-list");
       return { reply, rtc: mc.client.rtcState, states: mc.states };
     });
     t.assertions.assert(restored.rtc === "disabled", "test unexpectedly relied on RTC");

@@ -50,7 +50,7 @@ export async function openMultichannelBrowser(t: CaseContext, mode: "rendezvous"
       if (pairing.state !== "pairing") throw new Error("public hub.pair did not begin pairing");
       await hub.approvePairing(owner, pairing.userCode);
       await t.tools.waitUntil(async () => {
-        const status = await opened!.client.readObject<HubStatus>("hub-status");
+        const status = await opened!.client.readScope<HubStatus>("hub-status");
         return status.state === "paired";
       }, 45000);
       let machineId = "";
@@ -85,7 +85,7 @@ export async function openMultichannelBrowser(t: CaseContext, mode: "rendezvous"
       if (typeof remote.online !== "boolean" || !remote.rendezvousUrl) throw new Error("remote attachment failed");
       const url = remote.rendezvousUrl;
       await t.tools.waitUntil(async () => {
-        const r = await opened!.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+        const r = await opened!.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
         return Array.isArray(r?.devices) && r.remote.online;
       }, 20000);
       const invite = await act(opened.client, "device.invite", null);

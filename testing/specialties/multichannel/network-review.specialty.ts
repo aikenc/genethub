@@ -36,7 +36,7 @@ defineSpecialty(meta("rtc-preview-pacing",
       return { bytes: r.bytes.length, hash, logical: m.client.logicalConnectionId,
         operation: m.operations.filter((o: any) => o.operation === "asset.preview").at(-1) };
     }, {workspace: stack.opened.workspaceId, path: `${stack.opened.rootHandle}/rtc-review.png`});
-    const support = await stack.page.evaluate(() => (window as any).mc.client.diagnostics());
+    const support = await stack.page.evaluate(() => (window as Window & { mc?: {client: import("@genehub/workbench/client").Client} }).mc!.client.readScope("diagnostics.snapshot"));
     t.assertions.assert(support.events.some((e: any) => e.operation === "data.endpoint" && e.code === "rtc" && e.outcome === "online"), "active RTC path is missing from support snapshot");
     const after = stack.fabric.bytes();
     const summary = `bytes=${result.bytes} digestMatches=${result.hash === digest} retained=${result.logical === logical} transport=${result.operation?.transport} fabricServerDelta=${after.server - before.server}`;

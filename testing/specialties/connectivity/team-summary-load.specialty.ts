@@ -17,7 +17,7 @@ defineSpecialty({
   const sourceSockets = new Set<WebSocket>();
   const active=new Set<string>();
   const targets:Target[]=fleet.nodes.map((n,i)=>({id:String(i),deviceHandle:n.opened.client.identity!.machineId,label:`Team ${i}`,kind:"remote",online:true}));
-  const endpoints=await Promise.all(fleet.nodes.map(async n=>{const r=await n.opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");if(!Array.isArray(r?.devices)||!r.remote.channels?.[0])throw new Error("primary node missing");const u=new URL(r.remote.channels[0].url);u.host=new URL(fleet.relay.origin).host;return {url:fleet.link.urlFor(u.toString())};}));
+  const endpoints=await Promise.all(fleet.nodes.map(async n=>{const r=await n.opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");if(!Array.isArray(r?.devices)||!r.remote.channels?.[0])throw new Error("primary node missing");const u=new URL(r.remote.channels[0].url);u.host=new URL(fleet.relay.origin).host;return {url:fleet.link.urlFor(u.toString())};}));
   // Derive a fresh paired authority through the public invitation path for
   // the real product consumer, independently of the body's existing viewers.
   const credentials=await Promise.all(fleet.nodes.map(async n=>{const p=await t.flows.main.pairDevice(n.opened.client,n.opened.daemon,"summary-viewer");p.client.close();return p.credential;}));
@@ -49,7 +49,7 @@ defineSpecialty({
     await t.tools.waitUntil(()=>fleet.nodes.every(n=>readControlledAgentJournal(n.agent).filter(e=>e.event==="answered").length===20),30000);
     await t.tools.waitUntil(()=>completed.size===200,30000);
     let exactBodies=0;const expectedBody=Array.from({length:200},(_,i)=>`f${i} `).join("");
-    await Promise.all(fleet.nodes.map(async n=>{for(const id of n.sessions){const r=await n.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:id, recentRounds:1 });if(Boolean(r?.summary?.id)){const text=r.items.filter(v=>v.type==="assistantMessage").map(v=>v.type==="assistantMessage"?v.text:"").join("");if(createHash("sha256").update(text).digest("hex")===createHash("sha256").update(expectedBody).digest("hex"))exactBodies++;}}}));
+    await Promise.all(fleet.nodes.map(async n=>{for(const id of n.sessions){const r=await n.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:id, recentRounds:1 });if(Boolean(r?.summary?.id)){const text=r.items.filter(v=>v.type==="assistantMessage").map(v=>v.type==="assistantMessage"?v.text:"").join("");if(createHash("sha256").update(text).digest("hex")===createHash("sha256").update(expectedBody).digest("hex"))exactBodies++;}}}));
     t.note(JSON.stringify({bodyEvents,repairs,bodyCompletions:completed.size,exactBodies,nativeSources:10,members:200,refreshes:3,sockets,socketsAfter,peakSockets,peakClosingSockets,sessionPages:lists,workspaceLists:workspaces,summaryBodyGets:gets,summarySubscriptions:subscribes,maxConcurrentSources:peak,refreshMs:times.map(Math.round),firstReadyMs:firstReadyMs.map(Math.round),sourceCounts:fleet.nodes.map(n=>({prompt:readControlledAgentJournal(n.agent).filter(e=>e.event==="prompt").length,answered:readControlledAgentJournal(n.agent).filter(e=>e.event==="answered").length}))}));
     t.assertions.assert(exactBodies===200&&completed.size===200,"summary pressure lost a source body or completion");
     // Once every source has been read, background refreshes keep the live

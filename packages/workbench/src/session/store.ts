@@ -1,4 +1,3 @@
-import { readScope } from "../protocol/scopes";
 import type { ProviderOperationReceipt } from "@genehub/proto";
 import { savedInputReceipts, saveInputReceipt, rememberDraftIdentity, draftIdentities, forgetDraftIdentity, saveLocalValue, localValue, hasUnreadReply } from "./localConversation";
 import type {
@@ -934,7 +933,7 @@ return create<WorkbenchState>((set, get) => ({
     const client = require_(get().client);
     const { workspaces: catalog, sessions: summary } = get();
     await changeWorkspaceLifecycle(client, workspaceId, "remove");
-    const remaining = await client.readObject<WorkspaceInfo[]>("workspace-list").catch(error => {
+    const remaining = await client.readScope<WorkspaceInfo[]>("workspace-list").catch(error => {
       throw new Error("设备已确认项目状态变更，目录读取失败。请刷新项目列表。", { cause: error });
     });
     if (get().client !== client) throw new Error("设备已切换");
@@ -986,7 +985,7 @@ return create<WorkbenchState>((set, get) => ({
     await submit().catch(async (error: unknown) => {
       if (get().client !== client ||
           !(error instanceof ConnectionOutcomeUnknownError || error instanceof ClientRequestTimeoutError)) throw error;
-      const receipt = await readScope(client, "agentSpace.receipt", { workspaceId, actionId });
+      const receipt = await client.readScope("agentSpace.receipt", { workspaceId, actionId });
       if (receipt) return receipt;
       if (get().client !== client) throw error;
       return submit();
@@ -1271,7 +1270,7 @@ return create<WorkbenchState>((set, get) => ({
     const sessionId = get().activeSessionId;
     const client = get().client;
     if (!sessionId || !client) return;
-    const reply = await client.readObject<SessionNarrativePage>("session.narrative", { sessionId, itemId });
+    const reply = await client.readScope<SessionNarrativePage>("session.narrative", { sessionId, itemId });
     if (get().client !== client || !Array.isArray(reply?.items)) return;
     patchTimeline(sessionId, set, timeline => ({
       items: mergeHistoryItems(timeline.items, reply.items),
@@ -1284,7 +1283,7 @@ return create<WorkbenchState>((set, get) => ({
     const client = get().client;
     const beforeItemId = get().timeline.historyBefore;
     if (!sessionId || !client || !beforeItemId) return;
-    const page = await client.readObject<SessionSnapshot>("session.history", { sessionId, recentRounds: 10, beforeItemId });
+    const page = await client.readScope<SessionSnapshot>("session.history", { sessionId, recentRounds: 10, beforeItemId });
     if (get().client !== client) return;
     if (!page.historyWindowed) throw new Error("此服务尚不支持历史窗口，请更新服务后重试。");
     patchTimeline(sessionId, set, timeline => ({
@@ -1300,7 +1299,7 @@ return create<WorkbenchState>((set, get) => ({
     if (!sessionId || !client) return;
     return oneAtATime(async () => {
       if (get().client !== client || get().activeSessionId !== sessionId) return;
-      const layer = await client.readObject<RoundLayer>("round.trunk.list", { sessionId, roundId, limit: 20 });
+      const layer = await client.readScope<RoundLayer>("round.trunk.list", { sessionId, roundId, limit: 20 });
       if (get().client === client) applyRoundLayer(sessionId, set, layer);
     });
   },
@@ -1310,7 +1309,7 @@ return create<WorkbenchState>((set, get) => ({
     if (!sessionId || !client) return;
     const cursor = timelineOf(get(), sessionId).roundLayers[roundId]?.nextCursor;
     if (!cursor) return;
-    const older = await client.readObject<RoundLayer>("round.trunk.list", { sessionId, roundId, cursor, limit: 20 });
+    const older = await client.readScope<RoundLayer>("round.trunk.list", { sessionId, roundId, cursor, limit: 20 });
     if (get().client !== client) return;
     patchTimeline(sessionId, set, (timeline) => {
       const existing = timeline.roundLayers[roundId];
@@ -1724,7 +1723,7 @@ return create<WorkbenchState>((set, get) => ({
       if (!sessionId) sessionId = await start(get, set, null);
       if (!sessionId) throw new Error("无法创建用于保存转发草稿的会话");
       const client = require_(get().client);
-      const drafts = await client.readObject<SessionDraft[]>("session.drafts", { sessionId });
+      const drafts = await client.readScope<SessionDraft[]>("session.drafts", { sessionId });
       if (drafts.length >= 5) throw new Error("每个会话最多保存 5 条草稿");
       const next: SessionDraft[] = [...drafts, {
         id: `draft-${crypto.randomUUID()}`,
@@ -1897,7 +1896,7 @@ return create<WorkbenchState>((set, get) => ({
   async listImportableSessions(workspaceId) {
     const client = get().client;
     const listing = await asked(set, () =>
-      require_(client).readObject<SessionImportListing>("session.importList", { workspaceId, limit: 30 }),
+      require_(client).readScope<SessionImportListing>("session.importList", { workspaceId, limit: 30 }),
     );
     return get().client === client ? listing ?? null : null;
   },
@@ -2163,7 +2162,7 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   async loadLog(name) {
-    const log = await asked(set, () => require_(get().client).readObject<LogTail>("log.tail", { name: name ?? null }));
+    const log = await asked(set, () => require_(get().client).readScope<LogTail>("log.tail", { name: name ?? null }));
     if (log) set({ log });
   },
 
@@ -2198,7 +2197,7 @@ return create<WorkbenchState>((set, get) => ({
 
   async probeSpeechRuntime() {
     set({ notice: null });
-    return await asked(set, () => require_(get().client).readObject<SpeechRuntimeStatus>("speech.runtime.probe")) ?? null;
+    return await asked(set, () => require_(get().client).readScope<SpeechRuntimeStatus>("speech.runtime.probe")) ?? null;
   },
 
   async forgetProvider(providerId) {
@@ -2272,8 +2271,8 @@ return create<WorkbenchState>((set, get) => ({
     // The logs and the directory go in up front (proposal §8.4), so the
     // session starts from the failure instead of asking for it.
     const client = require_(state.client);
-    const logs = await asked(set, () => client.readObject<string[]>("agent-logs", { agentId }));
-    const listed = await asked(set, () => client.readObject<AgentInfo[]>("agents"));
+    const logs = await asked(set, () => client.readScope<string[]>("agent-logs", { agentId }));
+    const listed = await asked(set, () => client.readScope<AgentInfo[]>("agents"));
     const dir =
       (listed ?? state.agents).find((agent) => agent.id === agentId)
         ?.dir ?? null;
@@ -2577,7 +2576,7 @@ function openLandingPreview(get: () => WorkbenchState, intent: LandingIntent | n
 async function readAndApplyTrunks(
   get: () => WorkbenchState, set: Setter, client: Client, sessionId: string, refs: TrunkLocator[],
 ): Promise<RoundTrunk[] | null> {
-  const trunks = await client.readObject<RoundTrunk[]>("round.trunk.read", { sessionId, refs });
+  const trunks = await client.readScope<RoundTrunk[]>("round.trunk.read", { sessionId, refs });
   if (get().client !== client) return null;
   if (trunks.length !== refs.length || trunks.some((trunk, index) => trunk.summary.index !== refs[index]?.trunkIndex)) {
     throw new Error("设备未返回完整的轮次记录");
@@ -2622,7 +2621,7 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
     if (retry) {
       let received = false;
       try {
-        const lookup = await client.readObject<SessionNarrativePage>("session.narrative", { sessionId, itemId: input.messageId ?? null });
+        const lookup = await client.readScope<SessionNarrativePage>("session.narrative", { sessionId, itemId: input.messageId ?? null });
         if (!Array.isArray(lookup?.items)) throw new Error("未能核对原消息，请重试。");
         received = lookup.items.some(item => item.id === input.messageId);
       } catch (error) {

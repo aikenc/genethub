@@ -15,11 +15,10 @@ import type {
   PtyAttach,
   PtyInput,
   PtyFrame,
-  SupportDiagnostics,
   SyncRead,
   SyncBatch,
 } from "@genehub/proto";
-import type { RegisteredActionResults } from "@genehub/proto/sync-types";
+import type { RegisteredActionResults, RegisteredRawScope, RegisteredViews } from "@genehub/proto/sync-types";
 import registry from "@genehub/proto/sync-registry" with { type: "json" };
 
 import {
@@ -519,14 +518,17 @@ export class Client {
     };
   }
 
-  async readScope(scope: string, query?: unknown, options?: CallOptions): Promise<ReadonlyMap<string, unknown>> {
+  readScope<Name extends keyof RegisteredViews>(
+    scope: Name, query?: RegisteredViews[Name]["query"], options?: CallOptions,
+  ): Promise<RegisteredViews[Name]["value"]>;
+  readScope<T>(scope: keyof typeof registry.nativeKeys, query?: unknown, options?: CallOptions): Promise<T>;
+  readScope(scope: RegisteredRawScope, query?: unknown, options?: CallOptions): Promise<ReadonlyMap<string, unknown>>;
+  async readScope(scope: string, query?: unknown, options?: CallOptions): Promise<unknown> {
     const reply = await this.call({ type: "scope.read", payload: { scope, query, watch: false, known: null } }, options);
     if (reply?.type !== "scope") throw new DataPlaneError("sync scope result missing");
-    return reply.data;
-  }
-
-  async readObject<T>(scope: keyof typeof registry.nativeKeys, query?: unknown, options?: CallOptions): Promise<T> {
-    return scopeValue<T>(scope, await this.readScope(scope, query, options));
+    return Object.hasOwn(registry.nativeKeys, scope)
+      ? scopeValue(scope as keyof typeof registry.nativeKeys, reply.data)
+      : reply.data;
   }
 
   observeObject<T>(
@@ -1034,10 +1036,6 @@ export class Client {
     } finally {
       signal?.removeEventListener("abort", cancel);
     }
-  }
-
-  diagnostics(): Promise<SupportDiagnostics> {
-    return this.readObject("diagnostics.snapshot");
   }
 
   stream(request: Omit<ExchangeRequestHead, "version">, route: "control" | "bulk" | "direct" = "control"): DataStream {

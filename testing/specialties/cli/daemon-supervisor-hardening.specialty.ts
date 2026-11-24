@@ -45,7 +45,7 @@ defineSpecialty(meta("observer-timeout", "An observer start timeout cannot stop 
       const value = parseJson((await cli(["daemon", "status"])).stdout);
       return value.running === true && value.pid === pid;
     }, 5000);
-    t.assertions.assert(Array.isArray((await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "original client did not recover after observer timeout");
+    t.assertions.assert(Array.isArray((await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "original client did not recover after observer timeout");
   } finally {
     if (suspended && alive(pid)) process.kill(pid, "SIGCONT");
     opened.client.close(); opened.daemon.stop(); await opened.mock.stop();

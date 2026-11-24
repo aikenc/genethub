@@ -103,7 +103,7 @@ defineSpecialty(
       const large = opened.client.preview(opened.workspaceId, path, "image-1024");
       void large.catch(() => undefined);
       const began = performance.now();
-      const workspaces = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const workspaces = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       const listMs = performance.now() - began;
       t.assertions.assert(Array.isArray(workspaces), "unrelated workspace list failed");
       t.assertions.assert(listMs < 2000, `decode stalled workspace list for ${listMs.toFixed(0)}ms`);
@@ -126,7 +126,7 @@ defineSpecialty(
       void largePreview.catch(() => undefined);
       await new Promise((resolve) => setTimeout(resolve, 150));
       const largeBegan = performance.now();
-      const alongside = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const alongside = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       const alongsideMs = performance.now() - largeBegan;
       t.assertions.assert(Array.isArray(alongside), "workspace list failed during 8K decode");
       t.assertions.assert(alongsideMs < 2000, `8K decode stalled list for ${alongsideMs.toFixed(0)}ms`);

@@ -34,7 +34,7 @@ for (const relayed of [false, true]) for (const bandwidthMbps of [0.5, 5]) defin
       const paired = await t.flows.main.pairDevice(o.client, o.daemon, "cold-weak"); paired.client.close();
       const attached = await configureRelay(o.client, { relayUrl: nodeLink.urlFor(relay.origin), joinToken: relay.joinToken, channelCount: 1 });
       if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("cold relay attachment failed");
-      await t.tools.waitUntil(async () => { const r = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online === true; }, 20000);
+      await t.tools.waitUntil(async () => { const r = await o.client.readScope<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online === true; }, 20000);
       const browserLink = await startShapedTcpProxy({ targetUrl: relay.origin, profile }); links.push(browserLink);
       dial = { url: browserLink.urlFor(attached.rendezvousUrl), credential: paired.credential };
     } else {
@@ -59,13 +59,13 @@ for (const relayed of [false, true]) for (const bandwidthMbps of [0.5, 5]) defin
       if (!finished) underBody++;
       const began = performance.now();
       try {
-        const r = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        const r = await client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         t.assertions.assert(Array.isArray(r), "cold-link RPC failed");
       } catch { rpcErrors++; }
       latency.push(performance.now() - began);
     }
     const result = await preview;
-    const recovered = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")
+    const recovered = await client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")
       .then(reply => Array.isArray(reply)).catch(() => false);
     t.note(JSON.stringify({ relayed, bandwidthMbps, connectMs: Math.round(connectMs), rpcMs: latency.map(Math.round), rpcErrors, recovered, underBody, bytes: result.bytes.length , physical, additionalPhysical: links.map(link => link.stats().acceptedConnections) }));
     t.assertions.assert(result.bytes.length === bytes.length && hash(result.bytes) === hash(bytes), "cold-link preview changed bytes");

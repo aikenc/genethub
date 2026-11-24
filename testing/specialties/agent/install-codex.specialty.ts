@@ -196,7 +196,7 @@ async function waitForTerminal(t: CaseContext, events: EventLog, after: number, 
 }
 
 async function assistantText(opened: Opened, sessionId: string): Promise<string[]> {
-  const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+  const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
   if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
   return reply.items
     .filter((item) => item.type === "assistantMessage")
@@ -383,7 +383,7 @@ installCase(
         await t.flows.main.sendPrompt(opened.client, first!.id, "我们正在调试Agent对话，你能给我一个输入框+一个选择给我试试吗？");
         let requestId = "";
         await t.tools.waitUntil(async () => {
-          const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: first!.id });
+          const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: first!.id });
           const pending = Boolean(reply?.summary?.id) ? reply.pendingPermissions.find(p => p.kind === "question") : undefined;
           requestId = pending?.id ?? "";
           const found = pending?.questions?.some(q => q.id === questionId && q.allowFreeform && q.options.length === 2) ?? false;
@@ -466,7 +466,7 @@ installCase(
           && call.authorizationSha256 === sha256(`Bearer ${key3}`)), "the terminal's codex exec never reached the mock with the saved key");
 
         for (const [label, turn] of [["GeneHub thread", firstTurn!], ["codex exec thread", terminal]] as const) {
-          const listed = await opened.client.readObject<import("@genehub/proto").SessionImportListing>("session.importList", { workspaceId: opened.workspaceId, limit: 30 });
+          const listed = await opened.client.readScope<import("@genehub/proto").SessionImportListing>("session.importList", { workspaceId: opened.workspaceId, limit: 30 });
           if (!Array.isArray(listed.sources)) throw new Error("session.importList returned no sources");
           const source = listed.sources.find((item) => item.agentId === CODEX);
           t.assertions.assert(source?.supported === true && !source.error,
@@ -479,13 +479,13 @@ installCase(
           if (imported?.type !== "session") throw new Error(`session.import of the ${label} returned ${imported?.type}`);
           t.assertions.assert(imported.data.agentId === CODEX && imported.data.imported?.continuation === "native",
             `imported ${label} ${JSON.stringify({ agentId: imported.data.agentId, imported: imported.data.imported })}`);
-          const snapshot = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: imported.data.id });
+          const snapshot = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: imported.data.id });
           if (!Boolean(snapshot?.summary?.id)) throw new Error(`session.get returned ${typeof snapshot}`);
           const items = snapshot.items as Array<{ type: string; text?: string }>;
           const user = items.findIndex((item) => item.type === "userMessage" && (item.text ?? "").includes(turn.prompt));
           const answer = items.findIndex((item) => item.type === "assistantMessage" && (item.text ?? "").trim() === turn.reply);
           t.assertions.assert(user >= 0 && answer > user, `imported ${label} timeline ${JSON.stringify(items.map((item) => item.type))}`);
-          const again = await opened.client.readObject<import("@genehub/proto").SessionImportListing>("session.importList", { workspaceId: opened.workspaceId, limit: 30 });
+          const again = await opened.client.readScope<import("@genehub/proto").SessionImportListing>("session.importList", { workspaceId: opened.workspaceId, limit: 30 });
           t.assertions.assert(!again.sources.some((item) => item.candidates.some(matches)),
             `the imported ${label} is offered for import again`);
           const events = await t.flows.main.attachEventLog(opened.client, imported.data.id);

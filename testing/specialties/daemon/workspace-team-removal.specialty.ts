@@ -42,30 +42,30 @@ for (const busy of [false, true]) defineSpecialty({
       opened.mock.script({tool:{name:"request_user_input",arguments:{questions:[{id:"decision",header:"检查",question:"是否继续？",options:[{label:"继续",description:"继续任务"},{label:"稍后",description:"等待确认"}]}]}}});
       await t.flows.main.sendPrompt(opened.client, sid, "请先确认再继续");
       await t.tools.waitUntil(async () => {
-        const x = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:sid });
+        const x = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:sid });
         return Boolean(x?.summary?.id) && x.summary.status === "waiting";
       }, 30000);
       let refused = false;
       try { await act(opened.client, "workspace.lifecycle", { operation: "remove",workspaceId:root.id}); } catch { refused = true; }
       t.assertions.assert(refused, "busy subtree was removed");
-      const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(Array.isArray(listed) && ids.every(id => listed.some(w=>w.id===id)), "busy rejection partially removed members");
       return;
     }
     const removed = await act(opened.client, "workspace.lifecycle", { operation: "remove",workspaceId:root.id});
-    const removedRoster = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const removedRoster = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(removed === null && ids.every(id => !removedRoster.some(w=>w.id===id)), "single RPC left descendants registered");
     await act(opened.client, "workspace.lifecycle", { operation: "remove",workspaceId:root.id});
     const env = {...opened.daemon.env, GENEHUB_CLI:opened.daemon.genet};
     for (const args of [["directory"],["directory","--team","removed-team"]]) {
       await promisify(execFile)(process.env.GENEHUB_PYTHON!,[path.join(root.root,"tools/run.py"),...args],{cwd:root.root,env,timeout:30000,maxBuffer:128*1024});
     }
-    const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const listed = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(Array.isArray(listed) && ids.every(id=>!listed.some(w=>w.id===id)) && listed.some(w=>w.id===survivor.id), "directory query resurrected registrations or removed unrelated project");
     for (const item of [root,child,nested,survivor]) t.assertions.assert(existsSync(path.join(item.root,"sentinel.txt")) && readFileSync(path.join(item.root,"sentinel.txt"),"utf8") !== "", "user files changed");
     const reopened = await act(opened.client, "workspace.open", {root:nested.root});
     t.assertions.assert(Boolean(reopened) && reopened.id===nested.id, "explicit reopen lost identity");
-    const history = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:sid });
+    const history = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:sid });
     t.assertions.assert(Boolean(history?.summary?.id) && history.summary.id===sid, "historical session lost");
   } finally { opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
 });
@@ -123,7 +123,7 @@ defineSpecialty({
     t.assertions.assert(await projects.getByRole("button",{name:"完成",exact:true}).isEnabled(),"removed card disappeared while the entire list stayed busy");
     t.assertions.assert(rosterReads===before&&fault!.attempts()===0,"successful local removal re-read all machines or waited for the stalled peer");
     t.note(JSON.stringify({ackToUsableMs:Math.round(performance.now()-began),extraRosterReads:rosterReads-before,slowPeerAttempts:fault!.attempts()}));
-    const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const listed = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(Array.isArray(listed) && !listed.some(w=>[opened.workspaceId,child.id].includes(w.id)),"browser removal left part of the team registered");
     t.assertions.assert(readFileSync(path.join(childRoot,"keep.txt"),"utf8")==="preserved","browser removal changed user files");
   } finally { await browser?.close(); await fault?.stop(); if(peer){peer.client.close();peer.daemon.stop();await peer.mock.stop();}releaseLease(peerLease);opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }

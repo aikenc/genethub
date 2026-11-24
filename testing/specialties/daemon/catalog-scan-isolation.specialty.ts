@@ -41,7 +41,7 @@ defineSpecialty({ ...common,
       writeFileSync(join(dir, "meta.json"), JSON.stringify({ ...model, id, titleLocked: true, title: "unrelated", updatedAtMs: Date.now() - 60_000 }));
     }
     const page = async (workspaceId: string | null) => {
-      const r = await o.client.readObject<SessionPageResult[]>("session.page", { requests: [{ workspaceId, limit: 100, cursor: null }], includeArchived: true });
+      const r = await o.client.readScope<SessionPageResult[]>("session.page", { requests: [{ workspaceId, limit: 100, cursor: null }], includeArchived: true });
       if (!Array.isArray(r) || r[0]?.error) throw Error("scope could not be read");
       return r[0]!;
     };
@@ -100,8 +100,8 @@ defineSpecialty({ ...common,
     // External files enter the unscoped presentation index on its background
     // cadence. Establish the fixture through the public scoped refresh first;
     // this test concerns cursor drift, not racing initial reconciliation.
-    await o.client.readObject<SessionPageResult[]>("session.page", { requests: [{ workspaceId: o.workspaceId, limit: 100, cursor: null, activeOnly: true }], includeArchived: true });
-    const ready = await o.client.readObject<SessionPageResult[]>("session.page", { requests: [{ workspaceId: null, limit: 100, cursor: null, activeOnly: true }], includeArchived: true });
+    await o.client.readScope<SessionPageResult[]>("session.page", { requests: [{ workspaceId: o.workspaceId, limit: 100, cursor: null, activeOnly: true }], includeArchived: true });
+    const ready = await o.client.readScope<SessionPageResult[]>("session.page", { requests: [{ workspaceId: null, limit: 100, cursor: null, activeOnly: true }], includeArchived: true });
     t.assertions.assert(Array.isArray(ready) && ready[0]?.sessions.length === 100 && !!ready[0]?.nextCursor,
       "fixture did not expose multiple activity pages: " + JSON.stringify(Array.isArray(ready) ? { count: ready[0]?.sessions.length, error: ready[0]?.error } : { type: typeof ready }));
     const before = log().length;

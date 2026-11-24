@@ -42,7 +42,7 @@ for (const [browsers,nodes,automatic,members] of [[1,1,false,20],[2,1,false,20],
     const sends=Promise.allSettled(Array.from({length:members},(_,i)=>fleet.nodes.map(node=>t.flows.main.sendPrompt(node.control,node.sessions[i]!,"Emit the deterministic 200-chunk reply."))).flat());
     await t.stage("burst",async()=>{
       while (performance.now()-start<30000) {
-        await Promise.all(fleet.nodes.map(async node=>{const began=performance.now();let bytes=0,elapsed:number;try{const r=await node.control.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");elapsed=performance.now()-began;if(!Array.isArray(r))errors++;bytes=Buffer.byteLength(JSON.stringify(r)??"");}catch{elapsed=performance.now()-began;errors++;}rpc.push(elapsed);replyBytes.push(bytes);}));
+        await Promise.all(fleet.nodes.map(async node=>{const began=performance.now();let bytes=0,elapsed:number;try{const r=await node.control.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");elapsed=performance.now()-began;if(!Array.isArray(r))errors++;bytes=Buffer.byteLength(JSON.stringify(r)??"");}catch{elapsed=performance.now()-began;errors++;}rpc.push(elapsed);replyBytes.push(bytes);}));
         await pause(500);
       }
     });
@@ -79,7 +79,7 @@ for (const [browsers,nodes,automatic,members] of [[1,1,false,20],[2,1,false,20],
         const r=await readAllSessions(node.control, null, false);
         if(Array.isArray(r)) remoteCompleted+=r.filter(s=>s.status==="idle"&&!!s.latestReply).length;
         for(let i=0;i<node.sessions.length;i++) {
-          const reply=await node.dataClients[i%node.dataClients.length]!.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:node.sessions[i]!, recentRounds:1 });
+          const reply=await node.dataClients[i%node.dataClients.length]!.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:node.sessions[i]!, recentRounds:1 });
           if(Boolean(reply?.summary?.id)) { const text=reply.items.filter(item=>item.type==="assistantMessage").map(item=>item.type==="assistantMessage"?item.text:"").join(""); if(createHash("sha256").update(text).digest("hex")===createHash("sha256").update(expected).digest("hex"))exactReplies++; }
         }
       }));

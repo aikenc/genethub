@@ -16,7 +16,7 @@ defineJourney(
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       await t.assertions.expectProtocolCode(
-        () => opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: "does-not-exist" }),
+        () => opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: "does-not-exist" }),
         "notFound",
       );
     } finally {

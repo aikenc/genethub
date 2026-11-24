@@ -27,10 +27,10 @@ defineSpecialty({
     if (typeof old.online !== "boolean") throw new Error("remote attach failed");
     const primary = new URL(old.rendezvousUrl!).searchParams.get("route");
     await attach(2);
-    await t.tools.waitUntil(async () => { const r = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.channels?.length === 2 && r.remote.channels.every(c => c.online); }, 15000);
+    await t.tools.waitUntil(async () => { const r = await o.client.readScope<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.channels?.length === 2 && r.remote.channels.every(c => c.online); }, 15000);
     await attach(4);
     let lanes: Array<{ id: number; url: string; online: boolean }> = [];
-    await t.tools.waitUntil(async () => { const r = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); if (Array.isArray(r?.devices)) lanes = r.remote.channels ?? []; return lanes.length === 4 && lanes.every(c => c.online); }, 15000);
+    await t.tools.waitUntil(async () => { const r = await o.client.readScope<import("@genehub/proto").DeviceInventory>("devices"); if (Array.isArray(r?.devices)) lanes = r.remote.channels ?? []; return lanes.length === 4 && lanes.every(c => c.online); }, 15000);
     t.assertions.assert(new Set(lanes.map(c => c.url)).size === 4 && new URL(lanes[0]!.url).searchParams.get("route") === primary, "pool replaced the legacy slot or duplicated a node route");
     for (const channelCount of [0, 5]) await t.assertions.expectProtocolCode(() => attach(channelCount), "badRequest");
     const paired = await t.flows.main.pairDevice(o.client, o.daemon, "pool-authority"); paired.client.close();
@@ -40,16 +40,16 @@ defineSpecialty({
       const peer = new Client({ separateDataChannel: false, url: url.toString(), credential: paired.credential, rtcEnabled: false,
         socketFactory: u => new WebSocket(u) as unknown as WebSocketLike });
       peers.push(peer); peer.connect(); await t.tools.waitUntil(() => peer.connectionState === "ready", 10000);
-      const reply = await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const reply = await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(Array.isArray(reply) && reply.some(w => w.id === o.workspaceId), "pool lane did not reach the original daemon workspace");
     }
     t.assertions.assert(new Set(peers.map(p => p.logicalConnectionId)).size === 4 && new Set(peers.map(p => p.identity?.machineId)).size === 1, "channels did not retain distinct endpoints and same source identity");
     const readOnly = await t.flows.main.pairDevice(o.client, o.daemon, "pool-read-only");
-    try { t.assertions.assert(Array.isArray((await readOnly.client.readObject<import("@genehub/proto").DeviceInventory>("devices")).devices), "paired pool peer lost identity"); }
+    try { t.assertions.assert(Array.isArray((await readOnly.client.readScope<import("@genehub/proto").DeviceInventory>("devices")).devices), "paired pool peer lost identity"); }
     finally { readOnly.client.close(); }
     await act(o.client, "device.revoke", { deviceId: paired.deviceId });
     await t.tools.waitUntil(() => peers.every(p => p.connectionState !== "ready"), 5000);
-    const status = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+    const status = await o.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
     t.assertions.assert(Array.isArray(status?.devices) && status.remote.channels?.length === 4, "invalid requests or revocation mutated node configuration");
     t.note(JSON.stringify({ legacyPrimaryStable: true, channels: 4, independentOwners: 4, machineIdentities: 1, nodeTcpBeforeClients: accepted, nodeTcpAfterClients: link.stats().accepted, invalidSizesRejected: true, pairedDeviceFull: true, revokedAllLanes: true }));
   } finally { peers.forEach(p => p.close()); await link.stop(); relay.stop(); o.client.close(); o.daemon.stop(); await o.mock.stop(); }
@@ -97,9 +97,9 @@ defineSpecialty({
   try{
     for(const size of [4,2]){
       await configureRelay(p.opened.client, {relayUrl:p.link.urlFor(p.relay.origin),joinToken:p.relay.joinToken,channelCount:size});
-      await t.tools.waitUntil(async()=>{const r=await p.opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");return Array.isArray(r?.devices)&&r.remote.channels?.length===size&&r.remote.channels.every(c=>c.online);},15000);
+      await t.tools.waitUntil(async()=>{const r=await p.opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");return Array.isArray(r?.devices)&&r.remote.channels?.length===size&&r.remote.channels.every(c=>c.online);},15000);
       t.assertions.assert(original.every(id=>p.link.connections().some(c=>c.id===id&&!c.closed)),"resize replaced an original node socket");
-      t.assertions.assert(Array.isArray((await p.clients[0]!.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")))&&p.clients[0]!.logicalConnectionId===owner,"resize replaced the control owner");
+      t.assertions.assert(Array.isArray((await p.clients[0]!.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")))&&p.clients[0]!.logicalConnectionId===owner,"resize replaced the control owner");
     }
   }finally{await p.dispose();}
 });
@@ -131,7 +131,7 @@ defineSpecialty({
     const interrupted=await result.then(()=>false,()=>true);
     t.assertions.assert(interrupted,"removed data lane silently continued the old shell response");
     t.assertions.assert(readFileSync(join(p.opened.workspaceRoot,"resize-starts"),"utf8")==="once\n"&&client.logicalConnectionId===owners[0]&&body.logicalConnectionId!==owners[1],"resize replayed source or replaced the healthy primary");
-    t.assertions.assert(Array.isArray((await body.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),"fresh body endpoint cannot use surviving primary");
+    t.assertions.assert(Array.isArray((await body.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),"fresh body endpoint cannot use surviving primary");
     // A new finite business command independently proves byte correctness.
     const fresh=client.stream({ method: "shell.run", metadata: {workspaceId:p.opened.workspaceId,cwd:p.opened.workspaceRoot,timeoutMs:15000,argv:["python3","-c","import sys;sys.stdout.write('R'*8388608)"]} }, "bulk");
     await fresh.finish();const r=await collectShellResult(fresh),text=t.flows.main.shellText(r.frames,"stdout");

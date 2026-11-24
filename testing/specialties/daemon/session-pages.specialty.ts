@@ -35,7 +35,7 @@ defineSpecialty({ ...shared,
     const target = "s_catalog_external_0";
     const targetFile = join(home, target, "meta.json");
     const listed = () => readAllSessions(o.client, null, true);
-    const counts = () => o.client.readObject<SessionCounts>("workspace.sessionCounts", {
+    const counts = () => o.client.readScope<SessionCounts>("workspace.sessionCounts", {
       workspaceId: o.workspaceId,
     });
     const coldStart = performance.now();
@@ -64,7 +64,7 @@ defineSpecialty({ ...shared,
 
     const corrupt = join(home, "s_catalog_corrupt"); mkdirSync(corrupt);
     const corruptFile = join(corrupt, "meta.json"); writeFileSync(corruptFile, "{");
-    const page = () => o.client.readObject<SessionPageResult[]>("session.page", {
+    const page = () => o.client.readScope<SessionPageResult[]>("session.page", {
       requests: [{ workspaceId: o.workspaceId, limit: 10, cursor: null }], includeArchived: true,
     });
     await t.tools.waitUntil(async () => Boolean((await page())[0]?.error), 12_000);
@@ -99,7 +99,7 @@ defineSpecialty({ ...shared,
     const ids: string[] = [];
     for (let i = 0; i < 25; i++) ids.push(await t.flows.main.createBuiltinSession(o.client, o.workspaceId));
     const request = async (requests: SessionPageRequest[], archived = true) => {
-      const r = await o.client.readObject<SessionPageResult[]>("session.page", { requests, includeArchived: archived });
+      const r = await o.client.readScope<SessionPageResult[]>("session.page", { requests, includeArchived: archived });
       if (!Array.isArray(r)) throw Error("page reply missing");
       return r;
     };
@@ -193,7 +193,7 @@ defineSpecialty({ ...shared,
       const id=await t.flows.main.createBuiltinSession(o.client,o.workspaceId);rootIds.push(id);
       await act(o.client, "session.updateMeta", {sessionId:id,title:`分页根会话${i}`});
     }
-    const before=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:old });
+    const before=await o.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:old });
     if(!Boolean(before?.summary?.id)) throw Error("old child snapshot missing");
     let directoryReads=0;
     browser=await openWorkbenchPage(t.openRoot,()=>{directoryReads++;return daemonEndpoint(o.daemon);},o.workspaceId,rootIds.at(-1)!,{viewport:{width:1280,height:900}});
@@ -225,7 +225,7 @@ defineSpecialty({ ...shared,
     await project.getByText("隐藏旧会话",{exact:true}).click();
     await page.getByRole("heading",{name:"隐藏旧会话",exact:true}).waitFor();
     t.assertions.assert(page.url().includes(old.slice(2,10)),"member search opened another conversation");
-    const after=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:old });
+    const after=await o.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:old });
     t.assertions.assert(Boolean(after?.summary?.id) && after.summary.status==="idle" &&
       after.summary.updatedAtMs===before.summary.updatedAtMs,"history lookup resumed or changed the saved conversation");
     await page.getByRole("button",{name:"当前项目",exact:true}).click();

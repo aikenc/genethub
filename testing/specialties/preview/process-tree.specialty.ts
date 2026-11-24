@@ -17,7 +17,7 @@ defineSpecialty({
     t.assertions.assert(created!==undefined,'external agent did not create tree');
     if(!created)throw new Error('no tree');
     const root=Number(created.rootPid),leaf=Number(created.leafPid),sibling=Number(created.siblingPid);
-    const snapshot=await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:opened.workspaceId});
+    const snapshot=await opened.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:opened.workspaceId});
     t.assertions.assert(Array.isArray(snapshot),'no process inventory');
     if(!Array.isArray(snapshot))throw new Error('wrong snapshot');
     t.assertions.assert(snapshot.some(p=>p.pid===leaf&&p.parentPid===root&&p.workspaceId===opened.workspaceId),'missing child ancestry');

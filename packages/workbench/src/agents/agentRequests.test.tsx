@@ -73,7 +73,7 @@ function fakeClient(answers: Partial<Record<Request["type"], (request: Request) 
       if (scope === "agent-requests") listeners.requests = listener as Listeners["requests"];
       return () => {};
     },
-    readObject: async () => [],
+    readScope: async () => [],
     call: async (request: Request) => {
       calls.push(request);
       const answer = answers[request.type];
@@ -250,7 +250,7 @@ describe("Agent-level user requests in the store", () => {
     const dir = "/data/agents/builtin/codex";
     const codex = { id: "codex", label: "Codex", builtin: false, source: "builtin", dir };
     const { client } = fakeClient({});
-    client.readObject = vi.fn(async (scope: string) => scope === "agents" ? [codex] : ["Traceback: boom"]) as Client["readObject"];
+    client.readScope = vi.fn(async (scope: string) => scope === "agents" ? [codex] : ["Traceback: boom"]) as unknown as Client["readScope"];
     const genet = {
       id: "genet",
       label: "GeneHub",
@@ -266,7 +266,7 @@ describe("Agent-level user requests in the store", () => {
       send,
     });
     expect(await useWorkbench.getState().repairAgent("codex")).toBe(true);
-    expect(client.readObject).toHaveBeenCalledWith("agent-logs", { agentId: "codex" });
+    expect(client.readScope).toHaveBeenCalledWith("agent-logs", { agentId: "codex" });
     expect(newSession).toHaveBeenCalledWith("w1", "genet", { addressScope: "workspace" });
     const prompt = agentRepairPrompt({ agentId: "codex", dir, logs: ["Traceback: boom"] });
     expect(send).toHaveBeenCalledWith(prompt);

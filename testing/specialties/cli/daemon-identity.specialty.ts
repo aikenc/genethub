@@ -60,7 +60,7 @@ defineSpecialty({
     t.assertions.assert(healthRequests > 0, "the foreign health listener was not exercised");
     t.assertions.assert(refused.code === 0 && parseJson(refused.stdout).wsUrl == null, "foreign listener gained an admission URL");
     t.assertions.assert((await cli(["daemon", "stop"])).code !== 0 && foreign.listening, "unsigned listener was trusted by stop");
-    t.assertions.assert(Array.isArray((await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "refused stop killed the real daemon");
+    t.assertions.assert(Array.isArray((await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "refused stop killed the real daemon");
     if (process.platform === "linux") {
       // One accepted but unanswered probe followed by refusals must never
       // authorize the dead-listener fallback against the real owner's PID.
@@ -74,7 +74,7 @@ defineSpecialty({
       try {
         t.assertions.assert((await cli(["daemon", "stop"])).code !== 0,
           "an unanswered probe followed by a closed port authorized stopping an unverified PID");
-        t.assertions.assert(Array.isArray((await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),
+        t.assertions.assert(Array.isArray((await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),
           "an unverified listener caused the real daemon to be signaled");
       } finally {
         clearTimeout(vanish);

@@ -21,7 +21,7 @@ defineJourney({
   let peer: Awaited<ReturnType<typeof openWorkspacePeer>> | undefined;
   try {
     const client = opened.client;
-    const access = await client.readObject<AccessReport>("access");
+    const access = await client.readScope<AccessReport>("access");
     t.assertions.assert(Array.isArray(access.items), "machine permission status did not use the authenticated state view");
     const read = (file: string) => client.preview("", file);
     const denied = async (file: string) => {
@@ -29,7 +29,7 @@ defineJourney({
       try { await read(file); } catch (error) { refused = error instanceof AssetPreviewError_ && [403, 404].includes(error.status); }
       t.assertions.assert(refused, "file outside the effective directory policy was not refused");
     };
-    const directories = () => client.readObject<FileAccessInfo>("file-access");
+    const directories = () => client.readScope<FileAccessInfo>("file-access");
     t.assertions.assert(client.identity?.features?.includes("asset.preview.machine-file.v1"), "machine-file capability absent");
     const entry = path.join(opened.workspaceRoot, "entry.txt");
     await writeFile(entry, "exact machine bytes");

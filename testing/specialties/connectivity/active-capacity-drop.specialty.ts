@@ -27,7 +27,7 @@ for (const fastMbps of [100, 20]) defineSpecialty({
     const remote = await configureRelay(opened.client, { relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken });
     if (typeof remote.online !== "boolean" || !remote.rendezvousUrl) throw new Error("relay attach failed");
     await t.tools.waitUntil(async () => {
-      const status = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      const status = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
       return Array.isArray(status?.devices) && status.remote.online;
     }, 20000);
     for (const name of ["bulk", "interactive"]) {
@@ -63,7 +63,7 @@ for (const fastMbps of [100, 20]) defineSpecialty({
       samples = await Promise.all([0, 2000, 8000, 10000].map(async delayMs => {
         await new Promise(resolve => setTimeout(resolve, delayMs));
         const began = performance.now();
-        const result = await interactive!.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        const result = await interactive!.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         t.assertions.assert(Array.isArray(result), "RPC failed during capacity change");
         return { atMs: began - droppedAt, ms: performance.now() - began };
       }));
@@ -72,7 +72,7 @@ for (const fastMbps of [100, 20]) defineSpecialty({
       link.setProfile({ rttMs: 40, bandwidthMbps: fastMbps });
     }
     const result = await preview;
-    const recovered = await interactive!.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const recovered = await interactive!.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(Array.isArray(recovered), "fresh post-restoration query failed");
     const stats = link.stats();
     t.note(JSON.stringify({ fastMbps, samples: samples.map(s => ({ atMs: Math.round(s.atMs), ms: Math.round(s.ms) })),

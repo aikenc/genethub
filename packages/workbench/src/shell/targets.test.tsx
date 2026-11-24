@@ -251,7 +251,7 @@ describe("switching from the sidebar", () => {
         },
         onEvent: () => () => {},
         onPty: () => () => {},
-        readObject: async (scope: string) => scope === "session.page" ? fixtureSessionPage([summary])
+        readScope: async (scope: string) => scope === "session.page" ? fixtureSessionPage([summary])
           : scope === "workspace-list" ? [remote ? remoteWorkspace : sourceWorkspace]
           : scope === "agents" ? [agent(remote ? "claude" : "codex", !remote)]
           : {presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor(remote ? "claude" : "codex")},
@@ -446,7 +446,7 @@ describe("switching from the sidebar", () => {
       },
       onEvent: () => () => {},
       onPty: () => () => {},
-      readObject: async (scope: string) => scope === "session.page" ? fixtureSessionPage([sourceSession])
+      readScope: async (scope: string) => scope === "session.page" ? fixtureSessionPage([sourceSession])
         : scope === "workspace-list" ? [workspace]
         : scope === "agents" ? [cursor]
         : {presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor("cursor")},

@@ -129,7 +129,7 @@ for (const v of variants) defineSpecialty({
       const began = performance.now();
       try {
         if (rpc.length % 2) await readAllSessions(control, null, false);
-        else if (!Array.isArray((await control.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")))) errors++;
+        else if (!Array.isArray((await control.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")))) errors++;
       }
       catch { errors++; }
       rpc.push(performance.now()-began);
@@ -223,8 +223,8 @@ for (const v of variants) defineSpecialty({
       streams.forEach(s => s.reset(1));
       await t.tools.waitUntil(() => [0,1,2].every(i => { const pid = Number(readFileSync(join(o.workspaceRoot,`pool-pid-${i}`),"utf8")); return !existsSync(`/proc/${pid}`); }),5000).catch(() => { canceledPids = false; });
     }
-    const localAt = performance.now(); const local = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); const localMs = Math.round(performance.now()-localAt);
-    const support = await o.client.diagnostics();
+    const localAt = performance.now(); const local = await o.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); const localMs = Math.round(performance.now()-localAt);
+    const support = await o.client.readScope("diagnostics.snapshot");
     const ingress=support.events.filter(e=>e.operation==="peer.ingress");t.note(JSON.stringify({nativeIngress:ingress}));
     if(["node-cut","browser-cut","all-cut"].includes(v.scenario))t.assertions.assert(!ingress.some(e=>e.code?.endsWith("full")),"ordinary recovery produced ingress-overflow disconnects");
     // Recovery must be observable from a remote owner, not only from the
@@ -233,12 +233,12 @@ for (const v of variants) defineSpecialty({
     const remoteRecoverAt = performance.now();
     let remoteRecoverOk = false;
     while (performance.now() - remoteRecoverAt < 15000) {
-      try { const reply = await control.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); if (Array.isArray(reply)) { remoteRecoverOk = true; break; } } catch {}
+      try { const reply = await control.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); if (Array.isArray(reply)) { remoteRecoverOk = true; break; } } catch {}
       await pause(250);
     }
     const remoteRecoverMs = Math.round(performance.now() - remoteRecoverAt);
     t.note(JSON.stringify({ phase: "remote-recovery", ok: remoteRecoverOk, ms: remoteRecoverMs, lane: `${v.browsers} browser / ${v.nodes} node` }));
-    const stopped = controlSession ? await control.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: controlSession }) : undefined;
+    const stopped = controlSession ? await control.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: controlSession }) : undefined;
     const observedPaused = stopped?.summary.inputSummary?.paused === true;
     const summary = { phase: "result", variant: v.name, rpc: quantiles(rpc), errors, exact24MiB: exact, outputContract, failedStreams, streamErrors, uploadOk, uploadRecoverySafe, canceledPids,
       interruptMs, interruptOk, interruptError, observedPaused, ackHoldMs, ackFault, remoteRecoverOk, remoteRecoverMs,

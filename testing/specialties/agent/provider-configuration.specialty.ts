@@ -9,7 +9,7 @@ import type { ProviderOperationCommand, Settings } from "@genehub/proto";
 
 type Opened = Awaited<ReturnType<typeof openProviderSession>>;
 async function snapshot(s: Opened, client = s.client) {
-  const reply = await client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: s.sessionId });
+  const reply = await client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: s.sessionId });
   if (!Boolean(reply?.summary?.id)) throw new Error("session snapshot missing");
   return reply;
 }
@@ -201,11 +201,11 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.stop",
     await operation(s, { type: "prepare", actionId: humanCancel, draft: pending.draft });
     await s.client.call({ type: "session.respondPermission", payload: { sessionId: s.sessionId, requestId: "provider-" + humanCancel, outcome: { outcome: "canceled" } } });
     await t.assertions.expectProtocolCode(() => operation(s, { type: "submit", actionId: humanCancel, approved: true, apiKey: "late-canceled-input" }), "badRequest");
-    const providers = await s.client.readObject<ProviderInfo[]>("providers");
+    const providers = await s.client.readScope<ProviderInfo[]>("providers");
     t.assertions.assert(Array.isArray(providers) && !providers.some(p => p.id === "fixture-provider"), "stopped plan created a provider");
     await act(s.client, "settings.provider", { operation: "set", providerId: "legacy", apiKey: "old-legacy", baseUrl: s.mock.origin, label: "Legacy", dialect: "openai", models: ["mock-llm"] });
     const nextUrl = s.mock.origin + "/another-endpoint";
     const changed = await act(s.client, "settings.provider", { operation: "set", providerId: "legacy", apiKey: null, baseUrl: nextUrl, label: null, dialect: null, models: null });
-    t.assertions.assert(changed === null && (await s.client.readObject<Settings>("settings")).providers.find(p => p.id === "legacy")?.hasApiKey === false && s.mock.calls.length === 0, "legacy endpoint update retained or sent the old key");
+    t.assertions.assert(changed === null && (await s.client.readScope<Settings>("settings")).providers.find(p => p.id === "legacy")?.hasApiKey === false && s.mock.calls.length === 0, "legacy endpoint update retained or sent the old key");
   } finally { await s.dispose(); }
 });

@@ -20,7 +20,7 @@ defineSpecialty({
     agent: { profile: "cli-question", once: true, expectedResume: nonce, processTree: true } });
   let client = session.client;
   const snapshot = async () => {
-    const reply = await client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+    const reply = await client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
     if (!Boolean(reply?.summary?.id)) throw new Error("no snapshot");
     return reply;
   };

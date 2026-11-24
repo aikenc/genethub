@@ -17,10 +17,10 @@ defineJourney(
   async (t) => {
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
-      const before = await opened.client.readObject<Settings>("settings");
+      const before = await opened.client.readScope<Settings>("settings");
       t.assertions.assert(Array.isArray(before.providers), "settings source did not return providers");
       await t.flows.main.configureMockProvider(opened.client, opened.mock);
-      const saved = await opened.client.readObject<Settings>("settings");
+      const saved = await opened.client.readScope<Settings>("settings");
       t.assertions.assert(Array.isArray(saved.providers), "settings disappeared after setProvider");
       const serialized = JSON.stringify(saved);
       t.assertions.assert(!serialized.includes("sk-test"), "the stored key was echoed back to the client");

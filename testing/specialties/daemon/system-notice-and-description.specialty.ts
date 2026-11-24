@@ -90,7 +90,7 @@ function refusedWithUsage(t: CaseContext, result: GenetCliResult, what: string):
 }
 
 async function snapshot(session: Session): Promise<SessionSnapshot> {
-  const reply = await session.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
+  const reply = await session.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: session.sessionId });
   if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
   return reply;
 }
@@ -322,7 +322,7 @@ noticeCase(
       fresh = (await sessionIds(session)).find((s) => !before.includes(s)) ?? "";
       return fresh !== "";
     }, 20_000);
-    const first = await session.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: fresh });
+    const first = await session.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: fresh });
     t.assertions.assert(
       Boolean(first?.summary?.id) && first.summary.description === created
         && first.items.some((item) => item.type === "userMessage" && item.text === "hello"),
@@ -335,7 +335,7 @@ noticeCase(
     const reopened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       for (const [sessionId, expected] of [[id, line], [fresh, created]] as const) {
-        const reply = await reopened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        const reply = await reopened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
         t.assertions.assert(
           Boolean(reply?.summary?.id) && reply.summary.description === expected,
           `a restart lost the description of ${sessionId}`,

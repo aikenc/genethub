@@ -7,7 +7,7 @@ export type { AgentInfo };
 
 /** `agent.list`: what the daemon knows right now, without asking anyone. */
 export async function listAgents(client: Client): Promise<AgentInfo[]> {
-  const reply = await client.readObject<AgentInfo[]>("agents");
+  const reply = await client.readScope<AgentInfo[]>("agents");
   if (!Array.isArray(reply)) throw new Error(`agent.list returned ${typeof reply}`);
   return reply;
 }
@@ -97,7 +97,7 @@ export function recordAgentPushes(client: Client): AgentPushes {
 
 /** `agent.logs`: what the script wrote to stderr, plus the daemon's own notes. */
 export async function agentLogs(client: Client, agentId: string, lines = 500): Promise<string[]> {
-  return client.readObject("agent-logs", { agentId, lines });
+  return client.readScope("agent-logs", { agentId, lines });
 }
 
 /** Answers an Agent-level request the way a person in the workbench does. */

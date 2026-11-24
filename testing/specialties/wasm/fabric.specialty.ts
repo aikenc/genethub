@@ -142,10 +142,10 @@ defineSpecialty(
         );
 
         await t.tools.waitUntil(async () => {
-          const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+          const devices = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
           return Array.isArray(devices?.devices) && devices.remote.online === true;
         }, 20_000);
-        const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+        const devices = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
         if (!Array.isArray(devices?.devices)) throw new Error("device.list failed");
         t.assertions.assert(
           devices.remote.online === true,
@@ -235,7 +235,7 @@ defineSpecialty(
         // A handshake that cannot be verified must leave the machine offline
         // rather than half-attached: "the relay refused me" and "I am reachable"
         // are the two answers a user acts on differently.
-        const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+        const devices = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
         if (!Array.isArray(devices?.devices)) throw new Error("device.list failed");
         t.assertions.assert(
           devices.remote.online !== true,

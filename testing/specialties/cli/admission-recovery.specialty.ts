@@ -27,7 +27,7 @@ defineSpecialty({
   let actualAdmissionRefusal = false, absentBeforeRetry = false;
   const errors: string[] = [];
   const workspaces = async () => {
-    const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const reply = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     if (!Array.isArray(reply)) throw new Error("workspace list absent");
     return reply;
   };

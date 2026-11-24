@@ -24,13 +24,13 @@ defineSpecialty({
     const ids = new Set<string>();
     for (let n = 0; n < 512; n++) ids.add(await t.flows.main.createBuiltinSession(o.client, o.workspaceId));
     const request = { requests: [{ workspaceId: o.workspaceId, cursor: null, limit: 20 }], includeArchived: true };
-    await o.client.readObject<SessionPageResult[]>("session.page", request);
+    await o.client.readScope<SessionPageResult[]>("session.page", request);
     const smallRoot = join(t.env.root, "small-project"); mkdirSync(smallRoot);
     const opened = await act(o.client, "workspace.open", { root: smallRoot });
     if (!opened) throw new Error("small probe project did not open");
     const smallId = await t.flows.main.createBuiltinSession(o.client, opened.id);
     const smallRequest = { requests: [{ workspaceId: opened.id, cursor: null, limit: 20 }], includeArchived: true };
-    await o.client.readObject<SessionPageResult[]>("session.page", smallRequest);
+    await o.client.readScope<SessionPageResult[]>("session.page", smallRequest);
     // Unscoped history is the cached projection. A scoped read deliberately
     // validates its own files; exercise that promise on a different home so
     // the large project's physical I/O is not its freshness prerequisite.
@@ -45,18 +45,18 @@ defineSpecialty({
     const end = Date.now() + 12000, cachedSamples: number[] = [], scopedSamples: number[] = [];
     while (Date.now() < end) {
       const at = performance.now();
-      const reply = await o.client.readObject<SessionPageResult[]>("session.page", cachedRequest, { timeoutMs: 30000 });
+      const reply = await o.client.readScope<SessionPageResult[]>("session.page", cachedRequest, { timeoutMs: 30000 });
       cachedSamples.push(performance.now() - at);
       t.assertions.assert(Array.isArray(reply) && !reply[0]?.error && reply[0]?.sessions.length === 20
         && new Set(reply[0].sessions.map(s => s.id)).size === 20 && reply[0].sessions.every(s => allIds.has(s.id)), "storage load lost or duplicated cached page IDs");
       const smallAt = performance.now();
-      const small = await o.client.readObject<SessionPageResult[]>("session.page", smallRequest, { timeoutMs: 30000 });
+      const small = await o.client.readScope<SessionPageResult[]>("session.page", smallRequest, { timeoutMs: 30000 });
       scopedSamples.push(performance.now() - smallAt);
       t.assertions.assert(Array.isArray(small) && !small[0]?.error && small[0]?.sessions.length === 1 && small[0].sessions[0]?.id === smallId, "unrelated storage load lost the small project's row");
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     await observer.stop();
-    const fresh = await o.client.readObject<SessionPageResult[]>("session.page", request, { timeoutMs: 30000 });
+    const fresh = await o.client.readScope<SessionPageResult[]>("session.page", request, { timeoutMs: 30000 });
     t.assertions.assert(Array.isArray(fresh) && !fresh[0]?.error && fresh[0]?.sessions.length === 20 && new Set(fresh[0].sessions.map(row => row.id)).size === 20 && fresh[0].sessions.every(row => ids.has(row.id)), "the large project's fresh page did not recover after storage shaping");
     const delayed = observer.lines().filter(line => line.includes("(DELAYED)")).length;
     const statistics = (values: number[]) => {

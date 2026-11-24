@@ -25,7 +25,7 @@ defineSpecialty({
     started = true;
     const attached = await configureRelay(o.client, { relayUrl: relay.origin, joinToken: relay.joinToken });
     if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("target attach failed");
-    await t.tools.waitUntil(async () => { const d = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20000);
+    await t.tools.waitUntil(async () => { const d = await o.client.readScope<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20000);
     const invite = await act(o.client, "device.invite", null);
     if (!(Boolean(invite?.expiresAt))) throw new Error("target invitation failed");
     const pair = await cli(["machine", "pair", invite.code, "--endpoint", attached.rendezvousUrl, "--name", "peer-lifetime"]);

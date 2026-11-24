@@ -30,7 +30,7 @@ for (const width of [390, 1280]) defineSpecialty({
     a.mock.script({ respond: () => ({ text: `[远端产物](/assets/preview/v3/${b!.client.identity!.machineId}?path=${encodeURIComponent(note)})` }) });
     await t.flows.main.sendPrompt(a.client, first, "提供这次交付的产物。");
     await t.tools.waitUntil(async () => {
-      const reply = await a.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: first });
+      const reply = await a.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: first });
       return Boolean(reply?.summary?.id) && reply.summary.status === "idle" && reply.items.some(item => item.type === "assistantMessage");
     }, 15_000);
     const entries = [a,b].map((o,i) => ({ id: o.client.identity!.machineId, deviceHandle: o.client.identity!.machineId,
@@ -116,7 +116,7 @@ for (const width of [390, 1280]) defineSpecialty({
     await draft.getByRole("button", {name:/乙机器项目.*机器乙/}).click();
     await t.tools.waitUntil(async()=>await draftInput.inputValue()==="跨机器选择项目，保留尚未发送的目标",5_000);
     await page.getByText("draft-retained.txt",{exact:true}).waitFor();
-    const afterDraft = await a.client.readObject<SessionPageResult[]>("session.page", { requests: [{workspaceId: a.workspaceId, limit: 100, cursor: null}], includeArchived: true });
+    const afterDraft = await a.client.readScope<SessionPageResult[]>("session.page", { requests: [{workspaceId: a.workspaceId, limit: 100, cursor: null}], includeArchived: true });
     t.assertions.assert(Array.isArray(afterDraft) && afterDraft[0]?.sessions.length === 1, "opening a draft created a persisted session");
     if (width < 768) await page.getByRole("button", { name: "返回", exact: true }).first().click();
     await page.getByRole("button", { name: "设置", exact: true }).click();
@@ -158,7 +158,7 @@ for (const width of [390, 1280]) defineSpecialty({
     await projects.getByText(entries[1]!.label, { exact: true }).first().waitFor();
     const refreshFailures=await page.evaluate(()=>{const check=(window as unknown as {feedbackRefresh:{failures:string[];observer:MutationObserver}}).feedbackRefresh;check.observer.disconnect();return check.failures;});
     t.assertions.assert(refreshFailures.length===0,`normal manual or roster refresh changed project status: ${refreshFailures.slice(0,5).join(", ")}`);
-    const snapshot = await b.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: second });
+    const snapshot = await b.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: second });
     t.assertions.assert(Boolean(snapshot?.summary?.id) && snapshot.summary.title === "乙机器专属会话", "remote source was mutated by navigation");
     t.note(JSON.stringify({ width, sources: 2, filterPreservedActive: true, sourceSafeNavigation: true, geometry, selectedGeometry, directoryReads, manualAndRosterRefreshNoFlash:true, idleDirectoryReads: 0 }));
   } catch (error) {

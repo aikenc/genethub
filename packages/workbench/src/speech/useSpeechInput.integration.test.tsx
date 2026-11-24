@@ -235,7 +235,7 @@ describe("Qwen3 speech review flow", () => {
       throw new Error(`unexpected ${request.type}`);
     });
     const commit = vi.fn();
-    const client = { call, readObject: async (type: string) => {
+    const client = { call, readScope: async (type: string) => {
       const reply = await call({ type });
       if (reply?.type !== "speechContext" && reply?.type !== "speechCapabilities") throw new Error("speech view fixture missing");
       return reply.data;
@@ -333,7 +333,7 @@ describe("Qwen3 speech review flow", () => {
       }
       throw new Error(`unexpected ${request.type}`);
     });
-    const client = { call, readObject: async (type: string) => {
+    const client = { call, readScope: async (type: string) => {
       const reply = await call({ type });
       if (reply?.type !== "speechContext" && reply?.type !== "speechCapabilities") throw new Error("speech view fixture missing");
       return reply.data;
@@ -529,7 +529,7 @@ describe("Qwen3 speech review flow", () => {
       }
       throw new Error(`unexpected ${request.type}`);
     });
-    const client = { call, readObject: async (type: string) => {
+    const client = { call, readScope: async (type: string) => {
       const reply = await call({ type });
       if (reply?.type !== "speechContext" && reply?.type !== "speechCapabilities") throw new Error("speech view fixture missing");
       return reply.data;

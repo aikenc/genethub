@@ -35,19 +35,19 @@ defineSpecialty({
     const measure=async(label:string)=>{const began=performance.now(),rows=await readActivitySessions(o.client);t.assertions.assert(rows.length===130&&new Set(rows.map(s=>s.id)).size===130&&ids.every(id=>rows.some(s=>s.id===id)),label+" lost older activity or duplicated a page");t.note(JSON.stringify({label,activity:rows.length,elapsedMs:Math.round(performance.now()-began)}));};
     grow(0,870);await new Promise(resolve=>setTimeout(resolve,5100));await measure("1000 metadata refresh");
     grow(870,9870);await new Promise(resolve=>setTimeout(resolve,5100));await measure("10000 metadata refresh");await measure("10000 metadata hot");
-    const first=await o.client.readObject<SessionPageResult[]>("session.page", {requests:[{workspaceId:null,limit:100,cursor:null,activeOnly:true}],includeArchived:true});
+    const first=await o.client.readScope<SessionPageResult[]>("session.page", {requests:[{workspaceId:null,limit:100,cursor:null,activeOnly:true}],includeArchived:true});
     if(!Array.isArray(first)||!first[0]?.nextCursor)throw Error("activity did not expose a second page");
     await act(o.client, "session.updateMeta", {sessionId:ids[0]!,title:"moved during active pagination"});
-    const drift=await o.client.readObject<SessionPageResult[]>("session.page", {requests:[{workspaceId:null,limit:100,cursor:first[0].nextCursor,activeOnly:true}],includeArchived:true});
+    const drift=await o.client.readScope<SessionPageResult[]>("session.page", {requests:[{workspaceId:null,limit:100,cursor:first[0].nextCursor,activeOnly:true}],includeArchived:true});
     t.assertions.assert(Array.isArray(drift)&&Boolean(drift[0]?.error?.includes("activity changed")),"changed active cursor masqueraded as a complete page");
     await act(o.client, "session.updateMeta", {sessionId:ids[0]!,archived:true});await measure("archived obligations retained");
     o.client.close();o.daemon.stop();await o.mock.stop();o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
     await measure("10000 metadata cold recovery");
     publish(2,Date.now()-130000);
-    await t.tools.waitUntil(async()=>{const r=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:ids[0]! });return Boolean(r?.summary?.id)&&r.summary.coordination?.stale===true;},10000);
+    await t.tools.waitUntil(async()=>{const r=await o.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:ids[0]! });return Boolean(r?.summary?.id)&&r.summary.coordination?.stale===true;},10000);
     // Re-reading does not extend receiving-side freshness despite future source time.
     const stale=await readActivitySessions(o.client);t.assertions.assert(stale.find(s=>s.id===ids[0])?.coordination?.stale,"cache read renewed a stale projection");
-    publish(3);await t.tools.waitUntil(async()=>{const r=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:ids[0]! });return Boolean(r?.summary?.id)&&r.summary.coordination?.stale===false;},10000);
+    publish(3);await t.tools.waitUntil(async()=>{const r=await o.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:ids[0]! });return Boolean(r?.summary?.id)&&r.summary.coordination?.stale===false;},10000);
     await act(o.client, "session.delete", {sessionId:ids[1]!});
     const after=await readActivitySessions(o.client);t.assertions.assert(after.length===129&&!after.some(s=>s.id===ids[1]),"deleted activity remained in a warm result");
     t.note("130 older sessions, complete multi-page activity, 1k/10k warm and 10k cold metadata, concurrent cursor rejection, archived obligations, deletion and clock-independent staleness");

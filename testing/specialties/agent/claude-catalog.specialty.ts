@@ -31,12 +31,12 @@ for (const cli of ["claude", "codebuddy"] as const) defineSpecialty({
     // the script Agent's first state, whether or not this machine is signed in.
     await opened.client.call({ type: "agent.refresh" });
     const listed = async () => {
-      const current = await opened.client.readObject<import("@genehub/proto").AgentInfo[]>("agents");
+      const current = await opened.client.readScope<import("@genehub/proto").AgentInfo[]>("agents");
       const entry = Array.isArray(current) ? current.find((agent) => agent.id === cli) : undefined;
       return (entry?.catalog.modes.length ?? 0) > 0;
     };
     await t.tools.waitUntil(listed, 60_000);
-    const reply = await opened.client.readObject<import("@genehub/proto").AgentInfo[]>("agents");
+    const reply = await opened.client.readScope<import("@genehub/proto").AgentInfo[]>("agents");
     t.assertions.assert(Array.isArray(reply), "Agent list was not returned");
     const claude = Array.isArray(reply) ? reply.find((agent) => agent.id === cli) : undefined;
     t.assertions.assert(!!claude, `Installed ${cli} agent is missing`);

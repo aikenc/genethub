@@ -51,7 +51,7 @@ defineSpecialty({
     }, 15000);
     const service = discovered as unknown as ServicePreviewClient;
     const runId = service.descriptor.runId; service.close();
-    const list = () => o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes");
+    const list = () => o.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes");
     const checkAliases = async (reachable: boolean) => {
       const reply = await list();
       t.assertions.assert(Array.isArray(reply), "no real process inventory");
@@ -70,10 +70,10 @@ defineSpecialty({
     t.assertions.assert(unavailableMs < 3000, "same Run timeout multiplied across aliases: " + unavailableMs);
     t.assertions.assert(app.kill("SIGCONT"), "could not resume actual SDK app");
     await checkAliases(true);
-    const isolated = await o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: other.id });
+    const isolated = await o.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: other.id });
     t.assertions.assert(Array.isArray(isolated) && !isolated.some(p => p.service?.runId === runId), "preview crossed an unrelated project scope");
     const alias = aliases.at(-1)!;
-    const scoped = await o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: alias.id });
+    const scoped = await o.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: alias.id });
     t.assertions.assert(Array.isArray(scoped) && scoped.some(p => p.service?.runId === runId) && scoped.every(p => p.workspaceId === alias.id), "scoped alias inventory returned other project entries");
     await act(o.client, "process.serviceStop", { workspaceId: alias.id, entryPath: alias.entryPath, runId });
     await t.tools.waitUntil(() => app.exitCode !== null, 10000);

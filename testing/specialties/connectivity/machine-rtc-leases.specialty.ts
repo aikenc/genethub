@@ -23,7 +23,7 @@ defineSpecialty({
     const retained=await stack.page.evaluate(async()=>{
       const m=(window as any).mc,id=m.pooled.logicalConnectionId;m.foreground.release();
       for(let i=0;i<3;i++){
-        const reply=await m.background.client.readObject("workspace-list");
+        const reply=await m.background.client.readScope("workspace-list");
         if(!Array.isArray(reply)||m.pooled.activePath!=="rtc"||m.pooled.logicalConnectionId!==id)throw Error("background lease retired a healthy RTC connection");
       }
       m.foreground=await m.pool.acquire(m.target,{foreground:true});
@@ -33,7 +33,7 @@ defineSpecialty({
     t.assertions.assert(stack.issued()===admissions,"foreground switching minted a new authenticated admission");
     await stack.cutRtc();
     await stack.page.waitForFunction(()=>{const m=(window as any).mc;return m.pooled.connectionState==="ready"&&m.pooled.activePath==="fabric";},null,{timeout:30000});
-    const fallback=await stack.page.evaluate(async()=>{const m=(window as any).mc;const reply=await m.pooled.readObject("workspace-list");return {id:m.pooled.logicalConnectionId,path:m.pooled.activePath,rtc:m.pooled.rtcState,valid:Array.isArray(reply)};});
+    const fallback=await stack.page.evaluate(async()=>{const m=(window as any).mc;const reply=await m.pooled.readScope("workspace-list");return {id:m.pooled.logicalConnectionId,path:m.pooled.activePath,rtc:m.pooled.rtcState,valid:Array.isArray(reply)};});
     t.assertions.assert(fallback.valid&&fallback.id!==retained&&fallback.path==="fabric"&&fallback.rtc!=="connected"&&stack.issued()===admissions+1,"real loss did not restore one fresh background relay connection");
     t.note(JSON.stringify({retainedAcrossForeground:true,admissionsForSwitch:0,realFailureFreshRelay:true,admissionsAfterFailure:1}));
   }finally{await stack.page.evaluate(()=>{const m=(window as any).mc;m.background?.release();m.pool?.close();}).catch(()=>{});await stack.stop();}

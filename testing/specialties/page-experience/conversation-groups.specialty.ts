@@ -51,7 +51,7 @@ for (const width of [390, 1280]) defineSpecialty({
       return id;
     };
     const snapshot = async (sessionId: string): Promise<SessionSnapshot> => {
-      const r = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      const r = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       if (!Boolean(r?.summary?.id)) throw new Error("snapshot missing");
       return r;
     };

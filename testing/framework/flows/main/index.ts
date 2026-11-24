@@ -456,7 +456,7 @@ export async function selectRealModel(
   // Confirmed from the Session's own snapshot rather than from the call
   // returning: the point of this helper is that the turn afterwards really
   // runs on the real model.
-  const snapshot = await client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+  const snapshot = await client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
   if (!Boolean(snapshot?.summary?.id) || snapshot.summary.modelId !== modelId) {
     throw new Error(
       `the Session did not move onto ${modelId}: ${JSON.stringify(
@@ -479,7 +479,7 @@ export async function requireAgentReady(
   if (reply?.type !== "ack") throw new Error(`agent refresh returned ${reply?.type}`);
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const agents = await client.readObject<AgentInfo[]>("agents");
+    const agents = await client.readScope<AgentInfo[]>("agents");
     const agent = agents.find((item) => item.id === agentId);
     if (agent?.probe.state === "ready") return agent;
     if (Date.now() >= deadline) {
@@ -691,7 +691,7 @@ export async function handshakeAndList(input: {
 }) {
   const started = await startLocalEnvironment(input);
   try {
-    return await started.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    return await started.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
   } finally {
     started.client.close();
     started.daemon.stop();

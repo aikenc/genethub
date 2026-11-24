@@ -38,14 +38,14 @@ defineJourney(
           models: null,
         });
       t.assertions.assert(saved === null, `setProvider returned ${JSON.stringify(saved)}`);
-      const added = saved === null ? (await opened.client.readObject<Settings>("settings")).providers.find((item) => item.id === "inhouse") : undefined;
+      const added = saved === null ? (await opened.client.readScope<Settings>("settings")).providers.find((item) => item.id === "inhouse") : undefined;
       t.assertions.assert(Boolean(added?.custom), "only ours are built in");
       t.assertions.assert(added?.label === "公司内网", `label ${added?.label}`);
       t.assertions.assert((added?.models.length ?? 0) > 0, "it was asked and it answered");
       await t.tools.waitUntil(hasModel, 15_000);
       await act(opened.client, "settings.provider", { operation: "forget",  providerId: "inhouse" });
       await t.tools.waitUntil(() => !hasModel(), 15_000);
-      const after = await opened.client.readObject<Settings>("settings");
+      const after = await opened.client.readScope<Settings>("settings");
       t.assertions.assert(
         Array.isArray(after.providers) && !after.providers.some((item) => item.id === "inhouse"),
         "an added provider could not be removed",

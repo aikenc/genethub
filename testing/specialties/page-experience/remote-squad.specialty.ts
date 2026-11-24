@@ -23,7 +23,7 @@ for(const width of [744,1280])defineSpecialty({
     await act(a.client, "session.updateMeta", {sessionId:sid,title:"源团队前台"});
     writeFileSync(join(t.env.workspace,"agent-space.genet.json"),JSON.stringify({schema:"agent-space.v1",name:"源团队",description:"源团队",agents:[],skills:[],skillProviders:[],folders:[{path:"."}],members:[{machineId:b.client.identity!.machineId,workspaceId:b.workspaceId,name:"qa"}]}));
     await t.tools.waitUntil(async()=>{
-      const listed=await a.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed=await a.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       return Boolean(Array.isArray(listed) && listed.find(w=>w.id===a.workspaceId)?.agentSpace?.members?.some(m=>m.machineId===b!.client.identity!.machineId && m.workspaceId===b!.workspaceId));
     },35000);
     const targets=[a,b].map((o,i)=>({id:o.client.identity!.machineId,deviceHandle:o.client.identity!.machineId,label:i?"机器乙 · Mac":"机器甲",online:true,kind:"remote" as const}));

@@ -44,7 +44,7 @@ stateCase("workspace-unicode-rename", "Workspace names preserve full Unicode", "
   await act(opened.client, "workspace.rename", { workspaceId: opened.workspaceId, name });
   const observer = await t.flows.main.openSecondClient(opened, "unicode-workspace-observer");
   try {
-    const reply = await observer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const reply = await observer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     const found = Array.isArray(reply) ? reply.find((item) => item.id === opened.workspaceId) : undefined;
     t.assertions.assert(found?.name === name, `renamed workspace changed: ${JSON.stringify(found)}`);
   } finally { observer.close(); }
@@ -52,7 +52,7 @@ stateCase("workspace-unicode-rename", "Workspace names preserve full Unicode", "
 
 stateCase("workspace-rename-idempotent", "Repeating the same workspace rename is idempotent", "three identical renames leave exactly one workspace with the original id", ["duplicate registration", "id changes on no-op rename"], async (t, opened) => {
   for (let index = 0; index < 3; index += 1) await act(opened.client, "workspace.rename", { workspaceId: opened.workspaceId, name: "stable-name" });
-  const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+  const reply = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
   const matches = Array.isArray(reply) ? reply.filter((item) => item.id === opened.workspaceId) : [];
   t.assertions.assert(matches.length === 1 && matches[0]?.name === "stable-name", `workspace duplicated: ${JSON.stringify(matches)}`);
 });
@@ -61,7 +61,7 @@ stateCase("session-unicode-rename", "Session titles preserve full Unicode", "ses
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
   const title = "会话 Ελληνικά 🧬 e\u0301";
   await act(opened.client, "session.updateMeta", { sessionId: id, title });
-  const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
+  const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
   t.assertions.assert(Boolean(reply?.summary?.id) && reply.summary.id === id && reply.summary.title === title, `title changed: ${JSON.stringify(reply)}`);
 });
 
@@ -70,7 +70,7 @@ stateCase("session-last-rename-wins", "Sequential session renames converge to th
   for (const title of ["first", "second", "third"]) await act(opened.client, "session.updateMeta", { sessionId: id, title });
   const observer = await t.flows.main.openSecondClient(opened, "last-rename-observer");
   try {
-    const reply = await observer.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
+    const reply = await observer.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
     t.assertions.assert(Boolean(reply?.summary?.id) && reply.summary.title === "third", `last rename lost: ${JSON.stringify(reply)}`);
   } finally { observer.close(); }
 });
@@ -161,7 +161,7 @@ stateCase("bulk-delete-mixed-tree", "Bulk delete removes files and a populated d
 stateCase("parallel-read-snapshot-consistent", "Parallel clients read one converged session snapshot", "eight simultaneous gets return the same id and title", ["per-client stale cache", "concurrent read mutates snapshot"], async (t, opened) => {
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
   await act(opened.client, "session.updateMeta", { sessionId: id, title: "converged" });
-  const replies = await Promise.all(Array.from({ length: 8 }, () => opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id })));
+  const replies = await Promise.all(Array.from({ length: 8 }, () => opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id })));
   t.assertions.assert(replies.every((reply) => reply?.summary.id === id && reply.summary.title === "converged"), `snapshots diverged: ${JSON.stringify(replies)}`);
 });
 
@@ -192,7 +192,7 @@ defineSpecialty({
       cwd: null, title: "Durable receipt can be rediscovered",
     };
     const receipt = (args = creationArgs) =>
-      opened.client.readObject<SessionCreationReceipt | null>("session.creationReceipt", args);
+      opened.client.readScope<SessionCreationReceipt | null>("session.creationReceipt", args);
     try {
       if (!socket) throw Error("missing authenticated caller socket");
       t.assertions.assert(await receipt() === null, "read exposed a creation before it was committed");
@@ -212,7 +212,7 @@ defineSpecialty({
       t.assertions.assert(!replyConsumed, "fault missed the action response");
       initiator.close();
       await Promise.allSettled([creation]);
-      const before = await opened.client.readObject<Settings>("settings");
+      const before = await opened.client.readScope<Settings>("settings");
       const settings = await act(opened.client, "settings.setAgentPreferences", {
           runtimes: {}, ...before.agentPreferences,
           disabledAgentIds: [...(before.agentPreferences?.disabledAgentIds ?? []), "genet"],
@@ -269,7 +269,7 @@ defineSpecialty({
     await opened.mock.stop();
   };
   const state = async () => {
-    const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const reply = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     return Array.isArray(reply)
       ? reply.find(row => row.id === opened.workspaceId)?.agentSpace : undefined;
   };
@@ -319,12 +319,12 @@ defineSpecialty({
     t.assertions.assert(latest?.revision === 2, "competing writes did not leave exactly one newer revision");
     await stop();
     opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
-    const receipt = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo | null>("agentSpace.receipt", {
+    const receipt = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo | null>("agentSpace.receipt", {
       workspaceId: opened.workspaceId, actionId: request.actionId,
     });
     t.assertions.assert(receipt?.agentSpace?.revision === 1 && receipt.agentSpace.lifecycle === "persistent",
       "reading the saved receipt after restart did not return the original registration");
-    t.assertions.assert(await opened.client.readObject("agentSpace.receipt", {
+    t.assertions.assert(await opened.client.readScope("agentSpace.receipt", {
       workspaceId: opened.workspaceId, actionId: "not-a-committed-action",
     }) === null, "an unknown receipt looked committed");
     const { workspaceId, actionId, operation, expectedRevision } = request;

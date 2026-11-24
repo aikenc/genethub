@@ -185,7 +185,7 @@ export function ForwardDialog({
           const trunks: RoundTrunkSummary[] = [];
           let cursor: string | null = null;
           do {
-            const layer: RoundLayer = await client.readObject<RoundLayer>(
+            const layer: RoundLayer = await client.readScope<RoundLayer>(
               "round.trunk.list", { sessionId: stableSource.sessionId, roundId: round.roundId, cursor, limit: 100 },
             );
             trunks.push(...layer.trunks);

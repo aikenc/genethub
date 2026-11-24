@@ -43,7 +43,7 @@ defineSpecialty({...base,
     // These rows were written externally after the initial projection existed.
     // Establish the expected read set before testing the handoff protocol.
     await t.tools.waitUntil(async () => {
-      const reply=await o.client.readObject<SessionPageResult[]>("session.page", {requests:[{workspaceId:o.workspaceId,cursor:null,limit:100,activeOnly:true}],includeArchived:true});
+      const reply=await o.client.readScope<SessionPageResult[]>("session.page", {requests:[{workspaceId:o.workspaceId,cursor:null,limit:100,activeOnly:true}],includeArchived:true});
       return Array.isArray(reply)&&!reply[0]?.error&&reply[0]?.sessions.length===13;
     },15000);
     let frames:ScopePublication[]=[];
@@ -115,7 +115,7 @@ defineSpecialty({...base,
     await t.tools.waitUntil(async()=>{
       const indexed=new Set<string>();let cursor:string|null=null;
       do {
-        const r: SessionPageResult[] = await o.client.readObject<SessionPageResult[]>("session.page", {includeArchived:true,requests:[{workspaceId:o.workspaceId,cursor,limit:100}]});
+        const r: SessionPageResult[] = await o.client.readScope<SessionPageResult[]>("session.page", {includeArchived:true,requests:[{workspaceId:o.workspaceId,cursor,limit:100}]});
         if(!Array.isArray(r)||r[0]?.error)return false;
         for(const row of r[0]!.sessions)if(expected.has(row.id))indexed.add(row.id);
         cursor=r[0]!.nextCursor;
@@ -128,7 +128,7 @@ defineSpecialty({...base,
       if(!part.initial)return;bytes+=part.bytes;maxPart=Math.max(maxPart,part.bytes);parts++;
       for(const row of publishedSessions(part)){rows++;received.add(row.summary.id);}
     });stop=sub.stop;
-    const process=o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:o.workspaceId}, {timeoutMs:30000});
+    const process=o.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:o.workspaceId}, {timeoutMs:30000});
     void process.catch(()=>{});
     await sub.ready;
     const control=await process;
@@ -161,7 +161,7 @@ defineSpecialty({...base,
     project(1);
     await t.tools.waitUntil(async()=>{
       const indexed=new Set<string>();let cursor:string|null=null;
-      do{const r: SessionPageResult[] = await o.client.readObject<SessionPageResult[]>("session.page", {requests:[{workspaceId:o.workspaceId,cursor,limit:100}],includeArchived:true});
+      do{const r: SessionPageResult[] = await o.client.readScope<SessionPageResult[]>("session.page", {requests:[{workspaceId:o.workspaceId,cursor,limit:100}],includeArchived:true});
         if(!Array.isArray(r)||r[0]?.error)return false;
         for(const row of r[0]!.sessions)if(ids.includes(row.id))indexed.add(row.id);cursor=r[0]!.nextCursor;
       }while(cursor);return indexed.size===1300;
@@ -199,8 +199,8 @@ defineSpecialty({...base,
     socket!.pause();const start=performance.now();let foregroundMax=0;
     for(let revision=2;revision<=5;revision++){
       project(revision);
-      await t.tools.waitUntil(async()=>{const r=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:ids[0]! });return Boolean(r?.summary?.id)&&r.summary.coordination?.pending===revision;},6000);
-      const at=performance.now();const r=await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");foregroundMax=Math.max(foregroundMax,performance.now()-at);
+      await t.tools.waitUntil(async()=>{const r=await o.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:ids[0]! });return Boolean(r?.summary?.id)&&r.summary.coordination?.pending===revision;},6000);
+      const at=performance.now();const r=await o.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");foregroundMax=Math.max(foregroundMax,performance.now()-at);
       t.assertions.assert(Array.isArray(r),"paused directory blocked an independent foreground reader");
     }
     // No writes after this point. Recovery cannot rely on another event.

@@ -92,13 +92,13 @@ defineJourney(
 
     const first = await t.flows.main.startLocalEnvironment({ openRoot: t.openRoot, lease: t.env });
     try {
-      const hub = await first.client.readObject<HubStatus>("hub-status");
+      const hub = await first.client.readScope<HubStatus>("hub-status");
       t.assertions.assert(hub.state === "paired", `legacy Hub state is ${hub.state}`);
       if (hub.state !== "paired") throw new Error("legacy Hub enrollment was not migrated");
       t.assertions.assert(hub.hubUrl === "http://127.0.0.1:1", `Hub URL ${hub.hubUrl}`);
       t.assertions.assert(hub.machineId === "hm_legacy", `Hub machine ${hub.machineId}`);
 
-      const devices = await first.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      const devices = await first.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
       t.assertions.assert(Array.isArray(devices?.devices), `device.list returned ${typeof devices}`);
       if (!Array.isArray(devices?.devices)) throw new Error("device.list failed");
       const remote = devices.remote;
@@ -140,12 +140,12 @@ defineJourney(
 
     const second = await t.flows.main.startLocalEnvironment({ openRoot: t.openRoot, lease: t.env });
     try {
-      const hub = await second.client.readObject<HubStatus>("hub-status");
+      const hub = await second.client.readScope<HubStatus>("hub-status");
       t.assertions.assert(
         hub.state === "unpaired",
         "legacy Hub enrollment resurrected after unpair",
       );
-      const devices = await second.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      const devices = await second.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
       t.assertions.assert(
         Array.isArray(devices?.devices) && !devices.remote.relayUrl,
         "legacy remote access resurrected after detach",

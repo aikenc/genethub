@@ -47,7 +47,7 @@ function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: nev
       const result = await call({ type, payload } as PickerRequest);
       return result && "data" in result ? result.data : null;
     },
-    readObject: async (scope: "directory.list" | "settings" | "hub-status" | "agents" | "session.page" | "workspace-list", payload: { path: string | null }) => {
+    readScope: async (scope: "directory.list" | "settings" | "hub-status" | "agents" | "session.page" | "workspace-list", payload: { path: string | null }) => {
       const result = await call(scope === "directory.list" ? { type: scope, payload } : {type: scope});
       if (result && "data" in result) return result.data;
       return null;

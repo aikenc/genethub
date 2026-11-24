@@ -17,9 +17,9 @@ defineJourney(
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     const paired = await t.flows.main.pairDevice(opened.client, opened.daemon);
     try {
-      const listed = await paired.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed = await paired.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(Array.isArray(listed), "full grant lost workspace.list");
-      const settings = await paired.client.readObject<Settings>("settings");
+      const settings = await paired.client.readScope<Settings>("settings");
       t.assertions.assert(Array.isArray(settings.providers), "settings source did not return providers");
     } finally {
       paired.client.close();

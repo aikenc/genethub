@@ -118,7 +118,7 @@ defineSpecialty(
         cmd.includes(path.basename(artifacts.component)) || cmd.includes(artifacts.component),
         `host loaded a different component: ${cmd}`,
       );
-      const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(Array.isArray(listed), `workspace.list returned ${typeof listed}`);
     });
   },
@@ -627,7 +627,7 @@ defineSpecialty(
       });
       const other = await t.flows.main.openSecondClient(opened);
       const began = Date.now();
-      const listed = await other.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed = await other.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       const elapsed = Date.now() - began;
       other.close();
       t.assertions.assert(Array.isArray(listed), `second client ${typeof listed}`);
@@ -685,9 +685,9 @@ defineSpecialty(
   ),
   async (t) => {
     await withOpened(t, async (opened) => {
-      const hub = await opened.client.readObject<HubStatus>("hub-status");
+      const hub = await opened.client.readScope<HubStatus>("hub-status");
       t.assertions.assert(hub.state === "unpaired", `hub ${JSON.stringify(hub)}`);
-      const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      const devices = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
       t.assertions.assert(Array.isArray(devices?.devices), `device.list ${typeof devices}`);
       if (!Array.isArray(devices?.devices)) throw new Error("device.list failed");
       t.assertions.assert(devices.remote.online !== true, `fabric claimed online: ${JSON.stringify(devices.remote)}`);
@@ -766,7 +766,7 @@ defineSpecialty(
       const preview = opened.client.preview(opened.workspaceId, `${opened.rootHandle}/blob.bin`);
       const other = await t.flows.main.openSecondClient(opened);
       const began = Date.now();
-      const listed = await other.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed = await other.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       const elapsed = Date.now() - began;
       other.close();
       const body = await preview;
@@ -975,7 +975,7 @@ defineSpecialty(
       t.assertions.assert(Array.isArray(listed), `session.list ${typeof listed}`);
       const ids = Array.isArray(listed) ? listed.map((row: { id: string }) => row.id) : [];
       t.assertions.assert(ids.includes(sessionId), `session ${sessionId} missing after restart: ${ids.join(",")}`);
-      const got = await again.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      const got = await again.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       t.assertions.assert(Boolean(got?.summary?.id), `session.get ${typeof got}`);
       const timeline = JSON.stringify(Boolean(got?.summary?.id) ? got : {});
       t.assertions.assert(

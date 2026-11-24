@@ -76,14 +76,18 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       }
       return result;
     },
-    readScope: async (scope: string, query: ScopeFixture["payload"]) => {
-      const request = scopeRequest(scope, query);
-      calls.push(request);
-      return scopeRows(answer(request));
-    },
-    readObject: async (scope: "log.tail" | "access" | "settings" | "hub-status" | "speech.runtime.probe", payload: { name: string | null }) => {
+    readScope: async (scope: string, payload?: ScopeFixture["payload"] | { name: string | null }) => {
+      if (scope === "file-tree" || scope === "git-status") {
+        if (!payload || !("workspaceId" in payload)) throw new Error("workspace fixture missing");
+        const request = scopeRequest(scope, payload);
+        calls.push(request);
+        return scopeRows(answer(request));
+      }
       if (scope === "access") return { platform: "linux", items: [], checkedAt: "2026-11-20T00:00:00Z" };
-      const request = scope === "log.tail" ? {type: scope, payload} as const : {type: scope} as const;
+      if (scope !== "log.tail" && scope !== "settings" && scope !== "hub-status" && scope !== "speech.runtime.probe") throw new Error(`unexpected scope ${scope}`);
+      const request = scope === "log.tail"
+        ? { type: scope, payload: { name: payload && "name" in payload ? payload.name : null } } as const
+        : { type: scope } as const;
       calls.push(request);
       const reply = answer(request);
       if (reply?.type !== "log" && reply?.type !== "settings" && reply?.type !== "hubStatus" && reply?.type !== "speechRuntimeStatus") throw new Error("state fixture missing");

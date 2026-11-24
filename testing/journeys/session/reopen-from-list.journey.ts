@@ -36,12 +36,12 @@ defineJourney(
       });
       const history = (snapshot as { items?: unknown[] } | null)?.items ?? [];
       t.assertions.assert(history.length > 0, "reopening should show what was said before");
-      const before = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: found!.id });
+      const before = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: found!.id });
       const beforeCount = Boolean(before?.summary?.id) ? before.items.length : 0;
       opened.mock.script({ text: "It was 7." });
       await t.flows.main.sendPrompt(opened.client, found!.id, "What number did I ask you to remember?");
       await t.tools.waitUntil(async () => {
-        const after = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: found!.id });
+        const after = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: found!.id });
         return Boolean(after?.summary?.id) && after.items.length > beforeCount;
       }, 45_000);
     } finally {

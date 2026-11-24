@@ -81,7 +81,7 @@ defineJourney(
       });
       // Asking stops the old execution before publishing permissionRequested.
       // An earlier turnCanceled is not evidence that the denial was applied.
-      const snapshot = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      const snapshot = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       t.assertions.assert(Boolean(snapshot?.summary?.id), "denied session is readable");
       if (!Boolean(snapshot?.summary?.id)) throw new Error("expected session snapshot");
       t.assertions.assert(snapshot.pendingPermissions.length === 0, "denial left a pending permission");

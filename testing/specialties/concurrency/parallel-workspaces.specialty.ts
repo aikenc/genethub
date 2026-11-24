@@ -113,12 +113,12 @@ for(const profile of profiles)defineSpecialty({
           operations.set("subscribe",(operations.get("subscribe")??0)+1);
           if(previous&&previous!==entry.session){await client.unsubscribe(previous);operations.set("unsubscribe",(operations.get("unsubscribe")??0)+1);}
           previous=entry.session;observerSessions[observer]=entry.session;
-          const rounds = await measure("session.rounds", () => client.readObject<SessionRoundPage>(
+          const rounds = await measure("session.rounds", () => client.readScope<SessionRoundPage>(
             "session.rounds", { sessionId: entry.session, limit: 20, cursor: null, throughRoundId: null },
           ));
           const round = rounds.rounds.find(r => r.trunkCount > 0);
           if(round){
-            const layer = await measure("round.trunk.list", () => client.readObject<import("@genehub/proto").RoundLayer>(
+            const layer = await measure("round.trunk.list", () => client.readScope<import("@genehub/proto").RoundLayer>(
               "round.trunk.list", { sessionId: entry.session, roundId: round.roundId, limit: 20 },
             ));
             const summary = layer.trunks.find(s => s.blobCount > 0);
@@ -180,7 +180,7 @@ for(const profile of profiles)defineSpecialty({
             await Promise.all(entries.map(entry=>t.flows.main.sendPrompt(opened.client,entry.session,token)));
             await Promise.race([allArrived,new Promise<never>((_,reject)=>setTimeout(()=>reject(new Error(`model overlap barrier ${firstRequests}/${count}`)),60_000).unref())]);
             const started=Date.now();
-            t.assertions.assert(Array.isArray((await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),"in-flight list failed");
+            t.assertions.assert(Array.isArray((await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),"in-flight list failed");
             t.assertions.assert(Date.now()-started<3000,"in-flight list blocked");
             t.assertions.assert(firstRequests===count,`only ${firstRequests}/${count} concurrent models started`);
           } finally {release();}
@@ -201,7 +201,7 @@ for(const profile of profiles)defineSpecialty({
             const events=entry.events.slice(before[i]);
             t.assertions.assert(events.every(e=>(e.raw as {sessionId?:string}).sessionId===entry.session),`crossed publication for ${entry.session}`);
             t.assertions.assert(events.filter(e=>e.type==="turnStarted").length<=1,`crossed turn ${entry.session}`);
-            const narrative=await opened.client.readObject<import("@genehub/proto").SessionNarrativePage>("session.narrative", {sessionId:entry.session,itemId:null,limit:100,throughRoundId:null,cursor:null});
+            const narrative=await opened.client.readScope<import("@genehub/proto").SessionNarrativePage>("session.narrative", {sessionId:entry.session,itemId:null,limit:100,throughRoundId:null,cursor:null});
             if(!Array.isArray(narrative?.items))throw new Error("missing narrative");
             t.assertions.assert(narrative.items.filter(item=>item.type==="userMessage"&&item.text===token).length===1,`missing or repeated durable request for ${entry.session}`);
             const completed=narrative.items.filter(item=>item.type==="turnSummary").at(-1);

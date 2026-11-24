@@ -14,7 +14,7 @@ export function FileAccessSettings({client}: {client: Client}) {
     let cancelled = false;
     setInfo(null); setText("");
     setProblem("");
-    void client.readObject<FileAccessInfo>("file-access").then(info => {
+    void client.readScope<FileAccessInfo>("file-access").then(info => {
       if (!cancelled) accept(info);
     }).catch(error => { if (!cancelled) setProblem(String(error)); });
     return () => { cancelled = true; };

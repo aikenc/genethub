@@ -123,7 +123,7 @@ recoveryCase(
       await first.mock.stop();
       firstMockLive = false;
       second = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
-      const listed = await second.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed = await second.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       const found = Array.isArray(listed) ? listed.find((item) => item.id === originalId) : undefined;
       t.assertions.assert(found?.folders.some((folder) => folder.root === first.workspaceRoot) === true, "workspace identity was lost");
       t.assertions.assert(readFileSync(sentinel, "utf8") === "durable bytes\n", "user bytes changed across crash");
@@ -159,7 +159,7 @@ recoveryCase(
       await first.mock.stop();
       firstMockLive = false;
       second = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
-      const snapshot = await second.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      const snapshot = await second.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       t.assertions.assert(Boolean(snapshot?.summary?.id), `session.get returned ${typeof snapshot}`);
       t.assertions.assert(Boolean(snapshot?.summary?.id) && snapshot.summary.id === sessionId, "session id changed");
       t.assertions.assert(Boolean(snapshot?.summary?.id) && snapshot.summary.title === "survives hard crash", "title was lost");

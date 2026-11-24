@@ -24,7 +24,7 @@ defineSpecialty(
       await t.flows.main.sendPrompt(opened.client, sessionId, "Wait for the model.");
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnStarted"), 20_000);
       const started = Date.now();
-      const listed = await reader.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed = await reader.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       const elapsed = Date.now() - started;
       t.assertions.assert(Array.isArray(listed), `workspace.list returned ${typeof listed}`);
       t.assertions.assert(elapsed < 500, `unrelated read during slow model took ${elapsed}ms`);

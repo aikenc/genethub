@@ -31,18 +31,18 @@ defineSpecialty({
     for (let i = 0; i < count; i++) {
       await t.flows.main.sendPrompt(opened.client, source, `request ${i}`);
       await t.tools.waitUntil(async () => {
-        const r = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: source });
+        const r = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: source });
         return Boolean(r?.summary?.id) && r.summary.status === "idle";
       }, 10_000);
     }
-    const history = await opened.client.readObject<import("@genehub/proto").SessionNarrativePage>("session.narrative", { sessionId: source, itemId: null, cursor: null, limit: 100, throughRoundId: null });
+    const history = await opened.client.readScope<import("@genehub/proto").SessionNarrativePage>("session.narrative", { sessionId: source, itemId: null, cursor: null, limit: 100, throughRoundId: null });
     if (!Array.isArray(history?.items)) throw new Error("missing narrative");
     const last = history.items.filter((item) => item.type === "turnSummary").at(-1);
     if (last?.type !== "turnSummary") throw new Error("missing fork boundary");
     const fork = await opened.client.call({ type: "session.fork", payload: { sessionId: source, turnId: last.stats.turnId, target: { agentId: "codex", modelId: "scripted" } } });
     if (fork?.type !== "session") throw new Error("missing fork");
     const sessionId = fork.data.id;
-    const rounds = await reader.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, limit: 100, cursor: null, throughRoundId: null });
+    const rounds = await reader.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, limit: 100, cursor: null, throughRoundId: null });
     if (!Array.isArray(rounds?.rounds) || rounds.rounds.length !== count) throw new Error("incomplete inherited rounds");
     const events = await t.flows.main.attachEventLog(opened.client, sessionId);
     const pid = daemonEndpoint(opened.daemon).localServerProof.pid;

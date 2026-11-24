@@ -42,7 +42,7 @@ for (const width of [390, 1280]) defineSpecialty({
     await dialog.getByRole("textbox", {name: "会话标题", exact: true}).fill("修改后的会话标题");
     await dialog.getByRole("textbox").press("Enter");
     await dialog.waitFor({state: "hidden"});
-    const saved = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
+    const saved = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
     t.assertions.assert(Boolean(saved?.summary?.id) && saved.summary.title === "修改后的会话标题", "header rename did not persist");
     await page.getByRole("heading", {name: "修改后的会话标题", exact: true}).waitFor();
     await page.getByRole("button", {name: "当前项目", exact: true}).click();
@@ -53,7 +53,7 @@ for (const width of [390, 1280]) defineSpecialty({
     await page.getByRole("button", {name: "当前项目", exact: true}).click();
     await expert.getByRole("button", {name: "切换项目", exact: true}).click();
     await page.getByRole("button", {name: "新建项目", exact: true}).click();
-    const workspace = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const workspace = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     if (!Array.isArray(workspace)) throw new Error("workspace list unavailable");
     const root = workspace.find(w => w.id === opened.workspaceId)!.root;
     await page.getByText(root, {exact: true}).waitFor();

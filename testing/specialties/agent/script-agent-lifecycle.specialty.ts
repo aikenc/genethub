@@ -135,7 +135,7 @@ async function waitForTerminal(t: CaseContext, events: EventLog, after: number, 
 }
 
 async function assistantText(opened: Opened, sessionId: string): Promise<string> {
-  const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+  const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
   if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
   return reply.items
     .filter((item) => item.type === "assistantMessage")
@@ -284,7 +284,7 @@ lifecycleCase(
         const logs = await t.flows.branches.agentLogs(opened.client, agent.agentId);
         t.assertions.assert(logs.some((line) => line.includes("fixture-login: received token ***")),
           `the script's own echo of the token never reached agent.logs: ${logs.slice(-10).join(" | ")}`);
-        const remaining = await opened.client.readObject<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
+        const remaining = await opened.client.readScope<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
         t.assertions.assert(Array.isArray(remaining) && !remaining.some((item) => item.id === request.id),
           "the answered request is still listed");
         const leaks: string[] = [];
@@ -427,7 +427,7 @@ lifecycleCase(
         `no daemon note about the missed deadline: ${logs.slice(-8).join(" | ")}`);
       await t.flows.branches.waitForAgent(opened.client, agent.agentId, t.flows.branches.agentReady, { what: "ready after the restart" });
       await t.tools.waitUntil(async () => {
-        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
         return Boolean(reply?.summary?.id) && reply.summary.status !== "running";
       }, 20_000);
 

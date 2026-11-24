@@ -17,11 +17,11 @@ defineJourney(
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     const paired = await t.flows.main.pairDevice(opened.client, opened.daemon);
     try {
-      const before = await paired.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const before = await paired.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(Array.isArray(before), "device could not act before revoke");
       await act(opened.client, "device.revoke", { deviceId: paired.deviceId });
       try {
-        await paired.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        await paired.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         t.assertions.assert(false, "a revoked device could still list workspaces");
       } catch (error) {
         const text = error instanceof Error ? error.message : String(error);

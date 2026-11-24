@@ -43,7 +43,7 @@ requiredArtifacts:["genehub-host-local","genehub_guest.wasm"],
     },15000);
     return found as unknown as ServicePreviewClient;
   };
-  const list=()=>opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:opened.workspaceId});
+  const list=()=>opened.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:opened.workspaceId});
   const stop=(runId:string)=>act(opened.client, "process.serviceStop", {workspaceId:opened.workspaceId,entryPath,runId});
   try {
     active=await discover();
@@ -58,12 +58,12 @@ requiredArtifacts:["genehub-host-local","genehub_guest.wasm"],
     const other=await act(opened.client, "workspace.open", {root:otherRoot});
     t.assertions.assert(Boolean(other),"second workspace not opened");
     if(Boolean(other)){
-      const isolated=await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:other.id});
+      const isolated=await opened.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:other.id});
       t.assertions.assert(Array.isArray(isolated)&&!isolated.some(p=>p.service?.runId===firstRun),"service leaked into another workspace");
     }
     const narrow=await t.flows.main.pairDevice(opened.client,opened.daemon,"no-services");
     try{
-      const hidden=await narrow.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:opened.workspaceId});
+      const hidden=await narrow.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:opened.workspaceId});
       t.assertions.assert(Array.isArray(hidden)&&hidden.some(p=>p.service),"complete paired device lost service metadata");
       await t.assertions.expectProtocolCode(() => act(narrow.client, "device.invite", {grants:["read"]}), "badRequest");
     }finally{narrow.client.close()}

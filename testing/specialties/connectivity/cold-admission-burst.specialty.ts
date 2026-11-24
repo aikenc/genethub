@@ -19,7 +19,7 @@ for (const nodes of [1, 2]) defineSpecialty({
   const sockets: WebSocket[] = [];
   try {
     const manager = pool.clients[0]!, owner = manager.logicalConnectionId;
-    const devices = await pool.opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+    const devices = await pool.opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
     if (!Array.isArray(devices?.devices) || devices.remote.channels?.length !== nodes) throw new Error("admission fixture has no node routes");
     const routes = devices.remote.channels.map(lane => { const u = new URL(lane.url); u.host = new URL(pool.relay.origin).host; return pool.link.urlFor(u.toString()); });
     const before = pool.link.stats().accepted;
@@ -39,7 +39,7 @@ for (const nodes of [1, 2]) defineSpecialty({
     while (settled < 20 && performance.now() - began < 45000) {
       duringJoin++;
       const at = performance.now();
-      try { if (!Array.isArray((await manager.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")))) errors++; }
+      try { if (!Array.isArray((await manager.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")))) errors++; }
       catch { errors++; }
       latencies.push(performance.now() - at);
       await new Promise(resolve => setTimeout(resolve, 100));
@@ -47,7 +47,7 @@ for (const nodes of [1, 2]) defineSpecialty({
     await joins;
     const accepted = pool.link.stats().accepted - before;
     const owners = peers.map(peer => peer.logicalConnectionId);
-    const replies = failedJoins ? [] : await Promise.all(peers.map(peer => peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").catch(() => undefined)));
+    const replies = failedJoins ? [] : await Promise.all(peers.map(peer => peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").catch(() => undefined)));
     t.note(JSON.stringify({ nodes, peers: peers.length, failedJoins, errors, duringJoin,
       rpcMs: latencies.map(Math.round), connectMs: connectMs.map(Math.round), accepted,
       distinctOwners: new Set([owner, ...owners]).size, peakQueuedBytes: pool.link.stats().peakQueuedBytes }));
@@ -69,7 +69,7 @@ for (const nodes of [1, 2]) defineSpecialty({
     const stillClosing = socketsAtClose.filter(socket => socket.readyState !== WebSocket.CLOSED).length;
     await t.tools.waitUntil(() => socketsAtClose.every(socket => socket.readyState === WebSocket.CLOSED), 10000);
     t.note(JSON.stringify({ phase: "physical-close-witness", stillClosing, closeMs: Math.round(performance.now()-closeAt) }));
-    t.assertions.assert(Array.isArray((await manager.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "early cancellation evicted the retained manager");
+    t.assertions.assert(Array.isArray((await manager.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "early cancellation evicted the retained manager");
     const replacement = Array.from({ length: 30 }, (_, i) => newPeer(i));
     peers.push(...replacement);
     const replacementBefore = pool.link.stats().accepted;
@@ -77,7 +77,7 @@ for (const nodes of [1, 2]) defineSpecialty({
       peer.connect();
       try {
         await t.tools.waitUntil(() => peer.connectionState === "ready", 45000);
-        return Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")));
+        return Array.isArray((await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")));
       } catch { return false; }
     }));
     const replacementPhysical = pool.link.stats().accepted - replacementBefore;

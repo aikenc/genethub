@@ -40,7 +40,7 @@ defineSpecialty({
       writeFileSync(join(root, "spaces", "qa", "agent-space.genet.json"), JSON.stringify({ schema: "agent-space.v1", name: "qa", folders: [{ path: "." }] }));
       const opened = await act(o.client, "workspace.open", { root });
       t.assertions.assert(Boolean(opened), "Team workspace did not open");
-      const listed = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed = await o.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       if (!Array.isArray(listed)) throw new Error("workspace.list did not return workspaces");
       const leader = listed.find(w => w.folders[0]?.root === join(root, "spaces", "leader"));
       t.assertions.assert(leader, "actual leader workspace missing");
@@ -57,7 +57,7 @@ defineSpecialty({
       teams.push({ root, name, session });
     }
     const currentContains = async (ids: string[]) => {
-      const r = await o.client.readObject<SessionPageResult[]>("session.page", {requests: [{workspaceId: null, cursor: null, limit: 100, activeOnly: true}], includeArchived: true});
+      const r = await o.client.readScope<SessionPageResult[]>("session.page", {requests: [{workspaceId: null, cursor: null, limit: 100, activeOnly: true}], includeArchived: true});
       return Array.isArray(r) && ids.every(id => r[0]?.sessions.some(s => s.id === id));
     };
     await t.tools.waitUntil(() => currentContains(teams.map(team => team.session)), 10000);
@@ -116,7 +116,7 @@ sys.stdout.write(out);sys.stderr.write(r.stderr);sys.exit(r.returncode)
     cpSync(join(teams[0]!.root, "tools/genet_builtin"), join(source, "tools/genet_builtin"), { recursive: true });
     const sourceOpened = await act(o.client, "workspace.open", { root: source });
     t.assertions.assert(Boolean(sourceOpened), "same-name source did not open");
-    const sourceCatalog = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const sourceCatalog = await o.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     if (!Array.isArray(sourceCatalog)) throw new Error("source catalog unavailable");
     const sourceLeader = sourceCatalog.find(w => w.folders[0]?.root === join(source, "spaces", "leader"));
     t.assertions.assert(sourceLeader, "same-name source leader workspace absent");

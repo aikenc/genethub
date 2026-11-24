@@ -26,12 +26,12 @@ defineJourney(
     await first.mock.stop();
     const second = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
-      const listed = await second.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed = await second.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(
         Array.isArray(listed) && listed.some((item) => item.id === first.workspaceId),
         "workspace id changed across restart",
       );
-      const got = await second.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      const got = await second.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       t.assertions.assert(
         got?.summary?.id === sessionId,
         `session.get returned ${typeof got}`,

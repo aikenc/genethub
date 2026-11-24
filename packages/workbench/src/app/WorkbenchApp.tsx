@@ -722,9 +722,9 @@ export function App({
         }
         return onMachine(machine, async (client) => {
           const [agents, workspaces, settings] = await Promise.all([
-            client.readObject<import("@genehub/proto").AgentInfo[]>("agents"),
-            client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"),
-            client.readObject<Settings>("settings"),
+            client.readScope<import("@genehub/proto").AgentInfo[]>("agents"),
+            client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"),
+            client.readScope<Settings>("settings"),
           ]);
           return {
             agents,

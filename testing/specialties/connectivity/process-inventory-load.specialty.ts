@@ -52,8 +52,8 @@ defineSpecialty({
     mkdirSync(join(t.env.data, "service-previews"), { recursive: true });
     for (let round = 0; round < 6; round++) {
       const start = performance.now();
-      const global = Array.from({ length: 20 }, () => o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes"));
-      const scoped = owners.map(owner => o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: owner.workspace }));
+      const global = Array.from({ length: 20 }, () => o.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes"));
+      const scoped = owners.map(owner => o.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: owner.workspace }));
       const catalogs = Array.from({ length: 10 }, () => readAllSessions(o.client, null, true));
       const [inventories, subsets, lists] = await Promise.all([Promise.all(global), Promise.all(scoped), Promise.all(catalogs)]);
       t.assertions.assert(inventories.every(reply => Array.isArray(reply) && owners.every(owner => reply.some(p => p.pid === owner.pid && p.sessionId === owner.id && p.workspaceId === owner.workspace))), "global inventory lost a real native descendant or its execution owner");
@@ -70,7 +70,7 @@ defineSpecialty({
     t.note(JSON.stringify({ nativeExitMs: Math.round(performance.now() - exitAt) }));
     for (const owner of owners) await act(o.client, "process.stop", { sessionId: owner.id });
     await t.tools.waitUntil(() => !watched!.some(row => owners.some(owner => isOwner(row, owner))), 15000);
-    const after = await o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes");
+    const after = await o.client.readScope<import("@genehub/proto").BackgroundProcess[]>("processes");
     t.assertions.assert(Array.isArray(after) && !after.some(p => owners.some(owner => owner.pid === p.pid)), "completed cleanup reused an old in-flight inventory");
     o.mock.script({ text: "Continued after cleanup." });
     await t.flows.main.sendPrompt(o.client, owners[0]!.id, "Record one more observation after the background waiter ended.");

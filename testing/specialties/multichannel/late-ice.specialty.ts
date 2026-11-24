@@ -60,13 +60,13 @@ defineSpecialty({
     });
     const during = await stack.page.evaluate(async () => {
       const m = (window as any).mc, started = performance.now();
-      const reply = await m.client.readObject("workspace-list");
+      const reply = await m.client.readScope("workspace-list");
       return { catalog: Array.isArray(reply), ms: performance.now() - started, rtc: m.client.rtcState };
     });
     await stack.page.waitForFunction(() => {const m=(window as any).mc;return m.client.rtcState === "connected" && m.diagnostics.filter((e:any)=>e.kind === "rtc" && e.detail.milestone === "transportReady").length >= 2;}, null, { timeout: 40000 });
     const result = await stack.page.evaluate(async () => {
       const m = (window as any).mc;
-      const reply = await m.client.readObject("workspace-list");
+      const reply = await m.client.readScope("workspace-list");
       return { catalog: Array.isArray(reply), path: m.operations.findLast((op: any) => op.operation === "workspace.list")?.transport,
         diagnostics: m.diagnostics.filter((e: any) => e.kind === "rtc").map((e: any) => e.detail),
         localSrflx: (window as any).nativePeers.map((peer: RTCPeerConnection) => (peer.localDescription?.sdp.match(/ typ srflx /g) ?? []).length) };

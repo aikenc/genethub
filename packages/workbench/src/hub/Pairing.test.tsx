@@ -13,7 +13,7 @@ afterEach(() => {
 });
 
 function statusClient(status: HubStatus) {
-  return { readObject: async () => status } as unknown as Client;
+  return { readScope: async () => status } as unknown as Client;
 }
 
 function host(overrides: Partial<Host> = {}): Host {

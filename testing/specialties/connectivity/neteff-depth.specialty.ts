@@ -327,7 +327,7 @@ async function measureRepeatedRpc(
   const pending: Array<Promise<number>> = [];
   for (let index = 0; index < count; index += 1) {
     const began = performance.now();
-    pending.push(client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").then((reply) => {
+    pending.push(client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").then((reply) => {
       t.assertions.assert(Array.isArray(reply), `workspace roster ${index} missing`);
       return performance.now() - began;
     }));
@@ -704,7 +704,7 @@ defineSpecialty(
             await t.tools.waitUntil(() => productLink.stats().targetToClientBytes >= 64 * 1024, 10000);
             t.assertions.assert(!previewFinished, "bulk preview completed before the fairness probe");
             const rpcBegan = performance.now();
-            const workspaces = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+            const workspaces = await client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
             busyRpcMs = performance.now() - rpcBegan;
             t.assertions.assert(
               Array.isArray(workspaces),
@@ -804,7 +804,7 @@ defineSpecialty(
         throw new Error("device.remote omitted its rendezvous URL");
       }
       await t.tools.waitUntil(async () => {
-        const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+        const devices = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
         return Array.isArray(devices?.devices) && devices.remote.online === true;
       }, 20_000);
 
@@ -902,7 +902,7 @@ defineSpecialty(
             await t.tools.waitUntil(() => clientLink.stats().targetToClientBytes >= 64 * 1024, 10000);
             t.assertions.assert(!previewFinished, "relayed bulk preview completed before the fairness probe");
             const rpcBegan = performance.now();
-            const workspaces = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+            const workspaces = await client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
             busyRpcMs = performance.now() - rpcBegan;
             t.assertions.assert(
               Array.isArray(workspaces),
@@ -1040,7 +1040,7 @@ defineSpecialty({
     const attached = await configureRelay(opened.client, {relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken});
     if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("remote attach failed");
     await t.tools.waitUntil(async () => {
-      const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      const devices = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
       return Array.isArray(devices?.devices) && devices.remote.online;
     }, 20000);
     const url = attached.rendezvousUrl;
@@ -1062,7 +1062,7 @@ defineSpecialty({
     await new Promise(r => setTimeout(r, 1500));
     const after = link.stats();
     const managementBegan = performance.now();
-    const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const listed = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     const managementMs = Math.round(performance.now() - managementBegan);
     const summary = `closeAfterMs=${elapsed.toFixed(0)} sentWireBytes=${before.clientToTargetBytes} afterCloseWireBytes=${after.clientToTargetBytes} completedBeforeClose=${completed} outcome=${outcome} managementMs=${managementMs}`;
     t.note(summary);
@@ -1101,7 +1101,7 @@ defineSpecialty(
       }
       const routed = clientLink.urlFor(attached.rendezvousUrl);
       await t.tools.waitUntil(async () => {
-        const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+        const devices = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
         return Array.isArray(devices?.devices) && devices.remote.online === true;
       }, 20_000);
       const bulkCredential = await pairRelayedDevice(opened, routed, "neteff-bulk");
@@ -1117,7 +1117,7 @@ defineSpecialty(
       });
       const timedList = async (): Promise<number> => {
         const began = performance.now();
-        const reply = await interactive.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        const reply = await interactive.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         t.assertions.assert(Array.isArray(reply), `workspace.list from client B returned ${typeof reply}`);
         return performance.now() - began;
       };
@@ -1213,7 +1213,7 @@ defineSpecialty(
           }
           routed = clientLink.urlFor(attached.rendezvousUrl);
           await t.tools.waitUntil(async () => {
-            const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+            const devices = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
             return Array.isArray(devices?.devices) && devices.remote.online === true;
           }, 20_000);
           if (sameSocket) retained = {daemonLink, clientLink, routed};
@@ -1240,14 +1240,14 @@ defineSpecialty(
             probedUnderLoad = !previewFinished;
             busy.push(...await Promise.all(Array.from({ length: 3 }, async () => {
               const began = performance.now();
-              const reply = await interactive.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+              const reply = await interactive.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
               t.assertions.assert(Array.isArray(reply), `workspace.list returned ${typeof reply}`);
               return performance.now() - began;
             })));
             const sample = await preview;
             t.assertions.assert(ids[0] === bulkClient.logicalConnectionId && ids[1] === interactive.logicalConnectionId,
               "ordinary shared-uplink pressure replaced a healthy endpoint");
-            const recovered = await interactive.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+            const recovered = await interactive.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
             t.assertions.assert(Array.isArray(recovered), "fresh post-load query failed");
             bulk = `${(sample.elapsedMs / 1000).toFixed(1)}s ${sample.mibPerSec.toFixed(2)}MiB/s`;
           } finally {

@@ -29,7 +29,7 @@ for (const scenario of ["answer", "cancel", "uncertain"] as const) {
     const pendingFile = path.join(t.env.data, "agents", "pending", agent.agentId + ".json");
     const receipts = () => existsSync(receipt) ? readFileSync(receipt, "utf8").trim().split("\n").filter(Boolean) : [];
     const requests = async () => {
-      const reply = await client.readObject<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
+      const reply = await client.readScope<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
       if (!Array.isArray(reply)) throw new Error("no request list");
       return reply.filter(r => r.agentId === agent.agentId);
     };
@@ -127,7 +127,7 @@ for (const changed of ["agent", "sdk"] as const) {
     const agent = installScriptAgent(t.env, { id: "bound-revision", control: { profile: "durable" } });
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     const requests = async () => {
-      const reply = await opened.client.readObject<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
+      const reply = await opened.client.readScope<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
       if (!Array.isArray(reply)) throw new Error("no requests");
       return reply.filter(r => r.agentId === agent.agentId);
     };
@@ -190,7 +190,7 @@ defineSpecialty({
     client = await connectProductClient(daemonEndpoint(opened.daemon));
     const state = await t.flows.branches.waitForAgent(client, agent.agentId, a => a.job?.phase === "unknown" && a.job.done);
     t.assertions.assert(!!state.job?.error, "unconfirmed stop has no actionable error");
-    const list = await client.readObject<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
+    const list = await client.readScope<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
     t.assertions.assert(Array.isArray(list) && !list.some(r => r.agentId === agent.agentId)
       && !pushes.requests.some(r => r.agentId === agent.agentId), "unconfirmed stop was published as a Human card");
     const refused = await t.flows.branches.agentControl(client, { type: "agent.action", payload: { agentId: agent.agentId, actionId: "prepare-crash" } });

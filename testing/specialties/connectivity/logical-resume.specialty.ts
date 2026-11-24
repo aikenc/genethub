@@ -49,7 +49,7 @@ defineSpecialty({
     const terminated = await operation.stream.done.then(() => false, () => true);
     t.assertions.assert(terminated, "the old stream remained successful after an incomplete body was lost");
     t.assertions.assert(readFileSync(marker, "utf8") === "started\n", "reconnect restarted the business operation");
-    const listed = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const listed = await client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(Array.isArray(listed), "the new connection could not serve a new RPC");
     t.note("Real socket termination; explicit old-stream failure, one source start, and successful RPC on a new connection.");
   } finally {

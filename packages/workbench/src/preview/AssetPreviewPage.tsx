@@ -237,7 +237,7 @@ export function AssetPreviewPage({
         // Only linked v2 documents need the catalogue mapping. Images and
         // representation negotiation must not depend on project-list access.
         if (!isAbsoluteFilePath(source.path) && !shareAccess && ["html", "markdown"].includes(result.metadata.kind)) {
-          const workspaces = await active.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").catch(() => null);
+          const workspaces = await active.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list").catch(() => null);
           if (!cancelled && workspaces) setFolders(workspaces.find(w => w.id === source.workspaceHandle)?.folders ?? []);
         }
         if (active.identity) {

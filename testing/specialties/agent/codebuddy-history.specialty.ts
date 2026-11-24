@@ -49,12 +49,12 @@ for (const scenario of ["unicode", "long", "config-override"] as const) defineSp
     // listing, not by the daemon: ask for it, then list until CodeBuddy answers as a source.
     // Being signed in is not needed to read what the CLI already wrote to disk.
     await opened.client.call({ type: "agent.refresh" });
-    let listing = await opened.client.readObject<import("@genehub/proto").SessionImportListing>("session.importList", { workspaceId: opened.workspaceId, limit: 20 });
+    let listing = await opened.client.readScope<import("@genehub/proto").SessionImportListing>("session.importList", { workspaceId: opened.workspaceId, limit: 20 });
     for (let attempt = 0; attempt < 40; attempt += 1) {
       const source = listing.sources.find(item => item.agentId === "codebuddy");
       if (source?.supported) break;
       await new Promise(resolve => setTimeout(resolve, 250));
-      listing = await opened.client.readObject<import("@genehub/proto").SessionImportListing>("session.importList", { workspaceId: opened.workspaceId, limit: 20 });
+      listing = await opened.client.readScope<import("@genehub/proto").SessionImportListing>("session.importList", { workspaceId: opened.workspaceId, limit: 20 });
     }
     t.assertions.assert(Array.isArray(listing.sources), "History discovery did not return sources");
     const candidate = listing.sources.find(source => source.agentId === "codebuddy")?.candidates.find(item => item.title === prompt);
@@ -76,7 +76,7 @@ for (const scenario of ["unicode", "long", "config-override"] as const) defineSp
     const imported = await opened.client.call({ type: "session.import", payload: { workspaceId: opened.workspaceId, candidateId: candidate!.candidateId } });
     t.assertions.assert(imported?.type === "session" && imported.data.agentId === "codebuddy", "History was not imported with its original CodeBuddy identity");
     if (imported?.type === "session") {
-      const history = await opened.client.readObject<import("@genehub/proto").SessionNarrativePage>("session.narrative", { sessionId: imported.data.id, itemId: null, cursor: null, limit: 100, throughRoundId: null });
+      const history = await opened.client.readScope<import("@genehub/proto").SessionNarrativePage>("session.narrative", { sessionId: imported.data.id, itemId: null, cursor: null, limit: 100, throughRoundId: null });
       const items = Array.isArray(history?.items) ? history.items : [];
       t.assertions.assert(items.some(item => item.type === "userMessage" && item.text === prompt), "Imported CBC user message was lost");
       t.assertions.assert(items.some(item => item.type === "assistantMessage" && item.text === "CBC_HISTORY_RESPONSE"), "Imported CBC assistant response was lost");

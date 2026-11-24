@@ -39,7 +39,7 @@ defineSpecialty(meta("capacity-eight-clients", "Eight ordinary business clients 
       for (let n = 1; n < 8; n++) {
         try { peers.push(await connect(t, o)); } catch (e) { admissionError = String(e); break; }
       }
-      const usable = await Promise.all(peers.map(async c => Array.isArray((await c.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")))));
+      const usable = await Promise.all(peers.map(async c => Array.isArray((await c.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")))));
       t.note(`proposedTarget=8 admitted=${peers.length} usable=${usable.filter(Boolean).length}`);
       t.assertions.assert(usable.every(Boolean), "capacity pressure broke an already admitted client");
       t.assertions.assert(peers.length === 8, `capacity target=8 admitted=${peers.length}; ${admissionError}`);
@@ -51,7 +51,7 @@ defineSpecialty(meta("closed-client-releases-capacity", "Closing tabs promptly m
   await withWorkspace(t, async o => {
     for (let n = 0; n < 12; n++) {
       const peer = await connect(t, o);
-      try { t.assertions.assert(Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), `round ${n} unusable`); }
+      try { t.assertions.assert(Array.isArray((await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), `round ${n} unusable`); }
       finally { peer.close(); }
       await new Promise(r => setTimeout(r, 150));
     }
@@ -68,11 +68,11 @@ defineSpecialty(meta("saturated-capacity-releases-slot", "Closing a client relea
         try { peers.push(await connect(t, o)); } catch (error) { refusal = String(error); break; }
       }
       t.assertions.assert(peers.length > 0 && /ResourceExhausted/.test(refusal), `admission was not demonstrably saturated: admitted=${peers.length}; ${refusal}`);
-      for (const peer of peers) t.assertions.assert(Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "saturation evicted an existing client");
+      for (const peer of peers) t.assertions.assert(Array.isArray((await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "saturation evicted an existing client");
       peers.pop()!.close();
       const start = performance.now();
       const replacement = await connect(t, o); peers.push(replacement);
-      t.assertions.assert(Array.isArray((await replacement.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))) && performance.now() - start < 8000, "closed capacity was retained until recovery expiry");
+      t.assertions.assert(Array.isArray((await replacement.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))) && performance.now() - start < 8000, "closed capacity was retained until recovery expiry");
       t.note(`saturationObserved=true retainedClients=${peers.length + 1} replacementMs=${Math.round(performance.now() - start)}`);
     } finally { peers.forEach(peer => peer.close()); }
   });
@@ -91,7 +91,7 @@ defineSpecialty(meta("repeated-loss-one-operation", "Repeated physical losses en
       for (let n = 0; n < 3; n++) {
         const before = link.connections(), oldId = peer.logicalConnectionId; link.cut();
         await t.tools.waitUntil(() => link.connections() > before && peer!.connectionState === "ready" && peer!.logicalConnectionId !== oldId, 10000);
-        t.assertions.assert(Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "new RPC failed after a new admission");
+        t.assertions.assert(Array.isArray((await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "new RPC failed after a new admission");
       }
       const failed = await operation.result.then(() => false, () => true);
       t.assertions.assert(failed, "an interrupted output was reported as a complete result");
@@ -116,7 +116,7 @@ defineSpecialty(meta("deadline-includes-outage", "Connection loss does not exten
       await t.tools.waitUntil(() => peer!.connectionState === "ready", 15000);
       await new Promise(r => setTimeout(r, Math.max(0, faultAt + 6000 - Date.now())));
       t.assertions.assert(!existsSync(join(o.workspaceRoot, "late-side-effect")), "lost command performed its delayed mutation");
-      t.assertions.assert(Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "new connection is unusable");
+      t.assertions.assert(Array.isArray((await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "new connection is unusable");
     } finally { peer?.close(); await link.stop(); }
   });
 });
@@ -147,7 +147,7 @@ defineSpecialty(meta("recovery-expiry-terminal", "Connection loss promptly termi
       t.assertions.assert(readFileSync(marker, "utf8") === "start\n", "expired operation restarted");
       link.unblock();
       await t.tools.waitUntil(() => peer!.connectionState === "ready", 20000);
-      t.assertions.assert(Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "could not reconnect after terminal expiry");
+      t.assertions.assert(Array.isArray((await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "could not reconnect after terminal expiry");
       t.assertions.assert(peer.logicalConnectionId !== oldId, "expired logical identity was resurrected");
     } finally { peer?.close(); await link.stop(); }
   });
@@ -243,7 +243,7 @@ defineSpecialty(meta("pty-flood-observer-isolation", "A slow terminal observer h
       await t.tools.waitUntil(() => link.heldBytes().server > 0, 10_000);
       const started = performance.now();
       await o.client.call({type: "pty.write", payload: {ptyId: quiet, data: "printf ready > pty-quiet-ready\n"}});
-      const list = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list", undefined, {timeoutMs: 4000});
+      const list = await o.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list", undefined, {timeoutMs: 4000});
       t.assertions.assert(Array.isArray(list), "terminal traffic held the state scope");
       await t.tools.waitUntil(() => existsSync(join(o.workspaceRoot, "pty-quiet-ready")), 4000);
       t.note(JSON.stringify({unrelatedScopeAndTerminalMs: Math.round(performance.now()-started)}));
@@ -303,7 +303,7 @@ defineSpecialty(meta("slow-stream-cancel-fairness", "An unread infinite stream i
       await t.tools.waitUntil(() => progress() >= 32, 5000);
       const rpcMs = await Promise.all(Array.from({ length: 5 }, async () => {
         const start = performance.now();
-        const result = await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        const result = await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         const ms = performance.now() - start;
         t.assertions.assert(Array.isArray(result) && ms < 2000, "unread stream starved an unrelated RPC");
         return Math.round(ms);
@@ -319,7 +319,7 @@ defineSpecialty(meta("slow-stream-cancel-fairness", "An unread infinite stream i
         throw new Error(p?.state === "Z" ? "refused producer exited but was not reaped within5s" : "refused producer remains alive after5s");
       });
       t.assertions.assert(readFileSync(marker, "utf8").trim().split("\n").length === 1, "refusal repeated the source process");
-      t.assertions.assert(peer.logicalConnectionId === owner && Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "stream refusal replaced or destroyed the carrier");
+      t.assertions.assert(peer.logicalConnectionId === owner && Array.isArray((await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "stream refusal replaced or destroyed the carrier");
       t.note(JSON.stringify({ producerChunks: progress(), rpcMs, capacityRefused: true, lateReadRefused: true, sourceStarts: 1, producerReaped: true, ownerRetained: true }));
     } finally { stream.reset(1); peer.close(); await terminal; }
   });
@@ -332,7 +332,7 @@ defineSpecialty({ ...meta("connection-churn-resources", "Repeated tab churn leav
   if (process.platform !== "linux") throw new BlockedError("RSS and descriptor oracle requires Linux procfs");
   await withWorkspace(t, async o => {
     const pid = daemonEndpoint(o.daemon).localServerProof.pid;
-    const scopes = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const scopes = await o.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(Array.isArray(scopes), "resource sample could not discover built-in automation");
     if (!Array.isArray(scopes)) throw new Error("workspace list did not return workspaces");
     const builtin = scopes.filter(workspace => workspace.builtin).map(workspace => workspace.id);
@@ -378,7 +378,7 @@ defineSpecialty({ ...meta("connection-churn-resources", "Repeated tab churn leav
     };
     const cycle = async () => {
       const peer = await connect(t, o);
-      try { t.assertions.assert(Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "churn lost public RPC"); }
+      try { t.assertions.assert(Array.isArray((await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "churn lost public RPC"); }
       finally { peer.close(); }
       await new Promise(r => setTimeout(r, 100));
     };
@@ -408,7 +408,7 @@ defineSpecialty(meta("response-loss-one-execution", "Lost output reports failure
       t.assertions.assert(await operation.result.then(() => false, () => true), "a truncated output was called complete");
       t.assertions.assert(link.injectedCuts() === 1 && readFileSync(marker, "utf8") === "once\n", "response fault was missed or source was repeated");
       await t.tools.waitUntil(() => peer!.connectionState === "ready" && peer!.logicalConnectionId !== oldId, 15000);
-      t.assertions.assert(Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "new RPC failed");
+      t.assertions.assert(Array.isArray((await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "new RPC failed");
     } finally { peer?.close(); await link.stop(); }
   });
 });
@@ -429,7 +429,7 @@ defineSpecialty(meta("concurrent-writes-under-loss", "Concurrent saves keep payl
       for (let n = 0; n < 5; n++) {
         t.assertions.assert(!settled, "independent RPC did not overlap outstanding saves");
         const start = performance.now();
-        t.assertions.assert(Array.isArray((await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))) && performance.now() - start < 2000, "another connection was starved");
+        t.assertions.assert(Array.isArray((await o.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))) && performance.now() - start < 2000, "another connection was starved");
       }
       link.cutAfterClientBytes(128 * 1024); link.clearBlackhole();
       const results = await writes;
@@ -441,7 +441,7 @@ defineSpecialty(meta("concurrent-writes-under-loss", "Concurrent saves keep payl
         if (existsSync(file)) t.assertions.assert(readFileSync(file, "utf8") === e.text, "partial or crossed payload for " + e.name);
       }
       await t.tools.waitUntil(() => peer!.connectionState === "ready" && peer!.logicalConnectionId !== oldId, 15000);
-      t.assertions.assert(Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "new connection was unusable");
+      t.assertions.assert(Array.isArray((await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "new connection was unusable");
     } finally { peer?.close(); await link.stop(); }
   });
 });
@@ -470,7 +470,7 @@ defineSpecialty(meta("offline-cancel-no-side-effect", "Loss cancels its shell wh
       t.assertions.assert(t.flows.main.shellExit(controlResult.frames)?.code === 0 && readFileSync(join(o.workspaceRoot, "control-effect"), "utf8") === "kept", "network loss or cancellation also killed the uncancelled control");
       await new Promise(r => setTimeout(r, Math.max(0, started + 9000 - Date.now())));
       t.assertions.assert(!existsSync(join(o.workspaceRoot, "cancel-effect")), "offline cancellation lost its business effect after reconnect");
-      t.assertions.assert(Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "offline cancellation broke subsequent use");
+      t.assertions.assert(Array.isArray((await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "offline cancellation broke subsequent use");
     } finally { peer?.close(); await link.stop(); }
   });
 });
@@ -529,7 +529,7 @@ defineSpecialty(meta("distinct-replies-under-loss", "Concurrent reads preserve r
       peer = await connect(t, o, link);
       const oldId = peer.logicalConnectionId;
       link.cutAfterServerBytes(256);
-      const replies = await Promise.allSettled(ids.map(id => peer!.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id })));
+      const replies = await Promise.allSettled(ids.map(id => peer!.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id })));
       t.assertions.assert(link.injectedCuts() === 1 && replies.some(r => r.status === "rejected"), "reads did not encounter the armed loss");
       for (const [n, r] of replies.entries()) {
         if (r.status === "fulfilled") t.assertions.assert(r.value?.summary.id === ids[n] && r.value.summary.title === "owner-" + n, "response crossed request ownership");
@@ -537,7 +537,7 @@ defineSpecialty(meta("distinct-replies-under-loss", "Concurrent reads preserve r
       }
       await t.tools.waitUntil(() => peer!.connectionState === "ready" && peer!.logicalConnectionId !== oldId, 15000);
       for (const [n, id] of ids.entries()) {
-        const r = await peer.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
+        const r = await peer.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
         t.assertions.assert(Boolean(r?.summary?.id) && r.summary.id === id && r.summary.title === "owner-" + n, "explicit refresh returned another session");
       }
     } finally { peer?.close(); await link.stop(); }
@@ -557,9 +557,9 @@ for (const direction of ["client", "server", "both"] as const) {
         await t.tools.waitUntil(() => existsSync(join(o.workspaceRoot, "blackhole-start")), 8000);
         const oldId = peer.logicalConnectionId;
         link.blackhole(direction);
-        const read = peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); void read.catch(() => {});
+        const read = peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); void read.catch(() => {});
         await t.tools.waitUntil(() => direction === "server" ? link.heldBytes().server > 0 : link.heldBytes().client > 0, 5000);
-        t.assertions.assert(Array.isArray((await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "independent connection was also unavailable");
+        t.assertions.assert(Array.isArray((await o.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "independent connection was also unavailable");
         await new Promise(r => setTimeout(r, 20000));
         t.assertions.assert(await read.then(() => false, () => true), "a request lost in the silent outage was transparently replayed");
         const result = await operation.result.then(value => ({value}), () => ({value: null}));
@@ -567,7 +567,7 @@ for (const direction of ["client", "server", "both"] as const) {
         t.assertions.assert(readFileSync(join(o.workspaceRoot, "blackhole-start"), "utf8") === "one\n", "silent outage repeated the source");
         link.clearBlackhole();
         await t.tools.waitUntil(() => peer!.connectionState === "ready" && peer!.logicalConnectionId !== oldId, 20000);
-        t.assertions.assert(Array.isArray((await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "business cannot use the new connection");
+        t.assertions.assert(Array.isArray((await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))), "business cannot use the new connection");
       } finally { peer?.close(); await link.stop(); }
     });
   });

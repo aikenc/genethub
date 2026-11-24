@@ -55,10 +55,10 @@ defineSpecialty({
     const send = async (prompt: string) => {
       await t.flows.main.sendPrompt(client, sessionId, prompt);
       await t.tools.waitUntil(async () => {
-        const state = await client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        const state = await client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
         return Boolean(state?.summary?.id) && state.summary.status === "idle";
       }, 30_000);
-      const history = await client.readObject<import("@genehub/proto").SessionNarrativePage>("session.narrative", { itemId: null, sessionId, limit: 100, throughRoundId: null, cursor: null });
+      const history = await client.readScope<import("@genehub/proto").SessionNarrativePage>("session.narrative", { itemId: null, sessionId, limit: 100, throughRoundId: null, cursor: null });
       if (!Array.isArray(history?.items)) throw new Error("missing narrative");
       const summary = history.items.filter((item) => item.type === "turnSummary").at(-1);
       if (summary?.type !== "turnSummary") throw new Error("missing completed turn");
@@ -67,11 +67,11 @@ defineSpecialty({
     const first = await send("First request");
     t.assertions.assert(first.usage.inputTokens === 500 && first.usage.llmRounds === 5 && first.usage.compactionCount === 2,
       `first usage or duplicate counting: ${JSON.stringify(first.usage)}`);
-    const rounds = await client.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, limit: 100, throughRoundId: null, cursor: null });
+    const rounds = await client.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, limit: 100, throughRoundId: null, cursor: null });
     if (!Array.isArray(rounds?.rounds) || !rounds.rounds[0]) throw new Error("missing first round");
     const roundId = rounds.rounds[0].roundId;
     const readProcess = async (id: string) => {
-      const layer = await client.readObject<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId: id, roundId, limit: 100, cursor: null });
+      const layer = await client.readScope<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId: id, roundId, limit: 100, cursor: null });
       if (!Array.isArray(layer?.trunks)) throw new Error("missing process layer");
       const rows = [];
       for (const summary of layer.trunks) {
@@ -101,16 +101,16 @@ defineSpecialty({
     const forkId = forked.data.id;
     await readProcess(forkId);
     await send("Parent work after fork");
-    const laterRounds = await client.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, limit: 100, throughRoundId: null, cursor: null });
+    const laterRounds = await client.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, limit: 100, throughRoundId: null, cursor: null });
     if (!Array.isArray(laterRounds?.rounds)) throw new Error("missing later rounds");
     const laterId = laterRounds.rounds.at(-1)!.roundId;
     let rejected = false;
-    try { await client.readObject<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId: forkId, roundId: laterId, limit: 100, cursor: null }); }
+    try { await client.readScope<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId: forkId, roundId: laterId, limit: 100, cursor: null }); }
     catch { rejected = true; }
     t.assertions.assert(rejected, "fork exposed a later parent round");
     const laterTrunk = await readTrunk(client, sessionId, laterId, 0);
     if (!Array.isArray(laterTrunk?.batches)) throw new Error("missing later trunk");
-    const laterLayer = await client.readObject<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId, roundId: laterId, limit: 100, cursor: null });
+    const laterLayer = await client.readScope<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId, roundId: laterId, limit: 100, cursor: null });
     t.assertions.assert(Array.isArray(laterLayer?.trunks) && laterLayer.trunks.length === 2,
       "item-first compaction notification created a duplicate trunk");
     const laterBlob = laterTrunk.batches.flatMap((batch) => batch.blobs)[0]?.blob;

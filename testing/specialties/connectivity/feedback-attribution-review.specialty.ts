@@ -70,7 +70,7 @@ for (const variant of ["ignored-generation", "historical-reasons"] as const) {
         t.assertions.assert(await presence(node!.connection_generation, "offline", "data") === 204, "second outage failed");
         await connect();
       }
-      const snapshot = await opened.client.diagnostics();
+      const snapshot = await opened.client.readScope("diagnostics.snapshot");
       // Submit the public feedback wire projection, as the browser does. Extra
       // daemon patrol counters are not part of the machine feedback contract.
       const machine = {

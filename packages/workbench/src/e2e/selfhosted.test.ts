@@ -84,7 +84,7 @@ describe.skipIf(
 
     const changed = await owner.act("device.remote", { operation: "attach", relayUrl: relayOrigin, joinToken: JOIN_TOKEN });
     if (!(changed === null)) throw new Error("relay operation did not complete");
-    const attached = (await owner.readObject<import("@genehub/proto").DeviceInventory>("devices")).remote;
+    const attached = (await owner.readScope<import("@genehub/proto").DeviceInventory>("devices")).remote;
     if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) {
       throw new Error("the machine would not attach to the relay");
     }
@@ -93,7 +93,7 @@ describe.skipIf(
     // Dialling out is asynchronous, and a client cannot be introduced to a
     // machine that has not arrived yet.
     await waitFor(async () => {
-      const status = await owner.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      const status = await owner.readScope<import("@genehub/proto").DeviceInventory>("devices");
       return Array.isArray(status?.devices) && status.remote.online;
     }, 15_000);
   }, 180_000);
@@ -155,7 +155,7 @@ describe.skipIf(
 
     // Being in means being all the way in: the same workbench, over a relay
     // that was never asked whether this was allowed.
-    const workspaces = await paired.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const workspaces = await paired.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     expect(Array.isArray(workspaces)).toBe(true);
     expect(paired.identity?.fingerprint).toBe(machine.fingerprint);
 
@@ -182,7 +182,7 @@ describe.skipIf(
     const opened = await owner.act("workspace.open", { root: workspaceRoot });
     if (!opened) throw new Error("the preview workspace was not opened");
     const first = await pairedClient("预览浏览器一");
-    const workspaces = await first.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const workspaces = await first.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     const offered = Array.isArray(workspaces)
       ? workspaces.find(workspace => workspace.id === opened.id) : undefined;
     if (!offered) throw new Error("the paired browser could not see the preview workspace");
@@ -223,7 +223,7 @@ describe.skipIf(
     // subscriptions and streamed deltas, not just a request and a reply.
     const guest = await pairedClient("远程浏览器");
 
-    const workspaces = await guest.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const workspaces = await guest.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     if (!Array.isArray(workspaces) || !workspaces[0]) {
       throw new Error("the machine offered no workspace to work in");
     }
@@ -296,7 +296,7 @@ describe.skipIf(
     // needs a visit to the desktop app, remote access is not dependable.
     relay.kill("SIGKILL");
     await waitFor(async () => {
-      const status = await owner.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      const status = await owner.readScope<import("@genehub/proto").DeviceInventory>("devices");
       return Array.isArray(status?.devices) && !status.remote.online;
     }, 20_000);
 
@@ -304,13 +304,13 @@ describe.skipIf(
     relay = restarted.process;
 
     await waitFor(async () => {
-      const status = await owner.readObject<import("@genehub/proto").DeviceInventory>("devices");
+      const status = await owner.readScope<import("@genehub/proto").DeviceInventory>("devices");
       return Array.isArray(status?.devices) && status.remote.online;
     }, 30_000);
 
     // Not just dialled in: usable, by a device paired before the outage.
     const guest = await pairedClient("重连后的浏览器");
-    expect(Array.isArray(await guest.readObject("workspace-list"))).toBe(true);
+    expect(Array.isArray(await guest.readScope("workspace-list"))).toBe(true);
     guest.close();
   }, 70_000);
 

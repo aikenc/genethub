@@ -24,7 +24,7 @@ defineJourney({
     const events = await t.flows.main.attachEventLog(opened.client, sessionId);
     await t.flows.main.sendPrompt(opened.client, sessionId, "我们正在调试Agent对话，你能给我一个输入框+一个选择给我试试吗？收到我的选择和输入后，请只复述输入内容。");
     const snapshot = async () => {
-      const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       if (!Boolean(reply?.summary?.id)) throw new Error("no conversation snapshot");
       return reply;
     };

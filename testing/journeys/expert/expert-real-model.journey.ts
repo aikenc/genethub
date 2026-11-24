@@ -83,7 +83,7 @@ defineJourney(
 
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
-      const listReply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listReply = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       if (!Array.isArray(listReply)) throw new Error(`workspace.list returned ${typeof listReply}`);
       const spaces = listReply as unknown as Info[];
       const root = spaces.find((space) => space.name === "alice")!;
@@ -96,7 +96,7 @@ defineJourney(
         return reply as unknown as Array<{ id: string; labels?: string[]; description?: string; status: string }>;
       };
       const snapshot = async (sessionId: string) => {
-        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
         if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
         return reply as unknown as { items: Item[]; summary: { status: string; modelId?: string | null } };
       };

@@ -434,8 +434,8 @@ export function fixtureSessionPage(sessions: SessionSummary[]): SessionPageResul
 /** Unit-only projection for narrow store clients that do not construct a carrier. */
 export async function fixtureCatalogSource(client: Client): Promise<MachineSummary> {
   const [projects, history] = await Promise.all([
-    client.readObject?.<WorkspaceInfo[]>("workspace-list"),
-    client.readObject?.<SessionPageResult[]>("session.page", {
+    client.readScope?.<WorkspaceInfo[]>("workspace-list"),
+    client.readScope?.<SessionPageResult[]>("session.page", {
       requests: [{ workspaceId: null, cursor: null, limit: 100 }], includeArchived: true,
     }),
   ]);

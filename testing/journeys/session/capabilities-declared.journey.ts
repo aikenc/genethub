@@ -19,7 +19,7 @@ defineJourney(
     hideHostAgentClis(t.env);
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
-      const reply = await opened.client.readObject<import("@genehub/proto").AgentInfo[]>("agents");
+      const reply = await opened.client.readScope<import("@genehub/proto").AgentInfo[]>("agents");
       t.assertions.assert(Array.isArray(reply), `agent.list returned ${typeof reply}`);
       if (!Array.isArray(reply)) return;
       for (const agent of reply) {

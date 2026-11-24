@@ -119,7 +119,7 @@ async function seed<Label extends string>(t: CaseContext, fixtures: FleetFixture
     t.assertions.assert(Boolean(opened), `opening sampled project ${label}/${index} failed`);
   }
   await renewActivity();
-  const projects = await daemon.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+  const projects = await daemon.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
   if (!Array.isArray(projects)) throw Error("missing workspace catalog");
   const byName = new Map(projects.map(project => [project.name, project]));
   for (const [index, [parent]] of layout.workspaces.entries()) {
@@ -130,7 +130,7 @@ async function seed<Label extends string>(t: CaseContext, fixtures: FleetFixture
   const listed = await readAllSessions(daemon.client, null, true);
   t.assertions.assert(Array.isArray(listed) && listed.length === seeded.length + 1,
     `source ${label} did not expose its exact seeded history plus one foreground conversation`);
-  const active = await daemon.client.readObject<SessionPageResult[]>("session.page", {
+  const active = await daemon.client.readScope<SessionPageResult[]>("session.page", {
     requests: [{ workspaceId: null, limit: 100, cursor: null, activeOnly: true }], includeArchived: false,
   });
   if (!Array.isArray(active) || active[0]?.error || active[0]?.nextCursor) {
@@ -358,7 +358,7 @@ defineSpecialty({
     const foreground = await pool.acquire(focus.target, { foreground: true });
     try {
       const refresh = directory.refresh();
-      const body = await foreground.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: focus.foreground, recentRounds: 1 });
+      const body = await foreground.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: focus.foreground, recentRounds: 1 });
       const foregroundMs = Math.round(performance.now() - started);
       const checkedAtForeground = directory.value.checked;
       t.assertions.assert(Boolean(body?.summary?.id) && body.summary?.id === focus.foreground

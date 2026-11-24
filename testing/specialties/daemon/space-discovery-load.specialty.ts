@@ -65,8 +65,8 @@ defineSpecialty({
       do {
         const before = performance.now();
         const [settings, detail] = await Promise.all([
-          opened.client.readObject<Settings>("settings"),
-          opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target, recentRounds: 1 }),
+          opened.client.readScope<Settings>("settings"),
+          opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target, recentRounds: 1 }),
         ]);
         samples.push(performance.now() - before);
         t.assertions.assert(Array.isArray(settings.providers) && detail?.summary.id === target, "small request lost its result");
@@ -77,7 +77,7 @@ defineSpecialty({
     const readers = Array.from({ length: 3 }, async () => {
       do {
         const [spaces, list] = await Promise.all([
-          opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"),
+          opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"),
           readAllSessions(opened.client, null, true),
         ]);
         t.assertions.assert(spaces.some(w => w.id === first.id), "registered project disappeared");
@@ -102,7 +102,7 @@ defineSpecialty({
     // inspect the removed entry after that scan instead of sleeping blindly.
     lay(roots[2]!, "load-2-edited");
     await t.tools.waitUntil(() => saved().some(w => w.name === "load-2-edited"), 30_000);
-    const final = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const final = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(Array.isArray(final), "workspace list missing after edits");
     if (!Array.isArray(final)) return;
     const refreshed = final.find(w => w.id === first.id);

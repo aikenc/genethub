@@ -55,7 +55,7 @@ export function AccessSettings({ client }: { client: Client }) {
   const refresh = useCallback(async () => {
     setProblem("");
     try {
-      setReport(await client.readObject<AccessReport>("access"));
+      setReport(await client.readScope<AccessReport>("access"));
     } catch (error) {
       setProblem(error instanceof Error ? error.message : String(error));
     }

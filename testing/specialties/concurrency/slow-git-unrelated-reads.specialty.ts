@@ -47,7 +47,7 @@ defineSpecialty(
       const gitStatus = opened.client.readScope("git-status", { workspaceId }).then(gitStatusFromSync);
       await t.tools.waitUntil(() => existsSync(marker), 10_000);
       const readStarted = Date.now();
-      const listed = await reader.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const listed = await reader.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       const readMs = Date.now() - readStarted;
       const treeStarted = Date.now();
       const tree = fileTreeFromSync(await reader.readScope("file-tree", { workspaceId, path: null, depth: 1 }));

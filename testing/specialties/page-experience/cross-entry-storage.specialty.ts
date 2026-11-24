@@ -31,7 +31,7 @@ defineSpecialty({
     const session = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     await t.flows.main.sendPrompt(opened.client, session, "Deliver the signup app and board");
     await t.tools.waitUntil(async () => {
-      const r = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:session });
+      const r = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:session });
       return Boolean(r?.summary?.id) && !!r.summary.latestReply && r.summary.status === "idle";
     }, 30000);
     browser = await openWorkbenchPage(t.openRoot, () => daemonEndpoint(opened.daemon), opened.workspaceId, session);

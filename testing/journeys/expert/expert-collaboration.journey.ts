@@ -83,7 +83,7 @@ defineJourney(
     let phase = "team initialization";
     try {
       const spaces = async (): Promise<Info[]> => {
-        const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        const reply = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         if (!Array.isArray(reply)) throw new Error(`workspace.list returned ${typeof reply}`);
         return reply as unknown as Info[];
       };
@@ -96,7 +96,7 @@ defineJourney(
         return reply as unknown as Array<{ id: string; title?: string; labels?: string[]; description?: string; status?: string }>;
       };
       const itemsOf = async (sessionId: string): Promise<Item[]> => {
-        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
         if (!Boolean(reply?.summary?.id)) throw new Error(`session.get returned ${typeof reply}`);
         return (reply as unknown as { items: Item[] }).items;
       };
@@ -231,9 +231,9 @@ defineJourney(
       const holderSid = dispatchedSid(holderSpawn.out)!;
       t.assertions.assert(holderSpawn.code === 0 && holderSid, `holderSpawn: ${holderSpawn.out} ${holderSpawn.err}`);
       await t.tools.waitUntil(async () => {
-        const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: holderSid });
+        const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: holderSid });
         return Boolean(reply?.summary?.id) && (reply as unknown as { summary: { status: string } }).summary.status === "running";
-      }, 20_000).catch(async () => { throw new Error("silent writer did not run: " + JSON.stringify(await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:holderSid }))); });
+      }, 20_000).catch(async () => { throw new Error("silent writer did not run: " + JSON.stringify(await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:holderSid }))); });
       // A second `work` session on the same directory is refused while `holderSid` is running, but `research` is allowed.
       const contestedWork = expert(alice, "spawn", "--kind", "work", "--dir", project, "--desc", "second writer", "Should be refused.");
       t.assertions.assert(contestedWork.code !== 0 && contestedWork.err.includes("已有写会话") && contestedWork.err.includes(holderSid), `contested writer lock: ${contestedWork.out} ${contestedWork.err}`);
@@ -249,7 +249,7 @@ defineJourney(
       phase = "original writer pending record";
       const pendingFile = path.join(pending, holderSid + ".json");
       const originalPending = JSON.parse(readFileSync(pendingFile, "utf8"));
-      const holderReply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: holderSid });
+      const holderReply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: holderSid });
       if (!Boolean(holderReply?.summary?.id)) throw new Error("original writer is not inspectable");
       const holderWorkspace = (holderReply as unknown as { summary: { workspaceId: string } }).summary.workspaceId;
       const originalSessions = (await sessionsOf(holderWorkspace)).map(s => s.id).sort();

@@ -34,10 +34,10 @@ migration("devices", "Old full credentials survive; restricted and unknown crede
     const start=runGenet(opened.daemon.genet,["daemon","start"],opened.daemon.env);
     t.assertions.assert(start.code===0,"migration prevented startup");
     fresh=await connectProductClient({...daemonEndpoint(opened.daemon)});
-    const list=await fresh.readObject<import("@genehub/proto").DeviceInventory>("devices");
+    const list=await fresh.readScope<import("@genehub/proto").DeviceInventory>("devices");
     t.assertions.assert(Array.isArray(list?.devices)&&list.devices.length===1&&list.devices[0]?.id===full.deviceId,"old restricted authority widened or full identity lost");
     const preserved=await t.flows.main.connectDevice(opened.daemon,full.credential,"returning-full");
-    try { t.assertions.assert(Array.isArray((await preserved.readObject<Settings>("settings")).providers),"full credential could not configure"); } finally {preserved.close();}
+    try { t.assertions.assert(Array.isArray((await preserved.readScope<Settings>("settings")).providers),"full credential could not configure"); } finally {preserved.close();}
     await Promise.all([limited.credential,future.credential,unknown.credential].map(async credential => {
       let refused=false;
       try {const wronglyAccepted=await t.flows.main.connectDevice(opened.daemon,credential,"retired-legacy");wronglyAccepted.close();} catch {refused=true;}
@@ -50,7 +50,7 @@ migration("devices", "Old full credentials survive; restricted and unknown crede
     fresh.close();opened.daemon.stop();
     t.assertions.assert(runGenet(opened.daemon.genet,["daemon","start"],opened.daemon.env).code===0,"second migration startup failed");
     fresh=await connectProductClient({...daemonEndpoint(opened.daemon)});
-    const again=await fresh.readObject<import("@genehub/proto").DeviceInventory>("devices");
+    const again=await fresh.readScope<import("@genehub/proto").DeviceInventory>("devices");
     t.assertions.assert(Array.isArray(again?.devices)&&again.devices.length===1&&again.devices[0]?.id===full.deviceId,"second startup changed migrated authority");
     t.assertions.assert(readdirSync(t.env.data).filter(name=>name.startsWith("devices.pre-full-access-")).length===backups.length,"second startup repeated migration or backup");
   } finally {fresh?.close();full.client.close();limited.client.close();future.client.close();unknown.client.close();opened.client.close();opened.daemon.stop();await opened.mock.stop();}
@@ -71,7 +71,7 @@ migration("history", "Legacy Workflow context is readable and forkable but neith
     writeFileSync(file,JSON.stringify(meta));
     t.assertions.assert(runGenet(opened.daemon.genet,["daemon","start"],opened.daemon.env).code===0,"restart failed");
     client=await connectProductClient({...daemonEndpoint(opened.daemon)});
-    const history=await client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:opened.sessionId });
+    const history=await client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:opened.sessionId });
     t.assertions.assert(Boolean(history?.summary?.id)&&history.summary.historyOnly===true&&!("managed"in history.summary),"legacy execution became normal running metadata");
     await t.assertions.expectProtocolCode(()=>client!.call({type:"session.send",payload:{sessionId:opened.sessionId,messageId:"must-not-replay",text:"must not execute",attachments:[],artifactPreviewBaseUrl:null,continuesRound:null}}),"badRequest");
     const fork=await client.call({type:"session.fork",payload:{sessionId:opened.sessionId,turnId:completed.turnId,target:{agentId:"genet",workspaceId:opened.workspaceId,runtimeValues:{}}}});
@@ -108,7 +108,7 @@ migration("space-config", "Old Space records migrate once without losing new com
     writeFileSync(file,JSON.stringify(config));
     t.assertions.assert(runGenet(opened.daemon.genet,["daemon","start"],opened.daemon.env).code===0,"valid legacy migration failed");
     client=await connectProductClient({...daemonEndpoint(opened.daemon)});
-    const listed=await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const listed=await client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     if(!Array.isArray(listed))throw new Error("migrated workspace list missing");
     const root=listed.find(w=>w.id===opened.workspaceId),child=listed.find(w=>w.id===second.id);
     t.assertions.assert(root?.agentSpace?.components.some(c=>c.componentId==="worker"&&c.role==="coder"),"legacy entry overwrote an existing component");
@@ -133,14 +133,14 @@ migration("invitation-write-failure", "A failed credential write publishes no de
     let failed=false;
     try{await t.flows.main.claimDeviceInvite(opened.daemon,invite.code,"failed-claim");}catch{failed=true;}
     t.assertions.assert(failed,"claim reported success without a credential file");
-    const unchanged=await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
+    const unchanged=await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");
     t.assertions.assert(Array.isArray(unchanged?.devices)&&unchanged.devices.length===1&&unchanged.devices[0]?.id===prior.deviceId,"failed write published a phantom device or discarded existing identity");
     rmdirSync(file);blocked=false;renameSync(backup,file);displaced=false;
     const retry=await t.flows.main.claimDeviceInvite(opened.daemon,invite.code,"successful-retry");
     const persisted=JSON.parse(readFileSync(file,"utf8"));
     t.assertions.assert(persisted.devices.some((d:{id:string})=>d.id===retry.deviceId)&&persisted.devices.length===2,"retry returned before durable credential publication");
     const peer=await t.flows.main.connectDevice(opened.daemon,retry,"successful-retry");
-    try{t.assertions.assert(Array.isArray((await peer.readObject<Settings>("settings")).providers),"durable retry is not a full credential");}finally{peer.close();}
+    try{t.assertions.assert(Array.isArray((await peer.readScope<Settings>("settings")).providers),"durable retry is not a full credential");}finally{peer.close();}
   } finally {
     if(blocked)rmdirSync(file);
     if(displaced)renameSync(backup,file);

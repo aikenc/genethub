@@ -60,7 +60,7 @@ defineSpecialty({
 
     const root = opened.workspaceRoot;
     const snapshot = async (sessionId: string): Promise<SessionSnapshot> => {
-      const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       if (!Boolean(reply?.summary?.id)) throw new Error(`missing Session ${sessionId}`);
       return reply;
     };

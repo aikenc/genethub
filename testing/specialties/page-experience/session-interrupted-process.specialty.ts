@@ -38,7 +38,7 @@ defineSpecialty({
       payload: { sessionId, messageId, text, attachments: [], artifactPreviewBaseUrl: null, continuesRound: null },
     });
     const rounds = async () => {
-      const reply = await opened.client.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, throughRoundId: null, cursor: null, limit: 20 });
+      const reply = await opened.client.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, throughRoundId: null, cursor: null, limit: 20 });
       if (!Array.isArray(reply?.rounds)) throw new Error("missing process rounds");
       return reply.rounds;
     };
@@ -52,7 +52,7 @@ defineSpecialty({
       return current.length === 1 && current[0]?.outcome === "running";
     }, 30_000).catch(async (error) => {
       const current = await rounds().catch(e => String(e));
-      const snapshot = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId }).catch(e => String(e));
+      const snapshot = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId }).catch(e => String(e));
       t.note(JSON.stringify({ phase: "first-timeout", current, status: typeof snapshot === "string" ? snapshot : snapshot.summary.status }));
       throw error;
     });
@@ -61,7 +61,7 @@ defineSpecialty({
     await send(secondId, "SECOND_REQUEST");
     await t.tools.waitUntil(async () => {
       const current = await rounds();
-      const snapshot = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+      const snapshot = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       return current.length === 2 && current[1]?.outcome === "completed" && Boolean(snapshot?.summary?.id) && snapshot.summary.status === "idle";
     }, 60_000);
     const current = await rounds();

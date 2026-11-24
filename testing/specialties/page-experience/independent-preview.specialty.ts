@@ -213,7 +213,7 @@ async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | 
     if (paired.state !== "pairing") throw new Error("source pairing failed");
     await hub.approvePairing(secureAccount, paired.userCode);
     await t.tools.waitUntil(async () => {
-      const status = await opened!.client.readObject<HubStatus>("hub-status");
+      const status = await opened!.client.readScope<HubStatus>("hub-status");
       return status.state === "paired" && status.online;
     }, 45_000);
     // The Hub's relay presence is an independent readiness witness. Do not open

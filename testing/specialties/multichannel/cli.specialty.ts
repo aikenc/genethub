@@ -20,7 +20,7 @@ defineSpecialty({
   const relay = await startRelay({ openRoot: t.openRoot });
   const attached = await configureRelay(o.client, { relayUrl: relay.origin, joinToken: relay.joinToken });
   if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) { relay.stop(); o.client.close(); o.daemon.stop(); await o.mock.stop(); throw new Error("rendezvous attachment failed"); }
-  await t.tools.waitUntil(async () => { const d = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20000);
+  await t.tools.waitUntil(async () => { const d = await o.client.readScope<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20000);
   const link = await startFaultLink(attached.rendezvousUrl);
   try {
     const started = await runGenetAsync(o.daemon.genet, ["daemon", "start"], cliEnv);

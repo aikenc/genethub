@@ -56,7 +56,7 @@ async function waitingSession(t: CaseContext, opened: Opened, workspaceId: strin
 }
 
 async function status(client: Client, sid: string): Promise<string | undefined> {
-  const got = await client.readObject<import("@genehub/proto").SessionSummary>("session.summary", { sessionId: sid });
+  const got = await client.readScope<import("@genehub/proto").SessionSummary>("session.summary", { sessionId: sid });
   return got?.status;
 }
 
@@ -66,7 +66,7 @@ async function refused(call: () => Promise<unknown>): Promise<string> {
 }
 
 async function terminatedIds(client: Client): Promise<string[]> {
-  const listed = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+  const listed = await client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
   return Array.isArray(listed) ? listed.filter(w => w.terminatedAtMs !== undefined).map(w => w.id) : [];
 }
 
@@ -157,7 +157,7 @@ defineSpecialty({
     opened.mock.script({ text: "resumed-reply-marker" });
     await t.flows.main.sendPrompt(opened.client, sid, "恢复后继续");
     await t.tools.waitUntil(async () => {
-      const got = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });
+      const got = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });
       return Boolean(got?.summary?.id) && got.summary.status === "idle" && JSON.stringify(got).includes("resumed-reply-marker");
     }, 45_000);
     for (const item of [root, child, nested]) t.assertions.assert(readFileSync(path.join(item.root, "sentinel.txt"), "utf8") !== "", "termination changed user files");
@@ -180,7 +180,7 @@ defineSpecialty({
     await t.flows.main.configureMockProvider(opened.client, opened.mock);
     const sid = await waitingSession(t, opened, nested.id);
     const removed = await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: root.id, stop: true });
-    const removedRoster = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const removedRoster = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(removed === null && ids.every(id => !removedRoster.some(w => w.id === id)) && removedRoster.some(w => w.id === survivor.id), "terminating removal left registrations or removed an unrelated project");
     t.assertions.assert(readFileSync(path.join(nested.root, "sentinel.txt"), "utf8") === "nested", "removal changed user files");
     t.assertions.assert(!existsSync(path.join(root.root, ".genethub", "terminated.json")), "removal left a termination in the project");
@@ -192,7 +192,7 @@ defineSpecialty({
     const chosen = await act(opened.client, "workspace.lifecycle", { operation: "terminate", workspaceId: survivor.id });
     t.assertions.assert(chosen === null, "terminating the bystander failed");
     const gone = await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: survivor.id, stop: true });
-    const goneRoster = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const goneRoster = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(gone === null && !goneRoster.some(w => w.id === survivor.id), "the terminated project was not removed");
     const kept = await act(opened.client, "workspace.open", { root: survivor.root });
     t.assertions.assert(Boolean(kept) && kept.terminatedAtMs !== undefined, "removal cleared a termination the user chose");
@@ -200,10 +200,10 @@ defineSpecialty({
     const deleted = await make("deleted-on-disk");
     rmSync(deleted.root, { recursive: true, force: true });
     const forgotten = await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: deleted.id, stop: true });
-    const forgottenRoster = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const forgottenRoster = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(forgotten === null && !forgottenRoster.some(w => w.id === deleted.id), "a project whose folder was deleted could not be removed");
     t.assertions.assert(!existsSync(deleted.root), "removal recreated the deleted project folder");
-    const history = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });
+    const history = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });
     t.assertions.assert(Boolean(history?.summary?.id) && history.summary.status !== "waiting" && history.summary.status !== "running", "the member session still waited when it was removed");
   } finally { opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
 });
@@ -266,12 +266,12 @@ defineSpecialty({
     await projects.getByText("1 项已移除", { exact: true }).waitFor({ timeout: 5_000 });
     await page.getByRole("navigation", { name: "工作台导航" }).getByRole("button", { name: "会话", exact: true }).click();
     await page.getByRole("heading", { name: "Removal bystander conversation", exact: true }).waitFor();
-    const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    const listed = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(Array.isArray(listed) && !listed.some(w => w.id === busy), "the busy project is still registered");
     const reopened = await act(opened.client, "workspace.open", { root: busyRoot });
     t.assertions.assert(Boolean(reopened) && reopened.id === busy && reopened.terminatedAtMs === undefined, "the removal left the busy project terminated");
     t.assertions.assert(!["waiting", "running"].includes((await status(opened.client, busySid)) ?? ""), "the removed project's session still waited");
-    const history = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: busySid });
+    const history = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: busySid });
     t.assertions.assert(Boolean(history?.summary?.id) && history.items.some(item => item.type === "userMessage" && item.text.includes("请先确认再继续")), "registration removal erased conversation history");
   } finally { await browser?.close(); opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
 });
@@ -331,7 +331,7 @@ defineSpecialty({
     peer.mock.script({ text: "peer-resumed-marker" }, { text: "team-notice-read" });
     await t.flows.main.sendPrompt(peer.client, sid, "恢复后继续");
     await t.tools.waitUntil(async () => {
-      const got = await peer!.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });
+      const got = await peer!.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });
       return Boolean(got?.summary?.id) && got.summary.status === "idle" && JSON.stringify(got).includes("peer-resumed-marker");
     }, 45_000);
   } finally {
@@ -379,7 +379,7 @@ defineSpecialty({
     const send = await refused(() => peer!.client.call({ type: "session.send", payload: { sessionId: sid, text: "恢复后继续", attachments: [], artifactPreviewBaseUrl: null, continuesRound: null } }));
     t.assertions.assert(send === "", `the other channel could not continue the session: ${send}`);
     await t.tools.waitUntil(async () => {
-      const got = await peer!.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });
+      const got = await peer!.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });
       return Boolean(got?.summary?.id) && got.summary.status === "idle" && JSON.stringify(got).includes("continued-elsewhere-marker");
     }, 45_000);
   } finally {

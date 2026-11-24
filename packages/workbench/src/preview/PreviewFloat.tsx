@@ -284,7 +284,7 @@ async function mintPortablePreviewUrl(
   externalUrl: string,
   sessionId: string | null,
 ): Promise<string> {
-  const status = await client.readObject<HubStatus>("hub-status");
+  const status = await client.readScope<HubStatus>("hub-status");
   if (status.state !== "paired") {
     throw new Error("设备尚未加入账号，生成不了预览链接");
   }

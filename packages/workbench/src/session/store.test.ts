@@ -89,20 +89,20 @@ beforeEach(() => {
 describe("AgentSpace configuration receipts", () => {
   it("recovers a committed reply without sending the mutation twice", async () => {
     const act = vi.fn().mockRejectedValueOnce(new ConnectionOutcomeUnknownError());
-    const readObject = vi.fn().mockResolvedValue({ id: "w1", agentSpace: { revision: 4 } });
-    useWorkbench.setState({client: {act, readObject} as unknown as Client});
+    const readScope = vi.fn().mockResolvedValue({ id: "w1", agentSpace: { revision: 4 } });
+    useWorkbench.setState({client: {act, readScope} as unknown as Client});
     await useWorkbench.getState().configureAgentSpace("w1", 3, {kind: "setLifecycle", lifecycle: "persistent"});
     const mutations = act.mock.calls.filter(([name]) => name === "agentSpace.configure");
     expect(mutations).toHaveLength(1);
     const { workspaceId, actionId } = mutations[0]?.[1];
-    expect(readObject).toHaveBeenCalledWith("agentSpace.receipt", {workspaceId, actionId});
+    expect(readScope).toHaveBeenCalledWith("agentSpace.receipt", {workspaceId, actionId});
   });
 
   it("repeats an interrupted call with the same revision and action id", async () => {
     const act = vi.fn()
       .mockRejectedValueOnce(new ConnectionOutcomeUnknownError())
       .mockResolvedValueOnce({ id: "w1" });
-    useWorkbench.setState({ client: { act, readObject: vi.fn().mockResolvedValue(null) } as unknown as Client });
+    useWorkbench.setState({ client: { act, readScope: vi.fn().mockResolvedValue(null) } as unknown as Client });
     const operation = { kind: "setLifecycle", lifecycle: "persistent" } as const;
 
     await useWorkbench.getState().configureAgentSpace("w1", 3, operation);
@@ -291,11 +291,11 @@ describe("re-probing agents after they may have been installed", () => {
   it("lands using the first usable Agent inventory without a duplicate read", async () => {
     setLandingIntent(null);
     const base = catalogClient([]);
-    const readObject = vi.fn(base.readObject.bind(base));
+    const readScope = vi.fn(base.readScope.bind(base));
     let publish: ((agents: AgentInfo[]) => void) | undefined;
     const client = {
       ...base,
-      readObject,
+      readScope,
       observeObject: (scope: string, listener: (agents: AgentInfo[]) => void) => {
         if (scope === "agents") publish = listener;
         return () => {};
@@ -306,7 +306,7 @@ describe("re-probing agents after they may have been installed", () => {
     expect(useWorkbench.getState().draft).toBeNull();
     publish?.([cursorReady]);
     await vi.waitFor(() => expect(useWorkbench.getState().draft?.workspaceId).toBe("w1"));
-    expect(readObject.mock.calls.some(([scope]) => scope === "agents")).toBe(false);
+    expect(readScope.mock.calls.map(([scope]) => scope)).not.toContain("agents");
   });
 
   it("replaces the cached catalog when refreshAgents is asked", async () => {
@@ -714,7 +714,7 @@ describe("live session status in the sidebar", () => {
       onPty: () => () => {},
       onNotice: () => () => {},
       observeObject: () => () => {},
-      readObject: async (scope: string) => {
+      readScope: async (scope: string) => {
         calls.push(scope);
         if (scope === "workspace-list") return [root, executor];
         return scope === "session.page" ? fixtureSessionPage([{ ...running, status: "idle" }]) : [];
@@ -2015,7 +2015,7 @@ describe("renaming and deleting a conversation", () => {
   it("names an untitled session when a forward is parked, before anything is sent", async () => {
     const untitled = { ...SESSION, id: "s-new", title: undefined };
     const client = {
-      readObject: async () => [],
+      readScope: async () => [],
       call: async (request: { type: string; payload?: { drafts?: unknown; title?: string } }) => {
         if (request.type === "session.drafts.replace") return { type: "ack" };
         return undefined;
@@ -2055,7 +2055,7 @@ describe("renaming and deleting a conversation", () => {
     const named = { ...SESSION, id: "s-old", title: "既有会话" };
     const asked: string[] = [];
     const client = {
-      readObject: async () => [],
+      readScope: async () => [],
       call: async (request: { type: string; payload?: { drafts?: unknown } }) => {
         asked.push(request.type);
         if (request.type === "session.drafts.replace") return { type: "ack" };
@@ -2166,7 +2166,7 @@ describe("asking the machine about rounds", () => {
       },
     };
     const client = {
-      readObject: async () => ({ round, trunks: [trunk(2), trunk(3)], nextCursor: "before:2" }),
+      readScope: async () => ({ round, trunks: [trunk(2), trunk(3)], nextCursor: "before:2" }),
     } as unknown as Client;
     useWorkbench.setState({
       client,
@@ -2220,7 +2220,7 @@ describe("asking the machine about rounds", () => {
       roundTrunks: { "r1:0": detail },
     };
     const client = {
-      readObject: async () => ({ round, trunks: [nextSummary] }),
+      readScope: async () => ({ round, trunks: [nextSummary] }),
     } as unknown as Client;
     useWorkbench.setState({
       client,
@@ -2260,7 +2260,7 @@ describe("asking the machine about rounds", () => {
       roundTrunks: { "r1:0": detail },
     };
     const client = {
-      readObject: async () => ({ round: settled, trunks: [{ ...summary, durationMs: 8 }] }),
+      readScope: async () => ({ round: settled, trunks: [{ ...summary, durationMs: 8 }] }),
     } as unknown as Client;
     useWorkbench.setState({
       client,
@@ -2309,7 +2309,7 @@ describe("asking the machine about rounds", () => {
       ],
     };
     const client = {
-      readObject: async () => ({ round, trunks: [summary], expandedTrunk: expanded }),
+      readScope: async () => ({ round, trunks: [summary], expandedTrunk: expanded }),
     } as unknown as Client;
     useWorkbench.setState({
       client,
@@ -2328,7 +2328,7 @@ describe("asking the machine about rounds", () => {
     let peak = 0;
     const waiting: (() => void)[] = [];
     const client = {
-      readObject: async (scope: string, query: { roundId?: string }) => {
+      readScope: async (scope: string, query: { roundId?: string }) => {
         inFlight += 1;
         peak = Math.max(peak, inFlight);
         await new Promise<void>((resolve) => waiting.push(resolve));
@@ -2443,7 +2443,7 @@ describe("returning after a disconnection", () => {
       onNotice: () => {},
       observeView: () => () => {},
       observeObject: () => () => {},
-      readObject: async () => [],
+      readScope: async () => [],
       call: async () => undefined,
       lastCloseReason: close,
       failure: undefined,
@@ -2476,7 +2476,7 @@ describe("returning after a disconnection", () => {
   it("withdraws the connection-loss sentence once the connection is back", async () => {
     const { client, go } = reconnectable({ code: 1006, reason: "" });
     // The requests the drop took down reject the way a lost request does.
-    (client as { readObject: unknown }).readObject = async () => {
+    (client as { readScope: unknown }).readScope = async () => {
       throw new ConnectionOutcomeUnknownError({ code: 1006 });
     };
     await useWorkbench.getState().attach(client);
@@ -2489,7 +2489,7 @@ describe("returning after a disconnection", () => {
 
   it("keeps a failure that is not the connection speaking", async () => {
     const { client, go } = reconnectable({ code: 1006, reason: "" });
-    (client as { readObject: unknown }).readObject = async () => {
+    (client as { readScope: unknown }).readScope = async () => {
       throw new Error("session.list 失败：磁盘已满");
     };
     await useWorkbench.getState().attach(client);
@@ -2543,7 +2543,7 @@ describe("removing a workspace registration", () => {
     let workspaces = [first, second];
     const client = {
       unsubscribe,
-      readObject: async (scope: string) => {
+      readScope: async (scope: string) => {
         if (scope === "workspace-list") return workspaces;
         return scope === "session.page" ? fixtureSessionPage([SESSION, other]) : [];
       },
@@ -2591,7 +2591,7 @@ describe("landing from a bookmark", () => {
       onNotice: () => {},
       observeView: () => () => {},
       observeObject: () => () => {},
-      readObject: async (scope: string) => {
+      readScope: async (scope: string) => {
         if (scope === "workspace-list") return [docsWorkspace()];
         return scope === "session.page" ? fixtureSessionPage([older, newer]) : [];
       },
@@ -2627,7 +2627,7 @@ describe("landing from a bookmark", () => {
       onNotice: () => {},
       observeView: () => () => {},
       observeObject: () => () => {},
-      readObject: async (scope: string) => {
+      readScope: async (scope: string) => {
         if (scope === "workspace-list") return [docsWorkspace()];
         return scope === "session.page" ? fixtureSessionPage([talk]) : [];
       },
@@ -2664,7 +2664,7 @@ describe("landing from a bookmark", () => {
       onNotice: () => {},
       observeView: () => () => {},
       observeObject: () => () => {},
-      readObject: vi.fn(async (scope: string) => {
+      readScope: vi.fn(async (scope: string) => {
         if (scope === "workspace-list") return [docsWorkspace()];
         return scope === "agents" ? [] : [
           { workspaceId: "w1", nextCursor: null, sessions: [first, second] },
@@ -2680,7 +2680,7 @@ describe("landing from a bookmark", () => {
 
     await useWorkbench.getState().attach(client);
 
-    expect(client.readObject).toHaveBeenCalledWith("session.page", {
+    expect(client.readScope).toHaveBeenCalledWith("session.page", {
       requests: [{ workspaceId: "w1", limit: 100, cursor: null }],
       includeArchived: true,
     }, { timeoutMs: 30_000 });
@@ -2750,7 +2750,7 @@ function catalogClient(
     onNotice: () => {},
     observeView: () => () => {},
     observeObject: () => () => {},
-    readObject: async (scope: string) => {
+    readScope: async (scope: string) => {
       if (scope === "workspace-list") return workspaces;
       return scope === "session.page" ? fixtureSessionPage(sessions) : [];
     },
@@ -2783,7 +2783,7 @@ describe("batch content reads", () => {
   it("reports an unsupported batch without issuing individual fetches", async () => {
     const calls: string[] = [];
     const client = {
-      readObject: async (scope: string) => {
+      readScope: async (scope: string) => {
         calls.push(scope);
         throw new Error("unsupported batch operation");
       },
@@ -2805,7 +2805,7 @@ describe("batch content reads", () => {
   it("applies all returned trunks from one batch", async () => {
     const calls: string[] = [];
     const client = {
-      readObject: async (scope: string) => {
+      readScope: async (scope: string) => {
         calls.push(scope);
         if (scope === "round.trunk.read") {
           return [TRUNK];
@@ -2825,7 +2825,7 @@ describe("batch content reads", () => {
   it("reports a connection failure during the batch", async () => {
     const calls: string[] = [];
     const client = {
-      readObject: async (scope: string) => {
+      readScope: async (scope: string) => {
         calls.push(scope);
         throw new Error("connection lost");
       },

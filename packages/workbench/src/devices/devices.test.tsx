@@ -73,7 +73,7 @@ function stubClient(hub?: HubStatus) {
     onNotice: () => () => {},
     observeObject: () => () => {},
     watchScope: (scope: string) => ({ snapshot: () => scope === "hub-status" ? status : undefined, subscribe: () => () => {} }),
-    readObject: async () => [],
+    readScope: async () => [],
     onEvent: () => () => {},
     onPty: () => () => {},
     call: async () => null,

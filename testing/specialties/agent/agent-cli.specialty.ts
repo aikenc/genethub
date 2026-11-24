@@ -223,8 +223,8 @@ cliCase(
       const one = lines(["--lines", "1"]);
       t.assertions.assert(one.length === 1 && one[0] === all.at(-1), `--lines 1 gave ${JSON.stringify(one)}; tail is ${JSON.stringify(all.at(-1))}`);
       const query = { agentId: agent.agentId, lines: 1 };
-      const raw = await opened.client.readScope("agent-logs", query);
-      t.assertions.assert(canonical(raw.get("lines")) === canonical(one), "scope and CLI returned different lines");
+      const scopedLines = await opened.client.readScope<string[]>("agent-logs", query);
+      t.assertions.assert(canonical(scopedLines) === canonical(one), "scope and CLI returned different lines");
       await t.assertions.expectProtocolCode(() => opened.client.readScope("agent-logs", { ...query, lines: "1" }), "badRequest");
       refused(t, cli(["call", "agent.logs", "--args", JSON.stringify(query)]), 4, "invalidInput", "retired log call");
       const fallback = lines([]);
@@ -536,7 +536,7 @@ cliCase(
     await withDaemon(t, [agent, override], async (opened) => {
       await t.flows.main.configureMockProvider(opened.client, opened.mock);
       await t.flows.branches.waitForAgent(opened.client, agent.agentId, t.flows.branches.agentReady, { what: "ready" });
-      const requests = await opened.client.readObject<unknown[]>("agent-requests");
+      const requests = await opened.client.readScope<unknown[]>("agent-requests");
       t.assertions.assert(Array.isArray(requests), "the owner could not read the current Agent requests");
       const root = opened.workspaceRoot;
       const step = (name: string, command: string) =>

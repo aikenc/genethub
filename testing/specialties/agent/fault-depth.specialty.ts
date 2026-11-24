@@ -76,7 +76,7 @@ agentCase(
       t.assertions.assert(events.some((item) => item.type === "turnFailed"), `events ${events.map((item) => item.type)}`);
       const observer = await t.flows.main.openSecondClient(opened, "post-500-liveness");
       try {
-        const listed = await observer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+        const listed = await observer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         t.assertions.assert(Array.isArray(listed), "daemon was not usable after agent failure");
       } finally {
         observer.close();
@@ -181,7 +181,7 @@ agentCase(
       t.assertions.fileEquals(opened.workspaceRoot, "after-disconnect.txt", "survived");
       const returning = await t.flows.main.openSecondClient(opened, "returning-after-disconnect");
       try {
-        const fetched = await returning.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
+        const fetched = await returning.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
         t.assertions.assert(
           Boolean(fetched?.summary?.id) && fetched.summary.id === sessionId,
           "session vanished with its initiating client",
@@ -239,7 +239,7 @@ agentCase(
       for (let index = 0; index < 20; index += 1) {
         const reply = await opened.client.call({ type: "agent.refresh" });
         t.assertions.assert(reply?.type === "ack", `agent.refresh returned ${reply?.type}`);
-        const agents = await opened.client.readObject<import("@genehub/proto").AgentInfo[]>("agents");
+        const agents = await opened.client.readScope<import("@genehub/proto").AgentInfo[]>("agents");
         const genet = agents.filter((agent) => agent.id === "genet");
         t.assertions.assert(genet.length === 1, `refresh ${index} returned ${genet.length} genet entries`);
         const current = genet[0];

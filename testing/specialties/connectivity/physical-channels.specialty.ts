@@ -32,7 +32,7 @@ for (const route of ["direct", "fabric"] as const) for (const peers of [1, 2]) {
         const reply = await configureRelay(opened.client, { relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken });
         if (typeof reply.online !== "boolean" || !reply.rendezvousUrl) throw new Error("real Relay attachment failed");
         const url = new URL(reply.rendezvousUrl); url.host = new URL(relay.origin).host; fabricUrl = url.toString();
-        await t.tools.waitUntil(async () => { const r = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online; }, 15000);
+        await t.tools.waitUntil(async () => { const r = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online; }, 15000);
       } else link = await startSharedBottleneck(daemonEndpoint(opened.daemon).url, { rttMs: 0, bandwidthMbps: 1000 });
       for (let n = 0; n < peers; n++) {
         const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, `network-lane-${n}`);
@@ -58,7 +58,7 @@ for (const route of ["direct", "fabric"] as const) for (const peers of [1, 2]) {
       const interactive = clients.at(-1)!;
       while (performance.now() - began < 40000) {
         const start = performance.now();
-        try { const reply = await interactive.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); samples.push({ ms: Math.round(performance.now() - start), ok: Array.isArray(reply) }); }
+        try { const reply = await interactive.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); samples.push({ ms: Math.round(performance.now() - start), ok: Array.isArray(reply) }); }
         catch (error) { samples.push({ ms: Math.round(performance.now() - start), ok: false, timeout: error instanceof ClientRequestTimeoutError }); }
         await pause(500);
       }
@@ -71,7 +71,7 @@ for (const route of ["direct", "fabric"] as const) for (const peers of [1, 2]) {
       const stdout = result ? t.flows.main.shellText(result.frames, "stdout") : "";
       const log = relay?.logTail() ?? "";
       const daemonLog = readFileSync(join(t.env.data, "logs/daemon.log"), "utf8");
-      const afterRestore = await interactive.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")
+      const afterRestore = await interactive.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list")
         .then(reply => Array.isArray(reply)).catch(() => false);
       const summary = { route, peers, physicalConnectionsAtBottleneck: busy.accepted, logicalOwners: owners.length, afterRestore,
         initialPhysicalConnections: before.accepted,
@@ -88,7 +88,7 @@ for (const route of ["direct", "fabric"] as const) for (const peers of [1, 2]) {
         interactiveHeartbeats: diagnostics.filter(d => d.peer === peers - 1 && d.state === "reconnecting" && d.reason === "heartbeat-timeout").length,
         lateFrames: (log.match(/lateFrameOverflow/g) ?? []).length,
         nodeDisconnects: (daemonLog.match(/Fabric uplink disconnected/g) ?? []).length, diagnostics };
-      const support = await opened.client.diagnostics();
+      const support = await opened.client.readScope("diagnostics.snapshot");
       const ingress=support.events.filter(e=>e.operation==="peer.ingress");t.note(JSON.stringify({nativeIngress:ingress}));
       t.assertions.assert(!ingress.some(e=>e.code?.endsWith("full")),"ordinary capacity restoration overflowed source ingress");
       t.note(JSON.stringify(summary));

@@ -28,7 +28,7 @@ for (const manualClose of [false, true]) defineSpecialty({
     const attached = await configureRelay(opened.client, { relayUrl: link.urlFor(relay.origin), joinToken: relay.joinToken });
     if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("relay attach failed");
     const url = new URL(attached.rendezvousUrl); url.host = new URL(relay.origin).host;
-    await t.tools.waitUntil(async () => { const r = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online; }, 15000);
+    await t.tools.waitUntil(async () => { const r = await opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online; }, 15000);
     const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "extreme-uplink"); paired.client.close();
     const began = performance.now();
     peer = new Client({ url: url.toString(), credential: paired.credential, rtcEnabled: false,
@@ -55,7 +55,7 @@ for (const manualClose of [false, true]) defineSpecialty({
       await new Promise(resolve => setTimeout(resolve, 2000));
       while (performance.now() - loadAt < 45000) {
         const start = performance.now();
-        try { const r = await peer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); rpcSamples.push({ ms: Math.round(performance.now() - start), ok: Array.isArray(r) }); }
+        try { const r = await peer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); rpcSamples.push({ ms: Math.round(performance.now() - start), ok: Array.isArray(r) }); }
         catch { rpcSamples.push({ ms: Math.round(performance.now() - start), ok: false }); }
         await new Promise(resolve => setTimeout(resolve, 500));
       }

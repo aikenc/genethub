@@ -65,7 +65,7 @@ defineSpecialty({
     // An in-place edit from outside the daemon reaches the unscoped catalog
     // within its 30s cold look, not on the next call.
     await t.tools.waitUntil(async()=>{
-      const catalog=await a!.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      const catalog=await a!.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       return Array.isArray(catalog)&&catalog.find(w=>w.id===a!.workspaceId)?.agentSpace?.members?.[0]?.workspaceId===b!.workspaceId;
     },35_000).catch(()=>{throw new Error("descriptor references were not projected through workspace.list within 35s");});
     browser = await openBrowser({ viewport: { width: 1280, height: 900 } }, { trace: false });
