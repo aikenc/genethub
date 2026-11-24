@@ -8,7 +8,7 @@ pub enum ViewMode {
     Git,
     Directory,
     Agents,
-    AgentLogs,
+    NativeRead,
     AgentRequests,
     Processes,
     Update,
@@ -21,18 +21,18 @@ pub struct ViewRegistration {
     pub scope: &'static str,
     pub mode: ViewMode,
     pub reads: &'static [&'static str],
+    pub object: Option<(&'static str, bool)>,
 }
 
 macro_rules! view {
     ($scope:literal, $mode:expr $(, $read:literal)*) => {
-        ViewRegistration { scope: $scope, mode: $mode, reads: &[$($read),*] }
+        ViewRegistration { scope: $scope, mode: $mode, reads: &[$($read),*], object: None }
     };
 }
 
 use ViewMode::*;
 const VIEWS: &[ViewRegistration] = &[
     view!("agents", Agents, "agent.list"),
-    view!("agent-logs", AgentLogs),
     view!("agent-requests", AgentRequests, "agent.requests"),
     view!("workspace-list", Read, "workspace.list"),
     view!("providers", Read, "provider.list"),
@@ -70,13 +70,40 @@ const VIEWS: &[ViewRegistration] = &[
     view!("update", Update),
 ];
 
-pub fn view_registration(scope: &str) -> Option<&'static ViewRegistration> {
-    VIEWS.iter().find(|view| view.scope == scope)
+/// One registration supplies the query type, data source and wire object key.
+#[macro_export]
+macro_rules! native_sync_views {
+    ($register:ident) => {
+        $register! {
+            "agent-logs" => (AgentLogQuery, agent_logs, "lines", true);
+            "caller.authority" => ((), caller_authority, "authority", false);
+            "diagnostics.snapshot" => ((), diagnostics, "diagnostics", false);
+            "log.tail" => (LogQuery, log_tail, "log", false);
+            "directory.list" => (DirectoryQuery, directory_list, "directory", false);
+            "speech.context.preview" => (SpeechContextQuery, speech_context, "context", false);
+        }
+    };
 }
 
-impl ViewMode {
-    pub fn bulk_read(self) -> bool {
-        matches!(self, History | AgentLogs)
+macro_rules! registrations {
+    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal);)+) => {
+        const NATIVE_READS: &[ViewRegistration] = &[$(ViewRegistration {
+            scope: $scope, mode: NativeRead, reads: &[], object: Some(($key, $bulk)),
+        },)+];
+    };
+}
+native_sync_views!(registrations);
+
+pub fn view_registration(scope: &str) -> Option<&'static ViewRegistration> {
+    VIEWS
+        .iter()
+        .chain(NATIVE_READS)
+        .find(|view| view.scope == scope)
+}
+
+impl ViewRegistration {
+    pub fn bulk_read(&self) -> bool {
+        self.mode == History || self.object.is_some_and(|(_, bulk)| bulk)
     }
 }
 
@@ -124,10 +151,14 @@ mod tests {
         let mut query_reads = BTreeMap::new();
         let mut history = Vec::new();
         let mut bulk_reads = Vec::new();
+        let mut native_keys = BTreeMap::new();
         let mut scopes = std::collections::BTreeSet::new();
-        for view in VIEWS {
+        for view in VIEWS.iter().chain(NATIVE_READS) {
             assert!(scopes.insert(view.scope), "duplicate scope {}", view.scope);
-            if view.mode.bulk_read() {
+            if let Some((key, _)) = view.object {
+                native_keys.insert(view.scope, key);
+            }
+            if view.bulk_read() {
                 bulk_reads.push(view.scope);
             }
             if matches!(view.mode, History) {
@@ -146,7 +177,7 @@ mod tests {
         assert!(history.iter().all(|scope| !reads.contains_key(scope)));
         let routes = serde_json::json!({
             "webProtocol": crate::WEB_PROTOCOL_VERSION,
-            "scopes": scopes, "reads": reads, "queryReads": query_reads, "history": history, "bulkReads": bulk_reads,
+            "scopes": scopes, "reads": reads, "queryReads": query_reads, "history": history, "bulkReads": bulk_reads, "nativeKeys": native_keys,
             "call": {
                 "subjects": CALL_SUBJECTS, "guards": CALL_GUARDS,
                 "receipts": CALL_RECEIPTS.iter().copied().collect::<BTreeMap<_, _>>(),

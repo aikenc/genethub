@@ -19,7 +19,7 @@ defineJourney(
         // The helper throws outside its catch if a request succeeds; neither
         // our assertion nor a transport disconnect may count as a refusal.
         await t.assertions.expectProtocolCode(
-          () => opened.client.call({ type: "log.tail", payload: { name } }),
+          () => opened.client.readObject("log.tail", { name }),
           "internal",
         );
       }

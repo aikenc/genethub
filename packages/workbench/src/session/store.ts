@@ -2398,13 +2398,8 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   async loadLog(name) {
-    const reply = await asked(set, () =>
-      require_(get().client).call({
-        type: "log.tail",
-        payload: { name: name ?? null },
-      }),
-    );
-    if (reply?.type === "log") set({ log: reply.data });
+    const log = await asked(set, () => require_(get().client).readObject<LogTail>("log.tail", { name: name ?? null }));
+    if (log) set({ log });
   },
 
   async checkUpdate() {
@@ -2625,9 +2620,7 @@ return create<WorkbenchState>((set, get) => ({
     // The logs and the directory go in up front (proposal §8.4), so the
     // session starts from the failure instead of asking for it.
     const client = require_(state.client);
-    const logs = await asked(set, async () =>
-      (await client.readScope("agent-logs", { agentId })).get("lines") as string[],
-    );
+    const logs = await asked(set, () => client.readObject<string[]>("agent-logs", { agentId }));
     const listed = await asked(set, () => client.call({ type: "agent.list" }));
     const dir =
       (listed?.type === "agents" ? listed.data : state.agents).find((agent) => agent.id === agentId)

@@ -812,18 +812,13 @@ async fn execute(
         Query::Context => {
             let rpc = connect_selected(selection).await?;
             let mut value = context_data(rpc.hello(), selection.machine.as_deref());
-            match rpc
-                .call(Request::CallerAuthority)
+            let authority = rpc
+                .read_object("caller.authority", None)
                 .await
-                .map_err(rpc_error)?
-            {
-                Reply::CallerAuthority(authority) => {
-                    value["principal"] = serde_json::json!({"type":authority.principal_type,"sessionId":authority.session_id,"providerOperations":authority.provider_operations});
-                    value["authority"] =
-                        serde_json::to_value(authority).expect("serializable authority");
-                }
-                other => return Err(unexpected_reply("caller authority", &other)),
-            }
+                .map_err(rpc_error)?;
+            value["principal"] = json!({"type":authority["principalType"],
+                "sessionId":authority["sessionId"], "providerOperations":authority["providerOperations"]});
+            value["authority"] = authority;
             Ok(("context", value))
         }
         Query::PreviewFeedback { workspace_id, id } => {

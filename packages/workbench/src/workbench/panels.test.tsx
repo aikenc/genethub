@@ -19,8 +19,8 @@ import { browserHost } from "../host";
 type ScopeFixture =
   | { type: "file.tree"; payload: { workspaceId: string; path?: string | null; depth?: number } }
   | { type: "git.status"; payload: { workspaceId: string } };
-type PanelFixture = Request | ScopeFixture;
-type PanelReply = Reply | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus };
+type PanelFixture = Request | ScopeFixture | { type: "log.tail"; payload: { name: string | null } };
+type PanelReply = Reply | { type: "log"; data: import("@genehub/proto").LogTail } | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus };
 type ScopeObjects = ReadonlyMap<string, unknown>;
 
 function scopeRows(reply: PanelReply | undefined): ScopeObjects {
@@ -69,6 +69,13 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       const request = scopeRequest(scope, query);
       calls.push(request);
       return scopeRows(answer(request));
+    },
+    readObject: async (scope: "log.tail", payload: { name: string | null }) => {
+      const request = { type: scope, payload } as const;
+      calls.push(request);
+      const reply = answer(request);
+      if (reply?.type !== "log") throw new Error("log fixture missing");
+      return reply.data;
     },
     observeScope: (scope: string, project: (rows: ScopeObjects) => unknown, listener: (data: unknown) => void, options?: { query: ScopeFixture["payload"] }) => {
       return observe(scopeRequest(scope, options!.query), reply => {

@@ -1,3 +1,4 @@
+import type { SpeechContextPack } from "@genehub/proto";
 import { chmodSync, copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -114,6 +115,10 @@ defineSpecialty(
       const reply = await opened.client.call({ type: "speech.capabilities" });
       t.assertions.assert(Date.now() - began < 5_000, "speech.capabilities blocked the guest");
       t.assertions.assert(reply?.type === "speechCapabilities", `speech.capabilities returned ${reply?.type}`);
+      const context = await opened.client.readObject<SpeechContextPack>("speech.context.preview", {
+        workspaceId: opened.workspaceId, draft: "请检查现有项目",
+      });
+      t.assertions.assert(Array.isArray(context.terms), "speech context source did not return a context pack");
     } finally {
       opened.client.close();
       opened.daemon.stop();

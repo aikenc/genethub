@@ -156,7 +156,6 @@ mod tests {
                 "metadata": {"schema": "genehub.preview-runtime.v2"}
             }}),
             json!({"type": "session.forkExport", "payload": {"sessionId": "s", "turnId": "t"}}),
-            json!({"type": "diagnostics.snapshot"}),
         ];
         for case in cases {
             let raw = case.to_string();

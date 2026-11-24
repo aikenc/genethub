@@ -219,11 +219,9 @@ for (const v of variants) defineSpecialty({
       await t.tools.waitUntil(() => [0,1,2].every(i => { const pid = Number(readFileSync(join(o.workspaceRoot,`pool-pid-${i}`),"utf8")); return !existsSync(`/proc/${pid}`); }),5000).catch(() => { canceledPids = false; });
     }
     const localAt = performance.now(); const local = await o.client.call({ type: "workspace.list" }); const localMs = Math.round(performance.now()-localAt);
-    const support=await o.client.call({type:"diagnostics.snapshot"});
-    if(support?.type==="diagnostics") {
-      const ingress=support.data.events.filter(e=>e.operation==="peer.ingress");t.note(JSON.stringify({nativeIngress:ingress}));
-      if(["node-cut","browser-cut","all-cut"].includes(v.scenario))t.assertions.assert(!ingress.some(e=>e.code?.endsWith("full")),"ordinary recovery produced ingress-overflow disconnects");
-    }
+    const support = await o.client.diagnostics();
+    const ingress=support.events.filter(e=>e.operation==="peer.ingress");t.note(JSON.stringify({nativeIngress:ingress}));
+    if(["node-cut","browser-cut","all-cut"].includes(v.scenario))t.assertions.assert(!ingress.some(e=>e.code?.endsWith("full")),"ordinary recovery produced ingress-overflow disconnects");
     // Recovery must be observable from a remote owner, not only from the
     // local control client: a local-only probe can pass while the browser
     // lane is still blocked behind the bulk backlog.

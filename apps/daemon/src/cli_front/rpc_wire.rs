@@ -232,12 +232,14 @@ impl Rpc {
         read_result(&self.endpoint, &once(scope, query)).await
     }
 
-    pub async fn read_objects(
-        &self,
-        scope: &str,
-        query: Option<Value>,
-    ) -> Result<HashMap<String, Value>, RpcError> {
-        self.read_scope(&once(scope, query)).await
+    pub async fn read_object(&self, scope: &str, query: Option<Value>) -> Result<Value, RpcError> {
+        let (key, _) = genehub_proto::registry::view_registration(scope)
+            .and_then(|view| view.object)
+            .ok_or_else(|| RpcError::Transport(format!("unknown object view {scope}")))?;
+        self.read_scope(&once(scope, query))
+            .await?
+            .remove(key)
+            .ok_or_else(|| RpcError::Transport(format!("sync object missing in {scope}")))
     }
 
     pub async fn open_exchange(

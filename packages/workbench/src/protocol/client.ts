@@ -18,6 +18,7 @@ import type {
   SyncRead,
   SyncBatch,
 } from "@genehub/proto";
+import registry from "@genehub/proto/sync-registry" with { type: "json" };
 
 import {
   DATA_PLANE_VERSION,
@@ -503,6 +504,12 @@ export class Client {
     return reply.data;
   }
 
+  async readObject<T>(scope: keyof typeof registry.nativeKeys, query?: unknown): Promise<T> {
+    const value = (await this.readScope(scope, query)).get(registry.nativeKeys[scope]);
+    if (value === undefined) throw new DataPlaneError("sync object missing");
+    return value as T;
+  }
+
   /** Share one source stream per scope and query. The last consumer releases it. */
   followSync(scope: string, change: ScopeChange, options?: ScopeOptions): () => void {
     const key = JSON.stringify([scope, options?.query ?? null]);
@@ -920,13 +927,8 @@ export class Client {
     }
   }
 
-  /** Fetches only the daemon's bounded allowlisted ring, never its raw log. */
-  async diagnostics(): Promise<SupportDiagnostics> {
-    const reply = await this.call({ type: "diagnostics.snapshot" });
-    if (reply?.type !== "diagnostics") {
-      throw new Error(`unexpected reply to diagnostics.snapshot: ${reply?.type}`);
-    }
-    return reply.data;
+  diagnostics(): Promise<SupportDiagnostics> {
+    return this.readObject("diagnostics.snapshot");
   }
 
   /**

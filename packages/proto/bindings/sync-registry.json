@@ -1,6 +1,5 @@
 {
   "bulkReads": [
-    "agent-logs",
     "session.get",
     "session.drafts",
     "session.previewAnnotations.get",
@@ -11,7 +10,8 @@
     "session.context",
     "round.trunk.list",
     "round.trunk.get",
-    "round.trunk.batchGet"
+    "round.trunk.batchGet",
+    "agent-logs"
   ],
   "call": {
     "guards": [
@@ -62,6 +62,14 @@
     "round.trunk.get",
     "round.trunk.batchGet"
   ],
+  "nativeKeys": {
+    "agent-logs": "lines",
+    "caller.authority": "authority",
+    "diagnostics.snapshot": "diagnostics",
+    "directory.list": "directory",
+    "log.tail": "log",
+    "speech.context.preview": "context"
+  },
   "queryReads": {
     "processes": "process.workspaceList"
   },
@@ -89,13 +97,17 @@
     "agent-logs",
     "agent-requests",
     "agents",
+    "caller.authority",
     "devices",
+    "diagnostics.snapshot",
     "directory",
+    "directory.list",
     "file-access",
     "file-tree",
     "git-status",
     "hub-machines",
     "hub-status",
+    "log.tail",
     "processes",
     "providers",
     "round.trunk.batchGet",
@@ -115,8 +127,9 @@
     "settings",
     "space-children",
     "speech-capabilities",
+    "speech.context.preview",
     "update",
     "workspace-list"
   ],
-  "webProtocol": 15
+  "webProtocol": 16
 }

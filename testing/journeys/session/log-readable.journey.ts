@@ -1,3 +1,4 @@
+import type { LogTail } from "@genehub/proto";
 import { appendFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 
@@ -21,15 +22,14 @@ defineJourney(
       const logFile = path.join(t.env.data, "logs", "daemon.log");
       mkdirSync(path.dirname(logFile), { recursive: true });
       appendFileSync(logFile, "WARN claude: Invalid API key\n");
-      const reply = await opened.client.call({ type: "log.tail", payload: { name: null } });
-      t.assertions.assert(reply?.type === "log", `log.tail returned ${reply?.type}`);
+      const log = await opened.client.readObject<LogTail>("log.tail", { name: null });
       t.assertions.assert(
-        reply?.type === "log" && reply.data.text.includes("Invalid API key"),
-        `the log is missing what it was opened for: ${reply?.type === "log" ? reply.data.text.slice(-400) : reply?.type}`,
+        log.text.includes("Invalid API key"),
+        `the log is missing what it was opened for: ${log.text.slice(-400)}`,
       );
-      t.assertions.assert(reply?.type === "log" && reply.data.name === "daemon.log", "served a different log");
+      t.assertions.assert(log.name === "daemon.log", "served a different log");
       t.assertions.assert(
-        reply?.type === "log" && reply.data.files.some((file) => file.name === "daemon.log"),
+        log.files.some((file) => file.name === "daemon.log"),
         "the listing does not mention the file it just served",
       );
     } finally {

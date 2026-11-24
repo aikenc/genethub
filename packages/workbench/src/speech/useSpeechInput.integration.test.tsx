@@ -235,7 +235,11 @@ describe("Qwen3 speech review flow", () => {
       throw new Error(`unexpected ${request.type}`);
     });
     const commit = vi.fn();
-    const client = { call } as unknown as Client;
+    const client = { call, readObject: async (type: string) => {
+      const reply = await call({ type });
+      if (reply?.type !== "speechContext") throw new Error("speech context fixture missing");
+      return reply.data;
+    } } as unknown as Client;
     const { result } = renderHook(() =>
       useSpeechInput({
         target: { client, workspaceId: "workspace-1", onOpenSettings: vi.fn() },
@@ -329,7 +333,11 @@ describe("Qwen3 speech review flow", () => {
       }
       throw new Error(`unexpected ${request.type}`);
     });
-    const client = { call } as unknown as Client;
+    const client = { call, readObject: async (type: string) => {
+      const reply = await call({ type });
+      if (reply?.type !== "speechContext") throw new Error("speech context fixture missing");
+      return reply.data;
+    } } as unknown as Client;
     const commit = vi.fn();
     const snapshot = { text: "请处理：", selectionStart: 4, selectionEnd: 4 };
     const { result } = renderHook(() =>
@@ -521,7 +529,11 @@ describe("Qwen3 speech review flow", () => {
       }
       throw new Error(`unexpected ${request.type}`);
     });
-    const client = { call } as unknown as Client;
+    const client = { call, readObject: async (type: string) => {
+      const reply = await call({ type });
+      if (reply?.type !== "speechContext") throw new Error("speech context fixture missing");
+      return reply.data;
+    } } as unknown as Client;
     const commit = vi.fn();
     const { result } = renderHook(() =>
       useSpeechInput({

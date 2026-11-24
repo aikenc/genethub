@@ -583,25 +583,18 @@ export function useSpeechInput({
       });
 
       operation.stage = "context";
-      const contextReply = await target.client.call({
-        type: "speech.context.preview",
-        payload: {
-          workspaceId: target.workspaceId,
-          sessionId: target.sessionId ?? null,
-          draft: operation.snapshot.text || null,
-        },
+      const context = await target.client.readObject<SpeechContextPack>("speech.context.preview", {
+        workspaceId: target.workspaceId, sessionId: target.sessionId ?? null,
+        draft: operation.snapshot.text || null,
       });
-      if (contextReply?.type !== "speechContext") {
-        throw new Error("无法生成本次 Qwen3-ASR 上下文");
-      }
-      operation.context = contextReply.data;
-      setContext(contextReply.data);
+      operation.context = context;
+      setContext(context);
       emitSpeechDiagnostic({
         action: "context_ready",
         requestId: operation.requestId,
         stage: operation.stage,
-        contextBytes: new TextEncoder().encode(JSON.stringify(contextReply.data)).byteLength,
-        contextTerms: contextReply.data.terms.length,
+        contextBytes: new TextEncoder().encode(JSON.stringify(context)).byteLength,
+        contextTerms: context.terms.length,
       });
 
       operation.stage = "microphone";
@@ -621,8 +614,8 @@ export function useSpeechInput({
         workspaceId: target.workspaceId,
         ...(target.sessionId ? { sessionId: target.sessionId } : {}),
         audio: { encoding: "pcmS16Le", sampleRateHz: 16_000, channels: 1 },
-        languageHints: contextReply.data.languageHints,
-        context: contextReply.data,
+        languageHints: context.languageHints,
+        context: context,
         contextRevision: 1,
         acceptPartial: capabilities.data.segmentation.partialResults,
       };
@@ -710,7 +703,7 @@ export function useSpeechInput({
           operation.noticeStage = 3;
           setNotice("正在模拟 Qwen3 首批文字生成；未运行推理");
         }
-        const partial = mockPartialTranscript(contextReply.data, voiceElapsed);
+        const partial = mockPartialTranscript(context, voiceElapsed);
         if (partial && partial !== operation.lastPreview) {
           operation.lastPreview = partial;
           setDraftPreview({ snapshot: operation.snapshot, text: partial });

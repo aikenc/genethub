@@ -665,9 +665,7 @@ describe("RPC exchanges are independent logical streams", () => {
     const { client, socket } = await connected();
     const pending = client.diagnostics();
     await waitFor(() => socket.sent.some((message) => message.type === "diagnostics.snapshot"));
-    socket.reply(socket.lastOf("diagnostics.snapshot").id, {
-      type: "diagnostics",
-      data: {
+    socket.replyScope(socket.lastOf("diagnostics.snapshot").id, new Map([["diagnostics", {
         version: 1,
         daemonVersion: "0.1.0",
         capturedAt: "2026-08-13T00:00:00.000Z",
@@ -678,8 +676,7 @@ describe("RPC exchanges are independent logical streams", () => {
         remoteState: "disabled",
         droppedEvents: 0,
         events: [],
-      },
-    });
+    }]]));
     await expect(pending).resolves.toMatchObject({ version: 1, uptimeSeconds: 42 });
     client.close();
   });

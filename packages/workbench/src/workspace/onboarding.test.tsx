@@ -24,19 +24,26 @@ vi.mock("../protocol/summary-directory", async (original) => {
  * greyed out and no explanation. These cases exist so that cannot come back.
  */
 
-function stubClient(answers: Partial<Record<Request["type"], (payload: never) => Reply>>) {
-  const calls: Request[] = [];
+type PickerRequest = Request | { type: "directory.list"; payload: { path: string | null } };
+
+function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: never) => Reply>>) {
+  const calls: PickerRequest[] = [];
   let onState: ((state: string) => void) | undefined;
   let connectionState = "connecting";
+  const call = async (request: PickerRequest) => {
+    calls.push(request);
+    const answer = answers[request.type];
+    if (answer) return answer((request as { payload?: never }).payload as never);
+  };
   const client = {
     get connectionState() { return connectionState; },
     setDataChannelEnabled() {},
     setRtcEnabled() {},
-    call: async (request: Request) => {
-      calls.push(request);
-      const answer = answers[request.type];
-      if (!answer) return undefined;
-      return answer((request as { payload?: never }).payload as never);
+    call,
+    readObject: async (_scope: "directory.list", payload: { path: string | null }) => {
+      const result = await call({ type: "directory.list", payload });
+      if (result?.type !== "directory") throw new Error("设备没有返回目录列表");
+      return result.data;
     },
     connect: () => {
       // Real sockets fire "ready" after the handshake; do the same so attach
@@ -527,17 +534,15 @@ describe("the first run", () => {
       "workspace.list": () => ({ type: "workspaces", data: [] }),
       "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.list": () => ({ type: "sessions", data: [] }),
+      "directory.list": () => ({
+        type: "directory",
+        data: { path: "/nope", parent: "/", directories: [], workspaceFiles: [], roots: false },
+      }),
     });
-    (client as unknown as { call: (request: Request) => Promise<Reply> }).call = async (
+    (client as unknown as { call: (request: PickerRequest) => Promise<Reply> }).call = async (
       request,
     ) => {
       if (request.type === "workspace.open") throw new Error("no such directory: /nope");
-      if (request.type === "directory.list") {
-        return {
-          type: "directory",
-          data: { path: "/nope", parent: "/", directories: [], workspaceFiles: [], roots: false },
-        };
-      }
       if (request.type === "agent.list") return { type: "agents", data: [READY_AGENT] };
       if (request.type === "workspace.list") return { type: "workspaces", data: [] };
       return { type: "hubStatus", data: { state: "unpaired" } };

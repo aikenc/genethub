@@ -11,12 +11,14 @@ use genehub_proto::{
     WEB_PROTOCOL_VERSION,
 };
 
+pub(crate) mod views;
+
 use crate::state::Shared;
 use crate::{files, git};
 
 type ReplyResult = Result<Reply, ProtocolError>;
 
-fn rejected<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, ProtocolError> {
+fn rejected(code: ErrorCode, message: impl Into<String>) -> ReplyResult {
     Err(ProtocolError {
         code,
         message: message.into(),
@@ -497,26 +499,6 @@ async fn restart_agent(state: &Shared, agent_id: String, reset: bool) -> ReplyRe
         Ok(Err(error)) => Err(agent_error(state, &agent_id, error)),
         Err(error) => rejected(ErrorCode::Internal, format!("{error}")),
     }
-}
-
-pub(crate) fn agent_logs(
-    state: &Shared,
-    query: serde_json::Value,
-) -> Result<Vec<String>, ProtocolError> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Query {
-        agent_id: String,
-        lines: Option<u32>,
-    }
-    let Ok(Query { agent_id, lines }) = serde_json::from_value(query) else {
-        return rejected(ErrorCode::BadRequest, "invalid agent log query");
-    };
-    let count = lines.unwrap_or(200).clamp(1, 500) as usize;
-    state
-        .registry
-        .logs(&agent_id, count)
-        .map_err(|error| agent_error(state, &agent_id, error))
 }
 
 /// Every Agent with its routes. Routes depend on the Human-edited tag/cost
@@ -1463,7 +1445,6 @@ async fn dispatch(
             }
         }).await,
 
-        Request::CallerAuthority => Ok(Reply::CallerAuthority(caller.authority())),
         Request::ProviderList => {
             let config = state.config.read().await;
             let providers = config.agents.providers.iter().map(|(id, provider)| {
@@ -1554,24 +1535,6 @@ async fn dispatch(
             }
         }).await,
 
-        Request::SpeechContextPreview {
-            workspace_id,
-            session_id,
-            draft,
-        } => Box::pin(async move {
-            match crate::speech::compile_context_for_state(
-                state,
-                &workspace_id,
-                session_id.as_deref(),
-                draft.as_deref(),
-            )
-            .await
-            {
-                Ok(context) => Ok(Reply::SpeechContext(context)),
-                Err(error) => failed(error),
-            }
-        }).await,
-
         Request::SpeechFeedbackRecord {
             workspace_id,
             request_id,
@@ -1625,35 +1588,6 @@ async fn dispatch(
                 Ok(settings) => Ok(Reply::Settings(settings)),
                 Err(error) => failed(error),
             }
-        }).await,
-
-        Request::LogTail { name } => Box::pin(async move {
-            let dir = state.paths.logs_dir();
-            // The daemon's own log by default: nearly every error someone opens
-            // this for is the daemon's or an agent's, and both land there.
-            let name = name.unwrap_or_else(|| "daemon.log".to_string());
-            match crate::logs::tail(&dir, &name, crate::logs::DEFAULT_TAIL_BYTES) {
-                Ok(text) => Ok(Reply::Log(genehub_proto::LogTail {
-                    path: dir.join(&name).display().to_string(),
-                    name,
-                    text,
-                    files: crate::logs::list(&dir)
-                        .into_iter()
-                        .map(|(name, bytes)| genehub_proto::LogEntry { name, bytes })
-                        .collect(),
-                })),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::DiagnosticsSnapshot => Box::pin(async move {
-            let hub = hub_status(state).await;
-            let remote = remote_status(state).await;
-            Ok(Reply::Diagnostics(state.diagnostics.snapshot(
-                &state.version,
-                &hub,
-                &remote,
-            )))
         }).await,
 
         Request::UpdateCheck => Box::pin(async move {
@@ -2034,130 +1968,35 @@ async fn dispatch(
             }
         }).await,
 
-        Request::DirectoryList { path } => Box::pin(async move {
-            match crate::workspace::list_directory(path.as_deref().map(Path::new)) {
-                Ok(listing) => Ok(Reply::Directory(listing)),
-                Err(error) => failed(error),
-            }
-        }).await,
+        Request::DirectoryMkdir { parent, name } => {
+            let listing = crate::workspace::mkdir_directory(Path::new(&parent), &name).map_err(protocol_failure)?;
+            tracing::info!(%parent, %name, "directory.mkdir");
+            Ok(Reply::Directory(listing))
+        },
 
-        Request::DirectoryMkdir { parent, name } => Box::pin(async move {
-            match crate::workspace::mkdir_directory(Path::new(&parent), &name) {
-                Ok(listing) => {
-                    tracing::info!(%parent, %name, "directory.mkdir");
-                    Ok(Reply::Directory(listing))
-                }
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::FileWrite {
-            workspace_id,
-            path,
-            content,
-        } => Box::pin(async move {
-            let target = match state.workspaces.resolve(&workspace_id, &path).await {
-                Ok(target) => target,
-                Err(error) => return failed(error),
-            };
-            match files::write(&target.root, &target.absolute, &content) {
-                Ok(()) => {
-                    state.workspace_views.changed(&workspace_id);
-                    Ok(Reply::Ack)
-                }
-                Err(error) => failed(error),
-            }
+        Request::FileWrite { workspace_id, path, content } => Box::pin(async move {
+            let target = state.workspaces.resolve(&workspace_id, &path).await.map_err(protocol_failure)?;
+            files::write(&target.root, &target.absolute, &content).map_err(protocol_failure)?;
+            state.workspace_views.changed(&workspace_id);
+            Ok(Reply::Ack)
         }).await,
 
         Request::FileMkdir { workspace_id, path } => Box::pin(async move {
-            let target = match state.workspaces.resolve(&workspace_id, &path).await {
-                Ok(target) => target,
-                Err(error) => return failed(error),
-            };
-            match files::mkdir(&target.root, &target.absolute) {
-                Ok(()) => {
-                    tracing::info!(%workspace_id, %path, "file.mkdir");
-                    state.workspace_views.changed(&workspace_id);
-                    Ok(Reply::Ack)
-                }
-                Err(error) => failed(error),
-            }
+            let target = state.workspaces.resolve(&workspace_id, &path).await.map_err(protocol_failure)?;
+            files::mkdir(&target.root, &target.absolute).map_err(protocol_failure)?;
+            tracing::info!(%workspace_id, %path, "file.mkdir");
+            state.workspace_views.changed(&workspace_id);
+            Ok(Reply::Ack)
         }).await,
 
-        Request::FileCopy {
-            workspace_id,
-            from,
-            to,
-        } => Box::pin(async move {
-            let source = match state.workspaces.resolve(&workspace_id, &from).await {
-                Ok(source) => source,
-                Err(error) => return failed(error),
-            };
-            let destination = match state.workspaces.resolve(&workspace_id, &to).await {
-                Ok(destination) => destination,
-                Err(error) => return failed(error),
-            };
-            if source.root_handle != destination.root_handle {
-                tracing::warn!(
-                    %workspace_id,
-                    %from,
-                    %to,
-                    "file.copy refused: must stay inside the same workspace root"
-                );
-                return rejected(
-                    ErrorCode::BadRequest,
-                    "copy must stay inside the same workspace root",
-                );
-            }
-            match files::copy_path(&source.root, &source.absolute, &destination.absolute) {
-                Ok(()) => {
-                    tracing::info!(%workspace_id, %from, %to, "file.copy");
-                    state.workspace_views.changed(&workspace_id);
-                    Ok(Reply::Ack)
-                }
-                Err(error) => failed(error),
-            }
-        }).await,
+        Request::FileCopy { workspace_id, from, to } => {
+            transfer_file(state, &workspace_id, &from, &to, "copy", files::copy_path).await
+        },
+        Request::FileMove { workspace_id, from, to } => {
+            transfer_file(state, &workspace_id, &from, &to, "move", files::move_path).await
+        },
 
-        Request::FileMove {
-            workspace_id,
-            from,
-            to,
-        } => Box::pin(async move {
-            let source = match state.workspaces.resolve(&workspace_id, &from).await {
-                Ok(source) => source,
-                Err(error) => return failed(error),
-            };
-            let destination = match state.workspaces.resolve(&workspace_id, &to).await {
-                Ok(destination) => destination,
-                Err(error) => return failed(error),
-            };
-            if source.root_handle != destination.root_handle {
-                tracing::warn!(
-                    %workspace_id,
-                    %from,
-                    %to,
-                    "file.move refused: must stay inside the same workspace root"
-                );
-                return rejected(
-                    ErrorCode::BadRequest,
-                    "move must stay inside the same workspace root",
-                );
-            }
-            match files::move_path(&source.root, &source.absolute, &destination.absolute) {
-                Ok(()) => {
-                    tracing::info!(%workspace_id, %from, %to, "file.move");
-                    state.workspace_views.changed(&workspace_id);
-                    Ok(Reply::Ack)
-                }
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::FileDelete {
-            workspace_id,
-            paths,
-        } => Box::pin(async move {
+        Request::FileDelete { workspace_id, paths } => Box::pin(async move {
             let deletion: anyhow::Result<()> = async {
                 for path in &paths {
                     let target = state.workspaces.resolve(&workspace_id, path).await?;
@@ -2165,79 +2004,31 @@ async fn dispatch(
                 }
                 Ok(())
             }.await;
+            // Earlier entries in the batch may have been deleted before an error.
             state.workspace_views.changed(&workspace_id);
-            match deletion {
-                Ok(()) => {
-                    tracing::info!(%workspace_id, count = paths.len(), "file.delete");
-                    Ok(Reply::Ack)
-                }
-                Err(error) => failed(error),
-            }
+            deletion.map_err(protocol_failure)?;
+            tracing::info!(%workspace_id, count = paths.len(), "file.delete");
+            Ok(Reply::Ack)
         }).await,
 
         Request::GitDiff { workspace_id, path } => Box::pin(async move {
-            let workspace = match state.workspaces.get(&workspace_id).await {
-                Ok(workspace) => workspace,
-                Err(error) => return failed(error),
-            };
-            match git::diff(&workspace.root, path.as_deref()).await {
-                Ok(diff) => Ok(Reply::GitDiff { diff }),
-                Err(error) => failed(error),
-            }
+            let workspace = state.workspaces.get(&workspace_id).await.map_err(protocol_failure)?;
+            git::diff(&workspace.root, path.as_deref()).await
+                .map(|diff| Reply::GitDiff { diff }).map_err(protocol_failure)
         }).await,
 
-        Request::GitCommit {
-            workspace_id,
-            message,
-            paths,
-        } => Box::pin(async move {
-            let workspace = match state.workspaces.get(&workspace_id).await {
-                Ok(workspace) => workspace,
-                Err(error) => return failed(error),
-            };
-            match git::commit(&workspace.root, &message, &paths).await {
-                Ok(commit) => {
-                    state.workspace_views.changed(&workspace_id);
-                    Ok(Reply::GitCommit { commit })
-                }
-                Err(error) => failed(error),
-            }
+        Request::GitCommit { workspace_id, message, paths } => Box::pin(async move {
+            let workspace = state.workspaces.get(&workspace_id).await.map_err(protocol_failure)?;
+            let commit = git::commit(&workspace.root, &message, &paths).await.map_err(protocol_failure)?;
+            state.workspace_views.changed(&workspace_id);
+            Ok(Reply::GitCommit { commit })
         }).await,
 
-        Request::ProcessList => Box::pin(async move {
-            match crate::dataplane::service_preview::process_snapshot(state, caller, None).await {
-                Ok(rows) => Ok(Reply::Processes(rows)),
-                Err(e) => failed(e),
-            }
-        }).await,
-        Request::ProcessWorkspaceList { workspace_id } => Box::pin(async move {
-            match crate::dataplane::service_preview::process_snapshot(
-                state,
-                caller,
-                Some(&workspace_id),
-            )
-            .await
-            {
-                Ok(rows) => Ok(Reply::Processes(rows)),
-                Err(e) => failed(e),
-            }
-        }).await,
-        Request::ProcessServiceStop {
-            workspace_id,
-            entry_path,
-            run_id,
-        } => Box::pin(async move {
-            match crate::dataplane::service_preview::stop_registered(
-                state,
-                &workspace_id,
-                &entry_path,
-                &run_id,
-            )
-            .await
-            {
-                Ok(()) => Ok(Reply::Ack),
-                Err(e) => failed(e),
-            }
+        Request::ProcessList => process_snapshot(state, caller, None).await,
+        Request::ProcessWorkspaceList { workspace_id } => process_snapshot(state, caller, Some(&workspace_id)).await,
+        Request::ProcessServiceStop { workspace_id, entry_path, run_id } => Box::pin(async move {
+            crate::dataplane::service_preview::stop_registered(state, &workspace_id, &entry_path, &run_id)
+                .await.map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
         Request::ProcessKill { session_id, pid } => Box::pin(async move {
             match state.processes.stop(&session_id, pid).await {
@@ -2261,6 +2052,48 @@ async fn dispatch(
         }).await,
 
     }
+}
+
+async fn transfer_file(
+    state: &Shared,
+    workspace_id: &str,
+    from: &str,
+    to: &str,
+    verb: &str,
+    transfer: fn(&Path, &Path, &Path) -> anyhow::Result<()>,
+) -> ReplyResult {
+    let source = state
+        .workspaces
+        .resolve(workspace_id, from)
+        .await
+        .map_err(protocol_failure)?;
+    let destination = state
+        .workspaces
+        .resolve(workspace_id, to)
+        .await
+        .map_err(protocol_failure)?;
+    if source.root_handle != destination.root_handle {
+        tracing::warn!(%workspace_id, %from, %to, "file.{verb} refused: must stay inside the same workspace root");
+        return rejected(
+            ErrorCode::BadRequest,
+            format!("{verb} must stay inside the same workspace root"),
+        );
+    }
+    transfer(&source.root, &source.absolute, &destination.absolute).map_err(protocol_failure)?;
+    tracing::info!(%workspace_id, %from, %to, "file.{verb}");
+    state.workspace_views.changed(workspace_id);
+    Ok(Reply::Ack)
+}
+
+async fn process_snapshot(
+    state: &Shared,
+    caller: &crate::authz::Principal,
+    workspace_id: Option<&str>,
+) -> ReplyResult {
+    crate::dataplane::service_preview::process_snapshot(state, caller, workspace_id)
+        .await
+        .map(Reply::Processes)
+        .map_err(protocol_failure)
 }
 
 /// Only operations useful during support triage enter the automatic record.
@@ -2316,7 +2149,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::WorkspaceRemove { .. } => Some("workspace.remove"),
         Request::WorkspaceTerminate { .. } => Some("workspace.terminate"),
         Request::WorkspaceResume { .. } => Some("workspace.resume"),
-        Request::DirectoryList { .. } => Some("directory.list"),
         Request::DirectoryMkdir { .. } => Some("directory.mkdir"),
         Request::FileWrite { .. } => Some("file.write"),
         Request::FileMkdir { .. } => Some("file.mkdir"),

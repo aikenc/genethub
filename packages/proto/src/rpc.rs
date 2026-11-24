@@ -433,8 +433,6 @@ pub enum Request {
         questions: Vec<crate::InteractionQuestion>,
     },
 
-    #[serde(rename = "caller.authority")]
-    CallerAuthority,
     /// Non-secret provider metadata; available to session controllers.
     #[serde(rename = "provider.list")]
     ProviderList,
@@ -527,15 +525,6 @@ pub enum Request {
         #[serde(default)]
         args: Vec<String>,
     },
-    /// Compiles the exact bounded context pack for the next recording.
-    #[serde(rename = "speech.context.preview", rename_all = "camelCase")]
-    SpeechContextPreview {
-        workspace_id: String,
-        #[serde(default)]
-        session_id: Option<String>,
-        #[serde(default)]
-        draft: Option<String>,
-    },
     /// Records an explicit human choice among one Qwen3 N-best result. New
     /// clients send segment/span scope and the immediately rejected candidate;
     /// both remain optional for compatibility with utterance-only clients.
@@ -554,28 +543,6 @@ pub enum Request {
         scope: Option<SpeechFeedbackScope>,
         score_kind: SpeechScoreKind,
     },
-
-    /// The end of a log file on this machine.
-    ///
-    /// Served over the connection rather than pointed at, because the person who
-    /// needs it is often not sitting at the machine: a path under
-    /// `C:\\Users\\...\\GeneHub\\logs` is no use on a phone. `name` is a file in
-    /// the log directory and nothing else — see `logs::tail`.
-    #[serde(rename = "log.tail", rename_all = "camelCase")]
-    LogTail {
-        /// Omitted means the daemon's own log, which is what an error is about
-        /// almost every time.
-        #[serde(default)]
-        name: Option<String>,
-    },
-    /// Returns the daemon's bounded, privacy-safe support record.
-    ///
-    /// Unlike `log.tail`, this contains only fixed operation names, outcomes,
-    /// error classes and coarse connectivity state. It is safe for a stable
-    /// client to attach to an explicit feedback submission without copying
-    /// terminal, Agent, prompt, filesystem path or credential text.
-    #[serde(rename = "diagnostics.snapshot")]
-    DiagnosticsSnapshot,
 
     // -- updates -----------------------------------------------------------
     /// Whether a newer build has been published. Sent when a person asks, and
@@ -715,15 +682,6 @@ pub enum Request {
     /// runs again only when it is next sent a message.
     #[serde(rename = "workspace.resume", rename_all = "camelCase")]
     WorkspaceResume { workspace_id: String },
-    /// Lists folders on the daemon's machine before a workspace exists.
-    ///
-    /// Pass `path: ""` to list machine roots (Windows drive letters). A volume
-    /// root listing returns `parent: Some("")` so the picker can climb there.
-    #[serde(rename = "directory.list", rename_all = "camelCase")]
-    DirectoryList {
-        #[serde(default)]
-        path: Option<String>,
-    },
     /// Creates a folder on the daemon machine (project picker, outside a workspace).
     #[serde(rename = "directory.mkdir", rename_all = "camelCase")]
     DirectoryMkdir { parent: String, name: String },
@@ -859,15 +817,11 @@ pub enum Reply {
     Claimed(DeviceCredential),
     RemoteAccess(RemoteAccess),
     Settings(Settings),
-    CallerAuthority(crate::CallerAuthority),
     Providers(Vec<ProviderInfo>),
     ProviderOperation(crate::ProviderOperationReceipt),
     SpeechCapabilities(SpeechCapabilities),
     SpeechRuntimeStatus(SpeechRuntimeStatus),
-    SpeechContext(SpeechContextPack),
     SpeechFeedbackReceipt(SpeechFeedbackReceipt),
-    Log(LogTail),
-    Diagnostics(SupportDiagnostics),
     Update(UpdateStatus),
     UpdateDownload(UpdateDownload),
     Session(SessionSummary),

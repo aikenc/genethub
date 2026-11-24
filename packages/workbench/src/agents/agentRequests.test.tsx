@@ -251,7 +251,7 @@ describe("Agent-level user requests in the store", () => {
     const { client } = fakeClient({
       "agent.list": () => ({ type: "agents", data: [codex] as unknown as AgentInfo[] }),
     });
-    client.readScope = vi.fn(async () => new Map([["lines", ["Traceback: boom"]]]));
+    client.readObject = vi.fn(async () => ["Traceback: boom"]) as Client["readObject"];
     const genet = {
       id: "genet",
       label: "GeneHub",
@@ -267,7 +267,7 @@ describe("Agent-level user requests in the store", () => {
       send,
     });
     expect(await useWorkbench.getState().repairAgent("codex")).toBe(true);
-    expect(client.readScope).toHaveBeenCalledWith("agent-logs", { agentId: "codex" });
+    expect(client.readObject).toHaveBeenCalledWith("agent-logs", { agentId: "codex" });
     expect(newSession).toHaveBeenCalledWith("w1", "genet", { addressScope: "workspace" });
     const prompt = agentRepairPrompt({ agentId: "codex", dir, logs: ["Traceback: boom"] });
     expect(send).toHaveBeenCalledWith(prompt);

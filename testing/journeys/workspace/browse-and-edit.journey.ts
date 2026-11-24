@@ -2,7 +2,7 @@ import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import type { FileNode } from "@genehub/proto";
+import type { DirectoryListing, FileNode } from "@genehub/proto";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
@@ -31,6 +31,9 @@ defineJourney(
       onError: message => { observationError = message; },
     });
     try {
+      const listing = await opened.client.readObject<DirectoryListing>("directory.list", { path: t.env.workspace });
+      t.assertions.assert(listing.directories.some(entry => entry.name === "src"), "directory picker did not list src");
+      await t.assertions.expectProtocolCode(() => opened.client.readObject("directory.list", { path: [] }), "badRequest");
       const tree = fileTreeFromSync(await opened.client.readScope("file-tree", { workspaceId: opened.workspaceId, path: null, depth: 3 }));
       await t.tools.waitUntil(() => directory?.children?.some(node => node.name === "main.rs") ?? false, 10000);
       const children = tree.children ?? [];

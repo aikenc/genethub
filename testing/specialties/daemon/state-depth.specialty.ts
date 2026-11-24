@@ -310,8 +310,7 @@ daemonCase(
   async (t) => {
     await withWorkspace(t, async (opened) => {
       for (let index = 0; index < 8; index += 1) {
-        const snapshot = await opened.client.call({ type: "diagnostics.snapshot" });
-        t.assertions.assert(snapshot?.type === "diagnostics", `diagnostics.snapshot returned ${snapshot?.type}`);
+        const snapshot = await opened.client.diagnostics();
         const encoded = JSON.stringify(snapshot);
         t.assertions.assert(encoded.length < 256_000, `diagnostics grew to ${encoded.length} bytes`);
         t.assertions.assert(!encoded.includes("sk-test"), "diagnostics exposed provider credentials");

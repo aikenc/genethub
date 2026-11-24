@@ -784,21 +784,14 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
             })
         }
         Command::AgentLogs { agent_id, lines } => rpc
-            .read_objects(
+            .read_object(
                 "agent-logs",
                 Some(json!({"agentId": agent_id, "lines": lines})),
             )
             .await
             .map_err(query::rpc_error)
-            .and_then(|mut objects| {
-                let lines = objects
-                    .remove("lines")
-                    .filter(Value::is_array)
-                    .ok_or_else(|| CliFailure::protocol("agent logs result missing"))?;
-                Ok(output::succeed(
-                    "agent.logs",
-                    json!({ "agentId": agent_id, "lines": lines }),
-                ))
+            .map(|lines| {
+                output::succeed("agent.logs", json!({"agentId": agent_id, "lines": lines}))
             }),
         Command::Run(run) => run_conversation(&rpc, *run, selection.machine.is_none()).await,
         Command::Ask {

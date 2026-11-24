@@ -85,10 +85,8 @@ defineSpecialty({
     const elapsedMs = Math.round(performance.now() - started);
     const after = fleet.link.stats();
 
-    const support = await node.control.call({ type: "diagnostics.snapshot" });
-    const ingress = support?.type === "diagnostics"
-      ? support.data.events.filter(event => event.operation === "peer.ingress")
-      : [];
+    const support = await node.control.diagnostics();
+    const ingress = support.events.filter(event => event.operation === "peer.ingress");
     const answered = readControlledAgentJournal(node.agent).filter(entry => entry.event === "answered").length;
 
     t.note(JSON.stringify({

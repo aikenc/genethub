@@ -175,14 +175,20 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         ViewMode::History if request.known_items.is_none() => {
             handle_read_view(stream, services, request).await
         }
-        ViewMode::AgentLogs if !request.watch && request.known_items.is_none() => {
-            let query = request.query.clone().unwrap_or_default();
-            let lines = match crate::router::agent_logs(&services.state, query) {
-                Ok(lines) => lines,
-                Err(error) => return super::endpoint::send_protocol_error(stream, error).await,
-            };
-            let objects = Objects::from([("lines".into(), json!(lines))]);
-            finish_snapshot(stream, services, &request, objects).await
+        ViewMode::NativeRead if !request.watch && request.known_items.is_none() => {
+            let mut request = request;
+            let caller = services.principal();
+            match crate::router::views::snapshot(
+                &services.state,
+                &caller,
+                &request.scope,
+                request.query.take(),
+            )
+            .await
+            {
+                Ok(objects) => finish_snapshot(stream, services, &request, objects).await,
+                Err(error) => super::endpoint::send_protocol_error(stream, error).await,
+            }
         }
         ViewMode::Directory if request.known.is_none() && request.query.is_none() => {
             handle_directory(stream, services, request).await
@@ -191,7 +197,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             if base_view
                 && !matches!(
                     source,
-                    ViewMode::Read | ViewMode::Directory | ViewMode::AgentLogs
+                    ViewMode::Read | ViewMode::Directory | ViewMode::NativeRead
                 )
                 && (source != ViewMode::Processes || request.watch) =>
         {
@@ -336,7 +342,7 @@ async fn finish_snapshot(
 
 fn snapshot_limit(request: &SyncRead) -> usize {
     if genehub_proto::registry::view_registration(&request.scope)
-        .is_some_and(|view| view.mode.bulk_read())
+        .is_some_and(genehub_proto::registry::ViewRegistration::bulk_read)
     {
         genehub_proto::MAX_SYNC_READ_BYTES
     } else {
