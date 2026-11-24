@@ -246,7 +246,9 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             let source = &processes.projection;
             let caller = Principal::of(&services.state, &services.access);
             let observation = processes.observation.open(
-                processes, caller.is_full(), &services.state.paths.root.join("service-previews"),
+                processes,
+                caller.is_full(),
+                &services.state.paths.root.join("service-previews"),
             );
             // While nobody is watching, the OS and external registrations
             // can change without any daemon event. Resample on first demand.
@@ -504,13 +506,27 @@ async fn handle_session_view(
     request: SyncRead,
 ) -> Result<()> {
     if request.known_items.is_some() {
-        return send_error(stream, 400, ErrorCode::BadRequest, "invalid session read scope").await;
+        return send_error(
+            stream,
+            400,
+            ErrorCode::BadRequest,
+            "invalid session read scope",
+        )
+        .await;
     }
     let query = match serde_json::from_value::<genehub_proto::Request>(json!({
         "type": request.scope, "payload": request.query,
     })) {
         Ok(query) => query,
-        Err(_) => return send_error(stream, 400, ErrorCode::BadRequest, "invalid session view query").await,
+        Err(_) => {
+            return send_error(
+                stream,
+                400,
+                ErrorCode::BadRequest,
+                "invalid session view query",
+            )
+            .await
+        }
     };
     let state = &services.state;
     let principal = Principal::of(state, &services.access);
@@ -525,10 +541,22 @@ async fn handle_session_view(
     let snapshot = Snapshot::new(genehub_proto::session_views::session_view_reply(reply)?)?;
     let body = serde_json::to_vec(&snapshot.batch(None, request.known.as_deref()))?;
     if body.len() > genehub_proto::MAX_SYNC_READ_BYTES {
-        return send_error(stream, 413, ErrorCode::BadRequest, "session view exceeds byte budget").await;
+        return send_error(
+            stream,
+            413,
+            ErrorCode::BadRequest,
+            "session view exceeds byte budget",
+        )
+        .await;
     }
     if !may_publish(services) {
-        return send_error(stream, 403, ErrorCode::Forbidden, "sync authorization revoked").await;
+        return send_error(
+            stream,
+            403,
+            ErrorCode::Forbidden,
+            "sync authorization revoked",
+        )
+        .await;
     }
     respond(stream).await?;
     write_message_body(stream, &body).await?;
@@ -659,17 +687,18 @@ async fn handle_workspace_view(
     if request.watch {
         let source = match state.workspace_views.observe(state, view.clone()).await {
             Ok(Some(source)) => source,
-            Ok(None) => return send_error(
-                stream,
-                429,
-                ErrorCode::BadRequest,
-                "workspace observation budget is full",
-            )
-            .await,
-            Err(error) => return send_error(
-                stream, 400, ErrorCode::BadRequest, error.to_string(),
-            )
-            .await,
+            Ok(None) => {
+                return send_error(
+                    stream,
+                    429,
+                    ErrorCode::BadRequest,
+                    "workspace observation budget is full",
+                )
+                .await
+            }
+            Err(error) => {
+                return send_error(stream, 400, ErrorCode::BadRequest, error.to_string()).await
+            }
         };
         return handle_projection(stream, services, &source.source, request, || async {
             match read().await {
@@ -776,7 +805,9 @@ async fn write_bounded_batch(
 }
 
 async fn write_message_body(stream: &mut ServerStream, body: &[u8]) -> Result<()> {
-    stream.write(&(u32::try_from(body.len())?.to_be_bytes())).await?;
+    stream
+        .write(&(u32::try_from(body.len())?.to_be_bytes()))
+        .await?;
     stream.write(body).await
 }
 

@@ -200,7 +200,7 @@ pub struct AgentHost {
 }
 
 impl AgentHost {
-    pub fn new(
+    pub(crate) fn new(
         id: String,
         layout: Layout,
         runtime: Arc<Runtime>,

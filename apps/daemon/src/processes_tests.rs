@@ -125,7 +125,8 @@ fn nothing_is_claimed_for_an_agent_that_is_no_longer_running() {
 fn a_command_with_spaces_survives_being_read_back() {
     // `args` is last precisely because it is the only field that can contain
     // whitespace; splitting it off early would truncate every real command.
-    let census = parse_census("  100     1   100    S    01:02 bash -lc 'npm run dev -- --port 3000'\n");
+    let census =
+        parse_census("  100     1   100    S    01:02 bash -lc 'npm run dev -- --port 3000'\n");
     assert_eq!(census.len(), 1);
     assert_eq!(
         census[0].command,

@@ -1555,7 +1555,10 @@ impl Store {
             Err(error) => return Err(error.into()),
         };
         let found: Value = serde_json::from_slice(&bytes)?;
-        anyhow::ensure!(&found == expected, "creationId already belongs to different parameters");
+        anyhow::ensure!(
+            &found == expected,
+            "creationId already belongs to different parameters"
+        );
         Ok(true)
     }
 
@@ -1569,7 +1572,10 @@ impl Store {
             return Ok(None);
         }
         let meta = self.load_meta(workspace_id, sid)?;
-        anyhow::ensure!(meta.openable(), "creation was written by a newer session format");
+        anyhow::ensure!(
+            meta.openable(),
+            "creation was written by a newer session format"
+        );
         Ok(Some(meta))
     }
 

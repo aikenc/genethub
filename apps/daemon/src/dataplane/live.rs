@@ -77,7 +77,11 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         }
         match update {
             Ok(event) if event.seq > checkpoint => {
-                stream.write_message(&LiveFrame::Event { event }).await?;
+                stream
+                    .write_message(&LiveFrame::Event {
+                        event: Box::new(event),
+                    })
+                    .await?;
             }
             Ok(_) => continue,
             Err(broadcast::error::RecvError::Lagged(missed)) => {

@@ -11,8 +11,8 @@ use crate::config::Paths;
 use crate::dataplane::client::ClientEndpoint;
 use futures_util::{SinkExt, StreamExt};
 use genehub_proto::{
-    HelloResult, HubTicket, PeerAuth, PeerHello, PeerWelcome, ProtocolError, Reply, Request,
-    LiveFrame, LiveOpen, SequencedEvent, ShellFrame, ShellRunRequest, SyncBatch, SyncOp, SyncRead,
+    HelloResult, HubTicket, LiveFrame, LiveOpen, PeerAuth, PeerHello, PeerWelcome, ProtocolError,
+    Reply, Request, SequencedEvent, ShellFrame, ShellRunRequest, SyncBatch, SyncOp, SyncRead,
     LIVE_METHOD,
 };
 use serde_json::Value;
@@ -314,7 +314,10 @@ impl Rpc {
             Err(RpcError::Transport(message)) => return Err(ConnectError::Unavailable(message)),
         };
         if !web_protocol_supported(hello.web_protocol) {
-            return Err(web_protocol_mismatch("the remote daemon", hello.web_protocol));
+            return Err(web_protocol_mismatch(
+                "the remote daemon",
+                hello.web_protocol,
+            ));
         }
         Ok(Self {
             endpoint: data,
@@ -337,12 +340,26 @@ impl Rpc {
 
     pub async fn call(&self, request: Request) -> Result<Reply, RpcError> {
         match request {
-            Request::Subscribe { session_id, since_seq, expand_last_round, recent_rounds } => {
-                self.follow_live(LiveOpen { session_id, since_seq, expand_last_round, recent_rounds }).await
+            Request::Subscribe {
+                session_id,
+                since_seq,
+                expand_last_round,
+                recent_rounds,
+            } => {
+                self.follow_live(LiveOpen {
+                    session_id,
+                    since_seq,
+                    expand_last_round,
+                    recent_rounds,
+                })
+                .await
             }
             Request::Unsubscribe { session_id } => {
                 let mut events = self.events.lock().await;
-                if events.as_ref().is_some_and(|open| open.session_id == session_id) {
+                if events
+                    .as_ref()
+                    .is_some_and(|open| open.session_id == session_id)
+                {
                     events.take();
                 }
                 Ok(Reply::Ack)
@@ -356,34 +373,59 @@ impl Rpc {
             .map_err(|error| RpcError::Transport(format!("encode live scope: {error}")))?;
         let session_id = open.session_id;
         let (mut stream, mut buffered, first) = tokio::time::timeout(CALL_TIMEOUT, async {
-            let mut stream = self.endpoint.open_stream(LIVE_METHOD, Value::Null, body, None).await
+            let mut stream = self
+                .endpoint
+                .open_stream(LIVE_METHOD, Value::Null, body, None)
+                .await
                 .map_err(|error| RpcError::Transport(format!("open live stream: {error:#}")))?;
-            let head = stream.response_head().await
+            let head = stream
+                .response_head()
+                .await
                 .map_err(|error| RpcError::Transport(format!("live stream head: {error:#}")))?;
             if let Some(error) = head.error {
                 return Err(RpcError::Remote(error));
             }
             if head.status != 200 || head.metadata["codec"] != "json-u32be" {
-                return Err(RpcError::Transport(format!("invalid live head ({})", head.status)));
+                return Err(RpcError::Transport(format!(
+                    "invalid live head ({})",
+                    head.status
+                )));
             }
             let mut buffered = Vec::new();
-            let first = live_frame(&mut stream, &mut buffered).await
+            let first = live_frame(&mut stream, &mut buffered)
+                .await
                 .map_err(|error| RpcError::Transport(format!("read live checkpoint: {error:#}")))?;
             Ok((stream, buffered, first))
-        }).await.map_err(|_| RpcError::Transport("timed out waiting for the live checkpoint".into()))??;
-        let Some(LiveFrame::Checkpoint { snapshot, replayed, reset }) = first else {
-            return Err(RpcError::Transport("live stream did not send a checkpoint".into()));
+        })
+        .await
+        .map_err(|_| RpcError::Transport("timed out waiting for the live checkpoint".into()))??;
+        let Some(LiveFrame::Checkpoint {
+            snapshot,
+            replayed,
+            reset,
+        }) = first
+        else {
+            return Err(RpcError::Transport(
+                "live stream did not send a checkpoint".into(),
+            ));
         };
         if snapshot.summary.id != session_id {
-            return Err(RpcError::Transport("live checkpoint names another session".into()));
+            return Err(RpcError::Transport(
+                "live checkpoint names another session".into(),
+            ));
         }
         let (sender, receiver) = mpsc::channel(256);
         let source = session_id.clone();
         let reader = tokio::spawn(async move {
             while let Ok(Some(frame)) = live_frame(&mut stream, &mut buffered).await {
                 let payload = match frame {
-                    LiveFrame::Event { event } if event.session_id == source => Payload::Event(event),
-                    LiveFrame::Gap { missed } => Payload::Desync { session_id: source.clone(), missed },
+                    LiveFrame::Event { event } if event.session_id == source => {
+                        Payload::Event(*event)
+                    }
+                    LiveFrame::Gap { missed } => Payload::Desync {
+                        session_id: source.clone(),
+                        missed,
+                    },
                     _ => break,
                 };
                 if sender.send(payload).await.is_err() {
@@ -391,8 +433,16 @@ impl Rpc {
                 }
             }
         });
-        *self.events.lock().await = Some(LiveSubscription { session_id, events: receiver, reader });
-        Ok(Reply::Subscribed { snapshot: *snapshot, replayed, reset })
+        *self.events.lock().await = Some(LiveSubscription {
+            session_id,
+            events: receiver,
+            reader,
+        });
+        Ok(Reply::Subscribed {
+            snapshot: *snapshot,
+            replayed,
+            reset,
+        })
     }
 
     /// The next session frame, or `None` once the stream is over.
@@ -775,8 +825,10 @@ async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, 
         Request::AccessList => Some(("access", None)),
         Request::FileAccessList => Some(("file-access", None)),
         Request::SpeechCapabilities => Some(("speech-capabilities", None)),
-        Request::AgentSpaceChildren { workspace_id } =>
-            Some(("space-children", Some(serde_json::json!({ "workspaceId": workspace_id })))),
+        Request::AgentSpaceChildren { workspace_id } => Some((
+            "space-children",
+            Some(serde_json::json!({ "workspaceId": workspace_id })),
+        )),
         Request::DeviceList => Some(("devices", None)),
         Request::SessionPage {
             requests,
@@ -826,10 +878,7 @@ async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, 
                 known_items: None,
             }),
         ),
-        None => (
-            genehub_proto::CALL_METHOD,
-            serde_json::to_vec(&call),
-        ),
+        None => (genehub_proto::CALL_METHOD, serde_json::to_vec(&call)),
     };
     let body = body.map_err(|error| RpcError::Transport(format!("encode request: {error}")))?;
     let response = tokio::time::timeout(
@@ -885,8 +934,13 @@ fn decode_sync_view(scope: &str, body: &[u8]) -> anyhow::Result<Reply> {
         };
         objects.insert(key, value);
     }
-    fn take<T: serde::de::DeserializeOwned>(objects: &mut HashMap<String, Value>, key: &str) -> anyhow::Result<T> {
-        let value = objects.remove(key).ok_or_else(|| anyhow::anyhow!("missing sync object {key}"))?;
+    fn take<T: serde::de::DeserializeOwned>(
+        objects: &mut HashMap<String, Value>,
+        key: &str,
+    ) -> anyhow::Result<T> {
+        let value = objects
+            .remove(key)
+            .ok_or_else(|| anyhow::anyhow!("missing sync object {key}"))?;
         Ok(serde_json::from_value(value)?)
     }
 
@@ -895,14 +949,18 @@ fn decode_sync_view(scope: &str, body: &[u8]) -> anyhow::Result<Reply> {
         key_for: impl Fn(&str) -> String,
     ) -> anyhow::Result<Vec<T>> {
         let ids: Vec<String> = take(objects, "order")?;
-        ids.into_iter().map(|id| take(objects, &key_for(&id))).collect()
+        ids.into_iter()
+            .map(|id| take(objects, &key_for(&id)))
+            .collect()
     }
 
     if genehub_proto::session_views::is_session_view(scope) {
         return Ok(genehub_proto::session_views::decode_session_view(objects)?);
     }
     match scope {
-        "agents" => Ok(Reply::Agents(ordered(&mut objects, |id| format!("agent/{id}"))?)),
+        "agents" => Ok(Reply::Agents(ordered(&mut objects, |id| {
+            format!("agent/{id}")
+        })?)),
         "processes" => Ok(Reply::Processes(ordered(&mut objects, str::to_owned)?)),
         "devices" => Ok(Reply::Devices {
             devices: ordered(&mut objects, str::to_owned)?,

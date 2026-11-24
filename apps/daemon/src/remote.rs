@@ -200,11 +200,7 @@ impl Remote {
     }
 }
 
-fn dial(
-    state: &Arc<AppState>,
-    config: &Rendezvous,
-    machine: &MachineState,
-) -> Vec<FabricUplink> {
+fn dial(state: &Arc<AppState>, config: &Rendezvous, machine: &MachineState) -> Vec<FabricUplink> {
     (0..config.channel_count.clamp(1, 4))
         .map(|lane| dial_lane(state, config, machine, lane))
         .collect()

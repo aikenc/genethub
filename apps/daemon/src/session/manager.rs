@@ -199,17 +199,14 @@ impl SessionProjections {
             | SessionEvent::TurnCompleted { .. }
             | SessionEvent::TurnFailed { .. }
             | SessionEvent::TurnCanceled { .. } => LatestRound,
-            SessionEvent::Item { item, .. }
-                if matches!(
-                    item,
+            SessionEvent::Item {
+                item:
                     TimelineItem::UserMessage { .. }
-                        | TimelineItem::AssistantMessage { .. }
-                        | TimelineItem::Reasoning { .. }
-                        | TimelineItem::ToolCall { .. }
-                ) =>
-            {
-                LatestRound
-            }
+                    | TimelineItem::AssistantMessage { .. }
+                    | TimelineItem::Reasoning { .. }
+                    | TimelineItem::ToolCall { .. },
+                ..
+            } => LatestRound,
             _ => return,
         };
         self.invalidate(view);
@@ -702,7 +699,9 @@ impl SessionManager {
         operation: &str,
         parameters: &serde_json::Value,
     ) -> Result<Option<SessionSummary>> {
-        let meta = self.store.committed_creation(workspace_id, operation, parameters)?;
+        let meta = self
+            .store
+            .committed_creation(workspace_id, operation, parameters)?;
         match meta {
             Some(meta) => Ok(Some(self.project_meta(&meta).await)),
             None => Ok(None),
@@ -4197,7 +4196,8 @@ impl SessionManager {
         };
         drop(meta);
         if changed {
-            live.projections.invalidate(ObservedSessionView::Annotations);
+            live.projections
+                .invalidate(ObservedSessionView::Annotations);
         }
         Ok(draft)
     }
@@ -4232,7 +4232,8 @@ impl SessionManager {
         };
         drop(meta);
         if changed {
-            live.projections.invalidate(ObservedSessionView::Annotations);
+            live.projections
+                .invalidate(ObservedSessionView::Annotations);
         }
         Ok(draft)
     }

@@ -195,7 +195,10 @@ mod tests {
             let call = Call::encode(request.clone()).unwrap();
             assert_eq!(call.op_id.as_deref(), Some("once"));
             assert!(call.args.as_ref().unwrap().get("creationId").is_none());
-            assert_eq!(serde_json::to_value(call.decode().unwrap()).unwrap(), serde_json::to_value(request).unwrap());
+            assert_eq!(
+                serde_json::to_value(call.decode().unwrap()).unwrap(),
+                serde_json::to_value(request).unwrap()
+            );
         }
     }
 

@@ -30,7 +30,7 @@ pub enum LiveFrame {
         reset: bool,
     },
     Event {
-        event: SequencedEvent,
+        event: Box<SequencedEvent>,
     },
     Gap {
         #[ts(type = "number")]

@@ -21,8 +21,8 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use genehub_proto::{
-    AgentUserRequest, Capabilities, Catalog, ImportContinuation, PermissionOutcome, ProbeState,
-    SessionEvent, TimelineItem, TurnError, TurnErrorCode,
+    Capabilities, Catalog, ImportContinuation, PermissionOutcome, ProbeState, SessionEvent,
+    TimelineItem, TurnError, TurnErrorCode,
 };
 use serde_json::{json, Value};
 use tokio::sync::broadcast;

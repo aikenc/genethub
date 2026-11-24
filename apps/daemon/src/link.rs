@@ -11,7 +11,7 @@ use anyhow::Result;
 use genehub_proto::{HubMachine, HubStatus, HubTicket};
 use tokio::sync::Mutex;
 
-use crate::config::{Enrollment};
+use crate::config::Enrollment;
 use crate::hub;
 use crate::state::AppState;
 use crate::transport::fabric::FabricUplink;
@@ -166,7 +166,9 @@ impl Link {
             Stage::Paired { enrollment, .. } => enrollment.clone(),
             _ => return Ok(Vec::new()),
         };
-        hub::Client::new(&enrollment.hub_url).machines(&enrollment).await
+        hub::Client::new(&enrollment.hub_url)
+            .machines(&enrollment)
+            .await
     }
 
     /// A one-time address for reaching one of them.
@@ -539,10 +541,7 @@ fn pairing_status(hub_url: &str, code: &hub::PairingCode) -> HubStatus {
     }
 }
 
-fn dial(
-    state: &Arc<AppState>,
-    enrollment: &Enrollment,
-) -> FabricUplink {
+fn dial(state: &Arc<AppState>, enrollment: &Enrollment) -> FabricUplink {
     FabricUplink::start(state.clone(), enrollment.clone())
 }
 

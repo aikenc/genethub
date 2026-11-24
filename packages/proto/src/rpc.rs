@@ -192,7 +192,11 @@ pub enum Request {
     /// Refused unless the Space mounts an enabled `executor`, and never
     /// reaches past a child that is itself an Executor: that subtree is the
     /// child's own scheduling boundary.
-    #[serde(rename = "agentSpace.children", rename_all = "camelCase", skip_deserializing)]
+    #[serde(
+        rename = "agentSpace.children",
+        rename_all = "camelCase",
+        skip_deserializing
+    )]
     #[ts(rename = "agentSpace.children", rename_all = "camelCase")]
     AgentSpaceChildren { workspace_id: String },
     #[serde(rename = "session.list", rename_all = "camelCase", skip_deserializing)]
@@ -215,7 +219,11 @@ pub enum Request {
     /// Sessions in these projects that changed after `since`, an opaque cursor
     /// from an earlier reply. Without one, or when the daemon cannot continue
     /// it, the reply pages through the whole scope.
-    #[serde(rename = "session.changes", rename_all = "camelCase", skip_deserializing)]
+    #[serde(
+        rename = "session.changes",
+        rename_all = "camelCase",
+        skip_deserializing
+    )]
     #[ts(rename = "session.changes", rename_all = "camelCase")]
     SessionChanges {
         workspace_ids: Vec<String>,
@@ -953,7 +961,11 @@ pub enum Request {
     #[serde(rename = "process.list", skip_deserializing)]
     #[ts(rename = "process.list")]
     ProcessList,
-    #[serde(rename = "process.workspaceList", rename_all = "camelCase", skip_deserializing)]
+    #[serde(
+        rename = "process.workspaceList",
+        rename_all = "camelCase",
+        skip_deserializing
+    )]
     #[ts(rename = "process.workspaceList", rename_all = "camelCase")]
     ProcessWorkspaceList { workspace_id: String },
     /// Authenticated application shutdown; never signals a caller-supplied PID.

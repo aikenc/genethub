@@ -3,17 +3,17 @@
 mod authenticated_channel;
 pub mod client;
 pub mod endpoint;
-pub(crate) mod sync;
-pub(crate) mod workspace_views;
 pub mod exec;
 pub mod file_read;
-mod live;
-mod pty;
 pub mod frame;
 pub mod handshake;
+mod live;
 pub mod preview;
+mod pty;
 pub mod rtc;
 pub mod service_preview;
+pub(crate) mod sync;
+pub(crate) mod workspace_views;
 
 mod logical_connection;
 pub(crate) mod logical_registry;

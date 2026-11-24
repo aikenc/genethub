@@ -264,7 +264,8 @@ async fn push_agent_changes(state: Shared) {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         while !matches!(
             events.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty | tokio::sync::broadcast::error::TryRecvError::Closed)
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty
+                | tokio::sync::broadcast::error::TryRecvError::Closed)
         ) {}
         state.agent_sync.invalidate();
     }

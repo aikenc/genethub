@@ -5,8 +5,7 @@ use std::time::Instant;
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
     ErrorCode, ExchangeRequestHead, ExchangeResponseHead, ProtocolError, ProtocolIdentity, Reply,
-    Request, TransportKind, CALL_METHOD, PROTOCOL_IDENTITY_METHOD,
-    WEB_PROTOCOL_VERSION,
+    Request, TransportKind, CALL_METHOD, PROTOCOL_IDENTITY_METHOD, WEB_PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -1422,5 +1421,4 @@ mod tests {
             None
         );
     }
-
 }

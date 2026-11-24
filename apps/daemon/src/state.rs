@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use genehub_proto::{
-    AgentSelectionPreferences, ProviderInfo, Settings, SpeechCapabilities,
-    SpeechRuntimeStatus,
+    AgentSelectionPreferences, ProviderInfo, Settings, SpeechCapabilities, SpeechRuntimeStatus,
 };
 use tokio::sync::{Mutex, RwLock};
 
@@ -665,7 +664,6 @@ impl AppState {
         crate::config::save_private(&path, serde_json::to_string_pretty(&body)?.as_bytes())?;
         Ok(path)
     }
-
 }
 
 fn validate_agent_preferences(preferences: &AgentSelectionPreferences) -> Result<()> {
