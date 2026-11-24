@@ -10,7 +10,7 @@ export const PreviewShareOpenContext = createContext<(() => void) | null>(null);
 type Slot = "information" | "navigation" | "controls" | "capture" | "selection" | "share" | "feedback" | "logs";
 
 export const previewIconButton =
-  "inline-flex size-8 shrink-0 items-center justify-center rounded text-muted hover:bg-raised hover:text-fg disabled:opacity-35";
+  "gh-preview-compact inline-flex size-8 shrink-0 items-center justify-center rounded text-muted hover:bg-raised hover:text-fg disabled:opacity-35";
 export const previewTextButton =
   "inline-flex h-8 shrink-0 items-center justify-center whitespace-nowrap rounded px-2 text-xs text-fg hover:bg-raised disabled:opacity-40";
 
@@ -31,7 +31,7 @@ export function PreviewNavigation({ back, forward }: { back?: () => void; forwar
 
 export function PreviewShareAction() {
   const share = useContext(PreviewShareOpenContext);
-  return share ? <PreviewToolbarPortal slot="share"><button type="button" className={`${previewTextButton} bg-accent text-white hover:opacity-90`} onClick={share}>分享</button></PreviewToolbarPortal> : null;
+  return share ? <PreviewToolbarPortal slot="share"><button type="button" className={`${previewTextButton} gh-preview-compact bg-accent text-white hover:opacity-90`} onClick={share}>分享</button></PreviewToolbarPortal> : null;
 }
 
 export function PreviewShell({
@@ -65,7 +65,7 @@ export function PreviewShell({
         aria-controls={id + "-info"} onClick={() => toggle("info")}><Info size={16} /></button>
       <div data-preview-slot="controls" className="flex min-w-0 flex-1 items-center gap-1" />
       <div data-preview-slot="selection" className="peer empty:hidden" />
-      <button type="button" className={`${previewTextButton} peer-[:not(:empty)]:hidden`} aria-expanded={surface === "feedback"} aria-controls={id + "-feedback"}
+      <button type="button" className={`${previewTextButton} gh-preview-compact peer-[:not(:empty)]:hidden`} aria-expanded={surface === "feedback"} aria-controls={id + "-feedback"}
         onClick={() => toggle("feedback")}>{readOnly ? "日志" : "反馈"}</button>
       <div data-preview-slot="capture" className="flex shrink-0 items-center" />
       <div data-preview-slot="share" className="flex shrink-0 items-center" />

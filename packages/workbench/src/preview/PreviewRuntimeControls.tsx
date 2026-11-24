@@ -477,7 +477,7 @@ export function PreviewRuntimeControls({
           event.currentTarget.querySelector("summary")?.focus();
         }
       }}>
-      <summary aria-label="采集" title="截图、录制和采集记录" className="flex h-8 px-2 cursor-pointer list-none items-center justify-center rounded-md border border-line bg-surface text-fg hover:bg-raised [&::-webkit-details-marker]:hidden">采集</summary>
+      <summary aria-label="采集" title="截图、录制和采集记录" className="flex h-8 px-1 cursor-pointer list-none items-center justify-center rounded-md border border-line bg-surface text-fg hover:bg-raised [&::-webkit-details-marker]:hidden">采集</summary>
       <div className="absolute right-0 top-full z-50 mt-1 flex max-h-[calc(100dvh-4rem)] w-48 max-w-[calc(100vw-1rem)] flex-col overflow-y-auto gap-1 rounded-lg border border-line bg-surface p-2 text-fg shadow-lg">
       {idleNotice ? null : <span className="break-words px-2 py-1 text-muted" role="status">{notice}</span>}
       {captureActive && !recording ? (

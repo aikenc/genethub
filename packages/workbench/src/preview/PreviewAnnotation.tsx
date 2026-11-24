@@ -437,7 +437,7 @@ export function PreviewAnnotationBar() {
   const openFileFeedback = useContext(PreviewFileFeedbackOpenContext);
   if (!review?.bar) return null;
   if (review.active) {
-    return <PreviewToolbarPortal slot="selection"><button type="button" className={previewTextButton}
+    return <PreviewToolbarPortal slot="selection"><button type="button" className={`${previewTextButton} gh-preview-compact`}
       aria-label="完成批注" onClick={review.bar.toggle}>完成</button></PreviewToolbarPortal>;
   }
   return <PreviewToolbarPortal slot="feedback">

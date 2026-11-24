@@ -114,6 +114,9 @@ defineSpecialty({
     const annotationAfter = (await page.getByLabel("完成批注", { exact: true }).boundingBox())!;
     const overflowAfter = (await page.getByLabel("采集", { exact: true }).boundingBox())!;
     t.assertions.assert(annotationAfter.x < overflowAfter.x, "starting annotation reordered the toolbar");
+    await page.setViewportSize({ width: 320, height: 775 });
+    await checkRow();
+    await page.setViewportSize({ width: 430, height: 775 });
     await frame.locator("#action").click();
     await page.getByRole("textbox", { name: "批注", exact: true }).waitFor();
     t.assertions.assert(await frame.locator("#action").innerText() === "Action", "annotation tap activated HTML application");
