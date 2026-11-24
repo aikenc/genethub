@@ -51,7 +51,7 @@ macro_rules! handlers {
 genehub_proto::native_sync_views!(handlers);
 
 macro_rules! action_handlers {
-    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal);)+) => {
+    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal);)+) => {
         pub(crate) async fn execute_action(
             state: &Shared, caller: &Principal, action: genehub_proto::registry::NativeAction,
         ) -> super::ReplyResult {
@@ -60,7 +60,7 @@ macro_rules! action_handlers {
             }
             let name = action.name();
             let result = match action {
-                $(genehub_proto::registry::NativeAction::$variant(args) => super::$handler(state, args).await,)+
+                $(genehub_proto::registry::NativeAction::$variant(args) => super::$handler(state, caller, args).await,)+
             };
             super::record_operation(state, name, &result);
             result

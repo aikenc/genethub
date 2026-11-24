@@ -349,6 +349,7 @@ async fn session_components(
 
 pub(crate) async fn configure_agent_space(
     state: &Shared,
+    _: &crate::authz::Principal,
     genehub_proto::AgentSpaceConfigureArgs {
         query,
         plan_digest,

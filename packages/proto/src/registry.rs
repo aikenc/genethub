@@ -135,13 +135,13 @@ pub fn view_scope(name: &str) -> Option<&'static str> {
 macro_rules! native_sync_actions {
     ($register:ident) => {
         $register! {
-            "agentSpace.configure" => (AgentSpaceConfigure, AgentSpaceConfigureArgs, configure_agent_space, "actionId");
+            "agentSpace.configure" => (AgentSpaceConfigure, AgentSpaceConfigureArgs, configure_agent_space, "actionId", true);
         }
     };
 }
 
 macro_rules! register_actions {
-    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal);)+) => {
+    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal);)+) => {
         #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
         #[serde(tag = "type", content = "payload")]
         #[ts(export, export_to = "index.ts")]
@@ -155,7 +155,7 @@ macro_rules! register_actions {
             }
         }
 
-        const NATIVE_ACTIONS: &[(&str, &str)] = &[$(($name, $receipt),)+];
+        const NATIVE_ACTIONS: &[(&str, &str, bool)] = &[$(($name, $receipt, $guard),)+];
     }
 }
 use crate::AgentSpaceConfigureArgs;
@@ -164,7 +164,13 @@ native_sync_actions!(register_actions);
 pub(crate) fn native_action_receipt(name: &str) -> Option<&'static str> {
     NATIVE_ACTIONS
         .iter()
-        .find_map(|(action, receipt)| (*action == name).then_some(*receipt))
+        .find_map(|&(action, receipt, _)| (action == name).then_some(receipt))
+}
+
+pub(crate) fn native_action_guard(name: &str) -> bool {
+    NATIVE_ACTIONS
+        .iter()
+        .any(|&(action, _, guard)| action == name && guard)
 }
 
 pub(crate) const CALL_SUBJECTS: &[(&str, &str)] = &[
@@ -224,9 +230,9 @@ mod tests {
             "scopes": scopes, "reads": reads, "queryReads": query_reads, "history": history, "bulkReads": bulk_reads, "nativeKeys": native_keys,
             "call": {
                 "subjects": CALL_SUBJECTS,
-                "guards": CALL_GUARDS.iter().copied().chain(NATIVE_ACTIONS.iter().map(|(name, _)| *name)).collect::<Vec<_>>(),
-                "receipts": CALL_RECEIPTS.iter().chain(NATIVE_ACTIONS).copied().collect::<BTreeMap<_, _>>(),
-                "nativeActions": NATIVE_ACTIONS.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+                "guards": CALL_GUARDS.iter().copied().chain(NATIVE_ACTIONS.iter().filter_map(|&(name, _, guard)| guard.then_some(name))).collect::<Vec<_>>(),
+                "receipts": CALL_RECEIPTS.iter().copied().chain(NATIVE_ACTIONS.iter().map(|&(name, receipt, _)| (name, receipt))).collect::<BTreeMap<_, _>>(),
+                "nativeActions": NATIVE_ACTIONS.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(),
             },
         });
         let dir = std::env::var_os("TS_RS_EXPORT_DIR")

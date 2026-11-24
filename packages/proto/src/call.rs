@@ -3,7 +3,7 @@ use serde_json::{json, Map, Value};
 use ts_rs::TS;
 
 use crate::{
-    registry::{native_action_receipt, NativeAction},
+    registry::{native_action_guard, native_action_receipt, NativeAction},
     Request,
 };
 
@@ -131,9 +131,8 @@ fn subject(args: Option<&Value>) -> String {
 }
 
 fn guard_field(operation: &str) -> Option<&'static str> {
-    (crate::registry::CALL_GUARDS.contains(&operation)
-        || native_action_receipt(operation).is_some())
-    .then_some("expectedRevision")
+    (crate::registry::CALL_GUARDS.contains(&operation) || native_action_guard(operation))
+        .then_some("expectedRevision")
 }
 
 fn id_field(operation: &str) -> Option<&'static str> {
