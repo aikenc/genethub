@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use genehub_proto::{
     PermissionOptionKind, PermissionOutcome, PermissionRequest, PermissionRequestKind, Reply,
-    Request, SequencedEvent, SessionEvent, SessionSnapshot, SessionSummary, TurnError,
+    Request, SequencedEvent, SessionEvent, SessionMetaPatch, SessionSnapshot, SessionSummary,
+    TurnError,
 };
 use serde_json::{json, Value};
 
@@ -123,24 +124,14 @@ pub enum Command {
         /// Which question `--text` answers, when the request has more than one.
         question: Option<String>,
     },
-    Interrupt {
+    SessionAction {
+        name: &'static str,
         session_id: String,
     },
-    Close {
+    SessionMeta {
+        name: &'static str,
         session_id: String,
-    },
-    Archive {
-        session_id: String,
-        archived: bool,
-    },
-    Label {
-        session_id: String,
-        add: Vec<String>,
-        remove: Vec<String>,
-    },
-    Describe {
-        session_id: String,
-        text: String,
+        patch: SessionMetaPatch,
     },
     /// `genet session model`: pin a model or effort on a concrete session, or
     /// move a session to other tiers.
@@ -407,8 +398,14 @@ fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliF
                 question: options.question,
             })
         }
-        "interrupt" => Ok(Command::Interrupt { session_id }),
-        "close" => Ok(Command::Close { session_id }),
+        "interrupt" | "close" => Ok(Command::SessionAction {
+            name: if verb == "close" {
+                "session.close"
+            } else {
+                "session.interrupt"
+            },
+            session_id,
+        }),
         "archive" => {
             let usage = "usage: genet session archive <id> [--unarchive]";
             let archived = match &args[2..] {
@@ -416,9 +413,13 @@ fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliF
                 [flag] if flag == "--unarchive" => false,
                 _ => return Err(CliFailure::invalid_args(usage)),
             };
-            Ok(Command::Archive {
+            Ok(Command::SessionMeta {
+                name: "session.archive",
                 session_id,
-                archived,
+                patch: SessionMetaPatch {
+                    archived: Some(archived),
+                    ..Default::default()
+                },
             })
         }
         "describe" => {
@@ -428,9 +429,13 @@ fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliF
             };
             crate::session::store::normalize_session_description(text)
                 .map_err(CliFailure::invalid_args)?;
-            Ok(Command::Describe {
+            Ok(Command::SessionMeta {
+                name: "session.describe",
                 session_id,
-                text: text.clone(),
+                patch: SessionMetaPatch {
+                    text: Some(text.clone()),
+                    ..Default::default()
+                },
             })
         }
         "model" => {
@@ -482,10 +487,14 @@ fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliF
             if add.is_empty() && remove.is_empty() {
                 return Err(CliFailure::invalid_args(usage));
             }
-            Ok(Command::Label {
+            Ok(Command::SessionMeta {
+                name: "session.label",
                 session_id,
-                add,
-                remove,
+                patch: SessionMetaPatch {
+                    add: Some(add),
+                    remove: Some(remove),
+                    ..Default::default()
+                },
             })
         }
         _ => Err(CliFailure::invalid_args(format!(
@@ -845,31 +854,15 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
                 output::succeed("session.respond", data);
                 EXIT_OK
             }),
-        Command::Interrupt { session_id } => {
-            acknowledge(
-                &rpc,
-                Request::SessionInterrupt {
-                    session_id: session_id.clone(),
-                },
-                "session.interrupt",
-                &session_id,
-            )
-            .await
-        }
-        Command::Label {
-            session_id,
-            add,
-            remove,
-        } => label(&rpc, &session_id, add, remove).await.map(|session| {
-            output::succeed("session.label", json!({"session": session}));
-            EXIT_OK
-        }),
-        Command::Describe { session_id, text } => {
-            describe(&rpc, &session_id, &text).await.map(|session| {
-                output::succeed("session.describe", json!({"session": session}));
-                EXIT_OK
+        Command::SessionAction { name, session_id } => {
+            let call = genehub_proto::Call::new(name.into(), Some(json!({"sessionId": session_id})), None, None);
+            rpc.call_envelope(&call).await.map_err(query::rpc_error).map(|_| {
+                output::succeed(name, json!({"sessionId": session_id}))
             })
         }
+        Command::SessionMeta { name, session_id, patch } => update_meta(&rpc, &session_id, patch).await.map(|session| {
+            output::succeed(name, json!({"session": session}))
+        }),
         Command::Model {
             session_id,
             model_id,
@@ -882,24 +875,6 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
                 output::succeed("session.model", data);
                 EXIT_OK
             }),
-        Command::Close { session_id } => {
-            acknowledge(
-                &rpc,
-                Request::SessionClose {
-                    session_id: session_id.clone(),
-                },
-                "session.close",
-                &session_id,
-            )
-            .await
-        }
-        Command::Archive {
-            session_id,
-            archived,
-        } => archive(&rpc, &session_id, archived).await.map(|session| {
-            output::succeed("session.archive", json!({"session": session}));
-            EXIT_OK
-        }),
     };
     match result {
         Ok(code) => code,
@@ -907,76 +882,21 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
     }
 }
 
-async fn archive(
+async fn update_meta(
     rpc: &Rpc,
     session_id: &str,
-    archived: bool,
+    patch: SessionMetaPatch,
 ) -> Result<SessionSummary, CliFailure> {
-    match rpc
-        .call(Request::SessionUpdateMeta {
-            session_id: session_id.to_string(),
-            patch: genehub_proto::SessionMetaPatch {
-                archived: Some(archived),
-                ..Default::default()
-            },
-        })
-        .await
-        .map_err(query::rpc_error)?
-    {
-        Reply::Session(summary) => Ok(summary),
-        other => Err(query::unexpected_reply("session", &other)),
+    let mut args = json!(patch);
+    args["sessionId"] = json!(session_id);
+    let call = genehub_proto::Call::new("session.updateMeta".into(), Some(args), None, None);
+    let mut reply = rpc.call_envelope(&call).await.map_err(query::rpc_error)?;
+    let tag = reply["type"].as_str().unwrap_or("unknown reply");
+    if tag != "session" {
+        return Err(query::unexpected_type("session", tag));
     }
-}
-
-async fn acknowledge(
-    rpc: &Rpc,
-    request: Request,
-    kind: &str,
-    session_id: &str,
-) -> Result<i32, CliFailure> {
-    rpc.call(request).await.map_err(query::rpc_error)?;
-    output::succeed(kind, json!({"sessionId": session_id}));
-    Ok(EXIT_OK)
-}
-
-async fn label(
-    rpc: &Rpc,
-    session_id: &str,
-    add: Vec<String>,
-    remove: Vec<String>,
-) -> Result<SessionSummary, CliFailure> {
-    match rpc
-        .call(Request::SessionUpdateMeta {
-            session_id: session_id.to_string(),
-            patch: genehub_proto::SessionMetaPatch {
-                add: Some(add),
-                remove: Some(remove),
-                ..Default::default()
-            },
-        })
-        .await
-        .map_err(query::rpc_error)?
-    {
-        Reply::Session(summary) => Ok(summary),
-        other => Err(query::unexpected_reply("session", &other)),
-    }
-}
-
-async fn describe(rpc: &Rpc, session_id: &str, text: &str) -> Result<SessionSummary, CliFailure> {
-    match rpc
-        .call(Request::SessionUpdateMeta {
-            session_id: session_id.to_string(),
-            patch: genehub_proto::SessionMetaPatch {
-                text: Some(text.to_string()),
-                ..Default::default()
-            },
-        })
-        .await
-        .map_err(query::rpc_error)?
-    {
-        Reply::Session(summary) => Ok(summary),
-        other => Err(query::unexpected_reply("session", &other)),
-    }
+    serde_json::from_value(reply["data"].take())
+        .map_err(|error| CliFailure::protocol(error.to_string()))
 }
 
 /// One line per route, in the shape the router uses, so an Agent can choose
@@ -1249,10 +1169,27 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
         None => create(rpc, &run, here).await?,
     };
     if !run.labels.is_empty() {
-        session = label(rpc, &session.id, run.labels.clone(), Vec::new()).await?;
+        session = update_meta(
+            rpc,
+            &session.id,
+            SessionMetaPatch {
+                add: Some(run.labels.clone()),
+                remove: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await?;
     }
     if let Some(text) = run.description.as_deref() {
-        session = describe(rpc, &session.id, text).await?;
+        session = update_meta(
+            rpc,
+            &session.id,
+            SessionMetaPatch {
+                text: Some(text.into()),
+                ..Default::default()
+            },
+        )
+        .await?;
     }
 
     // Subscribing before sending is what makes the stream gap-free: a turn that
@@ -1782,7 +1719,8 @@ mod tests {
     fn session_verbs_keep_their_session_id_and_reject_the_rest() {
         assert_eq!(
             parse_session(&words(&["interrupt", "s_1"]), &selection(None)).unwrap(),
-            Command::Interrupt {
+            Command::SessionAction {
+                name: "session.interrupt",
                 session_id: "s_1".into()
             }
         );
@@ -1864,10 +1802,14 @@ mod tests {
                 &selection(None)
             )
             .unwrap(),
-            Command::Label {
+            Command::SessionMeta {
+                name: "session.label",
                 session_id: "s_1".into(),
-                add: vec!["4090".into(), "评审".into()],
-                remove: vec!["old".into()],
+                patch: SessionMetaPatch {
+                    add: Some(vec!["4090".into(), "评审".into()]),
+                    remove: Some(vec!["old".into()]),
+                    ..Default::default()
+                },
             }
         );
         for bad in [

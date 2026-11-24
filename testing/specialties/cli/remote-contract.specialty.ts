@@ -277,3 +277,40 @@ check("history-aliases", "History aliases keep paging, projection and paired CLI
   if (!Array.isArray(trunk.blobRefs)) throw new Error("trunk projection dropped opaque blob references");
   await compare(["session", "context", id, "--through-round", round, "--budget-tokens", "1000"], "context");
 }, true);
+
+check("session-action-aliases", "Session action aliases keep output, metadata and pause semantics", async ({ opened, machine, cli, settled }) => {
+  const local = (argv: string[]) => runGenetAsync(opened.daemon.genet, argv, opened.daemon.env);
+  const remote = (argv: string[]) => cli([...argv, "--machine", machine]);
+  const checked = async (argv: string[], kind: string, paired = false) => {
+    const result = await (paired ? remote(argv) : local(argv));
+    const reply = parseJson(result.stdout) as unknown as Reply;
+    if (result.code !== 0 || reply.type !== kind) throw new Error(`${kind} failed: ${result.stderr}`);
+    return reply.data;
+  };
+  opened.mock.script({ text: "Persisted metadata session" });
+  const created = await local(["agent", "run", "--agent", "genet", "--model", "deepseek/deepseek-v4-flash",
+    "--workspace", opened.workspaceId, "--label", "old", "Write a short answer"]);
+  const id = records(created.stdout).find(row => typeof row.data?.sessionId === "string")?.data.sessionId;
+  if (created.code !== 0 || !id) throw new Error(`fixture did not create a session: ${created.stderr}`);
+  await settled(id);
+
+  const updates = await Promise.all([
+    checked(["session", "label", id, "--add", "local", "--remove", "old"], "session.label"),
+    checked(["session", "label", id, "--add", "paired"], "session.label", true),
+  ]);
+  if (updates.some(row => row.session.id !== id)) throw new Error("label operation returned the wrong source session");
+  const described = await checked(["session", "describe", id, "  metadata from peer  "], "session.describe", true);
+  const { labels, description } = described.session;
+  if (!labels.includes("local") || !labels.includes("paired") || labels.includes("old") || description !== "metadata from peer") {
+    throw new Error("concurrent labels or normalized description were lost");
+  }
+
+  const archived = await checked(["session", "archive", id], "session.archive", true);
+  const restored = await checked(["session", "archive", id, "--unarchive"], "session.archive");
+  const paused = await checked(["session", "interrupt", id], "session.interrupt", true);
+  const closed = await checked(["session", "close", id], "session.close");
+  if (archived.session.archived !== true || restored.session.archived !== false ||
+      paused.sessionId !== id || closed.sessionId !== id) {
+    throw new Error("archive, interrupt or close alias changed the result contract");
+  }
+}, true);

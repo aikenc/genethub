@@ -2429,7 +2429,7 @@ pub fn unexpected_reply(expected: &str, actual: &Reply) -> CliFailure {
     )
 }
 
-fn unexpected_type(expected: &str, name: &str) -> CliFailure {
+pub(super) fn unexpected_type(expected: &str, name: &str) -> CliFailure {
     CliFailure::protocol(format!(
         "the local daemon returned {}, expected {expected}",
         describe_reply(name)
