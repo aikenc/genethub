@@ -263,11 +263,14 @@ impl CommandMetadata {
 enum FieldKind {
     Any,
     Text,
+    Description,
+    WorkspaceHandle,
     MaybeText,
     Number,
     MaybeNumber,
     Count,
     Flag,
+    InvertedFlag,
     Object,
     List,
     Texts,
@@ -279,11 +282,11 @@ impl FieldKind {
     fn schema(self) -> Value {
         match self {
             Self::Any => json!({}),
-            Self::Text => json!({"type": "string"}),
+            Self::Text | Self::Description | Self::WorkspaceHandle => json!({"type": "string"}),
             Self::MaybeText => json!({"type": ["string", "null"]}),
             Self::Number | Self::Count => json!({"type": "integer"}),
             Self::MaybeNumber => json!({"type": ["integer", "null"]}),
-            Self::Flag => json!({"type": "boolean"}),
+            Self::Flag | Self::InvertedFlag => json!({"type": "boolean"}),
             Self::Object => json!({"type": "object"}),
             Self::List => json!({"type": "array"}),
             Self::Texts => json!({"type": "array", "items": {"type": "string"}}),
@@ -295,42 +298,34 @@ impl FieldKind {
     }
 }
 
+type AliasFields = &'static [(&'static str, FieldKind, Option<&'static str>)];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CallAlias {
     pub command: &'static str,
     pub name: &'static str,
-    positional: &'static [&'static str],
+    fields: AliasFields,
+    required: &'static [&'static str],
     result: AliasResult,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AliasResult {
-    Workspace,
+    Data(&'static str, &'static str),
+    Echo,
     WorkspaceStatus(&'static str, bool),
+    Agent,
 }
 
 impl CallAlias {
     pub(super) fn parse(&self, words: &[String]) -> Result<Value, CliFailure> {
-        let (words, terminate) = match words.split_last() {
-            Some((flag, words)) if self.name == "workspace.remove" && flag == "--terminate" => {
-                (words, true)
-            }
-            _ => (words, false),
-        };
-        if words.len() != self.positional.len()
-            || (matches!(self.result, AliasResult::WorkspaceStatus(..))
-                && !words.first().is_some_and(|id| id.starts_with("w_")))
-        {
+        let mut args = alias_args(self.command, words, self.fields, self.required)?;
+        if self.command == "session.label" && args.len() == self.required.len() {
             return Err(CliFailure::invalid_args(command_input(self.command).0));
         }
-        let mut args = Map::from_iter(
-            self.positional
-                .iter()
-                .zip(words)
-                .map(|(&key, value)| (key.into(), json!(value))),
-        );
-        if terminate {
-            args.insert("terminate".into(), json!(true));
+        if self.command == "session.archive" {
+            args.entry("archived".to_string())
+                .or_insert(Value::Bool(true));
         }
         Ok(args.into())
     }
@@ -338,18 +333,40 @@ impl CallAlias {
     pub(super) async fn call(&self, rpc: &Rpc, args: Value) -> Result<Value, CliFailure> {
         let call = Call::new(self.name.into(), Some(args), None, None);
         let mut reply = rpc.call_envelope(&call).await.map_err(query::rpc_error)?;
+        let tag = reply["type"].as_str().unwrap_or("unknown reply");
+        let args = call.args.unwrap_or_default();
         match self.result {
-            AliasResult::Workspace if reply["type"] == "workspace" => {
-                Ok(json!({"workspace": reply["data"].take()}))
+            AliasResult::Data(expected, field) if tag == expected => {
+                Ok(json!({field: reply["data"].take()}))
             }
-            AliasResult::Workspace => Err(query::unexpected_type(
-                "workspace registration",
-                reply["type"].as_str().unwrap_or("unknown reply"),
-            )),
+            AliasResult::Data(expected, _) => Err(query::unexpected_type(expected, tag)),
+            AliasResult::Echo => Ok(args),
             AliasResult::WorkspaceStatus(field, value) => {
-                let args = call.args.unwrap_or(Value::Null);
                 Ok(json!({"workspaceId": args["workspaceId"], field: value}))
             }
+            AliasResult::Agent if tag == "agents" => {
+                let mut output = args;
+                let agent = reply["data"].as_array_mut().and_then(|agents| {
+                    agents
+                        .iter_mut()
+                        .find(|agent| agent["id"] == output["agentId"])
+                });
+                output["agent"] = agent
+                    .map(|agent| {
+                        let mut agent = agent.take();
+                        if let Some(fields) = agent.as_object_mut() {
+                            fields.remove("icon");
+                        }
+                        agent
+                    })
+                    .unwrap_or(Value::Null);
+                if output.get("actionId").is_some() {
+                    output["note"] =
+                        json!("如果这个动作需要人确认或输入，请在 GeneHub 工作台里完成");
+                }
+                Ok(output)
+            }
+            AliasResult::Agent => Err(query::unexpected_type("agents", tag)),
         }
     }
 }
@@ -360,49 +377,98 @@ pub(super) struct ReadAlias {
     pub scope: &'static str,
     pub tag: &'static str,
     pub field: &'static str,
-    flags: &'static [(&'static str, FieldKind, Option<&'static str>)],
+    fields: AliasFields,
     required: &'static [&'static str],
 }
 
 impl ReadAlias {
     pub(super) fn parse(&self, words: &[String]) -> Result<Value, CliFailure> {
-        let mut words = words.iter();
-        let id = alias_value(words.next(), "session id")?;
-        let mut query = Map::from_iter([("sessionId".into(), json!(id))]);
-        while let Some(flag) = words.next() {
-            let &(field, kind, _) = self
-                .flags
-                .iter()
-                .find(|(_, _, name)| *name == Some(flag.as_str()))
-                .ok_or_else(|| CliFailure::invalid_args(format!("unknown argument: {flag}")))?;
-            if query.contains_key(field) {
-                return Err(CliFailure::invalid_args(format!(
-                    "{flag} may be supplied only once"
-                )));
-            }
-            let value = match kind {
-                FieldKind::Flag => Value::Bool(true),
-                FieldKind::Count => json!(alias_integer::<u64>(words.next(), flag)?),
-                FieldKind::Number | FieldKind::MaybeNumber => {
-                    json!(alias_integer::<u32>(words.next(), flag)?)
-                }
-                _ => json!(alias_value(words.next(), flag)?),
-            };
-            query.insert(field.into(), value);
-        }
-        if self.required.iter().any(|key| !query.contains_key(*key)) {
-            return Err(CliFailure::invalid_args(command_input(self.command).0));
-        }
-        if query.contains_key("itemId") && query.contains_key("cursor") {
+        let mut args = alias_args(self.command, words, self.fields, self.required)?;
+        if args.contains_key("itemId") && args.contains_key("cursor") {
             return Err(CliFailure::invalid_args(
                 "--item and --cursor are mutually exclusive",
             ));
         }
         if self.scope == "session.get" {
-            query.insert("summaryOnly".into(), Value::Bool(true));
+            args.insert("summaryOnly".into(), Value::Bool(true));
         }
-        Ok(query.into())
+        Ok(args.into())
     }
+}
+
+fn alias_args(
+    command: &str,
+    words: &[String],
+    fields: AliasFields,
+    required: &[&str],
+) -> Result<Map<String, Value>, CliFailure> {
+    let usage = || CliFailure::invalid_args(command_input(command).0);
+    let mut words = words.iter();
+    let mut args = Map::new();
+    for (field, kind, _) in fields
+        .iter()
+        .filter(|(field, _, flag)| flag.is_none() && required.contains(field))
+    {
+        let value = match kind {
+            FieldKind::Description => {
+                let value = words.next().ok_or_else(usage)?;
+                crate::session::store::normalize_session_description(value)
+                    .map_err(CliFailure::invalid_args)?;
+                value
+            }
+            FieldKind::WorkspaceHandle => words
+                .next()
+                .filter(|id| id.starts_with("w_"))
+                .ok_or_else(usage)?,
+            _ => alias_value(words.next(), field)?,
+        };
+        args.insert((*field).into(), json!(value));
+    }
+    while let Some(flag) = words.next() {
+        let &(field, kind, _) = fields
+            .iter()
+            .find(|(_, _, name)| *name == Some(flag.as_str()))
+            .ok_or_else(|| CliFailure::invalid_args(format!("unknown argument: {flag}")))?;
+        if kind == FieldKind::Texts {
+            let word = alias_value(words.next(), flag)?;
+            let list = args
+                .entry(field.to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            list.as_array_mut()
+                .expect("repeatable arguments have array values")
+                .push(json!(word));
+            continue;
+        }
+        if args.contains_key(field) {
+            return Err(CliFailure::invalid_args(format!(
+                "{flag} may be supplied only once"
+            )));
+        }
+        let value = match kind {
+            FieldKind::Flag | FieldKind::LegacyLean => Value::Bool(true),
+            FieldKind::InvertedFlag => Value::Bool(false),
+            FieldKind::Count => json!(alias_integer::<u64>(words.next(), flag)?),
+            FieldKind::Number | FieldKind::MaybeNumber => {
+                json!(alias_integer::<u32>(words.next(), flag)?)
+            }
+            FieldKind::Choices(choices) => {
+                let option = alias_value(words.next(), flag)?.trim();
+                if !choices.contains(&option) {
+                    return Err(CliFailure::invalid_args(format!(
+                        "{flag} takes {}",
+                        choices.join(" or ")
+                    )));
+                }
+                json!(option)
+            }
+            _ => json!(alias_value(words.next(), flag)?),
+        };
+        args.insert(field.into(), value);
+    }
+    if required.iter().any(|key| !args.contains_key(*key)) {
+        return Err(usage());
+    }
+    Ok(args)
 }
 
 fn alias_value<'a>(value: Option<&'a String>, name: &str) -> Result<&'a str, CliFailure> {
@@ -455,7 +521,8 @@ macro_rules! commands {
 
         pub(super) fn call_alias(name: &str) -> Option<CallAlias> {
             match name {
-                $($($command)|+ => call_alias!($($command)|+; [$($required),*]; $($action => $output)?),)*
+                $($($command)|+ => call_alias!($($command)|+; [$($required),*];
+                    [$($field: $kind $(($choices))? $(= $argument)?),*]; $($action => $output)?),)*
                 _ => None,
             }
         }
@@ -469,30 +536,56 @@ macro_rules! commands {
             }
         }
 
-        pub(super) fn command_input(name: &str) -> (&'static str, Value) {
+        fn inputs(name: &str) -> (&'static str, AliasFields, &'static [&'static str]) {
             match name {
-                $($($command)|+ => {
-                    let fields = &[ $( (stringify!($field), FieldKind::$kind $(($choices))?), )* ];
-                    let properties: Map<String, Value> = fields.iter()
-                        .map(|(field, kind): &(&str, FieldKind)| (String::from(*field), kind.schema()))
-                        .collect();
-                    ($synopsis, query::object_input(Value::Object(properties), &[$(stringify!($required)),*]))
-                },)*
+                $($($command)|+ => ($synopsis,
+                    alias_fields!($($field: $kind $(($choices))? $(= $argument)?),*),
+                    &[$(stringify!($required)),*]),)*
                 _ => unreachable!("schema names are validated before lookup"),
             }
         }
+
     };
 }
 
+pub(super) fn command_input(name: &str) -> (&'static str, Value) {
+    let (synopsis, fields, required) = inputs(name);
+    let properties = fields
+        .iter()
+        .map(|(field, kind, _)| ((*field).into(), kind.schema()))
+        .collect();
+    (
+        synopsis,
+        query::object_input(Value::Object(properties), required),
+    )
+}
+
+pub(super) fn command_arguments<T: serde::de::DeserializeOwned>(
+    name: &str,
+    words: &[String],
+) -> Result<T, CliFailure> {
+    let (_, fields, required) = inputs(name);
+    serde_json::from_value(alias_args(name, words, fields, required)?.into()).map_err(invalid_json)
+}
+
 macro_rules! call_alias {
-    ($($command:literal)|+; [$($required:ident),*]; ) => { None };
-    ($command:literal; [$($required:ident),*]; $action:literal => $output:expr) => {
+    ($($command:literal)|+; $required:tt; $fields:tt; ) => { None };
+    ($command:literal; [$($required:ident),*];
+        [$($field:ident: $kind:ident $(($choices:expr))? $(= $flag:literal)?),*];
+        $action:literal => $output:expr) => {
         Some(CallAlias {
             command: $command,
             name: $action,
-            positional: &[$(stringify!($required)),*],
+            fields: alias_fields!($($field: $kind $(($choices))? $(= $flag)?),*),
+            required: &[$(stringify!($required)),*],
             result: $output,
         })
+    };
+}
+
+macro_rules! alias_fields {
+    ($($field:ident: $kind:ident $(($choices:expr))? $(= $flag:literal)?),*) => {
+        &[$((stringify!($field), FieldKind::$kind $(($choices))?, alias_flag!($($flag)?)),)*]
     };
 }
 
@@ -515,7 +608,7 @@ macro_rules! read_alias {
             scope: $scope,
             tag: $tag,
             field: $result,
-            flags: &[$((stringify!($field), FieldKind::$kind $(($choices))?, alias_flag!($($flag)?)),)*],
+            fields: alias_fields!($($field: $kind $(($choices))? $(= $flag)?),*),
             required: &[$(stringify!($required)),*],
         })
     };
@@ -547,16 +640,16 @@ commands! {
     "file-access.configure" (Routable, Read) => "genet file-access configure --expected-revision <revision> [--directory <path>]...", { expectedRevision: Text, directories: Texts }, [ expectedRevision ];
     "access.status" (Routable, Read) => "genet access status", {}, [];
     "access.request" (Routable, Read) => "genet access request [--all | <id>...]", { ids: Texts }, [];
-    "workspace.open" (Routable, Read) => "genet workspace open <path>", { root: Text }, [ root ] calls "workspace.open" => { AliasResult::Workspace };
-    "workspace.add-root" (Routable, Read) => "genet workspace add-root <id> <path>", { workspaceId: Text, root: Text }, [ workspaceId, root ] calls "workspace.addRoot" => { AliasResult::Workspace };
+    "workspace.open" (Routable, Read) => "genet workspace open <path>", { root: Text }, [ root ] calls "workspace.open" => { AliasResult::Data("workspace", "workspace") };
+    "workspace.add-root" (Routable, Read) => "genet workspace add-root <id> <path>", { workspaceId: Text, root: Text }, [ workspaceId, root ] calls "workspace.addRoot" => { AliasResult::Data("workspace", "workspace") };
     "workspace.list" (Routable, Read) => "genet workspace list", {}, [];
     "workspace.show" (Routable, Read) => "genet workspace show <id>", { workspaceId: Text }, [ workspaceId ];
-    "workspace.remove" (LocalOnly, Write) => "genet workspace remove <id> [--terminate]", { workspaceId: Text, terminate: Flag }, [ workspaceId ] calls "workspace.remove" => { AliasResult::WorkspaceStatus("removed", true) };
-    "workspace.terminate" (LocalOnly, Write) => "genet workspace terminate <id>", { workspaceId: Text }, [ workspaceId ] calls "workspace.terminate" => { AliasResult::WorkspaceStatus("terminated", true) };
-    "workspace.resume" (LocalOnly, Write) => "genet workspace resume <id>", { workspaceId: Text }, [ workspaceId ] calls "workspace.resume" => { AliasResult::WorkspaceStatus("terminated", false) };
+    "workspace.remove" (LocalOnly, Write) => "genet workspace remove <id> [--terminate]", { workspaceId: WorkspaceHandle, terminate: Flag = "--terminate" }, [ workspaceId ] calls "workspace.remove" => { AliasResult::WorkspaceStatus("removed", true) };
+    "workspace.terminate" (LocalOnly, Write) => "genet workspace terminate <id>", { workspaceId: WorkspaceHandle }, [ workspaceId ] calls "workspace.terminate" => { AliasResult::WorkspaceStatus("terminated", true) };
+    "workspace.resume" (LocalOnly, Write) => "genet workspace resume <id>", { workspaceId: WorkspaceHandle }, [ workspaceId ] calls "workspace.resume" => { AliasResult::WorkspaceStatus("terminated", false) };
     "space.open" (LocalOnly, Write) => "genet space open <root>", { root: Text }, [ root ];
     "preview.feedback" (Routable, Read) => "genet preview feedback show <id> [--workspace <workspace-id>]", { id: Text, workspaceId: Text }, [ id ];
-    "session.list" (Routable, Read) => "genet session list [--limit <1..100>] [--cursor <nextCursor>] [--active] [--workspace <id>] [--include-archived] [--lean] | --since <start|cursor> --workspace <id>... [--include-archived] [--lean]", { workspaceId: MaybeText, limit: MaybeNumber, cursor: MaybeText, since: MaybeText, labels: Texts, sourceKind: Choices(&["human", "system"]), includeArchived: Flag, lean: LegacyLean, active: Flag }, [];
+    "session.list" (Routable, Read) => "genet session list [--limit <1..100>] [--cursor <nextCursor>] [--active] [--workspace <id>] [--include-archived] [--lean] | --since <start|cursor> --workspace <id>... [--include-archived] [--lean]", { workspaceIds: Texts = "--workspace", limit: MaybeNumber = "--limit", cursor: MaybeText = "--cursor", since: MaybeText = "--since", labels: Texts = "--label", sourceKind: Choices(&["human", "system"]) = "--source-kind", includeArchived: Flag = "--include-archived", lean: LegacyLean = "--lean", active: Flag = "--active" }, [];
     "session.get" (Routable, Read) => "genet session get <id> [--summary]", { sessionId: Text, summaryOnly: Flag = "--summary" }, [ sessionId ] reads "session.get" => ("session", "summary");
     "session.components" (LocalOnly, Read) => "genet session components <id>", { sessionId: Text }, [ sessionId ] reads "session.components" => ("sessionComponents", "components");
     "session.inspect" (Routable, Read) => "genet session inspect <id> [--through-round <round-id>]", { sessionId: Text, throughRoundId: MaybeText = "--through-round" }, [ sessionId ] reads "session.inspect" => ("sessionInspection", "inspection");
@@ -572,19 +665,19 @@ commands! {
              [--label <label>]... [--description <text>] [--system] [--creation-id <id>] [--prepare-only] [--message-id <id>] [--wait|--no-wait] [--since-seq <n>] \
              [--auto-approve] [--timeout <s>] [--open-workspace]", { agentId: Text, tags: Texts, media: List, prompt: Text, system: Flag, messageId: Text, creationId: Text, prepareOnly: Flag, sessionId: MaybeText, workspaceId: MaybeText, modelId: MaybeText, modeId: MaybeText, effortId: MaybeText, title: MaybeText, labels: Texts, description: MaybeText, wait: Flag, sinceSeq: MaybeNumber, autoApprove: Flag, timeout: MaybeNumber, openWorkspace: Flag }, [ prompt ];
     "agent.show" (Routable, Read) => "genet agent show <id>", { agentId: Text }, [ agentId ];
-    "agent.action" (Routable, Write) => "genet agent action <id> <action>", { agentId: Text, actionId: Text }, [ agentId, actionId ];
-    "agent.reload" (Routable, Write) => "genet agent reload <id>", { agentId: Text }, [ agentId ];
-    "agent.reset" (Routable, Write) => "genet agent reset <id>", { agentId: Text }, [ agentId ];
+    "agent.action" (Routable, Write) => "genet agent action <id> <action>", { agentId: Text, actionId: Text }, [ agentId, actionId ] calls "agent.action" => { AliasResult::Agent };
+    "agent.reload" (Routable, Write) => "genet agent reload <id>", { agentId: Text }, [ agentId ] calls "agent.reload" => { AliasResult::Agent };
+    "agent.reset" (Routable, Write) => "genet agent reset <id>", { agentId: Text }, [ agentId ] calls "agent.reset" => { AliasResult::Agent };
     "agent.test" (Routable, Read) => "genet agent test <id> [--live]", { agentId: Text, live: Flag }, [ agentId ];
     "agent.logs" (Routable, Read) => "genet agent logs <id> [--lines <1-500>]", { agentId: Text, lines: MaybeNumber }, [ agentId ];
     "session.send" (Routable, WriteStream) => "genet session send <id> \"<text>\" [--system] [--message-id <id> [--task-run <run>]] [--wait|--no-wait] [--timeout <s>]", { sessionId: Text, prompt: Text, system: Flag, messageId: Text, taskRunId: Text, wait: Flag, timeout: MaybeNumber }, [ sessionId, prompt ];
     "session.ask" (Routable, Write) => "genet session ask <id> --question <text> [--choice <label>]... [--request-id <id>] [--title <text>] [--no-text]", { sessionId: Text, question: Text, choices: Texts, requestId: Text, title: Text, freeform: Flag }, [ sessionId, question ];
     "session.respond" (Routable, Write) => "genet session respond <id> --request <rid> (--choose <optionId> | --text \"...\" [--question <qid>])", { sessionId: Text, requestId: Text, optionId: Text, text: Text, questionId: Text }, [ sessionId, requestId ];
-    "session.interrupt" (Routable, Write) => "genet session interrupt <id>", { sessionId: Text }, [ sessionId ];
-    "session.close" (Routable, Write) => "genet session close <id>", { sessionId: Text }, [ sessionId ];
-    "session.archive" (Routable, Write) => "genet session archive <id> [--unarchive]", { sessionId: Text, archived: Flag }, [ sessionId ];
-    "session.label" (Routable, Write) => "genet session label <id> [--add <label>]... [--remove <label>]...", { sessionId: Text, add: Texts, remove: Texts }, [ sessionId ];
-    "session.describe" (Routable, Write) => "genet session describe <id> \"<text>\"", { sessionId: Text, text: Text }, [ sessionId, text ];
+    "session.interrupt" (Routable, Write) => "genet session interrupt <id>", { sessionId: Text }, [ sessionId ] calls "session.interrupt" => { AliasResult::Echo };
+    "session.close" (Routable, Write) => "genet session close <id>", { sessionId: Text }, [ sessionId ] calls "session.close" => { AliasResult::Echo };
+    "session.archive" (Routable, Write) => "genet session archive <id> [--unarchive]", { sessionId: Text, archived: InvertedFlag = "--unarchive" }, [ sessionId ] calls "session.updateMeta" => { AliasResult::Data("session", "session") };
+    "session.label" (Routable, Write) => "genet session label <id> [--add <label>]... [--remove <label>]...", { sessionId: Text, add: Texts = "--add", remove: Texts = "--remove" }, [ sessionId ] calls "session.updateMeta" => { AliasResult::Data("session", "session") };
+    "session.describe" (Routable, Write) => "genet session describe <id> \"<text>\"", { sessionId: Text, text: Description }, [ sessionId, text ] calls "session.updateMeta" => { AliasResult::Data("session", "session") };
     "session.model" (Routable, Write) => "genet session model <id> (--model <id> [--effort <level>] | --effort <level> | --tag <tier>... [--media image|video])", { sessionId: Text, modelId: MaybeText, effortId: MaybeText, tags: Texts, media: List }, [ sessionId ];
     "machine.list" (LocalOnly, Read) => "genet machine list [--paired | --reachable]", { reachable: Flag, paired: Flag }, [];
     "machine.show" (LocalOnly, Read) => "genet machine show <machineId> [--paired]", { machineId: Text, paired: Flag }, [ machineId ];

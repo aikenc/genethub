@@ -843,13 +843,13 @@ return create<WorkbenchState>((set, get) => ({
         }
       }
     }));
-    attachedListeners.push(client.observeView("hub-status", "hubStatus", hub => {
+    attachedListeners.push(client.observeObject<HubStatus>("hub-status", hub => {
       if (get().client === client) set({ hub });
     }));
-    attachedListeners.push(client.observeView("settings", "settings", settings => {
+    attachedListeners.push(client.observeObject<Settings>("settings", settings => {
       if (get().client === client) set({ settings });
     }));
-    attachedListeners.push(client.observeView("update", "updateDownload", download => {
+    attachedListeners.push(client.observeObject<UpdateDownload>("update", download => {
       if (get().client === client) set({ download });
     }));
     attachedListeners.push(client.observeView("agents", "agents", (agents) => {
@@ -2788,10 +2788,6 @@ async function refreshCatalog(
     (reply) => ({ reply } as const),
     (error: unknown) => ({ error } as const),
   );
-  const settings = client.call({ type: "settings.get" }).then(
-    (reply) => ({ reply } as const),
-    (error: unknown) => ({ error } as const),
-  );
   const row = await readCatalogSource(client);
   if (sourceState(client).client !== client) return;
   adoptCatalog(client, row, get, set);
@@ -2810,13 +2806,9 @@ async function refreshCatalog(
   }
   const listedAgentsResult = await agents;
   if ("error" in listedAgentsResult) throw listedAgentsResult.error;
-  const settingsResult = await settings;
-  if ("error" in settingsResult) throw settingsResult.error;
   const listedAgents = listedAgentsResult.reply;
   if (sourceState(client).client !== client) return;
   if (listedAgents?.type === "agents") set({ agents: listedAgents.data });
-  const loadedSettings = settingsResult.reply?.type === "settings" ? settingsResult.reply.data : null;
-  if (loadedSettings) set(state => ({ settings: state.settings ?? loadedSettings }));
   // A project with no saved conversation needs an Agent before it can land on
   // its draft. A named session already opened above without waiting for this.
   if (mayLand()) await land(get);

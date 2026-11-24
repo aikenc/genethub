@@ -8,6 +8,7 @@ import type {
   ForkTarget,
   HistoryCoverage,
   SessionSummary,
+  Settings,
 } from "@genehub/proto";
 
 import { ChangesPanel } from "../changes/ChangesPanel";
@@ -722,19 +723,18 @@ export function App({
           const [agents, workspaces, settings] = await Promise.all([
             client.call({ type: "agent.list" }),
             client.call({ type: "workspace.list" }),
-            client.call({ type: "settings.get" }),
+            client.readObject<Settings>("settings"),
           ]);
           if (
             agents?.type !== "agents" ||
-            workspaces?.type !== "workspaces" ||
-            settings?.type !== "settings"
+            workspaces?.type !== "workspaces"
           ) {
             throw new Error("目标机器没有返回标签配置、执行引擎和项目列表。");
           }
           return {
             agents: agents.data,
             workspaces: workspaces.data,
-            agentPreferences: settings.data.agentPreferences,
+            agentPreferences: settings.agentPreferences,
           };
         });
       },

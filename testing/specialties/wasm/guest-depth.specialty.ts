@@ -1,3 +1,4 @@
+import type { HubStatus } from "@genehub/proto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -683,8 +684,8 @@ defineSpecialty(
   ),
   async (t) => {
     await withOpened(t, async (opened) => {
-      const hub = await opened.client.call({ type: "hub.status" });
-      t.assertions.assert(hub?.type === "hubStatus" && hub.data.state === "unpaired", `hub ${JSON.stringify(hub)}`);
+      const hub = await opened.client.readObject<HubStatus>("hub-status");
+      t.assertions.assert(hub.state === "unpaired", `hub ${JSON.stringify(hub)}`);
       const devices = await opened.client.call({ type: "device.list" });
       t.assertions.assert(devices?.type === "devices", `device.list ${devices?.type}`);
       if (devices?.type !== "devices") throw new Error("device.list failed");

@@ -1,3 +1,4 @@
+import type { HubStatus } from "@genehub/proto";
 import path from "node:path";
 import { defineSpecialty, parseJson, runGenetAsync, startHub, type CaseContext } from "../../framework/public.ts";
 
@@ -37,8 +38,8 @@ for (const hubEnabled of [false, true]) {
         if (pairing?.type !== "hubStatus" || pairing.data.state !== "pairing") throw new Error("Hub pairing did not start");
         await hub.approvePairing(owner, pairing.data.userCode);
         await t.tools.waitUntil(async () => {
-          const state = await opened.client.call({ type: "hub.status" });
-          return state?.type === "hubStatus" && state.data.state === "paired";
+          const state = await opened.client.readObject<HubStatus>("hub-status");
+          return state.state === "paired";
         }, 30000);
       }
       const listed = (await json(opened, ["machine", "list"])).data;

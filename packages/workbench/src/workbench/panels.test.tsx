@@ -19,7 +19,7 @@ import { browserHost } from "../host";
 type ScopeFixture =
   | { type: "file.tree"; payload: { workspaceId: string; path?: string | null; depth?: number } }
   | { type: "git.status"; payload: { workspaceId: string } };
-type PanelFixture = Request | ScopeFixture | { type: "log.tail"; payload: { name: string | null } };
+type PanelFixture = Request | {type: "settings" | "hub-status"} | ScopeFixture | { type: "log.tail"; payload: { name: string | null } };
 type PanelReply = Reply | { type: "log"; data: import("@genehub/proto").LogTail } | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus };
 type ScopeObjects = ReadonlyMap<string, unknown>;
 
@@ -42,7 +42,6 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
   const answer = (request: PanelFixture): PanelReply | undefined => {
     const handler = answers[request.type];
     if (handler) return handler((request as { payload?: never }).payload as never);
-    if (request.type === "access.list") return { type: "access", data: { platform: "linux", items: [], checkedAt: "2026-11-20T00:00:00Z" } };
     return undefined;
   };
   const observe = (request: PanelFixture, listener: (reply: PanelReply | undefined) => void) => {
@@ -70,11 +69,12 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       calls.push(request);
       return scopeRows(answer(request));
     },
-    readObject: async (scope: "log.tail", payload: { name: string | null }) => {
-      const request = { type: scope, payload } as const;
+    readObject: async (scope: "log.tail" | "access" | "settings" | "hub-status", payload: { name: string | null }) => {
+      if (scope === "access") return { platform: "linux", items: [], checkedAt: "2026-11-20T00:00:00Z" };
+      const request = scope === "log.tail" ? {type: scope, payload} as const : {type: scope} as const;
       calls.push(request);
       const reply = answer(request);
-      if (reply?.type !== "log") throw new Error("log fixture missing");
+      if (reply?.type !== "log" && reply?.type !== "settings" && reply?.type !== "hubStatus") throw new Error("state fixture missing");
       return reply.data;
     },
     observeScope: (scope: string, project: (rows: ScopeObjects) => unknown, listener: (data: unknown) => void, options?: { query: ScopeFixture["payload"] }) => {
@@ -82,9 +82,10 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
         if (reply) listener(project(scopeRows(reply)));
       });
     },
-    observeView: (scope: string, _type: string, listener: (data: unknown) => void) => {
+    observeView: () => () => {},
+    observeObject: (scope: string, listener: (data: unknown) => void) => {
       if (scope === "settings") {
-        const reply = answer({ type: "settings.get" });
+        const reply = answer({ type: "settings" });
         if (reply?.type === "settings") listener(reply.data);
       }
       return () => {};
@@ -121,7 +122,7 @@ function install(client: Client) {
     settings: null,
     agents: [],
   });
-  client.observeView("settings", "settings", settings => useWorkbench.setState({ settings }))();
+  client.observeObject<import("@genehub/proto").Settings>("settings", settings => useWorkbench.setState({ settings }))();
 }
 
 beforeEach(() => {
@@ -491,7 +492,7 @@ function renderKeys() {
 describe("the settings panel", () => {
   it("sends a key without ever showing one back", async () => {
     const { client, calls } = stubDaemon({
-      "settings.get": () => ({
+      "settings": () => ({
         type: "settings",
         data: { lanEnabled: false, presets: PRESETS, providers: [provider({ id: "deepseek", hasApiKey: true })] },
       }),
@@ -513,7 +514,7 @@ describe("the settings panel", () => {
         };
       },
       "agent.refresh": () => ({ type: "agents", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     install(client);
 
@@ -540,7 +541,7 @@ describe("the settings panel", () => {
    */
   it("shows the models the provider reported, right where the key was typed", async () => {
     const { client } = stubDaemon({
-      "settings.get": () => ({
+      "settings": () => ({
         type: "settings",
         data: {
           lanEnabled: false,
@@ -555,7 +556,7 @@ describe("the settings panel", () => {
           ],
         },
       }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     install(client);
 
@@ -576,7 +577,7 @@ describe("the settings panel", () => {
    */
   it("repeats the provider's complaint instead of leaving the list mysteriously empty", async () => {
     const { client } = stubDaemon({
-      "settings.get": () => ({
+      "settings": () => ({
         type: "settings",
         data: {
           lanEnabled: false,
@@ -591,7 +592,7 @@ describe("the settings panel", () => {
           ],
         },
       }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     install(client);
 
@@ -602,7 +603,7 @@ describe("the settings panel", () => {
   /** Somewhere else to send requests, with an address that is not optional. */
   it("takes a provider of the user's own, address and all", async () => {
     const { client, calls } = stubDaemon({
-      "settings.get": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
+      "settings": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
       "settings.setProvider": () => ({
         type: "settings",
         data: {
@@ -612,7 +613,7 @@ describe("the settings panel", () => {
         },
       }),
       "agent.refresh": () => ({ type: "agents", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     install(client);
 
@@ -640,8 +641,8 @@ describe("the settings panel", () => {
 
   it("shows the fingerprint of the machine that answered", async () => {
     const { client } = stubDaemon({
-      "settings.get": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "settings": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     (client as { identity?: unknown }).identity = {
       machineId: "m_1",
@@ -663,8 +664,8 @@ describe("the settings panel", () => {
    */
   it("warns when the connection's fingerprint is not the one this machine has", async () => {
     const { client } = stubDaemon({
-      "settings.get": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "settings": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     (client as { identity?: unknown }).identity = {
       machineId: "m_1",
@@ -686,8 +687,8 @@ describe("the settings panel", () => {
 
   it("shows the RTC failure phase instead of a single 直连失败 sentence", async () => {
     const { client } = stubDaemon({
-      "settings.get": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "settings": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     Object.assign(client, {
       rtcState: "failed",
@@ -708,7 +709,7 @@ describe("the settings panel", () => {
 
   it("re-probes the agents after a key lands, so the list stops lying", async () => {
     const { client, calls } = stubDaemon({
-      "settings.get": () => ({
+      "settings": () => ({
         type: "settings",
         data: { lanEnabled: false, presets: PRESETS, providers: [] },
       }),
@@ -717,7 +718,7 @@ describe("the settings panel", () => {
         data: { lanEnabled: false, presets: PRESETS, providers: [provider({ id: "openai", hasApiKey: true })] },
       }),
       "agent.refresh": () => ({ type: "agents", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     install(client);
 
@@ -752,7 +753,7 @@ describe("speech settings", () => {
       correctionWorkspaces,
     });
     const { client, calls } = stubDaemon({
-      "settings.get": () => ({
+      "settings": () => ({
         type: "settings",
         data: { lanEnabled: false, presets: PRESETS, providers: [], speech: speech() },
       }),
@@ -764,7 +765,7 @@ describe("speech settings", () => {
         };
       },
       "speech.runtime.probe": () => ({ type: "speechRuntimeStatus", data: { state: "ready" } }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     (client.identity as { features?: string[] }).features = ["speech.transcribe.v2"];
     install(client);
@@ -820,8 +821,8 @@ describe("the version section", () => {
 
   function connected(answers: Parameters<typeof stubDaemon>[0]) {
     const stub = stubDaemon({
-      "settings.get": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "settings": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       ...answers,
     });
     (stub.client as { identity?: unknown }).identity = {
@@ -957,8 +958,8 @@ describe("the version section", () => {
    */
   it("calls an unreleased build what it is, and does not tell it to upgrade", async () => {
     const stub = stubDaemon({
-      "settings.get": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "settings": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "update.check": () => ({
         type: "update",
         data: { current: "0.0.0", latest: "0.1.18", newer: false },
@@ -987,8 +988,8 @@ describe("the version section", () => {
   it("does not treat a local source build as a named Dev slot", async () => {
     vi.stubEnv("VITE_GENEHUB_DEV_NAME", "dev-ui");
     const stub = stubDaemon({
-      "settings.get": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "settings": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     (stub.client as { identity?: unknown }).identity = {
       machineId: "m_1",

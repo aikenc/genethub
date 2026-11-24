@@ -38,8 +38,11 @@ function report(overrides: Partial<AccessReport> = {}): AccessReport {
 function client(reports: AccessReport[], onRequest = vi.fn()): Client {
   let read = 0;
   return {
+    readObject: vi.fn(async (scope: string) => {
+      if (scope !== "access") throw new Error(`unexpected view ${scope}`);
+      return reports[Math.min(read++, reports.length - 1)];
+    }),
     call: vi.fn(async (request: { type: string; payload?: unknown }) => {
-      if (request.type === "access.list") return { type: "access", data: reports[Math.min(read++, reports.length - 1)] };
       onRequest(request.payload);
       return {
         type: "accessSetup",

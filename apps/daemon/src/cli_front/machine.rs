@@ -115,39 +115,27 @@ async fn reachable() -> Result<serde_json::Value, CliFailure> {
         vec![],
     );
     let hub_status = rpc
-        .call(Request::HubStatus)
+        .read_data::<HubStatus>("hub-status", None)
         .await
         .map_err(|error| directory_error(super::query::rpc_error(error), "hubStatus", &known))?;
-    let hub_machines =
-        match hub_status {
-            Reply::HubStatus(HubStatus::Unpaired) => Vec::new(),
-            Reply::HubStatus(HubStatus::Paired { .. }) => {
-                let known = merge_directory(
-                    &rpc.hello().machine_id,
-                    &rpc.hello().machine_name,
-                    direct.clone(),
-                    vec![],
-                );
-                match rpc.call(Request::HubMachines).await.map_err(|error| {
-                    directory_error(super::query::rpc_error(error), "hub", &known)
-                })? {
-                    Reply::HubMachines(items) => items,
-                    other => return Err(directory_error(unexpected(other), "hub", &known)),
-                }
-            }
-            Reply::HubStatus(_) => {
-                return Err(directory_error(
-                    CliFailure::business(
-                        "machineDirectoryUnavailable",
-                        "Hub pairing is not ready; retry after it settles",
-                        None,
-                    ),
-                    "hubStatus",
-                    &known,
-                ))
-            }
-            other => return Err(directory_error(unexpected(other), "hubStatus", &known)),
-        };
+    let hub_machines = match hub_status {
+        HubStatus::Unpaired => Vec::new(),
+        HubStatus::Paired { .. } => rpc
+            .read_data::<Vec<genehub_proto::HubMachine>>("hub-machines", None)
+            .await
+            .map_err(|error| directory_error(super::query::rpc_error(error), "hub", &known))?,
+        _ => {
+            return Err(directory_error(
+                CliFailure::business(
+                    "machineDirectoryUnavailable",
+                    "Hub pairing is not ready; retry after it settles",
+                    None,
+                ),
+                "hubStatus",
+                &known,
+            ))
+        }
+    };
     let local_id = &rpc.hello().machine_id;
     let hub = hub_machines
         .iter()

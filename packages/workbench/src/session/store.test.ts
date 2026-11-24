@@ -2426,6 +2426,7 @@ describe("returning after a disconnection", () => {
       },
       onNotice: () => {},
       observeView: () => () => {},
+    observeObject: () => () => {},
       call: async () => undefined,
       lastCloseReason: close,
       failure: undefined,
@@ -2575,6 +2576,7 @@ describe("landing from a bookmark", () => {
       onStateChange: () => () => {},
       onNotice: () => {},
       observeView: () => () => {},
+    observeObject: () => () => {},
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2626,6 +2628,7 @@ describe("landing from a bookmark", () => {
       onStateChange: () => () => {},
       onNotice: () => {},
       observeView: () => () => {},
+    observeObject: () => () => {},
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2678,6 +2681,7 @@ describe("landing from a bookmark", () => {
       onStateChange: () => () => {},
       onNotice: () => {},
       observeView: () => () => {},
+    observeObject: () => () => {},
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2773,6 +2777,7 @@ function catalogClient(
     onStateChange: () => () => {},
     onNotice: () => {},
     observeView: () => () => {},
+    observeObject: () => () => {},
     call: async (request: { type: string }) => {
       if (request.type === "workspace.list") {
         return { type: "workspaces", data: workspaces };

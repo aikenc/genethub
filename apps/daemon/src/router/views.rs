@@ -1,8 +1,9 @@
 use std::path::Path;
 
 use genehub_proto::{
-    CallerAuthority, DirectoryListing, ErrorCode, LogEntry, LogTail, ProtocolError,
-    SpeechContextPack, SupportDiagnostics,
+    AccessReport, CallerAuthority, DirectoryListing, ErrorCode, FileAccessInfo, HubMachine,
+    LogEntry, LogTail, ProtocolError, ProviderInfo, SpeechCapabilities, SpeechContextPack,
+    SupportDiagnostics, WorkspaceInfo,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -11,8 +12,21 @@ use super::{agent_error, error_code_name, hub_status, protocol_failure, remote_s
 use crate::{authz::Principal, state::Shared};
 use std::collections::BTreeMap;
 
+macro_rules! projection {
+    ($state:ident) => { None };
+    ($state:ident, $($source:ident).+) => { Some(&$state.$($source).+) };
+}
+
 macro_rules! handlers {
-    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal);)+) => {
+    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal $(, $($source:ident).+)?);)+) => {
+        pub(crate) fn registered_projection<'a>(
+            state: &'a Shared, scope: &str,
+        ) -> Option<&'a crate::dataplane::sync::Projection> {
+            match scope {
+                $($scope => projection!(state $(, $($source).+)?),)+
+                _ => None,
+            }
+        }
         pub(crate) async fn snapshot(
             state: &Shared, caller: &Principal, scope: &str, query: Option<Value>,
         ) -> Result<BTreeMap<String, Value>, ProtocolError> {
@@ -34,6 +48,100 @@ macro_rules! handlers {
     };
 }
 genehub_proto::native_sync_views!(handlers);
+
+async fn hub_status_view(
+    state: &Shared,
+    _: &Principal,
+    (): (),
+) -> Result<genehub_proto::HubStatus, ProtocolError> {
+    Ok(hub_status(state).await)
+}
+
+async fn settings(
+    state: &Shared,
+    _: &Principal,
+    (): (),
+) -> Result<genehub_proto::Settings, ProtocolError> {
+    Ok(state.settings().await)
+}
+
+async fn update(
+    state: &Shared,
+    _: &Principal,
+    (): (),
+) -> Result<genehub_proto::UpdateDownload, ProtocolError> {
+    Ok(state.updates.state())
+}
+
+async fn access(state: &Shared, _: &Principal, (): ()) -> Result<AccessReport, ProtocolError> {
+    Ok(crate::access::report(state).await)
+}
+
+async fn file_access(
+    state: &Shared,
+    _: &Principal,
+    (): (),
+) -> Result<FileAccessInfo, ProtocolError> {
+    Ok(crate::file_access::info(&*state.config.read().await))
+}
+
+async fn hub_machines(
+    state: &Shared,
+    _: &Principal,
+    (): (),
+) -> Result<Vec<HubMachine>, ProtocolError> {
+    match state.link.get() {
+        Some(link) => link.machines().await.map_err(protocol_failure),
+        None => Ok(Vec::new()),
+    }
+}
+
+async fn providers(
+    state: &Shared,
+    _: &Principal,
+    (): (),
+) -> Result<Vec<ProviderInfo>, ProtocolError> {
+    Ok(state.configured_providers().await)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkspaceQuery {
+    workspace_id: String,
+}
+
+async fn space_children(
+    state: &Shared,
+    _: &Principal,
+    query: WorkspaceQuery,
+) -> Result<Vec<WorkspaceInfo>, ProtocolError> {
+    let result = state
+        .workspaces
+        .schedulable_children(&query.workspace_id)
+        .await
+        .map_err(|error| ProtocolError {
+            code: ErrorCode::BadRequest,
+            message: format!("{error:#}"),
+        });
+    state.diagnostics.record(
+        "rpc",
+        "agentSpace.children",
+        if result.is_ok() { "ok" } else { "error" },
+        result
+            .as_ref()
+            .err()
+            .map(|error| error_code_name(error.code)),
+    );
+    result
+}
+
+async fn speech_capabilities(
+    state: &Shared,
+    _: &Principal,
+    (): (),
+) -> Result<SpeechCapabilities, ProtocolError> {
+    Ok(state.speech_capabilities().await)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

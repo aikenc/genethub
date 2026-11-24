@@ -1,3 +1,4 @@
+import type { HubStatus } from "@genehub/proto";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -89,13 +90,11 @@ defineJourney(
 
     const first = await t.flows.main.startLocalEnvironment({ openRoot: t.openRoot, lease: t.env });
     try {
-      const hub = await first.client.call({ type: "hub.status" });
-      t.assertions.assert(hub?.type === "hubStatus", `hub.status returned ${hub?.type}`);
-      if (hub?.type !== "hubStatus") throw new Error("hub.status failed");
-      t.assertions.assert(hub.data.state === "paired", `legacy Hub state is ${hub.data.state}`);
-      if (hub.data.state !== "paired") throw new Error("legacy Hub enrollment was not migrated");
-      t.assertions.assert(hub.data.hubUrl === "http://127.0.0.1:1", `Hub URL ${hub.data.hubUrl}`);
-      t.assertions.assert(hub.data.machineId === "hm_legacy", `Hub machine ${hub.data.machineId}`);
+      const hub = await first.client.readObject<HubStatus>("hub-status");
+      t.assertions.assert(hub.state === "paired", `legacy Hub state is ${hub.state}`);
+      if (hub.state !== "paired") throw new Error("legacy Hub enrollment was not migrated");
+      t.assertions.assert(hub.hubUrl === "http://127.0.0.1:1", `Hub URL ${hub.hubUrl}`);
+      t.assertions.assert(hub.machineId === "hm_legacy", `Hub machine ${hub.machineId}`);
 
       const devices = await first.client.call({ type: "device.list" });
       t.assertions.assert(devices?.type === "devices", `device.list returned ${devices?.type}`);
@@ -139,9 +138,9 @@ defineJourney(
 
     const second = await t.flows.main.startLocalEnvironment({ openRoot: t.openRoot, lease: t.env });
     try {
-      const hub = await second.client.call({ type: "hub.status" });
+      const hub = await second.client.readObject<HubStatus>("hub-status");
       t.assertions.assert(
-        hub?.type === "hubStatus" && hub.data.state === "unpaired",
+        hub.state === "unpaired",
         "legacy Hub enrollment resurrected after unpair",
       );
       const devices = await second.client.call({ type: "device.list" });

@@ -1,3 +1,4 @@
+import type { HubStatus } from "@genehub/proto";
 import { feedbackReceiptText } from "./fileFeedback";
 import {
   useCallback,
@@ -283,13 +284,13 @@ async function mintPortablePreviewUrl(
   externalUrl: string,
   sessionId: string | null,
 ): Promise<string> {
-  const status = await client.call({ type: "hub.status" });
-  if (status?.type !== "hubStatus" || status.data.state !== "paired") {
+  const status = await client.readObject<HubStatus>("hub-status");
+  if (status.state !== "paired") {
     throw new Error("设备尚未加入账号，生成不了预览链接");
   }
   const ticket = await client.call({
     type: "hub.connect",
-    payload: { machineId: status.data.machineId },
+    payload: { machineId: status.machineId },
   });
   if (ticket?.type !== "hubTicket") throw new Error("设备暂时无法生成预览链接");
   return createPortablePreviewUrl(

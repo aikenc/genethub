@@ -1,3 +1,4 @@
+import type { Settings } from "@genehub/proto";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
@@ -16,11 +17,11 @@ defineJourney(
   async (t) => {
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
-      const before = await opened.client.call({ type: "settings.get" });
-      t.assertions.assert(before?.type === "settings", `settings.get returned ${before?.type}`);
+      const before = await opened.client.readObject<Settings>("settings");
+      t.assertions.assert(Array.isArray(before.providers), "settings source did not return providers");
       await t.flows.main.configureMockProvider(opened.client, opened.mock);
-      const saved = await opened.client.call({ type: "settings.get" });
-      t.assertions.assert(saved?.type === "settings", "settings disappeared after setProvider");
+      const saved = await opened.client.readObject<Settings>("settings");
+      t.assertions.assert(Array.isArray(saved.providers), "settings disappeared after setProvider");
       const serialized = JSON.stringify(saved);
       t.assertions.assert(!serialized.includes("sk-test"), "the stored key was echoed back to the client");
       opened.mock.script(

@@ -6,6 +6,7 @@ import type {
   SpeechSegment,
   SpeechStart,
   SpeechUncertainSpan,
+  SpeechCapabilities,
 } from "@genehub/proto";
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -543,20 +544,17 @@ export function useSpeechInput({
       // are in flight; awaiting the original promise below still surfaces it.
       void operation.capturePromise.catch(() => {});
       operation.stage = "capabilities";
-      const capabilities = await target.client.call({ type: "speech.capabilities" });
-      if (capabilities?.type !== "speechCapabilities") {
-        throw new Error("这台机器没有返回 Qwen3-ASR 能力信息");
-      }
-      if (capabilities.data.runtimeStatus.state !== "ready") {
+      const capabilities = await target.client.readObject<SpeechCapabilities>("speech-capabilities");
+      if (capabilities.runtimeStatus.state !== "ready") {
         emitSpeechDiagnostic({
           action: "runtime_unavailable",
           requestId: operation.requestId,
           stage: operation.stage,
           severity: "error",
           errorCode: "runtimeUnavailable",
-          runtimeId: capabilities.data.runtime.id,
-          modelId: capabilities.data.runtime.model,
-          implementation: capabilities.data.runtime.implementation,
+          runtimeId: capabilities.runtime.id,
+          modelId: capabilities.runtime.model,
+          implementation: capabilities.runtime.implementation,
         });
         operation.canceled = true;
         active.current = null;
@@ -565,10 +563,10 @@ export function useSpeechInput({
           requestId: operation.requestId,
           stage: operation.stage,
           errorCode: "runtimeUnavailable",
-          userMessage: capabilities.data.runtimeStatus.message,
+          userMessage: capabilities.runtimeStatus.message,
         });
         setPhase("failed");
-        setNotice(capabilities.data.runtimeStatus.message);
+        setNotice(capabilities.runtimeStatus.message);
         target.onOpenSettings();
         return;
       }
@@ -576,10 +574,10 @@ export function useSpeechInput({
         action: "capabilities",
         requestId: operation.requestId,
         stage: operation.stage,
-        runtimeId: capabilities.data.runtime.id,
-        modelId: capabilities.data.runtime.model,
-        implementation: capabilities.data.runtime.implementation,
-        candidateCount: capabilities.data.nBest.maxCandidates,
+        runtimeId: capabilities.runtime.id,
+        modelId: capabilities.runtime.model,
+        implementation: capabilities.runtime.implementation,
+        candidateCount: capabilities.nBest.maxCandidates,
       });
 
       operation.stage = "context";
@@ -605,9 +603,9 @@ export function useSpeechInput({
       }
 
       operation.testStub = ["stub", "mock"].includes(
-        capabilities.data.runtime.implementation,
+        capabilities.runtime.implementation,
       );
-      operation.localMock = capabilities.data.runtime.implementation === "mock";
+      operation.localMock = capabilities.runtime.implementation === "mock";
       setLocalAudioOnly(operation.localMock);
       const startMessage: SpeechStart = {
         requestId: operation.requestId,
@@ -617,14 +615,14 @@ export function useSpeechInput({
         languageHints: context.languageHints,
         context: context,
         contextRevision: 1,
-        acceptPartial: capabilities.data.segmentation.partialResults,
+        acceptPartial: capabilities.segmentation.partialResults,
       };
       if (!operation.localMock) {
         operation.stage = "runtime_open";
         operation.transcription = await SpeechTranscription.open(
           target.client,
           startMessage,
-          capabilities.data.runtime,
+          capabilities.runtime,
           {
             onPartial(partial) {
               if (operation.canceled || active.current !== operation) return;
@@ -675,9 +673,9 @@ export function useSpeechInput({
         action: "recording",
         requestId: operation.requestId,
         stage: operation.stage,
-        runtimeId: capabilities.data.runtime.id,
-        modelId: capabilities.data.runtime.model,
-        implementation: capabilities.data.runtime.implementation,
+        runtimeId: capabilities.runtime.id,
+        modelId: capabilities.runtime.model,
+        implementation: capabilities.runtime.implementation,
       });
       operation.clock = setInterval(() => {
         if (active.current !== operation || !operation.recording || !operation.startedAt) return;
@@ -712,7 +710,7 @@ export function useSpeechInput({
       }, 100);
       operation.timer = setTimeout(
         () => void stop(),
-        Math.min(capabilities.data.maxDurationMs, DEFAULT_MAX_DURATION_MS),
+        Math.min(capabilities.maxDurationMs, DEFAULT_MAX_DURATION_MS),
       );
     } catch (error) {
       if (!operation.canceled) await fail(operation, error);

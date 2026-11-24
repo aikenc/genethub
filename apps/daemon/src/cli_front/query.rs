@@ -28,15 +28,17 @@ enum Query {
         workspace_id: String,
         id: String,
     },
-    FileAccessList,
     FileAccessConfigure {
         expected_revision: String,
         directories: Vec<String>,
     },
-    AccessStatus,
     /// `ids` empty means "everything recommended that is still missing".
     AccessRequest {
         ids: Vec<String>,
+    },
+    Object {
+        command: &'static str,
+        scope: &'static str,
     },
     WorkspaceList,
     WorkspaceShow {
@@ -186,7 +188,7 @@ fn parse(args: &[String]) -> Result<Query, CliFailure> {
         },
         "workspace" => parse_workspace(rest),
         "file-access" => match rest {
-            [verb] if verb == "list" => Ok(Query::FileAccessList),
+            [verb] if verb == "list" => Ok(Query::Object { command: "file-access.list", scope: "file-access" }),
             [verb, flag, revision, directories @ ..] if verb == "configure" && flag == "--expected-revision" => {
                 let mut paths = Vec::new();
                 for pair in directories.chunks(2) {
@@ -198,7 +200,7 @@ fn parse(args: &[String]) -> Result<Query, CliFailure> {
             _ => Err(CliFailure::invalid_args("usage: genet file-access list | configure --expected-revision <revision> [--directory <path>]...")),
         },
         "access" => match rest {
-            [verb] if verb == "status" => Ok(Query::AccessStatus),
+            [verb] if verb == "status" => Ok(Query::Object { command: "access.status", scope: "access" }),
             [verb, ids @ ..] if verb == "request" => {
                 // `--all` is the one-click path; naming items is the fine-grained one.
                 let ids: Vec<String> = ids.iter().filter(|id| id.as_str() != "--all").cloned().collect();
@@ -268,166 +270,7 @@ fn parse_session(args: &[String]) -> Result<Query, CliFailure> {
         ));
     };
     match verb {
-        "list" => {
-            let mut workspace_ids: Vec<String> = Vec::new();
-            let mut since = None;
-            let mut labels = Vec::new();
-            let mut source_kind = None;
-            let mut include_archived = false;
-            let mut lean = false;
-            let mut active = false;
-            let mut limit = None;
-            let mut cursor = None;
-            let mut index = 1;
-            while index < args.len() {
-                match args[index].as_str() {
-                    "--workspace" => {
-                        index += 1;
-                        let value = args.get(index).ok_or_else(|| {
-                            CliFailure::invalid_args("--workspace needs a workspace id")
-                        })?;
-                        if value.trim().is_empty() {
-                            return Err(CliFailure::invalid_args(
-                                "--workspace needs a non-empty workspace id",
-                            ));
-                        }
-                        if workspace_ids.contains(value) {
-                            return Err(CliFailure::invalid_args(
-                                "--workspace may name each project only once",
-                            ));
-                        }
-                        workspace_ids.push(value.clone());
-                    }
-                    "--since" if since.is_none() => {
-                        index += 1;
-                        since = Some(
-                            args.get(index)
-                                .filter(|s| !s.is_empty() && s.len() <= 4096)
-                                .ok_or_else(|| {
-                                    CliFailure::invalid_args(
-                                        "--since needs start or a returned cursor",
-                                    )
-                                })?
-                                .clone(),
-                        );
-                    }
-                    "--label" => {
-                        index += 1;
-                        let value = args
-                            .get(index)
-                            .filter(|value| !value.trim().is_empty())
-                            .ok_or_else(|| CliFailure::invalid_args("--label needs a label"))?;
-                        labels.push(value.trim().to_string());
-                    }
-                    "--source-kind" => {
-                        if source_kind.is_some() {
-                            return Err(CliFailure::invalid_args(
-                                "--source-kind may be supplied only once",
-                            ));
-                        }
-                        index += 1;
-                        let value = args
-                            .get(index)
-                            .filter(|value| !value.trim().is_empty())
-                            .ok_or_else(|| {
-                                CliFailure::invalid_args("--source-kind needs a value")
-                            })?;
-                        if !matches!(value.trim(), "human" | "system") {
-                            return Err(CliFailure::invalid_args(
-                                "--source-kind takes human or system",
-                            ));
-                        }
-                        source_kind = Some(value.trim().to_string());
-                    }
-                    "--include-archived" => {
-                        include_archived = true;
-                    }
-                    "--active" => {
-                        active = true;
-                    }
-                    "--lean" => {
-                        lean = true;
-                    }
-                    "--limit" if limit.is_none() => {
-                        index += 1;
-                        limit = Some(
-                            args.get(index)
-                                .and_then(|s| s.parse::<u32>().ok())
-                                .filter(|n| (1..=100).contains(n))
-                                .ok_or_else(|| CliFailure::invalid_args("--limit takes 1..100"))?,
-                        );
-                    }
-                    "--cursor" if cursor.is_none() => {
-                        index += 1;
-                        cursor = Some(
-                            args.get(index)
-                                .filter(|s| !s.is_empty() && s.len() <= 4096)
-                                .ok_or_else(|| {
-                                    CliFailure::invalid_args(
-                                        "--cursor needs a returned page cursor",
-                                    )
-                                })?
-                                .clone(),
-                        );
-                    }
-                    other => {
-                        return Err(CliFailure::invalid_args(format!(
-                            "unknown session list argument: {other}"
-                        )))
-                    }
-                }
-                index += 1;
-            }
-            if let Some(since) = since {
-                if workspace_ids.is_empty() || workspace_ids.len() > 100 {
-                    return Err(CliFailure::invalid_args(
-                        "--since needs 1..100 --workspace projects",
-                    ));
-                }
-                if active
-                    || limit.is_some()
-                    || cursor.is_some()
-                    || !labels.is_empty()
-                    || source_kind.is_some()
-                {
-                    return Err(CliFailure::invalid_args(
-                        "--since combines only with --workspace, --include-archived and --lean",
-                    ));
-                }
-                return Ok(Query::SessionChanges {
-                    workspace_ids,
-                    since: (since != "start").then_some(since),
-                    include_archived,
-                    lean,
-                });
-            }
-            if workspace_ids.len() > 1 {
-                return Err(CliFailure::invalid_args(
-                    "--workspace may be supplied only once without --since",
-                ));
-            }
-            let workspace_id = workspace_ids.pop();
-            // Discovery is one page by default. Legacy complete-list spellings
-            // remain explicit migration errors rather than silently losing rows.
-            if !active && limit.is_none() && !lean && labels.is_empty() && source_kind.is_none() {
-                limit = Some(50);
-            }
-            if cursor.is_some() && limit.is_none() {
-                limit = Some(50);
-            }
-            if limit.is_some() && (!labels.is_empty() || source_kind.is_some()) {
-                return Err(CliFailure::invalid_args("--label/--source-kind filter current work only: use session list --active --include-archived [--workspace <id>] with those filters, without --limit/--cursor. For history, read --limit pages and filter each returned page locally; continue nextCursor until complete:true before claiming no match."));
-            }
-            Ok(Query::SessionList {
-                workspace_id,
-                labels,
-                source_kind,
-                include_archived,
-                active,
-                limit,
-                cursor,
-            })
-        }
+        "list" => parse_session_list(&args[1..]),
         "blob" => {
             let [_, session, flag, reference] = args else {
                 return Err(CliFailure::invalid_args(
@@ -458,6 +301,104 @@ fn parse_session(args: &[String]) -> Result<Query, CliFailure> {
             })
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
+struct SessionListArguments {
+    workspace_ids: Vec<String>,
+    since: Option<String>,
+    labels: Vec<String>,
+    source_kind: Option<String>,
+    include_archived: bool,
+    lean: bool,
+    active: bool,
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
+fn parse_session_list(words: &[String]) -> Result<Query, CliFailure> {
+    let SessionListArguments {
+        mut workspace_ids,
+        since,
+        mut labels,
+        source_kind,
+        include_archived,
+        lean,
+        active,
+        mut limit,
+        cursor,
+    } = super::generic::command_arguments("session.list", words)?;
+    if std::collections::HashSet::<_>::from_iter(&workspace_ids).len() != workspace_ids.len() {
+        return Err(CliFailure::invalid_args(
+            "--workspace may name each project only once",
+        ));
+    }
+    if limit.is_some_and(|limit| !(1..=100).contains(&limit)) {
+        return Err(CliFailure::invalid_args("--limit takes 1..100"));
+    }
+    if cursor
+        .iter()
+        .chain(&since)
+        .any(|cursor| cursor.len() > 4096)
+    {
+        return Err(CliFailure::invalid_args(
+            "use an unchanged cursor returned by this machine",
+        ));
+    }
+    for label in &mut labels {
+        *label = label.trim().into();
+    }
+    if let Some(since) = since {
+        if workspace_ids.is_empty() || workspace_ids.len() > 100 {
+            return Err(CliFailure::invalid_args(
+                "--since needs 1..100 --workspace projects",
+            ));
+        }
+        if active
+            || limit.is_some()
+            || cursor.is_some()
+            || !labels.is_empty()
+            || source_kind.is_some()
+        {
+            return Err(CliFailure::invalid_args(
+                "--since combines only with --workspace, --include-archived and --lean",
+            ));
+        }
+        return Ok(Query::SessionChanges {
+            workspace_ids,
+            since: (since != "start").then_some(since),
+            include_archived,
+            lean,
+        });
+    }
+    if workspace_ids.len() > 1 {
+        return Err(CliFailure::invalid_args(
+            "--workspace may be supplied only once without --since",
+        ));
+    }
+    let workspace_id = workspace_ids.pop();
+    // Discovery is one page by default. Legacy complete-list spellings
+    // remain explicit migration errors rather than silently losing rows.
+    if !active && limit.is_none() && !lean && labels.is_empty() && source_kind.is_none() {
+        limit = Some(50);
+    }
+    if cursor.is_some() && limit.is_none() {
+        limit = Some(50);
+    }
+    if limit.is_some() && (!labels.is_empty() || source_kind.is_some()) {
+        return Err(CliFailure::invalid_args("--label/--source-kind filter current work only: use session list --active --include-archived [--workspace <id>] with those filters, without --limit/--cursor. For history, read --limit pages and filter each returned page locally; continue nextCursor until complete:true before claiming no match."));
+    }
+    Ok(Query::SessionList {
+        workspace_id,
+        labels,
+        source_kind,
+        include_archived,
+        active,
+        limit,
+        cursor,
+    })
 }
 
 async fn execute(
@@ -498,48 +439,35 @@ async fn execute(
                 other => Err(unexpected_reply("preview feedback", &other)),
             }
         }
-        Query::FileAccessList | Query::FileAccessConfigure { .. } => {
+        Query::Object { command, scope } => {
             let rpc = connect_selected(selection).await?;
-            let (kind, request) = match command {
-                Query::FileAccessList => ("file-access.list", Request::FileAccessList),
-                Query::FileAccessConfigure {
-                    expected_revision,
-                    directories,
-                } => (
-                    "file-access.configure",
-                    Request::FileAccessConfigure {
-                        expected_revision,
-                        additional_directories: directories,
-                    },
-                ),
-                _ => unreachable!(),
+            let data = rpc.read_object(scope, None).await.map_err(rpc_error)?;
+            Ok((command, data))
+        }
+        Query::FileAccessConfigure {
+            expected_revision,
+            directories,
+        } => {
+            let rpc = connect_selected(selection).await?;
+            let request = Request::FileAccessConfigure {
+                expected_revision,
+                additional_directories: directories,
             };
             match rpc.call(request).await.map_err(rpc_error)? {
-                Reply::FileAccess(info) => Ok((kind, json!(info))),
+                Reply::FileAccess(info) => Ok(("file-access.configure", json!(info))),
                 reply => Err(unexpected_reply("file access directories", &reply)),
             }
         }
-        Query::AccessStatus | Query::AccessRequest { .. } => {
+        Query::AccessRequest { ids } => {
             let rpc = connect_selected(selection).await?;
-            match command {
-                Query::AccessStatus => {
-                    match rpc.call(Request::AccessList).await.map_err(rpc_error)? {
-                        Reply::Access(report) => Ok(("access.status", json!(report))),
-                        reply => Err(unexpected_reply("access status", &reply)),
-                    }
-                }
-                Query::AccessRequest { ids } => {
-                    let ids = (!ids.is_empty()).then_some(ids);
-                    match rpc
-                        .call(Request::AccessRequest { ids })
-                        .await
-                        .map_err(rpc_error)?
-                    {
-                        Reply::AccessSetup(result) => Ok(("access.request", json!(result))),
-                        reply => Err(unexpected_reply("access request", &reply)),
-                    }
-                }
-                _ => unreachable!(),
+            let ids = (!ids.is_empty()).then_some(ids);
+            match rpc
+                .call(Request::AccessRequest { ids })
+                .await
+                .map_err(rpc_error)?
+            {
+                Reply::AccessSetup(result) => Ok(("access.request", json!(result))),
+                reply => Err(unexpected_reply("access setup", &reply)),
             }
         }
         Query::Call { alias, args } => {
@@ -1094,177 +1022,43 @@ fn command_schema(name: &str) -> Value {
         "routable": metadata.routing == Routing::Routable,
         "streaming": metadata.streams(),
         "inputSchema": with_selectors(name, run_selection_schema(name, input)),
-        "outputSchema": match name {
-            "sync" | "call" | "stream" => json!({"type": "object"}),
-            "session.get" => {
-                let mut schema = single_output(name);
-                schema["properties"]["data"] = object_input(
-                    json!({"summary": session_summary_schema()}), &["summary"]);
-                schema["properties"]["data"]["description"] = json!(
-                    "Current state only, including with legacy --summary. Read data.summary, not data.session.summary; use session narrative/rounds for messages. A failed read is unknown, never idle or absent success.");
-                schema
-            },
-            "session.list" => {
-                let mut schema = single_output(name);
-                schema["properties"]["data"] = json!({
-                    "type": "object",
-                    "required": ["sessions", "complete", "machineId"],
-                    "properties": {
-                        "sessions": {"type": "array", "items": session_summary_schema()},
-                        "complete": {"type": "boolean", "description": "Whether this query scope is complete; false is not evidence that a missing session does not exist"},
-                        "machineId": {"type": "string", "description": "Source machine; never mix its cursors with another machine"},
-                        "workspaceId": nullable_string(),
-                        "nextCursor": {"type": ["string", "null"], "description": "History page: pass unchanged to --cursor with the same machine, workspace, archive and activity choices; null ends paging. Default list is one page of 50; --active without a limit drains current work, not idle history"},
-                        "workspaceIds": {"type": "array", "items": {"type": "string"}},
-                        "cursor": {"type": "string", "description": "--since mode only: use with --since, never --cursor; continue even after complete:true to poll for later changes"},
-                        "removed": {"type": "array", "items": {"type": "string"}, "description": "--since mode only: remove these session IDs from the cached scope"},
-                        "reset": {"type": "boolean", "description": "--since mode only: discard the previous scoped snapshot before applying this response and its continuations"}
-                    },
-                    "oneOf": [
-                        {"required": ["workspaceId", "nextCursor"], "not": {"required": ["cursor"]}},
-                        {"required": ["workspaceIds", "cursor", "removed", "reset"], "not": {"required": ["nextCursor"]}}
-                    ]
-                });
-                schema
-            },
-            "update.check" => single_output("update.check"),
-            "update.live" | "update.app" | "update.status" => single_output("update.status"),
-            "status" | "daemon.status" => json!({
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "required": ["running", "version"],
-                "properties": {"running": {"type": "boolean"}, "version": {"type": "string"}},
-                "$comment": "Native process facts, not a genet.cli/v1 envelope. A successful query may report running:false."
-            }),
-            _ if name.starts_with("client.") => single_output("client.debug"),
-            "file.download" => json!({
-                "type": "object",
-                "$comment": "JSON Lines; transfer.started first, transfer.progress every 10s \
-                             while waiting, then transfer.result (completed, or waited:false \
-                             after --timeout) or error (transferFailed, transferInterrupted, \
-                             transferCanceled, destinationExists). Completion means the file \
-                             was verified against the source's SHA-256 and renamed into place.",
-                "required": ["schema", "type"],
-                "properties": {"schema": {"const": CLI_SCHEMA},
-                    "type": {"enum": ["transfer.started", "transfer.progress", "transfer.result", "error"]}},
-            }),
-            "file.transfer.status" => {
-                let mut schema = single_output("transfer");
-                schema["properties"]["type"] = json!({"enum": ["transfer", "transfers"]});
-                schema
-            },
-            "file.transfer.cancel" => single_output("transfer.cancel"),
-            _ if !metadata.streams() => single_output(name),
-            "shell" => command_output(),
-            _ => stream_output(),
-        },
+        "outputSchema": output_schema(name, metadata.streams()),
     })
 }
 
-/// What a running command prints: the same envelope per line, and the two
-/// output streams named rather than merged.
-///
-/// `shell.exit` is the terminal record and carries the command's own status.
-/// The exit code of the CLI process deliberately does not: its codes are
-/// frozen and describe whether the CLI could do its job, so a command exiting 4
-/// must not be indistinguishable from a machine refusing the request.
-fn command_output() -> Value {
-    json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$comment": "JSON Lines: one envelope per line, in order",
-        "type": "object",
-        "required": ["schema", "type"],
-        "properties": {
-            "schema": {"const": CLI_SCHEMA},
-            "type": {
-                "enum": [
-                    "shell.started",
-                    "shell.output",
-                    "shell.truncated",
-                    "shell.exit",
-                    "error",
-                ],
-            },
-        },
-        "x-terminalTypes": ["shell.exit", "error"],
-        "x-streams": ["stdout", "stderr"],
-        "x-exitCode": "shell.exit.data.exitCode, not the exit code of this process",
-        "x-timedOut": "shell.exit.data.timedOut: the command was ended because it \
-                       reached --timeout rather than because it finished. Its exit \
-                       code is the one for being killed, which on its own would not \
-                       tell you that retrying with more time is the sensible thing.",
-        "x-truncated": "shell.truncated, if present, means the output did not fit in \
-                        --max-output: the records before it are the beginning and the \
-                        ones after it are the end, and droppedBytes is what was in \
-                        between. The kept end arrives after this record rather than \
-                        in its place in the stream.",
-    })
-}
-
-fn single_output(name: &str) -> Value {
-    json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["schema", "type", "data"],
-        "properties": {
-            "schema": {"const": CLI_SCHEMA},
-            "type": {"const": name},
-            "data": {"type": "object"},
+fn output_schema(name: &str, streaming: bool) -> Value {
+    if matches!(name, "status" | "daemon.status") {
+        return object_input(
+            json!({"running":{"type":"boolean"}, "version":{"type":"string"}}),
+            &["running", "version"],
+        );
+    }
+    if matches!(name, "call" | "stream") {
+        return json!({"type":"object"});
+    }
+    let kind = match name {
+        "shell" => {
+            json!({"enum": ["shell.started", "shell.output", "shell.truncated", "shell.exit", "error"]})
         }
-    })
-}
-
-// Describe the CLI's useful state fields without cloning the entire evolving
-// protocol type; optional coordination/interaction projections remain additive.
-fn session_summary_schema() -> Value {
-    json!({
-        "type": "object",
-        "required": ["id", "workspaceId", "agentId", "status", "archived", "createdAtMs", "updatedAtMs"],
-        "properties": {
-            "id": {"type": "string"},
-            "workspaceId": {"type": "string"},
-            "agentId": {"type": "string"},
-            "title": nullable_string(),
-            "status": {"type": "string", "description": "Native execution status; inspect interactionSummary and coordination for pending input/work independently"},
-            "modelId": nullable_string(),
-            "labels": {"type": "array", "items": {"type": "string"}},
-            "archived": {"type": "boolean"},
-            "createdAtMs": {"type": "integer"},
-            "updatedAtMs": {"type": "integer"},
-            "interactionSummary": {"type": "object", "description": "Optional pending user-interaction projection; absence is not a history transcript"},
-            "coordination": {"type": "object", "description": "Optional current coordination obligations, independent of native status"}
+        "file.download" => {
+            json!({"enum": ["transfer.started", "transfer.progress", "transfer.result", "error"]})
         }
-    })
-}
-
-/// A watched conversation prints many lines, but not a second envelope shape:
-/// each line is the same three fields with a different `type`, and the last one
-/// is always terminal so a reader knows it is done without relying on EOF —
-/// which could equally mean the pipe broke.
-fn stream_output() -> Value {
-    json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$comment": "JSON Lines: one envelope per line, in order",
-        "type": "object",
-        "required": ["schema", "type"],
-        "properties": {
+        "file.transfer.status" => json!({"enum": ["transfer", "transfers"]}),
+        "file.transfer.cancel" => json!({"const": "transfer.cancel"}),
+        "update.live" | "update.app" => json!({"const": "update.status"}),
+        _ if name.starts_with("client.") => json!({"const": "client.debug"}),
+        _ if streaming => json!({"type": "string"}),
+        _ => json!({"const": name}),
+    };
+    object_input(
+        json!({
             "schema": {"const": CLI_SCHEMA},
-            "type": {"enum": [
-                "session.created",
-                "session.attached",
-                "session.desync",
-                "session.event",
-                "session.result",
-                "error",
-            ]},
-        },
-        "x-terminalTypes": ["session.result", "error"],
-        "x-resultStatuses": [
-            "completed", "failed", "canceled", "waiting",
-            "detached", "timedOut", "disconnected", "running", "accepted",
-        ],
-    })
+            "type": kind,
+            "data": {},
+            "error": {"type":"object"}
+        }),
+        &["schema", "type"],
+    )
 }
 
 /// Adds the global selectors to a command's input schema, but only where they
@@ -1300,10 +1094,6 @@ fn with_selectors(name: &str, mut input: Value) -> Value {
         );
     }
     input
-}
-
-fn nullable_string() -> Value {
-    json!({"type": ["string", "null"], "minLength": 1})
 }
 
 pub(super) fn object_input(properties: Value, required: &[&str]) -> Value {

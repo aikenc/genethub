@@ -116,8 +116,44 @@ fn question_for(id: &str, config: &ProviderConfig) -> String {
     )
 }
 
-async fn config_lan(config: &Arc<RwLock<Config>>) -> bool {
-    config.read().await.lan_enabled
+fn provider_info(id: &str, provider: &ProviderConfig, found: Option<&Discovery>) -> ProviderInfo {
+    let resolved = crate::provider::resolve(id, provider);
+    let mut provider = provider.clone();
+    let found = found.filter(|_| provider.models.is_empty());
+    if let Some(found) = found {
+        provider.discovered = found.capabilities.clone();
+    }
+    let models = found.map_or_else(|| provider.models.clone(), |found| found.models.clone());
+    let capabilities: std::collections::BTreeMap<_, _> = models
+        .iter()
+        .chain(provider.model_capabilities.keys())
+        .map(|model| {
+            (
+                model.clone(),
+                crate::capabilities::info(id, &provider, model),
+            )
+        })
+        .collect();
+    ProviderInfo {
+        id: id.into(),
+        has_api_key: provider
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.is_empty()),
+        base_url: resolved.base_url,
+        label: resolved.label,
+        dialect: resolved.dialect.as_str().to_string(),
+        custom: resolved.custom,
+        model_inputs: Some(
+            capabilities
+                .iter()
+                .filter_map(|(model, info)| Some((model.clone(), info.effective.inputs.clone()?)))
+                .collect(),
+        ),
+        model_capabilities: Some(capabilities),
+        models,
+        problem: found.and_then(|found| found.problem.clone()),
+    }
 }
 
 impl AppState {
@@ -301,13 +337,25 @@ impl AppState {
             .collect()
     }
 
+    pub async fn configured_providers(&self) -> Vec<ProviderInfo> {
+        self.config
+            .read()
+            .await
+            .agents
+            .providers
+            .iter()
+            .map(|(id, provider)| provider_info(id, provider, None))
+            .collect()
+    }
+
     pub async fn settings(&self) -> Settings {
-        let (stored, speech, agent_preferences) = {
+        let (stored, speech, agent_preferences, lan_enabled) = {
             let config = self.config.read().await;
             (
                 config.agents.providers.clone(),
                 config.speech.clone(),
                 config.agent_preferences.clone(),
+                config.lan_enabled,
             )
         };
         let discovered = self.discover(&stored).await;
@@ -315,58 +363,9 @@ impl AppState {
             presets: crate::provider::presets(),
             providers: stored
                 .iter()
-                .map(|(id, provider)| {
-                    let resolved = crate::provider::resolve(id, provider);
-                    let found = discovered.get(id);
-                    let mut provider = provider.clone();
-                    if provider.models.is_empty() {
-                        provider.discovered =
-                            found.map(|f| f.capabilities.clone()).unwrap_or_default();
-                    }
-                    let models = if provider.models.is_empty() {
-                        found.map(|f| f.models.clone()).unwrap_or_default()
-                    } else {
-                        provider.models.clone()
-                    };
-                    let capabilities: std::collections::BTreeMap<_, _> = models
-                        .iter()
-                        .chain(provider.model_capabilities.keys())
-                        .map(|model| {
-                            (
-                                model.clone(),
-                                crate::capabilities::info(id, &provider, model),
-                            )
-                        })
-                        .collect();
-                    ProviderInfo {
-                        id: id.clone(),
-                        has_api_key: provider
-                            .api_key
-                            .as_deref()
-                            .is_some_and(|key| !key.is_empty()),
-                        base_url: resolved.base_url,
-                        label: resolved.label,
-                        dialect: resolved.dialect.as_str().to_string(),
-                        custom: resolved.custom,
-                        model_inputs: Some(
-                            capabilities
-                                .iter()
-                                .filter_map(|(model, info)| {
-                                    Some((model.clone(), info.effective.inputs.clone()?))
-                                })
-                                .collect(),
-                        ),
-                        model_capabilities: Some(capabilities),
-                        models,
-                        problem: if provider.models.is_empty() {
-                            found.and_then(|f| f.problem.clone())
-                        } else {
-                            None
-                        },
-                    }
-                })
+                .map(|(id, provider)| provider_info(id, provider, discovered.get(id)))
                 .collect(),
-            lan_enabled: config_lan(&self.config).await,
+            lan_enabled,
             speech: Some(crate::speech::settings(&speech)),
             agent_preferences,
         }

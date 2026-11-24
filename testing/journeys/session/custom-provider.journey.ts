@@ -1,3 +1,4 @@
+import type { Settings } from "@genehub/proto";
 import { defineJourney, hideHostAgentClis, seedScriptAgentRuntime } from "../../framework/public.ts";
 
 defineJourney(
@@ -32,8 +33,8 @@ defineJourney(
           models: null,
         },
       });
-      t.assertions.assert(saved?.type === "settings", `setProvider returned ${saved?.type}`);
-      const added = saved?.type === "settings" ? saved.data.providers.find((item) => item.id === "inhouse") : undefined;
+      t.assertions.assert(Array.isArray(saved.providers), `setProvider returned ${saved?.type}`);
+      const added = Array.isArray(saved.providers) ? saved.data.providers.find((item) => item.id === "inhouse") : undefined;
       t.assertions.assert(Boolean(added?.custom), "only ours are built in");
       t.assertions.assert(added?.label === "公司内网", `label ${added?.label}`);
       t.assertions.assert((added?.models.length ?? 0) > 0, "it was asked and it answered");
@@ -44,9 +45,9 @@ defineJourney(
         `the added provider's models never reached the picker: ${(genet?.catalog.models ?? []).map((model) => model.label).join(",")}`,
       );
       await opened.client.call({ type: "settings.forgetProvider", payload: { providerId: "inhouse" } });
-      const after = await opened.client.call({ type: "settings.get" });
+      const after = await opened.client.readObject<Settings>("settings");
       t.assertions.assert(
-        after?.type === "settings" && !after.data.providers.some((item) => item.id === "inhouse"),
+        Array.isArray(after.providers) && !after.providers.some((item) => item.id === "inhouse"),
         "an added provider could not be removed",
       );
       await t.assertions.expectProtocolCode(

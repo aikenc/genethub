@@ -7,11 +7,9 @@ use std::time::Duration;
 use crate::dataplane::client::ClientEndpoint;
 use genehub_proto::{
     Call, HelloResult, HubTicket, LiveFrame, LiveOpen, PeerAuth, PeerHello, ProtocolError, Reply,
-    Request, SequencedEvent, SessionSnapshot, ShellRunRequest, SyncBatch, SyncOp, SyncRead,
-    LIVE_METHOD,
+    Request, ShellRunRequest, SyncBatch, SyncOp, SyncRead, LIVE_METHOD,
 };
 use serde_json::Value;
-use tokio::sync::{mpsc, Mutex};
 
 use super::machines::PairedMachine;
 use super::{fail, EXIT_UNREACHABLE};
@@ -65,16 +63,6 @@ impl std::fmt::Display for ConnectError {
 
 impl std::error::Error for ConnectError {}
 
-/// What arrives on the event stream that a conversation cares about.
-#[derive(Debug, Clone, PartialEq)]
-// Event 携完整 SequencedEvent,Desync 仅几十字节;Box 收益不抵构造/匹配点
-// churn,放行 clippy。
-#[allow(clippy::large_enum_variant)]
-pub enum Payload {
-    Event(SequencedEvent),
-    Desync { session_id: String, missed: u64 },
-}
-
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct Rpc {
     endpoint: ClientEndpoint,
@@ -83,19 +71,7 @@ pub struct Rpc {
     // tear down the carrier before the local stream cancellation is observed.
     transport_monitor: tokio::task::JoinHandle<()>,
     hello: HelloResult,
-    events: Mutex<Option<LiveSubscription>>,
     live_allowed: bool,
-}
-
-struct LiveSubscription {
-    events: mpsc::Receiver<Payload>,
-    reader: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for LiveSubscription {
-    fn drop(&mut self) {
-        self.reader.abort();
-    }
 }
 
 impl Rpc {
@@ -230,7 +206,6 @@ impl Rpc {
             endpoint: data,
             transport_monitor: monitor,
             hello,
-            events: Mutex::new(None),
             live_allowed: true,
         })
     }
@@ -252,7 +227,7 @@ impl Rpc {
     pub(super) async fn follow_live(
         &self,
         open: LiveOpen,
-    ) -> Result<(SessionSnapshot, Vec<SequencedEvent>, bool), RpcError> {
+    ) -> Result<(JsonFrames, LiveFrame), RpcError> {
         if !self.live_allowed {
             return Err(RpcError::Transport(
                 "a shared connection carries no event stream; connect a dedicated one".into(),
@@ -261,7 +236,7 @@ impl Rpc {
         let body = serde_json::to_vec(&open)
             .map_err(|error| RpcError::Transport(format!("encode live scope: {error}")))?;
         let session_id = open.session_id;
-        let (mut frames, first) = tokio::time::timeout(CALL_TIMEOUT, async {
+        let (frames, first) = tokio::time::timeout(CALL_TIMEOUT, async {
             let (head, stream) = self.open_exchange(LIVE_METHOD, Value::Null, body).await?;
             if head.metadata["codec"] != "json-u32be" {
                 return Err(RpcError::Transport("invalid live response codec".into()));
@@ -275,50 +250,14 @@ impl Rpc {
         })
         .await
         .map_err(|_| RpcError::Transport("timed out waiting for the live checkpoint".into()))??;
-        let Some(LiveFrame::Checkpoint {
-            snapshot,
-            replayed,
-            reset,
-        }) = first
-        else {
-            return Err(RpcError::Transport(
-                "live stream did not send a checkpoint".into(),
-            ));
-        };
-        if snapshot.summary.id != session_id {
-            return Err(RpcError::Transport(
-                "live checkpoint names another session".into(),
-            ));
-        }
-        let (sender, receiver) = mpsc::channel(256);
-        let source = session_id.clone();
-        let reader = tokio::spawn(async move {
-            while let Ok(Some(frame)) = frames.next().await {
-                let payload = match frame {
-                    LiveFrame::Event { event } if event.session_id == source => {
-                        Payload::Event(*event)
-                    }
-                    LiveFrame::Gap { missed } => Payload::Desync {
-                        session_id: source.clone(),
-                        missed,
-                    },
-                    _ => break,
-                };
-                if sender.send(payload).await.is_err() {
-                    break;
-                }
+        match first {
+            Some(frame) if matches!(&frame, LiveFrame::Checkpoint { snapshot, .. } if snapshot.summary.id == session_id) => {
+                Ok((frames, frame))
             }
-        });
-        *self.events.lock().await = Some(LiveSubscription {
-            events: receiver,
-            reader,
-        });
-        Ok((*snapshot, replayed, reset))
-    }
-
-    /// The next session frame, or `None` once the stream is over.
-    pub async fn next_event(&self) -> Option<Payload> {
-        self.events.lock().await.as_mut()?.events.recv().await
+            _ => Err(RpcError::Transport(
+                "live stream did not send a checkpoint for this session".into(),
+            )),
+        }
     }
 
     pub async fn call_envelope(&self, call: &Call) -> Result<Value, RpcError> {
@@ -341,6 +280,14 @@ impl Rpc {
             .await?
             .remove(key)
             .ok_or_else(|| RpcError::Transport(format!("sync object missing in {scope}")))
+    }
+
+    pub async fn read_data<T: serde::de::DeserializeOwned>(
+        &self,
+        scope: &str,
+        query: Option<Value>,
+    ) -> Result<T, RpcError> {
+        serde_json::from_value(self.read_object(scope, query).await?).map_err(decode_error)
     }
 
     pub async fn open_exchange(

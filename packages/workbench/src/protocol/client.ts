@@ -504,7 +504,17 @@ export class Client {
   }
 
   async readObject<T>(scope: keyof typeof registry.nativeKeys, query?: unknown): Promise<T> {
-    const value = (await this.readScope(scope, query)).get(registry.nativeKeys[scope]);
+    return this.scopeObject<T>(scope, await this.readScope(scope, query));
+  }
+
+  observeObject<T>(
+    scope: keyof typeof registry.nativeKeys, listener: (value: T, initial: boolean) => void, options?: ScopeOptions,
+  ): () => void {
+    return this.observeScope(scope, objects => this.scopeObject<T>(scope, objects), listener, options);
+  }
+
+  private scopeObject<T>(scope: keyof typeof registry.nativeKeys, objects: ReadonlyMap<string, unknown>): T {
+    const value = objects.get(registry.nativeKeys[scope]);
     if (value === undefined) throw new DataPlaneError("sync object missing");
     return value as T;
   }

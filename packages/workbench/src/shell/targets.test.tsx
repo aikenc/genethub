@@ -69,6 +69,7 @@ function stubClient() {
     onStateChange: () => () => {},
     onNotice: () => () => {},
     observeView: () => () => {},
+    observeObject: () => () => {},
     onEvent: () => () => {},
     onPty: () => () => {},
     call: async () => null,
@@ -211,7 +212,7 @@ describe("the machines the account knows about", () => {
     queue: ReturnType<typeof socketQueue>,
     nth: number,
     type: string,
-    reply: Reply,
+    machines: import("@genehub/proto").HubMachine[],
   ) => {
     await vi.waitFor(() => expect(queue.sockets.length).toBeGreaterThan(nth));
     const socket = queue.sockets[nth]!;
@@ -219,7 +220,7 @@ describe("the machines the account knows about", () => {
     await vi.waitFor(() => socket.lastOf("hello"));
     socket.acceptHandshake();
     await vi.waitFor(() => socket.lastOf(type));
-    socket.reply(socket.lastOf(type).id, reply);
+    socket.replyScope(socket.lastOf(type).id, new Map([["machines", machines]]));
   };
 
   const accountQueue = () =>
@@ -239,9 +240,7 @@ describe("the machines the account knows about", () => {
     const queue = accountQueue();
     const listed = desktopHost(queue.factory).targets!();
 
-    await answer(queue, 0, "hub.machines", {
-      type: "hubMachines",
-      data: [
+    await answer(queue, 0, "hub-machines", [
         // The Hub knows about this machine too. It is already the first row,
         // and a second one would reach the daemon underfoot through a relay.
         {
@@ -258,8 +257,7 @@ describe("the machines the account knows about", () => {
           online: false,
           fingerprint: "EF-GH",
         },
-      ],
-    });
+    ]);
 
     expect(await listed).toEqual([
       {
@@ -286,12 +284,8 @@ describe("the machines the account knows about", () => {
     const queue = accountQueue();
     const listed = desktopHost(queue.factory).targets!();
 
-    await answer(queue, 0, "hub.machines", {
-      type: "hubMachines",
-      // Same computer, different id space: the Hub's ids and the ones a local
-      // pairing recorded have nothing to do with each other, so the key that
-      // works is the machine's own key.
-      data: [
+    // The Hub's id and the local pairing id use distinct namespaces.
+    await answer(queue, 0, "hub-machines", [
         {
           id: "mch_far",
           deviceHandle: "m_far",
@@ -299,8 +293,7 @@ describe("the machines the account knows about", () => {
           online: true,
           fingerprint: "AAAA-BBBB",
         },
-      ],
-    });
+    ]);
 
     expect((await listed).map((target) => target.label)).toEqual([
       "这台电脑",
@@ -354,19 +347,15 @@ describe("the machines the account knows about", () => {
         fabricRouteExpiresAt: "2099-01-01T00:00:00Z",
       },
     });
-    await vi.waitFor(() => socket.lastOf("hub.machines"));
-    socket.reply(socket.lastOf("hub.machines").id, {
-      type: "hubMachines",
-      data: [
-        {
-          id: "mch_far",
-          deviceHandle: "m_far",
-          name: "公司台式机",
-          online: true,
-          fingerprint: "EF-GH",
-        },
-      ],
-    });
+    await vi.waitFor(() => socket.lastOf("hub-machines"));
+    socket.replyScope(socket.lastOf("hub-machines").id, new Map([["machines", [{
+      id: "mch_far",
+      deviceHandle: "m_far",
+      name: "公司台式机",
+      online: true,
+      fingerprint: "EF-GH",
+    }]]]));
+
 
     expect(await opening).toEqual({
       url: REMOTE,
@@ -506,8 +495,10 @@ describe("switching from the sidebar", () => {
         onStateChange: () => () => {},
         onNotice: () => () => {},
         observeView: () => () => {},
+        observeObject: () => () => {},
         onEvent: () => () => {},
         onPty: () => () => {},
+        readObject: async () => ({presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor(remote ? "claude" : "codex")}),
         call: async (request: Request): Promise<Reply | null> => {
           calls.push(request);
           switch (request.type) {
@@ -515,15 +506,6 @@ describe("switching from the sidebar", () => {
               return { type: "agents", data: [agent(remote ? "claude" : "codex", !remote)] };
             case "workspace.list":
               return { type: "workspaces", data: [remote ? remoteWorkspace : sourceWorkspace] };
-            case "settings.get":
-              return {
-                type: "settings",
-                data: {
-                  presets: [], providers: [],
-                  lanEnabled: false,
-                  agentPreferences: preferencesFor(remote ? "claude" : "codex"),
-                },
-              };
             case "session.list":
               return { type: "sessions", data: [summary] };
             case "session.forkExport":
@@ -707,8 +689,10 @@ describe("switching from the sidebar", () => {
       onStateChange: () => () => {},
       onNotice: () => () => {},
       observeView: () => () => {},
+      observeObject: () => () => {},
       onEvent: () => () => {},
       onPty: () => () => {},
+      readObject: async () => ({presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor("cursor")}),
       call: async (request: Request): Promise<Reply | null> => {
         calls.push(request);
         switch (request.type) {
@@ -716,15 +700,6 @@ describe("switching from the sidebar", () => {
             return { type: "agents", data: [cursor] };
           case "workspace.list":
             return { type: "workspaces", data: [workspace] };
-          case "settings.get":
-            return {
-              type: "settings",
-              data: {
-                presets: [], providers: [],
-                lanEnabled: false,
-                agentPreferences: preferencesFor("cursor"),
-              },
-            };
           case "session.list":
             return { type: "sessions", data: [sourceSession] };
           case "session.fork":

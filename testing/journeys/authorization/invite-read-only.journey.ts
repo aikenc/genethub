@@ -1,3 +1,4 @@
+import type { Settings } from "@genehub/proto";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
@@ -21,7 +22,7 @@ defineJourney(
         () => opened.client.call({ type: "device.invite", payload: { grants: ["read"] } }), "badRequest");
       const after = await opened.client.call({ type: "device.list" });
       t.assertions.assert(before?.type === "devices" && after?.type === "devices" && before.data.devices.length === after.data.devices.length, "rejected narrowed invite changed authorizations");
-      t.assertions.assert((await paired.client.call({ type: "settings.get" }))?.type === "settings", "complete paired device lost settings");
+      t.assertions.assert(Array.isArray((await paired.client.readObject<Settings>("settings")).providers), "complete paired device lost settings");
       await paired.client.call({ type: "file.write", payload: { workspaceId: opened.workspaceId, path: opened.rootHandle + "/paired.txt", content: "paired" } });
       t.assertions.fileEquals(opened.workspaceRoot, "paired.txt", "paired");
     } finally {

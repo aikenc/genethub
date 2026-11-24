@@ -6,7 +6,7 @@
 //! component or grow a subteam belongs in the project's own Skill assets, not
 //! in this parser.
 
-use genehub_proto::{AgentSpaceOperation, Reply, Request};
+use genehub_proto::AgentSpaceOperation;
 use serde_json::json;
 
 use super::output::{self, CliFailure};
@@ -87,17 +87,13 @@ async fn execute(rpc: &Rpc, command: Command) -> Result<i32, CliFailure> {
         }
         Command::Children { workspace_id } => {
             let workspace_id = resolve_workspace(rpc, workspace_id).await?;
-            let Reply::Workspaces(children) = rpc
-                .call(Request::AgentSpaceChildren {
-                    workspace_id: workspace_id.clone(),
-                })
+            let children = rpc
+                .read_data::<Vec<genehub_proto::WorkspaceInfo>>(
+                    "space-children",
+                    Some(json!({"workspaceId": workspace_id})),
+                )
                 .await
-                .map_err(query::rpc_error)?
-            else {
-                return Err(CliFailure::protocol(
-                    "the daemon answered agentSpace.children with the wrong reply",
-                ));
-            };
+                .map_err(query::rpc_error)?;
             output::succeed(
                 "space.children",
                 json!({

@@ -1,3 +1,4 @@
+import type { Settings } from "@genehub/proto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { defineSpecialty } from "../../framework/public.ts";
@@ -37,8 +38,8 @@ defineSpecialty({
     const restored = after?.type === "workspaces" ? after.data.find(x => x.id === w.id) : undefined;
     t.assertions.assert(JSON.stringify(restored?.folders) === JSON.stringify(w.folders), "restart dropped or replaced an offline registered folder/handle");
     const session = await o.client.call({ type: "session.get", payload: { sessionId: id, recentRounds: 1 } });
-    const settings = await o.client.call({ type: "settings.get" });
-    t.assertions.assert(session?.type === "snapshot" && session.data.summary.workspaceId === w.id && settings?.type === "settings", "offline secondary root blocked local history or settings");
+    const settings = await o.client.readObject<Settings>("settings");
+    t.assertions.assert(session?.type === "snapshot" && session.data.summary.workspaceId === w.id && Array.isArray(settings.providers), "offline secondary root blocked local history or settings");
     mkdirSync(join(root, "new"));
     lay("offline-edited", [external, { path: ".", name: "local" }, { path: "new" }]);
     const saved = () => JSON.parse(readFileSync(join(t.env.data, "config.json"), "utf8")).workspaces as Array<{id: string; name: string}>;

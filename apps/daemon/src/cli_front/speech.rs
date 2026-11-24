@@ -22,13 +22,11 @@ async fn execute(
     let command = parse(args)?;
     let rpc = super::query::connect_selected(selection).await?;
     match command {
-        SpeechCommand::Status => {
-            let reply = rpc
-                .call(Request::SpeechCapabilities)
-                .await
-                .map_err(super::query::rpc_error)?;
-            capabilities(reply).map(|value| ("speech.runtime.status", value))
-        }
+        SpeechCommand::Status => rpc
+            .read_object("speech-capabilities", None)
+            .await
+            .map(|data| ("speech.runtime.status", data))
+            .map_err(super::query::rpc_error),
         SpeechCommand::Probe => {
             let reply = rpc
                 .call(Request::SpeechRuntimeProbe)

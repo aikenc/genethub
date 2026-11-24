@@ -63,33 +63,34 @@
     "round.trunk.batchGet"
   ],
   "nativeKeys": {
+    "access": "access",
     "agent-logs": "lines",
     "caller.authority": "authority",
     "diagnostics.snapshot": "diagnostics",
     "directory.list": "directory",
+    "file-access": "fileAccess",
+    "hub-machines": "machines",
+    "hub-status": "status",
     "log.tail": "log",
-    "speech.context.preview": "context"
+    "providers": "providers",
+    "settings": "settings",
+    "space-children": "children",
+    "speech-capabilities": "capabilities",
+    "speech.context.preview": "context",
+    "update": "download"
   },
   "queryReads": {
     "processes": "process.workspaceList"
   },
   "reads": {
-    "access.list": "access",
     "agent.list": "agents",
     "agent.requests": "agent-requests",
-    "agentSpace.children": "space-children",
     "device.list": "devices",
-    "fileAccess.list": "file-access",
-    "hub.machines": "hub-machines",
-    "hub.status": "hub-status",
     "process.list": "processes",
     "process.workspaceList": "processes",
-    "provider.list": "providers",
     "session.changes": "session-changes",
     "session.list": "session-list",
     "session.page": "session-pages",
-    "settings.get": "settings",
-    "speech.capabilities": "speech-capabilities",
     "workspace.list": "workspace-list"
   },
   "scopes": [
@@ -131,5 +132,5 @@
     "update",
     "workspace-list"
   ],
-  "webProtocol": 16
+  "webProtocol": 17
 }

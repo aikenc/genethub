@@ -775,10 +775,8 @@ async fn dispatch(
                 || limit == 0 || limit > 500 {
                 return rejected(ErrorCode::BadRequest, "session changes need 1..100 distinct projects and a limit of 1..500");
             }
-            match state.sessions.changes(&workspace_ids, since.as_deref(), include_archived, lean, limit).await {
-                Ok(changes) => Ok(Reply::SessionChanges(changes)),
-                Err(error) => failed(error),
-            }
+            state.sessions.changes(&workspace_ids, since.as_deref(), include_archived, lean, limit).await
+                .map(Reply::SessionChanges).map_err(protocol_failure)
         }).await,
 
         Request::SessionGet {
@@ -813,24 +811,18 @@ async fn dispatch(
         }).await,
 
         Request::SessionDrafts { session_id } => Box::pin(async move {
-            match state.sessions.drafts(&session_id).await {
-                Ok(drafts) => Ok(Reply::SessionDrafts(drafts)),
-                Err(error) => failed(error),
-            }
+            state.sessions.drafts(&session_id).await
+                .map(Reply::SessionDrafts).map_err(protocol_failure)
         }).await,
 
         Request::SessionDraftsReplace { session_id, drafts } => Box::pin(async move {
-            match state.sessions.replace_drafts(&session_id, drafts).await {
-                Ok(drafts) => Ok(Reply::SessionDrafts(drafts)),
-                Err(error) => failed(error),
-            }
+            state.sessions.replace_drafts(&session_id, drafts).await
+                .map(Reply::SessionDrafts).map_err(protocol_failure)
         }).await,
 
         Request::SessionPreviewAnnotationsGet { session_id } => Box::pin(async move {
-            match state.sessions.preview_annotations(&session_id).await {
-                Ok(draft) => Ok(Reply::PreviewAnnotations(draft)),
-                Err(error) => failed(error),
-            }
+            state.sessions.preview_annotations(&session_id).await
+                .map(Reply::PreviewAnnotations).map_err(protocol_failure)
         }).await,
 
         Request::SessionPreviewAnnotationUpsert {
@@ -838,7 +830,7 @@ async fn dispatch(
             annotation,
             expected_revision,
         } => Box::pin(async move {
-            match state
+            state
                 .sessions
                 .upsert_preview_annotation(
                     Some(&state.workspaces),
@@ -847,10 +839,7 @@ async fn dispatch(
                     expected_revision,
                 )
                 .await
-            {
-                Ok(draft) => Ok(Reply::PreviewAnnotations(draft)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::PreviewAnnotations).map_err(protocol_failure)
         }).await,
 
         Request::SessionPreviewAnnotationRemove {
@@ -858,35 +847,27 @@ async fn dispatch(
             ids,
             expected_revision,
         } => Box::pin(async move {
-            match state
+            state
                 .sessions
                 .remove_preview_annotations(&session_id, ids, expected_revision)
                 .await
-            {
-                Ok(draft) => Ok(Reply::PreviewAnnotations(draft)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::PreviewAnnotations).map_err(protocol_failure)
         }).await,
 
         Request::SessionComponents { session_id } => Box::pin(async move {
-            match session_components(state, &session_id).await {
-                Ok(instances) => Ok(Reply::SessionComponents(instances)),
-                Err(error) => failed(error),
-            }
+            session_components(state, &session_id).await
+                .map(Reply::SessionComponents).map_err(protocol_failure)
         }).await,
 
         Request::SessionInspect {
             session_id,
             through_round_id,
         } => Box::pin(async move {
-            match state
+            state
                 .sessions
                 .inspect(&session_id, through_round_id.as_deref())
                 .await
-            {
-                Ok(inspection) => Ok(Reply::SessionInspection(inspection)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::SessionInspection).map_err(protocol_failure)
         }).await,
 
         Request::SessionNarrative {
@@ -896,7 +877,7 @@ async fn dispatch(
             cursor,
             limit,
         } => Box::pin(async move {
-            match state
+            state
                 .sessions
                 .narrative_page(
                     &session_id,
@@ -906,10 +887,7 @@ async fn dispatch(
                     limit,
                 )
                 .await
-            {
-                Ok(page) => Ok(Reply::SessionNarrative(page)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::SessionNarrative).map_err(protocol_failure)
         }).await,
 
         Request::SessionRounds {
@@ -918,7 +896,7 @@ async fn dispatch(
             cursor,
             limit,
         } => Box::pin(async move {
-            match state
+            state
                 .sessions
                 .round_page(
                     &session_id,
@@ -927,10 +905,7 @@ async fn dispatch(
                     limit,
                 )
                 .await
-            {
-                Ok(page) => Ok(Reply::SessionRounds(page)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::SessionRounds).map_err(protocol_failure)
         }).await,
 
         Request::SessionContext {
@@ -938,14 +913,11 @@ async fn dispatch(
             through_round_id,
             token_budget,
         } => Box::pin(async move {
-            match state
+            state
                 .sessions
                 .session_context(&session_id, through_round_id.as_deref(), token_budget)
                 .await
-            {
-                Ok(context) => Ok(Reply::SessionContext(context)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::SessionContext).map_err(protocol_failure)
         }).await,
 
         Request::RoundTrunkList {
@@ -954,14 +926,11 @@ async fn dispatch(
             cursor,
             limit,
         } => Box::pin(async move {
-            match state
+            state
                 .sessions
                 .round_layer(&session_id, &round_id, cursor.as_deref(), limit)
                 .await
-            {
-                Ok(layer) => Ok(Reply::RoundLayer(layer)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::RoundLayer).map_err(protocol_failure)
         }).await,
 
         Request::RoundTrunkGet {
@@ -969,35 +938,26 @@ async fn dispatch(
             round_id,
             trunk_index,
         } => Box::pin(async move {
-            match state
+            state
                 .sessions
                 .round_trunk(&session_id, &round_id, trunk_index)
                 .await
-            {
-                Ok(trunk) => Ok(Reply::RoundTrunk(trunk)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::RoundTrunk).map_err(protocol_failure)
         }).await,
 
         Request::BlobGet { session_id, blob } => Box::pin(async move {
-            match state.sessions.blob(&session_id, &blob).await {
-                Ok(blob) => Ok(Reply::Blob(blob)),
-                Err(error) => failed(error),
-            }
+            state.sessions.blob(&session_id, &blob).await
+                .map(Reply::Blob).map_err(protocol_failure)
         }).await,
 
         Request::RoundTrunkBatchGet { session_id, refs } => Box::pin(async move {
-            match state.sessions.round_trunks(&session_id, &refs).await {
-                Ok(trunks) => Ok(Reply::RoundTrunks(trunks)),
-                Err(error) => failed(error),
-            }
+            state.sessions.round_trunks(&session_id, &refs).await
+                .map(Reply::RoundTrunks).map_err(protocol_failure)
         }).await,
 
         Request::BlobBatchGet { session_id, blobs } => Box::pin(async move {
-            match state.sessions.blobs(&session_id, &blobs).await {
-                Ok(blobs) => Ok(Reply::Blobs(blobs)),
-                Err(error) => failed(error),
-            }
+            state.sessions.blobs(&session_id, &blobs).await
+                .map(Reply::Blobs).map_err(protocol_failure)
         }).await,
 
         Request::SessionSend {
@@ -1133,14 +1093,11 @@ async fn dispatch(
             files,
             metadata,
         } => Box::pin(async move {
-            match state
+            state
                 .sessions
                 .begin_artifact(&session_id, files, metadata)
                 .await
-            {
-                Ok(upload) => Ok(Reply::SessionArtifactUpload(upload)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::SessionArtifactUpload).map_err(protocol_failure)
         }).await,
 
         Request::SessionArtifactChunk {
@@ -1150,62 +1107,48 @@ async fn dispatch(
             offset,
             data_base64,
         } => Box::pin(async move {
-            match state
+            state
                 .sessions
                 .write_artifact_chunk(&session_id, &upload_id, file_index, offset, &data_base64)
                 .await
-            {
-                Ok(()) => Ok(Reply::Ack),
-                Err(error) => failed(error),
-            }
+                .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::SessionArtifactFinish {
             session_id,
             upload_id,
         } => Box::pin(async move {
-            match state
+            state
                 .sessions
                 .finish_artifact(&session_id, &upload_id)
                 .await
-            {
-                Ok(bundle) => Ok(Reply::SessionArtifact(bundle)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::SessionArtifact).map_err(protocol_failure)
         }).await,
 
         Request::SessionArtifactAbort {
             session_id,
             upload_id,
         } => Box::pin(async move {
-            match state.sessions.abort_artifact(&session_id, &upload_id).await {
-                Ok(()) => Ok(Reply::Ack),
-                Err(error) => failed(error),
-            }
+            state.sessions.abort_artifact(&session_id, &upload_id).await
+                .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::SessionFork { session_id, turn_id, destination } => Box::pin(async move {
-            match fork_session(state, ForkOrigin::Local(&session_id, &turn_id), destination).await {
-                Ok(summary) => Ok(Reply::Session(summary)),
-                Err(error) => failed(error),
-            }
+            fork_session(state, ForkOrigin::Local(&session_id, &turn_id), destination).await
+                .map(Reply::Session).map_err(protocol_failure)
         }).await,
 
         Request::SessionForkExport {
             session_id,
             turn_id,
         } => Box::pin(async move {
-            match state.sessions.fork_export(&session_id, &turn_id).await {
-                Ok(transfer) => Ok(Reply::ForkTransfer(transfer)),
-                Err(error) => failed(error),
-            }
+            state.sessions.fork_export(&session_id, &turn_id).await
+                .map(Reply::ForkTransfer).map_err(protocol_failure)
         }).await,
 
         Request::SessionForkImport { transfer, destination } => Box::pin(async move {
-            match fork_session(state, ForkOrigin::Transfer(transfer), destination).await {
-                Ok(summary) => Ok(Reply::Session(summary)),
-                Err(error) => failed(error),
-            }
+            fork_session(state, ForkOrigin::Transfer(transfer), destination).await
+                .map(Reply::Session).map_err(protocol_failure)
         }).await,
 
         Request::SessionImportList {
@@ -1216,14 +1159,11 @@ async fn dispatch(
                 Ok(workspace) => workspace,
                 Err(error) => return failed(error),
             };
-            match state
+            state
                 .sessions
                 .list_imports(&workspace_id, workspace.root, limit)
                 .await
-            {
-                Ok(listing) => Ok(Reply::SessionImports(listing)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::SessionImports).map_err(protocol_failure)
         }).await,
 
         Request::SessionImport {
@@ -1234,42 +1174,31 @@ async fn dispatch(
                 Ok(workspace) => workspace,
                 Err(error) => return failed(error),
             };
-            match state
+            state
                 .sessions
                 .import(&workspace_id, workspace.root, &candidate_id)
                 .await
-            {
-                Ok(summary) => Ok(Reply::Session(summary)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::Session).map_err(protocol_failure)
         }).await,
 
         Request::SessionInterrupt { session_id } => Box::pin(async move {
-            match state.sessions.interrupt(&session_id).await {
-                Ok(()) => Ok(Reply::Ack),
-                Err(error) => failed(error),
-            }
+            state.sessions.interrupt(&session_id).await
+                .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::SessionClose { session_id } => Box::pin(async move {
-            match state.sessions.close(&session_id).await {
-                Ok(()) => Ok(Reply::Ack),
-                Err(error) => failed(error),
-            }
+            state.sessions.close(&session_id).await
+                .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::SessionUpdateMeta { session_id, patch } => Box::pin(async move {
-            match state.sessions.update_meta(&session_id, patch).await {
-                Ok(summary) => Ok(Reply::Session(summary)),
-                Err(error) => failed(error),
-            }
+            state.sessions.update_meta(&session_id, patch).await
+                .map(Reply::Session).map_err(protocol_failure)
         }).await,
 
         Request::SessionDelete { session_id } => Box::pin(async move {
-            match state.sessions.delete(&session_id).await {
-                Ok(()) => Ok(Reply::Ack),
-                Err(error) => failed(error),
-            }
+            state.sessions.delete(&session_id).await
+                .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::SessionConfigure { session_id, change } => Box::pin(async move {
@@ -1320,14 +1249,11 @@ async fn dispatch(
             }
             }
             let providers = state.providers().await;
-            match state
+            state
                 .sessions
                 .configure_runtime(&session_id, change, &providers)
                 .await
-            {
-                Ok(()) => Ok(Reply::Ack),
-                Err(error) => failed(error),
-            }
+                .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::SessionSwitchAgent { session_id, mut target } => Box::pin(async move {
@@ -1342,14 +1268,11 @@ async fn dispatch(
                 Err(error) => return failed(error),
             };
             let providers = state.providers().await;
-            match state
+            state
                 .sessions
                 .switch_agent(&session_id, target, &providers)
                 .await
-            {
-                Ok(summary) => Ok(Reply::Session(summary)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::Session).map_err(protocol_failure)
         }).await,
 
         Request::SessionRoute {
@@ -1365,12 +1288,9 @@ async fn dispatch(
                 Ok(tags) => tags,
                 Err(error) => return failed(error),
             };
-            match crate::agent_routing::route_session(state, &session_id, Some(tags), media_tags)
+            crate::agent_routing::route_session(state, &session_id, Some(tags), media_tags)
                 .await
-            {
-                Ok(summary) => Ok(Reply::Session(summary)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::Session).map_err(protocol_failure)
         }).await,
 
         Request::SessionAsk { session_id, request_id, title, questions } => Box::pin(async move {
@@ -1435,32 +1355,13 @@ async fn dispatch(
                 );
             }
             let providers = state.providers().await;
-            match state
+            state
                 .sessions
                 .respond_permission(&session_id, &request_id, outcome, &providers)
                 .await
-            {
-                Ok(()) => Ok(Reply::Ack),
-                Err(error) => failed(error),
-            }
+                .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
-        Request::ProviderList => {
-            let config = state.config.read().await;
-            let providers = config.agents.providers.iter().map(|(id, provider)| {
-                let resolved = crate::provider::resolve(id, provider);
-                genehub_proto::ProviderInfo {
-                    id: id.clone(), has_api_key: provider.api_key.as_deref().is_some_and(|key| !key.is_empty()),
-                    base_url: resolved.base_url, label: resolved.label, dialect: resolved.dialect.as_str().into(),
-                    custom: resolved.custom, models: provider.models.clone(),
-                    model_inputs: Some(provider.model_capabilities.iter().filter_map(|(model, caps)| Some((model.clone(), caps.inputs.clone()?))).collect()),
-                    model_capabilities: Some(provider.models.iter().chain(provider.model_capabilities.keys())
-                        .map(|model| (model.clone(), crate::capabilities::info(id, provider, model))).collect()),
-                    problem: None,
-                }
-            }).collect();
-            Ok(Reply::Providers(providers))
-        },
         Request::ProviderOperation { session_id, operation } => Box::pin(async move {
             // Preparation stops its calling execution; do not tie it to the old CLI future.
             let state = state.clone();
@@ -1476,19 +1377,9 @@ async fn dispatch(
             }
         }).await,
 
-        Request::SettingsGet => Box::pin(async move {
-            Ok(Reply::Settings(state.settings().await))
-        }).await,
-
         Request::SettingsSetAgentPreferences { preferences } => Box::pin(async move {
-            match state.set_agent_preferences(preferences).await {
-                Ok(settings) => Ok(Reply::Settings(settings)),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::SpeechCapabilities => Box::pin(async move {
-            Ok(Reply::SpeechCapabilities(state.speech_capabilities().await))
+            state.set_agent_preferences(preferences).await
+                .map(Reply::Settings).map_err(protocol_failure)
         }).await,
 
         Request::SpeechSettingsSetQwen3 {
@@ -1499,7 +1390,7 @@ async fn dispatch(
             collect_corrections,
             workspace_id,
         } => Box::pin(async move {
-            match state
+            state
                 .set_qwen3_speech(
                     stub_enabled,
                     context_enabled,
@@ -1509,10 +1400,7 @@ async fn dispatch(
                     workspace_id,
                 )
                 .await
-            {
-                Ok(settings) => Ok(Reply::Settings(settings)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::Settings).map_err(protocol_failure)
         }).await,
 
         Request::SpeechRuntimeProbe => Box::pin(async move {
@@ -1528,10 +1416,8 @@ async fn dispatch(
                     "语音 runtime 只能由这台电脑上的本地用户注册或移除",
                 )
             } else {
-                match state.configure_speech_runtime(command, args).await {
-                    Ok(capabilities) => Ok(Reply::SpeechCapabilities(capabilities)),
-                    Err(error) => failed(error),
-                }
+                state.configure_speech_runtime(command, args).await
+                    .map(Reply::SpeechCapabilities).map_err(protocol_failure)
             }
         }).await,
 
@@ -1572,7 +1458,7 @@ async fn dispatch(
             model_inputs,
             model_capabilities,
         } => Box::pin(async move {
-            match state
+            state
                 .set_provider(
                     &provider_id,
                     api_key,
@@ -1584,10 +1470,7 @@ async fn dispatch(
                     model_capabilities,
                 )
                 .await
-            {
-                Ok(settings) => Ok(Reply::Settings(settings)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::Settings).map_err(protocol_failure)
         }).await,
 
         Request::UpdateCheck => Box::pin(async move {
@@ -1624,13 +1507,9 @@ async fn dispatch(
         }).await,
 
         Request::SettingsForgetProvider { provider_id } => Box::pin(async move {
-            match state.forget_provider(&provider_id).await {
-                Ok(settings) => Ok(Reply::Settings(settings)),
-                Err(error) => failed(error),
-            }
+            state.forget_provider(&provider_id).await
+                .map(Reply::Settings).map_err(protocol_failure)
         }).await,
-
-        Request::HubStatus => Box::pin(async move { Ok(Reply::HubStatus(hub_status(state).await)) }).await,
 
         Request::HubPair {
             hub_url,
@@ -1692,27 +1571,12 @@ async fn dispatch(
             }
         }).await,
 
-        Request::HubMachines => Box::pin(async move {
-            match state.link.get() {
-                Some(link) => match link.machines().await {
-                    Ok(machines) => Ok(Reply::HubMachines(machines)),
-                    Err(error) => failed(error),
-                },
-                // Still starting up is not "you have no machines", but a switcher
-                // showing an error for the second it takes would be worse than one
-                // that fills in a moment later.
-                None => Ok(Reply::HubMachines(Vec::new())),
-            }
-        }).await,
-
         Request::HubConnect { machine_id } => Box::pin(async move {
             let Some(link) = state.link.get() else {
                 return rejected(ErrorCode::Internal, "the daemon is still starting up");
             };
-            match link.connect(&machine_id).await {
-                Ok(ticket) => Ok(Reply::HubTicket(ticket)),
-                Err(error) => failed(error),
-            }
+            link.connect(&machine_id).await
+                .map(Reply::HubTicket).map_err(protocol_failure)
         }).await,
 
         Request::HubUnpair => Box::pin(async move {
@@ -1788,14 +1652,8 @@ async fn dispatch(
             }
         }).await,
 
-        Request::AccessList => Box::pin(async move {
-            Ok(Reply::Access(crate::access::report(state).await))
-        }).await,
         Request::AccessRequest { ids } => Box::pin(async move {
             Ok(Reply::AccessSetup(crate::access::request(state, ids).await))
-        }).await,
-        Request::FileAccessList => Box::pin(async move {
-            Ok(Reply::FileAccess(crate::file_access::info(&*state.config.read().await)))
         }).await,
         Request::FileAccessConfigure { expected_revision, additional_directories } => Box::pin(async move {
             match crate::file_access::configure(state, &expected_revision, additional_directories).await {
@@ -1811,21 +1669,16 @@ async fn dispatch(
         }).await,
 
         Request::WorkspaceOpen { root } => Box::pin(async move {
-            match state.workspaces.open_with_children(Path::new(&root)).await {
-                Ok(workspace) => Ok(Reply::Workspace(workspace)),
-                Err(error) => failed(error),
-            }
+            state.workspaces.open_with_children(Path::new(&root)).await
+                .map(Reply::Workspace).map_err(protocol_failure)
         }).await,
 
         Request::WorkspaceAddRoot { workspace_id, root } => Box::pin(async move {
-            match state
+            state
                 .workspaces
                 .add_root(&workspace_id, Path::new(&root))
                 .await
-            {
-                Ok(workspace) => Ok(Reply::Workspace(workspace)),
-                Err(error) => failed(error),
-            }
+                .map(Reply::Workspace).map_err(protocol_failure)
         }).await,
 
         Request::WorkspaceCreate { root, name } => Box::pin(async move {
@@ -1836,10 +1689,8 @@ async fn dispatch(
                     format!("could not create {root}: {error}"),
                 );
             }
-            match state.workspaces.open(&path, Some(name)).await {
-                Ok(workspace) => Ok(Reply::Workspace(workspace)),
-                Err(error) => failed(error),
-            }
+            state.workspaces.open(&path, Some(name)).await
+                .map(Reply::Workspace).map_err(protocol_failure)
         }).await,
 
         Request::AgentSpaceChangePlan {
@@ -1888,13 +1739,6 @@ async fn dispatch(
                 Err(error) if error.is::<AgentSpaceConflict>() => {
                     rejected(ErrorCode::Conflict, error.to_string())
                 }
-                Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
-            }
-        }).await,
-
-        Request::AgentSpaceChildren { workspace_id } => Box::pin(async move {
-            match state.workspaces.schedulable_children(&workspace_id).await {
-                Ok(children) => Ok(Reply::Workspaces(children)),
                 Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
             }
         }).await,
@@ -2108,7 +1952,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::AgentRequestAnswer { .. } => Some("agent.requestAnswer"),
         Request::SessionCreate { .. } => Some("session.create"),
         Request::AgentSpaceChangePlan { .. } => Some("agentSpace.changePlan"),
-        Request::AgentSpaceChildren { .. } => Some("agentSpace.children"),
         Request::SessionSend { .. } => Some("session.send"),
         Request::SessionDraftsReplace { .. } => Some("session.drafts.replace"),
         Request::SessionPreviewAnnotationUpsert { .. } => Some("session.previewAnnotations.upsert"),

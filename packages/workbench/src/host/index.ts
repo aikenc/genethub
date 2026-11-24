@@ -425,10 +425,7 @@ export function desktopHost(
             payload: { machineId: id },
           });
           if (ticket?.type !== "hubTicket") return null;
-          const machines = await client
-            .call({ type: "hub.machines" })
-            .catch(() => null);
-          const account = machines?.type === "hubMachines" ? machines.data : [];
+          const account = await client.readObject<HubMachine[]>("hub-machines").catch(() => []);
           return {
             url: ticket.data.url,
             via: "relay" as const,
@@ -535,12 +532,7 @@ async function hubMachines(
   endpoint: Endpoint,
   socketFactory?: (url: string) => WebSocketLike,
 ): Promise<HubMachine[]> {
-  const reply = await onDaemon(
-    endpoint,
-    (client) => client.call({ type: "hub.machines" }),
-    socketFactory,
-  );
-  return reply?.type === "hubMachines" ? reply.data : [];
+  return onDaemon(endpoint, client => client.readObject<HubMachine[]>("hub-machines"), socketFactory);
 }
 
 /**

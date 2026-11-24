@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use super::output::{self, CliFailure};
 use super::query;
-use super::rpc::{Payload, Rpc};
+use super::rpc::{JsonFrames, Rpc};
 use super::target::Selection;
 use super::{EXIT_FAILED, EXIT_OK, EXIT_UNREACHABLE};
 
@@ -88,10 +88,9 @@ pub enum Command {
     AgentShow {
         agent_id: String,
     },
-    AgentControl {
-        name: &'static str,
-        agent_id: String,
-        action_id: Option<String>,
+    Alias {
+        alias: super::generic::CallAlias,
+        args: Value,
     },
     AgentTest {
         agent_id: String,
@@ -118,15 +117,6 @@ pub enum Command {
         text: Option<String>,
         /// Which question `--text` answers, when the request has more than one.
         question: Option<String>,
-    },
-    SessionAction {
-        name: &'static str,
-        session_id: String,
-    },
-    SessionMeta {
-        name: &'static str,
-        session_id: String,
-        patch: SessionMetaPatch,
     },
     /// `genet session model`: pin a model or effort on a concrete session, or
     /// move a session to other tiers.
@@ -191,22 +181,6 @@ fn parse_agent(args: &[String], selection: &Selection) -> Result<Command, CliFai
         Some("show") => Ok(Command::AgentShow {
             agent_id: agent_id_arg(args, "show")?,
         }),
-        Some("action") => {
-            let agent_id = agent_id_arg(args, "action")?;
-            let action_id = args
-                .get(2)
-                .filter(|id| !id.trim().is_empty() && !id.starts_with('-'))
-                .cloned()
-                .ok_or_else(|| {
-                    CliFailure::invalid_args("usage: genet agent action <id> <action>")
-                })?;
-            Ok(Command::AgentControl { name: "agent.action", agent_id, action_id: Some(action_id) })
-        }
-        Some(verb @ ("reload" | "reset")) => Ok(Command::AgentControl {
-            name: if verb == "reload" { "agent.reload" } else { "agent.reset" },
-            agent_id: agent_id_arg(args, verb)?,
-            action_id: None,
-        }),
         Some("test") => Ok(Command::AgentTest {
             agent_id: agent_id_arg(args, "test")?,
             live: args[2..].iter().any(|arg| arg == "--live"),
@@ -223,6 +197,7 @@ fn parse_agent(args: &[String], selection: &Selection) -> Result<Command, CliFai
             };
             Ok(Command::AgentLogs { agent_id, lines })
         }
+        Some(verb @ ("action" | "reload" | "reset")) => parse_alias(&format!("agent.{verb}"), &args[1..]),
         _ => Err(CliFailure::invalid_args(
             "usage: genet agent list [--routes [--tag <tier>]... [--media image|video]] | show <id> | action <id> <action> | reload <id> | reset <id> | test <id> [--live] | logs <id> [--lines N] | run --agent <id> \"<prompt>\"",
         )),
@@ -308,6 +283,12 @@ fn agent_id_arg(args: &[String], verb: &str) -> Result<String, CliFailure> {
 
 fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliFailure> {
     let verb = args.first().map(String::as_str).unwrap_or_default();
+    if let Some(alias) = super::generic::call_alias(&format!("session.{verb}")) {
+        return Ok(Command::Alias {
+            alias,
+            args: alias.parse(&args[1..])?,
+        });
+    }
     let session_id = args
         .get(1)
         .filter(|id| !id.trim().is_empty() && !id.starts_with('-'))
@@ -389,46 +370,6 @@ fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliF
                 question: options.question,
             })
         }
-        "interrupt" | "close" => Ok(Command::SessionAction {
-            name: if verb == "close" {
-                "session.close"
-            } else {
-                "session.interrupt"
-            },
-            session_id,
-        }),
-        "archive" => {
-            let usage = "usage: genet session archive <id> [--unarchive]";
-            let archived = match &args[2..] {
-                [] => true,
-                [flag] if flag == "--unarchive" => false,
-                _ => return Err(CliFailure::invalid_args(usage)),
-            };
-            Ok(Command::SessionMeta {
-                name: "session.archive",
-                session_id,
-                patch: SessionMetaPatch {
-                    archived: Some(archived),
-                    ..Default::default()
-                },
-            })
-        }
-        "describe" => {
-            let usage = "usage: genet session describe <id> \"<text>\"";
-            let [_, _, text] = args else {
-                return Err(CliFailure::invalid_args(usage));
-            };
-            crate::session::store::normalize_session_description(text)
-                .map_err(CliFailure::invalid_args)?;
-            Ok(Command::SessionMeta {
-                name: "session.describe",
-                session_id,
-                patch: SessionMetaPatch {
-                    text: Some(text.clone()),
-                    ..Default::default()
-                },
-            })
-        }
         "model" => {
             let usage = "usage: genet session model <id> (--model <id> [--effort <level>] | --effort <level> | --tag <tier>... [--media image|video])";
             let (mut model, mut effort) = (None, None);
@@ -465,33 +406,19 @@ fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliF
                 media_tags: media_tags(&media)?,
             })
         }
-        "label" => {
-            let usage = "usage: genet session label <id> [--add <label>]... [--remove <label>]...";
-            let (mut add, mut remove) = (Vec::new(), Vec::new());
-            for pair in args[2..].chunks(2) {
-                match pair {
-                    [flag, value] if flag == "--add" => add.push(value.clone()),
-                    [flag, value] if flag == "--remove" => remove.push(value.clone()),
-                    _ => return Err(CliFailure::invalid_args(usage)),
-                }
-            }
-            if add.is_empty() && remove.is_empty() {
-                return Err(CliFailure::invalid_args(usage));
-            }
-            Ok(Command::SessionMeta {
-                name: "session.label",
-                session_id,
-                patch: SessionMetaPatch {
-                    add: Some(add),
-                    remove: Some(remove),
-                    ..Default::default()
-                },
-            })
-        }
         _ => Err(CliFailure::invalid_args(format!(
             "unknown session command: {verb}"
         ))),
     }
+}
+
+fn parse_alias(name: &str, words: &[String]) -> Result<Command, CliFailure> {
+    let alias = super::generic::call_alias(name)
+        .ok_or_else(|| CliFailure::invalid_args("unknown action"))?;
+    Ok(Command::Alias {
+        alias,
+        args: alias.parse(words)?,
+    })
 }
 
 /// Flags shared by the conversation verbs, parsed once so `genet agent run`,
@@ -747,30 +674,10 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
             output::succeed("agent.show", json!({ "agent": agent }));
             Ok(EXIT_OK)
         }),
-        Command::AgentControl {
-            name,
-            agent_id,
-            action_id,
-        } => {
-            let mut args = json!({"agentId": agent_id});
-            if let Some(id) = &action_id {
-                args["actionId"] = json!(id);
-            }
-            call_data::<Vec<genehub_proto::AgentInfo>>(&rpc, name, args.clone(), "agents")
-                .await
-                .map(|agents| {
-                    let agent = agents
-                        .into_iter()
-                        .find(|agent| agent.id == agent_id)
-                        .map(without_icon);
-                    args["agent"] = json!(agent);
-                    if action_id.is_some() {
-                        args["note"] =
-                            json!("如果这个动作需要人确认或输入，请在 GeneHub 工作台里完成");
-                    }
-                    output::succeed(name, args)
-                })
-        }
+        Command::Alias { alias, args } => alias
+            .call(&rpc, args)
+            .await
+            .map(|data| output::succeed(alias.command, data)),
         Command::AgentTest { agent_id, live } => {
             let args = json!({"agentId": agent_id, "live": live});
             invoke(&rpc, "agent.test", args).await.and_then(|reply| {
@@ -840,18 +747,6 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
             output::succeed("session.respond", data);
             EXIT_OK
         }),
-        Command::SessionAction { name, session_id } => {
-            invoke(&rpc, name, json!({"sessionId": session_id}))
-                .await
-                .map(|_| output::succeed(name, json!({"sessionId": session_id})))
-        }
-        Command::SessionMeta {
-            name,
-            session_id,
-            patch,
-        } => update_meta(&rpc, &session_id, patch)
-            .await
-            .map(|session| output::succeed(name, json!({"session": session}))),
         Command::Model {
             session_id,
             model_id,
@@ -1176,9 +1071,9 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
 
     // Subscribing before sending is what makes the stream gap-free: a turn that
     // starts and finishes between the two calls would otherwise be invisible.
-    let mut seq = 0;
+    let mut live = None;
     if run.wait {
-        let (snapshot, replayed, reset) = rpc
+        let (frames, checkpoint) = rpc
             .follow_live(genehub_proto::LiveOpen {
                 recent_rounds: None,
                 session_id: session.id.clone(),
@@ -1187,7 +1082,15 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
             })
             .await
             .map_err(query::rpc_error)?;
-        seq = snapshot.seq;
+        let genehub_proto::LiveFrame::Checkpoint {
+            snapshot,
+            replayed,
+            reset,
+        } = checkpoint
+        else {
+            return Err(CliFailure::protocol("missing live checkpoint"));
+        };
+        let mut seq = snapshot.seq;
         opened(&session, &snapshot, run.session_id.is_some());
         // Only meaningful to a caller that asked to resume from a point: on a
         // fresh subscription the daemon always reports a reset, and saying
@@ -1203,6 +1106,7 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
             seq = seq.max(event.seq);
             emit_event(&event);
         }
+        live = Some((frames, seq));
     } else if !run.prepare_only {
         emit(
             if run.session_id.is_some() {
@@ -1269,15 +1173,22 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
     .await
     .map_err(query::rpc_error)?;
 
-    if !run.wait {
+    let Some((mut frames, seq)) = live else {
         emit(
             "session.result",
             json!({"sessionId": session.id, "messageId": run.message_id, "status": if run.message_id.is_some() { "accepted" } else { "running" }, "waited": false}),
         );
         return Ok(EXIT_OK);
-    }
-
-    let outcome = pump(rpc, &session.id, run.auto_approve, run.timeout, seq).await;
+    };
+    let outcome = pump(
+        rpc,
+        &mut frames,
+        &session.id,
+        run.auto_approve,
+        run.timeout,
+        seq,
+    )
+    .await;
     Ok(report(&session.id, outcome))
 }
 
@@ -1440,6 +1351,7 @@ async fn resolve_workspace(
 
 async fn pump(
     rpc: &Rpc,
+    frames: &mut JsonFrames,
     session_id: &str,
     auto_approve: bool,
     timeout: Option<u64>,
@@ -1450,7 +1362,7 @@ async fn pump(
         timeout.map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds));
     loop {
         let event = tokio::select! {
-            event = rpc.next_event() => event,
+            event = frames.next::<genehub_proto::LiveFrame>() => event,
             _ = wait_interrupt() => {
                 interrupts += 1;
                 // The session runs in the daemon, so quitting here would leave
@@ -1470,23 +1382,19 @@ async fn pump(
             _ = expire(deadline) => return Outcome::TimedOut,
         };
         let event = match event {
-            None => return Outcome::Disconnected,
-            // Reported rather than swallowed: what follows is not continuous
-            // with what came before, and a reader told nothing about the hole
-            // would take the remainder for the whole transcript.
-            Some(Payload::Desync {
-                session_id: desynced,
-                missed,
-            }) => {
-                if desynced == session_id {
-                    emit(
-                        "session.desync",
-                        json!({"sessionId": desynced, "missed": missed, "seq": seq}),
-                    );
-                }
+            Ok(Some(genehub_proto::LiveFrame::Event { event }))
+                if event.session_id == session_id =>
+            {
+                event
+            }
+            Ok(Some(genehub_proto::LiveFrame::Gap { missed })) => {
+                emit(
+                    "session.desync",
+                    json!({"sessionId": session_id, "missed": missed, "seq": seq}),
+                );
                 continue;
             }
-            Some(Payload::Event(event)) => event,
+            _ => return Outcome::Disconnected,
         };
         if event.session_id != session_id || event.seq <= seq {
             continue;
@@ -1699,13 +1607,13 @@ mod tests {
 
     #[test]
     fn session_verbs_keep_their_session_id_and_reject_the_rest() {
-        assert_eq!(
-            parse_session(&words(&["interrupt", "s_1"]), &selection(None)).unwrap(),
-            Command::SessionAction {
-                name: "session.interrupt",
-                session_id: "s_1".into()
-            }
-        );
+        let Command::Alias { alias, args } =
+            parse_session(&words(&["interrupt", "s_1"]), &selection(None)).unwrap()
+        else {
+            panic!("interrupt did not use the alias");
+        };
+        assert_eq!(alias.name, "session.interrupt");
+        assert_eq!(args, json!({"sessionId": "s_1"}));
         assert_eq!(
             parse_session(
                 &words(&["respond", "s_1", "--request", "r_1", "--choose", "allow"]),
@@ -1778,21 +1686,19 @@ mod tests {
 
     #[test]
     fn session_label_carries_both_halves_and_agent_run_takes_repeated_labels() {
+        let Command::Alias { alias, args } = parse_session(
+            &words(&[
+                "label", "s_1", "--remove", "old", "--add", "4090", "--add", "评审",
+            ]),
+            &selection(None),
+        )
+        .unwrap() else {
+            panic!("label did not use the alias");
+        };
+        assert_eq!(alias.name, "session.updateMeta");
         assert_eq!(
-            parse_session(
-                &words(&["label", "s_1", "--remove", "old", "--add", "4090", "--add", "评审"]),
-                &selection(None)
-            )
-            .unwrap(),
-            Command::SessionMeta {
-                name: "session.label",
-                session_id: "s_1".into(),
-                patch: SessionMetaPatch {
-                    add: Some(vec!["4090".into(), "评审".into()]),
-                    remove: Some(vec!["old".into()]),
-                    ..Default::default()
-                },
-            }
+            args,
+            json!({"sessionId": "s_1", "add": ["4090", "评审"], "remove": ["old"]})
         );
         for bad in [
             &["label", "s_1"][..],

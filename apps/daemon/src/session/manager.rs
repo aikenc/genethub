@@ -1689,17 +1689,8 @@ impl SessionManager {
 
     pub async fn summary(&self, session_id: &str) -> Result<SessionSummary> {
         let live = self.live(session_id).await?;
-        let status = *live.status.lock().await;
-        let mut summary = live
-            .meta
-            .lock()
-            .await
-            .summary_with_activity(status, live.activity_of(status));
-        summary.coordination = self.store.coordination(&summary.workspace_id, &summary.id);
-        summary.interaction_summary = Some(super::store::interaction_summary(
-            live.pending_permissions.lock().await.iter(),
-        ));
-        Ok(summary)
+        let meta = live.meta.lock().await.clone();
+        Ok(self.project_summary(&meta, Some(&live)).await)
     }
 
     /// Process ownership needs metadata, never a conversation rehydration.
@@ -1999,9 +1990,14 @@ impl SessionManager {
 
     /// Project existing execution and collaboration facts without reading message bodies.
     async fn project_meta(&self, meta: &SessionMeta) -> SessionSummary {
+        let live = self.sessions.read().await.get(&meta.id).cloned();
+        self.project_summary(meta, live.as_deref()).await
+    }
+
+    async fn project_summary(&self, meta: &SessionMeta, live: Option<&Live>) -> SessionSummary {
         // A suspended approval survives daemon restarts without a live
         // Agent process or client connection.
-        let (status, activity) = match self.sessions.read().await.get(&meta.id) {
+        let (status, activity) = match live {
             Some(live) => {
                 let status = *live.status.lock().await;
                 (status, live.activity_of(status))
@@ -2019,7 +2015,7 @@ impl SessionManager {
         };
         let mut summary = meta.summary_with_activity(status, activity);
         summary.coordination = self.store.coordination(&meta.workspace_id, &meta.id);
-        if let Some(live) = self.sessions.read().await.get(&meta.id) {
+        if let Some(live) = live {
             summary.interaction_summary = Some(super::store::interaction_summary(
                 live.pending_permissions.lock().await.iter(),
             ));

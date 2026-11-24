@@ -9,12 +9,10 @@ pub enum ViewMode {
     Directory,
     Agents,
     NativeRead,
+    NativeWatch,
     AgentRequests,
     Processes,
-    Update,
-    HubStatus,
     Devices,
-    Settings,
 }
 
 pub struct ViewRegistration {
@@ -35,15 +33,8 @@ const VIEWS: &[ViewRegistration] = &[
     view!("agents", Agents, "agent.list"),
     view!("agent-requests", AgentRequests, "agent.requests"),
     view!("workspace-list", Read, "workspace.list"),
-    view!("providers", Read, "provider.list"),
-    view!("access", Read, "access.list"),
-    view!("file-access", Read, "fileAccess.list"),
-    view!("speech-capabilities", Read, "speech.capabilities"),
-    view!("space-children", Read, "agentSpace.children"),
     view!("file-tree", FileTree),
     view!("git-status", Git),
-    view!("hub-status", HubStatus, "hub.status"),
-    view!("hub-machines", Read, "hub.machines"),
     view!("devices", Devices, "device.list"),
     view!(
         "processes",
@@ -51,7 +42,6 @@ const VIEWS: &[ViewRegistration] = &[
         "process.list",
         "process.workspaceList"
     ),
-    view!("settings", Settings, "settings.get"),
     view!("session-pages", Read, "session.page"),
     view!("session-list", Read, "session.list"),
     view!("session-changes", Read, "session.changes"),
@@ -67,7 +57,6 @@ const VIEWS: &[ViewRegistration] = &[
     view!("round.trunk.get", History),
     view!("round.trunk.batchGet", History),
     view!("directory", Directory),
-    view!("update", Update),
 ];
 
 /// One registration supplies the query type, data source and wire object key.
@@ -75,6 +64,15 @@ const VIEWS: &[ViewRegistration] = &[
 macro_rules! native_sync_views {
     ($register:ident) => {
         $register! {
+            "access" => ((), access, "access", false);
+            "file-access" => ((), file_access, "fileAccess", false);
+            "hub-status" => ((), hub_status_view, "status", false, hub_sync);
+            "settings" => ((), settings, "settings", false, settings_sync);
+            "update" => ((), update, "download", false, updates.projection);
+            "hub-machines" => ((), hub_machines, "machines", false);
+            "providers" => ((), providers, "providers", false);
+            "space-children" => (WorkspaceQuery, space_children, "children", false);
+            "speech-capabilities" => ((), speech_capabilities, "capabilities", false);
             "agent-logs" => (AgentLogQuery, agent_logs, "lines", true);
             "caller.authority" => ((), caller_authority, "authority", false);
             "diagnostics.snapshot" => ((), diagnostics, "diagnostics", false);
@@ -85,10 +83,19 @@ macro_rules! native_sync_views {
     };
 }
 
+macro_rules! native_mode {
+    () => {
+        NativeRead
+    };
+    ($($source:ident).+) => {
+        NativeWatch
+    };
+}
+
 macro_rules! registrations {
-    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal);)+) => {
+    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal $(, $($source:ident).+)?);)+) => {
         const NATIVE_READS: &[ViewRegistration] = &[$(ViewRegistration {
-            scope: $scope, mode: NativeRead, reads: &[], object: Some(($key, $bulk)),
+            scope: $scope, mode: native_mode!($($($source).+)?), reads: &[], object: Some(($key, $bulk)),
         },)+];
     };
 }

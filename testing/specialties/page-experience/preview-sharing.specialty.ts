@@ -1,3 +1,4 @@
+import type { HubStatus } from "@genehub/proto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomBytes } from "node:crypto";
@@ -46,8 +47,8 @@ defineSpecialty({
     const account = hub.browser();
     await hub.signInOwner(account); await hub.approvePairing(account, pair.data.userCode);
     await t.tools.waitUntil(async () => {
-      const status = await opened!.client.call({ type: "hub.status" });
-      return status?.type === "hubStatus" && status.data.state === "paired" && status.data.online;
+      const status = await opened!.client.readObject<HubStatus>("hub-status");
+      return status.state === "paired" && status.online;
     }, 45_000);
     // Share credentials stay in memory. Browser traces would capture fragment tokens.
     owner = await openBrowser({}, { trace: false });
@@ -140,10 +141,13 @@ defineSpecialty({
         visitorKey: crypto.randomUUID(), operation: { kind: "draft", id: secondId } } });
     } catch { foreignDraftRejected = true; }
     t.assertions.assert(foreignDraftRejected, "another browser with the same share received the visitor's feedback draft");
-    for (const request of [{ type: "workspace.list" as const }, { type: "session.list" as const, payload: { workspaceId: opened.workspaceId, includeArchived: false, lean: true } }, {type:"settings.get" as const}, {type:"pty.open" as const,payload:{workspaceId:opened.workspaceId,cols:80,rows:24}}]) {
+    for (const request of [{ type: "workspace.list" as const }, { type: "session.list" as const, payload: { workspaceId: opened.workspaceId, includeArchived: false, lean: true } }, {type:"pty.open" as const,payload:{workspaceId:opened.workspaceId,cols:80,rows:24}}]) {
       let denied = false; try { await shared.call(request); } catch { denied = true; }
       t.assertions.assert(denied, `share admitted machine RPC ${request.type}`);
     }
+    let settingsDenied = false;
+    try { await shared.readObject("settings"); } catch { settingsDenied = true; }
+    t.assertions.assert(settingsDenied, "share admitted the settings sync source");
     let denied = false;
     try { await shared.preview(opened.workspaceId, `${opened.rootHandle}/private.txt`); } catch { denied = true; }
     t.assertions.assert(denied, "share leaked an unrelated file");

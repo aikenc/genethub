@@ -1,3 +1,4 @@
+import type { AccessReport, FileAccessInfo } from "@genehub/proto";
 import { mkdir, writeFile, symlink, readFile, readdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { AssetPreviewError_, ProtocolError_ } from "@genehub/workbench/client";
@@ -19,19 +20,15 @@ defineJourney({
   let peer: Awaited<ReturnType<typeof openWorkspacePeer>> | undefined;
   try {
     const client = opened.client;
-    const access = await client.call({ type: "access.list" });
-    t.assertions.assert(access?.type === "access" && Array.isArray(access.data.items), "machine permission status did not use the authenticated state view");
+    const access = await client.readObject<AccessReport>("access");
+    t.assertions.assert(Array.isArray(access.items), "machine permission status did not use the authenticated state view");
     const read = (file: string) => client.preview("", file);
     const denied = async (file: string) => {
       let refused = false;
       try { await read(file); } catch (error) { refused = error instanceof AssetPreviewError_ && [403, 404].includes(error.status); }
       t.assertions.assert(refused, "file outside the effective directory policy was not refused");
     };
-    const directories = async () => {
-      const reply = await client.call({type: "fileAccess.list"});
-      if (reply?.type !== "fileAccess") throw new Error("directory list absent");
-      return reply.data;
-    };
+    const directories = () => client.readObject<FileAccessInfo>("file-access");
     t.assertions.assert(client.identity?.features?.includes("asset.preview.machine-file.v1"), "machine-file capability absent");
     const entry = path.join(opened.workspaceRoot, "entry.txt");
     await writeFile(entry, "exact machine bytes");

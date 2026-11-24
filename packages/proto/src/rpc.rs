@@ -122,13 +122,6 @@ pub enum Request {
         expected_revision: u64,
         operation: AgentSpaceOperation,
     },
-    /// The direct child Spaces this one may dispatch to.
-    ///
-    /// Refused unless the Space mounts an enabled `executor`, and never
-    /// reaches past a child that is itself an Executor: that subtree is the
-    /// child's own scheduling boundary.
-    #[serde(rename = "agentSpace.children", rename_all = "camelCase")]
-    AgentSpaceChildren { workspace_id: String },
     #[serde(rename = "session.list", rename_all = "camelCase")]
     SessionList {
         #[serde(default)]
@@ -433,9 +426,6 @@ pub enum Request {
         questions: Vec<crate::InteractionQuestion>,
     },
 
-    /// Non-secret provider metadata; available to session controllers.
-    #[serde(rename = "provider.list")]
-    ProviderList,
     #[serde(rename = "provider.operation", rename_all = "camelCase")]
     ProviderOperation {
         session_id: String,
@@ -443,8 +433,6 @@ pub enum Request {
     },
 
     // -- settings ----------------------------------------------------------
-    #[serde(rename = "settings.get")]
-    SettingsGet,
     /// Stores a provider credential on the machine.
     ///
     /// Write-only by design: the value never comes back out, so a client that
@@ -492,9 +480,6 @@ pub enum Request {
 
     // -- speech input ------------------------------------------------------
     /// Describes the stable GeneHub speech contract and this machine's
-    /// readiness without contacting the provider.
-    #[serde(rename = "speech.capabilities")]
-    SpeechCapabilities,
     /// Stores the Qwen3 prompt and project-local correction preferences.
     #[serde(rename = "speech.settings.setQwen3", rename_all = "camelCase")]
     SpeechSettingsSetQwen3 {
@@ -569,9 +554,6 @@ pub enum Request {
     UpdateDismiss,
 
     // -- hub ---------------------------------------------------------------
-    /// Whether this machine is paired, and how far a pairing in progress got.
-    #[serde(rename = "hub.status")]
-    HubStatus,
     /// Begins the device code flow. Returns as soon as there is a code to show;
     /// approval happens in a browser and completes in the background.
     #[serde(rename = "hub.pair", rename_all = "camelCase")]
@@ -598,9 +580,6 @@ pub enum Request {
     /// own. The daemon already has the strongest proof of ownership there is
     /// without a browser — its uplink credential — and already may exchange it
     /// for one of the owner's device sessions (`hub.claimLink`). Reading the
-    /// owner's machine list with it is therefore not a new permission.
-    #[serde(rename = "hub.machines")]
-    HubMachines,
     /// A one-time address for reaching one of them through the forwarding
     /// layer. Called again on every reconnect, because a ticket is spent by
     /// the connection that used it.
@@ -686,9 +665,6 @@ pub enum Request {
     #[serde(rename = "directory.mkdir", rename_all = "camelCase")]
     DirectoryMkdir { parent: String, name: String },
 
-    /// Effective machine directory allowlist. Paths remain on the authenticated peer.
-    #[serde(rename = "fileAccess.list")]
-    FileAccessList,
     /// Replace only manually configured directories, with optimistic concurrency.
     #[serde(rename = "fileAccess.configure", rename_all = "camelCase")]
     FileAccessConfigure {
@@ -696,9 +672,6 @@ pub enum Request {
         additional_directories: Vec<String>,
     },
 
-    /// What this machine's operating system currently allows the daemon to do.
-    #[serde(rename = "access.list")]
-    AccessList,
     /// Ask for the listed items (or every recommended one when `ids` is absent).
     #[serde(rename = "access.request", rename_all = "camelCase")]
     AccessRequest {
@@ -806,7 +779,6 @@ pub enum Reply {
         status: HubStatus,
         claim: HubClaim,
     },
-    HubMachines(Vec<HubMachine>),
     HubTicket(HubTicket),
     #[serde(rename_all = "camelCase")]
     Devices {
@@ -817,7 +789,6 @@ pub enum Reply {
     Claimed(DeviceCredential),
     RemoteAccess(RemoteAccess),
     Settings(Settings),
-    Providers(Vec<ProviderInfo>),
     ProviderOperation(crate::ProviderOperationReceipt),
     SpeechCapabilities(SpeechCapabilities),
     SpeechRuntimeStatus(SpeechRuntimeStatus),
@@ -850,7 +821,6 @@ pub enum Reply {
     Workspaces(Vec<WorkspaceInfo>),
     Directory(DirectoryListing),
     FileAccess(FileAccessInfo),
-    Access(AccessReport),
     AccessSetup(AccessSetupResult),
     #[serde(rename_all = "camelCase")]
     GitDiff {

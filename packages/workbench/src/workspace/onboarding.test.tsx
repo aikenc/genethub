@@ -24,7 +24,7 @@ vi.mock("../protocol/summary-directory", async (original) => {
  * greyed out and no explanation. These cases exist so that cannot come back.
  */
 
-type PickerRequest = Request | { type: "directory.list"; payload: { path: string | null } };
+type PickerRequest = Request | { type: "hub-status" | "settings" } | { type: "directory.list"; payload: { path: string | null } };
 
 function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: never) => Reply>>) {
   const calls: PickerRequest[] = [];
@@ -40,10 +40,10 @@ function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: nev
     setDataChannelEnabled() {},
     setRtcEnabled() {},
     call,
-    readObject: async (_scope: "directory.list", payload: { path: string | null }) => {
-      const result = await call({ type: "directory.list", payload });
-      if (result?.type !== "directory") throw new Error("设备没有返回目录列表");
-      return result.data;
+    readObject: async (scope: "directory.list" | "settings" | "hub-status", payload: { path: string | null }) => {
+      const result = await call(scope === "directory.list" ? { type: scope, payload } : {type: scope});
+      if (result && "data" in result) return result.data;
+      return null;
     },
     connect: () => {
       // Real sockets fire "ready" after the handshake; do the same so attach
@@ -74,6 +74,7 @@ function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: nev
     onPty: () => () => {},
     onNotice: () => () => {},
     observeView: () => () => {},
+    observeObject: () => () => {},
     onStateChange: (listener: (state: string) => void) => {
       onState = listener;
       return () => {};
@@ -176,7 +177,7 @@ describe("the first run", () => {
     const { client } = stubClient({
       "agent.list": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace.list": () => ({ type: "workspaces", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     (client as { connect: () => void }).connect = () => {};
     render(<App host={hostWith()} connect={() => client} />);
@@ -189,7 +190,7 @@ describe("the first run", () => {
     const { client, calls } = stubClient({
       "agent.list": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace.list": () => ({ type: "workspaces", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "workspace.open": () => ({
         type: "workspace",
         data: workspace("w1", "app", "/home/me/app", true),
@@ -214,7 +215,7 @@ describe("the first run", () => {
     const { client, calls } = stubClient({
       "agent.list": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace.list": () => ({ type: "workspaces", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "workspace.open": () => ({
         type: "workspace",
         data: {
@@ -252,7 +253,7 @@ describe("the first run", () => {
     const { client } = stubClient({
       "agent.list": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace.list": () => ({ type: "workspaces", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     const pickDirectory = vi.fn(async () => "/local/path");
     await start(
@@ -279,7 +280,7 @@ describe("the first run", () => {
     const { client, calls } = stubClient({
       "agent.list": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace.list": () => ({ type: "workspaces", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "workspace.open": () => ({
         type: "workspace",
         data: workspace("w1", "app", "/srv/app", false),
@@ -322,7 +323,7 @@ describe("the first run", () => {
         data: [workspace("w1", "current", "/srv/current", false)],
       }),
       "session.list": () => ({ type: "sessions", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "directory.list": (payload: { path: string | null }) => ({
         type: "directory",
         data: {
@@ -351,7 +352,7 @@ describe("the first run", () => {
     const { client, calls } = stubClient({
       "agent.list": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace.list": () => ({ type: "workspaces", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "directory.list": (payload: { path: string | null }) => ({
         type: "directory",
         data: {
@@ -380,7 +381,7 @@ describe("the first run", () => {
     const { client, calls } = stubClient({
       "agent.list": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace.list": () => ({ type: "workspaces", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "workspace.open": () => ({
         type: "workspace",
         data: {
@@ -429,7 +430,7 @@ describe("the first run", () => {
     const { client, calls } = stubClient({
       "agent.list": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace.list": () => ({ type: "workspaces", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.list": () => ({ type: "sessions", data: [] }),
       "directory.list": (payload: { path: string | null }) => {
         if (payload.path === "") {
@@ -479,7 +480,7 @@ describe("the first run", () => {
     const { client, calls } = stubClient({
       "agent.list": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace.list": () => ({ type: "workspaces", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.list": () => ({ type: "sessions", data: [] }),
       "directory.list": () => ({
         type: "directory",
@@ -532,7 +533,7 @@ describe("the first run", () => {
     const { client } = stubClient({
       "agent.list": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace.list": () => ({ type: "workspaces", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.list": () => ({ type: "sessions", data: [] }),
       "directory.list": () => ({
         type: "directory",
@@ -570,8 +571,8 @@ describe("the first run", () => {
         data: [workspace("w1", "app", "/home/me/app", true)],
       }),
       "session.list": () => ({ type: "sessions", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
-      "settings.get": () => ({ type: "settings", data: { lanEnabled: false, presets: [], providers: [] } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "settings": () => ({ type: "settings", data: { lanEnabled: false, presets: [], providers: [] } }),
     });
     await start(client, hostWith());
 
@@ -607,7 +608,7 @@ describe("the first run", () => {
         data: [workspace("w1", "app", "/home/me/app", true)],
       }),
       "session.list": () => ({ type: "sessions", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     await start(client, hostWith());
 
@@ -634,7 +635,7 @@ describe("the first run", () => {
         data: [workspace("w1", "GeneHub", "/home/me/GeneHub", false)],
       }),
       "session.list": () => ({ type: "sessions", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.create": () => ({ type: "session", data: session("s1", 0) }),
     });
     await start(client, hostWith());
@@ -658,7 +659,7 @@ describe("the first run", () => {
         data: [workspace("w1", "GeneHub", "/home/me/GeneHub", false)],
       }),
       "session.list": () => ({ type: "sessions", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.create": () => ({ type: "session", data: session("s1", 0) }),
     });
     await start(client, hostWith());
@@ -691,7 +692,7 @@ describe("the first run", () => {
         data: [workspace("w1", "GeneHub", "/home/me/GeneHub", false)],
       }),
       "session.list": () => ({ type: "sessions", data: [] }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.create": () => ({
         type: "session",
         data: { ...session("s1", 0), title: undefined },
@@ -713,7 +714,7 @@ describe("the first run", () => {
         type: "workspaces",
         data: [workspace("w1", "app", "/home/me/app", true)],
       }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.list": () => ({
         type: "sessions",
         data: [session("older", 10), session("newest", 99), session("middle", 50)],
@@ -740,7 +741,7 @@ describe("the first run", () => {
         type: "workspaces",
         data: [workspace("w1", "app", "/home/me/app", true)],
       }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.list": () => ({
         type: "sessions",
         data: [session("older", 10), session("newest", 99)],
@@ -786,7 +787,7 @@ describe("a stopped interaction", () => {
           },
         ],
       }),
-      "hub.status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
+      "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     await start(client, hostWith());
     await waitFor(() => expect(useWorkbench.getState().activeSessionId).toBe("s1"));

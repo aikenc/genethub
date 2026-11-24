@@ -1,3 +1,4 @@
+import type { Settings } from "@genehub/proto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defineSpecialty } from "../../framework/public.ts";
@@ -63,11 +64,11 @@ defineSpecialty({
       do {
         const before = performance.now();
         const [settings, detail] = await Promise.all([
-          opened.client.call({ type: "settings.get" }),
+          opened.client.readObject<Settings>("settings"),
           opened.client.call({ type: "session.get", payload: { sessionId: target, recentRounds: 1 } }),
         ]);
         samples.push(performance.now() - before);
-        t.assertions.assert(settings?.type === "settings" && detail?.type === "snapshot" && detail.data.summary.id === target, "small request lost its result");
+        t.assertions.assert(Array.isArray(settings.providers) && detail?.type === "snapshot" && detail.data.summary.id === target, "small request lost its result");
         await new Promise(resolve => setTimeout(resolve, 100));
       } while (performance.now() - started < 12_000);
     })();

@@ -1,3 +1,4 @@
+import type { WorkspaceInfo } from "@genehub/proto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
@@ -222,11 +223,9 @@ defineSpecialty(
         !projectChildren.ids.includes(ids.helper),
         "the project reached past a subteam into its Workers",
       );
-      const syncedChildren = await opened.client.call({
-        type: "agentSpace.children", payload: { workspaceId: ids.project },
-      });
+      const syncedChildren = await opened.client.readObject<WorkspaceInfo[]>("space-children", { workspaceId: ids.project });
       t.assertions.assert(
-        syncedChildren?.type === "workspaces" && syncedChildren.data.map(row => row.id).sort().join(",") === projectChildren.ids.join(","),
+        syncedChildren.map(row => row.id).sort().join(",") === projectChildren.ids.join(","),
         "network state view and local CLI disagreed about schedulable workers",
       );
       const subteamChildren = childrenOf(ids.subteam);

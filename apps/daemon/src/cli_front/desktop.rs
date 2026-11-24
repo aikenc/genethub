@@ -55,15 +55,8 @@ async fn route(args: &[String]) -> i32 {
         Ok(rpc) => rpc,
         Err(code) => return code,
     };
-    let status = match rpc.call(Request::HubStatus).await {
-        Ok(Reply::HubStatus(status)) => status,
-        Ok(other) => {
-            return output::fail(CliFailure::business(
-                "internal",
-                format!("unexpected reply for hub.status: {other:?}"),
-                None,
-            ))
-        }
+    let status = match rpc.read_data("hub-status", None).await {
+        Ok(status) => status,
         Err(error) => {
             return output::fail(CliFailure::business("internal", format!("{error:#}"), None))
         }

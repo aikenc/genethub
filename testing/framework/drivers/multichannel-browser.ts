@@ -1,3 +1,4 @@
+import type { HubStatus } from "@genehub/proto";
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -48,8 +49,8 @@ export async function openMultichannelBrowser(t: CaseContext, mode: "rendezvous"
       if (pairing?.type !== "hubStatus" || pairing.data.state !== "pairing") throw new Error("public hub.pair did not begin pairing");
       await hub.approvePairing(owner, pairing.data.userCode);
       await t.tools.waitUntil(async () => {
-        const status = await opened!.client.call({ type: "hub.status" });
-        return status?.type === "hubStatus" && status.data.state === "paired";
+        const status = await opened!.client.readObject<HubStatus>("hub-status");
+        return status.state === "paired";
       }, 45000);
       let machineId = "";
       await t.tools.waitUntil(async () => {

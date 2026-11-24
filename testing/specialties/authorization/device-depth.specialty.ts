@@ -1,3 +1,4 @@
+import type { Settings } from "@genehub/proto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -86,8 +87,8 @@ authCase(
       t.assertions.assert(a?.name === "shared-name" && b?.name === "shared-name", `missing devices: ${JSON.stringify(listed)}`);
       t.assertions.assert(a && b && !("grants" in a) && !("grants" in b), "live devices retain obsolete grant levels");
       t.assertions.assert(first.credential.secret !== second.credential.secret, "distinct devices shared a credential");
-      const replies = await Promise.all([first.client.call({ type: "settings.get" }), second.client.call({ type: "settings.get" })]);
-      t.assertions.assert(replies.every(reply => reply?.type === "settings"), "one full device could not read settings");
+      const replies = await Promise.all([first.client.readObject<Settings>("settings"), second.client.readObject<Settings>("settings")]);
+      t.assertions.assert(replies.every(reply => Array.isArray(reply.providers)), "one full device could not read settings");
     } finally {
       first.client.close(); second.client.close();
     }

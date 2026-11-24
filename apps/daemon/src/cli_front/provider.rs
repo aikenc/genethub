@@ -17,11 +17,18 @@ async fn execute(
     args: &[String],
     selection: &Selection,
 ) -> Result<(&'static str, serde_json::Value), CliFailure> {
+    if matches!(args, [verb] if verb == "list") {
+        let rpc = super::query::connect_selected(selection).await?;
+        let providers = rpc
+            .read_object("providers", None)
+            .await
+            .map_err(super::query::rpc_error)?;
+        return Ok(("provider.list", json!({"providers": providers})));
+    }
     let request = parse(args)?;
     let rpc = super::query::connect_selected(selection).await?;
     let reply = rpc.call(request).await.map_err(super::query::rpc_error)?;
     match reply {
-        Reply::Providers(providers) => Ok(("provider.list", json!({"providers":providers}))),
         Reply::ProviderOperation(receipt) => Ok((
             match args.first().map(String::as_str) {
                 Some("configure") => "provider.configure",
@@ -31,16 +38,13 @@ async fn execute(
             json!({"operation":receipt}),
         )),
         other => Err(super::query::unexpected_reply(
-            "provider metadata or operation",
+            "provider operation receipt",
             &other,
         )),
     }
 }
 
 fn parse(args: &[String]) -> Result<Request, CliFailure> {
-    if matches!(args, [verb] if verb == "list") {
-        return Ok(Request::ProviderList);
-    }
     let [verb, id, rest @ ..] = args else {
         return Err(usage());
     };

@@ -197,7 +197,7 @@ describe("Qwen3 speech review flow", () => {
 
     const call = vi.fn(async (request: { type: string }) => {
       order.push(request.type);
-      if (request.type === "speech.capabilities") {
+      if (request.type === "speech-capabilities") {
         return {
           type: "speechCapabilities",
           data: {
@@ -237,7 +237,7 @@ describe("Qwen3 speech review flow", () => {
     const commit = vi.fn();
     const client = { call, readObject: async (type: string) => {
       const reply = await call({ type });
-      if (reply?.type !== "speechContext") throw new Error("speech context fixture missing");
+      if (reply?.type !== "speechContext" && reply?.type !== "speechCapabilities") throw new Error("speech view fixture missing");
       return reply.data;
     } } as unknown as Client;
     const { result } = renderHook(() =>
@@ -286,7 +286,7 @@ describe("Qwen3 speech review flow", () => {
     );
 
     const call = vi.fn(async (request: { type: string }) => {
-      if (request.type === "speech.capabilities") {
+      if (request.type === "speech-capabilities") {
         return {
           type: "speechCapabilities",
           data: {
@@ -335,7 +335,7 @@ describe("Qwen3 speech review flow", () => {
     });
     const client = { call, readObject: async (type: string) => {
       const reply = await call({ type });
-      if (reply?.type !== "speechContext") throw new Error("speech context fixture missing");
+      if (reply?.type !== "speechContext" && reply?.type !== "speechCapabilities") throw new Error("speech view fixture missing");
       return reply.data;
     } } as unknown as Client;
     const commit = vi.fn();
@@ -492,7 +492,7 @@ describe("Qwen3 speech review flow", () => {
     vi.mocked(SpeechTranscription.open).mockResolvedValue(transcription as never);
 
     const call = vi.fn(async (request: { type: string }) => {
-      if (request.type === "speech.capabilities") {
+      if (request.type === "speech-capabilities") {
         return {
           type: "speechCapabilities",
           data: {
@@ -531,7 +531,7 @@ describe("Qwen3 speech review flow", () => {
     });
     const client = { call, readObject: async (type: string) => {
       const reply = await call({ type });
-      if (reply?.type !== "speechContext") throw new Error("speech context fixture missing");
+      if (reply?.type !== "speechContext" && reply?.type !== "speechCapabilities") throw new Error("speech view fixture missing");
       return reply.data;
     } } as unknown as Client;
     const commit = vi.fn();

@@ -175,16 +175,24 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         ViewMode::History if request.known_items.is_none() => {
             handle_read_view(stream, services, request).await
         }
-        ViewMode::NativeRead if !request.watch && request.known_items.is_none() => {
-            let mut request = request;
+        ViewMode::NativeRead | ViewMode::NativeWatch
+            if request.known_items.is_none()
+                && (!request.watch && view.mode == ViewMode::NativeRead
+                    || base_view && view.mode == ViewMode::NativeWatch) =>
+        {
             let caller = services.principal();
-            match crate::router::views::snapshot(
-                &services.state,
-                &caller,
-                &request.scope,
-                request.query.take(),
-            )
-            .await
+            let state = &services.state;
+            let scope = request.scope.clone();
+            if let Some(source) = crate::router::views::registered_projection(state, &scope) {
+                return handle_projection(stream, services, source, request, || async {
+                    crate::router::views::snapshot(state, &caller, &scope, None)
+                        .await
+                        .map_err(|error| anyhow::anyhow!(error.message))
+                })
+                .await;
+            }
+            match crate::router::views::snapshot(state, &caller, &scope, request.query.clone())
+                .await
             {
                 Ok(objects) => finish_snapshot(stream, services, &request, objects).await,
                 Err(error) => super::endpoint::send_protocol_error(stream, error).await,
@@ -197,7 +205,10 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             if base_view
                 && !matches!(
                     source,
-                    ViewMode::Read | ViewMode::Directory | ViewMode::NativeRead
+                    ViewMode::Read
+                        | ViewMode::Directory
+                        | ViewMode::NativeRead
+                        | ViewMode::NativeWatch
                 )
                 && (source != ViewMode::Processes || request.watch) =>
         {
@@ -245,10 +256,7 @@ async fn handle_machine_view(
         Agents => &state.agent_sync,
         AgentRequests => &state.registry.request_sync.view,
         Processes => &state.processes.projection,
-        Update => &state.updates.projection,
-        HubStatus => &state.hub_sync,
         Devices => &state.devices.projection,
-        Settings => &state.settings_sync,
         _ => anyhow::bail!("unregistered projection source"),
     };
     let observation = (kind == Processes).then(|| {
@@ -263,7 +271,7 @@ async fn handle_machine_view(
         )
     });
     let query = match kind {
-        AgentRequests | Update => None,
+        AgentRequests => None,
         _ => Some(genehub_proto::session_views::read_request(
             &request.scope,
             None,
@@ -272,7 +280,6 @@ async fn handle_machine_view(
     handle_projection(stream, services, source, request, || async {
         let reply = match kind {
             AgentRequests => Reply::AgentRequests(state.registry.requests()),
-            Update => Reply::UpdateDownload(state.updates.state()),
             _ => match crate::router::handle(
                 state,
                 services.access.transport,

@@ -1,3 +1,4 @@
+import type { Settings } from "@genehub/proto";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
@@ -18,8 +19,8 @@ defineJourney(
     try {
       const listed = await paired.client.call({ type: "workspace.list" });
       t.assertions.assert(listed?.type === "workspaces", "full grant lost workspace.list");
-      const settings = await paired.client.call({ type: "settings.get" });
-      t.assertions.assert(settings?.type === "settings", `settings.get returned ${settings?.type}`);
+      const settings = await paired.client.readObject<Settings>("settings");
+      t.assertions.assert(Array.isArray(settings.providers), "settings source did not return providers");
     } finally {
       paired.client.close();
       opened.client.close();

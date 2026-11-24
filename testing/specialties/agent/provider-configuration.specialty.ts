@@ -1,3 +1,4 @@
+import type { ProviderInfo } from "@genehub/proto";
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -199,8 +200,8 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.stop",
     await operation(s, { type: "prepare", actionId: humanCancel, draft: pending.draft });
     await s.client.call({ type: "session.respondPermission", payload: { sessionId: s.sessionId, requestId: "provider-" + humanCancel, outcome: { outcome: "canceled" } } });
     await t.assertions.expectProtocolCode(() => operation(s, { type: "submit", actionId: humanCancel, approved: true, apiKey: "late-canceled-input" }), "badRequest");
-    const providers = await s.client.call({ type: "provider.list" });
-    t.assertions.assert(providers?.type === "providers" && !providers.data.some(p => p.id === "fixture-provider"), "stopped plan created a provider");
+    const providers = await s.client.readObject<ProviderInfo[]>("providers");
+    t.assertions.assert(Array.isArray(providers) && !providers.some(p => p.id === "fixture-provider"), "stopped plan created a provider");
     await s.client.call({ type: "settings.setProvider", payload: { providerId: "legacy", apiKey: "old-legacy", baseUrl: s.mock.origin, label: "Legacy", dialect: "openai", models: ["mock-llm"] } });
     const nextUrl = s.mock.origin + "/another-endpoint";
     const changed = await s.client.call({ type: "settings.setProvider", payload: { providerId: "legacy", apiKey: null, baseUrl: nextUrl, label: null, dialect: null, models: null } });

@@ -1,4 +1,4 @@
-import type { SpeechContextPack } from "@genehub/proto";
+import type { SpeechCapabilities, SpeechContextPack } from "@genehub/proto";
 import { chmodSync, copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -103,7 +103,7 @@ defineSpecialty(
   meta(
     "specialty.wasm.speech.capabilities-do-not-hang",
     "speech.capabilities on the wasm guest returns a structured reply instead of parking the fiber",
-    "the reply type is speechCapabilities and arrives in under 5s",
+    "the sync scope returns the typed runtime and protocol version in under 5s",
     ["speech host call blocks the instance", "speech panics on wasm"],
     15_000,
   ),
@@ -112,9 +112,9 @@ defineSpecialty(
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       const began = Date.now();
-      const reply = await opened.client.call({ type: "speech.capabilities" });
+      const reply = await opened.client.readObject<SpeechCapabilities>("speech-capabilities");
       t.assertions.assert(Date.now() - began < 5_000, "speech.capabilities blocked the guest");
-      t.assertions.assert(reply?.type === "speechCapabilities", `speech.capabilities returned ${reply?.type}`);
+      t.assertions.assert(typeof reply.protocolVersion === "number" && typeof reply.runtime?.id === "string", "speech-capabilities returned an invalid runtime");
       const context = await opened.client.readObject<SpeechContextPack>("speech.context.preview", {
         workspaceId: opened.workspaceId, draft: "请检查现有项目",
       });

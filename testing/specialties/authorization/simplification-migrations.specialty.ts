@@ -1,3 +1,4 @@
+import type { Settings } from "@genehub/proto";
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { connectProductClient, daemonEndpoint, defineSpecialty, runGenet, type CaseContext } from "../../framework/public.ts";
@@ -35,7 +36,7 @@ migration("devices", "Old full credentials survive; restricted and unknown crede
     const list=await fresh.call({type:"device.list"});
     t.assertions.assert(list?.type==="devices"&&list.data.devices.length===1&&list.data.devices[0]?.id===full.deviceId,"old restricted authority widened or full identity lost");
     const preserved=await t.flows.main.connectDevice(opened.daemon,full.credential,"returning-full");
-    try { t.assertions.assert((await preserved.call({type:"settings.get"}))?.type==="settings","full credential could not configure"); } finally {preserved.close();}
+    try { t.assertions.assert(Array.isArray((await preserved.readObject<Settings>("settings")).providers),"full credential could not configure"); } finally {preserved.close();}
     await Promise.all([limited.credential,future.credential,unknown.credential].map(async credential => {
       let refused=false;
       try {const wronglyAccepted=await t.flows.main.connectDevice(opened.daemon,credential,"retired-legacy");wronglyAccepted.close();} catch {refused=true;}
@@ -138,7 +139,7 @@ migration("invitation-write-failure", "A failed credential write publishes no de
     const persisted=JSON.parse(readFileSync(file,"utf8"));
     t.assertions.assert(persisted.devices.some((d:{id:string})=>d.id===retry.deviceId)&&persisted.devices.length===2,"retry returned before durable credential publication");
     const peer=await t.flows.main.connectDevice(opened.daemon,retry,"successful-retry");
-    try{t.assertions.assert((await peer.call({type:"settings.get"}))?.type==="settings","durable retry is not a full credential");}finally{peer.close();}
+    try{t.assertions.assert(Array.isArray((await peer.readObject<Settings>("settings")).providers),"durable retry is not a full credential");}finally{peer.close();}
   } finally {
     if(blocked)rmdirSync(file);
     if(displaced)renameSync(backup,file);

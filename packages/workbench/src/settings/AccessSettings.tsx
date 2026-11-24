@@ -55,9 +55,7 @@ export function AccessSettings({ client }: { client: Client }) {
   const refresh = useCallback(async () => {
     setProblem("");
     try {
-      const reply = await client.call({ type: "access.list" });
-      if (reply?.type !== "access") throw new Error("设备没有返回权限状态");
-      setReport(reply.data);
+      setReport(await client.readObject<AccessReport>("access"));
     } catch (error) {
       setProblem(error instanceof Error ? error.message : String(error));
     }

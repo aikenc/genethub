@@ -1,3 +1,4 @@
+import type { HubStatus } from "@genehub/proto";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, createPublicKey, randomBytes } from "node:crypto";
 import { once } from "node:events";
@@ -212,8 +213,8 @@ async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | 
     if (paired?.type !== "hubStatus" || paired.data.state !== "pairing") throw new Error("source pairing failed");
     await hub.approvePairing(secureAccount, paired.data.userCode);
     await t.tools.waitUntil(async () => {
-      const status = await opened!.client.call({ type: "hub.status" });
-      return status?.type === "hubStatus" && status.data.state === "paired" && status.data.online;
+      const status = await opened!.client.readObject<HubStatus>("hub-status");
+      return status.state === "paired" && status.online;
     }, 45_000);
     // The Hub's relay presence is an independent readiness witness. Do not open
     // a preview to find out whether the supervisor has already connected.

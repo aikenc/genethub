@@ -50,13 +50,8 @@ async fn status() -> i32 {
         Ok(rpc) => rpc,
         Err(code) => return code,
     };
-    match rpc.call(Request::HubStatus).await {
-        Ok(Reply::HubStatus(status)) => ok(serde_json::to_value(status).unwrap_or_default()),
-        Ok(other) => fail(
-            "internal",
-            &format!("unexpected reply for hub.status: {other:?}"),
-            EXIT_FAILED,
-        ),
+    match rpc.read_object("hub-status", None).await {
+        Ok(status) => ok(status),
         Err(error) => fail("internal", &format!("{error:#}"), EXIT_FAILED),
     }
 }
@@ -197,17 +192,6 @@ async fn unpair() -> i32 {
     }
 }
 
-/// Shared by `genet status` so the overview can attach a hub summary without
-/// inventing a second code path.
-#[allow(dead_code)]
-pub async fn status_value() -> Option<serde_json::Value> {
-    let rpc = Rpc::connect().await.ok()?;
-    match rpc.call(Request::HubStatus).await.ok()? {
-        Reply::HubStatus(status) => serde_json::to_value(status).ok(),
-        _ => None,
-    }
-}
-
 struct LoginOptions {
     hub_url: String,
     name: Option<String>,
@@ -286,11 +270,9 @@ fn warn_if_cross_channel(hub_url: &str) {
 }
 
 async fn fetch_status(rpc: &Rpc) -> Result<HubStatus, String> {
-    match rpc.call(Request::HubStatus).await {
-        Ok(Reply::HubStatus(status)) => Ok(status),
-        Ok(other) => Err(format!("unexpected reply for hub.status: {other:?}")),
-        Err(error) => Err(format!("{error:#}")),
-    }
+    rpc.read_data("hub-status", None)
+        .await
+        .map_err(|error| format!("{error:#}"))
 }
 
 /// Frozen stdout shape for `hub login` / `hub link` (`genethub-cli.md` §4.1).

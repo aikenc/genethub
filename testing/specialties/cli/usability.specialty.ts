@@ -78,22 +78,25 @@ check("discovery-contracts", "Help and schemas describe real public command beha
       const schema = (await json(opened, ["schema", cap.name])).data.command;
       t.assertions.assert(cap.requiresDaemon === schema.requiresDaemon && cap.routable === schema.routable, "capability and schema disagree");
     }
-    const stateSchema = (await json(opened, ["schema", "session.get"])).data.command.outputSchema.properties.data;
-    const state = (await json(opened, ["session", "get", sample])).data;
-    t.assertions.assert(stateSchema.required.includes("summary") && !Object.hasOwn(state, "session"), "default get schema hides the state-reader migration");
-    for (const field of stateSchema.properties.summary.required) {
-      t.assertions.assert(Object.hasOwn(state.summary, field), `state schema requires absent field ${field}`);
-    }
+    const stateSchema = (await json(opened, ["schema", "session.get"])).data.command.outputSchema;
+    const state = await json(opened, ["session", "get", sample]);
+    t.assertions.assert(stateSchema.properties.schema.const === "genet.cli/v1" && state.type === "session.get",
+      "summary reply does not have the published CLI envelope");
+    t.assertions.assert(state.data.summary?.id === sample && !Object.hasOwn(state.data, "session"), "summary read loaded a different session or a transcript");
+
     const listSchema = (await json(opened, ["schema", "session.list"])).data.command;
-    const dataSchema = listSchema.outputSchema.properties.data;
-    t.assertions.assert(dataSchema.properties.nextCursor.description.includes("--cursor") && dataSchema.properties.cursor.description.includes("--since"), "schema confuses page and sync cursors");
     t.assertions.assert(listSchema.inputSchema.properties.lean.description.includes("legacy"), "legacy field projection is advertised as a query scope");
+    t.assertions.assert(listSchema.inputSchema.properties.cursor && listSchema.inputSchema.properties.since, "page and observation cursors are not discoverable");
     for (const flags of [[], ["--active", "--include-archived"], ["--workspace", opened.workspaceId, "--since", "start"]]) {
-      const data = (await json(opened, ["session", "list", ...flags])).data;
-      for (const field of dataSchema.required) t.assertions.assert(Object.hasOwn(data, field), `list schema requires absent field ${field}`);
-      const matching = dataSchema.oneOf.filter((variant: {required: string[]; not: {required: string[]}}) =>
-        variant.required.every(field => Object.hasOwn(data, field)) && !variant.not.required.every(field => Object.hasOwn(data, field)));
-      t.assertions.assert(matching.length === 1 && typeof data.complete === "boolean" && Array.isArray(data.sessions), "real list data does not match exactly one published page/sync shape");
+      const { type, data } = await json(opened, ["session", "list", ...flags]);
+      t.assertions.assert(type === "session.list" && typeof data.complete === "boolean" &&
+        typeof data.machineId === "string" && Array.isArray(data.sessions), "list lost source, completeness or rows");
+      const delta = flags.includes("--since");
+      t.assertions.assert(delta
+        ? typeof data.cursor === "string" && !Object.hasOwn(data, "nextCursor") &&
+          Array.isArray(data.removed) && typeof data.reset === "boolean" && data.workspaceIds.includes(opened.workspaceId)
+        : Object.hasOwn(data, "nextCursor") && !Object.hasOwn(data, "cursor"),
+        "history page and incremental cursors cannot be distinguished");
     }
     const invalidPage = await command(opened, ["session", "list", "--limit", "10", "--label", "tag"]);
     const filterMessage = records(invalidPage.stdout).at(-1)?.error as {message?: string} | undefined;

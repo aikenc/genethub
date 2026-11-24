@@ -1,3 +1,4 @@
+import type { Settings } from "@genehub/proto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { WebSocketLike } from "@genehub/workbench/client";
@@ -208,16 +209,15 @@ defineSpecialty({
       t.assertions.assert(!replyConsumed, "fault missed the action response");
       initiator.close();
       await Promise.allSettled([creation]);
-      const before = await opened.client.call({ type: "settings.get" });
-      if (before?.type !== "settings") throw Error("missing Agent preferences");
+      const before = await opened.client.readObject<Settings>("settings");
       const settings = await opened.client.call({
         type: "settings.setAgentPreferences",
         payload: { preferences: {
-          runtimes: {}, ...before.data.agentPreferences,
-          disabledAgentIds: [...(before.data.agentPreferences?.disabledAgentIds ?? []), "genet"],
+          runtimes: {}, ...before.agentPreferences,
+          disabledAgentIds: [...(before.agentPreferences?.disabledAgentIds ?? []), "genet"],
         } },
       });
-      t.assertions.assert(settings?.type === "settings", "could not disable the original route");
+      t.assertions.assert(Array.isArray(settings.providers), "could not disable the original route");
       const retried = await opened.client.call(request);
       t.assertions.assert(retried?.type === "session" && retried.data.id === committedId,
         "a confirmed commit could not be retrieved after its route was disabled");
