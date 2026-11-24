@@ -45,6 +45,8 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
     if (handler) return handler((request as { payload?: never }).payload as never);
     return undefined;
   };
+  const initialSettings = answer({ type: "settings" });
+  let currentSettings = initialSettings?.type === "settings" ? initialSettings.data : undefined;
   const observe = (request: PanelFixture, listener: (reply: PanelReply | undefined) => void) => {
     calls.push(request);
     const publish = () => listener(answer(request));
@@ -61,7 +63,10 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       const request = { type: name, payload } as PanelFixture;
       calls.push(request);
       const reply = answer(request);
-      if (reply?.type === "settings") for (const listener of settingsListeners) listener(reply.data);
+      if (reply?.type === "settings") {
+        currentSettings = reply.data;
+        for (const listener of settingsListeners) listener(currentSettings);
+      }
       if (request.type === "git.commit" && reply?.type === "gitCommit") {
         for (const publish of observed) publish();
         return reply.data.commit;
@@ -72,7 +77,8 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       calls.push(request);
       const result = answer(request);
       if (result?.type === "settings") {
-        for (const listener of settingsListeners) listener(result.data);
+        currentSettings = result.data;
+        for (const listener of settingsListeners) listener(currentSettings);
         return { type: "ack" };
       }
       return result;
@@ -113,13 +119,7 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
         return { snapshot: () => reply?.type === "hubStatus" ? reply.data : undefined, subscribe: () => () => {} };
       }
       if (scope === "settings") {
-        const value = () => {
-          const reply = answer({ type: scope });
-          return reply?.type === "settings" ? reply.data : undefined;
-        };
-        return { snapshot: value, subscribe: (listener: (data: unknown) => void) => {
-          const settings = value();
-          if (settings) listener(settings);
+        return { snapshot: () => currentSettings, subscribe: (listener: (data: unknown) => void) => {
           settingsListeners.add(listener);
           return () => { settingsListeners.delete(listener); };
         } };
@@ -165,15 +165,14 @@ function install(client: Client) {
     sessions: [],
     activeWorkspaceId: "w1",
     activeSessionId: null,
-    settings: null,
+    preferenceEdit: null,
     agents: [],
   });
-  client.watchScope("settings").subscribe(settings => useWorkbench.setState({ settings }));
 }
 
 beforeEach(() => {
   useWorkbench.setState({
-    settings: null,
+    preferenceEdit: null,
     log: null,
     update: null,
     updating: false,
@@ -775,7 +774,7 @@ describe("the settings panel", () => {
     const before = calls.filter((call) => call.type === "agent.refresh").length;
     await userEvent.click(screen.getByTestId("add-provider"));
     await waitFor(() => {
-      expect(useWorkbench.getState().settings?.providers.some(provider => provider.id === "openai" && provider.hasApiKey)).toBe(true);
+      expect(client.watchScope("settings").snapshot()?.providers.some(provider => provider.id === "openai" && provider.hasApiKey)).toBe(true);
       expect(calls.filter((call) => call.type === "agent.refresh")).toHaveLength(before);
     });
   });

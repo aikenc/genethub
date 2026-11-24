@@ -125,7 +125,7 @@ function seedStore(
 ) {
   useWorkbench.setState({
     agents,
-    settings: { agentPreferences: preferences } as never,
+    preferenceEdit: preferences,
     agentConfig: null,
     setAgentPreferences: callbacks.onSavePreferences,
     refreshAgents: async () => callbacks.onRefreshAgents(),
@@ -352,7 +352,7 @@ describe("the exact model composer control", () => {
     act(() => {
       useWorkbench.setState({
         agents: refreshedAgents,
-        settings: { agentPreferences: refreshedPreferences } as never,
+        preferenceEdit: refreshedPreferences,
       });
     });
 

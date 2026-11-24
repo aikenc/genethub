@@ -65,7 +65,7 @@ import {
 } from "./roundGallery";
 import { buildSelectionCopy } from "./selectionCopy";
 import { localValue, saveLocalValue, markContentRead, type ReadingPosition } from "./localConversation";
-import { useWorkbench } from "./store";
+import { useAgentPreferences, useWorkbench } from "./store";
 import { resolveArtifactRef } from "../preview/resolveArtifactRef";
 import type { PendingMessage, TimelineState } from "./timeline";
 import { kindEmoji, kindLabel, ToolCallView } from "./ToolCall";
@@ -302,7 +302,7 @@ export function TimelineView({
   const sessions = useWorkbench((workbench) => workbench.sessions);
   const agents = useWorkbench((workbench) => workbench.agents);
   const workspaces = useWorkbench((workbench) => workbench.workspaces);
-  const settings = useWorkbench((workbench) => workbench.settings);
+  const agentPreferences = useAgentPreferences();
   const activeSession = sessions.find((entry) => entry.id === activeSessionId);
   const activeModelId = state.modelId ?? activeSession?.modelId ?? null;
   const liveTurnModelId =
@@ -874,7 +874,7 @@ export function TimelineView({
           sourceCatalog={{
             agents,
             workspaces,
-            agentPreferences: settings?.agentPreferences,
+            agentPreferences: agentPreferences,
           }}
           hasNativeCheckpoint={forkRequest.hasNativeCheckpoint}
           listMachines={forkController?.listMachines}

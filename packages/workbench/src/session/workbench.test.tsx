@@ -96,6 +96,8 @@ afterEach(() => {
   // Before the store is reset, so a mounted subscriber cannot re-render into it.
   cleanup();
   useWorkbench.setState({
+    client: null,
+    preferenceEdit: null,
     timeline: emptyTimeline(),
     sessions: [],
     activeSessionId: null,
@@ -655,7 +657,7 @@ describe("what the user sees in a session", () => {
           folders: [{ path: "/repo", name: "repo", root: "/repo", rootHandle: "r_repo" }],
         } as never,
       ],
-      client: { identity: { machineId: "dev1" } } as never,
+      client: { identity: { machineId: "dev1" }, watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }) } as never,
     });
 
     render(<TimelineView state={state} />);
@@ -852,7 +854,7 @@ describe("what the user sees in a session", () => {
           folders: [{ path: "/repo", name: "repo", root: "/repo", rootHandle: "r_repo" }],
         } as never,
       ],
-      client: { identity: { machineId: "dev1" } } as never,
+      client: { identity: { machineId: "dev1" }, watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }) } as never,
     });
 
     render(<TimelineView state={state} />);
@@ -3415,27 +3417,23 @@ describe("a whole turn as the timeline sees it", () => {
         }),
         agent({ id: "claude", label: "Claude Code" }),
       ],
-      settings: {
-        presets: [], providers: [],
-        lanEnabled: false,
-        agentPreferences: {
-          selectedTags: ["Pro"],
-          modelProfiles: [
-            {
-              agentId: "codex",
-              modelId: "deepseek/v4",
-              tags: ["Pro"],
-              cost: "low",
-            },
-            {
-              agentId: "claude",
-              modelId: "deepseek/v4",
-              tags: ["Flash"],
-              cost: "medium",
-            },
-          ],
-          runtimes: {},
-        },
+      preferenceEdit: {
+        selectedTags: ["Pro"],
+        modelProfiles: [
+          {
+            agentId: "codex",
+            modelId: "deepseek/v4",
+            tags: ["Pro"],
+            cost: "low",
+          },
+          {
+            agentId: "claude",
+            modelId: "deepseek/v4",
+            tags: ["Flash"],
+            cost: "medium",
+          },
+        ],
+        runtimes: {},
       },
     });
     let state = apply(emptyTimeline(), {
@@ -3515,19 +3513,15 @@ describe("a whole turn as the timeline sees it", () => {
           capabilities: { ...agent().capabilities, fork: false },
         }),
       ],
-      settings: {
-        presets: [], providers: [],
-        lanEnabled: false,
-        agentPreferences: {
-          selectedTags: ["Flash"],
-          modelProfiles: [{
-            agentId: "cursor",
-            modelId: "deepseek/v4",
-            tags: ["Flash"],
-            cost: "medium",
-          }],
-          runtimes: {},
-        },
+      preferenceEdit: {
+        selectedTags: ["Flash"],
+        modelProfiles: [{
+          agentId: "cursor",
+          modelId: "deepseek/v4",
+          tags: ["Flash"],
+          cost: "medium",
+        }],
+        runtimes: {},
       },
     });
     let state = apply(emptyTimeline(), {

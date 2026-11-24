@@ -25,7 +25,6 @@ import type {
   SessionDraft,
   SessionAgentTarget,
   SessionSummary,
-  Settings,
   SpeechRuntimeStatus,
   UpdateStatus,
   WorkspaceInfo,
@@ -42,7 +41,7 @@ import {
 } from "../location/locator";
 import type { AddressScope } from "../location/workbench";
 import type { Client, ConnectionState } from "../protocol/client";
-import { readPages, readSessionPages } from "../protocol/scopes";
+import { readPages, readSessionPages, useScope } from "../protocol/scopes";
 import { observeCatalogSource, readCatalogSource, type MachineSummary } from "../protocol/summary-directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
@@ -334,7 +333,7 @@ interface WorkbenchState {
    * and after anything is ended, because those are the moments a stale answer
    * would be visible as a wrong one.
    */
-  settings: Settings | null;
+  preferenceEdit: AgentSelectionPreferences | null;
   /** The log being read, if the log tab has been opened. */
   log: LogTail | null;
   /**
@@ -728,7 +727,7 @@ return create<WorkbenchState>((set, get) => ({
 
   completionNotice: null,
   claim: null,
-  settings: null,
+  preferenceEdit: null,
   log: null,
   update: null,
   appUpdate: null,
@@ -740,7 +739,7 @@ return create<WorkbenchState>((set, get) => ({
     get().pauseSessionBody();
     for (const stop of attachedListeners) stop();
     attachedListeners = [];
-    set({ client: null, connection: "connecting" });
+    set({ client: null, connection: "connecting", preferenceEdit: null });
   },
   async attach(client) {
     if (get().client) get().detach(get().client!);
@@ -754,7 +753,7 @@ return create<WorkbenchState>((set, get) => ({
       agents: [], workspaces: [], activeWorkspaceId: null, activeSessionId: null, draft: null,
       tabs: [], activeTabId: null, timeline: emptyTimeline(), sessionTimelines: {},
       rightPanel: null, previewFloat: null, forwardDraft: null,
-      settings: null, claim: null,
+      preferenceEdit: null, claim: null,
       update: null, appUpdate: null, updating: false, appUpdating: false,
       completionNotice: null, subscribedSessionIds: [], subscriptionOwner: null,
       sessions: [], sessionsLoaded: false, sessionsError: false,
@@ -807,8 +806,8 @@ return create<WorkbenchState>((set, get) => ({
         }
       }
     }));
-    attachedListeners.push(client.watchScope("settings").subscribe(settings => {
-      if (get().client === client) set({ settings });
+    attachedListeners.push(client.watchScope("settings").subscribe(() => {
+      if (get().client === client && get().preferenceEdit) set({ preferenceEdit: null });
     }));
     let landWhenAgentsReady: (() => void) | undefined;
     let inventoryLoaded = false;
@@ -991,10 +990,7 @@ return create<WorkbenchState>((set, get) => ({
     const state = get();
     const localId = options?.localId ?? crypto.randomUUID();
     const cachedDraft = state.client?.identity ? draftIdentities(state.client.identity.machineId).find(item => item.localId === localId) : undefined;
-    const normalizedPreferences = normalizeAgentPreferences(
-      state.settings?.agentPreferences,
-      state.agents,
-    );
+    const normalizedPreferences = preferencesFor(state);
     const tags = normalizeGroupedTags(
       options?.tags?.length
         ? options.tags
@@ -1774,10 +1770,7 @@ return create<WorkbenchState>((set, get) => ({
 
   async setAgentTarget(target, filterTags) {
     const state = get();
-    const preferences = normalizeAgentPreferences(
-      state.settings?.agentPreferences,
-      state.agents,
-    );
+    const preferences = preferencesFor(state);
     const tags = normalizeGroupedTags(filterTags, preferences).slice(0, 4);
     const runtimeValues = definedRuntimeValues(target.runtimeValues);
     const exact: SessionAgentTarget = { ...target, runtimeValues };
@@ -1844,10 +1837,7 @@ return create<WorkbenchState>((set, get) => ({
 
   async setTags(input) {
     const state = get();
-    const preferences = normalizeAgentPreferences(
-      state.settings?.agentPreferences,
-      state.agents,
-    );
+    const preferences = preferencesFor(state);
     const tags = normalizeGroupedTags(input, preferences).slice(0, 4);
     if (state.draft) {
       onDraft(get, set, { tags });
@@ -1856,14 +1846,15 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   async setAgentPreferences(preferences) {
-    const before = get().settings;
+    const {client, agents, preferenceEdit: beforeEdit} = get();
+    const before = agentPreferencesOf(get());
     // Routing and the editor only expose currently usable catalog entries.
     // Saving that view must not erase models hidden by a failed probe/login
     // or a temporarily incomplete catalog. Visible entries can still be removed.
-    const hidden = before?.agentPreferences?.modelProfiles?.filter((profile) => {
+    const hidden = before?.modelProfiles?.filter((profile) => {
       if (preferences.modelProfiles?.some((next) =>
         next.agentId === profile.agentId && (next.modelId ?? null) === (profile.modelId ?? null))) return false;
-      const agent = get().agents.find((entry) => entry.id === profile.agentId);
+      const agent = agents.find((entry) => entry.id === profile.agentId);
       return !agent || !canStartAgent(agent) || (profile.modelId != null
         ? !agent.catalog.models.some((model) => model.id === profile.modelId)
         : agent.catalog.models.length > 0);
@@ -1871,17 +1862,10 @@ return create<WorkbenchState>((set, get) => ({
     if (hidden?.length) {
       preferences = { ...preferences, modelProfiles: [...(preferences.modelProfiles ?? []), ...hidden] };
     }
-    if (before) {
-      set({ settings: { ...before, agentPreferences: preferences } });
-    }
-    const reply = await asked(set, () =>
-      require_(get().client).act("settings.setAgentPreferences", preferences),
-    );
-    // A newer preference write owns the screen even if this request finishes
-    // later. Object identity is intentional: the optimistic value above is
-    // retained verbatim until another write replaces it.
-    const stillCurrent = !before || get().settings?.agentPreferences === preferences;
-    if (reply === undefined && before && stillCurrent) set({ settings: before });
+    set({ preferenceEdit: preferences });
+    const reply = await asked(set, () => require_(client).act("settings.setAgentPreferences", preferences));
+    if (reply === undefined && get().client === client && get().preferenceEdit === preferences)
+      set({ preferenceEdit: beforeEdit });
     return reply !== undefined;
   },
 
@@ -2193,6 +2177,20 @@ function detachMachine(client: Client): void {
   store?.getState().pauseSessionBody();
   if (activeStore.getState().client === client) showStore(createMachineStore());
 }
+export function agentPreferencesOf(state: WorkbenchState) {
+  return state.preferenceEdit ?? state.client?.watchScope("settings").snapshot()?.agentPreferences;
+}
+
+function preferencesFor(state: WorkbenchState) {
+  return normalizeAgentPreferences(agentPreferencesOf(state), state.agents);
+}
+
+export function useAgentPreferences() {
+  const client = useWorkbench(state => state.client);
+  const settings = useScope(client, "settings");
+  return useWorkbench(state => state.preferenceEdit) ?? settings?.agentPreferences;
+}
+
 export function workbenchForClient(client: Client): WorkbenchState | undefined {
   return storesByClient.get(client)?.getState();
 }
@@ -2229,7 +2227,7 @@ function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchS
     get().pauseSessionBody();
     set({sessions:[],workspaces:[],activitySessions:[],activityComplete:false,sessionsLoaded:false,
       activeSessionId:null,activeWorkspaceId:null,timeline:emptyTimeline(),sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
-      draft:null,forwardDraft:null,settings:null,agents:[],agentRequests:[]});
+      draft:null,forwardDraft:null,preferenceEdit:null,agents:[],agentRequests:[]});
     return;
   }
   set(state => {
@@ -2591,10 +2589,7 @@ async function ensureWorkbenchTagRoute(
   if (requiredMedia.length === 0) return;
   const session = get().sessions.find((candidate) => candidate.id === sessionId);
   if (!session) return;
-  const preferences = normalizeAgentPreferences(
-    get().settings?.agentPreferences,
-    get().agents,
-  );
+  const preferences = preferencesFor(get());
   const support = configuredMediaInputSupport(
     preferences,
     session.agentId,
@@ -2704,12 +2699,12 @@ function rememberMachineRuntime(
   // initial settings request is still in flight. The picker is unavailable in
   // that state in the real UI, and preserving the daemon-owned value is safer
   // than replacing it with defaults derived from an incomplete catalog.
-  if (!state.settings) return Promise.resolve();
+  if (!state.preferenceEdit && !state.client?.watchScope("settings").snapshot()) return Promise.resolve();
   const session = state.sessions.find((entry) => entry.id === state.activeSessionId);
   const agentId = session?.agentId ?? state.draft?.agentId ?? null;
   if (!agentId) return Promise.resolve();
   const preferences = withRuntimePreference(
-    normalizeAgentPreferences(state.settings?.agentPreferences, state.agents),
+    preferencesFor(state),
     agentId,
     change,
   );

@@ -154,6 +154,25 @@ describe("the logical peer connection", () => {
     }
   });
 
+  it("does not expose a retired peer's cached settings", async () => {
+    const { client, socket } = await connected();
+    const scope = client.watchScope("settings");
+    const seen = vi.fn();
+    const stop = scope.subscribe(seen);
+    try {
+      await waitFor(() => socket.sent.some(message => message.type === "sync"));
+      const settings = { lanEnabled: false, presets: [], providers: [] };
+      socket.replyScope(socket.lastOf("sync").id, new Map([["settings", settings]]));
+      await waitFor(() => seen.mock.calls.length === 1);
+      expect(scope.snapshot()).toEqual(settings);
+      client.close();
+      expect(scope.snapshot()).toBeUndefined();
+    } finally {
+      stop();
+      client.close();
+    }
+  });
+
   it("owns queued request JSON independently of later caller mutation", async () => {
     const proof = localProof();
     const queue = socketQueue({ secret: proof.proof, identity: localIdentity });

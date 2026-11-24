@@ -31,7 +31,6 @@ const SPEECH_ADAPTER_DOCS =
  */
 export function SettingsPanel({ host, endpoint }: { host: Host; endpoint?: Endpoint | null }) {
   const {
-    settings,
     setSpeechQwen3,
     probeSpeechRuntime,
     claim,
@@ -39,6 +38,7 @@ export function SettingsPanel({ host, endpoint }: { host: Host; endpoint?: Endpo
     client,
     activeWorkspaceId,
   } = useWorkbench();
+  const settings = useScope(client, "settings");
   const hub = useScope(client, "hub-status") ?? null;
   const pair = useAction(client, "hub.pair");
   const trial = useAction(client, "hub.trial");

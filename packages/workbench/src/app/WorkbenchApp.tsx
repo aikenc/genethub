@@ -47,7 +47,7 @@ import type {
 } from "../session/TimelineView";
 import type { ForkMachineOption } from "../session/ForkDialog";
 import type { MachineCatalog } from "../session/MachineCatalogPicker";
-import { useWorkbench, workbenchForClient } from "../session/store";
+import { agentPreferencesOf, useAgentPreferences, useWorkbench, workbenchForClient } from "../session/store";
 import {
   mediaTagsForTimeline,
   normalizeTags,
@@ -341,7 +341,7 @@ export function App({
   const agentId = session?.agentId ?? draft?.agentId ?? null;
   const currentAgent = workbench.agents.find((agent) => agent.id === agentId);
   const agentPreferences = normalizeAgentPreferences(
-    workbench.settings?.agentPreferences,
+    useAgentPreferences(),
     workbench.agents,
   );
   const selectedTags = normalizeTags(
@@ -724,7 +724,7 @@ export function App({
           return {
             agents: state.agents,
             workspaces: state.workspaces,
-            agentPreferences: state.settings?.agentPreferences,
+            agentPreferences: agentPreferencesOf(state),
           };
         }
         return onMachine(machine, async (client) => {
@@ -1370,7 +1370,6 @@ function FirstRun({
     workspaces,
     activeWorkspaceId,
     agents,
-    settings,
     newSession,
     connection,
     client,
@@ -1378,7 +1377,7 @@ function FirstRun({
   } = useWorkbench();
   const workspace =
     workspaces.find((entry) => entry.id === activeWorkspaceId) ?? workspaces[0];
-  const preferences = normalizeAgentPreferences(settings?.agentPreferences, agents);
+  const preferences = normalizeAgentPreferences(useAgentPreferences(), agents);
   const route = resolveTagRoute(preferences, preferences.selectedTags ?? ["Flash"], agents);
   const hasUsableAgent = agents.some(canStartAgent);
 

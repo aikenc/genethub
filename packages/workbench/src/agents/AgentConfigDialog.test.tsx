@@ -69,7 +69,7 @@ function stub(providers: ProviderInfo[] = []) {
     onStateChange: () => () => {},
     onNotice: () => () => {},
     observeView: () => () => {},
-    watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
+    watchScope: (scope: string) => ({ snapshot: () => scope === "settings" ? settings : undefined, subscribe: () => () => {} }),
     call: async (request: Request): Promise<Reply | undefined> => {
       calls.push(request);
       return undefined;
@@ -79,7 +79,7 @@ function stub(providers: ProviderInfo[] = []) {
       return null;
     },
   } as unknown as Client;
-  return { client, calls, settings };
+  return { client, calls };
 }
 
 function provider(over: Partial<ProviderInfo> & { id: string }): ProviderInfo {
@@ -95,15 +95,15 @@ function provider(over: Partial<ProviderInfo> & { id: string }): ProviderInfo {
 }
 
 function open(agents: AgentInfo[], target?: string | null, providers: ProviderInfo[] = []) {
-  const { client, calls, settings } = stub(providers);
-  useWorkbench.setState({ client, agents, settings, agentConfig: null });
+  const { client, calls } = stub(providers);
+  useWorkbench.setState({ client, agents, preferenceEdit: null, agentConfig: null });
   useWorkbench.getState().openAgentConfig(target);
   render(<AgentConfigDialog />);
   return calls;
 }
 
 beforeEach(() => {
-  useWorkbench.setState({ client: null, agents: [], settings: null, agentConfig: null });
+  useWorkbench.setState({ client: null, agents: [], preferenceEdit: null, agentConfig: null });
 });
 
 describe("the 模型与 Agent dialog", () => {
@@ -362,7 +362,7 @@ describe("model providers", () => {
 describe("the two doors into 模型与 Agent", () => {
   it("system settings has one row that opens the same dialog", async () => {
     const { client } = stub();
-    useWorkbench.setState({ client, agents: [READY, NEEDS_LOGIN], settings: null, agentConfig: null });
+    useWorkbench.setState({ client, agents: [READY, NEEDS_LOGIN], preferenceEdit: null, agentConfig: null });
     render(
       <>
         <SettingsPanel host={browserHost()} />

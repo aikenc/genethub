@@ -493,7 +493,7 @@ export class Client {
   watchScope<Name extends string>(scope: Name, options?: ScopeOptions) {
     const key = JSON.stringify([scope, options?.query ?? null]);
     return {
-      snapshot: () => this.scopes.get(key)?.value as ScopeData<Name> | undefined,
+      snapshot: () => this.stopped ? undefined : this.scopes.get(key)?.value as ScopeData<Name> | undefined,
       ready: () => this.scopes.get(key)?.watch?.ready ?? Promise.resolve(),
       refresh: () => this.scopes.get(key)?.watch?.refresh() ?? Promise.resolve(),
       subscribe: (change: ScopeChange<ScopeData<Name>>) => {

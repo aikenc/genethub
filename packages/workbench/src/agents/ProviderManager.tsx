@@ -1,3 +1,4 @@
+import { useScope } from "../protocol/scopes";
 import type { ModelCapabilities, ProviderInfo, ProviderPreset } from "@genehub/proto";
 import { Plus } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -19,8 +20,7 @@ const FIELD =
  * address and the protocol.
  */
 export function ProviderManager() {
-  const providers = useWorkbench((state) => state.settings?.providers);
-  const shipped = useWorkbench((state) => state.settings?.presets);
+  const { providers, presets: shipped } = useScope(useWorkbench(state => state.client), "settings") ?? {};
   const setProvider = useWorkbench((state) => state.setProvider);
   const forgetProvider = useWorkbench((state) => state.forgetProvider);
   const configured = configuredProviders(providers);

@@ -183,7 +183,7 @@ beforeEach(() => {
     activeTabId: null,
     rightPanel: null,
     agents: [],
-    settings: null,
+    preferenceEdit: null,
     notice: null,
   });
 });

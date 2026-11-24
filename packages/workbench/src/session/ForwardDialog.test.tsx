@@ -102,6 +102,7 @@ const MESSAGES: CapsuleMessage[] = [
 
 function stubClient() {
   return {
+    watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
     readScope: async (scope: string) => {
       if (scope === "round.trunk.list") {
         return { trunks: [], nextCursor: null };
@@ -126,7 +127,7 @@ beforeEach(() => {
     sessions: [session("s1", "源会话"), session("s2", "既有会话")],
     activeSessionId: "s1",
     activeWorkspaceId: "w1",
-    settings: { presets: [], providers: [], lanEnabled: false, agentPreferences: preferences("codex") },
+    preferenceEdit: preferences("codex"),
     draft: null,
     tabs: [],
     activeTabId: null,
@@ -266,6 +267,7 @@ describe("ForwardDialog", () => {
     ];
     let trunkLists = 0;
     const countingClient = {
+      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
       readScope: async (scope: string) => {
         if (scope === "round.trunk.list") {
           trunkLists += 1;

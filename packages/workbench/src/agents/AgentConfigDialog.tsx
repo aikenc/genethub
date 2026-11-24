@@ -7,7 +7,7 @@ import { canStartAgent } from "../presentation/catalog/resolve";
 import { AgentMark } from "../presentation/AgentMark";
 import { normalizeAgentPreferences } from "../session/capability-preferences";
 import { RuntimeSettings } from "../session/RuntimeSettings";
-import { PROVIDERS_TARGET, useWorkbench } from "../session/store";
+import { PROVIDERS_TARGET, useAgentPreferences, useWorkbench } from "../session/store";
 import { AgentCard } from "./AgentCard";
 import { agentStatus, sortAgentsForConfig, type AgentStatusKind } from "./agentConfig";
 import { ProviderManager } from "./ProviderManager";
@@ -106,7 +106,7 @@ function ModelList({ covered }: { covered: boolean }) {
   const panel = useRef<HTMLElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const agents = useWorkbench((state) => state.agents);
-  const settings = useWorkbench((state) => state.settings);
+  const agentPreferences = useAgentPreferences();
   const refreshAgents = useWorkbench((state) => state.refreshAgents);
   const openAgentConfig = useWorkbench((state) => state.openAgentConfig);
   const closeAgentConfig = useWorkbench((state) => state.closeAgentConfig);
@@ -123,7 +123,7 @@ function ModelList({ covered }: { covered: boolean }) {
 
   const usable = agents.filter(canStartAgent);
   const waiting = sortAgentsForConfig(agents.filter((agent) => !canStartAgent(agent)));
-  const preferences = normalizeAgentPreferences(settings?.agentPreferences, agents);
+  const preferences = normalizeAgentPreferences(agentPreferences, agents);
 
   return (
     <div

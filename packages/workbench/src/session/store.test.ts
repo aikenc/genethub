@@ -6,7 +6,7 @@ import { Client } from "../protocol/client";
 import { ConnectionOutcomeUnknownError } from "../protocol/client";
 import { setLandingIntent } from "../location/landing";
 import { resolveComposerPhase } from "./Composer";
-import { defaultAgent, useWorkbench } from "./store";
+import { agentPreferencesOf, defaultAgent, useWorkbench } from "./store";
 import { emptyTimeline } from "./timeline";
 
 
@@ -76,7 +76,7 @@ beforeEach(() => {
     notice: null,
     restoreDraft: null,
     composerDraftInserts: [],
-    settings: null,
+    preferenceEdit: null,
     // Fresh, not carried over: a test that leaves a message pending must not
     // hand it to the next one.
     timeline: emptyTimeline(),
@@ -1101,6 +1101,7 @@ describe("opening a new conversation", () => {
     const calls: string[] = [];
     const created: SessionSummary = { ...SESSION, id: "s-new", title: undefined };
     const client = {
+      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
       identity: { machineId: "m_send" },
       act: async (type: string) => { calls.push(type); return null; },
       call: async (request: { type: string }) => {
@@ -1344,14 +1345,10 @@ describe("opening a new conversation", () => {
       sessions: [{ ...SESSION, agentId: "claude" }],
       activeSessionId: "s1",
       activeWorkspaceId: "w1",
-      settings: {
-        presets: [], providers: [],
-        lanEnabled: false,
-        agentPreferences: {
-          selectedTags: ["Flash"],
-          modelProfiles: [{ agentId: "claude", tags: ["Flash"], cost: "medium" }],
-          runtimes: {},
-        },
+      preferenceEdit: {
+        selectedTags: ["Flash"],
+        modelProfiles: [{ agentId: "claude", tags: ["Flash"], cost: "medium" }],
+        runtimes: {},
       },
     });
 
@@ -1382,6 +1379,7 @@ describe("switching a runtime axis mid-conversation", () => {
   function held() {
     let settle: (() => void) | null = null;
     const client = {
+      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
       act: () =>
         new Promise((resolve) => {
           settle = () => resolve(null);
@@ -1423,6 +1421,7 @@ describe("switching a runtime axis mid-conversation", () => {
     const outcomes: Array<(value: unknown) => void> = [];
     const rejects: Array<(reason: Error) => void> = [];
     const client = {
+      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
       act: () =>
         new Promise((resolve, reject) => {
           outcomes.push(resolve);
@@ -1456,6 +1455,7 @@ describe("switching a runtime axis mid-conversation", () => {
   it("switches a generic runtime axis optimistically with opaque ids", async () => {
     const calls: unknown[] = [];
     const client = {
+      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
       act: async (type: string, payload: unknown) => {
         calls.push({ type, payload });
         return null;
@@ -1529,7 +1529,7 @@ describe("machine-global model selection", () => {
       agents: [claude, codex],
       sessions: [],
       workspaces: [],
-      settings: { presets: [], providers: [], lanEnabled: false, agentPreferences: preferences },
+      preferenceEdit: preferences,
     });
   });
 
@@ -1560,15 +1560,18 @@ describe("machine-global model selection", () => {
       },
     } as unknown as Client;
     const before = { presets: [], providers: [], lanEnabled: false, agentPreferences: { ...preferences, selectedTags: ["Max"] } };
-    useWorkbench.setState({ client, settings: before as never });
+    Object.assign(client, {
+      watchScope: () => ({ snapshot: () => before, subscribe: () => () => {} }),
+    });
+    useWorkbench.setState({ client, preferenceEdit: null });
 
     expect(await useWorkbench.getState().setAgentPreferences(preferences)).toBe(true);
 
     refused = true;
-    useWorkbench.setState({ settings: before as never });
+    useWorkbench.setState({ preferenceEdit: null });
     const next = { ...preferences, selectedTags: ["Flash"] };
     expect(await useWorkbench.getState().setAgentPreferences(next)).toBe(false);
-    expect(useWorkbench.getState().settings?.agentPreferences).toBe(before.agentPreferences);
+    expect(agentPreferencesOf(useWorkbench.getState())).toBe(before.agentPreferences);
   });
 
   it.each(["unavailable", "absent", "catalog-missing"] as const)(
@@ -1597,7 +1600,7 @@ describe("machine-global model selection", () => {
 
       const expected = { ...next, modelProfiles: [visible, ...preferences.modelProfiles!.slice(0, 2)] };
       expect(calls).toEqual([expected]);
-      expect(useWorkbench.getState().settings?.agentPreferences).toEqual(expected);
+      expect(agentPreferencesOf(useWorkbench.getState())).toEqual(expected);
     },
   );
 
@@ -1612,18 +1615,18 @@ describe("machine-global model selection", () => {
     const next = { ...preferences, modelProfiles: [preferences.modelProfiles![2]!] };
     expect(await useWorkbench.getState().setAgentPreferences(next)).toBe(true);
     expect(calls).toEqual([next]);
-    expect(useWorkbench.getState().settings?.agentPreferences?.modelProfiles).toEqual(next.modelProfiles);
+    expect(agentPreferencesOf(useWorkbench.getState())?.modelProfiles).toEqual(next.modelProfiles);
   });
 
   it("restores hidden profiles and visible edits together when a save is refused", async () => {
-    const before = useWorkbench.getState().settings;
+    const before = agentPreferencesOf(useWorkbench.getState());
     useWorkbench.setState({
       agents: [codex],
       client: { act: async () => { throw new Error("save refused"); } } as unknown as Client,
     });
     const next = { ...preferences, modelProfiles: [{ ...preferences.modelProfiles![2]!, cost: "low" as const }] };
     expect(await useWorkbench.getState().setAgentPreferences(next)).toBe(false);
-    expect(useWorkbench.getState().settings).toBe(before);
+    expect(agentPreferencesOf(useWorkbench.getState())).toBe(before);
   });
 
   it("changes filter tags without silently replacing the draft model", async () => {
@@ -1649,7 +1652,7 @@ describe("machine-global model selection", () => {
       modelId: "opus",
     });
     expect(calls.map((request) => request.type)).toEqual(["settings.setAgentPreferences"]);
-    expect(useWorkbench.getState().settings?.agentPreferences?.modelProfiles).toEqual(
+    expect(agentPreferencesOf(useWorkbench.getState())?.modelProfiles).toEqual(
       preferences.modelProfiles,
     );
     expect(localStorage.getItem("genehub.runtime.by-workspace")).toBeNull();
@@ -1770,11 +1773,7 @@ describe("machine-global model selection", () => {
     } as unknown as Client;
     useWorkbench.setState({
       client,
-      settings: {
-        presets: [], providers: [],
-        lanEnabled: false,
-        agentPreferences: preferences,
-      },
+      preferenceEdit: preferences,
     });
     useWorkbench.getState().newSession("w1");
 
@@ -1901,11 +1900,7 @@ describe("machine-global model selection", () => {
       activeSessionId: "s1",
       activeWorkspaceId: "w1",
       draft: null,
-      settings: {
-        presets: [], providers: [],
-        lanEnabled: false,
-        agentPreferences: { selectedTags: [], runtimes: {} },
-      },
+      preferenceEdit: { selectedTags: [], runtimes: {} },
     });
 
     await useWorkbench.getState().setAgentTarget(
