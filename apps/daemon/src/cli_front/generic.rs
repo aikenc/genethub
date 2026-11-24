@@ -369,7 +369,7 @@ fn call_arguments(
         }
         (_, "preview.feedback") => {
             return Ok(json!({
-                "workspaceId": args["workspaceId"].as_str().unwrap_or_default(),
+                "workspaceId": args.get("workspaceId").and_then(Value::as_str).unwrap_or_default(),
                 "operation": {"kind": "read", "id": args["id"]},
             }))
         }
