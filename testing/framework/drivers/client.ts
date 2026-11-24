@@ -1,4 +1,4 @@
-import type { DeviceInventory, DeviceRemoteChange } from "@genehub/proto";
+import type { BlobRef, DeviceInventory, DeviceRemoteChange } from "@genehub/proto";
 import { WebSocket } from "ws";
 
 import {
@@ -17,6 +17,14 @@ export function act<Name extends NamedRequest["type"]>(
   client: Client, name: Name, args: Extract<NamedRequest, { type: Name }>["payload"],
 ) {
   return client.call({ type: name, payload: args } as NamedRequest);
+}
+
+export async function readBlob(client: Client, sessionId: string, reference: BlobRef) {
+  const reply = await act(client, "blob.read", { sessionId, blobs: [reference] });
+  if (reply?.type !== "blobs" || reply.data.length !== 1 || reply.data[0]?.id !== reference.id) {
+    throw new Error("the daemon did not return the requested blob");
+  }
+  return reply.data[0];
 }
 
 type RelaySettings = Omit<Extract<DeviceRemoteChange, { operation: "attach" }>, "operation">;

@@ -1,7 +1,7 @@
 import {writeFileSync} from "node:fs";
 import path from "node:path";
 import type {TimelineItem} from "@genehub/proto";
-import {BlockedError,defineJourney,seedScriptAgentRuntime} from "../../framework/public.ts";
+import { readBlob,BlockedError,defineJourney,seedScriptAgentRuntime} from "../../framework/public.ts";
 
 defineJourney({
   id:"journey.session.claude-subagent-isolation",title:"Claude sub-agent steps remain on the dispatching tool card",
@@ -35,8 +35,8 @@ defineJourney({
           if(detail?.type!=="roundTrunk")throw new Error("missing trunk detail");
           for(const row of detail.data.batches.flatMap(b=>b.blobs)){
             if(row.kind!=="toolCall"||!row.blob)continue;
-            const blob=await opened.client.call({type:"blob.get",payload:{sessionId:session,blob:row.blob}});
-            if(blob?.type!=="blob")throw new Error("missing tool source");items.push(blob.data.value as TimelineItem);
+            const blob=await readBlob(opened.client, session, row.blob);
+            items.push(blob.value as TimelineItem);
           }
         }
         cursor=layer.data.nextCursor??null;

@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { defineSpecialty, registerScriptedCodex } from "../../framework/public.ts";
+import { readBlob, defineSpecialty, registerScriptedCodex } from "../../framework/public.ts";
 
 const frame = (method: string, body: Record<string, unknown>) => ({ method, params: { threadId: "$THREAD", turnId: "$TURN", ...body } });
 const message = (id: string) => [
@@ -86,8 +86,8 @@ defineSpecialty({
         "lost tool before or after compaction");
       for (const row of rows) {
         if (!row.blob) throw new Error("tool has no blob reference");
-        const payload = await client.call({ type: "blob.get", payload: { sessionId: id, blob: row.blob } });
-        t.assertions.assert(payload?.type === "blob" && JSON.stringify(payload.data.value).includes(row.itemId), "tool source is unreadable");
+        const payload = await readBlob(client, id, row.blob);
+        t.assertions.assert(JSON.stringify(payload.value).includes(row.itemId), "tool source is unreadable");
       }
       return rows;
     };
@@ -116,7 +116,7 @@ defineSpecialty({
     const laterBlob = laterTrunk.data.batches.flatMap((batch) => batch.blobs)[0]?.blob;
     if (!laterBlob) throw new Error("missing later tool blob");
     rejected = false;
-    try { await client.call({ type: "blob.get", payload: { sessionId: forkId, blob: laterBlob } }); }
+    try { await readBlob(client, forkId, laterBlob); }
     catch { rejected = true; }
     t.assertions.assert(rejected, "fork exposed a later parent blob");
     t.assertions.assert(readFileSync(journal, "utf8").trim().split("\n").length === 3, "fixture path did not execute three requests");

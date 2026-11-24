@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync } from "node:fs";
 import path from "node:path";
 import {
+  readBlob,
   defineSpecialty,
   connectProductClient,
   daemonEndpoint,
@@ -324,8 +325,8 @@ contractCase(
       if (trunk?.type !== "roundTrunk") throw new Error("the stopped round has no trunk");
       const row = trunk.data.batches.flatMap((batch) => batch.blobs).find((blob) => blob.kind === "reasoning");
       if (!row?.blob) throw new Error("the stopped reasoning item has no source blob");
-      const payload = await client.call({ type: "blob.get", payload: { sessionId: session.sessionId, blob: row.blob } });
-      t.assertions.assert(payload?.type === "blob" && JSON.stringify(payload.data.value).includes("final-reasoning-marker"),
+      const payload = await readBlob(client, session.sessionId, row.blob);
+      t.assertions.assert(JSON.stringify(payload.value).includes("final-reasoning-marker"),
         "forced stop preserved only the overview and lost the source tail");
     };
     await checkSource(session.client);

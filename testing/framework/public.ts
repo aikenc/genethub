@@ -38,7 +38,7 @@ export type { CaseContext } from "./context.ts";
 export { openBrowser, openWorkbenchPage } from "./drivers/browser.ts";
 export { assertions } from "./assertions/index.ts";
 export { BUILTIN_AGENT_ATTEMPTS, startMockLlm } from "../infrastructure/public.ts";
-export { act, configureRelay, connectProductClient } from "./drivers/client.ts";
+export { act, configureRelay, connectProductClient, readBlob } from "./drivers/client.ts";
 export { openWorkspacePeer } from "./drivers/workspace-peer.ts";
 export type { ClientDiagnosticEvent } from "@genehub/workbench/client";
 export { createLatencyInjector, type LatencyInjector, type LatencyStats } from "./drivers/latency.ts";

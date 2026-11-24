@@ -2823,7 +2823,7 @@ describe("batch content reads", () => {
     const blobs = await useWorkbench.getState().fetchBlobPayloads("s1", [{ id: "b1", kind: "toolCall" } as never]);
     expect(trunks).toBeNull();
     expect(blobs).toBeNull();
-    expect(calls).toEqual(["round.trunk.batchGet", "blob.batchGet"]);
+    expect(calls).toEqual(["round.trunk.batchGet", "blob.read"]);
     expect(useWorkbench.getState().notice).toContain("unsupported batch operation");
   });
 

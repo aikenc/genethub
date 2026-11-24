@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { TimelineItem } from "@genehub/proto";
-import { defineSpecialty, parseJson, runGenetAsync, seedScriptAgentRuntime } from "../../framework/public.ts";
+import { readBlob, defineSpecialty, parseJson, runGenetAsync, seedScriptAgentRuntime } from "../../framework/public.ts";
 
 // A small real-model sample, not a deterministic replay of prescribed CLI calls.
 // The model receives a visible title and a business goal, never commands, cursor
@@ -85,9 +85,8 @@ defineSpecialty({
         if (detail?.type !== "roundTrunk") throw new Error("missing source trunk");
         for (const row of detail.data.batches.flatMap(batch => batch.blobs)) {
           if (row.kind !== "toolCall" || !row.blob) continue;
-          const blob = await opened.client.call({ type: "blob.get", payload: { sessionId: observer, blob: row.blob } });
-          if (blob?.type !== "blob") throw new Error("missing source tool");
-          tools.push(blob.data.value as TimelineItem);
+          const blob = await readBlob(opened.client, observer, row.blob);
+          tools.push(blob.value as TimelineItem);
         }
       }
     }

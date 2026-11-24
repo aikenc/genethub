@@ -1417,17 +1417,7 @@ return create<WorkbenchState>((set, get) => ({
     const sessionId = get().activeSessionId;
     if (!sessionId) return;
     if (timelineOf(get(), sessionId).blobs[blob.id]) return;
-    // The whole reference goes back, not just the id: the locator inside it is
-    // what lets the daemon seek straight to the payload.
-    const reply = await require_(get().client).call({
-      type: "blob.get",
-      payload: { sessionId, blob },
-    });
-    if (reply?.type !== "blob") return;
-    const payload = reply.data;
-    patchTimeline(sessionId, set, (timeline) => ({
-      blobs: { ...timeline.blobs, [blob.id]: payload },
-    }));
+    await get().fetchBlobPayloads(sessionId, [blob]);
   },
 
   restoreStrip(tokens) {
@@ -1952,9 +1942,9 @@ return create<WorkbenchState>((set, get) => ({
     if (refs.length === 0) return [];
     const client = require_(get().client);
     const reply = await asked(set, () =>
-      client.call({ type: "blob.batchGet", payload: { sessionId, blobs: refs } }),
+      client.call({ type: "blob.read", payload: { sessionId, blobs: refs } }),
     );
-    if (reply?.type !== "blobs") return null;
+    if (get().client !== client || reply?.type !== "blobs") return null;
     const payloads = reply.data;
     patchTimeline(sessionId, set, (timeline) => ({
       blobs: {

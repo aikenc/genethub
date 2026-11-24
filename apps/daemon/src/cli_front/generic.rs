@@ -337,6 +337,7 @@ enum Alias {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AliasResult {
     Data(&'static str, &'static str),
+    First(&'static str, &'static str),
     Echo,
     WorkspaceStatus(&'static str, bool),
     Agent,
@@ -372,12 +373,8 @@ fn call_arguments(
         }
         (_, "session.blob") => {
             let reference = args.remove("ref").expect("required blob reference");
-            args.insert(
-                "blob".into(),
-                json!(query::decode_blob_ref(
-                    reference.as_str().expect("blob reference text")
-                )?),
-            );
+            let blob = query::decode_blob_ref(reference.as_str().expect("blob reference text"))?;
+            args.insert("blobs".into(), json!([blob]));
         }
         (_, "access.request") => {
             args.remove("all");
@@ -408,7 +405,15 @@ async fn call_alias(
         AliasResult::Data(expected, field) if tag == expected => {
             Ok(project_data(field, reply["data"].take()))
         }
-        AliasResult::Data(expected, _) => Err(query::unexpected_type(expected, tag)),
+        AliasResult::First(expected, field) if tag == expected => {
+            let item = reply["data"]
+                .get_mut(0)
+                .ok_or_else(|| CliFailure::protocol("the daemon returned an empty result"))?;
+            Ok(project_data(field, item.take()))
+        }
+        AliasResult::Data(expected, _) | AliasResult::First(expected, _) => {
+            Err(query::unexpected_type(expected, tag))
+        }
         AliasResult::Echo => Ok(args),
         AliasResult::PreviewReceipt
             if tag == "previewFeedback" && reply["data"]["kind"] == "receipt" =>
@@ -941,7 +946,7 @@ commands! {
     "session.rounds" (Routable, Read) => "genet session rounds <id> [--through-round <round-id>] [--cursor <cursor>] [--limit <n>]", { sessionId: Text, throughRoundId: MaybeText = "--through-round", cursor: MaybeText = "--cursor", limit: MaybeNumber = "--limit" }, [ sessionId ] reads "session.rounds" => ("sessionRounds", "page");
     "session.trunks" (Routable, Read) => "genet session trunks <id> --round <round-id> [--cursor <cursor>] [--limit <n>]", { sessionId: Text, roundId: Text = "--round", cursor: MaybeText = "--cursor", limit: MaybeNumber = "--limit" }, [ sessionId, roundId ] reads "round.trunk.list" => ("roundLayer", "layer");
     "session.trunk" (Routable, Read) => "genet session trunk <id> --round <round-id> --index <n>", { sessionId: Text, roundId: Text = "--round", trunkIndex: Number = "--index" as index }, [ sessionId, roundId, trunkIndex ] reads "round.trunk.get" => ("roundTrunk", "trunk");
-    "session.blob" (Routable, Read) => "genet session blob <id> --ref <opaque-ref>", { sessionId: Text, ref: Text = "--ref" }, [ sessionId, ref ] calls "blob.get" => { AliasResult::Data("blob", "blob") };
+    "session.blob" (Routable, Read) => "genet session blob <id> --ref <opaque-ref>", { sessionId: Text, ref: Text = "--ref" }, [ sessionId, ref ] calls "blob.read" => { AliasResult::First("blobs", "blob") };
     "session.context" (Routable, Read) => "genet session context <id> [--through-round <round-id>] [--budget-tokens <n>]", {
         sessionId: Text,
         throughRoundId: MaybeText = "--through-round",

@@ -936,17 +936,12 @@ async fn dispatch(
                 .map(Reply::RoundTrunk).map_err(protocol_failure)
         }).await,
 
-        Request::BlobGet { session_id, blob } => Box::pin(async move {
-            state.sessions.blob(&session_id, &blob).await
-                .map(Reply::Blob).map_err(protocol_failure)
-        }).await,
-
         Request::RoundTrunkBatchGet { session_id, refs } => Box::pin(async move {
             state.sessions.round_trunks(&session_id, &refs).await
                 .map(Reply::RoundTrunks).map_err(protocol_failure)
         }).await,
 
-        Request::BlobBatchGet { session_id, blobs } => Box::pin(async move {
+        Request::BlobRead { session_id, blobs } => Box::pin(async move {
             state.sessions.blobs(&session_id, &blobs).await
                 .map(Reply::Blobs).map_err(protocol_failure)
         }).await,
