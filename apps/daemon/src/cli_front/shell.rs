@@ -81,87 +81,43 @@ struct Ask {
 /// command line makes the boundary explicit when the program name itself could
 /// be mistaken for an option.
 fn parse(args: &[String]) -> Result<Ask, CliFailure> {
-    let mut workspace_id = None;
-    let mut env = BTreeMap::new();
-    let mut timeout_seconds = None;
-    let mut max_output_bytes = DEFAULT_MAX_OUTPUT_BYTES;
-    let mut index = 0;
-    while index < args.len() {
-        let (name, inline) = match args[index].split_once('=') {
-            Some((name, value)) => (name, Some(value.to_string())),
-            None => (args[index].as_str(), None),
-        };
-        if !matches!(name, "--workspace" | "--env" | "--timeout" | "--max-output") {
-            break;
-        }
-        let taken = if inline.is_some() { 1 } else { 2 };
-        let value = match inline {
-            Some(value) => value,
-            None => match args.get(index + 1) {
-                Some(value) => value.clone(),
-                None => return Err(CliFailure::invalid_args(format!("{name} needs a value"))),
-            },
-        };
-        if value.is_empty() {
-            return Err(CliFailure::invalid_args(format!("{name} needs a value")));
-        }
-        match name {
-            "--workspace" => {
-                if workspace_id.is_some() {
-                    return Err(CliFailure::invalid_args(
-                        "--workspace may be supplied only once",
-                    ));
-                }
-                workspace_id = Some(value);
-            }
-            // Repeatable, because setting two variables is the ordinary case
-            // and quoting them into one string would make the CLI parse what
-            // the shell already parsed.
-            "--env" => {
-                let Some((key, setting)) = value.split_once('=') else {
-                    return Err(CliFailure::invalid_args(
-                        "--env takes NAME=VALUE; a bare name would mean passing through this \
-                         machine's value, which is not what the command runs with",
-                    ));
-                };
-                if key.is_empty() {
-                    return Err(CliFailure::invalid_args("--env needs a name before the ="));
-                }
-                env.insert(key.to_string(), setting.to_string());
-            }
-            "--timeout" => {
-                let seconds = value.parse::<u64>().ok().filter(|seconds| *seconds > 0);
-                let Some(seconds) = seconds else {
-                    return Err(CliFailure::invalid_args(
-                        "--timeout takes a whole number of seconds greater than zero",
-                    ));
-                };
-                timeout_seconds = Some(seconds);
-            }
-            "--max-output" => {
-                let Ok(bytes) = value.parse::<usize>() else {
-                    return Err(CliFailure::invalid_args(
-                        "--max-output takes a number of bytes, or 0 for all of it",
-                    ));
-                };
-                max_output_bytes = bytes;
-            }
-            _ => unreachable!("the name was matched above"),
-        }
-        index += taken;
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Options {
+        workspace_id: Option<String>,
+        env: Vec<String>,
+        timeout: Option<u64>,
+        max_output: Option<usize>,
     }
-    let argv: Vec<String> = args[index..].to_vec();
-    if argv.is_empty() {
-        return Err(CliFailure::invalid_args(
-            "nothing to run; `genet shell -- <command> [args...]`",
-        ));
+    let (flags, argv) = super::generic::take_value_options("shell", args);
+    let Options {
+        workspace_id,
+        env,
+        timeout,
+        max_output,
+    } = super::generic::command_arguments("shell", flags)?;
+    if argv.is_empty() || timeout == Some(0) {
+        return Err(CliFailure::invalid_args(if argv.is_empty() {
+            "nothing to run; genet shell -- <command> [args...]"
+        } else {
+            "--timeout takes a whole number of seconds greater than zero"
+        }));
     }
+    let environment = env
+        .iter()
+        .map(|item| {
+            item.split_once('=')
+                .filter(|(key, _)| !key.is_empty())
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .ok_or_else(|| CliFailure::invalid_args("--env takes NAME=VALUE"))
+        })
+        .collect::<Result<_, _>>()?;
     Ok(Ask {
         workspace_id,
-        argv,
-        env,
-        timeout_seconds,
-        max_output_bytes,
+        argv: argv.to_vec(),
+        env: environment,
+        timeout_seconds: timeout,
+        max_output_bytes: max_output.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES),
     })
 }
 

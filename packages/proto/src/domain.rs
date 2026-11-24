@@ -578,11 +578,9 @@ pub struct WorkspaceInfo {
 #[ts(export, export_to = "index.ts")]
 pub struct AgentSpaceChangePlan {
     pub schema: String,
-    pub workspace_id: String,
     pub plan_digest: String,
-    #[ts(type = "number")]
-    pub expected_revision: u64,
-    pub operation: crate::rpc::AgentSpaceOperation,
+    #[serde(flatten)]
+    pub query: crate::rpc::AgentSpacePlanQuery,
 }
 
 /// How a child session obtained the context that precedes its first new turn.

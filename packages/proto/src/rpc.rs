@@ -89,15 +89,6 @@ pub enum Request {
         /// Relative to the workspace root or an absolute path within its folders.
         cwd: Option<String>,
     },
-    /// Creates the immutable challenge used before an Agent-driven
-    /// Component/Parent/lifecycle mutation.
-    #[serde(rename = "agentSpace.changePlan", rename_all = "camelCase")]
-    AgentSpaceChangePlan {
-        workspace_id: String,
-        #[ts(type = "number")]
-        expected_revision: u64,
-        operation: AgentSpaceOperation,
-    },
     #[serde(rename = "session.list", rename_all = "camelCase")]
     SessionList {
         workspace_id: Option<String>,
@@ -663,14 +654,22 @@ pub enum WorkspaceLifecycle {
     Resume,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export, export_to = "index.ts")]
-pub struct AgentSpaceConfigureArgs {
+pub struct AgentSpacePlanQuery {
     pub workspace_id: String,
     #[ts(type = "number")]
     pub expected_revision: u64,
     pub operation: AgentSpaceOperation,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "index.ts")]
+pub struct AgentSpaceConfigureArgs {
+    #[serde(flatten)]
+    pub query: AgentSpacePlanQuery,
     #[ts(optional)]
     pub plan_digest: Option<String>,
     #[ts(optional)]
@@ -731,7 +730,6 @@ pub enum Reply {
     Blobs(Vec<BlobPayload>),
     SessionArtifactUpload(SessionArtifactUpload),
     SessionArtifact(SessionArtifactBundle),
-    AgentSpaceChangePlan(AgentSpaceChangePlan),
     Workspace(WorkspaceInfo),
     Workspaces(Vec<WorkspaceInfo>),
     Directory(DirectoryListing),

@@ -6,9 +6,10 @@
 //! component or grow a subteam belongs in the project's own Skill assets, not
 //! in this parser.
 
-use genehub_proto::AgentSpaceOperation;
+use genehub_proto::{AgentSpaceOperation, WorkspaceInfo};
 use serde_json::json;
 
+use super::generic::command_arguments;
 use super::output::{self, CliFailure};
 use super::project::resolve_workspace;
 use super::rpc::Rpc;
@@ -67,11 +68,7 @@ async fn execute(rpc: &Rpc, command: Command) -> Result<i32, CliFailure> {
         }
         Command::Inspect { workspace_id } => {
             let workspace_id = resolve_workspace(rpc, workspace_id).await?;
-            let workspaces = query::list_workspaces(rpc).await?;
-            let space = workspaces
-                .into_iter()
-                .find(|workspace| workspace.id == workspace_id)
-                .ok_or_else(|| CliFailure::target_not_found("workspace", &workspace_id))?;
+            let space = query::require_workspace(rpc, &workspace_id).await?;
             output::succeed(
                 "space.inspect",
                 json!({
@@ -118,61 +115,32 @@ async fn execute(rpc: &Rpc, command: Command) -> Result<i32, CliFailure> {
             let workspace_id = resolve_workspace(rpc, workspace_id).await?;
             let expected_revision = match revision {
                 Some(revision) => revision,
-                // Reading the current revision here is a convenience for a
-                // human at a terminal, not a way around the compare-and-set:
-                // a script that must not lose a concurrent change passes
-                // `--revision` explicitly.
-                None => current_revision(rpc, &workspace_id).await?,
+                None => query::require_workspace(rpc, &workspace_id)
+                    .await?
+                    .agent_space
+                    .map_or(0, |space| space.revision),
             };
-            let (action, kind, tag, args, receipt) = if plan {
-                (
-                    "agentSpace.changePlan",
-                    "space.change-plan",
-                    "agentSpaceChangePlan",
-                    json!({"workspaceId": workspace_id, "operation": operation}),
-                    None,
-                )
-            } else {
-                (
-                    "agentSpace.configure",
-                    "space.configured",
-                    "workspace",
-                    json!({"workspaceId": workspace_id, "operation": operation, "planDigest": plan_digest}),
-                    action_id,
-                )
-            };
-            let call = genehub_proto::Call::new(
-                action.into(),
-                Some(args),
-                Some(json!(expected_revision)),
-                receipt,
+            let mut args = json!({"workspaceId": workspace_id, "expectedRevision": expected_revision, "operation": operation});
+            if plan {
+                let plan = rpc
+                    .read_object("agentSpace.changePlan", Some(args))
+                    .await
+                    .map_err(query::rpc_error)?;
+                return Ok(output::succeed("space.change-plan", plan));
+            }
+            args["planDigest"] = json!(plan_digest);
+            args["actionId"] = json!(action_id);
+            let updated: WorkspaceInfo = rpc
+                .action("agentSpace.configure", args, "workspace")
+                .await
+                .map_err(query::rpc_error)?;
+            output::succeed(
+                "space.configured",
+                json!({"workspaceId": updated.id, "agentSpace": updated.agent_space}),
             );
-            let mut reply = rpc.call_envelope(&call).await.map_err(query::rpc_error)?;
-            if reply["type"] != tag {
-                return Err(CliFailure::protocol(format!(
-                    "the daemon answered {action} with the wrong reply"
-                )));
-            }
-            let mut data = reply["data"].take();
-            if !plan {
-                data = json!({"workspaceId": data["id"].take(), "agentSpace": data["agentSpace"].take()});
-            }
-            output::succeed(kind, data);
             Ok(EXIT_OK)
         }
     }
-}
-
-async fn current_revision(rpc: &Rpc, workspace_id: &str) -> Result<u64, CliFailure> {
-    let workspaces = query::list_workspaces(rpc).await?;
-    let space = workspaces
-        .into_iter()
-        .find(|workspace| workspace.id == workspace_id)
-        .ok_or_else(|| CliFailure::target_not_found("workspace", workspace_id))?;
-    Ok(space
-        .agent_space
-        .map(|space| space.revision)
-        .unwrap_or_default())
 }
 
 fn parse(args: &[String]) -> Result<Command, CliFailure> {
@@ -186,91 +154,53 @@ fn parse(args: &[String]) -> Result<Command, CliFailure> {
             Ok(Command::Open { root: root.to_string_lossy().into_owned() })
         }
         ("open", _) => Err(CliFailure::invalid_args("usage: genet space open <absolute-directory-or-code-workspace>")),
-        ("inspect", _) => {
-            let mut values = Values::parse(rest(1))?;
-            Ok(Command::Inspect {
-                workspace_id: values.workspace.take(),
+        ("inspect" | "children", _) => {
+            let values: Values = command_arguments(&format!("space.{verb}"), rest(1))?;
+            Ok(if verb == "inspect" {
+                Command::Inspect { workspace_id: values.workspace }
+            } else {
+                Command::Children { workspace_id: values.workspace }
             })
         }
-        ("children", _) => {
-            let mut values = Values::parse(rest(1))?;
-            Ok(Command::Children {
-                workspace_id: values.workspace.take(),
-            })
-        }
-        ("component", "set") => {
-            let mut values = Values::parse(rest(2))?;
+        ("component", "set" | "remove") | ("parent" | "lifecycle", "set") => {
+            let name = format!("space.{verb}.{sub}");
+            let values: Values = command_arguments(&name, rest(2))?;
             values.validate_change_mode()?;
-            let component_id = values.component.take().ok_or_else(|| {
-                CliFailure::invalid_args("space component set 需要 --component <pm|executor|worker|reviewer>")
-            })?;
-            Ok(Command::Configure {
-                workspace_id: values.workspace.take(),
-                revision: values.revision,
-                plan: values.plan,
-                plan_digest: values.plan_digest.take(),
-                action_id: values.action_id.take(),
-                operation: AgentSpaceOperation::SetComponent {
-                    component_id,
-                    enabled: !values.disabled,
-                    role: values.role.take(),
+            let required = |value: Option<String>, field| {
+                value.ok_or_else(|| CliFailure::invalid_args(format!("{name} 需要 {field}")))
+            };
+            let operation = match verb {
+                "component" => {
+                    let component_id = required(values.component, "--component")?;
+                    if sub == "set" {
+                        AgentSpaceOperation::SetComponent {
+                            component_id, enabled: !values.disabled, role: values.role,
+                        }
+                    } else {
+                        AgentSpaceOperation::RemoveComponent { component_id }
+                    }
+                }
+                "parent" => {
+                    if values.parent.is_some() == values.detach {
+                        return Err(CliFailure::invalid_args(if values.detach {
+                            "space parent set 不能同时使用 --parent 与 --detach"
+                        } else {
+                            "space parent set 需要 --parent <id> 或 --detach"
+                        }));
+                    }
+                    AgentSpaceOperation::SetParent { parent_workspace_id: values.parent }
+                }
+                _ => AgentSpaceOperation::SetLifecycle {
+                    lifecycle: required(values.lifecycle, "--lifecycle <persistent|pooled|ephemeral>")?,
                 },
-            })
-        }
-        ("component", "remove") => {
-            let mut values = Values::parse(rest(2))?;
-            values.validate_change_mode()?;
-            let component_id = values.component.take().ok_or_else(|| {
-                CliFailure::invalid_args("space component remove 需要 --component <id>")
-            })?;
+            };
             Ok(Command::Configure {
-                workspace_id: values.workspace.take(),
+                workspace_id: values.workspace,
                 revision: values.revision,
                 plan: values.plan,
-                plan_digest: values.plan_digest.take(),
-                action_id: values.action_id.take(),
-                operation: AgentSpaceOperation::RemoveComponent { component_id },
-            })
-        }
-        ("parent", "set") => {
-            let mut values = Values::parse(rest(2))?;
-            values.validate_change_mode()?;
-            if values.parent.is_some() && values.detach {
-                return Err(CliFailure::invalid_args(
-                    "space parent set 不能同时使用 --parent 与 --detach",
-                ));
-            }
-            if values.parent.is_none() && !values.detach {
-                return Err(CliFailure::invalid_args(
-                    "space parent set 需要 --parent <id> 或 --detach",
-                ));
-            }
-            Ok(Command::Configure {
-                workspace_id: values.workspace.take(),
-                revision: values.revision,
-                plan: values.plan,
-                plan_digest: values.plan_digest.take(),
-                action_id: values.action_id.take(),
-                operation: AgentSpaceOperation::SetParent {
-                    parent_workspace_id: values.parent.take(),
-                },
-            })
-        }
-        ("lifecycle", "set") => {
-            let mut values = Values::parse(rest(2))?;
-            values.validate_change_mode()?;
-            let lifecycle = values.lifecycle.take().ok_or_else(|| {
-                CliFailure::invalid_args(
-                    "space lifecycle set 需要 --lifecycle <persistent|pooled|ephemeral>",
-                )
-            })?;
-            Ok(Command::Configure {
-                workspace_id: values.workspace.take(),
-                revision: values.revision,
-                plan: values.plan,
-                plan_digest: values.plan_digest.take(),
-                action_id: values.action_id.take(),
-                operation: AgentSpaceOperation::SetLifecycle { lifecycle },
+                plan_digest: values.plan_digest,
+                action_id: values.action_id,
+                operation,
             })
         }
         _ => Err(CliFailure::invalid_args(
@@ -279,7 +209,8 @@ fn parse(args: &[String]) -> Result<Command, CliFailure> {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct Values {
     workspace: Option<String>,
     component: Option<String>,
@@ -307,46 +238,6 @@ impl Values {
             ));
         }
         Ok(())
-    }
-
-    fn parse(args: &[String]) -> Result<Self, CliFailure> {
-        let mut values = Self::default();
-        let mut index = 0;
-        while index < args.len() {
-            let flag = args[index].as_str();
-            let next = |index: &mut usize| -> Result<String, CliFailure> {
-                *index += 1;
-                args.get(*index)
-                    .filter(|value| !value.trim().is_empty())
-                    .cloned()
-                    .ok_or_else(|| CliFailure::invalid_args(format!("{flag} 需要非空值")))
-            };
-            match flag {
-                "--workspace" => values.workspace = Some(next(&mut index)?),
-                "--component" => values.component = Some(next(&mut index)?),
-                "--role" => values.role = Some(next(&mut index)?),
-                "--parent" => values.parent = Some(next(&mut index)?),
-                "--lifecycle" => values.lifecycle = Some(next(&mut index)?),
-                "--plan-digest" => values.plan_digest = Some(next(&mut index)?),
-                "--action-id" => values.action_id = Some(next(&mut index)?),
-                "--plan" => values.plan = true,
-                "--revision" => {
-                    let value = next(&mut index)?;
-                    values.revision = Some(
-                        value
-                            .parse()
-                            .map_err(|_| CliFailure::invalid_args("--revision 需要非负整数"))?,
-                    );
-                }
-                "--disabled" => values.disabled = true,
-                "--detach" => values.detach = true,
-                other => {
-                    return Err(CliFailure::invalid_args(format!("未知选项：{other}")));
-                }
-            }
-            index += 1;
-        }
-        Ok(values)
     }
 }
 

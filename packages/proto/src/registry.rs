@@ -72,6 +72,7 @@ macro_rules! native_sync_views {
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);
+            "agentSpace.changePlan" => (AgentSpacePlanQuery, agent_space_change_plan, "plan", false);
             "agentSpace.receipt" => (AgentSpaceReceiptQuery, agent_space_receipt, "receipt", false);
             "speech.runtime.probe" => ((), speech_runtime_probe, "status", false);
             "speech-capabilities" => ((), speech_capabilities, "capabilities", false);
@@ -174,7 +175,6 @@ pub(crate) const CALL_SUBJECTS: &[(&str, &str)] = &[
     ("ptyId", "pty"),
 ];
 pub(crate) const CALL_GUARDS: &[&str] = &[
-    "agentSpace.changePlan",
     "fileAccess.configure",
     "session.previewAnnotations.upsert",
     "session.previewAnnotations.remove",

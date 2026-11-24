@@ -2575,9 +2575,6 @@ function detachMachine(client: Client): void {
 export function workbenchForClient(client: Client): WorkbenchState | undefined {
   return storesByClient.get(client)?.getState();
 }
-function sourceState(client: Client): WorkbenchState {
-  return (storesByClient.get(client) ?? activeStore).getState();
-}
 function sourceNotice(get: () => WorkbenchState, message: string): void {
   const client = get().client;
   const store = client ? storesByClient.get(client) : activeStore;
@@ -2644,7 +2641,7 @@ async function refreshCatalog(
     (error: unknown) => ({ error } as const),
   );
   const row = await readCatalogSource(client);
-  if (sourceState(client).client !== client) return;
+  if (get().client !== client) return;
   adoptCatalog(client, row, get, set);
   const { workspaces, sessions } = row;
   const first = workspaces[0];
@@ -2662,7 +2659,7 @@ async function refreshCatalog(
   const listedAgentsResult = await agents;
   if ("error" in listedAgentsResult) throw listedAgentsResult.error;
   const listedAgents = listedAgentsResult.reply;
-  if (sourceState(client).client !== client) return;
+  if (get().client !== client) return;
   if (listedAgents?.type === "agents") set({ agents: listedAgents.data });
   // A project with no saved conversation needs an Agent before it can land on
   // its draft. A named session already opened above without waiting for this.

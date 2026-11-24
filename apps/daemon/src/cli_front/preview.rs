@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use genehub_proto::WorkspaceInfo;
 use serde_json::{json, Value};
 
+use super::generic::command_arguments;
 use super::output::{self, CliFailure};
 use super::query;
 use super::target::Selection;
@@ -41,7 +42,7 @@ pub async fn preview(args: &[String], selection: &Selection) -> i32 {
         ))),
     };
     match result {
-        Ok((kind, value)) => output::succeed(&kind, value),
+        Ok((kind, value)) => output::succeed(kind, value),
         Err(error) => output::fail(error),
     }
 }
@@ -52,11 +53,7 @@ async fn workspace(
 ) -> Result<WorkspaceInfo, CliFailure> {
     let rpc = query::connect_selected(selection).await?;
     let workspace_id = super::project::resolve_workspace(&rpc, explicit).await?;
-    let workspaces = query::list_workspaces(&rpc).await?;
-    workspaces
-        .into_iter()
-        .find(|workspace| workspace.id == workspace_id)
-        .ok_or_else(|| CliFailure::target_not_found("workspace", &workspace_id))
+    query::require_workspace(&rpc, &workspace_id).await
 }
 
 fn project_root(info: &WorkspaceInfo) -> PathBuf {
@@ -100,31 +97,24 @@ fn write_entries(info: &WorkspaceInfo, entries: &[Value]) -> Result<(), CliFailu
         .map_err(|error| business(format!("写入入口清单失败：{error}")))
 }
 
-fn parse_workspace(args: &[String]) -> (Option<String>, Vec<String>) {
-    let mut workspace = None;
-    let mut rest = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        if args[index] == "--workspace" && index + 1 < args.len() {
-            workspace = Some(args[index + 1].clone());
-            index += 2;
-        } else {
-            rest.push(args[index].clone());
-            index += 1;
-        }
-    }
-    (workspace, rest)
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewArgs {
+    workspace_id: Option<String>,
+    id: Option<String>,
+    title: Option<String>,
+    entry: Option<String>,
+    open_mode: Option<String>,
+    kind: Option<String>,
 }
 
-async fn list(args: &[String], selection: &Selection) -> Result<(String, Value), CliFailure> {
-    let (workspace_id, rest) = parse_workspace(args);
-    if !rest.is_empty() {
-        return Err(CliFailure::invalid_args(USAGE));
-    }
+async fn list(args: &[String], selection: &Selection) -> Result<(&'static str, Value), CliFailure> {
+    let values: PreviewArgs = command_arguments("preview.list", args)?;
+    let workspace_id = values.workspace_id;
     let info = workspace(selection, workspace_id).await?;
     let entries = read_entries(&entries_path(&info))?;
     Ok((
-        "preview.list".into(),
+        "preview.list",
         json!({
             "workspaceId": info.id,
             "projectRoot": project_root(&info).display().to_string(),
@@ -133,56 +123,25 @@ async fn list(args: &[String], selection: &Selection) -> Result<(String, Value),
     ))
 }
 
-async fn add(args: &[String], selection: &Selection) -> Result<(String, Value), CliFailure> {
-    let (workspace_id, rest) = parse_workspace(args);
-    let mut title = None;
-    let mut entry = None;
-    let mut open_mode = "fullscreen".to_string();
-    let mut kind = "file".to_string();
-    let mut id = None;
-    let mut index = 0;
-    while index < rest.len() {
-        let flag = rest[index].as_str();
-        let value = rest.get(index + 1).cloned();
-        match (flag, value) {
-            ("--title", Some(v)) => title = Some(v),
-            ("--entry", Some(v)) => entry = Some(v),
-            ("--open", Some(v)) => open_mode = v,
-            ("--kind", Some(v)) => kind = v,
-            ("--id", Some(v)) => id = Some(v),
-            _ => return Err(CliFailure::invalid_args(USAGE)),
-        }
-        index += 2;
-    }
-    let title = title.ok_or_else(|| CliFailure::invalid_args(USAGE))?;
-    let entry = entry.ok_or_else(|| CliFailure::invalid_args(USAGE))?;
-    if !matches!(open_mode.as_str(), "fullscreen" | "float") {
-        return Err(CliFailure::invalid_args(
-            "--open must be fullscreen or float",
-        ));
-    }
-    if !matches!(kind.as_str(), "file" | "service") {
-        return Err(CliFailure::invalid_args("--kind must be file or service"));
-    }
+async fn add(args: &[String], selection: &Selection) -> Result<(&'static str, Value), CliFailure> {
+    let PreviewArgs {
+        workspace_id,
+        id,
+        title,
+        entry,
+        open_mode,
+        kind,
+    } = command_arguments("preview.add", args)?;
+    let title = title.as_deref().expect("required title");
+    let entry = entry.as_deref().expect("required entry");
+    let open_mode = open_mode.as_deref().unwrap_or("fullscreen");
+    let kind = kind.as_deref().unwrap_or("file");
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 120 {
         return Err(CliFailure::invalid_args("--title must be 1-120 characters"));
     }
-    let relative = entry.trim().replace('\\', "/");
-    if relative.is_empty() || relative.starts_with('/') {
-        return Err(CliFailure::invalid_args(
-            "--entry must be a workspace-relative path",
-        ));
-    }
-    if relative
-        .split('/')
-        .any(|part| part.is_empty() || part == "." || part == "..")
-        || relative.split('/').next() == Some(".genethub")
-    {
-        return Err(CliFailure::invalid_args(
-            "--entry must not escape the project folder",
-        ));
-    }
+    let relative = crate::workspace::preview_entry_path(entry)
+        .ok_or_else(|| CliFailure::invalid_args("--entry must remain inside the project folder"))?;
     let info = workspace(selection, workspace_id).await?;
     let folder = info
         .folders
@@ -190,15 +149,8 @@ async fn add(args: &[String], selection: &Selection) -> Result<(String, Value), 
         .ok_or_else(|| business("项目没有可用的 folder"))?;
     let root = std::fs::canonicalize(&folder.root)
         .map_err(|error| business(format!("项目目录不可用：{error}")))?;
-    let canonical = std::fs::canonicalize(root.join(&relative)).map_err(|_| {
-        business(format!(
-            "入口文件不存在：{}",
-            root.join(&relative).display()
-        ))
-    })?;
-    if !canonical.starts_with(&root) || !canonical.is_file() {
-        return Err(business("入口文件必须位于项目目录内且是普通文件"));
-    }
+    crate::workspace::check_preview_entry(&root, &relative)
+        .map_err(|error| business(error.to_string()))?;
     let path = entries_path(&info);
     let mut entries = read_entries(&path)?;
     if entries
@@ -260,7 +212,7 @@ async fn add(args: &[String], selection: &Selection) -> Result<(String, Value), 
     }));
     write_entries(&info, &entries)?;
     Ok((
-        "preview.add".into(),
+        "preview.add",
         json!({
             "workspaceId": info.id,
             "projectRoot": project_root(&info).display().to_string(),
@@ -270,23 +222,13 @@ async fn add(args: &[String], selection: &Selection) -> Result<(String, Value), 
     ))
 }
 
-async fn remove(args: &[String], selection: &Selection) -> Result<(String, Value), CliFailure> {
-    let (workspace_id, rest) = parse_workspace(args);
-    let mut id = None;
-    let mut index = 0;
-    while index < rest.len() {
-        match rest[index].as_str() {
-            "--keep-service" => index += 1,
-            other => {
-                if id.is_some() {
-                    return Err(CliFailure::invalid_args(USAGE));
-                }
-                id = Some(other.to_string());
-                index += 1;
-            }
-        }
-    }
-    let id = id.ok_or_else(|| CliFailure::invalid_args(USAGE))?;
+async fn remove(
+    args: &[String],
+    selection: &Selection,
+) -> Result<(&'static str, Value), CliFailure> {
+    let values: PreviewArgs = command_arguments("preview.remove", args)?;
+    let id = values.id.expect("required preview id");
+    let workspace_id = values.workspace_id;
     let info = workspace(selection, workspace_id).await?;
     let path = entries_path(&info);
     let mut entries = read_entries(&path)?;
@@ -297,7 +239,7 @@ async fn remove(args: &[String], selection: &Selection) -> Result<(String, Value
     }
     write_entries(&info, &entries)?;
     Ok((
-        "preview.remove".into(),
+        "preview.remove",
         json!({
             "workspaceId": info.id,
             "removed": id,

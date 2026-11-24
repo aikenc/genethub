@@ -4,7 +4,7 @@
 //! Hub state, claim links and retry policy stay here so the WebView can
 //! change without replacing the Tauri binary.
 
-use genehub_proto::{HubClaim, HubStatus, Reply, Request};
+use genehub_proto::HubStatus;
 use serde_json::json;
 use url::Url;
 
@@ -72,21 +72,13 @@ async fn route(args: &[String]) -> i32 {
                 Ok(value) => value,
                 Err(error) => return output::fail(error),
             };
-            match rpc.call(Request::HubClaimLink).await {
-                Ok(Reply::HubClaim {
-                    claim: HubClaim { claim_url, .. },
-                    ..
-                }) => match claim_url_with_next(&claim_url, &workbench) {
+            match rpc.hub_claim().await {
+                Ok(result) => match claim_url_with_next(&result.claim.claim_url, &workbench) {
                     Ok(navigate) => {
                         output::succeed("desktop.route", desktop_directive(navigate, true, None))
                     }
                     Err(error) => output::fail(error),
                 },
-                Ok(other) => output::fail(CliFailure::business(
-                    "internal",
-                    format!("unexpected reply for hub.link: {other:?}"),
-                    None,
-                )),
                 Err(error) => {
                     output::fail(CliFailure::business("internal", format!("{error:#}"), None))
                 }
@@ -100,30 +92,26 @@ async fn route(args: &[String]) -> i32 {
             "desktop.route",
             desktop_pairing_directive(verification_uri_complete, pair_proof),
         ),
-        HubStatus::Unpaired | HubStatus::Failed { .. } => match rpc
-            .call(Request::HubPair {
-                hub_url,
-                display_name: None,
-            })
-            .await
-        {
-            Ok(Reply::HubStatus(HubStatus::Pairing {
-                verification_uri_complete,
-                pair_proof,
-                ..
-            })) => output::succeed(
-                "desktop.route",
-                desktop_pairing_directive(verification_uri_complete, pair_proof),
-            ),
-            Ok(other) => output::fail(CliFailure::business(
-                "internal",
-                format!("unexpected reply for hub.pair: {other:?}"),
-                None,
-            )),
-            Err(error) => {
-                output::fail(CliFailure::business("internal", format!("{error:#}"), None))
+        HubStatus::Unpaired | HubStatus::Failed { .. } => {
+            match rpc.pair_hub(&hub_url, None).await {
+                Ok(HubStatus::Pairing {
+                    verification_uri_complete,
+                    pair_proof,
+                    ..
+                }) => output::succeed(
+                    "desktop.route",
+                    desktop_pairing_directive(verification_uri_complete, pair_proof),
+                ),
+                Ok(other) => output::fail(CliFailure::business(
+                    "internal",
+                    format!("unexpected reply for hub.pair: {other:?}"),
+                    None,
+                )),
+                Err(error) => {
+                    output::fail(CliFailure::business("internal", format!("{error:#}"), None))
+                }
             }
-        },
+        }
     }
 }
 

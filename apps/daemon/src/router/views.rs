@@ -1,9 +1,10 @@
 use std::path::Path;
 
 use genehub_proto::{
-    AccessReport, CallerAuthority, DirectoryListing, ErrorCode, FileAccessInfo, HubMachine,
-    LogEntry, LogTail, ProtocolError, ProviderInfo, SessionChangesQuery, SessionPagesQuery,
-    SpeechCapabilities, SpeechContextPack, SupportDiagnostics, WorkspaceInfo,
+    AccessReport, AgentSpaceChangePlan, AgentSpacePlanQuery, CallerAuthority, DirectoryListing,
+    ErrorCode, FileAccessInfo, HubMachine, LogEntry, LogTail, ProtocolError, ProviderInfo,
+    SessionChangesQuery, SessionPagesQuery, SpeechCapabilities, SpeechContextPack,
+    SupportDiagnostics, WorkspaceInfo,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -224,6 +225,24 @@ async fn space_children(
             .map(|error| error_code_name(error.code)),
     );
     result
+}
+
+async fn agent_space_change_plan(
+    state: &Shared,
+    _: &Principal,
+    query: AgentSpacePlanQuery,
+) -> Result<AgentSpaceChangePlan, ProtocolError> {
+    let plan_digest = super::checked_space_plan(state, &query)
+        .await
+        .map_err(|error| ProtocolError {
+            code: ErrorCode::Conflict,
+            message: format!("{error:#}"),
+        })?;
+    Ok(AgentSpaceChangePlan {
+        schema: "genehub.agent-space-change-plan.v1".into(),
+        plan_digest,
+        query,
+    })
 }
 
 #[derive(Deserialize)]

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use genehub_proto::{ErrorCode, HubTicket, ProtocolError, Reply, Request};
+use genehub_proto::{ErrorCode, HubTicket, ProtocolError};
 use serde_json::json;
 use tokio::sync::Mutex;
 
@@ -289,15 +289,10 @@ fn refused_route(error: &ConnectError) -> Option<String> {
 /// not read as a machine that does not exist.
 async fn ticket(machine_id: &str) -> Result<HubTicket, CliFailure> {
     let local = Rpc::connect().await.map_err(connect_error)?;
-    match local
-        .call(Request::HubConnect {
-            machine_id: machine_id.to_string(),
-        })
+    local
+        .action("hub.connect", json!({"machineId": machine_id}), "hubTicket")
         .await
-    {
-        Ok(Reply::HubTicket(ticket)) => Ok(ticket),
-        Ok(other) => Err(CliFailure::protocol(format!("unexpected reply: {other:?}"))),
-        Err(error) => {
+        .map_err(|error| {
             let mut failure = rpc_error(error);
             failure.message = format!(
                 "Hub ticket request for {machine_id} failed: {}",
@@ -306,9 +301,8 @@ async fn ticket(machine_id: &str) -> Result<HubTicket, CliFailure> {
             failure.details = Some(
                 json!({"machineId": machine_id, "stage": "hubTicket", "upstream": failure.details}),
             );
-            Err(failure)
-        }
-    }
+            failure
+        })
 }
 
 #[cfg(test)]

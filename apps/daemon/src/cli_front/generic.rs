@@ -272,7 +272,6 @@ enum FieldKind {
     Count,
     Flag,
     InvertedFlag,
-    Object,
     Texts,
     RestTexts,
     RawTexts,
@@ -291,7 +290,6 @@ impl FieldKind {
             Self::Number | Self::Count => json!({"type": "integer"}),
             Self::MaybeNumber => json!({"type": ["integer", "null"]}),
             Self::Flag | Self::InvertedFlag => json!({"type": "boolean"}),
-            Self::Object => json!({"type": "object"}),
             Self::Texts | Self::RestTexts | Self::RawTexts => {
                 json!({"type": "array", "items": {"type": "string"}})
             }
@@ -766,6 +764,27 @@ pub(super) fn command_arguments<T: serde::de::DeserializeOwned>(
     serde_json::from_value(alias_args(name, words, fields, required)?.into()).map_err(invalid_json)
 }
 
+pub(super) fn take_value_options<'a>(
+    name: &str,
+    mut words: &'a [String],
+) -> (&'a [String], &'a [String]) {
+    let all = words;
+    let (_, fields, _) = inputs(name);
+    while let Some(word) = words.first() {
+        let (flag, count) = word
+            .split_once('=')
+            .map_or((word.as_str(), 2), |(flag, _)| (flag, 1));
+        if !fields
+            .iter()
+            .any(|(_, _, candidate)| *candidate == Some(flag))
+        {
+            break;
+        }
+        words = &words[count.min(words.len())..];
+    }
+    all.split_at(all.len() - words.len())
+}
+
 macro_rules! call_alias {
     ($($command:literal)|+; $required:tt; $fields:tt; ) => { None };
     ($command:literal; [$($required:ident),*];
@@ -826,9 +845,9 @@ commands! {
     "provider.get" (Routable, Read) => "genet provider get <action-id> --session <session-id>", { actionId: Text, sessionId: Text = "--session" }, [ actionId, sessionId ] calls "provider.operation" => { AliasResult::Data("providerOperation", "operation") };
     "provider.verify" (Routable, Write) => "genet provider verify <action-id> --session <session-id>", { actionId: Text, sessionId: Text = "--session" }, [ actionId, sessionId ] calls "provider.operation" => { AliasResult::Data("providerOperation", "operation") };
     "shell" (Routable, WriteStream, cwd) => "genet shell [--workspace <id> | --cwd <dir>] [--machine <id>] [--env NAME=VALUE]... \
-             [--timeout <s>] [--max-output <bytes>] -- <command> [args...]", { argv: Texts, workspaceId: MaybeText, env: Object, timeout: MaybeNumber, maxOutput: Number, stdin: Text }, [ argv ];
+             [--timeout <s>] [--max-output <bytes>] -- <command> [args...]", { argv: Texts, workspaceId: MaybeText = "--workspace", env: Texts = "--env", timeout: Count = "--timeout", maxOutput: Count = "--max-output", stdin: Text }, [];
     "file.download" (LocalOnly, WriteStream) => "genet file download --from <machineId> <source> <destination> [--overwrite] \
-             [--no-wait] [--timeout <s>]", { from: Text, source: Text, destination: Text, overwrite: Flag, wait: Flag, timeout: MaybeNumber }, [ from, source, destination ];
+             [--no-wait] [--timeout <s>]", { from: Text = "--from", source: Text, destination: Text, overwrite: Flag = "--overwrite", wait: InvertedFlag = "--no-wait", wait: Flag = "--wait", timeout: Count = "--timeout" }, [ from, source, destination ];
     "file.transfer.status" (LocalOnly, Read) => "genet file transfer status [<transferId>]", { transferId: MaybeText }, [];
     "file.transfer.cancel" (LocalOnly, Write) => "genet file transfer cancel <transferId>", { transferId: Text }, [ transferId ];
     "process.list" (Routable, Read) => "genet process list [--machine <id>]", {}, [] reads "processes" => ("processes", "processes");
@@ -841,12 +860,42 @@ commands! {
     "access.request" (Routable, Read) => "genet access request [--all | <id>...]", { ids: RestTexts, all: Flag = "--all" }, [] calls "access.request" => { AliasResult::Data("accessSetup", "") };
     "workspace.open" (Routable, Read) => "genet workspace open <path>", { root: Text }, [ root ] calls "workspace.open" => { AliasResult::Data("workspace", "workspace") };
     "workspace.add-root" (Routable, Read) => "genet workspace add-root <id> <path>", { workspaceId: Text, root: Text }, [ workspaceId, root ] calls "workspace.addRoot" => { AliasResult::Data("workspace", "workspace") };
+    "desktop.route" (LocalOnly, Write) => "genet desktop route", {}, [];
+    "hub.login" (LocalOnly, Write) => "genet hub login [--hub <url>] [--name <display>] [--wait]", {
+        hubUrl: Text = "--hub", name: Text = "--name", wait: Flag = "--wait"
+    }, [];
     "workspace.list" (Routable, Read) => "genet workspace list", {}, [] reads "workspace-list" => ("workspaces", "workspaces");
     "workspace.show" (Routable, Read) => "genet workspace show <id>", { workspaceId: Text }, [ workspaceId ];
     "workspace.remove" (LocalOnly, Write) => "genet workspace remove <id> [--terminate]", { workspaceId: WorkspaceHandle, stop: Flag = "--terminate" }, [ workspaceId ] calls "workspace.lifecycle" => { AliasResult::WorkspaceStatus("removed", true) };
     "workspace.terminate" (LocalOnly, Write) => "genet workspace terminate <id>", { workspaceId: WorkspaceHandle }, [ workspaceId ] calls "workspace.lifecycle" => { AliasResult::WorkspaceStatus("terminated", true) };
     "workspace.resume" (LocalOnly, Write) => "genet workspace resume <id>", { workspaceId: WorkspaceHandle }, [ workspaceId ] calls "workspace.lifecycle" => { AliasResult::WorkspaceStatus("terminated", false) };
     "space.open" (LocalOnly, Write) => "genet space open <root>", { root: Text }, [ root ];
+    "space.inspect" (LocalOnly, Read) => "genet space inspect [--workspace <id>]", { workspace: Text = "--workspace" }, [];
+    "space.children" (LocalOnly, Read) => "genet space children [--workspace <id>]", { workspace: Text = "--workspace" }, [];
+    "space.component.set" (LocalOnly, Write) => "genet space component set --component <id> [--role <role>] [--disabled]", {
+        workspace: Text = "--workspace", component: Text = "--component", role: Text = "--role", disabled: Flag = "--disabled",
+        revision: Count = "--revision", plan: Flag = "--plan", planDigest: Text = "--plan-digest", actionId: Text = "--action-id"
+    }, [ component ];
+    "space.component.remove" (LocalOnly, Write) => "genet space component remove --component <id>", {
+        workspace: Text = "--workspace", component: Text = "--component",
+        revision: Count = "--revision", plan: Flag = "--plan", planDigest: Text = "--plan-digest", actionId: Text = "--action-id"
+    }, [ component ];
+    "space.parent.set" (LocalOnly, Write) => "genet space parent set --parent <id> | --detach", {
+        workspace: Text = "--workspace", parent: Text = "--parent", detach: Flag = "--detach",
+        revision: Count = "--revision", plan: Flag = "--plan", planDigest: Text = "--plan-digest", actionId: Text = "--action-id"
+    }, [];
+    "space.lifecycle.set" (LocalOnly, Write) => "genet space lifecycle set --lifecycle <persistent|pooled|ephemeral>", {
+        workspace: Text = "--workspace", lifecycle: Text = "--lifecycle",
+        revision: Count = "--revision", plan: Flag = "--plan", planDigest: Text = "--plan-digest", actionId: Text = "--action-id"
+    }, [ lifecycle ];
+    "preview.list" (LocalOnly, Read) => "genet preview list [--workspace <id>]", { workspaceId: Text = "--workspace" }, [];
+    "preview.add" (LocalOnly, Write) => "genet preview add --title <title> --entry <relative-path>", {
+        workspaceId: Text = "--workspace", title: Text = "--title", entry: Text = "--entry", id: Text = "--id",
+        openMode: Choices(&["fullscreen", "float"]) = "--open", kind: Choices(&["file", "service"]) = "--kind"
+    }, [ title, entry ];
+    "preview.remove" (LocalOnly, Write) => "genet preview remove <id> [--workspace <id>]", {
+        id: Text, workspaceId: Text = "--workspace", keepService: Flag = "--keep-service"
+    }, [ id ];
     "preview.feedback" (Routable, Read) => "genet preview feedback show <id> [--workspace <workspace-id>]", { id: Text, workspaceId: Text = "--workspace" }, [ id ] calls "preview.feedback" => { AliasResult::PreviewReceipt };
     "session.list" (Routable, Read) => "genet session list [--limit <1..100>] [--cursor <nextCursor>] [--active] [--workspace <id>] [--include-archived] [--lean] | --since <start|cursor> --workspace <id>... [--include-archived] [--lean]", { workspaceIds: Texts = "--workspace", limit: MaybeNumber = "--limit", cursor: MaybeText = "--cursor", since: MaybeText = "--since", labels: Texts = "--label", sourceKind: Choices(&["human", "system"]) = "--source-kind", includeArchived: Flag = "--include-archived", lean: LegacyLean = "--lean", active: Flag = "--active" }, [];
     "session.get" (Routable, Read) => "genet session get <id> [--summary]", { sessionId: Text, summaryOnly: Flag = "--summary" }, [ sessionId ] reads "session.get" => ("session", "summary");
@@ -880,7 +929,7 @@ commands! {
     "session.model" (Routable, Write) => "genet session model <id> (--model <id> [--effort <level>] | --effort <level> | --tag <tier>... [--media image|video])", { sessionId: Text, modelId: MaybeText = "--model", effortId: MaybeText = "--effort", tags: Texts = "--tag", media: Texts = "--media" }, [ sessionId ];
     "machine.list" (LocalOnly, Read) => "genet machine list [--paired | --reachable]", { reachable: Flag, paired: Flag }, [];
     "machine.show" (LocalOnly, Read) => "genet machine show <machineId> [--paired]", { machineId: Text, paired: Flag }, [ machineId ];
-    "machine.pair" (LocalOnly, Write) => "genet machine pair <code> --endpoint <url> [--name <label>]", { code: Text, endpoint: Text, name: MaybeText }, [ code, endpoint ];
+    "machine.pair" (LocalOnly, Write) => "genet machine pair <code> --endpoint <url> [--name <label>]", { code: Text, endpoint: Text = "--endpoint", name: MaybeText = "--name" }, [ code, endpoint ];
     "machine.forget" (LocalOnly, Write) => "genet machine forget <machineId>", { machineId: Text }, [ machineId ];
     "device.list" (Routable, Read) => "genet device list", {}, [] reads "devices" => ("devices", "");
     "device.invite" (Routable, Write) => "genet device invite", {}, [] calls "device.invite" => { AliasResult::Invite };

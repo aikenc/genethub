@@ -633,15 +633,10 @@ async fn invoke(rpc: &Rpc, name: &str, args: Value) -> Result<Value, CliFailure>
 }
 
 fn decode_data<T: serde::de::DeserializeOwned>(
-    mut reply: Value,
+    reply: Value,
     expected: &str,
 ) -> Result<T, CliFailure> {
-    let tag = reply["type"].as_str().unwrap_or("unknown reply");
-    if tag != expected {
-        return Err(query::unexpected_type(expected, tag));
-    }
-    serde_json::from_value(reply["data"].take())
-        .map_err(|error| CliFailure::protocol(error.to_string()))
+    super::rpc::tagged_data(reply, expected).map_err(query::rpc_error)
 }
 
 /// One line per route, in the shape the router uses, so an Agent can choose

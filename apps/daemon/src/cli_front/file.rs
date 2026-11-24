@@ -184,7 +184,7 @@ struct Ask {
     overwrite: bool,
 }
 
-fn start(ask: Ask) -> Result<Transfer, CliFailure> {
+fn start(ask: Ask) -> Result<(Transfer, Arc<Live>), CliFailure> {
     let registry = registry()?;
     if ask.destination.is_dir() {
         return Err(CliFailure::invalid_args(
@@ -219,7 +219,7 @@ fn start(ask: Ask) -> Result<Transfer, CliFailure> {
         if let Some(live) = live_map.get(&existing.transfer_id) {
             let current = live.record.lock().expect("transfer").clone();
             if current.state.active() {
-                return Ok(current);
+                return Ok((current, live.clone()));
             }
         }
     }
@@ -296,8 +296,8 @@ fn start(ask: Ask) -> Result<Transfer, CliFailure> {
     });
     live_map.insert(transfer.transfer_id.clone(), live.clone());
     drop(live_map);
-    super::spawn_detached(run(registry, live));
-    Ok(transfer)
+    super::spawn_detached(run(registry, live.clone()));
+    Ok((transfer, live))
 }
 
 enum Stop {
@@ -696,45 +696,24 @@ struct DownloadArgs {
 }
 
 fn parse_download(args: &[String]) -> Result<DownloadArgs, CliFailure> {
-    let mut from = None;
-    let mut overwrite = false;
-    let mut wait = true;
-    let mut timeout = None;
-    let mut positional = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let argument = args[index].as_str();
-        let mut value = || {
-            index += 1;
-            args.get(index)
-                .filter(|value| !value.trim().is_empty())
-                .cloned()
-                .ok_or_else(|| CliFailure::invalid_args(format!("{argument} needs a value")))
-        };
-        match argument {
-            "--from" => from = Some(value()?),
-            "--overwrite" => overwrite = true,
-            "--no-wait" => wait = false,
-            "--wait" => wait = true,
-            "--timeout" => {
-                let seconds: u64 = value()?
-                    .parse()
-                    .map_err(|_| CliFailure::invalid_args("--timeout takes whole seconds"))?;
-                timeout = Some(Duration::from_secs(seconds));
-            }
-            other if other.starts_with('-') => {
-                return Err(CliFailure::invalid_args(format!("unknown option: {other}")))
-            }
-            other => positional.push(other.to_string()),
-        }
-        index += 1;
+    #[derive(serde::Deserialize)]
+    struct Args {
+        from: String,
+        source: String,
+        destination: String,
+        #[serde(default)]
+        overwrite: bool,
+        wait: Option<bool>,
+        timeout: Option<u64>,
     }
-    let from = from.ok_or_else(|| {
-        CliFailure::invalid_args("--from <machineId> names the machine the file is on")
-    })?;
-    let [source, destination] = <[String; 2]>::try_from(positional).map_err(|_| {
-        CliFailure::invalid_args("give exactly a source path and a destination path")
-    })?;
+    let Args {
+        from,
+        source,
+        destination,
+        overwrite,
+        wait,
+        timeout,
+    } = super::generic::command_arguments("file.download", args)?;
     if crate::guest_paths::inbound_absolute(&source).is_none() {
         return Err(CliFailure::invalid_args(
             "the source must be an absolute path on the source machine",
@@ -751,8 +730,8 @@ fn parse_download(args: &[String]) -> Result<DownloadArgs, CliFailure> {
             destination,
             overwrite,
         },
-        wait,
-        timeout,
+        wait: wait.unwrap_or(true),
+        timeout: timeout.map(Duration::from_secs),
     })
 }
 
@@ -761,11 +740,10 @@ async fn download(args: &[String]) -> i32 {
         Ok(parsed) => parsed,
         Err(error) => return output::fail(error),
     };
-    let started = match start(parsed.ask) {
+    let (started, live) = match start(parsed.ask) {
         Ok(transfer) => transfer,
         Err(error) => return output::fail(error),
     };
-    let id = started.transfer_id.clone();
     super::emit_stdout(output::envelope("transfer.started", json!(started)).to_string());
     if !parsed.wait {
         return EXIT_OK;
@@ -776,9 +754,7 @@ async fn download(args: &[String]) -> i32 {
     let mut next_progress = tokio::time::Instant::now() + PROGRESS_EVERY;
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        let Some(current) = find(&id) else {
-            return output::fail(CliFailure::protocol("the transfer record disappeared"));
-        };
+        let current = live.record.lock().expect("transfer").clone();
         if !current.state.active() {
             return finish(current);
         }
@@ -848,14 +824,14 @@ fn status(args: &[String]) -> i32 {
 }
 
 fn cancel(args: &[String]) -> i32 {
-    if args.len() != 1 || args[0].starts_with('-') || args[0].is_empty() {
+    let [id] = args else {
         return output::fail(CliFailure::invalid_args(
-            "usage: genet file transfer cancel <transferId>",
+            "genet file transfer cancel <transferId>",
         ));
-    }
-    let Some(id) = args.first() else {
-        return output::fail(CliFailure::invalid_args("name the transfer to cancel"));
     };
+    if id.starts_with('-') || id.is_empty() {
+        return output::fail(CliFailure::invalid_args("name the transfer to cancel"));
+    }
     let registry = match registry() {
         Ok(registry) => registry,
         Err(error) => return output::fail(error),
@@ -869,19 +845,11 @@ fn cancel(args: &[String]) -> i32 {
     match live {
         Some(live) if live.record.lock().expect("transfer").state.active() => {
             live.cancel.store(true, Ordering::SeqCst);
-            output::succeed(
-                "transfer.cancel",
-                json!({"transferId": id, "requested": true}),
-            )
         }
         // Known to this daemon but no longer moving: settle it here, where
         // `status` reads it, rather than only on disk.
         Some(live) if live.record.lock().expect("transfer").state == TransferState::Interrupted => {
             settle(registry, &live, Stop::Canceled);
-            output::succeed(
-                "transfer.cancel",
-                json!({"transferId": id, "requested": true}),
-            )
         }
         _ => match find(id) {
             Some(mut transfer) if transfer.state == TransferState::Interrupted => {
@@ -889,17 +857,19 @@ fn cancel(args: &[String]) -> i32 {
                 transfer.state = TransferState::Canceled;
                 transfer.updated_at_ms = now_ms();
                 let _ = persist(registry, &transfer);
-                output::succeed(
-                    "transfer.cancel",
-                    json!({"transferId": id, "requested": true}),
-                )
             }
-            Some(transfer) => output::fail(CliFailure::business(
-                "transferNotActive",
-                format!("the transfer already ended {:?}", transfer.state),
-                Some(json!({"transfer": transfer})),
-            )),
-            None => output::fail(CliFailure::target_not_found("transfer", id)),
+            Some(transfer) => {
+                return output::fail(CliFailure::business(
+                    "transferNotActive",
+                    format!("the transfer already ended {:?}", transfer.state),
+                    Some(json!({"transfer": transfer})),
+                ))
+            }
+            None => return output::fail(CliFailure::target_not_found("transfer", id)),
         },
     }
+    output::succeed(
+        "transfer.cancel",
+        json!({"transferId": id, "requested": true}),
+    )
 }

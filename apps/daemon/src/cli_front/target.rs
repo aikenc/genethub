@@ -27,42 +27,18 @@ pub enum Routing {
     Static,
 }
 
-/// Subcommand names the CLI owns. A token in this list is never treated as an
-/// agent id, so `genet session list` cannot change meaning because someone
-/// installed an agent called `session` (`genet-remote-execution.md` §6.1).
-///
-/// `machine`, `device` and `shell` are reserved before they are implemented,
-/// which is the point: reserving them later would be a breaking change for
-/// anyone who had shipped an agent under one of those names.
-pub const RESERVED: [&str; 27] = [
-    "schema",
-    "sync",
-    "call",
-    "stream",
-    "context",
-    "capabilities",
-    "workspace",
-    "file-access",
-    "access",
-    "space",
-    "workflow", // Retired name stays reserved; never reinterpret it as an Agent.
-    "session",
-    "agent",
-    "machine",
-    "device",
-    "daemon",
-    "hub",
-    "desktop",
-    "status",
-    "update",
-    "shell",
-    "speech",
-    "client",
-    "file",
-    "provider",
-    "process",
-    "preview",
-];
+/// Command heads and the retired workflow name are reserved from Agent shorthand.
+pub(super) fn reserved() -> &'static std::collections::BTreeSet<&'static str> {
+    static HEADS: std::sync::OnceLock<std::collections::BTreeSet<&'static str>> =
+        std::sync::OnceLock::new();
+    HEADS.get_or_init(|| {
+        super::generic::command_names()
+            .iter()
+            .map(|name| name.split_once('.').map_or(*name, |(head, _)| head))
+            .chain(["workflow"])
+            .collect()
+    })
+}
 
 pub fn routing(command: &str) -> Routing {
     super::query::command_metadata(command).map_or(Routing::LocalOnly, |metadata| metadata.routing)
@@ -85,10 +61,13 @@ pub fn canonical(args: &[String]) -> Option<String> {
         return None;
     }
     let verb = args.get(1).map(String::as_str);
-    if !RESERVED.contains(&first) {
+    if !reserved().contains(first) {
         return args.get(1).map(|_| "agent.run".to_string());
     }
     match (first, verb) {
+        ("space", Some(group @ ("component" | "parent" | "lifecycle"))) => {
+            args.get(2).map(|verb| format!("space.{group}.{verb}"))
+        }
         ("speech", Some("runtime")) => args.get(2).map(|verb| format!("speech.runtime.{verb}")),
         ("process", None) => Some("process.list".to_string()),
         ("process", Some("kill-all")) => Some("process.killAll".to_string()),
@@ -253,7 +232,7 @@ mod tests {
             canonical(&words(&["session", "list"])).as_deref(),
             Some("session.list")
         );
-        assert!(RESERVED.contains(&"shell"));
+        assert!(reserved().contains("shell"));
     }
 
     #[test]

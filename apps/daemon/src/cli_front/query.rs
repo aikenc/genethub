@@ -6,7 +6,7 @@
 
 use base64::Engine;
 use genehub_proto::{
-    BlobRef, ErrorCode, HelloResult, ProtocolError, Reply, RoundTrunk, SessionPageRequest,
+    BlobRef, ErrorCode, HelloResult, ProtocolError, RoundTrunk, SessionPageRequest,
     SessionPageResult, WorkspaceInfo,
 };
 use serde_json::{json, Value};
@@ -133,33 +133,23 @@ pub(super) fn help(args: &[String]) -> Option<i32> {
 }
 
 fn parse(args: &[String]) -> Result<Query, CliFailure> {
-    let Some(command) = args.first().map(String::as_str) else {
-        return Err(CliFailure::invalid_args("a command is required"));
-    };
-    let rest = &args[1..];
-    match command {
-        "schema" => parse_schema(rest),
-        "context" => no_args(rest, Query::Context, "context"),
-        "capabilities" => no_args(rest, Query::Capabilities, "capabilities"),
-        "workspace" => parse_workspace(rest),
-        "file-access" => Err(CliFailure::invalid_args(
-            "genet file-access <list|configure>",
+    match args {
+        [command, rest @ ..] if command == "schema" => parse_schema(rest),
+        [command] if command == "context" => Ok(Query::Context),
+        [command] if command == "capabilities" => Ok(Query::Capabilities),
+        [command, verb, id]
+            if command == "workspace" && verb == "show" && !id.trim().is_empty() =>
+        {
+            Ok(Query::WorkspaceShow {
+                workspace_id: id.clone(),
+            })
+        }
+        [command, verb, rest @ ..] if command == "session" && verb == "list" => {
+            parse_session_list(rest)
+        }
+        _ => Err(CliFailure::invalid_args(
+            "use genet schema to find the command and accepted arguments",
         )),
-        "access" => Err(CliFailure::invalid_args("genet access <status|request>")),
-        "session" => parse_session(rest),
-        _ => Err(CliFailure::invalid_args(format!(
-            "unknown read-only command: {command}"
-        ))),
-    }
-}
-
-fn no_args(args: &[String], command: Query, name: &str) -> Result<Query, CliFailure> {
-    if args.is_empty() {
-        Ok(command)
-    } else {
-        Err(CliFailure::invalid_args(format!(
-            "genet {name} takes no arguments"
-        )))
     }
 }
 
@@ -178,30 +168,6 @@ fn parse_schema(args: &[String]) -> Result<Query, CliFailure> {
         }
     }
     Ok(Query::Schema { command })
-}
-
-fn parse_workspace(args: &[String]) -> Result<Query, CliFailure> {
-    match args {
-        [verb, id] if verb == "show" && !id.trim().is_empty() => Ok(Query::WorkspaceShow {
-            workspace_id: id.clone(),
-        }),
-        [_, ..] => Err(CliFailure::invalid_args("unknown workspace command")),
-        [] => Err(CliFailure::invalid_args("a workspace command is required")),
-    }
-}
-
-fn parse_session(args: &[String]) -> Result<Query, CliFailure> {
-    let Some(verb) = args.first().map(String::as_str) else {
-        return Err(CliFailure::invalid_args(
-            "usage: genet session <list|get|inspect|narrative|rounds|trunks|trunk|blob|context> ...",
-        ));
-    };
-    match verb {
-        "list" => parse_session_list(&args[1..]),
-        _ => Err(CliFailure::invalid_args(format!(
-            "unknown session command: {verb}"
-        ))),
-    }
 }
 
 #[derive(serde::Deserialize)]
@@ -323,11 +289,7 @@ async fn execute(
         }
         Query::WorkspaceShow { workspace_id } => {
             let rpc = connect_selected(selection).await?;
-            let listed = list_workspaces(&rpc).await?;
-            let workspace = listed
-                .into_iter()
-                .find(|workspace| workspace.id == workspace_id)
-                .ok_or_else(|| CliFailure::target_not_found("workspace", &workspace_id))?;
+            let workspace = require_workspace(&rpc, &workspace_id).await?;
             Ok(("workspace.show", json!({"workspace": workspace})))
         }
         Query::SessionChanges {
@@ -486,13 +448,19 @@ pub(super) async fn open_workspace(
 /// The workspace catalogue, shared with the conversation surface so both
 /// resolve `--workspace` and `--cwd` against exactly the same list.
 pub async fn list_workspaces(rpc: &Rpc) -> Result<Vec<WorkspaceInfo>, CliFailure> {
-    let reply = serde_json::from_value(
-        rpc.read_view("workspace-list", None)
-            .await
-            .map_err(rpc_error)?,
-    )
-    .map_err(|error| CliFailure::protocol(error.to_string()))?;
-    workspaces(reply)
+    let reply = rpc
+        .read_view("workspace-list", None)
+        .await
+        .map_err(rpc_error)?;
+    super::rpc::tagged_data(reply, "workspaces").map_err(rpc_error)
+}
+
+pub(super) async fn require_workspace(rpc: &Rpc, id: &str) -> Result<WorkspaceInfo, CliFailure> {
+    list_workspaces(rpc)
+        .await?
+        .into_iter()
+        .find(|workspace| workspace.id == id)
+        .ok_or_else(|| CliFailure::target_not_found("workspace", id))
 }
 
 fn encode_blob_ref(blob: &BlobRef) -> String {
@@ -729,7 +697,7 @@ fn capabilities_data() -> Value {
         "agentConversation": {
             "sugar": "genet <agentId> \"<prompt>\"",
             "canonical": "agent.run",
-            "reserved": super::target::RESERVED,
+            "reserved": super::target::reserved(),
             "sessionBacked": true,
             "resume": ["--session", "--since-seq", "session.respond"],
             "permissionsWithoutAPerson": "denied unless --auto-approve; questions always stop",
@@ -911,21 +879,6 @@ fn run_selection_schema(name: &str, mut schema: Value) -> Value {
     schema
 }
 
-fn workspaces(reply: Reply) -> Result<Vec<WorkspaceInfo>, CliFailure> {
-    match reply {
-        Reply::Workspaces(workspaces) => Ok(workspaces),
-        other => Err(unexpected_reply("workspaces", &other)),
-    }
-}
-
-pub fn unexpected_reply(expected: &str, actual: &Reply) -> CliFailure {
-    let encoded = serde_json::to_value(actual).unwrap_or(Value::Null);
-    unexpected_type(
-        expected,
-        encoded["type"].as_str().unwrap_or("unknown reply"),
-    )
-}
-
 pub(super) fn unexpected_type(expected: &str, name: &str) -> CliFailure {
     CliFailure::protocol(format!("the daemon returned {name}, expected {expected}"))
 }
@@ -943,6 +896,7 @@ fn routing_failure_name(message: &str) -> Option<&'static str> {
 pub fn rpc_error(error: RpcError) -> CliFailure {
     match error {
         RpcError::Transport(message) => CliFailure::daemon_unavailable(message),
+        RpcError::Protocol(message) => CliFailure::protocol(message),
         // The router names its own failures (`agentTagRouteUnavailable: …`,
         // `agentTagInvalid: …`) at the front of the message. A script that has
         // to tell "no such route" from "the daemon broke" reads the code, not
@@ -1344,8 +1298,19 @@ mod tests {
 
     #[test]
     fn reply_extractors_accept_only_the_expected_variant() {
-        assert!(workspaces(Reply::Workspaces(Vec::new())).is_ok());
-        let mismatch = workspaces(Reply::Sessions(Vec::new())).unwrap_err();
+        use super::super::rpc::tagged_data;
+        assert!(tagged_data::<Vec<WorkspaceInfo>>(
+            json!({"type": "workspaces", "data": []}),
+            "workspaces"
+        )
+        .is_ok());
+        let mismatch = rpc_error(
+            tagged_data::<Vec<WorkspaceInfo>>(
+                json!({"type": "sessions", "data": []}),
+                "workspaces",
+            )
+            .unwrap_err(),
+        );
         assert_eq!(mismatch.code, "protocolIncompatible");
         assert!(mismatch.message.contains("returned sessions"));
     }

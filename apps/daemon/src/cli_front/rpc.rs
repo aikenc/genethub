@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use crate::dataplane::client::ClientEndpoint;
 use genehub_proto::{
-    Call, HelloResult, HubTicket, LiveFrame, LiveOpen, PeerAuth, PeerHello, ProtocolError, Reply,
-    Request, ShellRunRequest, SyncBatch, SyncOp, SyncRead, LIVE_METHOD,
+    Call, HelloResult, HubClaim, HubStatus, HubTicket, LiveFrame, LiveOpen, PeerAuth, PeerHello,
+    ProtocolError, ShellRunRequest, SyncBatch, SyncOp, SyncRead, LIVE_METHOD,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::machines::PairedMachine;
 use super::{fail, EXIT_UNREACHABLE};
@@ -19,6 +19,7 @@ pub use crate::transport::fabric::Refusal;
 pub enum RpcError {
     Remote(ProtocolError),
     Transport(String),
+    Protocol(String),
 }
 
 impl std::fmt::Display for RpcError {
@@ -30,7 +31,9 @@ impl std::fmt::Display for RpcError {
                 error_code_name(error.code),
                 error.message
             ),
-            RpcError::Transport(message) => formatter.write_str(message),
+            RpcError::Transport(message) | RpcError::Protocol(message) => {
+                formatter.write_str(message)
+            }
         }
     }
 }
@@ -186,16 +189,13 @@ impl Rpc {
         data: ClientEndpoint,
         monitor: tokio::task::JoinHandle<()>,
     ) -> Result<Self, ConnectError> {
-        let hello = match rpc_call(&data, Request::ConnectionIdentity).await {
-            Ok(Reply::Hello(hello)) => hello,
-            Ok(other) => {
-                return Err(ConnectError::Protocol(format!(
-                    "unexpected identity reply: {other:?}"
-                )))
-            }
-            Err(RpcError::Remote(error)) => return Err(ConnectError::Rejected(error)),
-            Err(RpcError::Transport(message)) => return Err(ConnectError::Unavailable(message)),
-        };
+        let hello: HelloResult = action(&data, "connection.identity", Value::Null, "hello")
+            .await
+            .map_err(|error| match error {
+                RpcError::Remote(error) => ConnectError::Rejected(error),
+                RpcError::Transport(message) => ConnectError::Unavailable(message),
+                RpcError::Protocol(message) => ConnectError::Protocol(message),
+            })?;
         if !web_protocol_supported(hello.web_protocol) {
             return Err(web_protocol_mismatch(
                 "the remote daemon",
@@ -220,8 +220,30 @@ impl Rpc {
         !self.transport_monitor.is_finished()
     }
 
-    pub async fn call(&self, request: Request) -> Result<Reply, RpcError> {
-        rpc_call(&self.endpoint, request).await
+    pub(super) async fn action<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        args: Value,
+        expected: &str,
+    ) -> Result<T, RpcError> {
+        action(&self.endpoint, name, args, expected).await
+    }
+
+    pub(super) async fn pair_hub(
+        &self,
+        url: &str,
+        display_name: Option<&str>,
+    ) -> Result<HubStatus, RpcError> {
+        self.action(
+            "hub.pair",
+            json!({"hubUrl": url, "displayName": display_name}),
+            "hubStatus",
+        )
+        .await
+    }
+
+    pub(super) async fn hub_claim(&self) -> Result<HubClaimData, RpcError> {
+        self.action("hub.claimLink", Value::Null, "hubClaim").await
     }
 
     pub(super) async fn follow_live(
@@ -445,20 +467,13 @@ impl Pairing {
         invite_id: &str,
         device_name: &str,
     ) -> Result<genehub_proto::DeviceCredential, RpcError> {
-        match rpc_call(
+        action(
             &self.endpoint,
-            Request::DeviceClaim {
-                code: invite_id.to_string(),
-                device_name: device_name.to_string(),
-            },
+            "device.claim",
+            json!({"code": invite_id, "deviceName": device_name}),
+            "claimed",
         )
-        .await?
-        {
-            Reply::Claimed(credential) => Ok(credential),
-            other => Err(RpcError::Transport(format!(
-                "the machine answered the claim with {other:?}"
-            ))),
-        }
+        .await
     }
 }
 
@@ -602,14 +617,40 @@ fn once(scope: &str, query: Option<Value>) -> SyncRead {
     }
 }
 
-async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, RpcError> {
-    let call = Call::encode(request).map_err(encode_error)?;
-    if let Some(scope) = genehub_proto::session_views::view_scope(&call.name) {
-        let read = once(scope, call.args);
-        return serde_json::from_value(read_result(endpoint, &read).await?).map_err(decode_error);
+#[derive(serde::Deserialize)]
+pub(super) struct HubClaimData {
+    pub(super) status: HubStatus,
+    pub(super) claim: HubClaim,
+}
+
+async fn action<T: serde::de::DeserializeOwned>(
+    endpoint: &ClientEndpoint,
+    name: &str,
+    args: Value,
+    expected: &str,
+) -> Result<T, RpcError> {
+    let call = if args.is_null() {
+        Call::new(name.into(), None, None, None)
+    } else {
+        Call::from_arguments(name, args).map_err(encode_error)?
+    };
+    let reply =
+        serde_json::from_slice(&call_bytes(endpoint, &call).await?).map_err(decode_error)?;
+    tagged_data(reply, expected)
+}
+
+pub(super) fn tagged_data<T: serde::de::DeserializeOwned>(
+    mut reply: Value,
+    expected: &str,
+) -> Result<T, RpcError> {
+    let actual = reply["type"].as_str().unwrap_or("unknown reply");
+    if actual != expected {
+        return Err(RpcError::Protocol(format!(
+            "the daemon returned {actual}, expected {expected}"
+        )));
     }
-    let body = call_bytes(endpoint, &call).await?;
-    serde_json::from_slice(&body).map_err(decode_error)
+    serde_json::from_value(reply["data"].take())
+        .map_err(|error| RpcError::Protocol(error.to_string()))
 }
 
 fn encode_error(error: serde_json::Error) -> RpcError {

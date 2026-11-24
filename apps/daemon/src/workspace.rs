@@ -373,11 +373,8 @@ struct CodeWorkspace {
 
 #[derive(Deserialize)]
 struct CodeWorkspaceFolder {
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     path: Option<String>,
-    #[serde(default)]
     uri: Option<String>,
 }
 
@@ -815,13 +812,10 @@ impl Workspaces {
         let descriptors = self.descriptors.lock().expect("never poisoned");
         let terminations = self.terminations.lock().expect("never poisoned");
         let mut cache = self.catalog_rows.lock().expect("never poisoned");
-        let spaces: HashMap<_, _> = config
-            .agent_spaces
-            .iter()
-            .map(|space| (space.workspace_id.as_str(), space))
-            .collect();
+        let mut spaces = HashMap::new();
         let mut topology: HashMap<String, SpaceTopology> = HashMap::new();
-        for space in config.agent_spaces.iter() {
+        for space in &config.agent_spaces {
+            spaces.insert(space.workspace_id.as_str(), space);
             topology
                 .entry(space.workspace_id.clone())
                 .or_default()
@@ -2466,10 +2460,29 @@ struct PreviewEntryFile {
     id: String,
     title: String,
     entry: String,
-    #[serde(default)]
     open_mode: Option<String>,
-    #[serde(default)]
     kind: Option<String>,
+}
+
+pub(crate) fn preview_entry_path(raw: &str) -> Option<String> {
+    let relative = raw.trim().replace('\\', "/");
+    (!relative.starts_with('/')
+        && relative.split('/').next() != Some(".genethub")
+        && relative
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..")))
+    .then_some(relative)
+}
+
+pub(crate) fn check_preview_entry(root: &Path, relative: &str) -> Result<()> {
+    let path = root.join(relative);
+    let canonical = std::fs::canonicalize(&path)
+        .with_context(|| format!("入口文件不存在：{}", path.display()))?;
+    anyhow::ensure!(
+        canonical.starts_with(root) && canonical.is_file(),
+        "入口文件必须位于项目目录内且是普通文件"
+    );
+    Ok(())
 }
 
 /// Project-pinned entries are a small, project-owned list. Invalid entries are
@@ -2504,24 +2517,15 @@ fn read_preview_entries(entry: &WorkspaceEntry) -> Vec<PreviewEntryInfo> {
     for item in file.entries.into_iter().take(MAX_PREVIEW_ENTRIES) {
         let id = item.id.trim();
         let title = item.title.trim();
-        let relative = item.entry.trim().replace('\\', "/");
+        let Some(relative) = preview_entry_path(&item.entry) else {
+            continue;
+        };
         if id.is_empty()
             || id.len() > 64
             || title.is_empty()
             || title.chars().count() > 120
-            || relative.is_empty()
-            || relative.starts_with('/')
-            || relative
-                .split('/')
-                .any(|part| part.is_empty() || part == "." || part == "..")
-            || relative.split('/').next() == Some(".genethub")
+            || check_preview_entry(&root, &relative).is_err()
         {
-            continue;
-        }
-        let Ok(canonical) = std::fs::canonicalize(root.join(&relative)) else {
-            continue;
-        };
-        if !canonical.starts_with(&root) || !canonical.is_file() {
             continue;
         }
         let open_mode = match item.open_mode.as_deref() {
@@ -2548,13 +2552,12 @@ fn read_preview_entries(entry: &WorkspaceEntry) -> Vec<PreviewEntryInfo> {
 /// A folder open is that folder. A `.code-workspace` file is the directory
 /// that contains the file, not the first root and not the file path.
 fn project_directory(entry: &WorkspaceEntry) -> PathBuf {
-    match &entry.workspace_file {
-        Some(path) => path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| entry.root.clone()),
-        None => entry.root.clone(),
-    }
+    entry
+        .workspace_file
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(&entry.root)
+        .to_path_buf()
 }
 
 fn same_project_source(left: &WorkspaceEntry, right: &WorkspaceEntry) -> bool {

@@ -261,53 +261,22 @@ fn forget(args: &[String]) -> Result<serde_json::Value, CliFailure> {
 }
 
 async fn pair(args: &[String]) -> Result<serde_json::Value, CliFailure> {
-    let mut code = None;
-    let mut endpoint = None;
-    let mut name = None;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--endpoint" => {
-                endpoint = Some(value_after(args, &mut index, "--endpoint")?);
-            }
-            "--name" => {
-                name = Some(value_after(args, &mut index, "--name")?);
-            }
-            other if other.starts_with('-') => {
-                return Err(CliFailure::invalid_args(format!(
-                    "machine pair does not take {other}"
-                )))
-            }
-            other if code.is_none() => code = Some(other.to_string()),
-            other => {
-                return Err(CliFailure::invalid_args(format!(
-                    "machine pair takes one pairing code; it also got {other}"
-                )))
-            }
-        }
-        index += 1;
+    #[derive(serde::Deserialize)]
+    struct Arguments {
+        code: String,
+        endpoint: String,
+        name: Option<String>,
     }
-
-    let code = code.ok_or_else(|| {
-        CliFailure::invalid_args(
-            "machine pair needs the pairing code from `genet device invite` on the other machine",
-        )
-    })?;
-    let endpoint = endpoint.ok_or_else(|| {
-        CliFailure::invalid_args(
-            "machine pair needs --endpoint, the rendezvous URL printed beside the pairing code",
-        )
-    })?;
+    let Arguments {
+        code,
+        endpoint,
+        name,
+    } = super::generic::command_arguments("machine.pair", args)?;
     let name = name.unwrap_or_else(default_device_name);
-
-    let (invite_id, invite_secret) = code
-        .split_once('.')
-        .map(|(id, secret)| (id.to_string(), secret.to_string()))
-        .ok_or_else(|| {
-            CliFailure::invalid_args("that pairing code is not in the form the machine issues")
-        })?;
-
-    let pairing = Pairing::open(&endpoint, &invite_id, &invite_secret)
+    let (invite_id, invite_secret) = code.split_once('.').ok_or_else(|| {
+        CliFailure::invalid_args("that pairing code is not in the form the machine issues")
+    })?;
+    let pairing = Pairing::open(&endpoint, invite_id, invite_secret)
         .await
         .map_err(|error| {
             CliFailure::business(
@@ -317,7 +286,7 @@ async fn pair(args: &[String]) -> Result<serde_json::Value, CliFailure> {
             )
         })?;
 
-    let credential = pairing.claim(&invite_id, &name).await.map_err(|error| {
+    let credential = pairing.claim(invite_id, &name).await.map_err(|error| {
         CliFailure::business(
             "pairingRefused",
             format!("the machine refused the claim: {error}"),
@@ -344,19 +313,6 @@ async fn pair(args: &[String]) -> Result<serde_json::Value, CliFailure> {
         "deviceName": name,
         "storedIn": machines::file()?.display().to_string(),
     }))
-}
-
-fn value_after(args: &[String], index: &mut usize, flag: &str) -> Result<String, CliFailure> {
-    let value = args
-        .get(*index + 1)
-        .ok_or_else(|| CliFailure::invalid_args(format!("{flag} needs a value")))?;
-    if value.trim().is_empty() {
-        return Err(CliFailure::invalid_args(format!(
-            "{flag} needs a non-empty value"
-        )));
-    }
-    *index += 1;
-    Ok(value.clone())
 }
 
 /// What this installation calls itself when it pairs.

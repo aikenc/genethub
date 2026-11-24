@@ -20,40 +20,36 @@ export async function readSessionPage(client: Client, workspaceId: string | null
 }
 
 /** Used by the Forward target picker; its 500-row budget is explicit. */
-export async function readRecentSessions(client: Client, limit = 500): Promise<SessionSummary[]> {
-  const sessions: SessionSummary[] = [];
-  let cursor: string | null = null;
-  do {
-    const page = await readSessionPage(client, null, cursor, Math.min(100, limit - sessions.length));
-    sessions.push(...page.sessions);
-    if (page.nextCursor === cursor && cursor) throw new Error("会话分页游标未推进。");
-    cursor = page.nextCursor;
-  } while (cursor && sessions.length < limit);
-  return sessions;
+export function readRecentSessions(client: Client, limit = 500): Promise<SessionSummary[]> {
+  return scanPages(client, null, limit, false);
 }
 
 /** All current work, independent of how much history the reader has opened. */
 export async function readActivitySessions(client: Client, workspaceId: string | null = null, signal?: AbortSignal): Promise<SessionSummary[]> {
   for (let attempt = 0; ; attempt++) {
-    try { return await readActivityPass(client,workspaceId,signal); }
+    try { return await scanPages(client, workspaceId, 10000, true, signal); }
     catch (error) {
       if (signal?.aborted || attempt >= 2 || !String(error).includes("activity changed")) throw error;
     }
   }
 }
-async function readActivityPass(client: Client, workspaceId: string | null, signal?: AbortSignal): Promise<SessionSummary[]> {
-  const sessions = new Map<string, SessionSummary>();
-  const cursors = new Set<string>();
+async function scanPages(client: Client, workspaceId: string | null, limit: number, active: boolean, signal?: AbortSignal): Promise<SessionSummary[]> {
+  const history: SessionSummary[] = [];
+  const activity = new Map<string, SessionSummary>();
+  const seen = new Set<string>();
   let cursor: string | null = null;
   do {
     signal?.throwIfAborted();
-    const page = await readSessionPage(client, workspaceId, cursor, 100, true, true);
-    for (const session of page.sessions) sessions.set(session.id, session);
+    const size = active ? 100 : Math.min(100, limit - history.length);
+    const page = await readSessionPage(client, workspaceId, cursor, size, active, active);
+    if (active) {
+      for (const row of page.sessions) activity.set(row.id, row);
+      if (activity.size > limit) throw new Error("活动会话超过读取预算，状态尚未完整确认。");
+    } else history.push(...page.sessions);
     cursor = page.nextCursor;
-    if (cursor && cursors.has(cursor)) throw new Error("活动会话游标未推进，状态尚未完整确认。");
-    if (cursor) cursors.add(cursor);
-    if (sessions.size > 10000) throw new Error("活动会话超过读取预算，状态尚未完整确认。");
-  } while (cursor);
+    if (cursor && seen.has(cursor)) throw new Error("会话分页游标未推进。");
+    if (cursor) seen.add(cursor);
+  } while (cursor && (active || history.length < limit));
   signal?.throwIfAborted();
-  return [...sessions.values()];
+  return active ? [...activity.values()] : history;
 }

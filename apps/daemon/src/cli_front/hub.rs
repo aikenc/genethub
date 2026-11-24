@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use crate::channel;
-use genehub_proto::{HubClaim, HubStatus, Reply, Request};
+use genehub_proto::{HubClaim, HubStatus};
 
 use super::rpc::Rpc;
 use super::{fail, ok, EXIT_FAILED, EXIT_INVALID_ARGS};
@@ -89,20 +89,10 @@ async fn login(args: &[String]) -> i32 {
             current
         }
         _ => match rpc
-            .call(Request::HubPair {
-                hub_url: options.hub_url.clone(),
-                display_name: options.name.clone(),
-            })
+            .pair_hub(&options.hub_url, options.name.as_deref())
             .await
         {
-            Ok(Reply::HubStatus(status)) => status,
-            Ok(other) => {
-                return fail(
-                    "internal",
-                    &format!("unexpected reply for hub.pair: {other:?}"),
-                    EXIT_FAILED,
-                )
-            }
+            Ok(status) => status,
             Err(error) => {
                 let message = error.to_string();
                 if message.contains("already paired") {
@@ -136,19 +126,14 @@ async fn link() -> i32 {
         Ok(rpc) => rpc,
         Err(code) => return code,
     };
-    match rpc.call(Request::HubClaimLink).await {
-        Ok(Reply::HubClaim { status, claim }) => {
-            let payload = login_payload(&status, Some(&claim));
+    match rpc.hub_claim().await {
+        Ok(result) => {
+            let payload = login_payload(&result.status, Some(&result.claim));
             if let Some(url) = payload.get("url").and_then(|value| value.as_str()) {
                 super::emit_stderr(format!("open this URL on another device:\n{url}"));
             }
             ok(payload)
         }
-        Ok(other) => fail(
-            "internal",
-            &format!("unexpected reply for hub.claimLink: {other:?}"),
-            EXIT_FAILED,
-        ),
         Err(error) => {
             let raw = error.to_string();
             let message = bare(&raw);
@@ -181,13 +166,11 @@ async fn unpair() -> i32 {
         Ok(rpc) => rpc,
         Err(code) => return code,
     };
-    match rpc.call(Request::HubUnpair).await {
-        Ok(Reply::HubStatus(status)) => ok(serde_json::to_value(status).unwrap_or_default()),
-        Ok(other) => fail(
-            "internal",
-            &format!("unexpected reply for hub.unpair: {other:?}"),
-            EXIT_FAILED,
-        ),
+    match rpc
+        .action::<HubStatus>("hub.unpair", serde_json::Value::Null, "hubStatus")
+        .await
+    {
+        Ok(status) => ok(serde_json::to_value(status).unwrap_or_default()),
         Err(error) => fail("internal", &format!("{error:#}"), EXIT_FAILED),
     }
 }
@@ -200,29 +183,18 @@ struct LoginOptions {
 
 impl LoginOptions {
     fn parse(args: &[String]) -> Result<Self, String> {
-        let mut hub_url = None;
-        let mut name = None;
-        let mut wait = false;
-        let mut i = 0;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--hub" => {
-                    i += 1;
-                    let value = args.get(i).ok_or_else(|| "--hub needs a URL".to_string())?;
-                    hub_url = Some(value.clone());
-                }
-                "--name" => {
-                    i += 1;
-                    let value = args
-                        .get(i)
-                        .ok_or_else(|| "--name needs a display name".to_string())?;
-                    name = Some(value.clone());
-                }
-                "--wait" => wait = true,
-                other => return Err(format!("unknown argument: {other}")),
-            }
-            i += 1;
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default, rename_all = "camelCase")]
+        struct Args {
+            hub_url: Option<String>,
+            name: Option<String>,
+            wait: bool,
         }
+        let Args {
+            hub_url,
+            name,
+            wait,
+        } = super::generic::command_arguments("hub.login", args).map_err(|error| error.message)?;
         Ok(Self {
             hub_url: resolve_hub_url(hub_url)?,
             name,

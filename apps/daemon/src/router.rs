@@ -295,41 +295,29 @@ async fn fork_session(
         .await
 }
 
-async fn agent_space_change_facts(
+async fn checked_space_plan(
     state: &Shared,
-    workspace_id: &str,
-    expected_revision: u64,
-    operation: &genehub_proto::AgentSpaceOperation,
-) -> anyhow::Result<(crate::config::AgentSpaceEntry, String, String)> {
+    query: &genehub_proto::AgentSpacePlanQuery,
+) -> anyhow::Result<String> {
+    let workspace_id = &query.workspace_id;
     let workspace = state.workspaces.get(workspace_id).await?;
-    let current = state.workspaces.agent_space(workspace_id).await?;
-    if current.revision != expected_revision {
+    let revision = state.workspaces.agent_space(workspace_id).await?.revision;
+    if revision != query.expected_revision {
         anyhow::bail!(
-            "revisionConflict: AgentSpace {workspace_id} is at revision {}, not {expected_revision}",
-            current.revision
+            "revisionConflict: AgentSpace {workspace_id} is at revision {revision}, not {}",
+            query.expected_revision
         );
     }
-    let canonical_root = workspace.root.canonicalize()?.display().to_string();
-    let digest =
-        agent_space_plan_digest(workspace_id, &canonical_root, expected_revision, operation)?;
-    Ok((current, canonical_root, digest))
-}
-
-fn agent_space_plan_digest(
-    workspace_id: &str,
-    canonical_root: &str,
-    expected_revision: u64,
-    operation: &genehub_proto::AgentSpaceOperation,
-) -> anyhow::Result<String> {
+    let root = workspace.root.canonicalize()?;
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(workspace_id.as_bytes());
     hash.update([0]);
-    hash.update(canonical_root.as_bytes());
+    hash.update(root.to_string_lossy().as_bytes());
     hash.update([0]);
-    hash.update(expected_revision.to_le_bytes());
+    hash.update(revision.to_le_bytes());
     hash.update([0]);
-    hash.update(serde_json::to_vec(operation)?);
+    hash.update(serde_json::to_vec(&query.operation)?);
     Ok(format!("sha256:{:x}", hash.finalize()))
 }
 
@@ -362,29 +350,47 @@ async fn session_components(
 pub(crate) async fn configure_agent_space(
     state: &Shared,
     genehub_proto::AgentSpaceConfigureArgs {
-        workspace_id,
-        expected_revision,
-        operation,
+        query,
         plan_digest,
         action_id,
     }: genehub_proto::AgentSpaceConfigureArgs,
 ) -> ReplyResult {
+    let workspace_id = &query.workspace_id;
+    let operation = &query.operation;
+    let expected_revision = query.expected_revision;
     use crate::workspace::{AgentSpaceAction, AgentSpaceConflict};
+    if plan_digest.is_some() && action_id.is_none() {
+        return rejected(
+            ErrorCode::BadRequest,
+            "an AgentSpace plan requires an action id",
+        );
+    }
     let action = match action_id
-        .map(|id| AgentSpaceAction::new(id, expected_revision, &operation, plan_digest.as_deref()))
+        .map(|id| AgentSpaceAction::new(id, expected_revision, operation, plan_digest.as_deref()))
         .transpose()
     {
         Ok(action) => action,
         Err(error) => return rejected(ErrorCode::BadRequest, error.to_string()),
     };
     let guard = async {
-        guard_agent_space_mutation(state, &workspace_id, &operation)
+        if let Some(digest) = plan_digest {
+            let expected = checked_space_plan(state, &query)
+                .await
+                .map_err(|error| AgentSpaceConflict(error.to_string()))?;
+            if expected != digest {
+                return Err(AgentSpaceConflict(
+                    "AgentSpace plan no longer matches this operation".into(),
+                )
+                .into());
+            }
+        }
+        guard_agent_space_mutation(state, workspace_id, operation)
             .await
             .map_err(|error| AgentSpaceConflict(format!("{error:#}")).into())
     };
     match state
         .workspaces
-        .configure_agent_space(&workspace_id, expected_revision, &operation, action, guard)
+        .configure_agent_space(workspace_id, expected_revision, operation, action, guard)
         .await
     {
         Ok(workspace) => Ok(Reply::Workspace(workspace)),
@@ -426,17 +432,8 @@ async fn guard_agent_space_mutation(
         return Ok(());
     }
 
-    // Only a Session that is mid-turn can be writing. A `Waiting` Session is
-    // blocked on a person's answer and holds nothing — and it is precisely
-    // the state someone is in when they realize the team needs changing, so
-    // treating it as a conflict refused the change exactly when it was
-    // wanted.
-    let sessions = state.sessions.list(Some(workspace_id), true).await?;
-    let active_sessions = sessions
-        .into_iter()
-        .filter(|session| matches!(session.status, genehub_proto::SessionStatus::Running))
-        .map(|session| session.id)
-        .collect::<Vec<_>>();
+    // A waiting Human question can outlive the component that asked it.
+    let active_sessions = state.sessions.running_in_workspace(workspace_id).await;
     if !active_sessions.is_empty() {
         anyhow::bail!(
             "activeSessionConflict: stop these running Sessions before changing AgentSpace {workspace_id}: {}",
@@ -444,35 +441,27 @@ async fn guard_agent_space_mutation(
         );
     }
 
-    let removes_executor = match operation {
-        genehub_proto::AgentSpaceOperation::RemoveComponent { component_id } => {
-            component_id == crate::agent_space::COMPONENT_EXECUTOR
-        }
-        genehub_proto::AgentSpaceOperation::SetComponent {
-            component_id,
-            enabled,
-            ..
-        } => component_id == crate::agent_space::COMPONENT_EXECUTOR && !enabled,
-        _ => false,
-    };
+    let removes_executor = matches!(operation,
+        genehub_proto::AgentSpaceOperation::RemoveComponent { component_id }
+        | genehub_proto::AgentSpaceOperation::SetComponent { component_id, enabled: false, .. }
+        if component_id == crate::agent_space::COMPONENT_EXECUTOR);
     let moves_subtree = matches!(
         operation,
         genehub_proto::AgentSpaceOperation::SetParent { .. }
     );
     if removes_executor || moves_subtree {
-        let children = state
-            .workspaces
-            .list()
-            .await
-            .into_iter()
-            .filter(|workspace| {
-                workspace
-                    .agent_space
-                    .as_ref()
-                    .and_then(|space| space.parent_workspace_id.as_deref())
-                    == Some(workspace_id)
+        let config = state.config.read().await;
+        let children = config
+            .agent_spaces
+            .iter()
+            .filter(|space| {
+                space.parent_workspace_id.as_deref() == Some(workspace_id)
+                    && config
+                        .workspaces
+                        .iter()
+                        .any(|entry| entry.id == space.workspace_id && !entry.removed)
             })
-            .map(|workspace| workspace.id)
+            .map(|space| space.workspace_id.as_str())
             .collect::<Vec<_>>();
         if !children.is_empty() {
             anyhow::bail!(
@@ -1628,27 +1617,6 @@ async fn dispatch(
                 .map(Reply::Workspace).map_err(protocol_failure)
         }).await,
 
-        Request::AgentSpaceChangePlan {
-            workspace_id,
-            expected_revision,
-            operation,
-        } => Box::pin(async move {
-            let (_current, _canonical_root, plan_digest) =
-                match agent_space_change_facts(state, &workspace_id, expected_revision, &operation).await {
-                    Ok(facts) => facts,
-                    Err(error) => return rejected(ErrorCode::Conflict, format!("{error:#}")),
-                };
-            Ok(Reply::AgentSpaceChangePlan(
-                genehub_proto::AgentSpaceChangePlan {
-                    schema: "genehub.agent-space-change-plan.v1".into(),
-                    workspace_id,
-                    plan_digest,
-                    expected_revision,
-                    operation,
-                },
-            ))
-        }).await,
-
         Request::WorkspaceRename { workspace_id, name } => Box::pin(async move {
             match state.workspaces.rename(&workspace_id, &name).await {
                 Ok(workspace) => Ok(Reply::Workspace(workspace)),
@@ -1804,7 +1772,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::AgentTest { .. } => Some("agent.test"),
         Request::AgentRequestAnswer { .. } => Some("agent.requestAnswer"),
         Request::SessionCreate { .. } => Some("session.create"),
-        Request::AgentSpaceChangePlan { .. } => Some("agentSpace.changePlan"),
         Request::SessionSend { .. } => Some("session.send"),
         Request::SessionDraftsReplace { .. } => Some("session.drafts.replace"),
         Request::SessionPreviewAnnotationUpsert { .. } => Some("session.previewAnnotations.upsert"),

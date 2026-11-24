@@ -214,6 +214,10 @@ check("workspace-aliases", "Workspace aliases preserve positional arguments, out
 
   const settings = ["space", "lifecycle", "set", "--workspace", id, "--revision", "0", "--lifecycle", "persistent"];
   const plan = await checked([...settings, "--plan"], "space.change-plan");
+  const mismatched = await local([...settings, "--plan-digest", plan.planDigest + "-changed", "--action-id", "wrong-plan"]);
+  if (mismatched.code !== 4 || records(mismatched.stdout)[0]?.error?.code !== "conflict") {
+    throw new Error("AgentSpace apply accepted a mismatched plan");
+  }
   const apply = [...settings, "--plan-digest", plan.planDigest, "--action-id", "stable-workspace-alias"];
   const committed = await checked(apply, "space.configured");
   const replayed = await checked(apply, "space.configured");

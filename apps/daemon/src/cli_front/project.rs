@@ -22,11 +22,7 @@ pub(super) async fn resolve_workspace(
     explicit: Option<String>,
 ) -> Result<String, CliFailure> {
     if let Some(workspace_id) = explicit {
-        let known = query::list_workspaces(rpc).await?;
-        if known.iter().any(|workspace| workspace.id == workspace_id) {
-            return Ok(workspace_id);
-        }
-        return Err(CliFailure::target_not_found("workspace", &workspace_id));
+        return Ok(query::require_workspace(rpc, &workspace_id).await?.id);
     }
     // A Session's AgentSpace identity is stronger than cwd containment. A
     // Coder/Reviewer Space normally mounts the project root as an additional

@@ -1899,13 +1899,16 @@ impl SessionManager {
         }
     }
 
-    pub async fn list(
-        &self,
-        workspace_id: Option<&str>,
-        include_archived: bool,
-    ) -> Result<Vec<SessionSummary>> {
-        self.list_with_projection(workspace_id, include_archived, false)
-            .await
+    pub(crate) async fn running_in_workspace(&self, workspace_id: &str) -> Vec<String> {
+        let mut ids = Vec::new();
+        for (id, live) in self.sessions.read().await.iter() {
+            if live.meta.lock().await.workspace_id == workspace_id
+                && *live.status.lock().await == SessionStatus::Running
+            {
+                ids.push(id.clone());
+            }
+        }
+        ids
     }
 
     /// `lean` keeps only the fields a sidebar needs: it drops fork lineage
@@ -2033,14 +2036,13 @@ impl SessionManager {
         lean: bool,
         limit: u32,
     ) -> Result<genehub_proto::SessionChangesResult> {
-        let since = match since {
-            None => None,
-            Some(raw) => Some(
+        let since = since
+            .map(|raw| {
                 raw.split_once(':')
                     .and_then(|(token, seq)| Some((token, seq.parse::<u64>().ok()?)))
-                    .ok_or_else(|| anyhow::anyhow!("invalid session changes cursor"))?,
-            ),
-        };
+                    .ok_or_else(|| anyhow::anyhow!("invalid session changes cursor"))
+            })
+            .transpose()?;
         let workspaces: HashSet<String> = workspace_ids.iter().cloned().collect();
         let changes = self
             .store
@@ -2052,16 +2054,15 @@ impl SessionManager {
         for indexed in changes.changed {
             budget.checkpoint().await;
             let live = self.sessions.read().await.get(&indexed.id).cloned();
-            let meta = match live {
-                Some(live) => {
-                    let current = live.meta.lock().await.clone();
-                    if current.workspace_id == indexed.workspace_id {
-                        current
-                    } else {
-                        indexed
-                    }
+            let (meta, live) = if let Some(live) = live {
+                let current = live.meta.lock().await.clone();
+                if current.workspace_id == indexed.workspace_id {
+                    (current, Some(live))
+                } else {
+                    (indexed, None)
                 }
-                None => indexed,
+            } else {
+                (indexed, None)
             };
             if meta.archived && !include_archived {
                 if !changes.reset {
@@ -2072,7 +2073,7 @@ impl SessionManager {
                 }
                 continue;
             }
-            let mut summary = self.project_meta(&meta).await;
+            let mut summary = self.project_summary(&meta, live.as_deref()).await;
             if lean {
                 catalog::lean_summary(&mut summary);
             }
@@ -2128,6 +2129,7 @@ impl SessionManager {
             owner: String,
         }
         let catalog_revision = self.store.catalog_edit(|p| p.revision);
+        let active_only = request.active_only.unwrap_or(false);
         let started = std::time::Instant::now();
         let cursor: Option<Cursor> = request
             .cursor
@@ -2141,7 +2143,7 @@ impl SessionManager {
                     cursor.version == 1
                         && cursor.workspace == request.workspace_id
                         && cursor.archived == include_archived
-                        && cursor.active_only == request.active_only.unwrap_or(false),
+                        && cursor.active_only == active_only,
                     "page cursor does not match query"
                 );
                 Ok(cursor)
@@ -2152,7 +2154,7 @@ impl SessionManager {
             request.workspace_id.as_deref(),
             None,
             async {
-                if request.active_only.unwrap_or(false) {
+                if active_only {
                     self.activity_metadata(request.workspace_id.as_deref(), true)
                         .await
                 } else {
@@ -2172,7 +2174,7 @@ impl SessionManager {
         .await?;
         let mut active_summaries = Vec::new();
         let mut activity_revision = None;
-        if request.active_only.unwrap_or(false) {
+        if active_only {
             metadata.retain(|meta| include_archived || !meta.archived);
             metadata.sort_by(|a, b| {
                 (b.updated_at_ms, &b.id, &b.workspace_id).cmp(&(
@@ -2186,10 +2188,8 @@ impl SessionManager {
             for meta in metadata {
                 budget.checkpoint().await;
                 let summary = self.project_meta(&meta).await;
-                let active = catalog::is_active(&summary);
-                if active {
-                    selected.push(meta);
-                    active_summaries.push(summary);
+                if catalog::is_active(&summary) {
+                    selected.push((meta, summary));
                 }
             }
             let digest = format!(
@@ -2197,7 +2197,7 @@ impl SessionManager {
                 Sha256::digest(serde_json::to_vec(
                     &selected
                         .iter()
-                        .map(|m| (&m.id, &m.workspace_id, m.updated_at_ms))
+                        .map(|(m, _)| (&m.id, &m.workspace_id, m.updated_at_ms))
                         .collect::<Vec<_>>()
                 )?)
             );
@@ -2223,18 +2223,15 @@ impl SessionManager {
                 anyhow::bail!("activity changed; restart activity pages");
             }
             activity_revision = Some(digest);
-            let pairs = selected
-                .into_iter()
-                .zip(active_summaries)
-                .filter(|(meta, _)| {
-                    cursor.as_ref().is_none_or(|c| {
-                        (
-                            meta.updated_at_ms,
-                            meta.id.as_str(),
-                            meta.workspace_id.as_str(),
-                        ) < (c.at, c.id.as_str(), c.owner.as_str())
-                    })
-                });
+            let pairs = selected.into_iter().filter(|(meta, _)| {
+                cursor.as_ref().is_none_or(|c| {
+                    (
+                        meta.updated_at_ms,
+                        meta.id.as_str(),
+                        meta.workspace_id.as_str(),
+                    ) < (c.at, c.id.as_str(), c.owner.as_str())
+                })
+            });
             (metadata, active_summaries) = pairs.unzip();
         }
         let more = metadata.len() > request.limit as usize;
@@ -2247,7 +2244,7 @@ impl SessionManager {
                         version: 1,
                         workspace: request.workspace_id.clone(),
                         archived: include_archived,
-                        active_only: request.active_only.unwrap_or(false),
+                        active_only,
                         activity_revision: activity_revision.clone(),
                         at: last.updated_at_ms,
                         id: last.id.clone(),
@@ -2259,7 +2256,7 @@ impl SessionManager {
         } else {
             None
         };
-        if request.active_only.unwrap_or(false) {
+        if active_only {
             tracing::debug!(
                 event = "session_activity_page_served",
                 continuation = cursor.is_some(),
@@ -2268,7 +2265,7 @@ impl SessionManager {
                 "activity page prepared"
             );
         }
-        let mut sessions = if request.active_only.unwrap_or(false) {
+        let mut sessions = if active_only {
             active_summaries
         } else {
             crate::diagnostics::read::observe(
@@ -9791,7 +9788,10 @@ mod tests {
             })])),
             16,
         );
-        other.list(None, false).await.unwrap();
+        other
+            .list_with_projection(None, false, false)
+            .await
+            .unwrap();
         let fork = other
             .fork(&source.id, "source-turn", None, &ProviderMap::new())
             .await
@@ -10551,7 +10551,10 @@ mod tests {
             )
             .unwrap();
 
-        let listed = sessions.list(None, false).await.unwrap();
+        let listed = sessions
+            .list_with_projection(None, false, false)
+            .await
+            .unwrap();
         assert_eq!(listed[0].title.as_deref(), Some("genet-beta 更新到最新"));
         assert_eq!(
             sessions
@@ -10715,7 +10718,11 @@ mod tests {
         std::fs::write(residual.join("meta.json"), saved).unwrap();
 
         let restarted = manager(dir.path());
-        assert!(restarted.list(None, false).await.unwrap().is_empty());
+        assert!(restarted
+            .list_with_projection(None, false, false)
+            .await
+            .unwrap()
+            .is_empty());
         let refused = restarted.store.save_meta(&meta()).unwrap_err();
         assert!(
             refused
@@ -10772,7 +10779,11 @@ mod tests {
         );
 
         let restarted = manager(dir.path());
-        assert!(restarted.list(None, false).await.unwrap().is_empty());
+        assert!(restarted
+            .list_with_projection(None, false, false)
+            .await
+            .unwrap()
+            .is_empty());
         assert!(residual.exists(), "cleanup raced the legacy writer");
         drop(legacy);
         // This bare manager has no Daemon discovery task. Drive its real
@@ -10781,7 +10792,11 @@ mod tests {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while residual.exists() && tokio::time::Instant::now() < deadline {
             restarted.store.reconcile_catalog().await.unwrap();
-            assert!(restarted.list(None, false).await.unwrap().is_empty());
+            assert!(restarted
+                .list_with_projection(None, false, false)
+                .await
+                .unwrap()
+                .is_empty());
             if residual.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
@@ -13703,7 +13718,10 @@ mod tests {
             16,
         );
 
-        let listed = release.list(Some("w_other"), false).await.unwrap();
+        let listed = release
+            .list_with_projection(Some("w_other"), false, false)
+            .await
+            .unwrap();
         assert_eq!(
             listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             ["s1"],
@@ -13733,7 +13751,10 @@ mod tests {
         )
         .unwrap();
 
-        let listed = sessions.list(None, false).await.unwrap();
+        let listed = sessions
+            .list_with_projection(None, false, false)
+            .await
+            .unwrap();
         let [session] = listed.as_slice() else {
             panic!("a conversation in the user's own folder vanished from the list: {listed:?}");
         };
@@ -13783,7 +13804,11 @@ mod tests {
             "the refusal gives no continuation path: {refused}"
         );
         assert_eq!(
-            other.list(None, false).await.unwrap().len(),
+            other
+                .list_with_projection(None, false, false)
+                .await
+                .unwrap()
+                .len(),
             2,
             "losing the write lock must not hide the conversations"
         );
