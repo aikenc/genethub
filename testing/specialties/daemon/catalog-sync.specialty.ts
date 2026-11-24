@@ -188,7 +188,7 @@ defineSpecialty({...base,
         JSON.stringify(["session", r.workspaceId, id]), `${r.etag}:${Number(r.active)}`,
       ])),
       onUnavailable(error) {
-        if (error instanceof Error && error.message === "directory sync stream ended") invalidations++;
+        if (error instanceof Error && error.message === "sync stream ended") invalidations++;
       },
       onBatch:b=>{if(b.snapshot&&snapshots===0)initialParts++;if(b.snapshot&&b.complete)snapshots++;for(const ref of b.removedSessions)state.delete(ref.id);for(const row of b.sessions)state.set(row.summary.id,{pending:row.summary.coordination?.pending??0,etag:row.etag,workspaceId:row.summary.workspaceId,active:row.active});},
     });stop=sub.stop;await sub.ready;

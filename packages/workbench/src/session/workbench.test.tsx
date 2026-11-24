@@ -2145,34 +2145,31 @@ describe("the controls offered to the user", () => {
     const onOpenSettings = vi.fn();
     const onSend = vi.fn();
     const client = {
-      call: vi.fn(async () => ({
-        type: "speechCapabilities",
-        data: {
-          webProtocol: 2,
-          runtimeStatus: { state: "unavailable", message: "Qwen3 runtime 尚未就绪" },
-          runtime: {
-            id: "qwen3-asr",
-            model: "Qwen3-ASR-1.7B",
-            label: "Qwen3-ASR 1.7B",
-            implementation: "mock",
-          },
-          audio: [{ encoding: "pcmS16Le", sampleRateHz: 16_000, channels: 1 }],
-          languages: ["zh"],
-          maxLanguageHints: 4,
-          maxDurationMs: 300_000,
-          context: {
-            maxBytes: 16_384,
-            maxPromptChars: 4_000,
-            maxPinnedTerms: 50,
-            maxAutomaticTerms: 150,
-          },
-          nBest: { maxCandidates: 5, scoreKind: "mockRelative", calibrated: false },
-          segmentation: {
-            maxSegments: 32,
-            partialResults: false,
-            localNBest: true,
-            uncertainSpans: true,
-          },
+      readObject: vi.fn(async () => ({
+        webProtocol: 2,
+        runtimeStatus: { state: "unavailable", message: "Qwen3 runtime 尚未就绪" },
+        runtime: {
+          id: "qwen3-asr",
+          model: "Qwen3-ASR-1.7B",
+          label: "Qwen3-ASR 1.7B",
+          implementation: "mock",
+        },
+        audio: [{ encoding: "pcmS16Le", sampleRateHz: 16_000, channels: 1 }],
+        languages: ["zh"],
+        maxLanguageHints: 4,
+        maxDurationMs: 300_000,
+        context: {
+          maxBytes: 16_384,
+          maxPromptChars: 4_000,
+          maxPinnedTerms: 50,
+          maxAutomaticTerms: 150,
+        },
+        nBest: { maxCandidates: 5, scoreKind: "mockRelative", calibrated: false },
+        segmentation: {
+          maxSegments: 32,
+          partialResults: false,
+          localNBest: true,
+          uncertainSpans: true,
         },
       })),
     } as unknown as Client;
@@ -2185,6 +2182,7 @@ describe("the controls offered to the user", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "语音输入" }));
     await waitFor(() => expect(onOpenSettings).toHaveBeenCalledOnce());
+    expect(client.readObject).toHaveBeenCalledWith("speech-capabilities");
     expect(onSend).not.toHaveBeenCalled();
     expect(screen.getByText("Qwen3 runtime 尚未就绪")).toBeInTheDocument();
   });

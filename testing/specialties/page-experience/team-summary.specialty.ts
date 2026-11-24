@@ -145,17 +145,21 @@ for (const width of [390, 1280]) defineSpecialty({
       await projects.getByRole("button",{name:"关闭列表选项",exact:true}).click();
     };
     await manualRefresh(); await manualRefresh();
-    const beforeTimer=directoryReads;
-    await t.tools.waitUntil(()=>directoryReads>beforeTimer,35_000);
-    // Wait until the real periodic refresh completes, not just its directory lookup.
-    await projects.getByRole("button",{name:"列表选项",exact:true}).click();
-    await t.tools.waitUntil(async()=>await projects.getByRole("menuitem",{name:"刷新列表",exact:true}).isEnabled(),15_000);
-    await projects.getByRole("button",{name:"关闭列表选项",exact:true}).click();
+    const beforeIdle = directoryReads;
+    await page.waitForTimeout(31_000);
+    t.assertions.assert(directoryReads === beforeIdle, "an idle directory fetched its target list on the old 30-second interval");
+
+    // Another tab can change the paired roster while the confirmed catalog
+    // is visible. Deliver the same browser event the production host listens to.
+    entries[1]!.label = "机器乙 · 更新名称";
+    await page.evaluate(() => window.dispatchEvent(new StorageEvent("storage", { key: "genehub.machines" })));
+    await t.tools.waitUntil(() => directoryReads > beforeIdle, 5_000);
+    await projects.getByText(entries[1]!.label, { exact: true }).first().waitFor();
     const refreshFailures=await page.evaluate(()=>{const check=(window as unknown as {feedbackRefresh:{failures:string[];observer:MutationObserver}}).feedbackRefresh;check.observer.disconnect();return check.failures;});
-    t.assertions.assert(refreshFailures.length===0,`normal manual/timer refresh changed project status: ${refreshFailures.slice(0,5).join(", ")}`);
+    t.assertions.assert(refreshFailures.length===0,`normal manual or roster refresh changed project status: ${refreshFailures.slice(0,5).join(", ")}`);
     const snapshot = await b.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: second });
     t.assertions.assert(Boolean(snapshot?.summary?.id) && snapshot.summary.title === "乙机器专属会话", "remote source was mutated by navigation");
-    t.note(JSON.stringify({ width, sources: 2, filterPreservedActive: true, sourceSafeNavigation: true, geometry, selectedGeometry, directoryReads, manualAndTimerRefreshNoFlash:true }));
+    t.note(JSON.stringify({ width, sources: 2, filterPreservedActive: true, sourceSafeNavigation: true, geometry, selectedGeometry, directoryReads, manualAndRosterRefreshNoFlash:true, idleDirectoryReads: 0 }));
   } catch (error) {
     if (browser) t.note(`UI failure: ${await browser.page.locator("body").innerText().then(text=>text.slice(-5000)).catch(()=>"unavailable")}`);
     throw error;
