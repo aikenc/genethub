@@ -186,6 +186,20 @@ mod tests {
     }
 
     #[test]
+    fn preview_annotation_edits_restore_conditions_from_the_call_envelope() {
+        let call = Call::from_arguments("session.previewAnnotations.edit", json!({
+            "sessionId": "s", "operation": "remove", "expectedRevision": 8, "ids": ["sent"],
+        })).unwrap();
+        assert_eq!(call.if_token, Some(json!(8)));
+        let decoded = call.decode().unwrap();
+        assert!(matches!(decoded, CallOperation::Native(
+            registry::NativeAction::SessionPreviewAnnotationsEdit(SessionPreviewEditArgs {
+                change: PreviewAnnotationEdit::Remove { expected_revision: Some(8), .. }, ..
+            })
+        )));
+    }
+
+    #[test]
     fn optional_request_fields_may_be_omitted() {
         let request: registry::NativeAction = serde_json::from_value(
             json!({"type": "session.create", "payload": {"workspaceId": "w", "agentId": "genet"}}),

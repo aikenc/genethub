@@ -17,8 +17,8 @@
   "call": {
     "guards": [
       "fileAccess.configure",
-      "session.previewAnnotations.edit",
-      "agentSpace.configure"
+      "agentSpace.configure",
+      "session.previewAnnotations.edit"
     ],
     "nativeActions": [
       "agentSpace.configure",
@@ -43,6 +43,7 @@
       "session.interrupt",
       "session.close",
       "session.delete",
+      "session.previewAnnotations.edit",
       "session.configure",
       "session.route",
       "session.switchAgent",
@@ -81,6 +82,7 @@
       "session.interrupt",
       "session.close",
       "session.delete",
+      "session.previewAnnotations.edit",
       "session.configure",
       "session.route",
       "session.switchAgent",
@@ -201,5 +203,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 46
+  "webProtocol": 47
 }

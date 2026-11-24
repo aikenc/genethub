@@ -1090,7 +1090,7 @@ inputModalities?: Array<string>,
  */
 supportsFast: boolean, };
 
-export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null } | { "type": "hub.pair", "payload": HubEnrollment } | { "type": "hub.trial", "payload": HubEnrollment } | { "type": "hub.claimLink", "payload": null } | { "type": "hub.connect", "payload": HubConnectionTarget } | { "type": "hub.unpair", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs } | { "type": "session.interrupt", "payload": SessionQuery } | { "type": "session.close", "payload": SessionQuery } | { "type": "session.delete", "payload": SessionQuery } | { "type": "session.configure", "payload": SessionRuntimeArgs } | { "type": "session.route", "payload": SessionRouteArgs } | { "type": "session.switchAgent", "payload": SessionSwitchAgentArgs } | { "type": "session.updateMeta", "payload": SessionMetaUpdateArgs } | { "type": "workspace.open", "payload": WorkspaceOpenArgs } | { "type": "workspace.addRoot", "payload": WorkspaceAddRootArgs } | { "type": "workspace.rename", "payload": WorkspaceRenameArgs } | { "type": "workspace.lifecycle", "payload": WorkspaceLifecycleArgs } | { "type": "directory.mkdir", "payload": DirectoryMkdirArgs };
+export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null } | { "type": "hub.pair", "payload": HubEnrollment } | { "type": "hub.trial", "payload": HubEnrollment } | { "type": "hub.claimLink", "payload": null } | { "type": "hub.connect", "payload": HubConnectionTarget } | { "type": "hub.unpair", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs } | { "type": "session.interrupt", "payload": SessionQuery } | { "type": "session.close", "payload": SessionQuery } | { "type": "session.delete", "payload": SessionQuery } | { "type": "session.previewAnnotations.edit", "payload": SessionChange<PreviewAnnotationEdit> } | { "type": "session.configure", "payload": SessionChange<SessionRuntimeChange> } | { "type": "session.route", "payload": SessionRouteArgs } | { "type": "session.switchAgent", "payload": SessionSwitchAgentArgs } | { "type": "session.updateMeta", "payload": SessionMetaUpdateArgs } | { "type": "workspace.open", "payload": WorkspaceOpenArgs } | { "type": "workspace.addRoot", "payload": WorkspaceAddRootArgs } | { "type": "workspace.rename", "payload": WorkspaceRenameArgs } | { "type": "workspace.lifecycle", "payload": WorkspaceLifecycleArgs } | { "type": "directory.mkdir", "payload": DirectoryMkdirArgs };
 
 /**
  * How a peer proves possession of an end-to-end secret during carrier setup.
@@ -1367,7 +1367,7 @@ export type RemoteAccessChannel = { id: number, url: string, online: boolean, };
  */
 export type Reply = { "type": "previewFeedback", "data": PreviewFeedbackResponse } | { "type": "client.debug", "data": ClientDebugResponse } | { "type": "agentTestResult", "data": { passed: boolean, output: string, } } | { "type": "speechCapabilities", "data": SpeechCapabilities } | { "type": "speechFeedbackReceipt", "data": SpeechFeedbackReceipt } | { "type": "session", "data": SessionSummary } | { "type": "forkTransfer", "data": ForkTransfer } | { "type": "blobs", "data": Array<BlobPayload> } | { "type": "sessionArtifactUpload", "data": SessionArtifactUpload } | { "type": "sessionArtifact", "data": SessionArtifactBundle } | { "type": "fileAccess", "data": FileAccessInfo } | { "type": "accessSetup", "data": AccessSetupResult } | { "type": "gitDiff", "data": { diff: string, } } | { "type": "gitCommit", "data": { commit: string, } } | { "type": "ack" };
 
-export type Request = { "type": "preview.feedback", "payload": PreviewFeedbackRequest } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "agent.refresh" } | { "type": "agent.action", "payload": { agentId: string, actionId: string, } } | { "type": "agent.restart", "payload": { agentId: string, reset: boolean, } } | { "type": "agent.test", "payload": { agentId: string, live: boolean, } } | { "type": "agent.requestAnswer", "payload": { agentId: string, requestId: string, outcome: AgentRequestOutcome, } } | { "type": "session.drafts.replace", "payload": { sessionId: string, drafts: Array<SessionDraft>, } } | { "type": "session.previewAnnotations.edit", "payload": { sessionId: string, } & ({ "operation": "upsert", annotation: PreviewAnnotation, expectedRevision: number, } | { "operation": "remove", ids: Array<string>, expectedRevision?: number, }) } | { "type": "blob.read", "payload": { sessionId: string, blobs: Array<BlobRef>, } } | { "type": "session.send", "payload": { 
+export type Request = { "type": "preview.feedback", "payload": PreviewFeedbackRequest } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "agent.refresh" } | { "type": "agent.action", "payload": { agentId: string, actionId: string, } } | { "type": "agent.restart", "payload": { agentId: string, reset: boolean, } } | { "type": "agent.test", "payload": { agentId: string, live: boolean, } } | { "type": "agent.requestAnswer", "payload": { agentId: string, requestId: string, outcome: AgentRequestOutcome, } } | { "type": "session.drafts.replace", "payload": { sessionId: string, drafts: Array<SessionDraft>, } } | { "type": "blob.read", "payload": { sessionId: string, blobs: Array<BlobRef>, } } | { "type": "session.send", "payload": { 
 /**
  * Opts into durable receipt before Agent delivery. Retries must reuse
  * the same ID and exact payload; absence keeps legacy send semantics.
@@ -1555,6 +1555,11 @@ relativePath: string,
  */
 workspacePath: string, maxChunkBytes: number, };
 
+/**
+ * Applies a typed change to an existing session.
+ */
+export type SessionChange<Change> = { sessionId: string, } & Change;
+
 export type SessionChangesResult = { 
 /**
  * Current rows of the sessions that changed, oldest change first.
@@ -1729,11 +1734,6 @@ export type SessionReplyCursor = { itemId: string, atMs: number, };
 export type SessionRoundPage = { source: SessionReadSource, rounds: Array<RoundSummary>, nextCursor?: string, };
 
 export type SessionRouteArgs = { sessionId: string, tags: Array<string>, mediaTags: Array<string>, };
-
-/**
- * A single runtime change on an existing session.
- */
-export type SessionRuntimeArgs = { sessionId: string, } & ({ modelId: string, } | { modeId: string, } | { effortId: string, } | { fast: boolean, } | { axisId: string, valueId: string, });
 
 /**
  * One change to a live Agent's runtime configuration. Individual adapters

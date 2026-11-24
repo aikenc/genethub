@@ -70,8 +70,6 @@ pub enum Request {
     PreviewFeedback(crate::PreviewFeedbackRequest),
     #[serde(rename = "client.debug")]
     ClientDebug(crate::ClientDebugRequest),
-    /// Returns machine metadata only after the channel key is active, so a
-    /// forwarding service cannot read a user's alias or fingerprint.
     // -- agents ------------------------------------------------------------
     /// Re-probe the machine. Used after the user installs an agent so they do
     /// not have to restart anything.
@@ -104,12 +102,6 @@ pub enum Request {
     SessionDraftsReplace {
         session_id: String,
         drafts: Vec<crate::SessionDraft>,
-    },
-    #[serde(rename = "session.previewAnnotations.edit", rename_all = "camelCase")]
-    SessionPreviewAnnotationsEdit {
-        session_id: String,
-        #[serde(flatten)]
-        change: PreviewAnnotationEdit,
     },
     /// Reads the full payloads in locator order, or fails the whole request.
     #[serde(rename = "blob.read", rename_all = "camelCase")]
@@ -663,15 +655,17 @@ pub enum SessionRuntimeChange {
     },
 }
 
-/// A single runtime change on an existing session.
+/// Applies a typed change to an existing session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "index.ts")]
-pub struct SessionRuntimeArgs {
+pub struct SessionChange<Change> {
     pub session_id: String,
     #[serde(flatten)]
-    pub change: SessionRuntimeChange,
+    pub change: Change,
 }
+pub type SessionRuntimeArgs = SessionChange<SessionRuntimeChange>;
+pub type SessionPreviewEditArgs = SessionChange<PreviewAnnotationEdit>;
 
 /// Updates session metadata in one durable write. Label removals precede additions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

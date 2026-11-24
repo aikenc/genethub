@@ -23,7 +23,6 @@ import type {
   SessionSnapshot,
   SessionNarrativePage,
   SessionImportListing,
-  PreviewReviewDraft,
   SessionDraft,
   SessionAgentTarget,
   SessionSummary,
@@ -319,8 +318,6 @@ interface WorkbenchState {
   forwardDraft: ForwardDraft | null;
   /** Persisted unsent messages for the open session. */
   sessionDrafts: SessionDraft[];
-  /** One preview-annotation draft for the open session. Null until the daemon answers. */
-  previewReview: PreviewReviewDraft | null;
   /** A completed cross-machine outcome offering a follow-up action. */
   completionNotice: CompletionNotice | null;
   /**
@@ -732,7 +729,6 @@ return create<WorkbenchState>((set, get) => ({
   composerDraftInserts: [],
   forwardDraft: null,
   sessionDrafts: [],
-  previewReview: null,
   completionNotice: null,
   claim: null,
   settings: null,
@@ -763,7 +759,7 @@ return create<WorkbenchState>((set, get) => ({
       rightPanel: null, previewFloat: null, forwardDraft: null,
       settings: null, claim: null,
       update: null, appUpdate: null, updating: false, appUpdating: false,
-      sessionDrafts: [], previewReview: null, completionNotice: null, subscribedSessionIds: [], subscriptionOwner: null,
+      sessionDrafts: [], completionNotice: null, subscribedSessionIds: [], subscriptionOwner: null,
       sessions: [], sessionsLoaded: false, sessionsError: false,
       activitySessions: [], activityComplete: false,
       sessionsCheckedAtMs: 0, sessionsFailedAtMs: 0, sessionObservations: {},
@@ -899,7 +895,6 @@ return create<WorkbenchState>((set, get) => ({
       activeWorkspaceId: opened.id,
       activeSessionId: null,
       sessionDrafts: [],
-      previewReview: null,
       timeline: emptyTimeline(),
     }));
     get().newSession(opened.id, null, { addressScope: "workspace" });
@@ -1074,7 +1069,6 @@ return create<WorkbenchState>((set, get) => ({
       activeWorkspaceId: target,
       activeSessionId: null,
       sessionDrafts: [],
-      previewReview: null,
       forwardDraft: recalledForward(forwardKey(state, localId)),
       addressScope:
         options?.addressScope ?? (state.addressScope === "machine" ? "machine" : "workspace"),
@@ -1131,7 +1125,7 @@ return create<WorkbenchState>((set, get) => ({
       evicted = limited.evicted;
       return {
         activeSessionId: sessionId,
-        ...(warm ? {} : { sessionDrafts: [], previewReview: null }),
+        ...(warm ? {} : { sessionDrafts: [] }),
         forwardDraft: recalledForward(forwardKey(state, sessionId)),
         draft: null,
         // The project follows the conversation. Every workspace's sessions are
@@ -1168,13 +1162,10 @@ return create<WorkbenchState>((set, get) => ({
           const stopDrafts = source.observeObject<SessionDraft[]>("session.drafts", drafts => {
             if (ownsSelection()) set(state => draftState(state, sessionId, drafts));
           }, options);
-          const stopReview = source.observeObject<PreviewReviewDraft>("session.previewAnnotations.get", review => {
-            if (ownsSelection()) set({ previewReview: review });
-          }, options);
           const stopRound = source.observeObject<RoundLayer | null>("round.latest", layer => {
             if (ownsSelection() && layer) applyRoundLayer(sessionId, set, layer);
           }, options);
-          return () => { stopDrafts(); stopReview(); stopRound(); };
+          return () => { stopDrafts(); stopRound(); };
         },
         onEvent: (event) => {
         if (!ownsSelection()) return;
@@ -1809,11 +1800,7 @@ return create<WorkbenchState>((set, get) => ({
     const sessionId = get().activeSessionId;
     if (!sessionId || ids.length === 0) return false;
     try {
-      const reply = await require_(get().client).call({
-        type: "session.previewAnnotations.edit",
-        payload: { sessionId, operation: "remove", ids },
-      });
-      if (reply?.type !== "ack") throw new Error("移除已发送的预览批注失败");
+      await require_(get().client).act("session.previewAnnotations.edit", { sessionId, operation: "remove", ids });
       return true;
     } catch (error) {
       reportError(set, error);
@@ -2136,7 +2123,7 @@ return create<WorkbenchState>((set, get) => ({
       sessionTimelines: omit(state.sessionTimelines, sessionId),
       subscribedSessionIds: state.subscribedSessionIds.filter((id) => id !== sessionId),
       activeTabId: state.activeTabId === tabId ? null : state.activeTabId,
-      ...(wasOpen ? { activeSessionId: null, sessionDrafts: [], previewReview: null, timeline: emptyTimeline() } : {}),
+      ...(wasOpen ? { activeSessionId: null, sessionDrafts: [], timeline: emptyTimeline() } : {}),
     }));
     void client.unsubscribe(sessionId);
     // Deleting what you were reading leaves a blank pane otherwise. `land`
@@ -2404,7 +2391,7 @@ function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchS
     get().pauseSessionBody();
     set({sessions:[],workspaces:[],activitySessions:[],activityComplete:false,sessionsLoaded:false,
       activeSessionId:null,activeWorkspaceId:null,timeline:emptyTimeline(),sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
-      draft:null,sessionDrafts:[],previewReview:null,forwardDraft:null,settings:null,agents:[],agentRequests:[]});
+      draft:null,sessionDrafts:[],forwardDraft:null,settings:null,agents:[],agentRequests:[]});
     return;
   }
   set(state => {
@@ -2826,7 +2813,7 @@ async function configureRuntime<K extends "modeId" | "effortId" | "fast">(
   const change = { [key]: value };
   if (!sessionId) onDraft(get, set, change);
   else {
-    const payload = {sessionId, ...change} as import("@genehub/proto").SessionRuntimeArgs;
+    const payload = {sessionId, ...change} as import("../protocol/client").ActionArgs<"session.configure">;
     const applied = await switched(get, set, sessionId, key, value, () =>
       require_(get().client).act("session.configure", payload));
     if (!applied || get().activeSessionId !== sessionId || get().timeline[key] !== value) return;

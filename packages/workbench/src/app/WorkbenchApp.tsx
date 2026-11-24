@@ -16,7 +16,7 @@ import { claimMachine, deviceName } from "../devices/claim";
 import { emitClientDiagnostic } from "../diagnostics";
 import { MachineConnections, dialOf, type MachineLease } from "../protocol/machine-connections";
 import { MachineConnectionsContext } from "../protocol/machine-connection-context";
-import { readRecentSessions } from "../protocol/scopes";
+import { readRecentSessions, usePageVisible, useScope } from "../protocol/scopes";
 import { DevicesPanel } from "../devices/DevicesPanel";
 import { FilesPanel } from "../files/FilesPanel";
 import { BackgroundBadge } from "../processes/BackgroundBadge";
@@ -256,6 +256,10 @@ export function App({
 
   useEffect(() => host.onTargetRequested?.(pickTarget), [host, pickTarget]);
   const workbench = useWorkbench();
+  const visiblePage = usePageVisible();
+  const reviewSession = workbench.activeSessionId;
+  const previewReview = useScope(reviewSession && visiblePage && section === "sessions" && workbench.activeTabId === `chat:${reviewSession}` ? workbench.client : null,
+    "session.previewAnnotations.get", reviewSession ? { sessionId: reviewSession } : undefined);
   useEffect(() => connections.onInvalidated(machine => {
     const state = useWorkbench.getState();
     const client = state.client;
@@ -1208,7 +1212,7 @@ export function App({
                             : null
                         }
                         drafts={workbench.sessionDrafts}
-                        previewReview={workbench.previewReview}
+                        previewReview={previewReview}
                         onClearForwardDraft={() => void workbench.setForwardDraft(null)}
                         onSaveDraft={workbench.saveComposerDraft}
                         onReplaceDrafts={workbench.replaceSessionDrafts}

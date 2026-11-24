@@ -9,6 +9,7 @@ import {
   type RefObject,
 } from "react";
 
+import { useAction, useScope } from "../protocol/scopes";
 import type { PreviewAnnotation, PreviewAnnotationTarget, PreviewReviewDraft } from "@genehub/proto";
 
 import type { FileFeedbackReview } from "./fileFeedback";
@@ -79,7 +80,7 @@ export function PreviewReviewChrome({
   const supported = kind === "markdown" || kind === "html" || kind === "image"
     || (kind === "video" && !!fileFeedback && !!client.identity);
   const available = enabled && supported && (!!fileFeedback || !!client.identity);
-  const [draft, setDraft] = useState<PreviewReviewDraft>(emptyDraft);
+  const [feedbackDraft, setDraft] = useState<PreviewReviewDraft>(emptyDraft);
   const [active, setActive] = useState(false);
   const [pending, setPending] = useState<Pending | null>(null);
   const [comment, setComment] = useState("");
@@ -88,6 +89,11 @@ export function PreviewReviewChrome({
   const [drawer, setDrawer] = useState(false);
   const [saving, setSaving] = useState(false);
 
+  const draft = useScope(available && sessionId && !fileFeedback ? client : null,
+    "session.previewAnnotations.get", sessionId ? { sessionId } : undefined, setProblem)
+    ?? (fileFeedback ? feedbackDraft : emptyDraft);
+  const edit = useAction(client, "session.previewAnnotations.edit");
+
   useEffect(() => {
     if (fileFeedback) { setDraft(emptyDraft); setActive(false); setPending(null); setProblem(null); setDrawer(false); setLineRange(null); setComment(""); }
   }, [path, version, fileFeedback]);
@@ -95,14 +101,6 @@ export function PreviewReviewChrome({
   useEffect(() => {
     if (!enabled) setActive(false);
   }, [enabled]);
-
-  useEffect(() => {
-    if (!available || !sessionId || fileFeedback) return;
-    setDraft(emptyDraft);
-    return client.observeObject<PreviewReviewDraft>("session.previewAnnotations.get", setDraft, {
-      query: { sessionId }, onError: setProblem,
-    });
-  }, [available, client, sessionId, fileFeedback]);
 
   const pickMarkdown = useCallback((pick: MarkdownBlockPick) => {
     setLineRange({ start: pick.startLine, end: pick.endLine, baseStart: pick.startLine, baseEnd: pick.endLine });
@@ -196,11 +194,7 @@ export function PreviewReviewChrome({
         setDraft(await fileFeedback.upsert(annotation, draft.revision));
         setPending(null); setComment(""); return;
       }
-      const reply = await client.call({
-        type: "session.previewAnnotations.edit",
-        payload: { sessionId: sessionId!, operation: "upsert", annotation, expectedRevision: draft.revision },
-      });
-      if (reply?.type !== "ack") throw new Error("保存预览批注失败");
+      await edit({ sessionId: sessionId!, operation: "upsert", annotation, expectedRevision: draft.revision });
       setPending(null);
       setComment("");
     } catch (error) {
@@ -216,11 +210,7 @@ export function PreviewReviewChrome({
     setProblem(null);
     try {
       if (fileFeedback) { setDraft(await fileFeedback.remove([id], draft.revision)); setPending(null); return; }
-      const reply = await client.call({
-        type: "session.previewAnnotations.edit",
-        payload: { sessionId: sessionId!, operation: "remove", ids: [id], expectedRevision: draft.revision },
-      });
-      if (reply?.type !== "ack") throw new Error("删除预览批注失败");
+      await edit({ sessionId: sessionId!, operation: "remove", ids: [id], expectedRevision: draft.revision });
       setPending(null);
     } catch (error) {
       setProblem(error instanceof Error ? error.message : "删除预览批注失败");

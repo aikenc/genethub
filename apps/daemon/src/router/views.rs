@@ -2,7 +2,7 @@ use std::path::Path;
 
 use genehub_proto::{
     AccessReport, AgentSpaceChangePlan, AgentSpacePlanQuery, AgentSpaceReceiptQuery, BackgroundProcess, CallerAuthority, DeviceInventory,
-    DirectoryListing, ErrorCode, FileAccessInfo, HubMachine, HubStatus, LogEntry, LogTail, ProtocolError,
+    DirectoryListing, ErrorCode, FileAccessInfo, HubMachine, HubStatus, LogEntry, LogTail, PreviewReviewDraft, ProtocolError,
     SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery, SessionQuery, SessionSummary,
     SpeechContextPack, SupportDiagnostics, WorkspaceInfo, WorkspaceQuery,
 };

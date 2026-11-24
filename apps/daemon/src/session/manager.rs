@@ -5,7 +5,7 @@
 //! reloads, so a Live update swaps the binary under a running conversation.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -3911,97 +3911,67 @@ impl SessionManager {
         super::preview_review::read_draft(&dir)
     }
 
-    /// Checks the source file version, then writes one note into `preview-review.json`.
-    ///
-    /// The metadata lock is held across the image-byte copy so a marker cannot
-    /// be published without the snapshot that explains it.
-    pub async fn upsert_preview_annotation(
+    pub(crate) async fn edit_preview_annotations(
         &self,
         workspaces: Option<&crate::workspace::Workspaces>,
         session_id: &str,
-        annotation: genehub_proto::PreviewAnnotation,
-        expected_revision: u64,
+        change: genehub_proto::PreviewAnnotationEdit,
     ) -> Result<()> {
-        super::preview_review::validate_shape(&annotation)?;
+        use genehub_proto::PreviewAnnotationEdit::*;
+        if let Upsert { annotation, .. } = &change {
+            super::preview_review::validate_shape(annotation)?;
+        }
         let live = self.live(session_id).await?;
-        let (workspace_id, owned_id, root) = {
-            let meta = live.meta.lock().await;
-            (
-                meta.workspace_id.clone(),
-                meta.id.clone(),
-                self.store.workspace_root(&meta.workspace_id)?,
-            )
-        };
-        let preview = open_annotation_source(
-            workspaces,
-            &workspace_id,
-            &root,
-            &annotation.source.relative_path,
-        )
-        .await
-        .map_err(|error| anyhow!("无法核对预览源文件：{error}"))?;
-        if preview.metadata.version != annotation.source.content_version {
-            anyhow::bail!("源文件版本已变化，请重新打开预览后再批注");
+        match change {
+            Upsert { annotation, expected_revision } => {
+                let workspace_id = live.meta.lock().await.workspace_id.clone();
+                let root = self.store.workspace_root(&workspace_id)?;
+                let preview = open_annotation_source(
+                    workspaces, &workspace_id, &root, &annotation.source.relative_path,
+                ).await.map_err(|error| anyhow!("无法核对预览源文件：{error}"))?;
+                anyhow::ensure!(preview.metadata.version == annotation.source.content_version,
+                    "源文件版本已变化，请重新打开预览后再批注");
+                super::preview_review::ensure_kind(&annotation, preview.metadata.kind)?;
+                let (_metadata, mut source, _) = preview.into_parts();
+                self.commit_preview_edit(&live, |meta, dir, stored| {
+                    anyhow::ensure!(meta.workspace_id == workspace_id,
+                        "工作区已变化，请重新打开预览后再批注");
+                    let evidence = super::preview_review::ensure_image_snapshot(
+                        dir, &meta.id, &annotation, &mut source, stored,
+                    )?;
+                    let changed = super::preview_review::apply_upsert(
+                        stored, *annotation, expected_revision, now_ms(), evidence,
+                    )?;
+                    Ok((changed, Vec::new()))
+                }).await
+            }
+            Remove { ids, expected_revision } => self.commit_preview_edit(&live, |_meta, _dir, stored| {
+                super::preview_review::apply_remove(stored, &ids, expected_revision, now_ms())
+            }).await,
         }
-        super::preview_review::ensure_kind(&annotation, preview.metadata.kind)?;
-        let meta = live.meta.lock().await;
-        let dir = self.store.session_dir(&workspace_id, &owned_id)?;
-        let mut stored = super::preview_review::load(&dir)?;
-        let (_metadata, mut source, _) = preview.into_parts();
-        let evidence = super::preview_review::ensure_image_snapshot(
-            &dir,
-            &owned_id,
-            &annotation,
-            &mut source,
-            &mut stored,
-        )?;
-        let changed = super::preview_review::apply_upsert(
-            &mut stored,
-            annotation,
-            expected_revision,
-            now_ms(),
-            evidence,
-        )?;
-        if changed {
-            super::preview_review::save(&dir, &stored)?;
-        }
-        drop(meta);
-        if changed {
-            live.projections
-                .invalidate(ObservedSessionView::Annotations);
-        }
-        Ok(())
     }
 
-    pub async fn remove_preview_annotations(
+    async fn commit_preview_edit(
         &self,
-        session_id: &str,
-        ids: Vec<String>,
-        expected_revision: Option<u64>,
+        live: &Live,
+        apply: impl FnOnce(&SessionMeta, &Path, &mut super::preview_review::StoredReview)
+            -> Result<(bool, Vec<PathBuf>)>,
     ) -> Result<()> {
-        let live = self.live(session_id).await?;
         let meta = live.meta.lock().await;
         let dir = self.store.session_dir(&meta.workspace_id, &meta.id)?;
         let mut stored = super::preview_review::load(&dir)?;
-        let (changed, released) =
-            super::preview_review::apply_remove(&mut stored, &ids, expected_revision, now_ms())?;
+        let (changed, released) = apply(&meta, &dir, &mut stored)?;
         if changed {
             super::preview_review::save(&dir, &stored)?;
             for relative in released {
                 let path = dir.join(relative);
                 if let Err(error) = std::fs::remove_file(&path) {
-                    tracing::warn!(
-                        %error,
-                        path = %path.display(),
-                        "could not remove an unused preview annotation image"
-                    );
+                    tracing::warn!(%error, path = %path.display(),
+                        "could not remove an unused preview annotation image");
                 }
             }
-        }
-        drop(meta);
-        if changed {
-            live.projections
-                .invalidate(ObservedSessionView::Annotations);
+            drop(meta);
+            live.projections.invalidate(ObservedSessionView::Annotations);
         }
         Ok(())
     }
@@ -8493,16 +8463,15 @@ mod tests {
         let mut stale = preview_note("ann-md", "docs/note.md", &markdown.metadata.version, "行");
         stale.source.content_version = "a".repeat(32);
         assert!(sessions
-            .upsert_preview_annotation(None, "s1", stale, 0)
+            .edit_preview_annotations(None, "s1", preview_upsert(stale, 0))
             .await
             .is_err());
 
         sessions
-            .upsert_preview_annotation(
+            .edit_preview_annotations(
                 None,
                 "s1",
-                preview_note("ann-md", "docs/note.md", &markdown.metadata.version, "行"),
-                0,
+                preview_upsert(preview_note("ann-md", "docs/note.md", &markdown.metadata.version, "行"), 0),
             )
             .await
             .unwrap();
@@ -8511,11 +8480,10 @@ mod tests {
             1
         );
         sessions
-            .upsert_preview_annotation(
+            .edit_preview_annotations(
                 None,
                 "s1",
-                preview_image("ann-img", "design/dot.png", &image.metadata.version),
-                1,
+                preview_upsert(preview_image("ann-img", "design/dot.png", &image.metadata.version), 1),
             )
             .await
             .unwrap();
@@ -8536,7 +8504,9 @@ mod tests {
         assert_eq!(loaded, with_image);
         assert_eq!(restarted.drafts("s1").await.unwrap(), Vec::new());
         restarted
-            .remove_preview_annotations("s1", vec!["ann-md".into()], None)
+            .edit_preview_annotations(None, "s1", genehub_proto::PreviewAnnotationEdit::Remove {
+                ids: vec!["ann-md".into()], expected_revision: None,
+            })
             .await
             .unwrap();
         let kept = restarted.preview_annotations("s1").await.unwrap();
@@ -8570,11 +8540,10 @@ mod tests {
             .metadata
             .version;
         sessions
-            .upsert_preview_annotation(
+            .edit_preview_annotations(
                 Some(&spaces),
                 "s1",
-                preview_note("ann-zh", &virtual_path, &version, "中文路径"),
-                0,
+                preview_upsert(preview_note("ann-zh", &virtual_path, &version, "中文路径"), 0),
             )
             .await
             .unwrap();
@@ -8589,14 +8558,18 @@ mod tests {
             virtual_path
         );
         assert!(sessions
-            .upsert_preview_annotation(
+            .edit_preview_annotations(
                 None,
                 "s1",
-                preview_note("ann-miss", &virtual_path, &version, "找不到"),
-                1,
+                preview_upsert(preview_note("ann-miss", &virtual_path, &version, "找不到"), 1),
             )
             .await
             .is_err());
+    }
+
+    fn preview_upsert(annotation: genehub_proto::PreviewAnnotation, expected_revision: u64)
+        -> genehub_proto::PreviewAnnotationEdit {
+        genehub_proto::PreviewAnnotationEdit::Upsert { annotation: Box::new(annotation), expected_revision }
     }
 
     fn preview_note(

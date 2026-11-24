@@ -42,7 +42,7 @@ defineSpecialty({
       const write = await act(opened.client, "session.previewAnnotations.edit", {
         operation: "upsert", sessionId: session, annotation, expectedRevision: 0,
       });
-      t.assertions.assert(write?.type === "ack", "the session note was not committed");
+      t.assertions.assert(write === null, "the session note was not committed");
       await t.tools.waitUntil(() => review?.revision === 1 && review.annotations[0]?.id === annotation.id, 10_000);
       await t.assertions.expectProtocolCode(() => act(opened.client, "session.previewAnnotations.edit", {
         operation: "upsert", sessionId: session, annotation: { ...annotation, comment: "Stale edit" }, expectedRevision: 0,
@@ -58,6 +58,15 @@ defineSpecialty({
     await t.flows.main.sendPrompt(opened.client, session, "Show the two review files.");
     browser = await openWorkbenchPage(t.openRoot, () => daemonEndpoint(opened.daemon), opened.workspaceId, session, { viewport: { width: 430, height: 775 }, hasTouch: true, isMobile: true }, { trace: false });
     const page = browser.page;
+    await act(opened.client, "session.previewAnnotations.edit", {
+      operation: "upsert", sessionId: session, annotation, expectedRevision: 2,
+    });
+    const sessionNotes = page.getByRole("button", { name: "预览批注 · 1", exact: true });
+    await sessionNotes.waitFor();
+    await act(opened.client, "session.previewAnnotations.edit", {
+      operation: "remove", sessionId: session, ids: [annotation.id], expectedRevision: 3,
+    });
+    await sessionNotes.waitFor({ state: "hidden" });
     const openFile = async (name: string) => {
       await page.getByRole("link", { name, exact: true }).first().click();
       await page.getByRole("dialog", { name: "文件预览", exact: true }).waitFor();

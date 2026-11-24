@@ -72,7 +72,7 @@ macro_rules! native_sync_views {
             "session.importList" => (ImportQuery, session_import_candidates, "listing", true; &[("sources", &["/agentId"])]);
             "workspace.sessionCounts" => (WorkspaceQuery, session_counts, "counts", false);
             "session.drafts" => (SessionQuery, session_drafts, "drafts", true, SessionWatch: Drafts; &[("", &["/id"])]);
-            "session.previewAnnotations.get" => (SessionQuery, preview_annotations, "review", true, SessionWatch: Annotations; &[("annotations", &["/id"])]);
+            "session.previewAnnotations.get" => (SessionQuery, preview_annotations => PreviewReviewDraft, "review", true, SessionWatch: Annotations; &[("annotations", &["/id"])]);
             "round.trunk.list" => (RoundLayerQuery, round_layer, "layer", true; &[("trunks", &["/index"])]);
             "round.latest" => (SessionQuery, latest_round, "layer", true, SessionWatch: LatestRound; &[("trunks", &["/index"])]);
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
@@ -153,6 +153,7 @@ macro_rules! native_sync_actions {
             "session.interrupt" => (SessionInterrupt, SessionQuery, interrupt_session, "", false => ());
             "session.close" => (SessionClose, SessionQuery, close_session, "", false => ());
             "session.delete" => (SessionDelete, SessionQuery, delete_session, "", false => ());
+            "session.previewAnnotations.edit" => (SessionPreviewAnnotationsEdit, SessionPreviewEditArgs, edit_preview_annotations, "", true => ());
             "session.configure" => (SessionConfigure, SessionRuntimeArgs, configure_session_runtime, "", false => Option<SessionSummary>);
             "session.route" => (SessionRoute, SessionRouteArgs, route_session, "", false => SessionSummary);
             "session.switchAgent" => (SessionSwitchAgent, SessionSwitchAgentArgs, switch_session_agent, "", false => SessionSummary);
@@ -198,7 +199,7 @@ use crate::{
     AgentSelectionPreferences, AgentSpaceConfigureArgs, DeviceClaimArgs, DeviceRemoteChange,
     DeviceRevokeArgs, DirectoryMkdirArgs, HubConnectionTarget, HubEnrollment,
     ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
-    SessionCreateArgs, SessionMetaUpdateArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs,
+    SessionCreateArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs,
     SessionSwitchAgentArgs, UpdateComponent, WorkspaceAddRootArgs,
     WorkspaceLifecycleArgs, WorkspaceOpenArgs, WorkspaceRenameArgs,
 };
@@ -217,8 +218,7 @@ pub(crate) const CALL_SUBJECTS: &[(&str, &str)] = &[
     ("deviceId", "device"),
     ("ptyId", "pty"),
 ];
-pub(crate) const CALL_GUARDS: &[&str] =
-    &["fileAccess.configure", "session.previewAnnotations.edit"];
+pub(crate) const CALL_GUARDS: &[&str] = &["fileAccess.configure"];
 pub(crate) const CALL_RECEIPTS: &[(&str, &str)] = &[("session.send", "messageId")];
 
 #[cfg(test)]
