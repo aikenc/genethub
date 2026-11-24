@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 
-import { allocatePort, defineSpecialty, parseJson, runGenetAsync, startHub, startRelay, type RelayHandle } from "../../framework/public.ts";
+import { act, allocatePort, defineSpecialty, parseJson, runGenetAsync, startHub, startRelay, type RelayHandle } from "../../framework/public.ts";
 
 // The Hub's per-machine ticket allowance, lowered so that a CLI spending one
 // ticket per call runs out inside this case exactly as a busy team timer does.
@@ -78,9 +78,9 @@ defineSpecialty({
     await t.flows.main.configureMockProvider(opened.client, opened.mock);
     await hub.signInOwner(owner);
     const machine = await t.stage("pair-with-hub", async () => {
-      const pairing = await opened.client.call({ type: "hub.pair", payload: { hubUrl: hub.origin, displayName: "reuse" } });
-      if (pairing?.type !== "hubStatus" || pairing.data.state !== "pairing") throw new Error("hub.pair did not begin pairing");
-      await hub.approvePairing(owner, pairing.data.userCode);
+      const pairing = await act(opened.client, "hub.pair", { hubUrl: hub.origin, displayName: "reuse" });
+      if (pairing.state !== "pairing") throw new Error("hub.pair did not begin pairing");
+      await hub.approvePairing(owner, pairing.userCode);
       return online();
     });
 

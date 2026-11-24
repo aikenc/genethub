@@ -54,7 +54,7 @@ macro_rules! native_sync_views {
             "processes" => (Option<WorkspaceQuery>, processes => Vec<BackgroundProcess>, "processes", false, Processes: processes.projection; PROCESS_ROWS);
             "access" => ((), access, "access", false);
             "file-access" => ((), file_access, "fileAccess", false);
-            "hub-status" => ((), hub_status_view, "status", false, NativeWatch: hub_sync);
+            "hub-status" => ((), hub_status_view => HubStatus, "status", false, NativeWatch: hub_sync);
             "settings" => ((), (await settings), "settings", false, NativeWatch: settings_sync);
             "update" => ((), (updates.state) => UpdateDownload, "download", false, NativeWatch: updates.projection);
             "hub-machines" => ((), hub_machines, "machines", false);
@@ -143,6 +143,11 @@ macro_rules! native_sync_actions {
             "update.check" => (UpdateCheck, UpdateComponent, check_update, "", false => UpdateStatus);
             "update.download" => (UpdateDownload, (), apply_update, "", false => ());
             "update.dismiss" => (UpdateDismiss, (), dismiss_update, "", false => ());
+            "hub.pair" => (HubPair, HubEnrollment, pair_hub, "", false => HubStatus);
+            "hub.trial" => (HubTrial, HubEnrollment, trial_hub, "", false => HubClaimResult);
+            "hub.claimLink" => (HubClaimLink, (), hub_claim_link, "", false => HubClaimResult);
+            "hub.connect" => (HubConnect, HubConnectionTarget, connect_hub, "", false => HubTicket);
+            "hub.unpair" => (HubUnpair, (), unpair_hub, "", false => HubStatus);
             "process.serviceStop" => (ProcessServiceStop, ProcessServiceStopArgs, stop_service, "", false => ());
             "process.stop" => (ProcessStop, ProcessStopArgs, stop_process, "", false => ());
         }
@@ -179,8 +184,8 @@ macro_rules! register_actions {
 }
 use crate::{
     AgentSelectionPreferences, AgentSpaceConfigureArgs, DeviceClaimArgs, DeviceRemoteChange,
-    DeviceRevokeArgs, ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs,
-    ProviderSettingsChange, SessionCreateArgs, UpdateComponent,
+    DeviceRevokeArgs, HubConnectionTarget, HubEnrollment, ProcessServiceStopArgs, ProcessStopArgs,
+    ProviderOperationArgs, ProviderSettingsChange, SessionCreateArgs, UpdateComponent,
 };
 native_sync_actions!(register_actions);
 

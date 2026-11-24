@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { defineSpecialty, startHub, startRelay, allocatePort } from "../../framework/public.ts";
+import { act, defineSpecialty, startHub, startRelay, allocatePort } from "../../framework/public.ts";
 
 for (const variant of ["ignored-generation", "historical-reasons"] as const) {
   defineSpecialty({
@@ -30,9 +30,9 @@ for (const variant of ["ignored-generation", "historical-reasons"] as const) {
     const db = new Database(databasePath, {readonly: true, fileMustExist: true});
     try {
       const owner = hub.browser(); await hub.signInOwner(owner);
-      const pairing = await opened.client.call({type: "hub.pair", payload: {hubUrl: hub.origin, displayName: "review-machine"}});
-      if (pairing?.type !== "hubStatus" || pairing.data.state !== "pairing") throw new Error("pairing did not start");
-      await hub.approvePairing(owner, pairing.data.userCode);
+      const pairing = await act(opened.client, "hub.pair", {hubUrl: hub.origin, displayName: "review-machine"});
+      if (pairing.state !== "pairing") throw new Error("pairing did not start");
+      await hub.approvePairing(owner, pairing.userCode);
       let node: {handle: string; machine_id: string; connection_generation: number} | undefined;
       await t.tools.waitUntil(() => {
         node = db.prepare("SELECT handle,machine_id,connection_generation FROM fabric_endpoints WHERE kind='node' AND connected_at IS NOT NULL AND presence_generation=connection_generation").get();

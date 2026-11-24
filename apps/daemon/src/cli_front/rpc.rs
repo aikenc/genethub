@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::dataplane::client::ClientEndpoint;
 use genehub_proto::{
-    Call, HelloResult, HubClaim, HubStatus, HubTicket, LiveFrame, LiveOpen, PeerAuth, PeerHello,
+    Call, HelloResult, HubClaimResult, HubStatus, HubTicket, LiveFrame, LiveOpen, PeerAuth, PeerHello,
     ProtocolError, ShellRunRequest, SyncBatch, SyncOp, SyncRead, LIVE_METHOD,
 };
 use serde_json::{json, Value};
@@ -237,13 +237,13 @@ impl Rpc {
         self.action(
             "hub.pair",
             json!({"hubUrl": url, "displayName": display_name}),
-            "hubStatus",
+            "action",
         )
         .await
     }
 
-    pub(super) async fn hub_claim(&self) -> Result<HubClaimData, RpcError> {
-        self.action("hub.claimLink", Value::Null, "hubClaim").await
+    pub(super) async fn hub_claim(&self) -> Result<HubClaimResult, RpcError> {
+        self.action("hub.claimLink", Value::Null, "action").await
     }
 
     pub(super) async fn follow_live(
@@ -592,12 +592,6 @@ fn once(scope: &str, query: Option<Value>) -> SyncRead {
         known: None,
         known_items: None,
     }
-}
-
-#[derive(serde::Deserialize)]
-pub(super) struct HubClaimData {
-    pub(super) status: HubStatus,
-    pub(super) claim: HubClaim,
 }
 
 async fn action<T: serde::de::DeserializeOwned>(

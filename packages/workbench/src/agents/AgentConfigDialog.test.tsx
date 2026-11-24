@@ -69,6 +69,7 @@ function stub(providers: ProviderInfo[] = []) {
     onStateChange: () => () => {},
     onNotice: () => () => {},
     observeView: () => () => {},
+    watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
     call: async (request: Request): Promise<Reply | undefined> => {
       calls.push(request);
       return undefined;

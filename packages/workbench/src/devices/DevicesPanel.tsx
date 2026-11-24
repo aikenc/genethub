@@ -64,7 +64,8 @@ export function DevicesPanel({
  * as it always has.
  */
 function OnAPhone({ host }: { host?: Host }) {
-  const { hub, claim, claimLink, openTab } = useWorkbench();
+  const { client, claim, claimLink, openTab } = useWorkbench();
+  const hub = useScope(client, "hub-status");
   const [busy, setBusy] = useState(false);
   const paired = hub?.state === "paired";
 

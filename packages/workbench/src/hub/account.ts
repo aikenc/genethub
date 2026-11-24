@@ -1,4 +1,5 @@
 import { useWorkbench } from "../session/store";
+import { readScope } from "../protocol/scopes";
 import type { Host } from "../host";
 
 /**
@@ -21,17 +22,19 @@ import type { Host } from "../host";
  * the address and keep the session afterwards.
  */
 export async function openAccount(host: Host): Promise<void> {
-  const { hub, claimLink } = useWorkbench.getState();
-  if (hub?.state !== "paired") {
-    useWorkbench.setState({ notice: "这台机器还没有连到 Hub，还没有账户可以打开。" });
-    return;
-  }
-
+  const { client, claimLink } = useWorkbench.getState();
   try {
+    const hub = client && await readScope(client, "hub-status");
+    if (useWorkbench.getState().client !== client) return;
+    if (hub?.state !== "paired") {
+      useWorkbench.setState({ notice: "这台机器还没有连到 Hub，还没有账户可以打开。" });
+      return;
+    }
     const claim = await claimLink();
     if (!claim) throw new Error("Hub 没有给出链接");
     host.openExternal(`${claim.claimUrl}?next=${encodeURIComponent(ACCOUNT_PATH)}`);
   } catch (error) {
+    if (useWorkbench.getState().client !== client) return;
     useWorkbench.setState({
       notice: error instanceof Error ? error.message : String(error),
     });

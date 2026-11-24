@@ -1,3 +1,4 @@
+import { act } from "./client.ts";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import type { Client, ProtocolDial } from "@genehub/workbench/client";
@@ -16,9 +17,9 @@ export async function openWorkspacePeer(input: {openRoot: string; lease: Environ
   const close = async () => { client?.close(); relay?.stop(); await hub.stop(); };
   try {
     relay = await startRelay({openRoot: input.openRoot, port, control: {origin: hub.origin, token}});
-    const pair = await input.client.call({type: "hub.pair", payload: {hubUrl: hub.origin, displayName: "Scoped preview machine"}});
-    if (pair?.type !== "hubStatus" || pair.data.state !== "pairing") throw new Error("workspace peer pairing did not start");
-    const owner = hub.browser(); await hub.signInOwner(owner); await hub.approvePairing(owner, pair.data.userCode);
+    const pair = await act(input.client, "hub.pair", {hubUrl: hub.origin, displayName: "Scoped preview machine"});
+    if (pair.state !== "pairing") throw new Error("workspace peer pairing did not start");
+    const owner = hub.browser(); await hub.signInOwner(owner); await hub.approvePairing(owner, pair.userCode);
     const local = await input.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     const name = Array.isArray(local) ? local.find(w => w.id === input.workspaceId)?.name : undefined;
     if (!name) throw new Error("fixture workspace absent");

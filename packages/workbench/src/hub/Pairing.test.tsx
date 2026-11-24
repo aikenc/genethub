@@ -1,14 +1,20 @@
+import type { HubStatus } from "@genehub/proto";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Host } from "../host";
+import type { Client } from "../protocol/client";
 import { useWorkbench } from "../session/store";
 import { Pairing } from "./Pairing";
 
 afterEach(() => {
-  useWorkbench.setState({ hub: null, notice: null });
+  useWorkbench.setState({ client: null, notice: null });
 });
+
+function statusClient(status: HubStatus) {
+  return { readObject: async () => status } as unknown as Client;
+}
 
 function host(overrides: Partial<Host> = {}): Host {
   return {
@@ -362,7 +368,7 @@ describe("connecting a machine to a Hub", () => {
       expiresAt: "2030-01-01T00:00:00Z",
     }));
     useWorkbench.setState({
-      hub: { state: "paired", hubUrl: "https://hub.example.com", machineId: "m_1", online: true },
+      client: statusClient({ state: "paired", hubUrl: "https://hub.example.com", machineId: "m_1", online: true }),
       claimLink,
     });
 
@@ -392,7 +398,7 @@ describe("connecting a machine to a Hub", () => {
   });
 
   it("says so rather than opening nothing when there is no Hub", async () => {
-    useWorkbench.setState({ hub: { state: "unpaired" } });
+    useWorkbench.setState({ client: statusClient({ state: "unpaired" }) });
     render(
       <Pairing
         status={{

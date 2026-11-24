@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { allocatePort, daemonEndpoint, defineSpecialty, openBrowser, startHub, startRelay } from "../../framework/public.ts";
+import { act, allocatePort, daemonEndpoint, defineSpecialty, openBrowser, startHub, startRelay } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.page-experience.feedback-log-recovery",
@@ -32,9 +32,9 @@ defineSpecialty({
     t.env.env.GENEHUB_LOCAL_HUB_URL = hub.origin;
     opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     const account = hub.browser(); await hub.signInOwner(account);
-    const pairing = await opened.client.call({ type: "hub.pair", payload: { hubUrl: hub.origin, displayName: "Feedback recovery machine" } });
-    if (pairing?.type !== "hubStatus" || pairing.data.state !== "pairing") throw Error("pairing did not start");
-    await hub.approvePairing(account, pairing.data.userCode);
+    const pairing = await act(opened.client, "hub.pair", { hubUrl: hub.origin, displayName: "Feedback recovery machine" });
+    if (pairing.state !== "pairing") throw Error("pairing did not start");
+    await hub.approvePairing(account, pairing.userCode);
     await t.tools.waitUntil(async () => (await account.json<{ machines: Array<{ online: boolean }> }>("/app/me")).machines.some(row => row.online), 45_000);
     const session = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     await opened.client.call({ type: "session.updateMeta", payload: { sessionId: session, title: "Feedback recovery conversation" } });

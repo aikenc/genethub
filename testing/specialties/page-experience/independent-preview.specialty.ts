@@ -11,7 +11,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { chromium, type Page } from "playwright";
 
-import { allocatePort, BlockedError, daemonEndpoint, defineSpecialty, startHub, startRelay, type CaseContext } from "../../framework/public.ts";
+import { act, allocatePort, BlockedError, daemonEndpoint, defineSpecialty, startHub, startRelay, type CaseContext } from "../../framework/public.ts";
 
 const run = promisify(execFile);
 const suffix = "preview.test";
@@ -209,9 +209,9 @@ async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | 
       },
     };
     await hub.signInOwner(secureAccount);
-    const paired = await opened.client.call({ type: "hub.pair", payload: { hubUrl: hub.origin, displayName: "Preview test source" } });
-    if (paired?.type !== "hubStatus" || paired.data.state !== "pairing") throw new Error("source pairing failed");
-    await hub.approvePairing(secureAccount, paired.data.userCode);
+    const paired = await act(opened.client, "hub.pair", { hubUrl: hub.origin, displayName: "Preview test source" });
+    if (paired.state !== "pairing") throw new Error("source pairing failed");
+    await hub.approvePairing(secureAccount, paired.userCode);
     await t.tools.waitUntil(async () => {
       const status = await opened!.client.readObject<HubStatus>("hub-status");
       return status.state === "paired" && status.online;

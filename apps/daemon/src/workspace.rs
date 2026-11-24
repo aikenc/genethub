@@ -506,9 +506,6 @@ impl Workspaces {
         report
     }
 
-    /// Retires child Spaces under `spaces_root` whose directory has been removed
-    /// from disk (for example `spaces/think` after the 3-role layout migration),
-    /// so deleted role directories do not linger in the catalogue or log errors.
     /// Retires Spaces under `spaces_root` whose directory has been removed
     /// from disk (for example `spaces/think` after the 3-role layout migration
     /// or a deleted temporary expert under `spaces/`), so deleted directories
@@ -562,6 +559,7 @@ impl Workspaces {
         next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
         next.save(&self.config_path)?;
         *config = next;
+        self.notify_change();
         Ok(stale.len())
     }
 
@@ -1662,6 +1660,7 @@ impl Workspaces {
             return;
         }
         *config = next;
+        self.notify_change();
     }
 }
 

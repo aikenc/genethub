@@ -27,7 +27,7 @@ enum Stage {
     Paired {
         enrollment: Enrollment,
         uplink: FabricUplink,
-        catalog_sync: CatalogSync,
+        publisher: tokio::task::JoinHandle<()>,
     },
     /// Kept until the next attempt, so the reason stays on screen rather than
     /// reverting to "unpaired" as if nothing had happened.
@@ -35,16 +35,6 @@ enum Stage {
         hub_url: String,
         message: String,
     },
-}
-
-struct CatalogSync {
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl CatalogSync {
-    fn stop(&self) {
-        self.task.abort();
-    }
 }
 
 pub struct Link {
@@ -74,11 +64,10 @@ impl Link {
 
         if let Some(enrollment) = state.machine.enrollment.clone() {
             let uplink = dial(state, &enrollment);
-            let catalog_sync = start_catalog_sync(state, &enrollment);
             *link.stage.lock().await = Stage::Paired {
+                publisher: publish_workspaces(state, &enrollment),
                 enrollment,
                 uplink,
-                catalog_sync,
             };
         }
     }
@@ -300,7 +289,7 @@ impl Link {
                         .record("hub", "pairing.complete", "ok", None);
                     *stage = Stage::Paired {
                         uplink: dial(&state, &enrollment),
-                        catalog_sync: start_catalog_sync(&state, &enrollment),
+                        publisher: publish_workspaces(&state, &enrollment),
                         enrollment,
                     };
                     state.static_preview.enrollment_changed();
@@ -349,10 +338,10 @@ impl Link {
             Stage::Paired {
                 enrollment,
                 uplink,
-                catalog_sync,
+                publisher,
             } => {
                 uplink.stop();
-                catalog_sync.stop();
+                publisher.abort();
                 if let Err(error) = hub::Client::new(&enrollment.hub_url)
                     .unenroll(&enrollment)
                     .await
@@ -371,12 +360,10 @@ impl Link {
     pub async fn stop(&self) {
         match &*self.stage.lock().await {
             Stage::Paired {
-                uplink,
-                catalog_sync,
-                ..
+                uplink, publisher, ..
             } => {
                 uplink.stop();
-                catalog_sync.stop();
+                publisher.abort();
             }
             Stage::Pairing { task, .. } => task.abort(),
             _ => {}
@@ -402,25 +389,28 @@ impl Link {
 /// Keeps Hub discovery current without giving every workspace mutation a
 /// network dependency. Only a changed revision is uploaded; failures retry and
 /// never prevent the local daemon from serving the workspace.
-fn start_catalog_sync(state: &Arc<AppState>, enrollment: &Enrollment) -> CatalogSync {
+fn publish_workspaces(
+    state: &Arc<AppState>,
+    enrollment: &Enrollment,
+) -> tokio::task::JoinHandle<()> {
+    let mut changes = state.workspaces.projection.subscribe();
     let weak_state = Arc::downgrade(state);
     let enrollment = enrollment.clone();
-    let task = tokio::spawn(async move {
+    tokio::spawn(async move {
         let client = hub::Client::new(&enrollment.hub_url);
         let mut published: Option<(String, u64)> = None;
         let mut acknowledged_generation = enrollment.workspace_catalog_generation.clone();
         let mut retry_seconds = 5u64;
         loop {
+            changes.borrow_and_update();
             let Some(state) = weak_state.upgrade() else {
                 return;
             };
             let catalog = state.workspaces.catalog().await;
             let version = (catalog.generation.clone(), catalog.revision);
-            let changed = published.as_ref() != Some(&version);
             drop(state);
-
-            let delay = if changed {
-                match sync_catalog_version(
+            if published.as_ref() != Some(&version) {
+                if let Err(error) = sync_catalog_version(
                     &client,
                     &weak_state,
                     &enrollment,
@@ -430,38 +420,25 @@ fn start_catalog_sync(state: &Arc<AppState>, enrollment: &Enrollment) -> Catalog
                 )
                 .await
                 {
-                    Ok(()) => {
-                        retry_seconds = 5;
-                        std::time::Duration::from_secs(30)
-                    }
-                    Err(error) => {
-                        if weak_state.upgrade().is_none() {
-                            return;
-                        }
-                        if let Some(state) = weak_state.upgrade() {
-                            state.diagnostics.record(
-                                "hub",
-                                "catalog.sync",
-                                "error",
-                                Some("control"),
-                            );
-                        }
-                        tracing::warn!(
-                            %error,
-                            "workspace catalogue was not published and durably acknowledged"
-                        );
-                        let delay = std::time::Duration::from_secs(retry_seconds);
-                        retry_seconds = (retry_seconds * 2).min(300);
-                        delay
-                    }
+                    let Some(state) = weak_state.upgrade() else {
+                        return;
+                    };
+                    state
+                        .diagnostics
+                        .record("hub", "catalog.sync", "error", Some("control"));
+                    drop(state);
+                    tracing::warn!(%error, "workspace catalogue was not published and durably acknowledged");
+                    tokio::time::sleep(std::time::Duration::from_secs(retry_seconds)).await;
+                    retry_seconds = (retry_seconds * 2).min(300);
+                    continue;
                 }
-            } else {
-                std::time::Duration::from_secs(30)
-            };
-            tokio::time::sleep(delay).await;
+                retry_seconds = 5;
+            }
+            if changes.changed().await.is_err() {
+                return;
+            }
         }
-    });
-    CatalogSync { task }
+    })
 }
 
 /// Uploads one catalogue version and advances both local cursors only after
@@ -749,6 +726,57 @@ mod tests {
         let after_restart = requests.recv().await.unwrap();
         assert_eq!(after_restart["generation"], catalog.generation);
         assert!(after_restart.get("replacesGeneration").is_none());
+    }
+
+    #[tokio::test]
+    async fn catalog_publisher_observes_workspace_commit_without_a_periodic_scan() {
+        let (hub_url, mut requests) = fake_catalog_hub(2).await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::new(dir.path().to_path_buf());
+        let expected = Enrollment {
+            hub_url,
+            ..enrollment(Some("wcg_previous"))
+        };
+        MachineState {
+            machine_id: "local-machine".into(),
+            secret: "local-secret".into(),
+            enrollment: Some(expected.clone()),
+            rendezvous: None,
+        }
+        .save(&paths.state_file())
+        .unwrap();
+        let state = AppState::build(paths).await.unwrap();
+        let workspace = state
+            .workspaces
+            .open(dir.path(), Some("before".into()))
+            .await
+            .unwrap();
+        let publisher = publish_workspaces(&state, &expected);
+        let timeout = std::time::Duration::from_secs(5);
+        let initial = tokio::time::timeout(timeout, requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .workspaces
+            .rename(&workspace.id, "after")
+            .await
+            .unwrap();
+        let renamed = tokio::time::timeout(timeout, requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        publisher.abort();
+
+        assert_eq!(renamed["generation"], initial["generation"]);
+        assert!(renamed["revision"].as_u64() > initial["revision"].as_u64());
+        let projects = renamed["workspaces"].as_array().unwrap();
+        assert!(projects
+            .iter()
+            .any(|row| row["localWorkspaceId"] == workspace.id && row["reportedName"] == "after"));
+        assert!(!renamed
+            .to_string()
+            .contains(&dir.path().to_string_lossy().to_string()));
     }
 
     #[tokio::test]

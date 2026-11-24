@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 import type { SessionSnapshot, TimelineItem } from "@genehub/proto";
-import { readAllSessions, allocatePort, defineSpecialty, startHub, startRelay } from "../../framework/public.ts";
+import { act, readAllSessions, allocatePort, defineSpecialty, startHub, startRelay } from "../../framework/public.ts";
 
 const read = (file: string): string => (existsSync(file) ? readFileSync(file, "utf8") : "");
 const scrub = (text: string): string => text.replace(/https?:\/\/\S+|wss?:\/\/\S+/g, "[endpoint]").slice(-600);
@@ -46,9 +46,9 @@ defineSpecialty({
     const owner = hub.browser();
     await hub.signInOwner(owner);
     const machineId = await t.stage("pair-with-hub", async () => {
-      const pairing = await opened.client.call({ type: "hub.pair", payload: { hubUrl: hub.origin, displayName: "session-parity" } });
-      if (pairing?.type !== "hubStatus" || pairing.data.state !== "pairing") throw new Error("hub.pair did not begin pairing");
-      await hub.approvePairing(owner, pairing.data.userCode);
+      const pairing = await act(opened.client, "hub.pair", { hubUrl: hub.origin, displayName: "session-parity" });
+      if (pairing.state !== "pairing") throw new Error("hub.pair did not begin pairing");
+      await hub.approvePairing(owner, pairing.userCode);
       let id = "";
       await t.tools.waitUntil(async () => {
         const me = await owner.json<{ machines: Array<{ id: string; online: boolean }> }>("/app/me");

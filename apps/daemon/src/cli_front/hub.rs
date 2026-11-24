@@ -148,7 +148,7 @@ fn bare(message: &str) -> &str {
 
 async fn unpair(rpc: &Rpc) -> i32 {
     match rpc
-        .action::<HubStatus>("hub.unpair", serde_json::Value::Null, "hubStatus")
+        .action::<HubStatus>("hub.unpair", serde_json::Value::Null, "action")
         .await
     {
         Ok(status) => ok(serde_json::to_value(status).unwrap_or_default()),

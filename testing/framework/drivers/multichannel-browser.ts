@@ -46,9 +46,9 @@ export async function openMultichannelBrowser(t: CaseContext, mode: "rendezvous"
       t.env.env.GENEHUB_LOCAL_HUB_URL = hub.origin;
       opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
       const owner = hub.browser(); await hub.signInOwner(owner);
-      const pairing = await opened.client.call({ type: "hub.pair", payload: { hubUrl: hub.origin, displayName: null } });
-      if (pairing?.type !== "hubStatus" || pairing.data.state !== "pairing") throw new Error("public hub.pair did not begin pairing");
-      await hub.approvePairing(owner, pairing.data.userCode);
+      const pairing = await act(opened.client, "hub.pair", { hubUrl: hub.origin, displayName: null });
+      if (pairing.state !== "pairing") throw new Error("public hub.pair did not begin pairing");
+      await hub.approvePairing(owner, pairing.userCode);
       await t.tools.waitUntil(async () => {
         const status = await opened!.client.readObject<HubStatus>("hub-status");
         return status.state === "paired";

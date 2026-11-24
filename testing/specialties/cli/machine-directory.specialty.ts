@@ -1,6 +1,6 @@
 import type { HubStatus } from "@genehub/proto";
 import path from "node:path";
-import { defineSpecialty, parseJson, runGenetAsync, startHub, type CaseContext } from "../../framework/public.ts";
+import { act, defineSpecialty, parseJson, runGenetAsync, startHub, type CaseContext } from "../../framework/public.ts";
 
 type Opened = Awaited<ReturnType<CaseContext["flows"]["main"]["openWorkspace"]>>;
 type Row = { machineId: string; deviceHandle?: string; local: boolean; sources: string[]; online: boolean | null };
@@ -34,9 +34,9 @@ for (const hubEnabled of [false, true]) {
       if (hub) {
         const owner = hub.browser();
         await hub.signInOwner(owner);
-        const pairing = await opened.client.call({ type: "hub.pair", payload: { hubUrl: hub.origin, displayName: "directory-machine" } });
-        if (pairing?.type !== "hubStatus" || pairing.data.state !== "pairing") throw new Error("Hub pairing did not start");
-        await hub.approvePairing(owner, pairing.data.userCode);
+        const pairing = await act(opened.client, "hub.pair", { hubUrl: hub.origin, displayName: "directory-machine" });
+        if (pairing.state !== "pairing") throw new Error("Hub pairing did not start");
+        await hub.approvePairing(owner, pairing.userCode);
         await t.tools.waitUntil(async () => {
           const state = await opened.client.readObject<HubStatus>("hub-status");
           return state.state === "paired";

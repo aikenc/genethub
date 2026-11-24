@@ -108,6 +108,10 @@ impl Default for Projection {
 impl Projection {
     pub(crate) fn revision(&self) -> u64 { *self.invalidation.borrow() }
 
+    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.invalidation.subscribe()
+    }
+
     pub(crate) fn invalidate(&self) {
         self.invalidation.send_modify(|version| *version += 1);
     }
@@ -456,7 +460,7 @@ async fn handle_projection<F>(
 where
     F: Future<Output = Result<Projected>>,
 {
-    let mut changes = source.invalidation.subscribe();
+    let mut changes = source.subscribe();
     let maximum = snapshot_limit(request);
     let mut last = None;
     let mut cursor = None;

@@ -288,18 +288,14 @@ async function mintPortablePreviewUrl(
   if (status.state !== "paired") {
     throw new Error("设备尚未加入账号，生成不了预览链接");
   }
-  const ticket = await client.call({
-    type: "hub.connect",
-    payload: { machineId: status.machineId },
-  });
-  if (ticket?.type !== "hubTicket") throw new Error("设备暂时无法生成预览链接");
+  const ticket = await client.act("hub.connect", { machineId: status.machineId });
   return createPortablePreviewUrl(
     externalUrl,
     {
-      url: ticket.data.url,
-      fabricRouteTicket: ticket.data.fabricRouteTicket,
-      channelCapability: ticket.data.channelCapability,
-      channelSecret: ticket.data.channelSecret,
+      url: ticket.url,
+      fabricRouteTicket: ticket.fabricRouteTicket,
+      channelCapability: ticket.channelCapability,
+      channelSecret: ticket.channelSecret,
     },
     sessionId,
   );

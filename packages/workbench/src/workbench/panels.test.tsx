@@ -20,7 +20,7 @@ type ScopeFixture =
   | { type: "file.tree"; payload: { workspaceId: string; path?: string | null; depth?: number } }
   | { type: "git.status"; payload: { workspaceId: string } };
 type PanelFixture = Request | NativeAction | { type: "update.check"; payload: UpdateComponent } | { type: "update.download"; payload: null } | { type: "settings" | "hub-status" | "speech.runtime.probe" } | ScopeFixture | { type: "log.tail"; payload: { name: string | null } };
-type PanelReply = Reply | { type: "update"; data: UpdateStatus } | { type: "speechRuntimeStatus"; data: import("@genehub/proto").SpeechRuntimeStatus } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "log"; data: import("@genehub/proto").LogTail } | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus };
+type PanelReply = Reply | { type: "hubStatus"; data: import("@genehub/proto").HubStatus } | { type: "update"; data: UpdateStatus } | { type: "speechRuntimeStatus"; data: import("@genehub/proto").SpeechRuntimeStatus } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "log"; data: import("@genehub/proto").LogTail } | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus };
 type ScopeObjects = ReadonlyMap<string, unknown>;
 
 function scopeRows(reply: PanelReply | undefined): ScopeObjects {
@@ -89,10 +89,16 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       if (reply?.type !== "log" && reply?.type !== "settings" && reply?.type !== "hubStatus" && reply?.type !== "speechRuntimeStatus") throw new Error("state fixture missing");
       return reply.data;
     },
-    watchScope: (scope: string, options: { query: ScopeFixture["payload"] }) => ({
-      subscribe: (listener: (rows: ScopeObjects) => void) =>
+    watchScope: (scope: string, options: { query: ScopeFixture["payload"] }) => {
+      if (scope === "hub-status") {
+        const reply = answer({ type: scope });
+        const objects = reply?.type === "hubStatus" ? new Map([["status", reply.data]]) : undefined;
+        return { snapshot: () => objects, subscribe: () => () => {} };
+      }
+      return { subscribe: (listener: (rows: ScopeObjects) => void) =>
         observe(scopeRequest(scope, options.query), reply => { if (reply) listener(scopeRows(reply)); }),
-    }),
+      };
+    },
     observeView: () => () => {},
     observeObject: (scope: string, listener: (data: unknown) => void) => {
       if (scope === "settings") {

@@ -13,6 +13,7 @@ import { CHANNEL, type BuildIdentity } from "../channel";
 import type { Endpoint, Host } from "../host";
 import { Pairing } from "../hub/Pairing";
 import type { RtcFailure, RtcState } from "../protocol/client";
+import { useAction, useScope } from "../protocol/scopes";
 import { useWorkbench } from "../session/store";
 import { UI_SCALE_OPTIONS, useUiScale } from "../theme/scale";
 import { THEME_OPTIONS, useTheme } from "../theme/store";
@@ -33,15 +34,15 @@ export function SettingsPanel({ host, endpoint }: { host: Host; endpoint?: Endpo
     settings,
     setSpeechQwen3,
     probeSpeechRuntime,
-    hub,
     claim,
-    pair,
-    trial,
     claimLink,
-    unpair,
     client,
     activeWorkspaceId,
   } = useWorkbench();
+  const hub = useScope(client, "hub-status") ?? null;
+  const pair = useAction(client, "hub.pair");
+  const trial = useAction(client, "hub.trial");
+  const unpair = useAction(client, "hub.unpair");
 
   return (
     <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 overflow-y-auto p-4">
@@ -80,10 +81,13 @@ export function SettingsPanel({ host, endpoint }: { host: Host; endpoint?: Endpo
           // suggest. A deployment that runs one bakes it in, and then "先体验"
           // is a single click instead of an address to look up.
           defaultHubUrl={import.meta.env.VITE_GENEHUB_HUB_URL ?? ""}
-          onPair={(hubUrl) => pair(hubUrl)}
-          onTrial={(hubUrl) => trial(hubUrl)}
-          onClaimLink={() => claimLink()}
-          onUnpair={() => unpair()}
+          onPair={async hubUrl => { await pair({ hubUrl, displayName: null }); }}
+          onTrial={async hubUrl => {
+            const { claim } = await trial({ hubUrl, displayName: null });
+            if (useWorkbench.getState().client === client) useWorkbench.setState({ claim });
+          }}
+          onClaimLink={claimLink}
+          onUnpair={async () => { await unpair(null); }}
         />
       </section>
 

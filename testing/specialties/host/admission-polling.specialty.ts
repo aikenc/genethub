@@ -1,7 +1,7 @@
 import { request as forward, createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { allocatePort, connectProductClient, defineSpecialty, startHub, startRelay } from "../../framework/public.ts";
+import { act, allocatePort, connectProductClient, defineSpecialty, startHub, startRelay } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.host.hosted-admission-polling",
@@ -35,9 +35,9 @@ defineSpecialty({
     const address = observer.address(); if (!address || typeof address === "string") throw new Error("observer has no port");
     relay = await startRelay({ openRoot: t.openRoot, port, control: { origin: hub.origin, token } });
     const owner = hub.browser(); await hub.signInOwner(owner);
-    const paired = await opened.client.call({ type: "hub.pair", payload: { hubUrl: `http://127.0.0.1:${address.port}`, displayName: "polling fixture" } });
-    if (paired?.type !== "hubStatus" || paired.data.state !== "pairing") throw new Error("pairing did not start");
-    await hub.approvePairing(owner, paired.data.userCode);
+    const paired = await act(opened.client, "hub.pair", { hubUrl: `http://127.0.0.1:${address.port}`, displayName: "polling fixture" });
+    if (paired.state !== "pairing") throw new Error("pairing did not start");
+    await hub.approvePairing(owner, paired.userCode);
     let machineId = "";
     await t.tools.waitUntil(async () => {
       const me = await owner.json<{ machines: Array<{ id: string; online: boolean }> }>("/app/me");

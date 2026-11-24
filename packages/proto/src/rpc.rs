@@ -304,41 +304,6 @@ pub enum Request {
         score_kind: SpeechScoreKind,
     },
 
-    // -- hub ---------------------------------------------------------------
-    /// Begins the device code flow. Returns as soon as there is a code to show;
-    /// approval happens in a browser and completes in the background.
-    #[serde(rename = "hub.pair", rename_all = "camelCase")]
-    HubPair {
-        hub_url: String,
-        display_name: Option<String>,
-    },
-    /// Pairs with a temporary identity the Hub creates on the spot, so trying
-    /// the product does not start with a sign-up form.
-    #[serde(rename = "hub.trial", rename_all = "camelCase")]
-    HubTrial {
-        hub_url: String,
-        display_name: Option<String>,
-    },
-    /// A fresh one-time link into this machine's identity, to open elsewhere.
-    #[serde(rename = "hub.claimLink")]
-    HubClaimLink,
-    /// Every machine belonging to this machine's owner, as the Hub sees them.
-    ///
-    /// Asked of the daemon rather than of the Hub, because the client is one
-    /// program that talks to one daemon and holds no account credential of its
-    /// own. The daemon already has the strongest proof of ownership there is
-    /// without a browser — its uplink credential — and already may exchange it
-    /// for one of the owner's device sessions (`hub.claimLink`). Reading the
-    /// A one-time address for reaching one of them through the forwarding
-    /// layer. Called again on every reconnect, because a ticket is spent by
-    /// the connection that used it.
-    #[serde(rename = "hub.connect", rename_all = "camelCase")]
-    HubConnect { machine_id: String },
-    /// Drops the enrollment and the uplink with it. The machine keeps working
-    /// locally; it just stops being reachable from outside.
-    #[serde(rename = "hub.unpair")]
-    HubUnpair,
-
     // -- workspaces --------------------------------------------------------
     #[serde(rename = "workspace.open", rename_all = "camelCase")]
     WorkspaceOpen { root: String },
@@ -403,6 +368,30 @@ pub enum Request {
 #[ts(export, export_to = "index.ts")]
 pub struct WorkspaceQuery {
     pub workspace_id: String,
+}
+
+/// Begin browser approval or enroll a new trial account.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "index.ts")]
+pub struct HubEnrollment {
+    pub hub_url: String,
+    pub display_name: Option<String>,
+}
+
+/// The account recovery information is delivered once to the caller.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "index.ts")]
+pub struct HubClaimResult {
+    pub status: HubStatus,
+    pub claim: HubClaim,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "index.ts")]
+pub struct HubConnectionTarget {
+    pub machine_id: String,
 }
 
 /// Authenticated application shutdown. Its registered identity selects the run.
@@ -494,13 +483,6 @@ pub enum Reply {
         passed: bool,
         output: String,
     },
-    HubStatus(HubStatus),
-    #[serde(rename_all = "camelCase")]
-    HubClaim {
-        status: HubStatus,
-        claim: HubClaim,
-    },
-    HubTicket(HubTicket),
     SpeechCapabilities(SpeechCapabilities),
     SpeechFeedbackReceipt(SpeechFeedbackReceipt),
     Session(Box<SessionSummary>),

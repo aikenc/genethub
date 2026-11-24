@@ -45,9 +45,9 @@ for (const hosted of [false, true]) defineSpecialty({
     let revoke: () => Promise<void>;
     if (hosted) {
       const owner = hub.browser(); await hub.signInOwner(owner);
-      const pair = await o.client.call({ type: "hub.pair", payload: { hubUrl: hub.origin, displayName: "automatic" } });
-      if (pair?.type !== "hubStatus" || pair.data.state !== "pairing") throw new Error("Hosted pairing did not start");
-      const userCode = pair.data.userCode;
+      const pair = await act(o.client, "hub.pair", { hubUrl: hub.origin, displayName: "automatic" });
+      if (pair.state !== "pairing") throw new Error("Hosted pairing did not start");
+      const userCode = pair.userCode;
       await t.tools.waitUntil(() => hubStatus?.state === "pairing" && hubStatus.userCode === userCode, 10000);
       await hub.approvePairing(owner, userCode);
       await t.tools.waitUntil(() => hubStatus?.state === "paired" && hubStatus.online, 30000);
@@ -107,7 +107,7 @@ for (const hosted of [false, true]) defineSpecialty({
       await t.tools.waitUntil(()=>client!.connectionState!=="ready" && body.connectionState!=="ready",8000);
       t.assertions.assert(Array.isArray((await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),"revoking remote owners affected local authority");
       if (hosted) {
-        await o.client.call({ type: "hub.unpair" });
+        await act(o.client, "hub.unpair", null);
         await t.tools.waitUntil(() => hubStatus?.state === "unpaired", 10000);
       } else {
         await configureRelay(o.client, null);

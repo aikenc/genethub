@@ -60,8 +60,8 @@ defineSpecialty({
   let directory:MachineSummaryDirectory|undefined;
   try{
     const owner=hub.browser();await hub.signInOwner(owner);
-    const pair=await o.client.call({type:"hub.pair",payload:{hubUrl:hub.origin,displayName:"Summary authority"}});
-    if(pair?.type!=="hubStatus"||pair.data.state!=="pairing")throw new Error("pairing failed");await hub.approvePairing(owner,pair.data.userCode);
+    const pair = await act(o.client, "hub.pair", {hubUrl:hub.origin,displayName:"Summary authority"});
+    if(pair.state!=="pairing")throw new Error("pairing failed");await hub.approvePairing(owner,pair.userCode);
     const json=async<T,>(path:string,method="GET"):Promise<T>=>{const r=await owner.fetch(path,{method});if(!r.ok){await r.body?.cancel();throw Object.assign(new Error("Hub request refused"),{status:r.status});}return await r.json() as T;};
     type Me={session:{id:string};machines:Array<{id:string;name:string;online:boolean}>};let machineId="";
     await t.tools.waitUntil(async()=>{const me=await json<Me>("/app/me");machineId=me.machines.find(m=>m.online)?.id??"";return !!machineId;},30000);

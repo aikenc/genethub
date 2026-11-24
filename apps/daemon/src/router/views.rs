@@ -2,7 +2,7 @@ use std::path::Path;
 
 use genehub_proto::{
     AccessReport, AgentSpaceChangePlan, AgentSpacePlanQuery, BackgroundProcess, CallerAuthority, DeviceInventory,
-    DirectoryListing, ErrorCode, FileAccessInfo, HubMachine, LogEntry, LogTail, ProtocolError,
+    DirectoryListing, ErrorCode, FileAccessInfo, HubMachine, HubStatus, LogEntry, LogTail, ProtocolError,
     SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery,
     SpeechContextPack, SupportDiagnostics, WorkspaceInfo, WorkspaceQuery,
 };
@@ -103,7 +103,7 @@ macro_rules! action_response {
     ($result:expr, $output:ty) => { $result.and_then(|value: $output| action_body(value)) };
 }
 
-use genehub_proto::{DeviceCredential, DeviceInvite, ProviderOperationReceipt, UpdateDownload, UpdateStatus};
+use genehub_proto::{DeviceCredential, DeviceInvite, HubClaimResult, HubTicket, ProviderOperationReceipt, UpdateDownload, UpdateStatus};
 
 macro_rules! action_handlers {
     ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(=> $output:ty)?);)+) => {
@@ -147,7 +147,7 @@ async fn hub_status_view(
     state: &Shared,
     _: &Principal,
     (): (),
-) -> Result<genehub_proto::HubStatus, ProtocolError> {
+) -> Result<HubStatus, ProtocolError> {
     Ok(hub_status(state).await)
 }
 

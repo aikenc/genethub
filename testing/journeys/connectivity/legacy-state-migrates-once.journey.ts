@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import {
+  act,
   configureRelay,
   defineJourney,
   genetEnv,
@@ -121,9 +122,9 @@ defineJourney(
         (forgotten.data as { forgotten?: boolean } | undefined)?.forgotten === true,
         "legacy peer was not forgotten",
       );
-      const unpaired = await first.client.call({ type: "hub.unpair" });
+      const unpaired = await act(first.client, "hub.unpair", null);
       t.assertions.assert(
-        unpaired?.type === "hubStatus" && unpaired.data.state === "unpaired",
+        unpaired.state === "unpaired",
         "Hub did not unpair",
       );
       const detached = await configureRelay(first.client, null);

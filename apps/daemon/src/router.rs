@@ -1193,84 +1193,6 @@ async fn dispatch(
             }
         }).await,
 
-        Request::HubPair {
-            hub_url,
-            display_name,
-        } => Box::pin(async move {
-            let Some(link) = state.link.get() else {
-                return rejected(ErrorCode::Internal, "the daemon is still starting up");
-            };
-            match link.pair(&hub_url, display_name).await {
-                Ok(status) => Ok(Reply::HubStatus(status)),
-                Err(error) => {
-                    // Being already paired is the user's situation to fix, not
-                    // a fault, so it comes back as a conflict rather than a 500.
-                    let message = format!("{error:#}");
-                    let code = if message.contains("already paired") {
-                        ErrorCode::Conflict
-                    } else {
-                        ErrorCode::Internal
-                    };
-                    rejected(code, message)
-                }
-            }
-        }).await,
-
-        Request::HubTrial {
-            hub_url,
-            display_name,
-        } => Box::pin(async move {
-            let Some(link) = state.link.get() else {
-                return rejected(ErrorCode::Internal, "the daemon is still starting up");
-            };
-            match link.trial(&hub_url, display_name).await {
-                Ok((status, trial)) => Ok(Reply::HubClaim {
-                    status,
-                    claim: trial,
-                }),
-                Err(error) => {
-                    let message = format!("{error:#}");
-                    let code = if message.contains("already paired") {
-                        ErrorCode::Conflict
-                    } else {
-                        ErrorCode::Internal
-                    };
-                    rejected(code, message)
-                }
-            }
-        }).await,
-
-        Request::HubClaimLink => Box::pin(async move {
-            let Some(link) = state.link.get() else {
-                return rejected(ErrorCode::Internal, "the daemon is still starting up");
-            };
-            match link.claim_link().await {
-                Ok(trial) => Ok(Reply::HubClaim {
-                    status: link.status().await,
-                    claim: trial,
-                }),
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::HubConnect { machine_id } => Box::pin(async move {
-            let Some(link) = state.link.get() else {
-                return rejected(ErrorCode::Internal, "the daemon is still starting up");
-            };
-            link.connect(&machine_id).await
-                .map(Reply::HubTicket).map_err(protocol_failure)
-        }).await,
-
-        Request::HubUnpair => Box::pin(async move {
-            match state.link.get() {
-                Some(link) => match link.unpair().await {
-                    Ok(()) => Ok(Reply::HubStatus(genehub_proto::HubStatus::Unpaired)),
-                    Err(error) => failed(error),
-                },
-                None => Ok(Reply::HubStatus(genehub_proto::HubStatus::Unpaired)),
-            }
-        }).await,
-
         Request::AccessRequest { ids } => Box::pin(async move {
             Ok(Reply::AccessSetup(crate::access::request(state, ids).await))
         }).await,
@@ -1404,6 +1326,55 @@ async fn dispatch(
     }
 }
 
+fn ready_hub(state: &Shared) -> Result<&crate::link::SharedLink, ProtocolError> {
+    state.link.get().ok_or_else(|| ProtocolError {
+        code: ErrorCode::Internal,
+        message: "the daemon is still starting up".into(),
+    })
+}
+
+fn enrollment_error(error: anyhow::Error) -> ProtocolError {
+    let message = format!("{error:#}");
+    let code = if message.contains("already paired") { ErrorCode::Conflict } else { ErrorCode::Internal };
+    ProtocolError { code, message }
+}
+
+async fn pair_hub(
+    state: &Shared, _: &crate::authz::Principal, args: genehub_proto::HubEnrollment,
+) -> Result<genehub_proto::HubStatus, ProtocolError> {
+    ready_hub(state)?.pair(&args.hub_url, args.display_name).await.map_err(enrollment_error)
+}
+
+async fn trial_hub(
+    state: &Shared, _: &crate::authz::Principal, args: genehub_proto::HubEnrollment,
+) -> Result<genehub_proto::HubClaimResult, ProtocolError> {
+    let (status, claim) = ready_hub(state)?.trial(&args.hub_url, args.display_name).await.map_err(enrollment_error)?;
+    Ok(genehub_proto::HubClaimResult { status, claim })
+}
+
+async fn hub_claim_link(
+    state: &Shared, _: &crate::authz::Principal, (): (),
+) -> Result<genehub_proto::HubClaimResult, ProtocolError> {
+    let link = ready_hub(state)?;
+    let claim = link.claim_link().await.map_err(protocol_failure)?;
+    Ok(genehub_proto::HubClaimResult { status: link.status().await, claim })
+}
+
+async fn connect_hub(
+    state: &Shared, _: &crate::authz::Principal, target: genehub_proto::HubConnectionTarget,
+) -> Result<genehub_proto::HubTicket, ProtocolError> {
+    ready_hub(state)?.connect(&target.machine_id).await.map_err(protocol_failure)
+}
+
+async fn unpair_hub(
+    state: &Shared, _: &crate::authz::Principal, (): (),
+) -> Result<genehub_proto::HubStatus, ProtocolError> {
+    if let Some(link) = state.link.get() {
+        link.unpair().await.map_err(protocol_failure)?;
+    }
+    Ok(genehub_proto::HubStatus::Unpaired)
+}
+
 async fn stop_service(
     state: &Shared,
     _: &crate::authz::Principal,
@@ -1465,11 +1436,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::SessionRoute { .. } => Some("session.route"),
         Request::SessionRespondPermission { .. } => Some("session.respondPermission"),
         Request::SessionAsk { .. } => Some("session.ask"),
-        Request::HubPair { .. } => Some("hub.pair"),
-        Request::HubTrial { .. } => Some("hub.trial"),
-        Request::HubClaimLink => Some("hub.claimLink"),
-        Request::HubConnect { .. } => Some("hub.connect"),
-        Request::HubUnpair => Some("hub.unpair"),
         Request::WorkspaceOpen { .. } => Some("workspace.open"),
         Request::WorkspaceAddRoot { .. } => Some("workspace.addRoot"),
         Request::WorkspaceCreate { .. } => Some("workspace.create"),

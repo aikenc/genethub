@@ -6,7 +6,7 @@ import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { WebSocket } from "ws";
 import { Client, type WebSocketLike } from "@genehub/workbench/client";
-import { allocatePort, daemonEndpoint, defineSpecialty, openBrowser, openPreviewBrowser, openWorkbenchPage, startHub, startRelay } from "../../framework/public.ts";
+import { act, allocatePort, daemonEndpoint, defineSpecialty, openBrowser, openPreviewBrowser, openWorkbenchPage, startHub, startRelay } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.page-experience.preview-sharing",
@@ -42,10 +42,10 @@ defineSpecialty({
     await writeFile(path.join(t.env.workspace, "private.txt"), "outside share scope");
     await writeFile(path.join(t.env.workspace, "review.html"), '<!doctype html><html><head><title>Share review</title></head><body><p id="target">Review target</p><p id="data">Loading</p><p id="store"></p><button id="save" onclick="localStorage.setItem(&quot;share-value&quot;,&quot;visitor saved&quot;);this.textContent=&quot;State saved&quot;">Save state</button><script>document.getElementById("store").textContent=localStorage.getItem("share-value")||"empty";fetch("页面.json").then(r=>r.json()).then(x=>document.getElementById("data").textContent=x.message);console.error("Captured visitor log");</script></body></html>');
     opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
-    const pair = await opened.client.call({ type: "hub.pair", payload: { hubUrl: hub.origin, displayName: "Share test machine" } });
-    if (pair?.type !== "hubStatus" || pair.data.state !== "pairing") throw new Error("daemon did not begin pairing");
+    const pair = await act(opened.client, "hub.pair", { hubUrl: hub.origin, displayName: "Share test machine" });
+    if (pair.state !== "pairing") throw new Error("daemon did not begin pairing");
     const account = hub.browser();
-    await hub.signInOwner(account); await hub.approvePairing(account, pair.data.userCode);
+    await hub.signInOwner(account); await hub.approvePairing(account, pair.userCode);
     await t.tools.waitUntil(async () => {
       const status = await opened!.client.readObject<HubStatus>("hub-status");
       return status.state === "paired" && status.online;

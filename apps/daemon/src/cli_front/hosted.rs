@@ -290,7 +290,7 @@ fn refused_route(error: &ConnectError) -> Option<String> {
 async fn ticket(machine_id: &str) -> Result<HubTicket, CliFailure> {
     let local = Rpc::connect().await.map_err(connect_error)?;
     local
-        .action("hub.connect", json!({"machineId": machine_id}), "hubTicket")
+        .action("hub.connect", json!({"machineId": machine_id}), "action")
         .await
         .map_err(|error| {
             let mut failure = rpc_error(error);

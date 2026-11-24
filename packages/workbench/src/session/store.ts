@@ -10,7 +10,6 @@ import type {
   Attachment,
   ForkTarget,
   HubClaim,
-  HubStatus,
   LogTail,
   ModelCapabilities,
   Request,
@@ -324,7 +323,6 @@ interface WorkbenchState {
   previewReview: PreviewReviewDraft | null;
   /** A completed cross-machine outcome offering a follow-up action. */
   completionNotice: CompletionNotice | null;
-  hub: HubStatus | null;
   /**
    * The last way into this machine's identity the Hub handed out.
    *
@@ -554,12 +552,9 @@ interface WorkbenchState {
   /** Opens a built-in Agent session whose first message carries `agentId`'s
    * logs and directory and asks it to repair the Agent under `user/`. */
   repairAgent(agentId: string): Promise<boolean>;
-  pair(hubUrl: string): Promise<void>;
   /** Pairs with an identity the Hub makes up on the spot, nobody to approve it. */
-  trial(hubUrl: string): Promise<HubClaim | null>;
   /** A fresh link into this machine's identity, to open on another device. */
   claimLink(): Promise<HubClaim | null>;
-  unpair(): Promise<void>;
 }
 
 /**
@@ -740,7 +735,6 @@ return create<WorkbenchState>((set, get) => ({
   sessionDrafts: [],
   previewReview: null,
   completionNotice: null,
-  hub: null,
   claim: null,
   settings: null,
   log: null,
@@ -768,7 +762,7 @@ return create<WorkbenchState>((set, get) => ({
       agents: [], workspaces: [], activeWorkspaceId: null, activeSessionId: null, draft: null,
       tabs: [], activeTabId: null, timeline: emptyTimeline(), sessionTimelines: {},
       rightPanel: null, previewFloat: null, forwardDraft: null,
-      settings: null, hub: null,
+      settings: null, claim: null,
       update: null, appUpdate: null, updating: false, appUpdating: false,
       sessionDrafts: [], previewReview: null, completionNotice: null, subscribedSessionIds: [], subscriptionOwner: null,
       sessions: [], sessionsLoaded: false, sessionsError: false,
@@ -820,9 +814,6 @@ return create<WorkbenchState>((set, get) => ({
           set((state) => (state.notice === stale ? { notice: null } : {}));
         }
       }
-    }));
-    attachedListeners.push(client.observeObject<HubStatus>("hub-status", hub => {
-      if (get().client === client) set({ hub });
     }));
     attachedListeners.push(client.observeObject<Settings>("settings", settings => {
       if (get().client === client) set({ settings });
@@ -2325,32 +2316,12 @@ return create<WorkbenchState>((set, get) => ({
     return sent;
   },
 
-  async pair(hubUrl) {
-    await require_(get().client).call({
-      type: "hub.pair",
-      payload: { hubUrl, displayName: null },
-    });
-  },
-
-  async trial(hubUrl) {
-    const reply = await require_(get().client).call({
-      type: "hub.trial",
-      payload: { hubUrl, displayName: null },
-    });
-    if (reply?.type !== "hubClaim") return null;
-    set({ claim: reply.data.claim });
-    return reply.data.claim;
-  },
-
   async claimLink() {
-    const reply = await require_(get().client).call({ type: "hub.claimLink" });
-    if (reply?.type !== "hubClaim") return null;
-    set({ claim: reply.data.claim });
-    return reply.data.claim;
-  },
-
-  async unpair() {
-    await require_(get().client).call({ type: "hub.unpair" });
+    const client = require_(get().client);
+    const { claim } = await client.act("hub.claimLink", null);
+    if (get().client !== client) return null;
+    set({ claim });
+    return claim;
   },
 
   async answerPermission(outcome) {

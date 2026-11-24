@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { allocatePort, createLease, releaseLease, defineSpecialty, openBrowser, startHub, startRelay } from "../../framework/public.ts";
+import { act, allocatePort, createLease, releaseLease, defineSpecialty, openBrowser, startHub, startRelay } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.page-experience.hosted-machine-connections",
@@ -34,9 +34,9 @@ defineSpecialty({
     b = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: other });
     const account = hub.browser(); await hub.signInOwner(account);
     for (const [opened, title] of [[a,"Hosted A"],[b,"Hosted B"]] as const) {
-      const pairing = await opened.client.call({ type: "hub.pair", payload: { hubUrl: hub.origin, displayName: title } });
-      if (pairing?.type !== "hubStatus" || pairing.data.state !== "pairing") throw new Error("pairing did not start");
-      await hub.approvePairing(account, pairing.data.userCode);
+      const pairing = await act(opened.client, "hub.pair", { hubUrl: hub.origin, displayName: title });
+      if (pairing.state !== "pairing") throw new Error("pairing did not start");
+      await hub.approvePairing(account, pairing.userCode);
     }
     await t.tools.waitUntil(async () => {
       const me = await account.json<{ machines: { online: boolean }[] }>("/app/me");

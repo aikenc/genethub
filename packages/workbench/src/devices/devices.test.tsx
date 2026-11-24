@@ -1,3 +1,4 @@
+import type { HubStatus } from "@genehub/proto";
 import { render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -63,14 +64,15 @@ async function sent(socket: FakeSocket, type: string) {
  * which surfaces as an unhandled rejection and a test that passes for the wrong
  * reason.
  */
-function stubClient() {
+function stubClient(hub?: HubStatus) {
+  const status = hub && new Map([["status", hub]]);
   return {
     connect() {},
     close() {},
     onStateChange: () => () => {},
     onNotice: () => () => {},
     observeObject: () => () => {},
-    watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
+    watchScope: (scope: string) => ({ snapshot: () => scope === "hub-status" ? status : undefined, subscribe: () => () => {} }),
     readObject: async () => [],
     onEvent: () => () => {},
     onPty: () => () => {},
@@ -322,8 +324,7 @@ describe("opening this machine on a phone", () => {
   it("hands over a link and a code from the devices page", async () => {
     let minted = 0;
     useWorkbench.setState({
-      client: stubClient(),
-      hub: { state: "paired", hubUrl: "https://hub.example.com", machineId: "m_1", online: true },
+      client: stubClient({ state: "paired", hubUrl: "https://hub.example.com", machineId: "m_1", online: true }),
       claimLink: async () => {
         minted += 1;
         useWorkbench.setState({
@@ -352,8 +353,7 @@ describe("opening this machine on a phone", () => {
 
   it("points at the one missing step instead of a dead button", async () => {
     useWorkbench.setState({
-      client: stubClient(),
-      hub: { state: "unpaired" },
+      client: stubClient({ state: "unpaired" }),
       claim: null,
     } as never);
 

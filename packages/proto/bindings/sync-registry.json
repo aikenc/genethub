@@ -33,6 +33,11 @@
       "update.check",
       "update.download",
       "update.dismiss",
+      "hub.pair",
+      "hub.trial",
+      "hub.claimLink",
+      "hub.connect",
+      "hub.unpair",
       "process.serviceStop",
       "process.stop"
     ],
@@ -53,6 +58,11 @@
       "update.check",
       "update.download",
       "update.dismiss",
+      "hub.pair",
+      "hub.trial",
+      "hub.claimLink",
+      "hub.connect",
+      "hub.unpair",
       "process.serviceStop",
       "process.stop"
     ],
@@ -166,5 +176,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 40
+  "webProtocol": 41
 }
