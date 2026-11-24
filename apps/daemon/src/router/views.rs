@@ -327,6 +327,18 @@ async fn session_drafts(
         .map_err(protocol_failure)
 }
 
+async fn preview_annotations(
+    state: &Shared,
+    _: &Principal,
+    query: SessionQuery,
+) -> Result<genehub_proto::PreviewReviewDraft, ProtocolError> {
+    state
+        .sessions
+        .preview_annotations(&query.session_id)
+        .await
+        .map_err(protocol_failure)
+}
+
 async fn session_pages(
     state: &Shared,
     _: &Principal,

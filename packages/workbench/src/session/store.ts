@@ -1210,15 +1210,20 @@ return create<WorkbenchState>((set, get) => ({
     const loaded = await client.subscribe(
       sessionId,
       {
-        observeViews: source => source.observeObject<SessionDraft[]>("session.drafts", drafts => {
-          if (ownsSelection()) set(state => draftState(state, sessionId, drafts));
-        }, { query: { sessionId }, onError: problem => { if (ownsSelection()) reportError(set, problem); } }),
+        observeViews: source => {
+          const options = { query: { sessionId }, onError: (problem: string) => {
+            if (ownsSelection()) reportError(set, problem);
+          } };
+          const stopDrafts = source.observeObject<SessionDraft[]>("session.drafts", drafts => {
+            if (ownsSelection()) set(state => draftState(state, sessionId, drafts));
+          }, options);
+          const stopReview = source.observeObject<PreviewReviewDraft>("session.previewAnnotations.get", review => {
+            if (ownsSelection()) set({ previewReview: review });
+          }, options);
+          return () => { stopDrafts(); stopReview(); };
+        },
         onView: reply => {
-          if (!ownsSelection()) return;
-          switch (reply.type) {
-            case "previewAnnotations": set({ previewReview: reply.data }); break;
-            case "roundLayer": applyRoundLayer(sessionId, set, reply.data); break;
-          }
+          if (ownsSelection() && reply.type === "roundLayer") applyRoundLayer(sessionId, set, reply.data);
         },
         onViewError: problem => { if (ownsSelection()) reportError(set, problem); },
         onEvent: (event) => {
@@ -1864,11 +1869,10 @@ return create<WorkbenchState>((set, get) => ({
     if (!sessionId || ids.length === 0) return false;
     try {
       const reply = await require_(get().client).call({
-        type: "session.previewAnnotations.remove",
-        payload: { sessionId, ids },
+        type: "session.previewAnnotations.edit",
+        payload: { sessionId, operation: "remove", ids },
       });
-      if (reply?.type !== "previewAnnotations") throw new Error("移除已发送的预览批注失败");
-      if (get().activeSessionId === sessionId) set({ previewReview: reply.data });
+      if (reply?.type !== "ack") throw new Error("移除已发送的预览批注失败");
       return true;
     } catch (error) {
       reportError(set, error);

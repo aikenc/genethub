@@ -40,7 +40,6 @@ const VIEWS: &[ViewRegistration] = &[
     view!("file-tree", FileTree),
     view!("git-status", Git),
     view!("session.get", History),
-    view!("session.previewAnnotations.get", History),
     view!("round.trunk.list", History),
     view!("directory", Directory),
 ];
@@ -71,6 +70,7 @@ macro_rules! native_sync_views {
             "session.importList" => (ImportQuery, session_import_candidates, "listing", true; &[("sources", &["/agentId"])]);
             "workspace.sessionCounts" => (WorkspaceQuery, session_counts, "counts", false);
             "session.drafts" => (SessionQuery, session_drafts, "drafts", true, SessionWatch: Drafts; &[("", &["/id"])]);
+            "session.previewAnnotations.get" => (SessionQuery, preview_annotations, "review", true, SessionWatch: Annotations; &[("annotations", &["/id"])]);
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);
@@ -182,11 +182,8 @@ pub(crate) const CALL_SUBJECTS: &[(&str, &str)] = &[
     ("deviceId", "device"),
     ("ptyId", "pty"),
 ];
-pub(crate) const CALL_GUARDS: &[&str] = &[
-    "fileAccess.configure",
-    "session.previewAnnotations.upsert",
-    "session.previewAnnotations.remove",
-];
+pub(crate) const CALL_GUARDS: &[&str] =
+    &["fileAccess.configure", "session.previewAnnotations.edit"];
 pub(crate) const CALL_RECEIPTS: &[(&str, &str)] = &[("session.send", "messageId")];
 
 #[cfg(test)]

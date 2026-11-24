@@ -1,17 +1,18 @@
+import type { PreviewAnnotation, PreviewReviewDraft } from "@genehub/proto";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
-import { defineSpecialty, daemonEndpoint, openWorkbenchPage } from "../../framework/public.ts";
+import { act, defineSpecialty, daemonEndpoint, openWorkbenchPage } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.page-experience.preview-annotation",
   title: "File Preview shares one toolbar and keeps native scrolling after HTML annotation selection",
-  oracle: "Real session file links open MD/HTML; toolbar buttons align without overlap at 320/430px, menu actions remain available, real wheel/touch scroll moves the selected element and notes save through the daemon",
+  oracle: "Real session file links open MD/HTML; toolbar buttons align without overlap at 320/430px, menu actions remain available, real wheel/touch scroll moves the selected element and notes save through the daemon. The session review view also publishes edits and deletion, and a stale writer cannot replace a committed note",
   catches: ["annotation controls cover document", "multiple toolbar rows", "transparent layer cancels native pan", "selection stays fixed while document scrolls", "offscreen note pins to top", "annotation tap activates HTML button"],
   tags: ["page-experience", "preview-annotation"], runner: "playwright", llm: { default: "mock" },
   expectedDurationMs: 30_000, timeoutMs: 120_000, retention: true,
   resources: { environments: 1, cpu: 2, memoryMb: 1536, io: 1, browser: 1, pool: "browser" },
   surfaces: ["workbench-ui", "daemon", "asset-preview"],
-  productInterfaces: ["@genehub/workbench", "preview.feedback"],
+  productInterfaces: ["@genehub/workbench", "preview.feedback", "session.previewAnnotations.edit"],
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
 }, async t => {
   const paragraphs = Array.from({ length: 20 }, (_, n) => `<p id="paragraph-${n}" style="margin:24px 0;min-height:100px">Section ${n}: content for scrolling and annotation.</p>`).join("");
@@ -23,6 +24,36 @@ defineSpecialty({
     await t.flows.main.configureMockProvider(opened.client, opened.mock);
     await opened.client.call({ type: "workspace.rename", payload: { workspaceId: opened.workspaceId, name: "Preview regression" } });
     const session = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
+    const relativePath = `${opened.rootHandle}/review.md`;
+    const asset = await opened.client.preview(opened.workspaceId, relativePath);
+    const annotation: PreviewAnnotation = {
+      id: "session-review-fixture",
+      source: { root: { kind: "primary" }, relativePath, contentVersion: asset.metadata.version },
+      target: { kind: "markdownLines", startLine: 1, endLine: 1, excerpt: "Review notes" },
+      comment: "Remember this heading",
+      createdAtMs: Date.now(),
+    };
+    let review: PreviewReviewDraft | undefined;
+    const stop = opened.client.observeObject<PreviewReviewDraft>("session.previewAnnotations.get", value => {
+      review = value;
+    }, { query: { sessionId: session } });
+    try {
+      await t.tools.waitUntil(() => review?.revision === 0, 10_000);
+      const write = await act(opened.client, "session.previewAnnotations.edit", {
+        operation: "upsert", sessionId: session, annotation, expectedRevision: 0,
+      });
+      t.assertions.assert(write?.type === "ack", "the session note was not committed");
+      await t.tools.waitUntil(() => review?.revision === 1 && review.annotations[0]?.id === annotation.id, 10_000);
+      await t.assertions.expectProtocolCode(() => act(opened.client, "session.previewAnnotations.edit", {
+        operation: "upsert", sessionId: session, annotation: { ...annotation, comment: "Stale edit" }, expectedRevision: 0,
+      }), "conflict");
+      await act(opened.client, "session.previewAnnotations.edit", {
+        operation: "remove", sessionId: session, ids: [annotation.id],
+      });
+      await t.tools.waitUntil(() => review?.revision === 2 && review.annotations.length === 0, 10_000);
+    } finally {
+      stop();
+    }
     opened.mock.script({ text: "[review.md](review.md?chat=yes#review-notes) · [review.html](review.html)" });
     await t.flows.main.sendPrompt(opened.client, session, "Show the two review files.");
     browser = await openWorkbenchPage(t.openRoot, () => daemonEndpoint(opened.daemon), opened.workspaceId, session, { viewport: { width: 430, height: 775 }, hasTouch: true, isMobile: true }, { trace: false });

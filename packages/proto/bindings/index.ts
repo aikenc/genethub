@@ -1130,6 +1130,12 @@ markerNo?: number,
 evidencePath?: string, comment: string, createdAtMs: number, };
 
 /**
+ * Edits the session's notes at a known revision. A confirmed send can remove
+ * the exact sent IDs without requiring that unrelated notes stay unchanged.
+ */
+export type PreviewAnnotationEdit = { "operation": "upsert", annotation: PreviewAnnotation, expectedRevision: number, } | { "operation": "remove", ids: Array<string>, expectedRevision?: number, };
+
+/**
  * Workspace root a preview annotation is anchored to.
  *
  * The first landing only accepts `primary`. Other roots stay in the schema so
@@ -1327,18 +1333,13 @@ export type RemoteAccessChannel = { id: number, url: string, online: boolean, };
 /**
  * Successful payloads, one per request that returns something.
  */
-export type Reply = { "type": "previewFeedback", "data": PreviewFeedbackResponse } | { "type": "client.debug", "data": ClientDebugResponse } | { "type": "hello", "data": HelloResult } | { "type": "agentTestResult", "data": { passed: boolean, output: string, } } | { "type": "hubStatus", "data": HubStatus } | { "type": "hubClaim", "data": { status: HubStatus, claim: HubClaim, } } | { "type": "hubTicket", "data": HubTicket } | { "type": "invite", "data": DeviceInvite } | { "type": "claimed", "data": DeviceCredential } | { "type": "providerOperation", "data": ProviderOperationReceipt } | { "type": "speechCapabilities", "data": SpeechCapabilities } | { "type": "speechFeedbackReceipt", "data": SpeechFeedbackReceipt } | { "type": "update", "data": UpdateStatus } | { "type": "session", "data": SessionSummary } | { "type": "forkTransfer", "data": ForkTransfer } | { "type": "previewAnnotations", "data": PreviewReviewDraft } | { "type": "snapshot", "data": SessionSnapshot } | { "type": "roundLayer", "data": RoundLayer } | { "type": "blobs", "data": Array<BlobPayload> } | { "type": "sessionArtifactUpload", "data": SessionArtifactUpload } | { "type": "sessionArtifact", "data": SessionArtifactBundle } | { "type": "workspace", "data": WorkspaceInfo } | { "type": "workspaces", "data": Array<WorkspaceInfo> } | { "type": "directory", "data": DirectoryListing } | { "type": "fileAccess", "data": FileAccessInfo } | { "type": "accessSetup", "data": AccessSetupResult } | { "type": "gitDiff", "data": { diff: string, } } | { "type": "gitCommit", "data": { commit: string, } } | { "type": "ack" };
+export type Reply = { "type": "previewFeedback", "data": PreviewFeedbackResponse } | { "type": "client.debug", "data": ClientDebugResponse } | { "type": "hello", "data": HelloResult } | { "type": "agentTestResult", "data": { passed: boolean, output: string, } } | { "type": "hubStatus", "data": HubStatus } | { "type": "hubClaim", "data": { status: HubStatus, claim: HubClaim, } } | { "type": "hubTicket", "data": HubTicket } | { "type": "invite", "data": DeviceInvite } | { "type": "claimed", "data": DeviceCredential } | { "type": "providerOperation", "data": ProviderOperationReceipt } | { "type": "speechCapabilities", "data": SpeechCapabilities } | { "type": "speechFeedbackReceipt", "data": SpeechFeedbackReceipt } | { "type": "update", "data": UpdateStatus } | { "type": "session", "data": SessionSummary } | { "type": "forkTransfer", "data": ForkTransfer } | { "type": "snapshot", "data": SessionSnapshot } | { "type": "roundLayer", "data": RoundLayer } | { "type": "blobs", "data": Array<BlobPayload> } | { "type": "sessionArtifactUpload", "data": SessionArtifactUpload } | { "type": "sessionArtifact", "data": SessionArtifactBundle } | { "type": "workspace", "data": WorkspaceInfo } | { "type": "workspaces", "data": Array<WorkspaceInfo> } | { "type": "directory", "data": DirectoryListing } | { "type": "fileAccess", "data": FileAccessInfo } | { "type": "accessSetup", "data": AccessSetupResult } | { "type": "gitDiff", "data": { diff: string, } } | { "type": "gitCommit", "data": { commit: string, } } | { "type": "ack" };
 
 export type Request = { "type": "preview.feedback", "payload": PreviewFeedbackRequest } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "connection.identity" } | { "type": "agent.refresh" } | { "type": "agent.action", "payload": { agentId: string, actionId: string, } } | { "type": "agent.restart", "payload": { agentId: string, reset: boolean, } } | { "type": "agent.test", "payload": { agentId: string, live: boolean, } } | { "type": "agent.requestAnswer", "payload": { agentId: string, requestId: string, outcome: AgentRequestOutcome, } } | { "type": "session.get", "payload": { sessionId: string, 
 /**
  * Metadata and current state only; replies with Session, not Snapshot.
  */
-summaryOnly?: boolean, recentRounds?: number, beforeItemId?: string, } } | { "type": "session.drafts.replace", "payload": { sessionId: string, drafts: Array<SessionDraft>, } } | { "type": "session.previewAnnotations.get", "payload": { sessionId: string, } } | { "type": "session.previewAnnotations.upsert", "payload": { sessionId: string, annotation: PreviewAnnotation, expectedRevision: number, } } | { "type": "session.previewAnnotations.remove", "payload": { sessionId: string, ids: Array<string>, 
-/**
- * Present for an explicit delete. Omitted after a confirmed send so a
- * note added during send is not rejected as a stale revision.
- */
-expectedRevision?: number, } } | { "type": "round.trunk.list", "payload": { sessionId: string, roundId: string, cursor: string | null, limit: number | null, } } | { "type": "blob.read", "payload": { sessionId: string, blobs: Array<BlobRef>, } } | { "type": "session.send", "payload": { 
+summaryOnly?: boolean, recentRounds?: number, beforeItemId?: string, } } | { "type": "session.drafts.replace", "payload": { sessionId: string, drafts: Array<SessionDraft>, } } | { "type": "session.previewAnnotations.edit", "payload": { sessionId: string, } & ({ "operation": "upsert", annotation: PreviewAnnotation, expectedRevision: number, } | { "operation": "remove", ids: Array<string>, expectedRevision?: number, }) } | { "type": "round.trunk.list", "payload": { sessionId: string, roundId: string, cursor: string | null, limit: number | null, } } | { "type": "blob.read", "payload": { sessionId: string, blobs: Array<BlobRef>, } } | { "type": "session.send", "payload": { 
 /**
  * Opts into durable receipt before Agent delivery. Retries must reuse
  * the same ID and exact payload; absence keeps legacy send semantics.

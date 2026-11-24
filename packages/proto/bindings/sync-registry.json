@@ -1,7 +1,6 @@
 {
   "bulkReads": [
     "session.get",
-    "session.previewAnnotations.get",
     "round.trunk.list",
     "session.components",
     "session.inspect",
@@ -11,13 +10,13 @@
     "round.trunk.read",
     "session.importList",
     "session.drafts",
+    "session.previewAnnotations.get",
     "agent-logs"
   ],
   "call": {
     "guards": [
       "fileAccess.configure",
-      "session.previewAnnotations.upsert",
-      "session.previewAnnotations.remove",
+      "session.previewAnnotations.edit",
       "agentSpace.configure"
     ],
     "nativeActions": [
@@ -54,7 +53,6 @@
   },
   "history": [
     "session.get",
-    "session.previewAnnotations.get",
     "round.trunk.list"
   ],
   "nativeKeys": {
@@ -84,6 +82,7 @@
     "session.inspect": "inspection",
     "session.narrative": "page",
     "session.page": "pages",
+    "session.previewAnnotations.get": "review",
     "session.rounds": "page",
     "settings": "settings",
     "space-children": "children",
@@ -139,5 +138,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 31
+  "webProtocol": 32
 }

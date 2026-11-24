@@ -94,7 +94,7 @@
       "description": "daemon 各业务族的状态投影、变化发现与恢复",
       "main": 28967,
       "adopted": 29138,
-      "ceiling": 28913,
+      "ceiling": 28903,
       "target": 28841
     },
     "lines.workbench-state": {
@@ -108,22 +108,22 @@
       "description": "Request 枚举的命名操作（含仅本机与受限解码的名字）",
       "main": 132,
       "adopted": 116,
-      "ceiling": 66,
-      "target": 66
+      "ceiling": 64,
+      "target": 64
     },
     "protocol.replyVariants": {
       "description": "Reply 枚举变体。状态读取直接返回已注册对象，不再逐族包回复",
       "main": 63,
       "adopted": 63,
-      "ceiling": 29,
+      "ceiling": 28,
       "target": 24
     },
     "protocol.callNames": {
       "description": "线上可解码的 call 名称（主干时所有命名请求都可经 rpc 调用）",
       "main": 132,
       "adopted": 84,
-      "ceiling": 64,
-      "target": 64
+      "ceiling": 63,
+      "target": 63
     },
     "registry.handwrittenTables": {
       "description": "手写的路由/命令名表：view-routes.json、COMMAND_NAMES。应由对象注册表生成",

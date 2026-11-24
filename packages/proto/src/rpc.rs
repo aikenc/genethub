@@ -118,25 +118,11 @@ pub enum Request {
         session_id: String,
         drafts: Vec<crate::SessionDraft>,
     },
-    #[serde(rename = "session.previewAnnotations.get", rename_all = "camelCase")]
-    SessionPreviewAnnotationsGet { session_id: String },
-    #[serde(rename = "session.previewAnnotations.upsert", rename_all = "camelCase")]
-    SessionPreviewAnnotationUpsert {
+    #[serde(rename = "session.previewAnnotations.edit", rename_all = "camelCase")]
+    SessionPreviewAnnotationsEdit {
         session_id: String,
-        annotation: crate::PreviewAnnotation,
-        #[ts(type = "number")]
-        expected_revision: u64,
-    },
-    #[serde(rename = "session.previewAnnotations.remove", rename_all = "camelCase")]
-    SessionPreviewAnnotationRemove {
-        session_id: String,
-        ids: Vec<String>,
-        /// Present for an explicit delete. Omitted after a confirmed send so a
-        /// note added during send is not rejected as a stale revision.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        #[ts(type = "number")]
-        expected_revision: Option<u64>,
+        #[serde(flatten)]
+        change: PreviewAnnotationEdit,
     },
     #[serde(rename = "round.trunk.list", rename_all = "camelCase")]
     RoundTrunkList {
@@ -601,7 +587,6 @@ pub enum Reply {
     Update(UpdateStatus),
     Session(SessionSummary),
     ForkTransfer(ForkTransfer),
-    PreviewAnnotations(crate::PreviewReviewDraft),
     Snapshot(SessionSnapshot),
     RoundLayer(RoundLayer),
     Blobs(Vec<BlobPayload>),

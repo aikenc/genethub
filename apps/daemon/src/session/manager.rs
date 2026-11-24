@@ -3939,7 +3939,7 @@ impl SessionManager {
         session_id: &str,
         annotation: genehub_proto::PreviewAnnotation,
         expected_revision: u64,
-    ) -> Result<genehub_proto::PreviewReviewDraft> {
+    ) -> Result<()> {
         super::preview_review::validate_shape(&annotation)?;
         let live = self.live(session_id).await?;
         let (workspace_id, owned_id, root) = {
@@ -3980,17 +3980,15 @@ impl SessionManager {
             now_ms(),
             evidence,
         )?;
-        let draft = if changed {
-            super::preview_review::commit(&dir, &stored)?
-        } else {
-            stored.draft()
-        };
+        if changed {
+            super::preview_review::save(&dir, &stored)?;
+        }
         drop(meta);
         if changed {
             live.projections
                 .invalidate(ObservedSessionView::Annotations);
         }
-        Ok(draft)
+        Ok(())
     }
 
     pub async fn remove_preview_annotations(
@@ -3998,15 +3996,15 @@ impl SessionManager {
         session_id: &str,
         ids: Vec<String>,
         expected_revision: Option<u64>,
-    ) -> Result<genehub_proto::PreviewReviewDraft> {
+    ) -> Result<()> {
         let live = self.live(session_id).await?;
         let meta = live.meta.lock().await;
         let dir = self.store.session_dir(&meta.workspace_id, &meta.id)?;
         let mut stored = super::preview_review::load(&dir)?;
         let (changed, released) =
             super::preview_review::apply_remove(&mut stored, &ids, expected_revision, now_ms())?;
-        let draft = if changed {
-            let draft = super::preview_review::commit(&dir, &stored)?;
+        if changed {
+            super::preview_review::save(&dir, &stored)?;
             for relative in released {
                 let path = dir.join(relative);
                 if let Err(error) = std::fs::remove_file(&path) {
@@ -4017,16 +4015,13 @@ impl SessionManager {
                     );
                 }
             }
-            draft
-        } else {
-            stored.draft()
-        };
+        }
         drop(meta);
         if changed {
             live.projections
                 .invalidate(ObservedSessionView::Annotations);
         }
-        Ok(draft)
+        Ok(())
     }
 
     /// Rebinds one durable GeneHub Session to a different Agent-native
@@ -8532,7 +8527,7 @@ mod tests {
             .await
             .is_err());
 
-        let saved = sessions
+        sessions
             .upsert_preview_annotation(
                 None,
                 "s1",
@@ -8541,8 +8536,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(saved.revision, 1);
-        let with_image = sessions
+        assert_eq!(
+            sessions.preview_annotations("s1").await.unwrap().revision,
+            1
+        );
+        sessions
             .upsert_preview_annotation(
                 None,
                 "s1",
@@ -8551,6 +8549,7 @@ mod tests {
             )
             .await
             .unwrap();
+        let with_image = sessions.preview_annotations("s1").await.unwrap();
         assert_eq!(with_image.annotations[1].marker_no, Some(1));
         assert!(with_image.annotations[1]
             .evidence_path
@@ -8566,10 +8565,11 @@ mod tests {
         let loaded = restarted.preview_annotations("s1").await.unwrap();
         assert_eq!(loaded, with_image);
         assert_eq!(restarted.drafts("s1").await.unwrap(), Vec::new());
-        let kept = restarted
+        restarted
             .remove_preview_annotations("s1", vec!["ann-md".into()], None)
             .await
             .unwrap();
+        let kept = restarted.preview_annotations("s1").await.unwrap();
         assert_eq!(kept.annotations.len(), 1);
         assert_eq!(kept.annotations[0].id, "ann-img");
     }
@@ -8599,7 +8599,7 @@ mod tests {
             .unwrap()
             .metadata
             .version;
-        let saved = sessions
+        sessions
             .upsert_preview_annotation(
                 Some(&spaces),
                 "s1",
@@ -8608,7 +8608,16 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(saved.annotations[0].source.relative_path, virtual_path);
+        assert_eq!(
+            sessions
+                .preview_annotations("s1")
+                .await
+                .unwrap()
+                .annotations[0]
+                .source
+                .relative_path,
+            virtual_path
+        );
         assert!(sessions
             .upsert_preview_annotation(
                 None,

@@ -1041,6 +1041,30 @@ pub struct PreviewAnnotation {
     pub created_at_ms: i64,
 }
 
+/// Edits the session's notes at a known revision. A confirmed send can remove
+/// the exact sent IDs without requiring that unrelated notes stay unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "operation",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export, export_to = "index.ts")]
+pub enum PreviewAnnotationEdit {
+    Upsert {
+        annotation: Box<PreviewAnnotation>,
+        #[ts(type = "number")]
+        expected_revision: u64,
+    },
+    Remove {
+        ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        expected_revision: Option<u64>,
+    },
+}
+
 /// The one preview-annotation draft owned by a session. Not a `SessionDraft`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

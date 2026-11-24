@@ -98,17 +98,10 @@ export function PreviewReviewChrome({
 
   useEffect(() => {
     if (!available || !sessionId || fileFeedback) return;
-    let cancelled = false;
-    void client.call({ type: "session.previewAnnotations.get", payload: { sessionId } })
-      .then((reply) => {
-        if (!cancelled && reply?.type === "previewAnnotations") setDraft(reply.data);
-      })
-      .catch((error: unknown) => {
-        if (!cancelled) setProblem(error instanceof Error ? error.message : "无法读取预览批注");
-      });
-    return () => {
-      cancelled = true;
-    };
+    setDraft(emptyDraft);
+    return client.observeObject<PreviewReviewDraft>("session.previewAnnotations.get", setDraft, {
+      query: { sessionId }, onError: setProblem,
+    });
   }, [available, client, sessionId, fileFeedback]);
 
   const pickMarkdown = useCallback((pick: MarkdownBlockPick) => {
@@ -204,11 +197,10 @@ export function PreviewReviewChrome({
         setPending(null); setComment(""); return;
       }
       const reply = await client.call({
-        type: "session.previewAnnotations.upsert",
-        payload: { sessionId: sessionId!, annotation, expectedRevision: draft.revision },
+        type: "session.previewAnnotations.edit",
+        payload: { sessionId: sessionId!, operation: "upsert", annotation, expectedRevision: draft.revision },
       });
-      if (reply?.type !== "previewAnnotations") throw new Error("保存预览批注失败");
-      setDraft(reply.data);
+      if (reply?.type !== "ack") throw new Error("保存预览批注失败");
       setPending(null);
       setComment("");
     } catch (error) {
@@ -225,11 +217,10 @@ export function PreviewReviewChrome({
     try {
       if (fileFeedback) { setDraft(await fileFeedback.remove([id], draft.revision)); setPending(null); return; }
       const reply = await client.call({
-        type: "session.previewAnnotations.remove",
-        payload: { sessionId: sessionId!, ids: [id], expectedRevision: draft.revision },
+        type: "session.previewAnnotations.edit",
+        payload: { sessionId: sessionId!, operation: "remove", ids: [id], expectedRevision: draft.revision },
       });
-      if (reply?.type !== "previewAnnotations") throw new Error("删除预览批注失败");
-      setDraft(reply.data);
+      if (reply?.type !== "ack") throw new Error("删除预览批注失败");
       setPending(null);
     } catch (error) {
       setProblem(error instanceof Error ? error.message : "删除预览批注失败");

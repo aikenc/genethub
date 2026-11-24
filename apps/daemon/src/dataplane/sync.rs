@@ -334,9 +334,6 @@ async fn follow_session_view(
     use genehub_proto::registry::ObservedSessionView;
     use genehub_proto::{Reply, Request};
     let (session_id, view) = match &query {
-        Request::SessionPreviewAnnotationsGet { session_id } => {
-            (session_id, ObservedSessionView::Annotations)
-        }
         Request::RoundTrunkList {
             session_id,
             round_id,
@@ -363,9 +360,8 @@ async fn follow_session_view(
     };
     handle_projection(stream, services, &source, request, || async {
         let reply = match view {
-            ObservedSessionView::Drafts => unreachable!("drafts use the registered observer"),
-            ObservedSessionView::Annotations => {
-                Reply::PreviewAnnotations(sessions.preview_annotations(session_id).await?)
+            ObservedSessionView::Drafts | ObservedSessionView::Annotations => {
+                unreachable!("session state uses registered observers")
             }
             ObservedSessionView::LatestRound => sessions
                 .observed_latest_round(session_id)

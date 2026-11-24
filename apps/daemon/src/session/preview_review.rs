@@ -173,7 +173,7 @@ pub fn load(dir: &Path) -> Result<StoredReview> {
     })
 }
 
-fn save(dir: &Path, stored: &StoredReview) -> Result<()> {
+pub(super) fn save(dir: &Path, stored: &StoredReview) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(stored)?;
     if bytes.len() > MAX_DRAFT_BYTES {
         bail!("这份预览批注草稿已超过 64 KiB，请删除几条后再保存");
@@ -337,11 +337,6 @@ pub fn apply_remove(
 
 pub fn read_draft(dir: &Path) -> Result<PreviewReviewDraft> {
     Ok(load(dir)?.draft())
-}
-
-pub fn commit(dir: &Path, stored: &StoredReview) -> Result<PreviewReviewDraft> {
-    save(dir, stored)?;
-    Ok(stored.draft())
 }
 
 fn same_body(existing: &PreviewAnnotation, incoming: &PreviewAnnotation) -> bool {

@@ -1182,7 +1182,6 @@ export class Client {
     if (handlers.onView) {
       const onError = (problem: string) => handlers.onViewError?.(problem);
       const sources = [
-        ["session.previewAnnotations.get", { sessionId }],
         ["round.trunk.list", { sessionId, roundId: "latest", cursor: null, limit: 20 }],
       ] as const;
       const stop = sources.map(([scope, query]) => this.followSync(

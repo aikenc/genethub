@@ -788,38 +788,17 @@ async fn dispatch(
                 .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
-        Request::SessionPreviewAnnotationsGet { session_id } => Box::pin(async move {
-            state.sessions.preview_annotations(&session_id).await
-                .map(Reply::PreviewAnnotations).map_err(protocol_failure)
-        }).await,
-
-        Request::SessionPreviewAnnotationUpsert {
-            session_id,
-            annotation,
-            expected_revision,
-        } => Box::pin(async move {
-            state
-                .sessions
-                .upsert_preview_annotation(
-                    Some(&state.workspaces),
-                    &session_id,
-                    annotation,
-                    expected_revision,
-                )
-                .await
-                .map(Reply::PreviewAnnotations).map_err(protocol_failure)
-        }).await,
-
-        Request::SessionPreviewAnnotationRemove {
-            session_id,
-            ids,
-            expected_revision,
-        } => Box::pin(async move {
-            state
-                .sessions
-                .remove_preview_annotations(&session_id, ids, expected_revision)
-                .await
-                .map(Reply::PreviewAnnotations).map_err(protocol_failure)
+        Request::SessionPreviewAnnotationsEdit { session_id, change } => Box::pin(async move {
+            use genehub_proto::PreviewAnnotationEdit::*;
+            let result = match change {
+                Upsert { annotation, expected_revision } => state.sessions.upsert_preview_annotation(
+                    Some(&state.workspaces), &session_id, *annotation, expected_revision,
+                ).await,
+                Remove { ids, expected_revision } => state.sessions.remove_preview_annotations(
+                    &session_id, ids, expected_revision,
+                ).await,
+            };
+            result.map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::RoundTrunkList {
@@ -1662,8 +1641,7 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::AgentRequestAnswer { .. } => Some("agent.requestAnswer"),
         Request::SessionSend { .. } => Some("session.send"),
         Request::SessionDraftsReplace { .. } => Some("session.drafts.replace"),
-        Request::SessionPreviewAnnotationUpsert { .. } => Some("session.previewAnnotations.upsert"),
-        Request::SessionPreviewAnnotationRemove { .. } => Some("session.previewAnnotations.remove"),
+        Request::SessionPreviewAnnotationsEdit { .. } => Some("session.previewAnnotations.edit"),
         Request::SessionArtifactBegin { .. } => Some("session.artifact.begin"),
         Request::SessionArtifactChunk { .. } => Some("session.artifact.chunk"),
         Request::SessionArtifactFinish { .. } => Some("session.artifact.finish"),
