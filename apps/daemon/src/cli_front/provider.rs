@@ -80,27 +80,30 @@ mod tests {
 
     #[test]
     fn capability_flags_become_one_entry_per_model() {
-        let alias = super::super::generic::call_alias("provider.configure").unwrap();
+        let alias = super::super::generic::command_metadata("provider.configure").unwrap();
         let request = alias
-            .parse(&args(&[
-                "aiclick",
-                "--session",
-                "s",
-                "--action",
-                "a",
-                "--base-url",
-                "https://gateway.example",
-                "--dialect",
-                "anthropic",
-                "--label",
-                "AI",
-                "--capability",
-                "claude-opus-5-5:thinking=adaptive",
-                "--capability",
-                "claude-opus-5-5:context-window=200000",
-                "--capability",
-                "vendor/model:free:inputs=text,image",
-            ]))
+            .parse_alias(
+                "provider.configure",
+                &args(&[
+                    "aiclick",
+                    "--session",
+                    "s",
+                    "--action",
+                    "a",
+                    "--base-url",
+                    "https://gateway.example",
+                    "--dialect",
+                    "anthropic",
+                    "--label",
+                    "AI",
+                    "--capability",
+                    "claude-opus-5-5:thinking=adaptive",
+                    "--capability",
+                    "claude-opus-5-5:context-window=200000",
+                    "--capability",
+                    "vendor/model:free:inputs=text,image",
+                ]),
+            )
             .unwrap();
         let caps: std::collections::BTreeMap<String, genehub_proto::ModelCapabilities> =
             serde_json::from_value(request["operation"]["draft"]["modelCapabilities"].clone())

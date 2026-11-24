@@ -1383,9 +1383,11 @@ mod tests {
 
     #[test]
     fn session_verbs_keep_their_session_id_and_reject_the_rest() {
-        let alias = super::super::generic::call_alias("session.interrupt").unwrap();
-        let args = alias.parse(&words(&["s_1"])).unwrap();
-        assert_eq!(alias.name, "session.interrupt");
+        let alias = super::super::generic::command_metadata("session.interrupt").unwrap();
+        let args = alias
+            .parse_alias("session.interrupt", &words(&["s_1"]))
+            .unwrap();
+        assert_eq!(alias.alias_target(), Some("session.interrupt"));
         assert_eq!(args, json!({"sessionId": "s_1"}));
         assert_eq!(
             parse_session(
@@ -1449,18 +1451,25 @@ mod tests {
             .code,
             "invalidArgs"
         );
-        assert_eq!(alias.parse(&[]).unwrap_err().code, "invalidArgs");
+        assert_eq!(
+            alias
+                .parse_alias("session.interrupt", &[])
+                .unwrap_err()
+                .code,
+            "invalidArgs"
+        );
     }
 
     #[test]
     fn session_label_carries_both_halves_and_agent_run_takes_repeated_labels() {
-        let alias = super::super::generic::call_alias("session.label").unwrap();
+        let alias = super::super::generic::command_metadata("session.label").unwrap();
         let args = alias
-            .parse(&words(&[
-                "s_1", "--remove", "old", "--add", "4090", "--add", "评审",
-            ]))
+            .parse_alias(
+                "session.label",
+                &words(&["s_1", "--remove", "old", "--add", "4090", "--add", "评审"]),
+            )
             .unwrap();
-        assert_eq!(alias.name, "session.updateMeta");
+        assert_eq!(alias.alias_target(), Some("session.updateMeta"));
         assert_eq!(
             args,
             json!({"sessionId": "s_1", "add": ["4090", "评审"], "remove": ["old"]})
@@ -1471,7 +1480,10 @@ mod tests {
             &["label", "s_1", "x"],
         ] {
             assert_eq!(
-                alias.parse(&words(&bad[1..])).unwrap_err().code,
+                alias
+                    .parse_alias("session.label", &words(&bad[1..]))
+                    .unwrap_err()
+                    .code,
                 "invalidArgs"
             );
         }

@@ -241,6 +241,11 @@ pub(super) struct CommandMetadata {
     pub cwd: bool,
     pub requires_daemon: bool,
     behavior: CommandBehavior,
+    synopsis: &'static str,
+    fields: &'static [Argument],
+    required: &'static [&'static str],
+    documented: &'static [&'static str],
+    alias: Option<Alias>,
 }
 
 impl CommandMetadata {
@@ -296,15 +301,37 @@ impl FieldKind {
     }
 }
 
-type AliasFields = &'static [(&'static str, FieldKind, Option<&'static str>)];
+struct Argument {
+    name: &'static str,
+    kind: FieldKind,
+    flag: Option<&'static str>,
+    published: &'static str,
+    rules: Option<fn() -> Value>,
+}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CallAlias {
-    pub command: &'static str,
-    pub name: &'static str,
-    fields: AliasFields,
-    required: &'static [&'static str],
-    result: AliasResult,
+impl Argument {
+    fn schema(&self) -> Value {
+        let mut value = self.kind.schema();
+        if let Some(rules) = self.rules {
+            let mut rules = rules();
+            let rules = rules.as_object_mut().expect("field rules");
+            let fields = value.as_object_mut().expect("field schema");
+            if rules
+                .get("type")
+                .is_some_and(|kind| fields.get("type") != Some(kind))
+            {
+                fields.remove("items");
+            }
+            fields.append(rules);
+        }
+        value
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Alias {
+    Call(&'static str, AliasResult),
+    Read(&'static str, &'static str, &'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,177 +346,141 @@ enum AliasResult {
     Revoked,
 }
 
-impl CallAlias {
-    pub(super) fn parse(&self, words: &[String]) -> Result<Value, CliFailure> {
-        let mut args = alias_args(self.command, words, self.fields, self.required)?;
-        if self.command == "session.label" && args.len() == self.required.len() {
-            return Err(CliFailure::invalid_args(command_input(self.command).0));
+fn call_arguments(
+    command: &str,
+    name: &str,
+    mut args: Map<String, Value>,
+    required: &[&str],
+) -> Result<Value, CliFailure> {
+    match (name, command) {
+        (_, "session.label") if args.len() == required.len() => {
+            return Err(CliFailure::invalid_args(command_input(command).0));
         }
-        if self.name == "client.debug" {
-            let verb = self.command.strip_prefix("client.").expect("client alias");
-            return Ok(client_debug_args(verb, args));
+        ("client.debug", _) => return Ok(client_debug_args(&command["client.".len()..], args)),
+        ("provider.operation", _) => return super::provider::operation_args(command, args),
+        ("workspace.lifecycle", _) => {
+            args.insert("operation".into(), json!(&command["workspace.".len()..]));
         }
-        if self.name == "provider.operation" {
-            return super::provider::operation_args(self.command, args);
+        (_, "preview.feedback") => {
+            return Ok(json!({
+                "workspaceId": args["workspaceId"].as_str().unwrap_or_default(),
+                "operation": {"kind": "read", "id": args["id"]},
+            }))
         }
-        if self.name == "workspace.lifecycle" {
-            let operation = self
-                .command
-                .strip_prefix("workspace.")
-                .expect("workspace alias");
-            args.insert("operation".into(), json!(operation));
-        }
-        if self.command == "preview.feedback" {
-            return Ok(
-                json!({"workspaceId": args["workspaceId"].as_str().unwrap_or_default(),
-                "operation": {"kind": "read", "id": args["id"]}}),
-            );
-        }
-        if self.command == "session.blob" {
+        (_, "session.blob") => {
+            let reference = args.remove("ref").expect("required blob reference");
             args.insert(
                 "blob".into(),
                 json!(query::decode_blob_ref(
-                    args["ref"].as_str().expect("required blob reference")
+                    reference.as_str().expect("blob reference text")
                 )?),
             );
-            args.remove("ref");
         }
-        if self.command == "access.request" {
+        (_, "access.request") => {
             args.remove("all");
         }
-        if self.command == "file-access.configure" {
-            args.entry("additionalDirectories".to_string())
+        (_, "file-access.configure") => {
+            args.entry("additionalDirectories")
                 .or_insert_with(|| json!([]));
         }
-        if self.command == "device.invite" {
-            return Ok(Value::Null);
+        (_, "device.invite") => return Ok(Value::Null),
+        (_, "session.archive") => {
+            args.entry("archived").or_insert(Value::Bool(true));
         }
-        if self.command == "session.archive" {
-            args.entry("archived".to_string())
-                .or_insert(Value::Bool(true));
-        }
-        Ok(args.into())
+        _ => {}
     }
+    Ok(args.into())
+}
 
-    pub(super) async fn call(&self, rpc: &Rpc, args: Value) -> Result<Value, CliFailure> {
-        let call = Call::from_arguments(self.name, args.clone()).map_err(invalid_json)?;
-        let mut reply = rpc.call_envelope(&call).await.map_err(query::rpc_error)?;
-        let tag = reply["type"].as_str().unwrap_or("unknown reply");
-        match self.result {
-            AliasResult::Data(expected, field) if tag == expected => {
-                Ok(project_data(field, reply["data"].take()))
+async fn call_alias(
+    rpc: &Rpc,
+    name: &str,
+    result: AliasResult,
+    args: Value,
+) -> Result<Value, CliFailure> {
+    let call = Call::from_arguments(name, args.clone()).map_err(invalid_json)?;
+    let mut reply = rpc.call_envelope(&call).await.map_err(query::rpc_error)?;
+    let tag = reply["type"].as_str().unwrap_or("unknown reply");
+    match result {
+        AliasResult::Data(expected, field) if tag == expected => {
+            Ok(project_data(field, reply["data"].take()))
+        }
+        AliasResult::Data(expected, _) => Err(query::unexpected_type(expected, tag)),
+        AliasResult::Echo => Ok(args),
+        AliasResult::PreviewReceipt
+            if tag == "previewFeedback" && reply["data"]["kind"] == "receipt" =>
+        {
+            Ok(json!({"feedback": reply["data"]["data"].take()}))
+        }
+        AliasResult::PreviewReceipt => Err(query::unexpected_type("preview feedback receipt", tag)),
+        AliasResult::DebugValue if tag == "client.debug" => Ok(reply["data"]["value"].take()),
+        AliasResult::DebugValue => Err(query::unexpected_type("client.debug", tag)),
+        AliasResult::Revoked => Ok(json!({"deviceId": args["deviceId"], "revoked": true})),
+        AliasResult::WorkspaceStatus(field, value) => {
+            Ok(json!({"workspaceId": args["workspaceId"], field: value}))
+        }
+        AliasResult::Agent if tag == "agents" => {
+            let mut output = args;
+            let agent = reply["data"].as_array_mut().and_then(|agents| {
+                agents
+                    .iter_mut()
+                    .find(|agent| agent["id"] == output["agentId"])
+            });
+            output["agent"] = agent
+                .map(|agent| {
+                    let mut agent = agent.take();
+                    if let Some(fields) = agent.as_object_mut() {
+                        fields.remove("icon");
+                    }
+                    agent
+                })
+                .unwrap_or(Value::Null);
+            if output.get("actionId").is_some() {
+                output["note"] = json!("如果这个动作需要人确认或输入，请在 GeneHub 工作台里完成");
             }
-            AliasResult::Data(expected, _) => Err(query::unexpected_type(expected, tag)),
-            AliasResult::Echo => Ok(args),
-            AliasResult::PreviewReceipt
-                if tag == "previewFeedback" && reply["data"]["kind"] == "receipt" =>
-            {
-                Ok(json!({"feedback": reply["data"]["data"].take()}))
-            }
-            AliasResult::PreviewReceipt => {
-                Err(query::unexpected_type("preview feedback receipt", tag))
-            }
-            AliasResult::DebugValue if tag == "client.debug" => Ok(reply["data"]["value"].take()),
-            AliasResult::DebugValue => Err(query::unexpected_type("client.debug", tag)),
-            AliasResult::Revoked => Ok(json!({"deviceId": args["deviceId"], "revoked": true})),
-            AliasResult::WorkspaceStatus(field, value) => {
-                Ok(json!({"workspaceId": args["workspaceId"], field: value}))
-            }
-            AliasResult::Agent if tag == "agents" => {
-                let mut output = args;
-                let agent = reply["data"].as_array_mut().and_then(|agents| {
-                    agents
-                        .iter_mut()
-                        .find(|agent| agent["id"] == output["agentId"])
-                });
-                output["agent"] = agent
-                    .map(|agent| {
-                        let mut agent = agent.take();
-                        if let Some(fields) = agent.as_object_mut() {
-                            fields.remove("icon");
-                        }
-                        agent
-                    })
-                    .unwrap_or(Value::Null);
-                if output.get("actionId").is_some() {
-                    output["note"] =
-                        json!("如果这个动作需要人确认或输入，请在 GeneHub 工作台里完成");
-                }
-                Ok(output)
-            }
-            AliasResult::Agent => Err(query::unexpected_type("agents", tag)),
-            AliasResult::Invite if tag == "invite" => {
-                let ticket = &reply["data"];
-                let next = ticket["rendezvousUrl"].as_str().map(|url| format!(
+            Ok(output)
+        }
+        AliasResult::Agent => Err(query::unexpected_type("agents", tag)),
+        AliasResult::Invite if tag == "invite" => {
+            let ticket = &reply["data"];
+            let next = ticket["rendezvousUrl"].as_str().map(|url| format!(
                     "on the other machine: genet machine pair {} --endpoint {url}",
                     ticket["code"].as_str().unwrap_or_default()
                 )).unwrap_or_else(|| "this machine is not reachable from outside yet; run `genet hub …` or attach it to a relay before pairing".into());
-                Ok(
-                    json!({"code": ticket["code"], "expiresAt": ticket["expiresAt"], "endpoint": ticket["rendezvousUrl"], "next": next}),
-                )
-            }
-            AliasResult::Invite => Err(query::unexpected_type("invite", tag)),
+            Ok(
+                json!({"code": ticket["code"], "expiresAt": ticket["expiresAt"], "endpoint": ticket["rendezvousUrl"], "next": next}),
+            )
         }
+        AliasResult::Invite => Err(query::unexpected_type("invite", tag)),
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ReadAlias {
-    pub command: &'static str,
-    pub scope: &'static str,
-    pub tag: &'static str,
-    pub field: &'static str,
-    fields: AliasFields,
-    required: &'static [&'static str],
-}
-
-impl ReadAlias {
-    async fn read(&self, rpc: &Rpc, args: Value) -> Result<Value, CliFailure> {
-        let session = args["sessionId"].clone();
-        let args = nonempty(args);
-        if self.tag.is_empty() {
-            return rpc
-                .read_object(self.scope, args)
-                .await
-                .map(|data| project_data(self.field, data))
-                .map_err(query::rpc_error);
-        }
-        let mut reply = rpc
-            .read_view(self.scope, args)
-            .await
-            .map_err(query::rpc_error)?;
-        if reply["type"] != self.tag {
-            return Err(query::unexpected_type(
-                self.tag,
-                reply["type"].as_str().unwrap_or("unknown reply"),
-            ));
-        }
-        let data = reply["data"].take();
-        let mut output = match self.command {
-            "session.trunk" => {
-                let trunk = serde_json::from_value(data.clone()).map_err(invalid_json)?;
-                json!({self.field: data, "blobRefs": query::encoded_blob_refs(&trunk)})
-            }
-            _ => project_data(self.field, data),
-        };
-        if self.command == "session.components" {
-            output["sessionId"] = session;
-        }
-        Ok(output)
+async fn read_alias(
+    rpc: &Rpc,
+    command: &str,
+    scope: &str,
+    expected: &str,
+    field: &str,
+    args: Value,
+) -> Result<Value, CliFailure> {
+    let session = args["sessionId"].clone();
+    let args = nonempty(args);
+    let data = if expected.is_empty() {
+        rpc.read_object(scope, args).await
+    } else {
+        let reply = rpc.read_view(scope, args).await.map_err(query::rpc_error)?;
+        super::rpc::tagged_data(reply, expected)
     }
-
-    pub(super) fn parse(&self, words: &[String]) -> Result<Value, CliFailure> {
-        let mut args = alias_args(self.command, words, self.fields, self.required)?;
-        if args.contains_key("itemId") && args.contains_key("cursor") {
-            return Err(CliFailure::invalid_args(
-                "--item and --cursor are mutually exclusive",
-            ));
-        }
-        if self.scope == "session.get" {
-            args.insert("summaryOnly".into(), Value::Bool(true));
-        }
-        Ok(args.into())
+    .map_err(query::rpc_error)?;
+    let mut output = project_data(field, data);
+    if command == "session.trunk" {
+        let trunk = serde_json::from_value(output[field].clone()).map_err(invalid_json)?;
+        output["blobRefs"] = json!(query::encoded_blob_refs(&trunk));
     }
+    if command == "session.components" {
+        output["sessionId"] = session;
+    }
+    Ok(output)
 }
 
 fn client_debug_args(verb: &str, mut args: Map<String, Value>) -> Value {
@@ -527,25 +518,46 @@ fn nonempty(args: Value) -> Option<Value> {
     (!args.as_object().is_some_and(Map::is_empty)).then_some(args)
 }
 
+impl CommandMetadata {
+    pub(super) fn parse_alias(&self, name: &str, words: &[String]) -> Result<Value, CliFailure> {
+        let mut args = alias_args(name, words, self.fields, self.required)?;
+        match self.alias {
+            Some(Alias::Call(action, _)) => call_arguments(name, action, args, self.required),
+            Some(Alias::Read(scope, _, _)) => {
+                if args.contains_key("itemId") && args.contains_key("cursor") {
+                    return Err(CliFailure::invalid_args(
+                        "--item and --cursor are mutually exclusive",
+                    ));
+                }
+                if scope == "session.get" {
+                    args.insert("summaryOnly".into(), Value::Bool(true));
+                }
+                Ok(args.into())
+            }
+            None => Ok(args.into()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn alias_target(&self) -> Option<&'static str> {
+        self.alias.map(|alias| match alias {
+            Alias::Call(name, _) | Alias::Read(name, _, _) => name,
+        })
+    }
+}
+
 pub(super) async fn run_alias(name: &str, words: &[String], selection: &Selection) -> Option<i32> {
-    let result = if let Some(alias) = call_alias(name) {
-        match alias.parse(words) {
-            Ok(args) => match query::connect_selected(selection).await {
-                Ok(rpc) => alias.call(&rpc, args).await,
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error),
+    let command = command_metadata(name)?;
+    let alias = command.alias?;
+    let result = async {
+        let args = command.parse_alias(name, words)?;
+        let rpc = query::connect_selected(selection).await?;
+        match alias {
+            Alias::Call(action, result) => call_alias(&rpc, action, result, args).await,
+            Alias::Read(scope, tag, field) => read_alias(&rpc, name, scope, tag, field, args).await,
         }
-    } else {
-        let alias = read_alias(name)?;
-        match alias.parse(words) {
-            Ok(args) => match query::connect_selected(selection).await {
-                Ok(rpc) => alias.read(&rpc, args).await,
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error),
-        }
-    };
+    }
+    .await;
     let kind = if name.starts_with("client.") {
         "client.debug"
     } else if name == "process.killAll" {
@@ -562,17 +574,24 @@ pub(super) async fn run_alias(name: &str, words: &[String], selection: &Selectio
 fn alias_args(
     command: &str,
     words: &[String],
-    fields: AliasFields,
+    fields: &[Argument],
     required: &[&str],
 ) -> Result<Map<String, Value>, CliFailure> {
-    let usage = || CliFailure::invalid_args(command_input(command).0);
+    let usage = || {
+        CliFailure::invalid_args(
+            command_metadata(command)
+                .expect("cataloged command")
+                .synopsis,
+        )
+    };
     let mut words = words.iter().peekable();
-    let mut positionals = fields.iter().filter(|(field, kind, flag)| {
-        flag.is_none() && (required.contains(field) || *kind == FieldKind::RestTexts)
+    let mut positionals = fields.iter().filter(|field| {
+        field.flag.is_none()
+            && (required.contains(&field.name) || field.kind == FieldKind::RestTexts)
     });
     let rest = fields
         .iter()
-        .find(|(_, kind, _)| *kind == FieldKind::RestTexts);
+        .find(|field| field.kind == FieldKind::RestTexts);
     let mut args = Map::new();
     while let Some(word) = words.next() {
         let (name, inline) = word
@@ -580,10 +599,12 @@ fn alias_args(
             .filter(|(name, _)| name.starts_with("--"))
             .map_or((word.as_str(), None), |(name, value)| (name, Some(value)));
         let option = name.starts_with("--");
-        let &(field, kind, _) = if option {
+        let &Argument {
+            name: field, kind, ..
+        } = if option {
             fields
                 .iter()
-                .find(|(_, _, flag)| *flag == Some(name))
+                .find(|field| field.flag == Some(name))
                 .ok_or_else(|| CliFailure::invalid_args(format!("unknown argument: {name}")))?
         } else {
             positionals.next().or(rest).ok_or_else(usage)?
@@ -691,7 +712,7 @@ macro_rules! command_flag {
 }
 
 macro_rules! commands {
-    ($($($command:literal ($routing:ident, $behavior:ident $(, $flag:ident)?))|+
+    ($($($command:literal)|+ ($routing:ident, $behavior:ident $(, $flag:ident)?)
         => $synopsis:literal, { $($field:ident: $kind:ident $(($choices:expr))? $(= $argument:literal)? $(as $published:ident)? $(@ [$($key:literal => $constraint:expr),*])?),* $(,)? },
         [$($required:ident),*] $(documents [$($documented:ident),*])? $(calls $action:literal => {$output:expr})? $(reads $scope:literal => ($tag:literal, $result:literal))?;)*) => {
         pub(super) fn command_names() -> &'static [&'static str] {
@@ -700,74 +721,60 @@ macro_rules! commands {
 
         pub(super) fn command_metadata(name: &str) -> Option<CommandMetadata> {
             match name {
-                $($($command => Some(CommandMetadata {
-                    routing: super::target::Routing::$routing,
+                $($($command)|+ => Some(CommandMetadata {
+                    routing: Routing::$routing,
                     cwd: command_flag!(cwd; $($flag)?),
                     requires_daemon: !command_flag!(offline; $($flag)?),
                     behavior: CommandBehavior::$behavior,
-                }),)+)*
+                    synopsis: $synopsis,
+                    fields: &[$(Argument {
+                        name: stringify!($field),
+                        kind: FieldKind::$kind $(($choices))?,
+                        flag: optional!($($argument)?),
+                        published: field_name!($field $(as $published)?),
+                        rules: optional!($((|| json!({ $($key: $constraint),* })) as fn() -> Value)?),
+                    },)*],
+                    required: &[$(stringify!($required)),*],
+                    documented: required_fields!([$($required),*] $([$($documented),*])?),
+                    alias: optional!($(Alias::Call($action, $output))? $(Alias::Read($scope, $tag, $result))?),
+                }),)*
                 _ => None,
-            }
-        }
-
-        pub(super) fn call_alias(name: &str) -> Option<CallAlias> {
-            match name {
-                $($($command)|+ => call_alias!($($command)|+; [$($required),*];
-                    [$($field: $kind $(($choices))? $(= $argument)?),*]; $($action => $output)?),)*
-                _ => None,
-            }
-        }
-
-        pub(super) fn read_alias(name: &str) -> Option<ReadAlias> {
-            match name {
-                $($($command)|+ => read_alias!($($command)|+; [$($required),*];
-                    [$($field: $kind $(($choices))? $(= $argument)?),*];
-                    $($scope => ($tag, $result))?),)*
-                _ => None,
-            }
-        }
-
-        fn inputs(name: &str) -> (&'static str, AliasFields, &'static [&'static str]) {
-            match name {
-                $($($command)|+ => ($synopsis,
-                    alias_fields!($($field: $kind $(($choices))? $(= $argument)?),*),
-                    &[$(stringify!($required)),*]),)*
-                _ => unreachable!("schema names are validated before lookup"),
-            }
-        }
-
-
-        #[allow(unused_mut)]
-        pub(super) fn command_input(name: &str) -> (&'static str, Value) {
-            match name {
-                $($($command)|+ => {
-                    let required = required_fields!([$($required),*] $([$($documented),*])?);
-                    let mut properties = Map::new();
-                    let mut published: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-                    $(
-                        let field = stringify!($field);
-                        let label = field_name!($field $(as $published)?);
-                        let kind = FieldKind::$kind $(($choices))?;
-                        let mut schema = kind.schema();
-                        $(
-                            let rules = json!({$($key: $constraint),*});
-                            let metadata = schema.as_object_mut().expect("field schema");
-                            if rules.get("type").is_some_and(|kind| metadata.get("type") != Some(kind)) {
-                                metadata.remove("items");
-                            }
-                            metadata.extend(rules.as_object().expect("field rules").clone());
-                        )?
-                        properties.insert(label.into(), schema);
-                        published.insert(field, label);
-                    )*
-                    let required: Vec<_> = required.iter()
-                        .map(|field| published.get(field).copied().unwrap_or(field)).collect();
-                    ($synopsis, query::object_input(Value::Object(properties), &required))
-                },)*
-                _ => unreachable!("schema names are validated before lookup"),
             }
         }
     };
+}
+
+macro_rules! optional {
+    () => {
+        None
+    };
+    ($value:expr) => {
+        Some($value)
+    };
+}
+
+pub(super) fn command_input(name: &str) -> (&'static str, Value) {
+    let command = command_metadata(name).expect("cataloged command");
+    let properties = command
+        .fields
+        .iter()
+        .map(|field| (field.published.into(), field.schema()))
+        .collect();
+    let required: Vec<_> = command
+        .documented
+        .iter()
+        .map(|name| {
+            command
+                .fields
+                .iter()
+                .find(|field| field.name == *name)
+                .map_or(*name, |field| field.published)
+        })
+        .collect();
+    (
+        command.synopsis,
+        query::object_input(Value::Object(properties), &required),
+    )
 }
 
 macro_rules! field_name {
@@ -788,8 +795,9 @@ pub(super) fn command_arguments<T: serde::de::DeserializeOwned>(
     name: &str,
     words: &[String],
 ) -> Result<T, CliFailure> {
-    let (_, fields, required) = inputs(name);
-    serde_json::from_value(alias_args(name, words, fields, required)?.into()).map_err(invalid_json)
+    let command = command_metadata(name).expect("cataloged command");
+    let args = alias_args(name, words, command.fields, command.required)?;
+    serde_json::from_value(args.into()).map_err(invalid_json)
 }
 
 pub(super) fn take_value_options<'a>(
@@ -797,66 +805,17 @@ pub(super) fn take_value_options<'a>(
     mut words: &'a [String],
 ) -> (&'a [String], &'a [String]) {
     let all = words;
-    let (_, fields, _) = inputs(name);
+    let fields = command_metadata(name).expect("cataloged command").fields;
     while let Some(word) = words.first() {
         let (flag, count) = word
             .split_once('=')
             .map_or((word.as_str(), 2), |(flag, _)| (flag, 1));
-        if !fields
-            .iter()
-            .any(|(_, _, candidate)| *candidate == Some(flag))
-        {
+        if !fields.iter().any(|field| field.flag == Some(flag)) {
             break;
         }
         words = &words[count.min(words.len())..];
     }
     all.split_at(all.len() - words.len())
-}
-
-macro_rules! call_alias {
-    ($($command:literal)|+; $required:tt; $fields:tt; ) => { None };
-    ($command:literal; [$($required:ident),*];
-        [$($field:ident: $kind:ident $(($choices:expr))? $(= $flag:literal)?),*];
-        $action:literal => $output:expr) => {
-        Some(CallAlias {
-            command: $command,
-            name: $action,
-            fields: alias_fields!($($field: $kind $(($choices))? $(= $flag)?),*),
-            required: &[$(stringify!($required)),*],
-            result: $output,
-        })
-    };
-}
-
-macro_rules! alias_fields {
-    ($($field:ident: $kind:ident $(($choices:expr))? $(= $flag:literal)?),*) => {
-        &[$((stringify!($field), FieldKind::$kind $(($choices))?, alias_flag!($($flag)?)),)*]
-    };
-}
-
-macro_rules! alias_flag {
-    () => {
-        None
-    };
-    ($flag:literal) => {
-        Some($flag)
-    };
-}
-
-macro_rules! read_alias {
-    ($($command:literal)|+; $required:tt; $fields:tt; ) => { None };
-    ($command:literal; [$($required:ident),*];
-        [$($field:ident: $kind:ident $(($choices:expr))? $(= $flag:literal)?),*];
-        $scope:literal => ($tag:literal, $result:literal)) => {
-        Some(ReadAlias {
-            command: $command,
-            scope: $scope,
-            tag: $tag,
-            field: $result,
-            fields: alias_fields!($($field: $kind $(($choices))? $(= $flag)?),*),
-            required: &[$(stringify!($required)),*],
-        })
-    };
 }
 
 commands! {
@@ -866,7 +825,7 @@ commands! {
     "context" (Routable, Read) => "genet context", {}, [];
     "capabilities" (Static, Read, offline) => "genet capabilities", {}, [];
     "update.check" (LocalOnly, Read) => "genet update check", {}, [];
-    "update.live" (LocalOnly, Write) | "update.app" (LocalOnly, Write) => "genet update live|app [--request-id <id>] [--resume-session <id>] [--wait]", { requestId: Text, resumeSession: Text, wait: Flag }, [];
+    "update.live" | "update.app" (LocalOnly, Write) => "genet update live|app [--request-id <id>] [--resume-session <id>] [--wait]", { requestId: Text, resumeSession: Text, wait: Flag }, [];
     "update.status" (LocalOnly, Read, offline) => "genet update status --request-id <id> [--wait]", { requestId: Text, wait: Flag }, [ requestId ];
     "provider.list" (Routable, Read) => "genet provider list", {}, [] reads "providers" => ("", "providers");
     "provider.configure" (Routable, Write) => "genet provider configure <id> --session <id> --action <stable-id> --base-url <url> --dialect <openai|anthropic> --label <name> [--model <id>]", { providerId: Text, sessionId: Text = "--session", actionId: Text = "--action", baseUrl: Text = "--base-url", dialect: Choices(&["openai", "anthropic"]) = "--dialect", label: Text = "--label", models: Texts = "--model", capabilities: Texts = "--capability" }, [ providerId, sessionId, actionId, baseUrl, dialect, label ] calls "provider.operation" => { AliasResult::Data("providerOperation", "operation") };
@@ -1117,7 +1076,9 @@ mod tests {
     use super::*;
 
     fn kill_arguments(args: &[String]) -> Result<(u32, Option<String>), CliFailure> {
-        let arguments = call_alias("process.kill").unwrap().parse(args)?;
+        let arguments = command_metadata("process.kill")
+            .unwrap()
+            .parse_alias("process.kill", args)?;
         let pid = serde_json::from_value(arguments["pid"].clone()).unwrap();
         let session = serde_json::from_value(arguments["sessionId"].clone()).unwrap();
         Ok((pid, session))
@@ -1169,9 +1130,9 @@ mod tests {
         );
     }
     fn parse_register(words: &[String]) -> Result<(String, Vec<String>), CliFailure> {
-        let args = call_alias("speech.runtime.register")
+        let args = command_metadata("speech.runtime.register")
             .unwrap()
-            .parse(words)?;
+            .parse_alias("speech.runtime.register", words)?;
         Ok((
             args["command"].as_str().unwrap().into(),
             serde_json::from_value(args["args"].clone()).unwrap(),

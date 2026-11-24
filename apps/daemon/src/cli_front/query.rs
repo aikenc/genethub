@@ -1075,9 +1075,12 @@ mod tests {
             parse(&words(&["capabilities"])).unwrap(),
             Query::Capabilities
         );
-        let workspace_list = super::super::generic::read_alias("workspace.list").unwrap();
-        assert_eq!(workspace_list.scope, "workspace-list");
-        assert_eq!(workspace_list.parse(&[]).unwrap(), json!({}));
+        let workspace_list = super::super::generic::command_metadata("workspace.list").unwrap();
+        assert_eq!(workspace_list.alias_target(), Some("workspace-list"));
+        assert_eq!(
+            workspace_list.parse_alias("workspace.list", &[]).unwrap(),
+            json!({})
+        );
         assert_eq!(
             parse(&words(&["workspace", "show", "w_1"])).unwrap(),
             Query::WorkspaceShow {
@@ -1103,9 +1106,12 @@ mod tests {
         ] {
             let words = words(argv);
             let alias =
-                super::super::generic::call_alias(&target::canonical(&words).unwrap()).unwrap();
-            let mapped = alias.parse(&words[2..]).unwrap();
-            assert_eq!(alias.name, action);
+                super::super::generic::command_metadata(&target::canonical(&words).unwrap())
+                    .unwrap();
+            let mapped = alias
+                .parse_alias(&target::canonical(&words).unwrap(), &words[2..])
+                .unwrap();
+            assert_eq!(alias.alias_target(), Some(action));
             assert_eq!(mapped, args);
         }
         for (argv, view, query) in [
@@ -1142,9 +1148,12 @@ mod tests {
         ] {
             let words = words(argv);
             let alias =
-                super::super::generic::read_alias(&target::canonical(&words).unwrap()).unwrap();
-            let mapped = alias.parse(&words[2..]).unwrap();
-            assert_eq!(alias.scope, view);
+                super::super::generic::command_metadata(&target::canonical(&words).unwrap())
+                    .unwrap();
+            let mapped = alias
+                .parse_alias(&target::canonical(&words).unwrap(), &words[2..])
+                .unwrap();
+            assert_eq!(alias.alias_target(), Some(view));
             assert_eq!(mapped, query);
         }
     }
