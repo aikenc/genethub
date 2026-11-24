@@ -18,16 +18,11 @@ const base = {
 defineSpecialty({...base,
   id:"specialty.daemon.catalog-sync.conditional-and-restart",
   title:"Directory handoff, online changes, conditional repair and a new daemon instance",
-  oracle:"13 real old activities appear without body subscriptions; an online rename patches one row on the wire, unchanged cached summaries are not retransmitted, offline rename/delete repair exactly their references, and content validation remains correct after a daemon restart",
+  oracle:"13 real old activities appear without body subscriptions; an online rename replaces one row on the wire, unchanged cached summaries are not retransmitted, offline rename/delete repair exactly their references, and content validation remains correct after a daemon restart",
   catches:["subscribes every history body","online update reloads directory","cached row resurrects after deletion","new process reuses old directory sequence as proof"],
   expectedDurationMs:25000,timeoutMs:150000,
 },async t => {
-  const onlinePatchCounts: number[] = [];
-  let o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env,onDiagnostic({detail}) {
-    if (detail.operation === "catalog.receive" && detail.snapshot === false) {
-      onlinePatchCounts.push(Number(detail.patchRows ?? 0));
-    }
-  }});
+  let o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
   let stop=()=>{};
   try {
     const seed=await t.flows.main.createBuiltinSession(o.client,o.workspaceId);
@@ -64,8 +59,6 @@ defineSpecialty({...base,
     await t.tools.waitUntil(()=>frames.some(b=>!b.snapshot&&b.sessions.some(r=>r.summary.id===target&&r.summary.title==="one online change")),10000);
     const online=frames.filter(b=>!b.snapshot).flatMap(b=>b.sessions);
     t.assertions.assert(online.length===1,"one rename retransmitted unrelated summary rows");
-    t.assertions.assert(onlinePatchCounts.reduce((count, value) => count + value, 0) === 1,
-      "the retained directory object did not use exactly one online field patch");
     const cache=first.map(r=>online.find(next=>next.summary.id===r.summary.id)??r);
     stop();
     const unchanged=await follow(known(cache));
@@ -85,7 +78,7 @@ defineSpecialty({...base,
     t.assertions.assert(o.client.identity?.daemonInstanceId!==oldInstance,"cold recovery did not create another daemon instance");
     const cold=await follow(known(current));
     t.assertions.assert(cold.length===0&&!frames.some(b=>b.sessions.some(r=>r.summary.id===deleted)),"new process retransmitted unchanged content or resurrected a deleted row");
-    t.note(JSON.stringify({activities:13,onlineChangedRows:online.length,onlinePatchCounts,quietRepairRows:unchanged.length,closedChangedRows:changed.length,removed:removed.length,coldChangedRows:cold.length}));
+    t.note(JSON.stringify({activities:13,onlineChangedRows:online.length,quietRepairRows:unchanged.length,closedChangedRows:changed.length,removed:removed.length,coldChangedRows:cold.length}));
   }finally{stop();o.client.close();o.daemon.stop();await o.mock.stop();}
 });
 

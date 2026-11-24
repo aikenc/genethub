@@ -1375,49 +1375,6 @@ async fn dispatch(
             }
         }).await,
 
-        Request::DeviceInvite(scope) => Box::pin(async move {
-            if scope.is_some() {
-                return rejected(ErrorCode::BadRequest, "restricted invitations are no longer supported; pair for full machine access or use a preview share");
-            }
-            let mut invite = state.devices.invite();
-            invite.rendezvous_url = remote_status(state).await.rendezvous_url;
-            Ok(Reply::Invite(invite))
-        }).await,
-
-        // The protocol-v3 peer handshake authenticates an invitation before
-        // this call exists. `handle_call` consumes the invitation on that narrow
-        // bootstrap endpoint; an ordinary authenticated peer cannot claim one.
-        Request::DeviceClaim { .. } => Box::pin(async move {
-            rejected(
-                ErrorCode::Unauthorized,
-                "配对邀请只能在对应的加密引导连接中兑换",
-            )
-        }).await,
-
-        Request::DeviceRevoke { device_id } => {
-            state.devices.revoke(&device_id).map(|_| Reply::Ack).map_err(protocol_failure)
-        },
-
-        Request::DeviceRemote(change) => Box::pin(async move {
-            use genehub_proto::DeviceRemoteChange::*;
-            let remote = state.remote.get();
-            match change {
-                Attach { relay_url, join_token, channel_count } => {
-                    let Some(remote) = remote else {
-                        return rejected(ErrorCode::Internal, "the daemon is still starting up");
-                    };
-                    remote.set_channels(&relay_url, join_token, channel_count.unwrap_or(1)).await
-                        .map_err(|error| ProtocolError { code: ErrorCode::BadRequest, message: format!("{error:#}") })?;
-                }
-                Detach => {
-                    if let Some(remote) = remote {
-                        remote.clear().await.map_err(protocol_failure)?;
-                    }
-                }
-            }
-            Ok(Reply::Ack)
-        }).await,
-
         Request::AccessRequest { ids } => Box::pin(async move {
             Ok(Reply::AccessSetup(crate::access::request(state, ids).await))
         }).await,
@@ -1618,10 +1575,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::HubClaimLink => Some("hub.claimLink"),
         Request::HubConnect { .. } => Some("hub.connect"),
         Request::HubUnpair => Some("hub.unpair"),
-        Request::DeviceInvite(..) => Some("device.invite"),
-        Request::DeviceClaim { .. } => Some("device.claim"),
-        Request::DeviceRevoke { .. } => Some("device.revoke"),
-        Request::DeviceRemote(_) => Some("device.remote"),
         Request::WorkspaceOpen { .. } => Some("workspace.open"),
         Request::WorkspaceAddRoot { .. } => Some("workspace.addRoot"),
         Request::WorkspaceCreate { .. } => Some("workspace.create"),
@@ -1632,6 +1585,59 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::GitDiff { .. } => Some("git.diff"),
         Request::GitCommit { .. } => Some("git.commit"),
         _ => None,
+    }
+}
+
+async fn device_invite(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    scope: Option<serde_json::Value>,
+) -> Result<genehub_proto::DeviceInvite, ProtocolError> {
+    if scope.is_some() {
+        return Err(ProtocolError {
+            code: ErrorCode::BadRequest,
+            message: "restricted invitations are no longer supported; pair for full machine access or use a preview share".into(),
+        });
+    }
+    let mut invite = state.devices.invite();
+    invite.rendezvous_url = remote_status(state).await.rendezvous_url;
+    Ok(invite)
+}
+
+async fn device_claim(
+    _: &Shared,
+    _: &crate::authz::Principal,
+    _: genehub_proto::DeviceClaimArgs,
+) -> Result<genehub_proto::DeviceCredential, ProtocolError> {
+    Err(ProtocolError {
+        code: ErrorCode::Unauthorized,
+        message: "配对邀请只能在对应的加密引导连接中兑换".into(),
+    })
+}
+
+async fn device_revoke(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: genehub_proto::DeviceRevokeArgs,
+) -> Result<(), ProtocolError> {
+    state.devices.revoke(&args.device_id).map(|_| ()).map_err(protocol_failure)
+}
+
+async fn device_remote(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    change: genehub_proto::DeviceRemoteChange,
+) -> Result<(), ProtocolError> {
+    use genehub_proto::DeviceRemoteChange::*;
+    match (change, state.remote.get()) {
+        (Attach { relay_url, join_token, channel_count }, Some(remote)) => remote
+            .set_channels(&relay_url, join_token, channel_count.unwrap_or(1)).await
+            .map_err(|error| ProtocolError { code: ErrorCode::BadRequest, message: format!("{error:#}") }),
+        (Attach { .. }, None) => Err(ProtocolError {
+            code: ErrorCode::Internal, message: "the daemon is still starting up".into(),
+        }),
+        (Detach, Some(remote)) => remote.clear().await.map_err(protocol_failure),
+        (Detach, None) => Ok(()),
     }
 }
 

@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { Settings } from "@genehub/proto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -49,9 +50,9 @@ function devicesOf(reply: unknown): Array<{ id: string; name: string; connected:
 }
 
 async function inviteCode(opened: Opened): Promise<string> {
-  const reply = await opened.client.call({ type: "device.invite", payload: null });
-  if (reply?.type !== "invite") throw new Error(`device.invite failed: ${JSON.stringify(reply)}`);
-  return reply.data.code;
+  const reply = await act(opened.client, "device.invite", null);
+  if (!(Boolean(reply?.expiresAt))) throw new Error(`device.invite failed: ${JSON.stringify(reply)}`);
+  return reply.code;
 }
 
 async function mustReject(action: () => Promise<unknown>, message: string): Promise<void> {
@@ -166,7 +167,7 @@ authCase(
   async (t, opened) => {
     const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "revoked");
     paired.client.close();
-    await opened.client.call({ type: "device.revoke", payload: { deviceId: paired.deviceId } });
+    await act(opened.client, "device.revoke", { deviceId: paired.deviceId });
     restartDaemon(opened.daemon);
     await mustReject(
       () => t.flows.main.connectDevice(opened.daemon, paired.credential, "revoked-return"),
@@ -184,7 +185,7 @@ authCase(
     const target = await t.flows.main.pairDevice(opened.client, opened.daemon, "target");
     const survivor = await t.flows.main.pairDevice(opened.client, opened.daemon, "survivor");
     try {
-      await opened.client.call({ type: "device.revoke", payload: { deviceId: target.deviceId } });
+      await act(opened.client, "device.revoke", { deviceId: target.deviceId });
       await mustReject(() => target.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"), "revoked target still acted");
       const reply = await survivor.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(Array.isArray(reply), "unrelated device was disrupted by revoke");
@@ -218,10 +219,10 @@ authCase(
     const narrow = await t.flows.main.pairDevice(opened.client, opened.daemon, "narrow");
     try {
       t.assertions.assert(Array.isArray((await narrow.client.readObject<import("@genehub/proto").DeviceInventory>("devices")).devices), "paired device lost administration");
-      t.assertions.assert((await narrow.client.call({type:"device.invite",payload:null}))?.type === "invite", "paired device lost invitation");
+      t.assertions.assert((Boolean((await act(narrow.client, "device.invite", null))?.expiresAt)), "paired device lost invitation");
       // Revocation fences the caller socket before an ACK can arrive. Observe
       // the durable effect through the independent owner, not that socket.
-      const revoke = narrow.client.call({type:"device.revoke",payload:{deviceId:narrow.deviceId}}).then(() => undefined, () => undefined);
+      const revoke = act(narrow.client, "device.revoke", {deviceId:narrow.deviceId}).then(() => undefined, () => undefined);
       await t.tools.waitUntil(async () => !devicesOf(await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices")).some(d=>d.id===narrow.deviceId), 10000);
       narrow.client.close();
       await revoke;

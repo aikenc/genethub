@@ -31,7 +31,7 @@ function machineSocket({ knowsCode = true }: { knowsCode?: boolean } = {}) {
         if (!knowsCode) return;
         const claim = await sent(socket, "device.claim");
         socket.reply(claim.id, {
-          type: "claimed",
+          type: "action",
           data: {
             machineId: "m_1",
             deviceId: "d_1",
@@ -286,20 +286,19 @@ describe("the machines this browser remembers", () => {
 
 describe("the devices panel", () => {
   it("shows the link next to the code, because cameras need HTTPS", async () => {
-    useWorkbench.setState({
-      client: stubClient(),
-      devices: [
-        {
-          id: "d_1",
-          name: "手机",
-          pairedAt: new Date().toISOString(),
-          lastSeenAt: null,
-          connected: true,
-        },
-      ],
-      remote: { relayUrl: "https://relay.example.com", rendezvousId: "abc", online: true },
-      invite: async () => ({ code: CODE, rendezvousUrl: ENDPOINT, expiresAt: "" }),
-    } as never);
+    const invite = vi.fn(async () => ({ code: CODE, rendezvousUrl: ENDPOINT, expiresAt: "" }));
+    const inventory = {
+      devices: [{ id: "d_1", name: "手机", pairedAt: new Date().toISOString(), connected: true }],
+      remote: { relayUrl: "https://relay.example.com", online: true },
+    };
+    const client = Object.assign(stubClient(), {
+      act: invite,
+      observeObject: (scope: string, listener: (value: typeof inventory) => void) => {
+        if (scope === "devices") listener(inventory);
+        return () => {};
+      },
+    });
+    useWorkbench.setState({ client });
 
     const { DevicesPanel } = await import("./DevicesPanel");
     render(<DevicesPanel origin="https://work.example.com" />);
@@ -309,6 +308,7 @@ describe("the devices panel", () => {
     await waitFor(() => expect(screen.getByTestId("pairing-link")).toHaveTextContent(CODE));
     expect(screen.getByRole("img", { name: "配对二维码" })).toBeInTheDocument();
     expect(screen.getByText("手机")).toBeInTheDocument();
+    expect(invite).toHaveBeenCalledWith("device.invite", null);
   });
 });
 

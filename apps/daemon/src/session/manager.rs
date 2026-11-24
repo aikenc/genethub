@@ -1978,30 +1978,16 @@ impl SessionManager {
         request: &genehub_proto::SessionPageRequest,
         include_archived: bool,
     ) -> Result<genehub_proto::SessionPageResult> {
-        use base64::Engine;
-        #[derive(serde::Serialize, serde::Deserialize)]
-        struct Cursor {
-            version: u8,
-            workspace: Option<String>,
-            archived: bool,
-            #[serde(default)]
-            active_only: bool,
-            activity_revision: Option<String>,
-            at: i64,
-            id: String,
-            owner: String,
-        }
+        use crate::dataplane::sync::{decode_cursor, encode_cursor, SessionPageAnchor};
         let catalog_revision = self.store.catalog_edit(|p| p.revision);
         let active_only = request.active_only.unwrap_or(false);
         let started = std::time::Instant::now();
-        let cursor: Option<Cursor> = request
+        let cursor: Option<SessionPageAnchor> = request
             .cursor
             .as_ref()
-            .map(|raw| -> Result<Cursor> {
+            .map(|raw| -> Result<SessionPageAnchor> {
                 anyhow::ensure!(raw.len() <= 2048, "invalid page cursor");
-                let cursor: Cursor = serde_json::from_slice(
-                    &base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw)?,
-                )?;
+                let cursor: SessionPageAnchor = decode_cursor(raw)?;
                 anyhow::ensure!(
                     cursor.version == 1
                         && cursor.workspace == request.workspace_id
@@ -2102,19 +2088,16 @@ impl SessionManager {
         active_summaries.truncate(request.limit as usize);
         let next_cursor = if more {
             metadata.last().map(|last| {
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-                    serde_json::to_vec(&Cursor {
-                        version: 1,
-                        workspace: request.workspace_id.clone(),
-                        archived: include_archived,
-                        active_only,
-                        activity_revision: activity_revision.clone(),
-                        at: last.updated_at_ms,
-                        id: last.id.clone(),
-                        owner: last.workspace_id.clone(),
-                    })
-                    .expect("serializable cursor"),
-                )
+                encode_cursor(SessionPageAnchor {
+                    version: 1,
+                    workspace: request.workspace_id.clone(),
+                    archived: include_archived,
+                    active_only,
+                    activity_revision: activity_revision.clone(),
+                    at: last.updated_at_ms,
+                    id: last.id.clone(),
+                    owner: last.workspace_id.clone(),
+                })
             })
         } else {
             None
@@ -2403,13 +2386,13 @@ impl SessionManager {
                 next_cursor: None,
             });
         }
-        let end = parse_trunk_cursor(cursor, view.items.len())?;
+        let end = crate::dataplane::sync::before_position(cursor, view.items.len())?;
         let limit = limit.unwrap_or(20).clamp(1, 100) as usize;
         let start = end.saturating_sub(limit);
         Ok(SessionNarrativePage {
             source: view.source,
             items: view.items[start..end].to_vec(),
-            next_cursor: (start > 0).then(|| format!("before:{start}")),
+            next_cursor: crate::dataplane::sync::before_cursor(start),
         })
     }
 
@@ -2421,13 +2404,13 @@ impl SessionManager {
         limit: Option<u32>,
     ) -> Result<SessionRoundPage> {
         let view = self.read_view(session_id, through_round_id).await?;
-        let end = parse_trunk_cursor(cursor, view.rounds.len())?;
+        let end = crate::dataplane::sync::before_position(cursor, view.rounds.len())?;
         let limit = limit.unwrap_or(20).clamp(1, 100) as usize;
         let start = end.saturating_sub(limit);
         Ok(SessionRoundPage {
             source: view.source,
             rounds: view.rounds[start..end].to_vec(),
-            next_cursor: (start > 0).then(|| format!("before:{start}")),
+            next_cursor: crate::dataplane::sync::before_cursor(start),
         })
     }
 
@@ -2694,7 +2677,7 @@ impl SessionManager {
         expand_last_trunk: bool,
     ) -> Result<RoundLayer> {
         let index = self.trunk_index(live, view).await?;
-        let end = parse_trunk_cursor(cursor, index.len())?;
+        let end = crate::dataplane::sync::before_position(cursor, index.len())?;
         let limit = limit.clamp(1, 100) as usize;
         let start = end.saturating_sub(limit);
         let trunks = index[start..end].to_vec();
@@ -2707,7 +2690,7 @@ impl SessionManager {
         Ok(RoundLayer {
             round,
             trunks,
-            next_cursor: (start > 0).then(|| format!("before:{start}")),
+            next_cursor: crate::dataplane::sync::before_cursor(start),
             expanded_trunk,
         })
     }
@@ -5328,18 +5311,6 @@ fn coverage_for_meta(meta: &SessionMeta, retained_items: usize) -> HistoryCovera
             retrieval: RetrievalCapability::Genehub,
             reason: None,
         })
-}
-
-fn parse_trunk_cursor(cursor: Option<&str>, len: usize) -> Result<usize> {
-    let Some(cursor) = cursor else {
-        return Ok(len);
-    };
-    let value = cursor
-        .strip_prefix("before:")
-        .ok_or_else(|| anyhow!("invalid trunk cursor"))?
-        .parse::<usize>()
-        .map_err(|_| anyhow!("invalid trunk cursor"))?;
-    Ok(value.min(len))
 }
 
 impl Live {

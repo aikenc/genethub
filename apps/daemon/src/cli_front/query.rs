@@ -26,45 +26,6 @@ enum Query {
     SessionList(SessionListArguments),
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct CliPageCursor {
-    version: u8,
-    machine_id: String,
-    fingerprint: String,
-    cursor: String,
-}
-
-fn encode_page_cursor(cursor: String, source: &HelloResult) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-        serde_json::to_vec(&CliPageCursor {
-            version: 1,
-            machine_id: source.machine_id.clone(),
-            fingerprint: source.fingerprint.clone(),
-            cursor,
-        })
-        .expect("serializable page cursor"),
-    )
-}
-
-fn decode_page_cursor(raw: &str, source: &HelloResult) -> Result<String, CliFailure> {
-    let invalid = || {
-        CliFailure::invalid_args(
-            "use an unchanged nextCursor returned by session list on this machine",
-        )
-    };
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(raw)
-        .map_err(|_| invalid())?;
-    let cursor: CliPageCursor = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-    if cursor.version != 1
-        || cursor.machine_id != source.machine_id
-        || cursor.fingerprint != source.fingerprint
-    {
-        return Err(invalid());
-    }
-    Ok(cursor.cursor)
-}
-
 pub async fn run(args: &[String], selection: &Selection) -> i32 {
     async { execute(parse(args)?, selection).await }
         .await
@@ -261,16 +222,7 @@ async fn session_list(
     } = args;
     if let Some(raw) = since {
         let rpc = connect_selected(selection).await?;
-        // A cursor this target cannot have issued restarts the scope
-        // instead of failing the caller's sync.
-        let (since, foreign) = if raw == "start" {
-            (None, false)
-        } else {
-            match decode_page_cursor(&raw, rpc.hello()) {
-                Ok(cursor) => (Some(cursor), false),
-                Err(_) => (None, true),
-            }
-        };
+        let since = (raw != "start").then_some(raw);
         let changes: genehub_proto::SessionChangesResult = rpc
             .read_data(
                 "session.changes",
@@ -279,11 +231,10 @@ async fn session_list(
             )
             .await
             .map_err(rpc_error)?;
-        let reset = changes.reset || foreign;
         return Ok(
             json!({"workspaceIds": workspace_ids, "sessions": changes.sessions,
-            "removed": changes.removed, "cursor": encode_page_cursor(changes.cursor, rpc.hello()),
-            "complete": changes.complete, "reset": reset, "machineId": rpc.hello().machine_id}),
+            "removed": changes.removed, "cursor": changes.cursor,
+            "complete": changes.complete, "reset": changes.reset, "machineId": rpc.hello().machine_id}),
         );
     }
     let workspace_id = workspace_ids.pop();
@@ -297,10 +248,7 @@ async fn session_list(
     let rpc = connect_selected(selection).await?;
     let mut request = SessionPageRequest {
         workspace_id: workspace_id.clone(),
-        cursor: cursor
-            .as_deref()
-            .map(|raw| decode_page_cursor(raw, rpc.hello()))
-            .transpose()?,
+        cursor,
         limit: limit.unwrap_or(100),
         active_only: active.then_some(true),
         if_none_match: None,
@@ -311,6 +259,9 @@ async fn session_list(
     let next = loop {
         let page = read_session_page(&rpc, &request, include_archived).await?;
         if let Some(error) = page.error {
+            if error == crate::dataplane::sync::FOREIGN_CURSOR {
+                return Err(CliFailure::invalid_args(error));
+            }
             if limit.is_none()
                 && error == "activity changed; restart activity pages"
                 && restarts < 2
@@ -325,9 +276,7 @@ async fn session_list(
         }
         if limit.is_some() {
             sessions = page.sessions;
-            break page
-                .next_cursor
-                .map(|cursor| encode_page_cursor(cursor, rpc.hello()));
+            break page.next_cursor;
         }
         sessions.extend(page.sessions);
         let Some(next) = page.next_cursor else {

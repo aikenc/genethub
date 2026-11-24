@@ -1,10 +1,10 @@
 use std::path::Path;
 
 use genehub_proto::{
-    AccessReport, AgentSpaceChangePlan, AgentSpacePlanQuery, CallerAuthority, DirectoryListing,
-    ErrorCode, FileAccessInfo, HubMachine, LogEntry, LogTail, ProtocolError, ProviderInfo,
+    AccessReport, AgentSpaceChangePlan, AgentSpacePlanQuery, CallerAuthority, DeviceInventory,
+    DirectoryListing, ErrorCode, FileAccessInfo, HubMachine, LogEntry, LogTail, ProtocolError,
     SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery,
-    SpeechCapabilities, SpeechContextPack, SupportDiagnostics, WorkspaceInfo,
+    SpeechContextPack, SupportDiagnostics, WorkspaceInfo,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -39,8 +39,14 @@ const PROCESS_ROWS: &[(&str, &[&str])] = &[(
     ],
 )];
 
+macro_rules! view_value {
+    ((await $($method:ident).+), $state:ident, $caller:ident, $query:expr) => {{ let () = $query; $state.$($method).+().await }};
+    (($($method:ident).+), $state:ident, $caller:ident, $query:expr) => {{ let () = $query; $state.$($method).+() }};
+    ($handler:ident, $state:ident, $caller:ident, $query:expr) => { $handler($state, $caller, $query).await? };
+}
+
 macro_rules! handlers {
-    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)?);)+) => {
+    ($($scope:literal => ($query:ty, $handler:tt $(=> $output:ty)?, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)?);)+) => {
         pub(crate) fn registered_projection<'a>(
             state: &'a Shared, scope: &str,
         ) -> Option<&'a crate::dataplane::sync::Projection> {
@@ -59,7 +65,8 @@ macro_rules! handlers {
                         code: ErrorCode::BadRequest,
                         message: "invalid view query".into(),
                     })?;
-                    ($key, serde_json::to_value($handler(state, caller, query).await?), rows!($($rows)?))
+                    let value $( : $output )? = view_value!($handler, state, caller, query);
+                    ($key, serde_json::to_value(value), rows!($($rows)?))
                 },)+
                 _ => unreachable!("native views use the same registration for lookup and dispatch"),
             };
@@ -74,17 +81,41 @@ macro_rules! handlers {
 }
 genehub_proto::native_sync_views!(handlers);
 
+pub(crate) fn reply_body(reply: impl serde::Serialize) -> Result<Vec<u8>, ProtocolError> {
+    serde_json::to_vec(&reply).map_err(|error| ProtocolError {
+        code: ErrorCode::Internal,
+        message: error.to_string(),
+    })
+}
+
+pub(crate) fn action_body<T: serde::Serialize>(data: T) -> Result<Vec<u8>, ProtocolError> {
+    #[derive(serde::Serialize)]
+    struct ActionReply<T> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        data: T,
+    }
+    reply_body(ActionReply { kind: "action", data })
+}
+
+macro_rules! action_response {
+    ($result:expr) => { $result.and_then(reply_body) };
+    ($result:expr, $output:ty) => { $result.and_then(|value: $output| action_body(value)) };
+}
+
+use genehub_proto::{DeviceCredential, DeviceInvite};
+
 macro_rules! action_handlers {
-    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal);)+) => {
+    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(=> $output:ty)?);)+) => {
         pub(crate) async fn execute_action(
             state: &Shared, caller: &Principal, action: genehub_proto::registry::NativeAction,
-        ) -> super::ReplyResult {
+        ) -> Result<Vec<u8>, ProtocolError> {
             if !caller.is_full() {
-                return super::rejected(ErrorCode::Forbidden, "this connection does not permit this operation");
+                return super::rejected(ErrorCode::Forbidden, "this connection does not permit this operation").and_then(reply_body);
             }
             let name = action.name();
             let result = match action {
-                $(genehub_proto::registry::NativeAction::$variant(args) => super::$handler(state, caller, args).await,)+
+                $(genehub_proto::registry::NativeAction::$variant(args) => action_response!(super::$handler(state, caller, args).await $(, $output)?),)+
             };
             super::record_operation(state, name, &result);
             result
@@ -99,14 +130,6 @@ async fn agents(
     (): (),
 ) -> Result<Vec<genehub_proto::AgentInfo>, ProtocolError> {
     Ok(super::agent_infos(state).await)
-}
-
-async fn agent_requests(
-    state: &Shared,
-    _: &Principal,
-    (): (),
-) -> Result<Vec<genehub_proto::AgentUserRequest>, ProtocolError> {
-    Ok(state.registry.requests())
 }
 
 async fn devices(
@@ -126,22 +149,6 @@ async fn hub_status_view(
     (): (),
 ) -> Result<genehub_proto::HubStatus, ProtocolError> {
     Ok(hub_status(state).await)
-}
-
-async fn settings(
-    state: &Shared,
-    _: &Principal,
-    (): (),
-) -> Result<genehub_proto::Settings, ProtocolError> {
-    Ok(state.settings().await)
-}
-
-async fn update(
-    state: &Shared,
-    _: &Principal,
-    (): (),
-) -> Result<genehub_proto::UpdateDownload, ProtocolError> {
-    Ok(state.updates.state())
 }
 
 async fn session_creation_receipt(
@@ -385,14 +392,6 @@ async fn session_snapshot(
     .map_err(protocol_failure)
 }
 
-async fn workspaces(
-    state: &Shared,
-    _: &Principal,
-    (): (),
-) -> Result<Vec<WorkspaceInfo>, ProtocolError> {
-    Ok(state.workspaces.list().await)
-}
-
 async fn round_layer(
     state: &Shared,
     _: &Principal,
@@ -446,10 +445,21 @@ async fn session_pages(
                     .into(),
         });
     }
+    use crate::dataplane::sync::{SourceTokens, FOREIGN_CURSOR};
+    let tokens = SourceTokens::new(&state.machine);
     let mut pages = Vec::with_capacity(requests.len());
-    for request in requests {
-        match state.sessions.page(&request, include_archived).await {
-            Ok(page) => pages.push(page),
+    for mut request in requests {
+        let page = async {
+            if let Some(raw) = request.cursor.take() {
+                request.cursor = Some(tokens.decode(&raw).ok_or_else(|| anyhow::anyhow!(FOREIGN_CURSOR))?);
+            }
+            state.sessions.page(&request, include_archived).await
+        }.await;
+        match page {
+            Ok(mut page) => {
+                page.next_cursor = page.next_cursor.as_deref().map(|cursor| tokens.encode(cursor));
+                pages.push(page);
+            }
             Err(error) => pages.push(genehub_proto::SessionPageResult {
                 workspace_id: request.workspace_id,
                 error: Some(format!("{error:#}")),
@@ -481,17 +491,15 @@ async fn session_changes(
             message: "session changes need 1..100 distinct projects and a limit of 1..500".into(),
         });
     }
-    state
-        .sessions
-        .changes(
-            &workspace_ids,
-            since.as_deref(),
-            include_archived,
-            lean,
-            limit,
-        )
+    let tokens = crate::dataplane::sync::SourceTokens::new(&state.machine);
+    let resumed = since.as_deref().and_then(|cursor| tokens.decode(cursor));
+    let mut changes = state.sessions
+        .changes(&workspace_ids, resumed.as_deref(), include_archived, lean, limit)
         .await
-        .map_err(protocol_failure)
+        .map_err(protocol_failure)?;
+    changes.cursor = tokens.encode(&changes.cursor);
+    changes.reset |= since.is_some() && resumed.is_none();
+    Ok(changes)
 }
 
 async fn access(state: &Shared, _: &Principal, (): ()) -> Result<AccessReport, ProtocolError> {
@@ -515,14 +523,6 @@ async fn hub_machines(
         Some(link) => link.machines().await.map_err(protocol_failure),
         None => Ok(Vec::new()),
     }
-}
-
-async fn providers(
-    state: &Shared,
-    _: &Principal,
-    (): (),
-) -> Result<Vec<ProviderInfo>, ProtocolError> {
-    Ok(state.configured_providers().await)
 }
 
 #[derive(Deserialize)]
@@ -610,14 +610,6 @@ async fn speech_runtime_probe(
     (): (),
 ) -> Result<genehub_proto::SpeechRuntimeStatus, ProtocolError> {
     Ok(state.probe_speech_runtime().await)
-}
-
-async fn speech_capabilities(
-    state: &Shared,
-    _: &Principal,
-    (): (),
-) -> Result<SpeechCapabilities, ProtocolError> {
-    Ok(state.speech_capabilities().await)
 }
 
 #[derive(Deserialize)]

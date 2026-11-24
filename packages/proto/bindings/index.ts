@@ -601,6 +601,8 @@ export type DeviceAuth = { deviceId: string,
  */
 nonce: string, proof: string, };
 
+export type DeviceClaimArgs = { code: string, deviceName: string, };
+
 /**
  * What a client keeps after redeeming an invite.
  */
@@ -653,6 +655,8 @@ export type DeviceRemoteChange = { "operation": "attach", relayUrl: string, join
  * Independent node uplinks, 1..4. Omission selects one channel.
  */
 channelCount?: number, } | { "operation": "detach" };
+
+export type DeviceRevokeArgs = { deviceId: string, };
 
 export type DirectoryEntry = { name: string, path: string, };
 
@@ -1070,7 +1074,7 @@ inputModalities?: Array<string>,
  */
 supportsFast: boolean, };
 
-export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs };
+export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "device.remote", "payload": DeviceRemoteChange };
 
 /**
  * How a peer proves possession of an end-to-end secret during carrier setup.
@@ -1333,7 +1337,7 @@ export type RemoteAccessChannel = { id: number, url: string, online: boolean, };
 /**
  * Successful payloads, one per request that returns something.
  */
-export type Reply = { "type": "previewFeedback", "data": PreviewFeedbackResponse } | { "type": "client.debug", "data": ClientDebugResponse } | { "type": "hello", "data": HelloResult } | { "type": "agentTestResult", "data": { passed: boolean, output: string, } } | { "type": "hubStatus", "data": HubStatus } | { "type": "hubClaim", "data": { status: HubStatus, claim: HubClaim, } } | { "type": "hubTicket", "data": HubTicket } | { "type": "invite", "data": DeviceInvite } | { "type": "claimed", "data": DeviceCredential } | { "type": "providerOperation", "data": ProviderOperationReceipt } | { "type": "speechCapabilities", "data": SpeechCapabilities } | { "type": "speechFeedbackReceipt", "data": SpeechFeedbackReceipt } | { "type": "update", "data": UpdateStatus } | { "type": "session", "data": SessionSummary } | { "type": "forkTransfer", "data": ForkTransfer } | { "type": "blobs", "data": Array<BlobPayload> } | { "type": "sessionArtifactUpload", "data": SessionArtifactUpload } | { "type": "sessionArtifact", "data": SessionArtifactBundle } | { "type": "workspace", "data": WorkspaceInfo } | { "type": "fileAccess", "data": FileAccessInfo } | { "type": "accessSetup", "data": AccessSetupResult } | { "type": "gitDiff", "data": { diff: string, } } | { "type": "gitCommit", "data": { commit: string, } } | { "type": "ack" };
+export type Reply = { "type": "previewFeedback", "data": PreviewFeedbackResponse } | { "type": "client.debug", "data": ClientDebugResponse } | { "type": "hello", "data": HelloResult } | { "type": "agentTestResult", "data": { passed: boolean, output: string, } } | { "type": "hubStatus", "data": HubStatus } | { "type": "hubClaim", "data": { status: HubStatus, claim: HubClaim, } } | { "type": "hubTicket", "data": HubTicket } | { "type": "providerOperation", "data": ProviderOperationReceipt } | { "type": "speechCapabilities", "data": SpeechCapabilities } | { "type": "speechFeedbackReceipt", "data": SpeechFeedbackReceipt } | { "type": "update", "data": UpdateStatus } | { "type": "session", "data": SessionSummary } | { "type": "forkTransfer", "data": ForkTransfer } | { "type": "blobs", "data": Array<BlobPayload> } | { "type": "sessionArtifactUpload", "data": SessionArtifactUpload } | { "type": "sessionArtifact", "data": SessionArtifactBundle } | { "type": "workspace", "data": WorkspaceInfo } | { "type": "fileAccess", "data": FileAccessInfo } | { "type": "accessSetup", "data": AccessSetupResult } | { "type": "gitDiff", "data": { diff: string, } } | { "type": "gitCommit", "data": { commit: string, } } | { "type": "ack" };
 
 export type Request = { "type": "preview.feedback", "payload": PreviewFeedbackRequest } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "connection.identity" } | { "type": "agent.refresh" } | { "type": "agent.action", "payload": { agentId: string, actionId: string, } } | { "type": "agent.restart", "payload": { agentId: string, reset: boolean, } } | { "type": "agent.test", "payload": { agentId: string, live: boolean, } } | { "type": "agent.requestAnswer", "payload": { agentId: string, requestId: string, outcome: AgentRequestOutcome, } } | { "type": "session.drafts.replace", "payload": { sessionId: string, drafts: Array<SessionDraft>, } } | { "type": "session.previewAnnotations.edit", "payload": { sessionId: string, } & ({ "operation": "upsert", annotation: PreviewAnnotation, expectedRevision: number, } | { "operation": "remove", ids: Array<string>, expectedRevision?: number, }) } | { "type": "blob.read", "payload": { sessionId: string, blobs: Array<BlobRef>, } } | { "type": "session.send", "payload": { 
 /**
@@ -1376,7 +1380,7 @@ stubEnabled?: boolean, contextEnabled: boolean, pinnedTerms: Array<string>, lang
  * Required when changing project-local correction consent. Optional
  * for wire compatibility with clients that only change prompt terms.
  */
-workspaceId?: string, } } | { "type": "speech.runtime.configure", "payload": { command: string | null, args: Array<string>, } } | { "type": "speech.feedback.record", "payload": { workspaceId: string, requestId: string, contextSnapshotId: string, candidates: Array<SpeechCandidate>, selectedCandidateId: string, rejectedCandidateId?: string, scope?: SpeechFeedbackScope, scoreKind: SpeechScoreKind, } } | { "type": "update.check" } | { "type": "update.appCheck" } | { "type": "update.download" } | { "type": "update.dismiss" } | { "type": "hub.pair", "payload": { hubUrl: string, displayName: string | null, } } | { "type": "hub.trial", "payload": { hubUrl: string, displayName: string | null, } } | { "type": "hub.claimLink" } | { "type": "hub.connect", "payload": { machineId: string, } } | { "type": "hub.unpair" } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": { code: string, deviceName: string, } } | { "type": "device.revoke", "payload": { deviceId: string, } } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "workspace.open", "payload": { root: string, } } | { "type": "workspace.addRoot", "payload": { workspaceId: string, root: string, } } | { "type": "workspace.create", "payload": { root: string, name: string, } } | { "type": "workspace.rename", "payload": { workspaceId: string, name: string, } } | { "type": "workspace.lifecycle", "payload": { workspaceId: string, operation: WorkspaceLifecycle, stop?: boolean, } } | { "type": "directory.mkdir", "payload": { parent: string, name: string, } } | { "type": "fileAccess.configure", "payload": { expectedRevision: string, additionalDirectories: Array<string>, } } | { "type": "access.request", "payload": { ids?: Array<string>, } } | { "type": "file.edit", "payload": { workspaceId: string, } & ({ "kind": "file", path: string, content: string, } | { "kind": "folder", path: string, } | { "kind": "transfer", from: string, to: string, moveSource?: boolean, } | { "kind": "remove", paths: Array<string>, }) } | { "type": "git.diff", "payload": { workspaceId: string, path: string | null, } } | { "type": "git.commit", "payload": { workspaceId: string, message: string, 
+workspaceId?: string, } } | { "type": "speech.runtime.configure", "payload": { command: string | null, args: Array<string>, } } | { "type": "speech.feedback.record", "payload": { workspaceId: string, requestId: string, contextSnapshotId: string, candidates: Array<SpeechCandidate>, selectedCandidateId: string, rejectedCandidateId?: string, scope?: SpeechFeedbackScope, scoreKind: SpeechScoreKind, } } | { "type": "update.check" } | { "type": "update.appCheck" } | { "type": "update.download" } | { "type": "update.dismiss" } | { "type": "hub.pair", "payload": { hubUrl: string, displayName: string | null, } } | { "type": "hub.trial", "payload": { hubUrl: string, displayName: string | null, } } | { "type": "hub.claimLink" } | { "type": "hub.connect", "payload": { machineId: string, } } | { "type": "hub.unpair" } | { "type": "workspace.open", "payload": { root: string, } } | { "type": "workspace.addRoot", "payload": { workspaceId: string, root: string, } } | { "type": "workspace.create", "payload": { root: string, name: string, } } | { "type": "workspace.rename", "payload": { workspaceId: string, name: string, } } | { "type": "workspace.lifecycle", "payload": { workspaceId: string, operation: WorkspaceLifecycle, stop?: boolean, } } | { "type": "directory.mkdir", "payload": { parent: string, name: string, } } | { "type": "fileAccess.configure", "payload": { expectedRevision: string, additionalDirectories: Array<string>, } } | { "type": "access.request", "payload": { ids?: Array<string>, } } | { "type": "file.edit", "payload": { workspaceId: string, } & ({ "kind": "file", path: string, content: string, } | { "kind": "folder", path: string, } | { "kind": "transfer", from: string, to: string, moveSource?: boolean, } | { "kind": "remove", paths: Array<string>, }) } | { "type": "git.diff", "payload": { workspaceId: string, path: string | null, } } | { "type": "git.commit", "payload": { workspaceId: string, message: string, 
 /**
  * Empty means "everything currently changed".
  */
@@ -2089,13 +2093,11 @@ export type SupportDiagnostics = { version: number, capturedAt: string, daemonVe
 /**
  * Each stream starts with a snapshot, an equal-version confirmation, or a
  * repair of the advertised cached keys. A message with complete=false has
- * more parts. Field edits on updates require the last applied base_version.
+ * more parts. Updates require the last confirmed base_version.
  */
 export type SyncBatch = { version: string, baseVersion?: string, reset: boolean, complete: boolean, ops: Array<SyncOp>, };
 
-export type SyncEdit = { "op": "put", path: Array<string>, value: unknown, } | { "op": "remove", path: Array<string>, };
-
-export type SyncOp = { "op": "put", key: string, value: unknown, } | { "op": "remove", key: string, } | { "op": "patch", key: string, edits: Array<SyncEdit>, };
+export type SyncOp = { "op": "put", key: string, value: unknown, } | { "op": "remove", key: string, };
 
 export type SyncRead = { scope: string, query?: unknown, watch: boolean, known: string | null, knownItems?: { [key in string]?: string }, };
 

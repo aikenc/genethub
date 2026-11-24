@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
-    ErrorCode, ExchangeRequestHead, ExchangeResponseHead, ProtocolError, ProtocolIdentity, Reply,
+    ErrorCode, ExchangeRequestHead, ExchangeResponseHead, ProtocolError, ProtocolIdentity,
     Request, TransportKind, CALL_METHOD, PROTOCOL_IDENTITY_METHOD, WEB_PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
@@ -423,10 +423,7 @@ impl ServerStream {
             return;
         }
         self.local_finished = true;
-        let _ = self
-            .writer
-            .send(reset_frame(self.id, code))
-            .await;
+        let _ = self.writer.send(reset_frame(self.id, code)).await;
         let _ = self.commands.send(EndpointCommand::Retire(self.id)).await;
     }
 }
@@ -707,7 +704,10 @@ fn refuse_inbound(
     writer: &Writer,
     stream_id: u32,
 ) -> Result<()> {
-    if let Some(handler) = streams.get(&stream_id).and_then(|stream| stream.handler.as_ref()) {
+    if let Some(handler) = streams
+        .get(&stream_id)
+        .and_then(|stream| stream.handler.as_ref())
+    {
         handler.abort();
     }
     streams.remove(&stream_id);
@@ -1067,16 +1067,8 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
         "call request decoded"
     );
     if let Some(invite_id) = services.access.bootstrap_invite.as_deref() {
-        let claim = match &call {
-            CallOperation::Legacy(request) => match request.as_ref() {
-                Request::DeviceClaim {
-                    code, device_name, ..
-                } => Some((code, device_name)),
-                _ => None,
-            },
-            CallOperation::Native(_) => None,
-        };
-        let Some((code, device_name)) = claim else {
+        let CallOperation::Native(genehub_proto::registry::NativeAction::DeviceClaim(args)) = call
+        else {
             return send_error(
                 stream,
                 401,
@@ -1085,7 +1077,7 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
             )
             .await;
         };
-        if code != invite_id {
+        if args.code != invite_id {
             return send_error(
                 stream,
                 401,
@@ -1097,13 +1089,13 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
         let reply = match services
             .state
             .devices
-            .claim_authenticated(invite_id, device_name)
+            .claim_authenticated(invite_id, &args.device_name)
         {
             Ok((mut credential, _)) => {
                 credential.machine_name = crate::link::default_display_name();
                 credential.machine_id = services.state.machine.machine_id.clone();
                 credential.fingerprint = services.state.machine.fingerprint();
-                Reply::Claimed(credential)
+                router::views::action_body(credential)
             }
             Err(error) => {
                 return send_error(stream, 401, ErrorCode::Unauthorized, format!("{error:#}")).await
@@ -1164,13 +1156,11 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
             *request,
         )
         .await
+        .and_then(router::views::reply_body)
     }
     .instrument(span)
     .await;
-    match handled {
-        Ok(reply) => send_reply(stream, reply).await,
-        Err(error) => send_protocol_error(stream, error).await,
-    }
+    send_reply(stream, handled).await
 }
 
 pub(super) fn diagnostic_id(metadata: &serde_json::Value) -> Option<String> {
@@ -1183,9 +1173,12 @@ fn diagnostic_operation(metadata: &serde_json::Value) -> Option<String> {
 
 fn diagnostic_field(metadata: &serde_json::Value, key: &str, limit: usize) -> Option<String> {
     let value = metadata.get(key)?.as_str()?;
-    (!value.is_empty() && value.len() <= limit
-        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')))
-        .then(|| value.to_owned())
+    (!value.is_empty()
+        && value.len() <= limit
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')))
+    .then(|| value.to_owned())
 }
 
 fn support_stream_operation(method: &str) -> Option<&'static str> {
@@ -1211,8 +1204,11 @@ fn support_status_code(status: Option<u16>, transport_error: bool) -> Option<&'s
     }
 }
 
-async fn send_reply(stream: &mut ServerStream, reply: Reply) -> Result<()> {
-    let body = serde_json::to_vec(&reply)?;
+async fn send_reply(stream: &mut ServerStream, reply: Result<Vec<u8>, ProtocolError>) -> Result<()> {
+    let body = match reply {
+        Ok(body) => body,
+        Err(error) => return send_protocol_error(stream, error).await,
+    };
     tracing::debug!(
         target: "diagnostic",
         operation = stream.diagnostic_operation.as_deref().unwrap_or("rpc"),

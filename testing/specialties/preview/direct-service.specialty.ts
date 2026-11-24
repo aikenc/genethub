@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { spawn } from "node:child_process";
 import { cp, writeFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -64,7 +65,7 @@ requiredArtifacts:["genehub-host-local","genehub_guest.wasm"],
     try{
       const hidden=await narrow.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:opened.workspaceId});
       t.assertions.assert(Array.isArray(hidden)&&hidden.some(p=>p.service),"complete paired device lost service metadata");
-      await t.assertions.expectProtocolCode(() => narrow.client.call({type:"device.invite",payload:{grants:["read"]}}), "badRequest");
+      await t.assertions.expectProtocolCode(() => act(narrow.client, "device.invite", {grants:["read"]}), "badRequest");
     }finally{narrow.client.close()}
     const bytes=new Uint8Array(90000);for(let i=0;i<bytes.length;i++)bytes[i]=i%251;
     const response=await active.fetch('/api/demo/echo',{method:'POST',body:bytes});

@@ -1,4 +1,5 @@
 import { Client, type WebSocketLike } from "../protocol/client";
+import { act } from "../protocol/scopes";
 import type { PairedMachine } from "./machines";
 
 /** Redeems one invitation over the same v3 E2EE data plane as every client. */
@@ -32,14 +33,7 @@ export async function claimMachine(
     const ready = waitForReady(client, deadlines.connectTimeoutMs ?? 10_000);
     client.connect();
     await ready;
-    const reply = await client.call({
-      type: "device.claim",
-      payload: { code: inviteId, deviceName },
-    });
-    if (reply?.type !== "claimed") {
-      throw new Error("配对时收到了预料之外的回复");
-    }
-    const claimed = reply.data;
+    const claimed = await act(client, "device.claim", { code: inviteId, deviceName });
     return {
       machineId: claimed.machineId,
       name: claimed.machineName,

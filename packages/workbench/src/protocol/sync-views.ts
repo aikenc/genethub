@@ -4,7 +4,6 @@ import type {
 } from "@genehub/proto";
 import routes from "@genehub/proto/sync-registry" with { type: "json" };
 import { DataPlaneError } from "../dataplane";
-import { applySyncUpdate } from "./sync";
 
 export function fileTreeFromSync(objects: ReadonlyMap<string, unknown>): FileNode {
   const seen = new Set<string>();
@@ -37,11 +36,8 @@ export interface DirectoryBatch {
   scopeErrors: CatalogScopeError[] | null;
 }
 
-// Match the stream writer's bounded set of possible patch bases.
-const DIRECTORY_BASE_KEYS = 512;
-
 export function directoryBatchFromSync(
-  message: SyncBatch, bases: Map<string, CatalogSessionRow | CatalogWorkspaceRow>,
+  message: SyncBatch,
   initial: boolean, first: boolean, previous?: number,
 ): DirectoryBatch {
   const revision = Number(message.version);
@@ -62,24 +58,20 @@ export function directoryBatchFromSync(
     const parts: unknown = JSON.parse(operation.key);
     if (!Array.isArray(parts) || !parts.every(part => typeof part === "string")) throw new DataPlaneError("invalid directory sync key");
     const [kind, a, b] = parts as string[];
-    if (operation.op === "put" || operation.op === "patch") {
-      const track = bases.has(operation.key) || bases.size < DIRECTORY_BASE_KEYS;
+    if (operation.op === "put") {
       if (kind === "session" && a && b && parts.length === 3) {
-        const row = applySyncUpdate(bases.get(operation.key), operation, message) as CatalogSessionRow;
+        const row = operation.value as CatalogSessionRow;
         if (row?.summary?.id !== b || row.summary.workspaceId !== a) throw new DataPlaneError("invalid directory session");
-        if (track) bases.set(operation.key, row);
         batch.sessions.push(row);
         continue;
       }
       if (kind === "workspace" && a && parts.length === 2) {
-        const row = applySyncUpdate(bases.get(operation.key), operation, message) as CatalogWorkspaceRow;
+        const row = operation.value as CatalogWorkspaceRow;
         if (row?.workspace?.id !== a) throw new DataPlaneError("invalid directory workspace");
-        if (track) bases.set(operation.key, row);
         batch.workspaces.push(row);
         continue;
       }
-      if (operation.op === "patch") throw new DataPlaneError("invalid directory patch key");
-      if (kind === "active" && a && b && parts.length === 3 && typeof operation.value === "boolean") {
+        if (kind === "active" && a && b && parts.length === 3 && typeof operation.value === "boolean") {
         (operation.value ? batch.active : batch.inactive).push({ workspaceId: a, id: b });
         continue;
       }
@@ -90,12 +82,10 @@ export function directoryBatchFromSync(
     }
     if (operation.op === "remove") {
       if (kind === "session" && a && b && parts.length === 3) {
-        bases.delete(operation.key);
         batch.removedSessions.push({ workspaceId: a, id: b });
         continue;
       }
       if (kind === "workspace" && a && parts.length === 2) {
-        bases.delete(operation.key);
         batch.removedWorkspaces.push(a);
         continue;
       }

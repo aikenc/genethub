@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { createHash } from "node:crypto";
 import { writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -46,7 +47,7 @@ defineSpecialty({
     const readOnly = await t.flows.main.pairDevice(o.client, o.daemon, "pool-read-only");
     try { t.assertions.assert(Array.isArray((await readOnly.client.readObject<import("@genehub/proto").DeviceInventory>("devices")).devices), "paired pool peer lost identity"); }
     finally { readOnly.client.close(); }
-    await o.client.call({ type: "device.revoke", payload: { deviceId: paired.deviceId } });
+    await act(o.client, "device.revoke", { deviceId: paired.deviceId });
     await t.tools.waitUntil(() => peers.every(p => p.connectionState !== "ready"), 5000);
     const status = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
     t.assertions.assert(Array.isArray(status?.devices) && status.remote.channels?.length === 4, "invalid requests or revocation mutated node configuration");

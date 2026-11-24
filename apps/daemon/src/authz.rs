@@ -60,8 +60,7 @@ impl Principal {
                 request,
                 Request::ConnectionIdentity | Request::PreviewFeedback(_)
             ),
-            Self::Pairing => matches!(request, Request::DeviceClaim { .. }),
-            Self::RevokedDevice { .. } | Self::Unauthenticated => false,
+            Self::Pairing | Self::RevokedDevice { .. } | Self::Unauthenticated => false,
             _ => self.is_full(),
         }
     }

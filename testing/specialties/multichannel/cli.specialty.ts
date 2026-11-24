@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { existsSync, readFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { configureRelay, defineSpecialty, startRelay, startFaultLink, runGenetAsync, parseJson } from "../../framework/public.ts";
@@ -24,10 +25,10 @@ defineSpecialty({
   try {
     const started = await runGenetAsync(o.daemon.genet, ["daemon", "start"], cliEnv);
     if (started.code !== 0) throw new Error("CLI coordinator failed to start");
-    const invite = await o.client.call({ type: "device.invite", payload: null });
-    if (invite?.type !== "invite") throw new Error("invitation failed");
+    const invite = await act(o.client, "device.invite", null);
+    if (!(Boolean(invite?.expiresAt))) throw new Error("invitation failed");
     const data = await t.stage("pair", async () => {
-    const paired = await runGenetAsync(o.daemon.genet, ["machine", "pair", invite.data.code, "--endpoint", link.url, "--name", "network-cli"], cliEnv);
+    const paired = await runGenetAsync(o.daemon.genet, ["machine", "pair", invite.code, "--endpoint", link.url, "--name", "network-cli"], cliEnv);
     if (paired.code !== 0) {
       const error = parseJson(paired.stdout).error as { code?: string; message?: string } | undefined;
       throw new Error(`public CLI pairing failed: code=${error?.code} message=${String(error?.message).replace(/https?:\/\/\S+|wss?:\/\/\S+/g, "[endpoint]").slice(0, 500)}`);

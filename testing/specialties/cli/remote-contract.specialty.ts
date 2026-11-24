@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { configureRelay, defineSpecialty, parseJson, runGenetAsync, startRelay, type CaseContext } from "../../framework/public.ts";
@@ -21,8 +22,8 @@ async function fixture(t:CaseContext,run:(f:{opened:Opened;caller:Opened;machine
     await configureRelay(opened.client, {relayUrl:relay.origin,joinToken:relay.joinToken,channelCount:1});
     let endpoint="";
     await t.tools.waitUntil(async()=>{const r=await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");if(!Array.isArray(r?.devices))return false;endpoint=r.remote.rendezvousUrl??"";return r.remote.online&&endpoint!=="";},15000);
-    const invite=await opened.client.call({type:"device.invite",payload:null});if(invite?.type!=="invite")throw new Error("no invite");
-    const paired=await cli(["machine","pair",invite.data.code,"--endpoint",endpoint,"--name","TS CLI parity"]);
+    const invite=await act(opened.client, "device.invite", null);if(!(Boolean(invite?.expiresAt)))throw new Error("no invite");
+    const paired=await cli(["machine","pair",invite.code,"--endpoint",endpoint,"--name","TS CLI parity"]);
     const pairedReply=parseJson(paired.stdout) as unknown as Reply;
     t.assertions.assert(paired.code===0,"CLI pairing failed");
     const machine=pairedReply.data.machine.machineId as string;
@@ -84,7 +85,7 @@ check("rejected-then-restored","A rejected peer proof is not called revocation; 
   if(recovered.code!==0||(parseJson(recovered.stdout) as unknown as Reply).data.source!=="remoteDaemon")throw new Error("the existing pairing did not recover");
 });
 check("revoked","A revoked device remains denied without inferring more than the peer reports",async({opened,machine,device,cli})=>{
-  await opened.client.call({type:"device.revoke",payload:{deviceId:device}});
+  await act(opened.client, "device.revoke", {deviceId:device});
   const result=await cli(["session","list","--active","--machine",machine]);const reply=parseJson(result.stdout) as unknown as Reply;
   // Device removal is reported by the peer as the same generic admission
   // refusal as an invalid proof. Only an explicit Fabric Revoked can prove

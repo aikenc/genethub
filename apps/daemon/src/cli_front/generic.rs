@@ -480,7 +480,7 @@ async fn call_alias(
                 super::rpc::tagged_data(reply, "agentTestResult").map_err(query::rpc_error)?;
             Ok(json!({"agentId": args["agentId"], "passed": passed, "output": output}))
         }
-        AliasResult::Invite if tag == "invite" => {
+        AliasResult::Invite if tag == "action" => {
             let ticket = &reply["data"];
             let next = ticket["rendezvousUrl"].as_str().map(|url| format!(
                     "on the other machine: genet machine pair {} --endpoint {url}",
@@ -490,7 +490,7 @@ async fn call_alias(
                 json!({"code": ticket["code"], "expiresAt": ticket["expiresAt"], "endpoint": ticket["rendezvousUrl"], "next": next}),
             )
         }
-        AliasResult::Invite => Err(query::unexpected_type("invite", tag)),
+        AliasResult::Invite => Err(query::unexpected_type("action", tag)),
     }
 }
 

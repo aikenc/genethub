@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -807,12 +808,12 @@ defineSpecialty(
         return Array.isArray(devices?.devices) && devices.remote.online === true;
       }, 20_000);
 
-      const invite = await opened.client.call({ type: "device.invite", payload: null });
-      t.assertions.assert(invite?.type === "invite", `device.invite returned ${invite?.type}`);
-      if (invite?.type !== "invite") {
-        throw new Error(`device.invite returned ${invite?.type}`);
+      const invite = await act(opened.client, "device.invite", null);
+      t.assertions.assert((Boolean(invite?.expiresAt)), `device.invite returned ${(invite ? 'present' : 'missing')}`);
+      if (!(Boolean(invite?.expiresAt))) {
+        throw new Error(`device.invite returned ${(invite ? 'present' : 'missing')}`);
       }
-      const code = invite.data.code;
+      const code = invite.code;
       const split = code.indexOf(".");
       t.assertions.assert(split > 0, "device invite is not inviteId.secret");
       const routedRendezvous = clientLink.urlFor(rendezvous);
@@ -823,15 +824,12 @@ defineSpecialty(
       });
       let credential: { deviceId: string; secret: string };
       try {
-        const claimed = await pairing.call({
-          type: "device.claim",
-          payload: { code: code.slice(0, split), deviceName: "neteff-remote" },
-        });
-        t.assertions.assert(claimed?.type === "claimed", `device.claim returned ${claimed?.type}`);
-        if (claimed?.type !== "claimed") {
-          throw new Error(`device.claim returned ${claimed?.type}`);
+        const claimed = await act(pairing, "device.claim", { code: code.slice(0, split), deviceName: "neteff-remote" });
+        t.assertions.assert((Boolean(claimed?.deviceId)), `device.claim returned ${(claimed ? 'present' : 'missing')}`);
+        if (!(Boolean(claimed?.deviceId))) {
+          throw new Error(`device.claim returned ${(claimed ? 'present' : 'missing')}`);
         }
-        credential = claimed.data;
+        credential = claimed;
       } finally {
         pairing.close();
       }
@@ -1004,9 +1002,9 @@ async function pairRelayedDevice(
   url: string,
   deviceName: string,
 ): Promise<{ deviceId: string; secret: string }> {
-  const invite = await opened.client.call({ type: "device.invite", payload: null });
-  if (invite?.type !== "invite") throw new Error(`device.invite returned ${invite?.type}`);
-  const code = invite.data.code;
+  const invite = await act(opened.client, "device.invite", null);
+  if (!(Boolean(invite?.expiresAt))) throw new Error(`device.invite returned ${(invite ? 'present' : 'missing')}`);
+  const code = invite.code;
   const split = code.indexOf(".");
   if (split <= 0) throw new Error("device invite is not inviteId.secret");
   const pairing = await connectProductClient({
@@ -1015,12 +1013,9 @@ async function pairRelayedDevice(
     name: `${deviceName}-pairing`,
   });
   try {
-    const claimed = await pairing.call({
-      type: "device.claim",
-      payload: { code: code.slice(0, split), deviceName },
-    });
-    if (claimed?.type !== "claimed") throw new Error(`device.claim returned ${claimed?.type}`);
-    return claimed.data;
+    const claimed = await act(pairing, "device.claim", { code: code.slice(0, split), deviceName });
+    if (!(Boolean(claimed?.deviceId))) throw new Error(`device.claim returned ${(claimed ? 'present' : 'missing')}`);
+    return claimed;
   } finally {
     pairing.close();
   }

@@ -27,7 +27,12 @@ pub struct ViewRegistration {
 
 macro_rules! view {
     ($scope:literal, $mode:expr) => {
-        ViewRegistration { scope: $scope, mode: $mode, object: None, human_only: false }
+        ViewRegistration {
+            scope: $scope,
+            mode: $mode,
+            object: None,
+            human_only: false,
+        }
     };
 }
 
@@ -44,18 +49,18 @@ macro_rules! native_sync_views {
     ($register:ident) => {
         $register! {
             "agents" => ((), agents, "agents", false, NativeWatch: agent_sync; &[("", &["/id"])]);
-            "agent-requests" => ((), agent_requests, "requests", false, NativeWatch: registry.request_sync.view @ true; &[("", &["/agentId", "/id"])]);
-            "devices" => ((), devices, "inventory", false, NativeWatch: devices.projection; &[("devices", &["/id"])]);
+            "agent-requests" => ((), (registry.requests), "requests", false, NativeWatch: registry.request_sync.view @ true; &[("", &["/agentId", "/id"])]);
+            "devices" => ((), devices => DeviceInventory, "inventory", false, NativeWatch: devices.projection; &[("devices", &["/id"])]);
             "processes" => (Option<WorkspaceQuery>, processes, "processes", false, Processes: processes.projection; PROCESS_ROWS);
             "access" => ((), access, "access", false);
             "file-access" => ((), file_access, "fileAccess", false);
             "hub-status" => ((), hub_status_view, "status", false, NativeWatch: hub_sync);
-            "settings" => ((), settings, "settings", false, NativeWatch: settings_sync);
-            "update" => ((), update, "download", false, NativeWatch: updates.projection);
+            "settings" => ((), (await settings), "settings", false, NativeWatch: settings_sync);
+            "update" => ((), (updates.state), "download", false, NativeWatch: updates.projection);
             "hub-machines" => ((), hub_machines, "machines", false);
-            "providers" => ((), providers, "providers", false);
+            "providers" => ((), (await configured_providers), "providers", false);
             "session.creationReceipt" => (SessionCreateArgs, session_creation_receipt, "receipt", false);
-            "workspace-list" => ((), workspaces, "workspaces", false; &[("", &["/id"])]);
+            "workspace-list" => ((), (await workspaces.list), "workspaces", false; &[("", &["/id"])]);
             "session.summary" => (SessionQuery, session_summary, "summary", false);
             "session.history" => (SnapshotQuery, session_snapshot, "snapshot", true; &[("items", &["/id"]), ("rounds", &["/roundId"])]);
             "session.components" => (HistoryQuery, history_components, "components", true);
@@ -76,7 +81,7 @@ macro_rules! native_sync_views {
             "agentSpace.changePlan" => (AgentSpacePlanQuery, agent_space_change_plan, "plan", false);
             "agentSpace.receipt" => (AgentSpaceReceiptQuery, agent_space_receipt, "receipt", false);
             "speech.runtime.probe" => ((), speech_runtime_probe, "status", false);
-            "speech-capabilities" => ((), speech_capabilities, "capabilities", false);
+            "speech-capabilities" => ((), (await speech_capabilities), "capabilities", false);
             "agent-logs" => (AgentLogQuery, agent_logs, "lines", true);
             "caller.authority" => ((), caller_authority, "authority", false);
             "diagnostics.snapshot" => ((), diagnostics, "diagnostics", false);
@@ -100,7 +105,7 @@ macro_rules! native_mode {
 }
 
 macro_rules! registrations {
-    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)?);)+) => {
+    ($($scope:literal => ($query:ty, $handler:tt $(=> $output:ty)?, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)?);)+) => {
         const NATIVE_READS: &[ViewRegistration] = &[$(ViewRegistration {
             scope: $scope, mode: native_mode!($($mode: $($source).+)?), object: Some(($key, $bulk)), human_only: false $(|| $human)?,
         },)+];
@@ -128,12 +133,23 @@ macro_rules! native_sync_actions {
         $register! {
             "agentSpace.configure" => (AgentSpaceConfigure, AgentSpaceConfigureArgs, configure_agent_space, "actionId", true);
             "session.create" => (SessionCreate, Box<SessionCreateArgs>, create_session, "creationId", false);
+            "device.invite" => (DeviceInvite, Option<serde_json::Value>, device_invite, "", false => DeviceInvite);
+            "device.claim" => (DeviceClaim, DeviceClaimArgs, device_claim, "", false => DeviceCredential);
+            "device.revoke" => (DeviceRevoke, DeviceRevokeArgs, device_revoke, "", false => ());
+            "device.remote" => (DeviceRemote, DeviceRemoteChange, device_remote, "", false => ());
         }
     };
 }
 
+#[cfg(test)]
+macro_rules! result_name {
+    ($name:literal, $output:ty) => {
+        $name
+    };
+}
+
 macro_rules! register_actions {
-    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal);)+) => {
+    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(=> $output:ty)?);)+) => {
         #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
         #[serde(tag = "type", content = "payload")]
         #[ts(export, export_to = "index.ts")]
@@ -147,22 +163,22 @@ macro_rules! register_actions {
             }
         }
 
+        #[cfg(test)]
+        const RESULT_ACTIONS: &[&str] = &[$($(result_name!($name, $output),)?)+];
+
         const NATIVE_ACTIONS: &[(&str, &str, bool)] = &[$(($name, $receipt, $guard),)+];
     }
 }
-use crate::{AgentSpaceConfigureArgs, SessionCreateArgs};
+use crate::{
+    AgentSpaceConfigureArgs, DeviceClaimArgs, DeviceRemoteChange, DeviceRevokeArgs,
+    SessionCreateArgs,
+};
 native_sync_actions!(register_actions);
 
-pub(crate) fn native_action_receipt(name: &str) -> Option<&'static str> {
+pub(crate) fn native_action(name: &str) -> Option<(&'static str, bool)> {
     NATIVE_ACTIONS
         .iter()
-        .find_map(|&(action, receipt, _)| (action == name).then_some(receipt))
-}
-
-pub(crate) fn native_action_guard(name: &str) -> bool {
-    NATIVE_ACTIONS
-        .iter()
-        .any(|&(action, _, guard)| action == name && guard)
+        .find_map(|&(action, receipt, guard)| (action == name).then_some((receipt, guard)))
 }
 
 pub(crate) const CALL_SUBJECTS: &[(&str, &str)] = &[
@@ -180,6 +196,56 @@ pub(crate) const CALL_RECEIPTS: &[(&str, &str)] = &[("session.send", "messageId"
 mod tests {
     use super::*;
     use std::{collections::BTreeMap, path::PathBuf};
+
+    fn binding_dir() -> PathBuf {
+        let dir = std::env::var_os("TS_RS_EXPORT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bindings"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn export_registered_types() {
+        use crate::*;
+        use ts_rs::{TypeVisitor, TS};
+
+        #[derive(Default)]
+        struct Types(std::collections::BTreeSet<String>);
+        impl TypeVisitor for Types {
+            fn visit<T: TS + 'static + ?Sized>(&mut self) {
+                if T::output_path().is_some() {
+                    self.0.insert(T::name());
+                }
+            }
+        }
+        let mut types = Types::default();
+        macro_rules! views {
+            ($($scope:literal => ($query:ty, $handler:tt $(=> $value:ty)?, $key:literal, $bulk:literal $($rest:tt)*);)+) => {
+                vec![$($({
+                    types.visit::<$query>();
+                    types.visit::<$value>();
+                    format!("  {scope:?}: {{ query: {query}; value: {value} }};", scope = $scope,
+                        query = <$query as TS>::name(), value = <$value as TS>::name())
+                },)?)+]
+            };
+        }
+        macro_rules! actions {
+            ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(=> $output:ty)?);)+) => {
+                vec![$($({
+                    types.visit::<$output>();
+                    format!("  {:?}: {};", $name, <$output as TS>::name())
+                },)?)+]
+            };
+        }
+        let views = native_sync_views!(views).join("\n");
+        let results = native_sync_actions!(actions).join("\n");
+        let names = types.0.into_iter().collect::<Vec<_>>().join(", ");
+        let content = format!(
+            "// Generated by genehub-proto's registry test.\nimport type {{ {names} }} from './index.js';\n\nexport interface RegisteredViews {{\n{views}\n}}\n\nexport interface RegisteredActionResults {{\n{results}\n}}\n"
+        );
+        std::fs::write(binding_dir().join("sync-types.ts"), content).unwrap();
+    }
 
     #[test]
     fn export_bindings_sync_registry() {
@@ -200,15 +266,13 @@ mod tests {
             "scopes": scopes, "bulkReads": bulk_reads, "nativeKeys": native_keys,
             "call": {
                 "subjects": CALL_SUBJECTS,
+                "resultActions": RESULT_ACTIONS,
                 "guards": CALL_GUARDS.iter().copied().chain(NATIVE_ACTIONS.iter().filter_map(|&(name, _, guard)| guard.then_some(name))).collect::<Vec<_>>(),
-                "receipts": CALL_RECEIPTS.iter().copied().chain(NATIVE_ACTIONS.iter().map(|&(name, receipt, _)| (name, receipt))).collect::<BTreeMap<_, _>>(),
+                "receipts": CALL_RECEIPTS.iter().copied().chain(NATIVE_ACTIONS.iter().filter_map(|&(name, receipt, _)| (!receipt.is_empty()).then_some((name, receipt)))).collect::<BTreeMap<_, _>>(),
                 "nativeActions": NATIVE_ACTIONS.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(),
             },
         });
-        let dir = std::env::var_os("TS_RS_EXPORT_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bindings"));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = binding_dir();
         let mut wire = serde_json::to_string_pretty(&routes).unwrap();
         wire.push('\n');
         std::fs::write(dir.join("sync-registry.json"), wire).unwrap();

@@ -608,12 +608,9 @@ export async function pairDevice(
   daemon: DaemonHandle,
   name = "ported-laptop",
 ): Promise<{ client: ProductSession["client"]; deviceId: string; credential: DeviceCredential }> {
-  const invite = await owner.call({
-    type: "device.invite",
-    payload: null,
-  });
-  if (invite?.type !== "invite") throw new Error("device.invite failed");
-  const code = invite.data.code;
+  const invite = await act(owner, "device.invite", null);
+  if (!(Boolean(invite?.expiresAt))) throw new Error("device.invite failed");
+  const code = invite.code;
   const split = code.indexOf(".");
   if (split < 0) throw new Error("invite code is not inviteId.secret");
   const inviteId = code.slice(0, split);
@@ -625,21 +622,18 @@ export async function pairDevice(
     name: "genehub-pairing",
   });
   try {
-    const claimed = await pairing.call({
-      type: "device.claim",
-      payload: { code: inviteId, deviceName: name },
-    });
-    if (claimed?.type !== "claimed") throw new Error("device.claim failed");
+    const claimed = await act(pairing, "device.claim", { code: inviteId, deviceName: name });
+    if (!(Boolean(claimed?.deviceId))) throw new Error("device.claim failed");
     const client = await connectProductClient({
       url: endpoint.url,
-      credential: { deviceId: claimed.data.deviceId, secret: claimed.data.secret },
+      credential: { deviceId: claimed.deviceId, secret: claimed.secret },
       name,
       redial: async () => ({
         url: daemonEndpoint(daemon).url,
-        credential: { deviceId: claimed.data.deviceId, secret: claimed.data.secret },
+        credential: { deviceId: claimed.deviceId, secret: claimed.secret },
       }),
     });
-    return { client, deviceId: claimed.data.deviceId, credential: claimed.data };
+    return { client, deviceId: claimed.deviceId, credential: claimed };
   } finally {
     pairing.close();
   }
@@ -674,12 +668,9 @@ export async function claimDeviceInvite(
     name: "genehub-pairing",
   });
   try {
-    const claimed = await pairing.call({
-      type: "device.claim",
-      payload: { code: inviteId, deviceName },
-    });
-    if (claimed?.type !== "claimed") throw new Error("device.claim failed");
-    return claimed.data;
+    const claimed = await act(pairing, "device.claim", { code: inviteId, deviceName });
+    if (!(Boolean(claimed?.deviceId))) throw new Error("device.claim failed");
+    return claimed;
   } finally {
     pairing.close();
   }

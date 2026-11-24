@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { configureRelay, defineSpecialty, parseJson, runGenetAsync, startRelay } from "../../framework/public.ts";
@@ -25,9 +26,9 @@ defineSpecialty({
     const attached = await configureRelay(o.client, { relayUrl: relay.origin, joinToken: relay.joinToken });
     if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("target attach failed");
     await t.tools.waitUntil(async () => { const d = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20000);
-    const invite = await o.client.call({ type: "device.invite", payload: null });
-    if (invite?.type !== "invite") throw new Error("target invitation failed");
-    const pair = await cli(["machine", "pair", invite.data.code, "--endpoint", attached.rendezvousUrl, "--name", "peer-lifetime"]);
+    const invite = await act(o.client, "device.invite", null);
+    if (!(Boolean(invite?.expiresAt))) throw new Error("target invitation failed");
+    const pair = await cli(["machine", "pair", invite.code, "--endpoint", attached.rendezvousUrl, "--name", "peer-lifetime"]);
     if (pair.code !== 0) throw new Error("pairing failed");
     const machine = (parseJson(pair.stdout).data as any).machine.machineId;
     const start = Date.now();

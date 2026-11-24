@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import {join} from "node:path";
 import {defineSpecialty,daemonEndpoint,openWorkbenchPage,type ClientDiagnosticEvent} from "../../framework/public.ts";
 
@@ -98,7 +99,7 @@ defineSpecialty({
     t.assertions.assert(totals(phase).pages>=29&&errors.length===0,`unavailable storage blocked the real workbench: ${errors.slice(0,3).join("; ")}`);
     phase="revoke";denyStorage=false;await browser.restart();await ready();
     await t.tools.waitUntil(async()=> (await cache()).some(r=>r.key.includes("cache-owner-b")&&r.row.sessions.length===29),15000);
-    await o.client.call({type:"device.revoke",payload:{deviceId:paired.deviceId}});
+    await act(o.client, "device.revoke", {deviceId:paired.deviceId});
     await t.tools.waitUntil(async()=>!(await cache()).some(r=>r.key.includes("cache-owner-b")),15000);
     await t.tools.waitUntil(async()=>await browser!.page.getByRole("heading",{name:"缓存会话29",exact:true}).count()===0,15000);
     let rejected=false;try {const revoked=await t.flows.main.connectDevice(o.daemon,paired.credential);try{await revoked.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");}finally{revoked.close();}}catch{rejected=true;}

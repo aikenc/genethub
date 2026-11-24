@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { MachineSummaryDirectory, type SummaryDirectory, type WebSocketLike } from "@genehub/workbench/client";
 import { WebSocket } from "ws";
 import { randomBytes } from "node:crypto";
@@ -31,7 +32,7 @@ defineSpecialty({
       }
     }
     t.assertions.assert(sockets===1&&body===0&&operations.filter(x=>x==="session.page").length===1&&!operations.includes("session.list")&&operations.filter(x=>x==="workspace.list").length===0&&!operations.some(x=>x==="subscribe"||x==="session.history"),"summary path multiplied owners or fetched bodies");
-    await o.client.call({type:"device.revoke",payload:{deviceId:pool.credential.deviceId}});
+    await act(o.client, "device.revoke", {deviceId:pool.credential.deviceId});
     await t.tools.waitUntil(()=>closed===1,5000);
     latest=await directory.refresh(()=>{});
     const state=latest.sources[0]?.state;

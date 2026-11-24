@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { createRequire } from "node:module";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -48,19 +49,19 @@ defineSpecialty(
         const devices = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
         return Array.isArray(devices?.devices) && devices.remote.online;
       }, 20000);
-      const invite = await opened.client.call({ type: "device.invite", payload: null });
-      if (invite?.type !== "invite") throw new Error("device.invite failed");
-      const split = invite.data.code.indexOf(".");
-      const inviteId = invite.data.code.slice(0, split);
+      const invite = await act(opened.client, "device.invite", null);
+      if (!(Boolean(invite?.expiresAt))) throw new Error("device.invite failed");
+      const split = invite.code.indexOf(".");
+      const inviteId = invite.code.slice(0, split);
       const pairing = await connectProductClient({
         url,
-        inviteCredential: { inviteId, secret: invite.data.code.slice(split + 1) },
+        inviteCredential: { inviteId, secret: invite.code.slice(split + 1) },
       });
       const credential = await (async () => {
         try {
-          const reply = await pairing.call({ type: "device.claim", payload: { code: inviteId, deviceName: "rtc-browser" } });
-          if (reply?.type !== "claimed") throw new Error("device.claim failed");
-          return reply.data;
+          const reply = await act(pairing, "device.claim", { code: inviteId, deviceName: "rtc-browser" });
+          if (!(Boolean(reply?.deviceId))) throw new Error("device.claim failed");
+          return reply;
         } finally { pairing.close(); }
       })();
       const warmSessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);

@@ -468,7 +468,7 @@ impl Pairing {
             &self.endpoint,
             "device.claim",
             json!({"code": invite_id, "deviceName": device_name}),
-            "claimed",
+            "action",
         )
         .await
     }

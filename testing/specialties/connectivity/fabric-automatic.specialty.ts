@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { randomBytes, createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -68,7 +69,7 @@ for (const hosted of [false, true]) defineSpecialty({
       if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) throw new Error("paired attachment failed");
       await t.tools.waitUntil(() => remote?.channels?.length === 2 && remote.channels.every(lane => lane.online), 15000);
       dial = {url:attached.rendezvousUrl}; redial = async()=>dial;
-      revoke=async()=>{await o.client.call({type:"device.revoke",payload:{deviceId:credential!.deviceId}});};
+      revoke=async()=>{await act(o.client, "device.revoke", {deviceId:credential!.deviceId});};
     }
     client = new Client({...dial,credential,redial,rtcEnabled:false,onDiagnostic(e){if(e.kind === "connection"){events.push({state:e.detail.state,phase:e.detail.phase,lane:e.detail.lane});if(events.length>32)events.shift();}},socketFactory:u=>new WebSocket(u) as unknown as WebSocketLike});
     t.assertions.assert(await client.prepareDataChannel()===client,"an unauthenticated primary opened a companion");

@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { Settings } from "@genehub/proto";
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -126,16 +127,16 @@ migration("invitation-write-failure", "A failed credential write publishes no de
   try {
     const prior=await t.flows.main.pairDevice(opened.client,opened.daemon,"existing-before-failure");
     prior.client.close();
-    const invite=await opened.client.call({type:"device.invite",payload:null});
-    if(invite?.type!=="invite")throw new Error("invitation missing");
+    const invite=await act(opened.client, "device.invite", null);
+    if(!(Boolean(invite?.expiresAt)))throw new Error("invitation missing");
     renameSync(file,backup);displaced=true;mkdirSync(file);blocked=true;
     let failed=false;
-    try{await t.flows.main.claimDeviceInvite(opened.daemon,invite.data.code,"failed-claim");}catch{failed=true;}
+    try{await t.flows.main.claimDeviceInvite(opened.daemon,invite.code,"failed-claim");}catch{failed=true;}
     t.assertions.assert(failed,"claim reported success without a credential file");
     const unchanged=await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
     t.assertions.assert(Array.isArray(unchanged?.devices)&&unchanged.devices.length===1&&unchanged.devices[0]?.id===prior.deviceId,"failed write published a phantom device or discarded existing identity");
     rmdirSync(file);blocked=false;renameSync(backup,file);displaced=false;
-    const retry=await t.flows.main.claimDeviceInvite(opened.daemon,invite.data.code,"successful-retry");
+    const retry=await t.flows.main.claimDeviceInvite(opened.daemon,invite.code,"successful-retry");
     const persisted=JSON.parse(readFileSync(file,"utf8"));
     t.assertions.assert(persisted.devices.some((d:{id:string})=>d.id===retry.deviceId)&&persisted.devices.length===2,"retry returned before durable credential publication");
     const peer=await t.flows.main.connectDevice(opened.daemon,retry,"successful-retry");

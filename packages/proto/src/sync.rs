@@ -35,29 +35,11 @@ pub enum SyncOp {
     Remove {
         key: String,
     },
-    Patch {
-        key: String,
-        edits: Vec<SyncEdit>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "op", rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts", tag = "op", rename_all = "camelCase")]
-pub enum SyncEdit {
-    Put {
-        path: Vec<String>,
-        #[ts(type = "unknown")]
-        value: serde_json::Value,
-    },
-    Remove {
-        path: Vec<String>,
-    },
 }
 
 /// Each stream starts with a snapshot, an equal-version confirmation, or a
 /// repair of the advertised cached keys. A message with complete=false has
-/// more parts. Field edits on updates require the last applied base_version.
+/// more parts. Updates require the last confirmed base_version.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]

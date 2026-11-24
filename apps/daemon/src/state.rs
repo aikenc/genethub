@@ -30,6 +30,7 @@ pub struct AppState {
     /// each other's fields from independently loaded snapshots.
     machine_state_write: Mutex<()>,
     pub registry: Arc<Registry>,
+    pub(crate) sync_objects: crate::dataplane::sync::ObjectStore,
     pub(crate) agent_sync: crate::dataplane::sync::Projection,
     pub(crate) settings_sync: crate::dataplane::sync::Projection,
     pub(crate) hub_sync: crate::dataplane::sync::Projection,
@@ -216,6 +217,7 @@ impl AppState {
             machine,
             machine_state_write: Mutex::new(()),
             registry,
+            sync_objects: Default::default(),
             agent_sync: Default::default(),
             settings_sync: Default::default(),
             hub_sync: Default::default(),

@@ -82,11 +82,8 @@ describe.skipIf(
     owner.connect();
     await waitFor(() => owner.connectionState === "ready");
 
-    const changed = await owner.call({
-      type: "device.remote",
-      payload: { operation: "attach", relayUrl: relayOrigin, joinToken: JOIN_TOKEN },
-    });
-    if (changed?.type !== "ack") throw new Error("relay operation did not complete");
+    const changed = await owner.act("device.remote", { operation: "attach", relayUrl: relayOrigin, joinToken: JOIN_TOKEN });
+    if (!(changed === null)) throw new Error("relay operation did not complete");
     const attached = (await owner.readObject<import("@genehub/proto").DeviceInventory>("devices")).remote;
     if (typeof attached.online !== "boolean" || !attached.rendezvousUrl) {
       throw new Error("the machine would not attach to the relay");
@@ -115,11 +112,11 @@ describe.skipIf(
 
   /** Everything a new browser does on its own: claim an invite, then connect. */
   async function pairedClient(name: string): Promise<Client> {
-    const invite = await owner.call({ type: "device.invite", payload: null });
-    if (invite?.type !== "invite") throw new Error("no invite was minted");
+    const invite = await owner.act("device.invite", null);
+    if (!(Boolean(invite?.expiresAt))) throw new Error("no invite was minted");
     const machine = await claimMachine(
       rendezvous,
-      invite.data.code,
+      invite.code,
       name,
       socketFactory,
     );
@@ -135,13 +132,13 @@ describe.skipIf(
   }
 
   it("lets a paired device in and keeps everyone else out", async () => {
-    const invite = await owner.call({ type: "device.invite", payload: null });
-    if (invite?.type !== "invite") throw new Error("no invite was minted");
-    expect(invite.data.rendezvousUrl).toBe(rendezvous);
+    const invite = await owner.act("device.invite", null);
+    if (!(Boolean(invite?.expiresAt))) throw new Error("no invite was minted");
+    expect(invite.rendezvousUrl).toBe(rendezvous);
 
     const machine: PairedMachine = await claimMachine(
       rendezvous,
-      invite.data.code,
+      invite.code,
       "另一台电脑上的 Chrome",
       socketFactory,
     );
@@ -318,12 +315,12 @@ describe.skipIf(
   }, 70_000);
 
   it("cuts off a revoked device while it is using the connection", async () => {
-    const invite = await owner.call({ type: "device.invite", payload: null });
-    if (invite?.type !== "invite") throw new Error("no invite was minted");
+    const invite = await owner.act("device.invite", null);
+    if (!(Boolean(invite?.expiresAt))) throw new Error("no invite was minted");
 
     const machine = await claimMachine(
       rendezvous,
-      invite.data.code,
+      invite.code,
       "临时设备",
       socketFactory,
     ).catch((error: Error) => {
@@ -339,10 +336,7 @@ describe.skipIf(
     guest.connect();
     await waitFor(() => guest.connectionState === "ready");
 
-    await owner.call({
-      type: "device.revoke",
-      payload: { deviceId: machine.deviceId },
-    });
+    await owner.act("device.revoke", { deviceId: machine.deviceId });
 
     // The connection has to drop now. "Cannot come back later" is not what
     // anyone pressing revoke has in mind.

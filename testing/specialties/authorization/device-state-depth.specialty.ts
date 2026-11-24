@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 
 import type { DeviceInfo } from "@genehub/proto";
 import { defineSpecialty, daemonEndpoint, startFaultLink, connectProductClient, type CaseContext } from "../../framework/public.ts";
@@ -19,7 +20,7 @@ function devices(reply: unknown): Array<{ id: string; name: string; connected: b
 
 async function list(opened: Opened) { return devices(await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices")); }
 async function reject(action: () => Promise<unknown>, message: string) { try { await action(); } catch { return; } throw new Error(message); }
-async function invite(opened: Opened) { const reply = await opened.client.call({ type: "device.invite", payload: null }); if (reply?.type !== "invite") throw new Error("invite failed"); return reply.data.code; }
+async function invite(opened: Opened) { const reply = await act(opened.client, "device.invite", null); if (!(Boolean(reply?.expiresAt))) throw new Error("invite failed"); return reply.code; }
 
 authStateCase("unicode-name", "Device names preserve full Unicode", "device.list returns the exact CJK, Greek, emoji, and combining sequence", ["name encoding loss", "normalization drift"], async (t, opened) => {
   const name = "设备 Ελληνικά 🧬 e\u0301"; const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, name);
@@ -72,7 +73,7 @@ authStateCase("two-live-connections-one-entry", "Two live sockets for one creden
       await t.tools.waitUntil(() => device()?.connected === false, 10000);
       const listed = await list(opened);
       t.assertions.assert(listed.some(item => item.id === first.deviceId && !item.connected), "authorization was lost when sockets closed");
-      await opened.client.call({ type: "device.revoke", payload: { deviceId: first.deviceId } });
+      await act(opened.client, "device.revoke", { deviceId: first.deviceId });
       await t.tools.waitUntil(() => !device(), 10000);
     } finally { unwatch(); }
   },
@@ -95,11 +96,11 @@ authStateCase("repeated-forgeries-preserve-code", "Repeated forged secrets do no
 });
 
 authStateCase("revoke-live-immediate", "Revoking a live credential takes effect immediately", "the connected client loses read access without reconnecting", ["revoke only applies on next dial", "authorization cached per socket"], async (t, opened) => {
-  const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "live-revoke"); try { await opened.client.call({ type: "device.revoke", payload: { deviceId: paired.deviceId } }); await reject(() => paired.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"), "revoked live socket still read"); } finally { paired.client.close(); }
+  const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "live-revoke"); try { await act(opened.client, "device.revoke", { deviceId: paired.deviceId }); await reject(() => paired.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"), "revoked live socket still read"); } finally { paired.client.close(); }
 });
 
 authStateCase("revoke-removes-list-entry", "Revocation removes the authorization record", "the revoked id disappears from device.list", ["revoke leaves reusable tombstone", "list reports stale authorization"], async (t, opened) => {
-  const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "remove-list"); paired.client.close(); await opened.client.call({ type: "device.revoke", payload: { deviceId: paired.deviceId } }); t.assertions.assert(!(await list(opened)).some((item) => item.id === paired.deviceId), "revoked id remained listed");
+  const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "remove-list"); paired.client.close(); await act(opened.client, "device.revoke", { deviceId: paired.deviceId }); t.assertions.assert(!(await list(opened)).some((item) => item.id === paired.deviceId), "revoked id remained listed");
 });
 
 authStateCase("default-invite-can-read", "A default invitation includes usable read access", "the claimed full device lists workspaces with its stable identity and no live grant projection", ["default invite mints unusable credential", "effective read omitted from listing"], async (t, opened) => {

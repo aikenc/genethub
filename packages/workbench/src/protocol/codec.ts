@@ -21,11 +21,13 @@ export function requireProtocolVersion(requested: number): void {
 }
 
 export function encodeCall(request: CallRequest): Uint8Array {
-  return encoder.encode(JSON.stringify(requestCall(request)));
+  return encoder.encode(JSON.stringify(actionCall(request.type, "payload" in request ? request.payload : undefined)));
 }
 
-export function decodeReply(bytes: Uint8Array): Reply {
-  return JSON.parse(decoder.decode(bytes)) as Reply;
+export type CallReply = Reply | { type: "action"; data: unknown };
+
+export function decodeReply(bytes: Uint8Array): CallReply {
+  return JSON.parse(decoder.decode(bytes)) as CallReply;
 }
 
 const { subjects, guards, receipts } = routes.call;
@@ -39,14 +41,13 @@ function objectArgs(args: unknown): args is Record<string, unknown> {
   return typeof args === "object" && args !== null && !Array.isArray(args);
 }
 
-function requestCall(request: CallRequest): Call {
-  const input: unknown = "payload" in request ? request.payload : undefined;
-  const call: Call = { key: "machine", name: request.type, args: input };
+export function actionCall(name: string, input: unknown): Call {
+  const call: Call = { key: "machine", name, args: input };
   if (!objectArgs(input)) return call;
   const subject = subjects.find(([field]) => field !== undefined && typeof input[field] === "string");
   if (subject) call.key = JSON.stringify([subject[1], input[subject[0]!]]);
-  const guard = conditional.has(request.type);
-  const id = idField(request.type);
+  const guard = conditional.has(name);
+  const id = idField(name);
   if (!guard && !id) return call;
 
   const args = { ...input };

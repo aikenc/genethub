@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import type { Host } from "../host";
 import { Claim } from "../hub/Claim";
 import { useWorkbench } from "../session/store";
+import { useAction, useScope } from "../protocol/scopes";
 import { forgetMachine, listMachines, pairingLink, type PairedMachine } from "./machines";
 import { QrCode } from "./QrCode";
 
@@ -24,24 +25,27 @@ export function DevicesPanel({
   /** Only needed to open the generated link; the page works without it. */
   host?: Host;
 }) {
-  const { client, devices, remote, watchDevices, invite, revokeDevice, attachRelay, detachRelay } =
-    useWorkbench();
+  const client = useWorkbench(state => state.client);
+  const inventory = useScope(client, "devices");
+  const invite = useAction(client, "device.invite");
+  const revoke = useAction(client, "device.revoke");
+  const relay = useAction(client, "device.remote");
   const [machines, setMachines] = useState<PairedMachine[]>(() => listMachines());
-
-  useEffect(() => watchDevices(), [client, watchDevices]);
 
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 p-4 md:p-6">
       <OnAPhone host={host} />
       <ThisMachine
         supportsChannels={Boolean(client?.identity?.features?.includes("fabric.channels.v1"))}
-        devices={devices}
-        remote={remote}
+        devices={inventory?.devices ?? []}
+        remote={inventory?.remote ?? null}
         origin={origin}
-        onInvite={invite}
-        onRevoke={revokeDevice}
-        onAttach={attachRelay}
-        onDetach={detachRelay}
+        onInvite={() => invite(null)}
+        onRevoke={async deviceId => { await revoke({ deviceId }); }}
+        onAttach={async (relayUrl, joinToken, channelCount) => {
+          await relay({ operation: "attach", relayUrl, joinToken: joinToken || null, channelCount });
+        }}
+        onDetach={async () => { await relay({ operation: "detach" }); }}
       />
       <MyMachines machines={machines} onForget={(id) => setMachines(forgetMachine(id))} />
     </div>

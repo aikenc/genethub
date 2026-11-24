@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -55,9 +56,9 @@ defineSpecialty({
     const started = await genet(["daemon", "start"]);
     if (started.code !== 0) throw new Error(`receiver daemon failed to start: ${scrub(started.stderr)}`);
     const machineId = await t.stage("pair", async () => {
-      const invite = await o.client.call({ type: "device.invite", payload: null });
-      if (invite?.type !== "invite") throw new Error("invitation failed");
-      const paired = await genet(["machine", "pair", invite.data.code, "--endpoint", link.url, "--name", "file-download"]);
+      const invite = await act(o.client, "device.invite", null);
+      if (!(Boolean(invite?.expiresAt))) throw new Error("invitation failed");
+      const paired = await genet(["machine", "pair", invite.code, "--endpoint", link.url, "--name", "file-download"]);
       if (paired.code !== 0) throw new Error(`pairing failed: ${scrub(paired.stdout)}`);
       return (parseJson(paired.stdout).data as { machine: { machineId: string } }).machine.machineId;
     });

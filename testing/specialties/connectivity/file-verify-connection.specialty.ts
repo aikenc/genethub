@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
@@ -38,9 +39,9 @@ defineSpecialty({
     t.assertions.assert(started.code === 0, `receiver startup failed: ${scrub(started.stderr)}`);
     const machine = await t.stage("pair", async () => {
       await t.tools.waitUntil(async () => { const d = await o.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(d?.devices) && d.remote.online; }, 20_000);
-      const invite = await o.client.call({ type: "device.invite", payload: null });
-      if (invite?.type !== "invite") throw new Error("source invite failed");
-      const paired = await cli(["machine", "pair", invite.data.code, "--endpoint", link.url, "--name", "verify-connection"]);
+      const invite = await act(o.client, "device.invite", null);
+      if (!(Boolean(invite?.expiresAt))) throw new Error("source invite failed");
+      const paired = await cli(["machine", "pair", invite.code, "--endpoint", link.url, "--name", "verify-connection"]);
       t.assertions.assert(paired.code === 0, `pair failed: ${scrub(paired.stdout)}`);
       return (parseJson(paired.stdout).data as any).machine.machineId as string;
     });

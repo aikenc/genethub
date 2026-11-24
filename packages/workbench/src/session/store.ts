@@ -9,15 +9,11 @@ import type {
   AgentSelectionPreferences,
   Attachment,
   BackgroundProcess,
-  DeviceInfo,
-  DeviceInventory,
-  DeviceInvite,
   ForkTarget,
   HubClaim,
   HubStatus,
   LogTail,
   ModelCapabilities,
-  RemoteAccess,
   Request,
   PermissionOutcome,
   BlobPayload,
@@ -182,7 +178,6 @@ const TAB_TITLES: Record<string, string> = {
   files: "文件",
   terminal: "终端",
   settings: "系统设置",
-  devices: "设备",
   logs: "日志",
   processes: "此电脑的后台进程",
 };
@@ -341,7 +336,6 @@ interface WorkbenchState {
    */
   claim: HubClaim | null;
   /** Who this machine lets in from outside. Owned by the daemon, not by us. */
-  devices: DeviceInfo[];
   /**
    * What each session's agent left running.
    *
@@ -351,7 +345,6 @@ interface WorkbenchState {
    * would be visible as a wrong one.
    */
   backgroundProcesses: BackgroundProcess[];
-  remote: RemoteAccess | null;
   settings: Settings | null;
   /** The log being read, if the log tab has been opened. */
   log: LogTail | null;
@@ -574,14 +567,9 @@ interface WorkbenchState {
   /** A fresh link into this machine's identity, to open on another device. */
   claimLink(): Promise<HubClaim | null>;
   unpair(): Promise<void>;
-  watchDevices(): (() => void) | undefined;
   refreshBackgroundProcesses(): Promise<void>;
   killBackgroundProcess(sessionId: string, pid: number): Promise<void>;
   killBackgroundProcesses(sessionId: string): Promise<void>;
-  invite(): Promise<DeviceInvite | null>;
-  revokeDevice(deviceId: string): Promise<void>;
-  attachRelay(relayUrl: string, joinToken: string, channelCount?: number): Promise<void>;
-  detachRelay(): Promise<void>;
 }
 
 /**
@@ -765,8 +753,6 @@ return create<WorkbenchState>((set, get) => ({
   completionNotice: null,
   hub: null,
   claim: null,
-  devices: [],
-  remote: null,
   settings: null,
   log: null,
   update: null,
@@ -794,7 +780,7 @@ return create<WorkbenchState>((set, get) => ({
       agents: [], workspaces: [], activeWorkspaceId: null, activeSessionId: null, draft: null,
       tabs: [], activeTabId: null, timeline: emptyTimeline(), sessionTimelines: {},
       rightPanel: null, previewFloat: null, forwardDraft: null,
-      settings: null, hub: null, devices: [], remote: null, backgroundProcesses: [],
+      settings: null, hub: null, backgroundProcesses: [],
       sessionDrafts: [], previewReview: null, completionNotice: null, subscribedSessionIds: [], subscriptionOwner: null,
       sessions: [], sessionsLoaded: false, sessionsError: false,
       activitySessions: [], activityComplete: false,
@@ -2409,24 +2395,6 @@ return create<WorkbenchState>((set, get) => ({
     await require_(get().client).call({ type: "hub.unpair" });
   },
 
-  watchDevices() {
-    const client = get().client;
-    return client?.observeObject<DeviceInventory>("devices", view => {
-      if (get().client === client) set(view);
-    });
-  },
-
-  async invite() {
-    // Null, not a grant list: the workbench pairs a device the owner will use
-    // as themselves. Narrowing belongs to whoever is deliberately handing out
-    // less, and inventing a default here would decide that for them.
-    const reply = await require_(get().client).call({
-      type: "device.invite",
-      payload: null,
-    });
-    return reply?.type === "invite" ? reply.data : null;
-  },
-
   async refreshBackgroundProcesses() {
     const client = require_(get().client);
     const previous = get().backgroundProcesses;
@@ -2442,24 +2410,6 @@ return create<WorkbenchState>((set, get) => ({
 
   async killBackgroundProcesses(sessionId) {
     await require_(get().client).call({ type: "process.stop", payload: { sessionId } });
-  },
-
-  async revokeDevice(deviceId) {
-    await require_(get().client).call({
-      type: "device.revoke",
-      payload: { deviceId },
-    });
-  },
-
-  async attachRelay(relayUrl, joinToken, channelCount) {
-    await require_(get().client).call({
-      type: "device.remote",
-      payload: {operation: "attach",  relayUrl, joinToken: joinToken || null, ...(channelCount === undefined ? {} : { channelCount }) },
-    });
-  },
-
-  async detachRelay() {
-    await require_(get().client).call({ type: "device.remote", payload: { operation: "detach" } });
   },
 
   async answerPermission(outcome) {

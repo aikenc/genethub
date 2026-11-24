@@ -383,31 +383,6 @@ pub enum Request {
     #[serde(rename = "hub.unpair")]
     HubUnpair,
 
-    // -- devices -----------------------------------------------------------
-    /// Who is allowed to reach this machine, and whether remote access is on.
-    /// Mints a one-time invite to show as a link and a QR code.
-    ///
-    /// The new device names itself when it redeems the invite — it is the one
-    /// that knows whether it is a phone or a laptop.
-    ///
-    /// The payload narrows what the invitation is worth. It is optional, and
-    /// deliberately a payload rather than a field: a client built before grants
-    /// existed sends `{"type":"device.invite"}` with no `payload` key at all,
-    /// and pairing is the one exchange that must keep working on the machine
-    /// nobody can walk over to and fix.
-    #[serde(rename = "device.invite")]
-    DeviceInvite(Option<serde_json::Value>),
-    /// Redeems an invite. The only request a stranger may send, and only once
-    /// per invite: everything else needs a credential this call hands out.
-    #[serde(rename = "device.claim", rename_all = "camelCase")]
-    DeviceClaim { code: String, device_name: String },
-    /// Forgets a device. Its live connection drops with it.
-    #[serde(rename = "device.revoke", rename_all = "camelCase")]
-    DeviceRevoke { device_id: String },
-    /// Updates this machine's own rendezvous relay.
-    #[serde(rename = "device.remote")]
-    DeviceRemote(DeviceRemoteChange),
-
     // -- workspaces --------------------------------------------------------
     #[serde(rename = "workspace.open", rename_all = "camelCase")]
     WorkspaceOpen { root: String },
@@ -559,8 +534,6 @@ pub enum Reply {
         claim: HubClaim,
     },
     HubTicket(HubTicket),
-    Invite(DeviceInvite),
-    Claimed(DeviceCredential),
     ProviderOperation(crate::ProviderOperationReceipt),
     SpeechCapabilities(SpeechCapabilities),
     SpeechFeedbackReceipt(SpeechFeedbackReceipt),

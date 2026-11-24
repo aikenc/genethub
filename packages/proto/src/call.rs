@@ -3,7 +3,7 @@ use serde_json::{json, Map, Value};
 use ts_rs::TS;
 
 use crate::{
-    registry::{native_action_guard, native_action_receipt, NativeAction},
+    registry::{native_action, NativeAction},
     Request,
 };
 
@@ -93,7 +93,7 @@ impl Call {
             id_field(&self.name),
             self.op_id.map(Value::String),
         )?;
-        let native = native_action_receipt(&self.name).is_some();
+        let native = native_action(&self.name).is_some();
         let body = named_payload(self.name, args);
         if native {
             serde_json::from_value(body).map(CallOperation::Native)
@@ -124,16 +124,19 @@ fn subject(args: Option<&Value>) -> String {
 }
 
 fn guard_field(operation: &str) -> Option<&'static str> {
-    (crate::registry::CALL_GUARDS.contains(&operation) || native_action_guard(operation))
-        .then_some("expectedRevision")
+    (crate::registry::CALL_GUARDS.contains(&operation)
+        || native_action(operation).is_some_and(|(_, guard)| guard))
+    .then_some("expectedRevision")
 }
 
 fn id_field(operation: &str) -> Option<&'static str> {
-    native_action_receipt(operation).or_else(|| {
-        crate::registry::CALL_RECEIPTS
-            .iter()
-            .find_map(|&(name, field)| (name == operation).then_some(field))
-    })
+    native_action(operation)
+        .and_then(|(id, _)| (!id.is_empty()).then_some(id))
+        .or_else(|| {
+            crate::registry::CALL_RECEIPTS
+                .iter()
+                .find_map(|&(name, field)| (name == operation).then_some(field))
+        })
 }
 
 fn restore(
@@ -186,9 +189,8 @@ mod tests {
     }
 
     #[test]
-    fn envelopes_preserve_bootstrap_null_guards_and_durable_send_ids() {
+    fn envelopes_preserve_guards_and_durable_send_ids() {
         for (typed, key) in [
-            (json!({"type": "device.invite", "payload": null}), "machine"),
             (json!({"type": "connection.identity"}), "machine"),
             (
                 json!({"type": "fileAccess.configure", "payload": {"expectedRevision": "abc", "additionalDirectories": ["/data"]}}),

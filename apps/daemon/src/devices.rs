@@ -265,11 +265,12 @@ impl Devices {
             fingerprint: String::new(),
         };
         let id = device.id.clone();
-        let mut next = state.devices.clone();
-        next.push(device);
-        self.persist_devices(&next)?;
+        state.devices.push(device);
+        if let Err(error) = self.persist(&state) {
+            state.devices.pop();
+            return Err(error);
+        }
         state.invites.remove(position);
-        state.devices = next;
         self.projection.invalidate();
         Ok((credential, id))
     }
@@ -313,17 +314,18 @@ impl Devices {
     /// Forgets a device and tells any live connection of its to go away.
     pub fn revoke(&self, device_id: &str) -> Result<bool> {
         let mut state = self.state.lock().unwrap();
-        let next: Vec<_> = state
+        let Some(index) = state
             .devices
             .iter()
-            .filter(|device| device.id != device_id)
-            .cloned()
-            .collect();
-        if next.len() == state.devices.len() {
+            .position(|device| device.id == device_id)
+        else {
             return Ok(false);
+        };
+        let removed = state.devices.remove(index);
+        if let Err(error) = self.persist(&state) {
+            state.devices.insert(index, removed);
+            return Err(error);
         }
-        self.persist_devices(&next)?;
-        state.devices = next;
         drop(state);
         self.projection.invalidate();
         let _ = self.revoked.send(device_id.to_string());
@@ -366,10 +368,6 @@ impl Devices {
     }
 
     fn persist(&self, state: &State) -> Result<()> {
-        self.persist_devices(&state.devices)
-    }
-
-    fn persist_devices(&self, devices: &[Device]) -> Result<()> {
         if !self.writable {
             anyhow::bail!("devices.json could not be read at startup; refusing to overwrite it");
         }
@@ -378,7 +376,7 @@ impl Devices {
         }
         let body = serde_json::to_string_pretty(&Persisted {
             authority_version: 1,
-            devices: devices.to_vec(),
+            devices: state.devices.clone(),
         })?;
         crate::config::save_private(&self.path, body.as_bytes())
     }

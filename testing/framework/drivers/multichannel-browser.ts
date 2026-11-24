@@ -1,3 +1,4 @@
+import { act } from "./client.ts";
 import type { HubStatus } from "@genehub/proto";
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
@@ -87,15 +88,15 @@ export async function openMultichannelBrowser(t: CaseContext, mode: "rendezvous"
         const r = await opened!.client.readObject<import("@genehub/proto").DeviceInventory>("devices");
         return Array.isArray(r?.devices) && r.remote.online;
       }, 20000);
-      const invite = await opened.client.call({ type: "device.invite", payload: null });
-      if (invite?.type !== "invite") throw new Error("invite failed");
-      const separator = invite.data.code.indexOf(".");
-      const inviteId = invite.data.code.slice(0, separator);
-      const pairing = await connectProductClient({ url, inviteCredential: { inviteId, secret: invite.data.code.slice(separator + 1) } });
+      const invite = await act(opened.client, "device.invite", null);
+      if (!(Boolean(invite?.expiresAt))) throw new Error("invite failed");
+      const separator = invite.code.indexOf(".");
+      const inviteId = invite.code.slice(0, separator);
+      const pairing = await connectProductClient({ url, inviteCredential: { inviteId, secret: invite.code.slice(separator + 1) } });
       try {
-        const claimed = await pairing.call({ type: "device.claim", payload: { code: inviteId, deviceName: "multichannel-browser" } });
-        if (claimed?.type !== "claimed") throw new Error("claim failed");
-        input = async () => ({ url, credential: claimed.data });
+        const claimed = await act(pairing, "device.claim", { code: inviteId, deviceName: "multichannel-browser" });
+        if (!(Boolean(claimed?.deviceId))) throw new Error("claim failed");
+        input = async () => ({ url, credential: claimed });
       } finally { pairing.close(); }
     }
     const root = join(t.env.root, "multichannel-browser");

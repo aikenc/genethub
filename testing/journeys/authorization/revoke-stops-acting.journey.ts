@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
@@ -18,7 +19,7 @@ defineJourney(
     try {
       const before = await paired.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(Array.isArray(before), "device could not act before revoke");
-      await opened.client.call({ type: "device.revoke", payload: { deviceId: paired.deviceId } });
+      await act(opened.client, "device.revoke", { deviceId: paired.deviceId });
       try {
         await paired.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         t.assertions.assert(false, "a revoked device could still list workspaces");

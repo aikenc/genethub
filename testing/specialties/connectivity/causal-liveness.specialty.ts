@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -92,15 +93,15 @@ defineSpecialty({ ...meta(mode === "loopback" ? "stream-output-shaped-liveness" 
     if (typeof remote.online !== "boolean" || !remote.rendezvousUrl) throw new Error("real Fabric attachment failed");
     const url = remote.rendezvousUrl;
     await t.tools.waitUntil(async () => { const r = await opened.client.readObject<import("@genehub/proto").DeviceInventory>("devices"); return Array.isArray(r?.devices) && r.remote.online; }, 15000);
-    const invite = await opened.client.call({ type: "device.invite", payload: null });
-    if (invite?.type !== "invite") throw new Error("pairing invitation failed");
-    const separator = invite.data.code.indexOf(".");
-    const inviteId = invite.data.code.slice(0, separator);
-    const pairing = await connectProductClient({ url, inviteCredential: { inviteId, secret: invite.data.code.slice(separator + 1) } });
+    const invite = await act(opened.client, "device.invite", null);
+    if (!(Boolean(invite?.expiresAt))) throw new Error("pairing invitation failed");
+    const separator = invite.code.indexOf(".");
+    const inviteId = invite.code.slice(0, separator);
+    const pairing = await connectProductClient({ url, inviteCredential: { inviteId, secret: invite.code.slice(separator + 1) } });
     try {
-      const claimed = await pairing.call({ type: "device.claim", payload: { code: inviteId, deviceName: "causal-analysis" } });
-      if (claimed?.type !== "claimed") throw new Error("pairing claim failed");
-      endpoint = { url, credential: claimed.data };
+      const claimed = await act(pairing, "device.claim", { code: inviteId, deviceName: "causal-analysis" });
+      if (!(Boolean(claimed?.deviceId))) throw new Error("pairing claim failed");
+      endpoint = { url, credential: claimed };
     } finally { pairing.close(); }
   }
   const proxy = await startShapedTcpProxy({ targetUrl: endpoint.url, profile: { rttMs: 200, bandwidthMbps: 2 } });
@@ -196,15 +197,15 @@ defineSpecialty(meta(queuedKiB === 0 ? "fabric-congestion-heartbeat-eviction" : 
     // at the actual Relay address, preserving its issued path and ticket.
     const url = new URL(remote.rendezvousUrl);
     const real = new URL(relay.origin); url.host = real.host;
-    const invite = await opened.client.call({ type: "device.invite", payload: null });
-    if (invite?.type !== "invite") throw new Error("invite failed");
-    const split = invite.data.code.indexOf("."); const inviteId = invite.data.code.slice(0, split);
-    const pairing = await connectProductClient({ url: url.toString(), inviteCredential: { inviteId, secret: invite.data.code.slice(split + 1) } });
+    const invite = await act(opened.client, "device.invite", null);
+    if (!(Boolean(invite?.expiresAt))) throw new Error("invite failed");
+    const split = invite.code.indexOf("."); const inviteId = invite.code.slice(0, split);
+    const pairing = await connectProductClient({ url: url.toString(), inviteCredential: { inviteId, secret: invite.code.slice(split + 1) } });
     let credential: { deviceId: string; secret: string };
     try {
-      const claimed = await pairing.call({ type: "device.claim", payload: { code: inviteId, deviceName: "queued-tail-source" } });
-      if (claimed?.type !== "claimed") throw new Error("claim failed");
-      credential = claimed.data;
+      const claimed = await act(pairing, "device.claim", { code: inviteId, deviceName: "queued-tail-source" });
+      if (!(Boolean(claimed?.deviceId))) throw new Error("claim failed");
+      credential = claimed;
     } finally { pairing.close(); }
     peer = new Client({ url: url.toString(), credential, rtcEnabled: false,
       ...(queuedKiB === 0 ? {} : { heartbeatMs: 0 }),

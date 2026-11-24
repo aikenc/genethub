@@ -8,6 +8,7 @@
   "exports": {
     ".": "./bindings/index.ts",
     "./sync-registry": "./bindings/sync-registry.json",
+    "./sync-types": "./bindings/sync-types.ts",
     "./service-preview": "./bindings/service-preview.ts",
     "./remote-desktop": "./bindings/remote-desktop.ts"
   },

@@ -2,12 +2,12 @@ import type {
   AssetPreviewError,
   AssetPreviewMetadata,
   AssetPreviewRepresentation,
+  Call,
   HelloResult,
   LiveFrame,
   LiveOpen,
   PeerWelcome,
   ProtocolError,
-  Reply,
   Request,
   NativeAction,
   SequencedEvent,
@@ -18,6 +18,7 @@ import type {
   SyncRead,
   SyncBatch,
 } from "@genehub/proto";
+import type { RegisteredActionResults } from "@genehub/proto/sync-types";
 import registry from "@genehub/proto/sync-registry" with { type: "json" };
 
 import {
@@ -46,10 +47,12 @@ import type { DirectoryBatch } from "./sync-views";
 import { directoryBatchFromSync, isBulkRead, layoutData } from "./sync-views";
 import {
   CALL_METHOD,
+  actionCall,
   UnsupportedBusinessProtocolError,
   decodeReply,
   encodeCall,
   requireProtocolVersion,
+  type CallReply,
 } from "./codec";
 
 export { WEB_PROTOCOL_VERSION } from "./codec";
@@ -305,7 +308,10 @@ type TerminalRequest =
   | { type: "pty.close"; payload: { ptyId: string } };
 
 type ClientRequest = Request | NativeAction | { type: "scope.read"; payload: SyncRead } | TerminalRequest | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } };
-export type ClientReply = Reply | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> } | { type: "pty"; data: { ptyId: string } };
+type QueuedRequest = ClientRequest | { type: "action"; envelope: Call };
+export type ClientReply = CallReply | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> } | { type: "pty"; data: { ptyId: string } };
+export type RegisteredAction = keyof RegisteredActionResults;
+export type ActionArgs<Name extends RegisteredAction> = Extract<NativeAction, { type: Name }>["payload"];
 type CallOptions = { timeoutMs?: number };
 
 interface TerminalStream {
@@ -321,7 +327,7 @@ interface PendingCall {
   id: string;
   operation: string;
   queuedAt: number;
-  request: ClientRequest;
+  request: QueuedRequest;
   bytes: number;
   resolve(value: ClientReply | undefined): void;
   reject(error: unknown): void;
@@ -774,7 +780,17 @@ export class Client {
     this.setState("closed");
   }
 
-  async call(request: ClientRequest, options: CallOptions = {}): Promise<ClientReply | undefined> {
+  async act<Name extends RegisteredAction>(name: Name, args: ActionArgs<Name>): Promise<RegisteredActionResults[Name]> {
+    const reply = await this.submit({ type: "action", envelope: actionCall(name, args) }, {});
+    if (reply?.type !== "action") throw new DataPlaneError("invalid action result");
+    return reply.data as RegisteredActionResults[Name];
+  }
+
+  call(request: ClientRequest, options: CallOptions = {}): Promise<ClientReply | undefined> {
+    return this.submit(request, options);
+  }
+
+  private async submit(request: QueuedRequest, options: CallOptions): Promise<ClientReply | undefined> {
     if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) throw new Error("request deadline must be positive");
     // Decide before opening an operation. A failed operation is never retried
     // on another owner: it may already have executed on the daemon.
@@ -782,9 +798,9 @@ export class Client {
       || /^(file\.read|session\.(get|export|import))$/.test(request.type);
     if (this.dataChannelEnabled && this.bulkDial && bulk) {
       const body = await this.prepareDataChannel();
-      if (body !== this) return body.call(request, options);
+      if (body !== this) return body.submit(request, options);
     }
-    const operation = request.type === "scope.read" ? scopeOperation(request.payload.scope) : request.type;
+    const operation = operationName(request);
     const id = diagnosticId("op");
     const queuedAt = this.now();
     const serializedRequest = JSON.stringify(request);
@@ -820,7 +836,7 @@ export class Client {
         queuedAt,
         // Keep the admitted JSON and its byte charge together. Callers may
         // reuse their object while this request waits for an execution slot.
-        request: JSON.parse(serializedRequest) as ClientRequest,
+        request: JSON.parse(serializedRequest) as QueuedRequest,
         bytes,
         resolve,
         reject,
@@ -1090,14 +1106,13 @@ export class Client {
       () => ({ scope: "directory", watch: true, known: null, knownItems: handlers.known() }),
       requestId => {
         let revision: number | undefined;
-        const bases: Parameters<typeof directoryBatchFromSync>[1] = new Map();
         return ({batch: message, bytes, first}, initial) => {
-          const batch = directoryBatchFromSync(message, bases, initial, first, revision);
+          const batch = directoryBatchFromSync(message, initial, first, revision);
           revision = batch.revision;
           this.diagnostic("operation", { operation: "catalog.receive", requestId, phase: "finish", outcome: "ok",
             snapshot: batch.snapshot, complete: batch.complete, revision: batch.revision, previousRevision: batch.previousRevision,
             summaryRows: batch.sessions.length, workspaceRows: batch.workspaces.length, removedRows: batch.removedSessions.length,
-            patchRows: message.ops.filter(op => op.op === "patch").length, responseBytes: bytes });
+            responseBytes: bytes });
           this.callListener(() => handlers.onBatch(batch));
         };
       },
@@ -1602,7 +1617,7 @@ export class Client {
 
   private async rpc(
     endpoint: DataEndpoint,
-    request: ClientRequest,
+    request: QueuedRequest,
     timeoutMs?: number,
     requestId = diagnosticId("internal"),
   ): Promise<ClientReply | undefined> {
@@ -1614,12 +1629,12 @@ export class Client {
       return { type: "ack" };
     }
     const view = request.type === "scope.read" ? request.payload : undefined;
-    const body = request.type === "scope.read"
-      ? encoder.encode(JSON.stringify(request.payload)) : encodeCall(request);
+    const body = request.type === "action" ? encoder.encode(JSON.stringify(request.envelope))
+      : request.type === "scope.read" ? encoder.encode(JSON.stringify(request.payload)) : encodeCall(request);
     const stream = endpoint.open({
       version: DATA_PLANE_VERSION,
       method: view ? "sync" : CALL_METHOD,
-      metadata: { diagnosticId: requestId, operation: request.type === "scope.read" ? scopeOperation(request.payload.scope) : request.type },
+      metadata: { diagnosticId: requestId, operation: operationName(request) },
       bodyLength: body.byteLength,
       timeoutMs: budget,
     });
@@ -2679,7 +2694,7 @@ function errorName(error: unknown): string {
 }
 
 /** Only stable opaque ids and workspace-relative paths leave request payloads. */
-function isTerminalRequest(request: ClientRequest): request is TerminalRequest {
+function isTerminalRequest(request: QueuedRequest): request is TerminalRequest {
   return request.type.startsWith("pty.");
 }
 
@@ -2687,7 +2702,12 @@ function scopeOperation(scope: string): string {
   return scope.replace("-", ".");
 }
 
-function diagnosticContext(request: ClientRequest): ClientDiagnosticDetail {
+function operationName(request: QueuedRequest): string {
+  if (request.type === "action") return request.envelope.name;
+  return request.type === "scope.read" ? scopeOperation(request.payload.scope) : request.type;
+}
+
+function diagnosticContext(request: QueuedRequest): ClientDiagnosticDetail {
   switch (request.type) {
     case "scope.read": {
       const { workspaceId, path } = asRecord(request.payload.query);
