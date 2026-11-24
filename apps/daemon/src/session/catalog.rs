@@ -139,6 +139,7 @@ impl SessionManager {
     pub(crate) async fn refresh_catalog(
         &self,
         workspaces: &crate::workspace::Workspaces,
+        refresh_previews: bool,
     ) -> Result<()> {
         // Reconcile even with no browser observer: CLI readers must also see
         // external writers. Do not hold the projection handoff gate while a
@@ -155,14 +156,17 @@ impl SessionManager {
             return Ok(());
         }
         let _gate = self.catalog_gate.lock().await;
-        self.refresh_catalog_locked(workspaces).await.map(|_| ())
+        self.refresh_catalog_locked(workspaces, refresh_previews)
+            .await
+            .map(|_| ())
     }
 
     async fn refresh_catalog_locked(
         &self,
         workspaces: &crate::workspace::Workspaces,
+        refresh_previews: bool,
     ) -> Result<(
-        Vec<genehub_proto::WorkspaceInfo>,
+        HashMap<String, Arc<CatalogWorkspaceRow>>,
         HashSet<CatalogSessionRef>,
     )> {
         let active = self.activity_metadata(None, false).await?;
@@ -203,28 +207,26 @@ impl SessionManager {
                 batch.removed_sessions.push(removed.clone());
             }
         });
-        let spaces = workspaces.list().await;
-        let mut hashes = HashMap::new();
-        for workspace in &spaces {
-            budget.checkpoint().await;
-            hashes.insert(workspace.id.clone(), digest(workspace)?);
-        }
+        let spaces = workspaces.catalog_rows(refresh_previews).await?;
         self.store.catalog_edit(|p| {
             batch.workspaces = spaces
-                .iter()
-                .filter(|w| p.workspaces.get(&w.id) != hashes.get(&w.id))
-                .map(|w| CatalogWorkspaceRow {
-                    workspace: w.clone(),
-                    etag: hashes[&w.id].clone(),
-                })
+                .values()
+                .filter(|row| p.workspaces.get(&row.workspace.id) != Some(&row.etag))
+                .map(|row| (**row).clone())
                 .collect();
             batch.removed_workspaces = p
                 .workspaces
                 .keys()
-                .filter(|id| !hashes.contains_key(*id))
+                .filter(|id| !spaces.contains_key(*id))
                 .cloned()
                 .collect();
-            p.workspaces = hashes;
+            for row in &batch.workspaces {
+                p.workspaces
+                    .insert(row.workspace.id.clone(), row.etag.clone());
+            }
+            for id in &batch.removed_workspaces {
+                p.workspaces.remove(id);
+            }
         });
         let errors = self.store.catalog_scope_errors();
         let errors_hash = digest(&errors)?;
@@ -304,7 +306,8 @@ impl SessionManager {
             "invalid directory cache reference"
         );
         let _gate = self.catalog_gate.lock().await;
-        let (spaces, active) = self.refresh_catalog_locked(workspaces).await?;
+        let cold = self.catalog_updates.receiver_count() == 0;
+        let (spaces, active) = self.refresh_catalog_locked(workspaces, cold).await?;
         let receiver = self.catalog_updates.subscribe();
         let revision = self.store.catalog_edit(|p| p.revision);
         let known: HashMap<_, _> = known_sessions
@@ -364,18 +367,17 @@ impl SessionManager {
             .into_iter()
             .map(|w| (w.id, w.etag))
             .collect();
-        let space_hashes = self.store.catalog_edit(|p| p.workspaces.clone());
         batch.workspaces = spaces
-            .into_iter()
-            .filter(|w| known_spaces.get(&w.id) != space_hashes.get(&w.id))
-            .map(|w| CatalogWorkspaceRow {
-                etag: space_hashes[&w.id].clone(),
-                workspace: w,
-            })
+            .values()
+            .filter(|row| known_spaces.get(&row.workspace.id) != Some(&row.etag))
+            .map(|row| (**row).clone())
             .collect();
+        batch
+            .workspaces
+            .sort_by(|a, b| a.workspace.name.cmp(&b.workspace.name));
         batch.removed_workspaces = known_spaces
             .keys()
-            .filter(|id| !space_hashes.contains_key(*id))
+            .filter(|id| !spaces.contains_key(*id))
             .cloned()
             .collect();
         let mut frames = parts(batch).await?;

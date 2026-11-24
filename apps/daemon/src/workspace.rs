@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
-    AgentSpaceHealth, AgentSpaceOperation, DirectoryEntry, DirectoryListing, FileNode,
-    PreviewEntryInfo, WorkspaceFolderInfo, WorkspaceInfo,
+    AgentSpaceHealth, AgentSpaceOperation, CatalogWorkspaceRow, DirectoryEntry, DirectoryListing,
+    FileNode, PreviewEntryInfo, SpaceMemberReference, WorkspaceFolderInfo, WorkspaceInfo,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -60,6 +60,29 @@ pub struct Workspaces {
     /// The termination markers of registered roots, as the discovery owner
     /// last read them, for listing. Gates read the markers themselves.
     terminations: std::sync::Mutex<HashMap<PathBuf, i64>>,
+    catalog_rows: std::sync::Mutex<CatalogRows>,
+    pub(crate) changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct CatalogRows {
+    rows: HashMap<String, CachedWorkspace>,
+    topology: HashMap<String, SpaceTopology>,
+    terminations: HashMap<PathBuf, i64>,
+}
+
+#[derive(Default, PartialEq)]
+struct SpaceTopology {
+    parent: Option<String>,
+    root: Option<PathBuf>,
+    removed: bool,
+}
+
+struct CachedWorkspace {
+    entry: WorkspaceEntry,
+    space: Option<AgentSpaceEntry>,
+    descriptor: Option<Result<Vec<SpaceMemberReference>, String>>,
+    row: Arc<CatalogWorkspaceRow>,
 }
 
 #[derive(Default)]
@@ -327,6 +350,8 @@ impl Workspaces {
             descriptors: Default::default(),
             terminations: Default::default(),
             discovery: Default::default(),
+            catalog_rows: Default::default(),
+            changed: Default::default(),
         }
     }
 
@@ -414,7 +439,7 @@ impl Workspaces {
         let now = std::time::Instant::now();
         for project in &projects {
             budget.checkpoint().await;
-            directories.insert(Self::descriptor_dir(project));
+            directories.insert(Self::descriptor_dir(project).to_path_buf());
             self.refresh_descriptor(project, now, force);
         }
         self.descriptors
@@ -735,6 +760,108 @@ impl Workspaces {
         out
     }
 
+    /// Directory subscribers share the same descriptions and content hashes.
+    /// Project files are read on discovery, cold subscribe, or for a changed
+    /// registry entry. A session update only compares in-memory facts.
+    pub(crate) async fn catalog_rows(
+        &self,
+        refresh_previews: bool,
+    ) -> Result<HashMap<String, Arc<CatalogWorkspaceRow>>> {
+        let entries = self.entries.read().await;
+        let config = self.config.read().await;
+        let descriptors = self.descriptors.lock().expect("never poisoned");
+        let terminations = self.terminations.lock().expect("never poisoned");
+        let mut cache = self.catalog_rows.lock().expect("never poisoned");
+        let spaces: HashMap<_, _> = config
+            .agent_spaces
+            .iter()
+            .map(|space| (space.workspace_id.as_str(), space))
+            .collect();
+        let mut topology: HashMap<String, SpaceTopology> = HashMap::new();
+        for space in config.agent_spaces.iter() {
+            topology
+                .entry(space.workspace_id.clone())
+                .or_default()
+                .parent = space.parent_workspace_id.clone();
+            if let Some(parent) = &space.parent_workspace_id {
+                topology.entry(parent.clone()).or_default();
+            }
+        }
+        for entry in &config.workspaces {
+            if let Some(space) = topology.get_mut(&entry.id) {
+                space.root = Some(entry.root.clone());
+                space.removed = entry.removed;
+            }
+        }
+        let topology_changed = cache.topology != topology || cache.terminations != *terminations;
+        cache
+            .rows
+            .retain(|id, _| entries.get(id).is_some_and(|entry| !entry.removed));
+        let mut recomputed = 0;
+        let mut preview_reads = 0;
+        for entry in entries.values().filter(|entry| !entry.removed) {
+            let space = spaces.get(entry.id.as_str()).copied();
+            let descriptor = descriptors
+                .get(Self::workspace_descriptor_dir(
+                    &entry.root,
+                    entry.workspace_file.as_deref(),
+                ))
+                .map(|view| &view.members);
+            let previous = cache.rows.get(&entry.id);
+            let entry_changed = previous.is_none_or(|known| known.entry != *entry);
+            let preview = (entry_changed || refresh_previews).then(|| {
+                preview_reads += 1;
+                let pins = read_preview_entries(entry);
+                (!pins.is_empty()).then_some(pins)
+            });
+            if !topology_changed
+                && !entry_changed
+                && previous.is_some_and(|known| {
+                    known.space.as_ref() == space
+                        && known.descriptor.as_ref() == descriptor
+                        && preview
+                            .as_ref()
+                            .is_none_or(|pins| *pins == known.row.workspace.preview_entries)
+                })
+            {
+                continue;
+            }
+            let mut workspace =
+                self.describe_project_with_terminations(entry, &config, &terminations);
+            workspace.preview_entries = preview.unwrap_or_else(|| {
+                previous.and_then(|known| known.row.workspace.preview_entries.clone())
+            });
+            Self::apply_descriptor(&mut workspace, &descriptors);
+            let value = serde_json::to_value(&workspace)?;
+            let etag = format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?));
+            recomputed += 1;
+            cache.rows.insert(
+                entry.id.clone(),
+                CachedWorkspace {
+                    entry: entry.clone(),
+                    space: space.cloned(),
+                    descriptor: descriptor.cloned(),
+                    row: Arc::new(CatalogWorkspaceRow { etag, workspace }),
+                },
+            );
+        }
+        cache.topology = topology;
+        if topology_changed {
+            cache.terminations.clone_from(&terminations);
+        }
+        tracing::debug!(
+            event = "workspace_catalog_projection",
+            registered = cache.rows.len(),
+            recomputed,
+            preview_reads
+        );
+        Ok(cache
+            .rows
+            .iter()
+            .map(|(id, cached)| (id.clone(), cached.row.clone()))
+            .collect())
+    }
+
     /// The timer only needs identity and whether the project may run.
     pub(crate) async fn hook_roster(&self) -> Vec<(String, PathBuf)> {
         let entries = self.entries.read().await;
@@ -753,23 +880,26 @@ impl Workspaces {
             .collect()
     }
 
-    fn descriptor_dir(info: &WorkspaceInfo) -> PathBuf {
-        info.workspace_file
-            .as_deref()
-            .filter(|file| {
-                Path::new(file)
-                    .file_name()
-                    .is_some_and(|name| name == crate::space_descriptor::FILE)
-            })
-            .and_then(|file| Path::new(file).parent())
-            .unwrap_or_else(|| Path::new(&info.root))
-            .to_path_buf()
+    fn descriptor_dir(info: &WorkspaceInfo) -> &Path {
+        Self::workspace_descriptor_dir(
+            Path::new(&info.root),
+            info.workspace_file.as_deref().map(Path::new),
+        )
+    }
+
+    fn workspace_descriptor_dir<'a>(root: &'a Path, file: Option<&'a Path>) -> &'a Path {
+        file.filter(|file| {
+            file.file_name()
+                .is_some_and(|name| name == crate::space_descriptor::FILE)
+        })
+        .and_then(Path::parent)
+        .unwrap_or(root)
     }
 
     fn refresh_descriptor(&self, info: &WorkspaceInfo, now: std::time::Instant, force: bool) {
         let dir = Self::descriptor_dir(info);
         let mut views = self.descriptors.lock().expect("never poisoned");
-        let known = views.get(&dir);
+        let known = views.get(dir);
         if !force && known.is_some_and(|view| !view.watch.due(now)) {
             return;
         }
@@ -787,7 +917,7 @@ impl Workspaces {
                 view.stamp == stamp && crate::fs_stamp::settled(view.stamp.as_ref())
             })
         {
-            if let Some(view) = views.get_mut(&dir) {
+            if let Some(view) = views.get_mut(dir) {
                 view.watch
                     .looked(stamp.as_ref(), false, now, DESCRIPTOR_CADENCE);
             }
@@ -796,10 +926,10 @@ impl Workspaces {
         let members = if missing {
             Ok(Vec::new())
         } else {
-            crate::space_descriptor::read(&dir)
+            crate::space_descriptor::read(dir)
                 .map(|descriptor| descriptor.map(|d| d.members).unwrap_or_default())
         };
-        let watch = match views.remove(&dir) {
+        let watch = match views.remove(dir) {
             Some(mut view) => {
                 // An ordinary project without a descriptor stays on the cold
                 // cadence. An invalid descriptor still carries its error.
@@ -808,10 +938,10 @@ impl Workspaces {
                     .looked(stamp.as_ref(), changed, now, DESCRIPTOR_CADENCE);
                 view.watch
             }
-            None => crate::fs_stamp::Watch::first(&dir, stamp.as_ref(), now, DESCRIPTOR_CADENCE),
+            None => crate::fs_stamp::Watch::first(dir, stamp.as_ref(), now, DESCRIPTOR_CADENCE),
         };
         views.insert(
-            dir,
+            dir.to_path_buf(),
             DescriptorView {
                 stamp,
                 members,
@@ -821,7 +951,7 @@ impl Workspaces {
     }
 
     fn apply_descriptor(info: &mut WorkspaceInfo, descriptors: &HashMap<PathBuf, DescriptorView>) {
-        if let Some(view) = descriptors.get(&Self::descriptor_dir(info)) {
+        if let Some(view) = descriptors.get(Self::descriptor_dir(info)) {
             match &view.members {
                 Ok(members) if !members.is_empty() => {
                     let space = info.agent_space.get_or_insert_with(|| {
@@ -965,6 +1095,7 @@ impl Workspaces {
         }
         next.save(&self.config_path)?;
         *config = next;
+        self.changed.notify_one();
         Ok(self.describe_with_space(&entry, &config))
     }
 
@@ -976,6 +1107,19 @@ impl Workspaces {
     }
 
     fn describe_project(&self, entry: &WorkspaceEntry, config: &Config) -> WorkspaceInfo {
+        self.describe_project_with_terminations(
+            entry,
+            config,
+            &self.terminations.lock().expect("never poisoned"),
+        )
+    }
+
+    fn describe_project_with_terminations(
+        &self,
+        entry: &WorkspaceEntry,
+        config: &Config,
+        terminations: &HashMap<PathBuf, i64>,
+    ) -> WorkspaceInfo {
         let mut info = describe(entry);
         let builtin_root = self
             .config_path
@@ -986,11 +1130,7 @@ impl Workspaces {
             .map(|_| true);
         apply_space_projection(&mut info, config);
         apply_space_health(&mut info, entry, config);
-        apply_termination(
-            &mut info,
-            config,
-            &self.terminations.lock().expect("never poisoned"),
-        );
+        apply_termination(&mut info, config, terminations);
         info
     }
 
@@ -1265,6 +1405,7 @@ impl Workspaces {
             *config = next;
             attach_project_home(&self.homes, &updated);
             entries.insert(updated.id.clone(), updated.clone());
+            self.changed.notify_one();
             return Ok(self.describe_with_space(&updated, &config));
         }
 
@@ -1277,6 +1418,7 @@ impl Workspaces {
         *config = next;
         attach_project_home(&self.homes, &entry);
         entries.insert(entry.id.clone(), entry.clone());
+        self.changed.notify_one();
 
         Ok(self.describe_with_space(&entry, &config))
     }
@@ -1363,6 +1505,7 @@ impl Workspaces {
         }
         *config = next;
         entries.insert(id.to_owned(), updated.clone());
+        self.changed.notify_one();
         Ok(self.describe_with_space(&updated, &config))
     }
 
@@ -1417,6 +1560,7 @@ impl Workspaces {
             }
             self.homes.detach(id);
         }
+        self.changed.notify_one();
         Ok(active_descriptions(
             entries.values(),
             &config,
@@ -1482,6 +1626,7 @@ impl Workspaces {
             Some(at) => terminations.insert(root.clone(), at),
             None => terminations.remove(root),
         };
+        self.changed.notify_one();
         Ok(planned)
     }
 
@@ -1524,6 +1669,7 @@ impl Workspaces {
         next.save(&self.config_path)?;
         *config = next;
         entries.insert(id.to_string(), updated.clone());
+        self.changed.notify_one();
 
         Ok(self.describe_with_space(&updated, &config))
     }

@@ -148,7 +148,8 @@ impl Daemon {
                 let wake = state.sessions.catalog_wake();
                 let mut next_discovery = tokio::time::Instant::now();
                 loop {
-                    if tokio::time::Instant::now() >= next_discovery {
+                    let discover = tokio::time::Instant::now() >= next_discovery;
+                    if discover {
                         let report = state
                             .workspaces
                             .scan_spaces(&state.paths.root.join("spaces"), false)
@@ -168,11 +169,16 @@ impl Daemon {
                         next_discovery =
                             tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                     }
-                    if let Err(error) = state.sessions.refresh_catalog(&state.workspaces).await {
+                    if let Err(error) = state
+                        .sessions
+                        .refresh_catalog(&state.workspaces, discover)
+                        .await
+                    {
                         tracing::warn!(%error, "refreshing directory projection failed");
                     }
                     tokio::select! {
                         _ = tokio::time::sleep_until(next_discovery) => {},
+                        _ = state.workspaces.changed.notified() => {},
                         _ = wake.notified() => {
                             // Coalesce state boundaries, never token-by-token
                             // fanout or a queue on the Agent's publish path.
