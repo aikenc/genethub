@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { defineSpecialty } from "../../framework/public.ts";
 
 defineSpecialty({
@@ -30,8 +31,7 @@ defineSpecialty({
     await t.tools.waitUntil(() => flow.journal().some(e => e.event === "session-closed" && e.sessionId === native), 10_000)
       .catch(() => { throw new Error("the Human pause kept the Agent session open"); });
     t.assertions.assert(flow.journal().some(e => e.event === "plan-cancellation" && (e.result as { outcome?: { outcome?: string } })?.outcome?.outcome === "cancelled"), "the in-flight plan turn was not interrupted");
-    const result = await flow.client.call({ type: "session.respondPermission", payload: { sessionId: flow.sessionId, requestId, outcome: { outcome: "selected", optionId: "accept" } } });
-    t.assertions.assert(result?.type === "ack", "native plan was refused as a PM challenge");
+    await act(flow.client, "session.respondPermission", { sessionId: flow.sessionId, requestId, outcome: { outcome: "selected", optionId: "accept" } });
     await t.tools.waitUntil(() => flow.journal().some(e => e.event === "approved-continuation"), 15_000);
     const resume = flow.journal().find(e => e.event === "resumed");
     const continued = flow.journal().find(e => e.event === "approved-continuation");

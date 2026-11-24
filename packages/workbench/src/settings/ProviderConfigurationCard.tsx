@@ -35,7 +35,7 @@ export function ProviderConfigurationCard({ request, sessionId }: { request: Per
     setKey("");
     try {
       if (!approved && operation && ["unknown", "applying", "saved"].includes(operation.state)) {
-        await client?.call({ type: "session.respondPermission", payload: { sessionId, requestId: request.id, outcome: { outcome: "canceled" } } });
+        await client?.act("session.respondPermission", { sessionId, requestId: request.id, outcome: { outcome: "canceled" } });
         return;
       }
       const receipt = await submit(sessionId, actionId, approved, approved ? credential : undefined);

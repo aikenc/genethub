@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/public.ts";
 import type { ProviderInfo } from "@genehub/proto";
 import { createHash, randomBytes } from "node:crypto";
@@ -94,7 +95,7 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.authoriz
   try {
     const request = await prepare(t, s);
     reader = await t.flows.main.pairDevice(s.client, s.daemon, "provider-reader");
-    await t.assertions.expectProtocolCode(() => s.client.call({ type: "session.respondPermission", payload: { sessionId: s.sessionId, requestId: request.id, outcome: { outcome: "selected", optionId: "approve" } } }), "forbidden");
+    await t.assertions.expectProtocolCode(() => act(s.client, "session.respondPermission", { sessionId: s.sessionId, requestId: request.id, outcome: { outcome: "selected", optionId: "approve" } }), "forbidden");
     const pending = await operation(s, { type: "get", actionId: s.actionId });
     await t.assertions.expectProtocolCode(() => operation(s, { type: "prepare", actionId: s.actionId, draft: { ...pending.draft, label: "changed" } }), "badRequest");
     const bad = runGenet(s.daemon.genet, ["provider", "configure", "new", "--api-key", "masked"], s.daemon.env);
@@ -199,7 +200,7 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.stop",
     t.assertions.assert(retired.state === "rejected" && s.mock.calls.length === 0, "stopped operation resurrected or sent a request");
     const humanCancel = "human-cancel-action";
     await operation(s, { type: "prepare", actionId: humanCancel, draft: pending.draft });
-    await s.client.call({ type: "session.respondPermission", payload: { sessionId: s.sessionId, requestId: "provider-" + humanCancel, outcome: { outcome: "canceled" } } });
+    await act(s.client, "session.respondPermission", { sessionId: s.sessionId, requestId: "provider-" + humanCancel, outcome: { outcome: "canceled" } });
     await t.assertions.expectProtocolCode(() => operation(s, { type: "submit", actionId: humanCancel, approved: true, apiKey: "late-canceled-input" }), "badRequest");
     const providers = await s.client.readScope<ProviderInfo[]>("providers");
     t.assertions.assert(Array.isArray(providers) && !providers.some(p => p.id === "fixture-provider"), "stopped plan created a provider");

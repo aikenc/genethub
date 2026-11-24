@@ -72,14 +72,11 @@ defineJourney(
         request.options?.find((option) => option.id === "deny")?.id ??
         request.options?.find((option) => option.kind === "reject")?.id;
       if (!optionId) throw new Error(`no deny/reject option: ${JSON.stringify(request.options)}`);
-      await opened.client.call({
-        type: "session.respondPermission",
-        payload: {
+      await act(opened.client, "session.respondPermission", {
           sessionId,
           requestId,
           outcome: { outcome: "selected", optionId },
-        },
-      });
+        });
       // Asking stops the old execution before publishing permissionRequested.
       // An earlier turnCanceled is not evidence that the denial was applied.
       const snapshot = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });

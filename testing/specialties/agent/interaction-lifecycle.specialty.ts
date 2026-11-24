@@ -70,7 +70,7 @@ for (const scenario of ["waiting", "restart-waiting", "answer-round", "cancel", 
       const outcome: PermissionOutcome = scenario === "cancel" ? { outcome: "canceled" } : {
         outcome: "answered", answers: request.questions!.map(q => ({ questionId: q.id,
           selectedOptionIds: [q.options[1]!.id], freeformText: nonce })) };
-      await client.call({ type: "session.respondPermission", payload: { sessionId: session.sessionId, requestId: request.id, outcome } });
+      await act(client, "session.respondPermission", { sessionId: session.sessionId, requestId: request.id, outcome });
       await t.tools.waitUntil(async () => (await snapshot()).summary.status === "idle", 20_000);
       const after = await snapshot();
       if (scenario === "cancel") {
@@ -86,7 +86,7 @@ for (const scenario of ["waiting", "restart-waiting", "answer-round", "cancel", 
         const answers = after.items.filter(i => i.type === "userMessage" && i.text.includes(nonce) && i.text.includes("选项 B"));
         t.assertions.assert(answers.length === 1, "Human choice and text are absent from durable chat history");
         // Same decision is an idempotent retry; it must not duplicate history.
-        await client.call({ type: "session.respondPermission", payload: { sessionId: session.sessionId, requestId: request.id, outcome } });
+        await act(client, "session.respondPermission", { sessionId: session.sessionId, requestId: request.id, outcome });
         t.assertions.assert((await snapshot()).items.filter(i => i.type === "userMessage" && i.text.includes(nonce)).length === 1,
           "retry duplicated the Human answer");
       }

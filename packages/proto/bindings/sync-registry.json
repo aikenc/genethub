@@ -59,6 +59,8 @@
       "agent.restart",
       "agent.test",
       "agent.requestAnswer",
+      "session.ask",
+      "session.respondPermission",
       "session.send",
       "git.commit",
       "directory.mkdir"
@@ -107,6 +109,8 @@
       "agent.restart",
       "agent.test",
       "agent.requestAnswer",
+      "session.ask",
+      "session.respondPermission",
       "session.send",
       "git.commit",
       "directory.mkdir"
@@ -221,5 +225,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 52
+  "webProtocol": 53
 }

@@ -133,22 +133,6 @@ pub enum Request {
         workspace_id: String,
         candidate_id: String,
     },
-    #[serde(rename = "session.respondPermission", rename_all = "camelCase")]
-    SessionRespondPermission {
-        session_id: String,
-        request_id: String,
-        outcome: PermissionOutcome,
-    },
-    /// Submit a non-secret conversation question and stop the current
-    /// execution. Answers arrive through the existing Human continuation.
-    #[serde(rename = "session.ask", rename_all = "camelCase")]
-    SessionAsk {
-        session_id: String,
-        request_id: String,
-        title: String,
-        questions: Vec<crate::InteractionQuestion>,
-    },
-
     #[serde(rename = "speech.settings.setQwen3", rename_all = "camelCase")]
     SpeechSettingsSetQwen3 {
         /// Selects the deterministic no-model protocol Stub. Optional so an
@@ -307,6 +291,17 @@ action_arguments! {
     AgentTestResult {
         pub passed: bool,
         pub output: String,
+    }
+    SessionQuestionArgs {
+        pub session_id: String,
+        pub request_id: String,
+        pub title: String,
+        pub questions: Vec<crate::InteractionQuestion>,
+    }
+    PermissionAnswerArgs {
+        pub session_id: String,
+        pub request_id: String,
+        pub outcome: PermissionOutcome,
     }
     SessionSendArgs {
         /// Opts into durable receipt before Agent delivery. Retries must reuse

@@ -450,10 +450,10 @@ async fn call_alias(
             Err(query::unexpected_type(expected, tag))
         }
         AliasResult::Echo => Ok(args),
-        AliasResult::Accepted if tag == "ack" => Ok(json!({
+        AliasResult::Accepted if tag == "action" => Ok(json!({
             "sessionId": args["sessionId"], "requestId": args["requestId"], "accepted": true,
         })),
-        AliasResult::Accepted => Err(query::unexpected_type("ack", tag)),
+        AliasResult::Accepted => Err(query::unexpected_type("action", tag)),
         AliasResult::PreviewReceipt
             if tag == "previewFeedback" && reply["data"]["kind"] == "receipt" =>
         {

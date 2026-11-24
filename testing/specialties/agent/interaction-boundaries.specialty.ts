@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { randomBytes } from "node:crypto";
 import type { PermissionOutcome, SessionSnapshot } from "@genehub/proto";
 import { connectProductClient, daemonEndpoint, defineSpecialty, runGenet, seedScriptAgentRuntime } from "../../framework/public.ts";
@@ -33,8 +34,7 @@ for (const scenario of ["consultation", "two-questions", "history-restart", "ans
       t.assertions.assert(runGenet(session.daemon.genet, ["daemon", "start"], session.daemon.env).code === 0, "restart failed");
       client = await connectProductClient(daemonEndpoint(session.daemon));
     };
-    const answer = (requestId: string, outcome: PermissionOutcome, via = client) => via.call({
-      type: "session.respondPermission", payload: { sessionId: session.sessionId, requestId, outcome } });
+    const answer = (requestId: string, outcome: PermissionOutcome, via = client) => act(via, "session.respondPermission", { sessionId: session.sessionId, requestId, outcome });
     try {
       await t.flows.main.sendPrompt(client, session.sessionId, "请先询问用户", null, "u_" + randomBytes(16).toString("hex"));
       if (counting && scenario !== "partial-cancel") {
@@ -144,8 +144,8 @@ defineSpecialty({
     const request = (await snapshot()).pendingPermissions![0]!;
     await new Promise(resolve => setTimeout(resolve, 2_000));
     t.assertions.assert(opened.mock.requests.length === 1 && (await snapshot()).summary.status === "waiting", "Human wait generated an unsolicited model request");
-    await opened.client.call({ type: "session.respondPermission", payload: { sessionId, requestId: request.id,
-      outcome: { outcome: "answered", answers: [{ questionId: "choice", selectedOptionIds: [], freeformText: marker }] } } });
+    await act(opened.client, "session.respondPermission", { sessionId, requestId: request.id,
+      outcome: { outcome: "answered", answers: [{ questionId: "choice", selectedOptionIds: [], freeformText: marker }] } });
     await t.tools.waitUntil(async () => (await snapshot()).summary.status === "idle", 30_000);
     t.assertions.assert(opened.mock.requests.length === 2, "answer was delivered to more than one model turn");
   } finally { opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }

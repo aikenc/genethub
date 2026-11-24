@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { connectProductClient, daemonEndpoint, defineSpecialty, openWorkbenchPage, parseJson, runGenet, runGenetAsync } from "../../framework/public.ts";
@@ -70,7 +71,7 @@ defineSpecialty({
     const starts = session.journal().filter(e => e.event === "session-start");
     t.assertions.assert(starts.length === 2 && Number(starts[0]!.cliPid) !== Number(starts[1]!.cliPid), "answer reused old execution");
     let rejected = false;
-    try { await client.call({ type: "session.respondPermission", payload: { sessionId: session.sessionId, requestId: request.id, outcome: { outcome: "canceled" } } }); }
+    try { await act(client, "session.respondPermission", { sessionId: session.sessionId, requestId: request.id, outcome: { outcome: "canceled" } }); }
     catch { rejected = true; }
     t.assertions.assert(rejected, "already answered question accepted again");
     t.note(`requestId=${request.id}; stoppedChildren=${children.length}; resumedExecutions=${starts.length - 1}`);

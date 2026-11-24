@@ -57,6 +57,8 @@ export interface RegisteredActionResults {
   "agent.restart": null;
   "agent.test": AgentTestResult;
   "agent.requestAnswer": null;
+  "session.ask": null;
+  "session.respondPermission": null;
   "session.send": null;
   "git.commit": string;
   "directory.mkdir": null;

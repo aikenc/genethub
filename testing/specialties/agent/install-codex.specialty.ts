@@ -406,9 +406,8 @@ installCase(
           return { text: "question-resumed" };
         } });
         const after = first!.events.length;
-        const result = await opened.client.call({ type: "session.respondPermission", payload: { sessionId: first!.id, requestId,
-          outcome: { outcome: "answered", answers: [{ questionId, selectedOptionIds: [], freeformText: answer }] } } });
-        t.assertions.assert(result?.type === "ack", "question answer rejected");
+        await act(opened.client, "session.respondPermission", { sessionId: first!.id, requestId,
+          outcome: { outcome: "answered", answers: [{ questionId, selectedOptionIds: [], freeformText: answer }] } });
         const terminal = await waitForTerminal(t, first!.events, after);
         t.assertions.assert(terminal.type === "turnCompleted" && delivered, "answer did not reach fresh resumed execution");
         }

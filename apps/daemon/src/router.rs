@@ -711,6 +711,52 @@ pub(crate) async fn peer_identity(
     }
 }
 
+async fn ask_session_question(
+    state: &Shared,
+    caller: &crate::authz::Principal,
+    args: genehub_proto::SessionQuestionArgs,
+) -> Result<(), ProtocolError> {
+    let genehub_proto::SessionQuestionArgs { session_id, request_id, title, questions } = args;
+    if caller.session_controller_id().is_some_and(|id| id != session_id) {
+        return rejected(ErrorCode::Forbidden, "会话里的 Agent 只能为自己的会话提问");
+    }
+    let request = genehub_proto::PermissionRequest {
+        id: request_id, title, kind: genehub_proto::PermissionRequestKind::Question,
+        detail: None, tool_call_id: None, options: vec![], questions: Some(questions),
+    };
+    let owned = state.clone();
+    // The saved obligation and its cleanup outlive the calling CLI connection.
+    tokio::spawn(async move { owned.sessions.request_conversation_question(&session_id, request).await })
+        .await.map_err(|_| ProtocolError { code: ErrorCode::Internal, message: "提问操作意外中止".into() })?
+        .map_err(protocol_failure)
+}
+
+async fn answer_session_permission(
+    state: &Shared,
+    caller: &crate::authz::Principal,
+    args: genehub_proto::PermissionAnswerArgs,
+) -> Result<(), ProtocolError> {
+    use genehub_proto::PermissionRequestKind::*;
+    let genehub_proto::PermissionAnswerArgs { session_id, request_id, outcome } = args;
+    let kind = state.sessions.pending_permission_kind(&session_id, &request_id)
+        .await.map_err(protocol_failure)?;
+    let agent = caller.session_controller_id();
+    let denied = match kind {
+        Some(ProviderConfiguration) if agent.is_some() || !matches!(outcome, genehub_proto::PermissionOutcome::Canceled) =>
+            Some("provider 配置须由 Human 通过专用提交入口确认；普通会话答案不能保存密钥或授予配置权限"),
+        Some(Permission) if agent.is_some() => Some("Agent/CLI 不能替用户批准工具权限"),
+        Some(PlanApproval) if agent.is_some() => Some("Agent/CLI 不能替用户回答问题或确认计划"),
+        Some(Question) if agent == Some(session_id.as_str()) => Some("Agent/CLI 不能替用户回答问题或确认计划"),
+        _ => None,
+    };
+    if let Some(message) = denied {
+        return rejected(ErrorCode::Forbidden, message);
+    }
+    let providers = state.providers().await;
+    state.sessions.respond_permission(&session_id, &request_id, outcome, &providers)
+        .await.map_err(protocol_failure)
+}
+
 async fn send_session_input(
     state: &Shared,
     caller: &crate::authz::Principal,
@@ -983,75 +1029,6 @@ async fn dispatch(
                 .import(&workspace_id, workspace.root, &candidate_id)
                 .await
                 .map(Box::new).map(Reply::Session).map_err(protocol_failure)
-        }).await,
-
-        Request::SessionAsk { session_id, request_id, title, questions } => Box::pin(async move {
-            if caller.session_controller_id().is_some_and(|id| id != session_id) {
-                return rejected(ErrorCode::Forbidden, "会话里的 Agent 只能为自己的会话提问");
-            }
-            let request = genehub_proto::PermissionRequest {
-                id: request_id, title, kind: genehub_proto::PermissionRequestKind::Question,
-                detail: None, tool_call_id: None, options: vec![], questions: Some(questions),
-            };
-            let owned = state.clone();
-            // Stopping the caller's CLI may disconnect its RPC. The saved
-            // obligation and cleanup must outlive that connection.
-            match tokio::spawn(async move { owned.sessions.request_conversation_question(&session_id, request).await }).await {
-                Ok(Ok(())) => Ok(Reply::Ack),
-                Ok(Err(error)) => failed(error),
-                Err(_) => rejected(ErrorCode::Internal, "提问操作意外中止"),
-            }
-        }).await,
-
-        Request::SessionRespondPermission {
-            session_id,
-            request_id,
-            outcome,
-        } => Box::pin(async move {
-            let kind = match state
-                .sessions
-                .pending_permission_kind(&session_id, &request_id)
-                .await
-            {
-                Ok(kind) => kind,
-                Err(error) => return failed(error),
-            };
-            if kind == Some(genehub_proto::PermissionRequestKind::ProviderConfiguration)
-                && (caller.session_controller_id().is_some()
-                    || !matches!(outcome, genehub_proto::PermissionOutcome::Canceled))
-            {
-                return rejected(ErrorCode::Forbidden, "provider 配置须由 Human 通过专用提交入口确认；普通会话答案不能保存密钥或授予配置权限");
-            }
-            // A tool permission is addressed to the Human. A Session
-            // Controller (the Agent's own CLI or another Agent) must not be
-            // able to approve the request it caused.
-            if kind == Some(genehub_proto::PermissionRequestKind::Permission)
-                && caller.session_controller_id().is_some()
-            {
-                return rejected(
-                    ErrorCode::Forbidden,
-                    "Agent/CLI 不能替用户批准工具权限",
-                );
-            }
-            // A question in the caller's own Session is addressed to its
-            // Human. Answering another Session's question (a PM deciding a
-            // reviewer's recovery choice) stays an Agent-to-Agent path.
-            if (kind == Some(genehub_proto::PermissionRequestKind::PlanApproval)
-                || (kind == Some(genehub_proto::PermissionRequestKind::Question)
-                    && (caller.session_controller_id() == Some(session_id.as_str()))))
-                && matches!(caller, crate::authz::Principal::SessionController { .. })
-            {
-                return rejected(
-                    ErrorCode::Forbidden,
-                    "Agent/CLI 不能替用户回答问题或确认计划",
-                );
-            }
-            let providers = state.providers().await;
-            state
-                .sessions
-                .respond_permission(&session_id, &request_id, outcome, &providers)
-                .await
-                .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::SpeechSettingsSetQwen3 {
@@ -1343,8 +1320,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::SessionForkExport { .. } => Some("session.forkExport"),
         Request::SessionForkImport { .. } => Some("session.forkImport"),
         Request::SessionImport { .. } => Some("session.import"),
-        Request::SessionRespondPermission { .. } => Some("session.respondPermission"),
-        Request::SessionAsk { .. } => Some("session.ask"),
         Request::FileEdit { .. } => Some("file.edit"),
         _ => None,
     }

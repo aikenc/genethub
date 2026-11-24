@@ -82,8 +82,8 @@ defineSpecialty({
     const current = await o.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target });
     if (!Boolean(current?.summary?.id) || !current.pendingPermissions[0]) throw Error("real question missing");
     const request = current.pendingPermissions[0];
-    await o.client.call({ type: "session.respondPermission", payload: { sessionId: target, requestId: request.id,
-      outcome: { outcome: "answered", answers: (request.questions ?? []).map(q => ({ questionId: q.id, selectedOptionIds: q.options[0] ? [q.options[0].id] : [] })) } } });
+    await act(o.client, "session.respondPermission", { sessionId: target, requestId: request.id,
+      outcome: { outcome: "answered", answers: (request.questions ?? []).map(q => ({ questionId: q.id, selectedOptionIds: q.options[0] ? [q.options[0].id] : [] })) } });
     await row.getByRole("button").first().click();
     await page.getByText("ACTUAL_RECOVERY_COMPLETE", { exact: true }).first().waitFor({ timeout: 30000 });
     await page.setViewportSize({ width: 1280, height: 900 });

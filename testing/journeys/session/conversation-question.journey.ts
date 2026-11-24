@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { randomBytes } from "node:crypto";
 import { defineJourney, seedScriptAgentRuntime } from "../../framework/public.ts";
 
@@ -43,9 +44,9 @@ defineJourney({
     t.assertions.assert(questions.some(q => q.allowFreeform && q.options.length > 0), "real question did not offer text plus choices");
     const nonce = "native-input-" + randomBytes(8).toString("hex");
     const before = events.length;
-    await opened.client.call({ type: "session.respondPermission", payload: { sessionId, requestId: request!.id,
+    await act(opened.client, "session.respondPermission", { sessionId, requestId: request!.id,
       outcome: { outcome: "answered", answers: questions.map(q => ({ questionId: q.id,
-        selectedOptionIds: q.options[0] ? [q.options[0].id] : [], freeformText: q.allowFreeform ? nonce : undefined })) } } });
+        selectedOptionIds: q.options[0] ? [q.options[0].id] : [], freeformText: q.allowFreeform ? nonce : undefined })) } });
     await t.tools.waitUntil(() => events.slice(before).some(e => e.type === "turnCompleted" || e.type === "turnFailed"), 60_000);
     const after = await snapshot();
     t.assertions.assert(!events.slice(before).some(e => e.type === "turnFailed") && after.pendingPermissions.length === 0

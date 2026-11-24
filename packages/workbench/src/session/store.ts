@@ -2132,10 +2132,7 @@ return create<WorkbenchState>((set, get) => ({
       },
     }));
     const reply = await asked(set, () =>
-      require_(get().client).call({
-        type: "session.respondPermission",
-        payload: { sessionId, requestId: request.id, outcome },
-      }),
+      require_(get().client).act("session.respondPermission", { sessionId, requestId: request.id, outcome }),
     );
     if (reply === undefined) {
       patchTimeline(sessionId, set, (timeline) => ({
