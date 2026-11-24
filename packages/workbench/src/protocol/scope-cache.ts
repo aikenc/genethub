@@ -74,13 +74,13 @@ async function checksum(value: unknown): Promise<string | null> {
   } catch { return null; }
 }
 
-interface StoredScope<T> { key: string; version: 1; savedAt: number; checksum: string; row: T; }
+interface StoredScope<T> { key: string; version: 2; savedAt: number; checksum: string; row: T; }
 
 export async function restoreScope<T>(key: string | null, valid: (row: T) => boolean): Promise<T | null> {
   if (!key) return null;
   const current = scopeCurrent(key);
   const saved = await transaction<StoredScope<T> | undefined>("readonly", store => store.get(key));
-  if (!current() || !saved || saved.version !== 1 || saved.key !== key ||
+  if (!current() || !saved || saved.version !== 2 || saved.key !== key ||
       Date.now() - saved.savedAt > 30 * 86400_000 || !valid(saved.row)) return null;
   const hash = await checksum(saved.row);
   return current() && hash && hash === saved.checksum ? saved.row : null;
@@ -101,7 +101,7 @@ export async function persistScope<T>(
   if (!hash || !current()) return;
   await transaction("readwrite", store => {
     if (!current()) throw new Error("scope changed");
-    const saved: StoredScope<T> = { key, version: 1, savedAt: Date.now(), checksum: hash!, row };
+    const saved: StoredScope<T> = { key, version: 2, savedAt: Date.now(), checksum: hash!, row };
     let count = 0;
     // Keep only the newest keys without deserializing unrelated sources.
     const put = store.put(saved);

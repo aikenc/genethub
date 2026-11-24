@@ -81,71 +81,68 @@ const workspaceObject = (workspace: string) => JSON.stringify(["workspace", work
 const errorsObject = JSON.stringify(["errors"]);
 
 function currentObjects(row: MachineSummary): SummaryObjects {
-  return revisions.get(row) ?? materializeObjects(row);
+  return revisions.get(row) ?? new Map();
 }
 
-type CacheRows = Pick<MachineSummary, "sessions" | "activeSessions" | "workspaces" | "updatedAt" | "pageViews"> & {
-  sessionEtags?: Record<string, string>;
-  workspaceEtags?: Record<string, string>;
+type CacheRows = Pick<MachineSummary, "updatedAt" | "pageViews"> & {
+  objects: Array<[string, CatalogSessionRow | CatalogWorkspaceRow]>;
 };
 
-function validRows(row: CacheRows): boolean {
-  return Boolean(row && Array.isArray(row.sessions) && Array.isArray(row.workspaces)
-    && row.sessions.length <= 12_000 && row.workspaces.length <= 4096
-    && row.sessions.every(s => typeof s?.id === "string" && typeof s.workspaceId === "string"
-      && typeof s.agentId === "string" && typeof s.status === "string" && Number.isFinite(s.updatedAtMs))
-    && row.workspaces.every(w => typeof w?.id === "string" && typeof w.name === "string" && typeof w.root === "string"));
+function matchesObject(key: string, value: unknown): boolean {
+  if (key === errorsObject) return Array.isArray(value);
+  if (!value || typeof value !== "object") return false;
+  if ("summary" in value) {
+    const row = (value as CatalogSessionRow).summary;
+    return typeof row?.id === "string" && typeof row.workspaceId === "string" && key === sessionObject(row.workspaceId, row.id);
+  }
+  const row = (value as CatalogWorkspaceRow).workspace;
+  return typeof row?.id === "string" && key === workspaceObject(row.id);
 }
 
-function scopeRows(row: CacheRows, sessions: SessionSummary[], workspaces: WorkspaceInfo[]): CacheRows {
-  const ids = new Set(sessions.map(s => s.id));
-  const spaces = new Set(workspaces.map(w => w.id));
-  return { ...row, sessions, workspaces,
-    activeSessions: row.activeSessions?.filter(s => ids.has(s.id)),
-    sessionEtags: Object.fromEntries(Object.entries(row.sessionEtags ?? {}).filter(([id]) => ids.has(id))),
-    workspaceEtags: Object.fromEntries(Object.entries(row.workspaceEtags ?? {}).filter(([id]) => spaces.has(id))),
+function validRows(row: CacheRows): boolean {
+  if (!row || !Array.isArray(row.objects) || row.objects.length > 16_096) return false;
+  let sessions = 0, workspaces = 0;
+  return row.objects.every(entry => {
+    if (!Array.isArray(entry) || entry.length !== 2 || entry[0] === errorsObject || !matchesObject(entry[0], entry[1])) return false;
+    const value = entry[1];
+    return "summary" in value
+      ? ++sessions <= 12_000 && typeof value.summary.agentId === "string" &&
+        typeof value.summary.status === "string" && Number.isFinite(value.summary.updatedAtMs)
+      : ++workspaces <= 4096 && typeof value.workspace.name === "string" && typeof value.workspace.root === "string";
+  });
+}
+
+function withObjects(row: CacheRows, objects: CacheRows["objects"]): CacheRows {
+  const ids = new Set(objects.flatMap(([, value]) => "summary" in value ? [value.summary.id] : []));
+  return { ...row, objects,
     pageViews: Object.fromEntries(Object.entries(row.pageViews ?? {}).filter(([, view]) => view.ids.every(id => ids.has(id)))),
   };
 }
 
 function trimRows(row: CacheRows): CacheRows | null {
-  const {sessions, workspaces} = row;
-  if (!sessions.length && !workspaces.length) return null;
-  return sessions.length >= workspaces.length
-    ? scopeRows(row, sessions.slice(0, Math.floor(sessions.length / 2)), workspaces)
-    : scopeRows(row, sessions, workspaces.slice(0, Math.floor(workspaces.length / 2)));
+  if (!row.objects.length) return null;
+  const sessionCount = row.objects.filter(([, value]) => "summary" in value).length;
+  const halveSessions = sessionCount >= row.objects.length - sessionCount;
+  let keep = Math.floor(Math.max(sessionCount, row.objects.length - sessionCount) / 2);
+  return withObjects(row, row.objects.filter(([, value]) => ("summary" in value) !== halveSessions || keep-- > 0));
 }
 
 function cacheRows(row: MachineSummary): CacheRows {
-  const active = row.activeSessions ?? [];
-  const history = [...row.sessions].sort((a,b) => b.updatedAtMs - a.updatedAtMs).slice(0, 500);
-  const sessions = [...new Map([...history, ...active].map(s => [s.id, s])).values()].slice(0, 12_000);
-  const archived: CacheRows & { sessionEtags: Record<string, string>; workspaceEtags: Record<string, string> } = { sessions, activeSessions: active, workspaces: row.workspaces, updatedAt: row.updatedAt,
-    pageViews: row.pageViews, sessionEtags: {}, workspaceEtags: {} } satisfies CacheRows;
-  for (const value of currentObjects(row).values()) {
-    const item = value as CatalogSessionRow | CatalogWorkspaceRow;
-    if (!item.etag) continue;
-    if ("summary" in item) archived.sessionEtags[item.summary.id] = item.etag;
-    else archived.workspaceEtags[item.workspace.id] = item.etag;
+  const recent = [...row.sessions].sort((a, b) => b.updatedAtMs - a.updatedAtMs).slice(0, 500);
+  const selected = new Set([...recent, ...(row.activeSessions ?? [])].map(s => sessionObject(s.workspaceId, s.id)));
+  const sessions = new Set([...selected].slice(0, 12_000));
+  const source = currentObjects(row);
+  const objects: CacheRows["objects"] = [];
+  for (const key of sessions) {
+    const value = source.get(key) as CatalogSessionRow | undefined;
+    if (value) objects.push([key, value]);
   }
-  return scopeRows(archived, sessions, row.workspaces);
-}
-
-function materializeObjects(row: CacheRows & { catalogErrors?: CatalogScopeError[] }): SummaryObjects {
-  const active = new Set(row.activeSessions?.map(session => session.id));
-  const objects = new Map<string, unknown>();
-  for (const summary of row.sessions) {
-    objects.set(sessionObject(summary.workspaceId, summary.id), {
-      summary, etag: row.sessionEtags?.[summary.id] ?? "", active: active.has(summary.id),
-    } satisfies CatalogSessionRow);
+  for (const workspace of row.workspaces.slice(0, 4096)) {
+    const key = workspaceObject(workspace.id);
+    const value = source.get(key) as CatalogWorkspaceRow | undefined;
+    if (value) objects.push([key, value]);
   }
-  for (const workspace of row.workspaces) {
-    objects.set(workspaceObject(workspace.id), {
-      workspace, etag: row.workspaceEtags?.[workspace.id] ?? "",
-    } satisfies CatalogWorkspaceRow);
-  }
-  objects.set(errorsObject, row.catalogErrors ?? []);
-  return objects;
+  return withObjects({ objects, updatedAt: row.updatedAt, pageViews: row.pageViews }, objects);
 }
 
 function cachedVersions(objects: SummaryObjects): Record<string, string> {
@@ -334,7 +331,7 @@ export class MachineSummaryDirectory {
         this.hydrated.add(row.target.id);
         const cached = await restoreScope(scopeCacheKey(scope, row.target), validRows);
         if (cached && row.catalogRevision === undefined && !this.disposed && generation === this.generation && !controller.signal.aborted && row.state !== "denied") {
-          useObjects(row, materializeObjects(cached));
+          useObjects(row, new Map(cached.objects));
           Object.assign(row, { cached: true, activityComplete: false, updatedAt: cached.updatedAt, pageViews: cached.pageViews });
         }
       }));
@@ -549,15 +546,7 @@ export class MachineSummaryDirectory {
       operation: "catalog.sync",
       onPublication: ({batch, bytes, first}, initial, requestId) => {
         for (const op of batch.ops) {
-          if (op.op !== "put") continue;
-          if (op.key === errorsObject && Array.isArray(op.value)) continue;
-          const value = op.value as CatalogSessionRow | CatalogWorkspaceRow | null;
-          if (value && typeof value === "object") {
-            if ("summary" in value && value.summary &&
-                op.key === sessionObject(value.summary.workspaceId, value.summary.id)) continue;
-            if ("workspace" in value && value.workspace && op.key === workspaceObject(value.workspace.id)) continue;
-          }
-          throw new Error("invalid summary object identity");
+          if (op.op === "put" && !matchesObject(op.key, op.value)) throw new Error("invalid summary object identity");
         }
         if (first) removedWorkspaces = false;
         const removed = batch.ops.filter(op => op.op === "remove");

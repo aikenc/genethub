@@ -227,13 +227,14 @@ defineSpecialty({
         request.onerror = () => reject(request.error);
       });
       try {
-        const rows = await new Promise<Array<{ row: { activeSessions?: Array<{ id: string }>; sessions: Array<{ id: string }> } }>>((resolve, reject) => {
+        const rows = await new Promise<Array<{ row: { objects: Array<[string, { summary?: { id: string }; active?: boolean }]> } }>>((resolve, reject) => {
           const request = db.transaction("sources").objectStore("sources").getAll();
           request.onsuccess = () => resolve(request.result);
           request.onerror = () => reject(request.error);
         });
-        return rows.some(entry => entry.row.activeSessions?.some(row => row.id === activeId)) &&
-          historyIds.every(id => rows.some(entry => entry.row.sessions.some(row => row.id === id)));
+        const objects = rows.flatMap(entry => entry.row.objects.map(([, value]) => value));
+        return objects.some(row => row.active && row.summary?.id === activeId) &&
+          historyIds.every(id => objects.some(row => row.summary?.id === id));
       } finally { db.close(); }
     }, { activeId: outside.id, historyIds: sources.map(source => source.seeded[0]!.id) }))).then(results => results.every(Boolean)).catch(() => false), 20000);
     const cold = { wire: sizes(), totals: totals("cold"), firstUsableMs: pages.map(({ initialForegroundMs }) => initialForegroundMs) };

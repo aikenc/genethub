@@ -54,12 +54,17 @@ defineSpecialty({
     // and no injected RPC replies; the real browser controls the actual daemon.
     const cache=async()=>browser!.page.evaluate(async()=>{
       const db=await new Promise<IDBDatabase>((resolve,reject)=>{const r=indexedDB.open("genehub-directory-v1");r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});
-      try{return await new Promise<Array<{key:string;checksum:string;row:{sessions:Array<{id:string}>}}>>((resolve,reject)=>{
-        const r=db.transaction("sources").objectStore("sources").getAll();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);
-      });}finally{db.close();}
+      try {
+        const records = await new Promise<Array<{key:string;checksum:string;row:{objects:Array<[string, {summary?: {id:string}}]>}}>>((resolve,reject)=>{
+          const r=db.transaction("sources").objectStore("sources").getAll();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);
+        });
+        return records.map(({key, checksum, row}) => ({
+          key, checksum, sessions: row.objects.flatMap(([, value]) => value.summary ? [value.summary] : []),
+        }));
+      } finally { db.close(); }
     });
     await ready();
-    await t.tools.waitUntil(async()=> (await cache()).some(r=>r.row.sessions.some(s=>s.id===ids[29])&&/^[0-9a-f]{64}$/.test(r.checksum)),15000);
+    await t.tools.waitUntil(async()=> (await cache()).some(r=>r.sessions.some(s=>s.id===ids[29])&&/^[0-9a-f]{64}$/.test(r.checksum)),15000);
     t.assertions.assert(totals("first").pages>=30,"initial history was not read through the public page interface");
     phase="quiet";await browser.restart();await ready();
     const quiet=totals(phase);
@@ -72,7 +77,7 @@ defineSpecialty({
     await browser.page.getByRole("complementary",{name:"会话列表",exact:true}).getByRole("button",{name:/关闭期间改名/}).waitFor();
     const changed=totals(phase);
     t.assertions.assert(changed.catalog===1&&changed.removed===1,"closed-browser repair did not isolate its rename and deletion");
-    await t.tools.waitUntil(async()=> (await cache()).some(r=>r.row.sessions.length===29&&!r.row.sessions.some(s=>s.id===ids[1])),15000);
+    await t.tools.waitUntil(async()=> (await cache()).some(r=>r.sessions.length===29&&!r.sessions.some(s=>s.id===ids[1])),15000);
     phase="daemon-restart";const instance=o.client.identity?.daemonInstanceId;
     await browser.restart(async()=>{
       o.client.close();o.daemon.stop();await o.mock.stop();
@@ -83,7 +88,7 @@ defineSpecialty({
     t.assertions.assert(cold.catalog===0&&cold.pages===0&&cold.unchanged>=1,"daemon restart reused an invalid sequence or retransmitted unchanged page content");
     phase="other-namespace";scope="cache-owner-b";await browser.restart();await ready();
     t.assertions.assert(totals(phase).pages>=29,"another identity namespace consumed the first identity's history cache");
-    await t.tools.waitUntil(async()=> (await cache()).some(r=>r.key.includes("cache-owner-b")&&r.row.sessions.length===29),15000);
+    await t.tools.waitUntil(async()=> (await cache()).some(r=>r.key.includes("cache-owner-b")&&r.sessions.length===29),15000);
     // Deliberate local-storage corruption, separate from normal consumer setup.
     await browser.page.evaluate(async()=>{
       const db=await new Promise<IDBDatabase>(resolve=>{const r=indexedDB.open("genehub-directory-v1");r.onsuccess=()=>resolve(r.result);});
@@ -98,7 +103,7 @@ defineSpecialty({
     phase="storage-denied";denyStorage=true;await browser.restart();await ready();
     t.assertions.assert(totals(phase).pages>=29&&errors.length===0,`unavailable storage blocked the real workbench: ${errors.slice(0,3).join("; ")}`);
     phase="revoke";denyStorage=false;await browser.restart();await ready();
-    await t.tools.waitUntil(async()=> (await cache()).some(r=>r.key.includes("cache-owner-b")&&r.row.sessions.length===29),15000);
+    await t.tools.waitUntil(async()=> (await cache()).some(r=>r.key.includes("cache-owner-b")&&r.sessions.length===29),15000);
     await act(o.client, "device.revoke", {deviceId:paired.deviceId});
     await t.tools.waitUntil(async()=>!(await cache()).some(r=>r.key.includes("cache-owner-b")),15000);
     await t.tools.waitUntil(async()=>await browser!.page.getByRole("heading",{name:"缓存会话29",exact:true}).count()===0,15000);
