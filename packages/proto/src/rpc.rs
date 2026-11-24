@@ -249,13 +249,6 @@ pub enum Request {
         score_kind: SpeechScoreKind,
     },
 
-    /// Replace only manually configured directories, with optimistic concurrency.
-    #[serde(rename = "fileAccess.configure", rename_all = "camelCase")]
-    FileAccessConfigure {
-        expected_revision: String,
-        additional_directories: Vec<String>,
-    },
-
     /// Ask for the listed items (or every recommended one when `ids` is absent).
     #[serde(rename = "access.request", rename_all = "camelCase")]
     AccessRequest {
@@ -337,6 +330,11 @@ action_arguments! {
         pub workspace_id: String,
         pub entry_path: String,
         pub run_id: String,
+    }
+    /// Replace only manually configured directories, with optimistic concurrency.
+    FileAccessConfigureArgs {
+        pub expected_revision: String,
+        pub additional_directories: Vec<String>,
     }
     /// Stop one owned process tree or all background processes of a session.
     ProcessStopArgs {
@@ -447,7 +445,6 @@ pub enum Reply {
     Blobs(Vec<BlobPayload>),
     SessionArtifactUpload(SessionArtifactUpload),
     SessionArtifact(SessionArtifactBundle),
-    FileAccess(FileAccessInfo),
     AccessSetup(AccessSetupResult),
     #[serde(rename_all = "camelCase")]
     GitDiff {

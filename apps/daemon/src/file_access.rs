@@ -153,7 +153,7 @@ pub async fn configure(
     state: &Shared,
     expected: &str,
     paths: Vec<String>,
-) -> Result<FileAccessInfo> {
+) -> Result<()> {
     if paths.len() > 256 {
         bail!("at most 256 additional directories");
     }
@@ -182,7 +182,9 @@ pub async fn configure(
         .ok_or_else(|| anyhow!("file access revision exhausted"))?;
     next.save(&state.paths.config_file())?;
     *config = next;
-    Ok(info(&config))
+    drop(config);
+    state.workspaces.projection.invalidate();
+    Ok(())
 }
 
 /// Resolve a machine locator against the current catalogue. No disk search and

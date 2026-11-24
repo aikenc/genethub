@@ -109,9 +109,9 @@ fn subject(args: Option<&Value>) -> String {
 }
 
 fn guard_field(operation: &str) -> Option<&'static str> {
-    (crate::registry::CALL_GUARDS.contains(&operation)
-        || native_action(operation).is_some_and(|(_, guard)| guard))
-    .then_some("expectedRevision")
+    native_action(operation)
+        .filter(|&(_, guard)| guard)
+        .map(|_| "expectedRevision")
 }
 
 fn id_field(operation: &str) -> Option<&'static str> {
@@ -186,20 +186,17 @@ mod tests {
                 r#"["session","s_1"]"#,
             ),
         ] {
-            let name = typed["type"].clone();
-            let payload = typed.get("payload").cloned();
-            let request: Request = serde_json::from_value(typed).unwrap();
-            let call = Call::from_payload(name.as_str().unwrap(), payload).unwrap();
+            let name = typed["type"].as_str().unwrap();
+            let call = Call::from_payload(name, typed.get("payload").cloned()).unwrap();
+            let expected = if native_action(name).is_some() {
+                serde_json::to_value(serde_json::from_value::<NativeAction>(typed).unwrap()).unwrap()
+            } else {
+                serde_json::to_value(serde_json::from_value::<Request>(typed).unwrap()).unwrap()
+            };
             assert_eq!(call.key, key);
             let encoded = serde_json::to_vec(&call).unwrap();
-            let decoded = serde_json::from_slice::<Call>(&encoded)
-                .unwrap()
-                .decode()
-                .unwrap();
-            assert_eq!(
-                serde_json::to_value(decoded).unwrap(),
-                serde_json::to_value(request).unwrap()
-            );
+            let decoded = serde_json::from_slice::<Call>(&encoded).unwrap().decode().unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
         }
     }
 

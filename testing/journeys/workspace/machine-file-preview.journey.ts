@@ -45,12 +45,21 @@ defineJourney({
     await writeFile(external, "manual bytes"); await writeFile(secret, "not shared");
     await denied(external); await denied(secret);
     const before = await directories();
-    const configured = await client.call({type: "fileAccess.configure", payload: {expectedRevision: before.revision, additionalDirectories: [extra]}});
-    t.assertions.assert(configured?.type === "fileAccess", "manual directory was not configured");
+    const watched = client.watchScope("file-access");
+    const stop = watched.subscribe(() => {});
+    try {
+      await watched.ready();
+      const configured = await act(client, "fileAccess.configure", {
+        expectedRevision: before.revision, additionalDirectories: [extra],
+      });
+      t.assertions.assert(configured === null, "manual directory was not configured");
+      await t.tools.waitUntil(() => (watched.snapshot()?.get("fileAccess") as FileAccessInfo | undefined)
+        ?.additionalDirectories.includes(extra) === true, 10_000);
+    } finally { stop(); }
     t.assertions.assert(new TextDecoder().decode((await read(external)).bytes) === "manual bytes", "manual directory did not authorize its file");
     await denied(secret);
     let conflict = false;
-    try { await client.call({type: "fileAccess.configure", payload: {expectedRevision: before.revision, additionalDirectories: []}}); }
+    try { await act(client, "fileAccess.configure", {expectedRevision: before.revision, additionalDirectories: []}); }
     catch (error) { conflict = error instanceof ProtocolError_ && error.detail.code === "conflict"; }
     t.assertions.assert(conflict && (await directories()).additionalDirectories.includes(extra), "stale CAS changed policy");
 
@@ -69,7 +78,7 @@ defineJourney({
     t.assertions.assert(origins?.additional && origins.workspaceIds.length === 2, "root sources were flattened or lost");
     await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: project.id});
     const current = await directories();
-    await client.call({type: "fileAccess.configure", payload: {expectedRevision: current.revision, additionalDirectories: []}});
+    await act(client, "fileAccess.configure", {expectedRevision: current.revision, additionalDirectories: []});
     t.assertions.assert(new TextDecoder().decode((await read(external)).bytes) === "manual bytes", "removing two sources revoked the remaining project source");
     await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: second.id});
     await denied(external);

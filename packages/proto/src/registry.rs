@@ -53,7 +53,7 @@ macro_rules! native_sync_views {
             "devices" => ((), devices => DeviceInventory, "inventory", false, NativeWatch: devices.projection; &[("devices", &["/id"])]);
             "processes" => (Option<WorkspaceQuery>, processes => Vec<BackgroundProcess>, "processes", false, Processes: processes.projection; PROCESS_ROWS);
             "access" => ((), access, "access", false);
-            "file-access" => ((), file_access, "fileAccess", false);
+            "file-access" => ((), (config file_access::info) => FileAccessInfo, "fileAccess", false, NativeWatch: workspaces.projection);
             "hub-status" => ((), hub_status_view => HubStatus, "status", false, NativeWatch: hub_sync);
             "settings" => ((), (await settings), "settings", false, NativeWatch: settings_sync);
             "update" => ((), (updates.state) => UpdateDownload, "download", false, NativeWatch: updates.projection);
@@ -136,6 +136,7 @@ macro_rules! native_sync_actions {
             "device.invite" => (DeviceInvite, Option<serde_json::Value>, device_invite, "", false => DeviceInvite);
             "device.claim" => (DeviceClaim, DeviceClaimArgs, device_claim, "", false => DeviceCredential);
             "device.revoke" => (DeviceRevoke, DeviceRevokeArgs, device_revoke, "", false => ());
+            "fileAccess.configure" => (FileAccessConfigure, FileAccessConfigureArgs, configure_file_access, "", true => ());
             "device.remote" => (DeviceRemote, DeviceRemoteChange, device_remote, "", false => ());
             "provider.operation" => (ProviderOperation, ProviderOperationArgs, provider_operation, "actionId", false => ProviderOperationReceipt);
             "settings.provider" => (SettingsProvider, ProviderSettingsChange, settings_provider, "", false => ());
@@ -198,7 +199,7 @@ macro_rules! register_actions {
 }
 use crate::{
     AgentSelectionPreferences, AgentSpaceConfigureArgs, DeviceClaimArgs, DeviceRemoteChange,
-    DeviceRevokeArgs, DirectoryMkdirArgs, HubConnectionTarget, HubEnrollment,
+    DeviceRevokeArgs, DirectoryMkdirArgs, FileAccessConfigureArgs, HubConnectionTarget, HubEnrollment,
     ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
     SessionCreateArgs, SessionDraftsArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs,
     SessionSwitchAgentArgs, UpdateComponent, WorkspaceAddRootArgs,
@@ -219,7 +220,6 @@ pub(crate) const CALL_SUBJECTS: &[(&str, &str)] = &[
     ("deviceId", "device"),
     ("ptyId", "pty"),
 ];
-pub(crate) const CALL_GUARDS: &[&str] = &["fileAccess.configure"];
 pub(crate) const CALL_RECEIPTS: &[(&str, &str)] = &[("session.send", "messageId")];
 
 #[cfg(test)]
@@ -301,7 +301,7 @@ mod tests {
             "call": {
                 "subjects": CALL_SUBJECTS,
                 "resultActions": RESULT_ACTIONS,
-                "guards": CALL_GUARDS.iter().copied().chain(NATIVE_ACTIONS.iter().filter_map(|&(name, _, guard)| guard.then_some(name))).collect::<Vec<_>>(),
+                "guards": NATIVE_ACTIONS.iter().filter_map(|&(name, _, guard)| guard.then_some(name)).collect::<Vec<_>>(),
                 "receipts": CALL_RECEIPTS.iter().copied().chain(NATIVE_ACTIONS.iter().filter_map(|&(name, receipt, _)| (!receipt.is_empty()).then_some((name, receipt)))).collect::<BTreeMap<_, _>>(),
                 "nativeActions": NATIVE_ACTIONS.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(),
             },

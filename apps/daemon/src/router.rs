@@ -678,6 +678,18 @@ pub(crate) async fn peer_identity(
     }
 }
 
+async fn configure_file_access(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: genehub_proto::FileAccessConfigureArgs,
+) -> Result<(), ProtocolError> {
+    match crate::file_access::configure(state, &args.expected_revision, args.additional_directories).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.to_string().contains("revision conflict") => rejected(ErrorCode::Conflict, error.to_string()),
+        Err(error) => rejected(ErrorCode::BadRequest, error.to_string()),
+    }
+}
+
 async fn replace_session_drafts(
     state: &Shared,
     _: &crate::authz::Principal,
@@ -1142,13 +1154,6 @@ async fn dispatch(
 
         Request::AccessRequest { ids } => Box::pin(async move {
             Ok(Reply::AccessSetup(crate::access::request(state, ids).await))
-        }).await,
-        Request::FileAccessConfigure { expected_revision, additional_directories } => Box::pin(async move {
-            match crate::file_access::configure(state, &expected_revision, additional_directories).await {
-                Ok(info) => Ok(Reply::FileAccess(info)),
-                Err(error) if error.to_string().contains("revision conflict") => rejected(ErrorCode::Conflict, error.to_string()),
-                Err(error) => rejected(ErrorCode::BadRequest, error.to_string()),
-            }
         }).await,
         Request::FileEdit { workspace_id, edit } => Box::pin(async move {
             use genehub_proto::FileEdit::*;

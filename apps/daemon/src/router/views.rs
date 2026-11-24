@@ -40,6 +40,9 @@ const PROCESS_ROWS: &[(&str, &[&str])] = &[(
 )];
 
 macro_rules! view_value {
+    ((config $module:ident::$reader:ident), $state:ident, $caller:ident, $query:expr) => {
+        { let () = $query; crate::$module::$reader(&*$state.config.read().await) }
+    };
     ((session $method:ident), $state:ident, $caller:ident, $query:expr) => {
         $state.sessions.$method(&$query.session_id).await.map_err(protocol_failure)?
     };
@@ -454,14 +457,6 @@ async fn session_changes(
 
 async fn access(state: &Shared, _: &Principal, (): ()) -> Result<AccessReport, ProtocolError> {
     Ok(crate::access::report(state).await)
-}
-
-async fn file_access(
-    state: &Shared,
-    _: &Principal,
-    (): (),
-) -> Result<FileAccessInfo, ProtocolError> {
-    Ok(crate::file_access::info(&*state.config.read().await))
 }
 
 async fn hub_machines(
