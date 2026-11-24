@@ -79,6 +79,7 @@ const revisions = new WeakMap<MachineSummary, SummaryObjects>();
 const sessionObject = (workspace: string, session: string) => JSON.stringify(["session", workspace, session]);
 const workspaceObject = (workspace: string) => JSON.stringify(["workspace", workspace]);
 const errorsObject = JSON.stringify(["errors"]);
+const pageObject = JSON.stringify(["page"]);
 
 function currentObjects(row: MachineSummary): SummaryObjects {
   return revisions.get(row) ?? new Map();
@@ -90,6 +91,7 @@ type CacheRows = Pick<MachineSummary, "updatedAt" | "pageViews"> & {
 
 function matchesObject(key: string, value: unknown): boolean {
   if (key === errorsObject) return Array.isArray(value);
+  if (key === pageObject) return value === null || typeof value === "string";
   if (!value || typeof value !== "object") return false;
   if ("summary" in value) {
     const row = (value as CatalogSessionRow).summary;
@@ -149,8 +151,8 @@ function cachedVersions(objects: SummaryObjects): Record<string, string> {
   const versions: Record<string, string> = {};
   let sessions = 0;
   for (const [key, value] of objects) {
-    const row = value as CatalogSessionRow | CatalogWorkspaceRow;
-    if (!/^[0-9a-f]{64}$/.test(row.etag)) continue;
+    const row = value as CatalogSessionRow | CatalogWorkspaceRow | null;
+    if (!row || !/^[0-9a-f]{64}$/.test(row.etag)) continue;
     if ("summary" in row) {
       if (++sessions <= 12_000) versions[key] = row.etag + ":" + Number(row.active);
     } else versions[key] = row.etag;
@@ -220,8 +222,7 @@ export class MachineSummaryDirectory {
   }
   private observer: ((value: SummaryDirectory) => void) | null = null;
   private observers = new Set<(value: SummaryDirectory) => void>();
-  /** head: the newest catalog snapshot is confirmed with its first history page. */
-  private watches = new Map<string, {client: Client; stop():void; ready:Promise<void>; head?:Promise<void>; pass?:number; refresh(): Promise<void>}>();
+  private watches = new Map<string, {client: Client; stop():void; ready:Promise<void>; pass?:number; refresh(): Promise<void>}>();
   private backingOff(id: string): boolean { return (this.retries.get(id)?.at ?? 0) > Date.now(); }
   private cacheScope = "";
   private cacheEpoch = scopeCacheEpoch();
@@ -527,7 +528,6 @@ export class MachineSummaryDirectory {
       if (client.connectionState !== "ready") throw new Error("目录连接尚未恢复，上次状态仍保留。 ");
       if (force || current()?.cached) await watch.refresh();
       else await watch.ready;
-      await this.headOf(watch);
       if (current()?.cached) throw new Error("目录尚未恢复，上次状态仍保留。");
       return;
     }
@@ -541,6 +541,7 @@ export class MachineSummaryDirectory {
     let removedWorkspaces = false;
     let revision = 0;
     const scope = client.watchScope("directory", {
+      query: this.includeArchived,
       readCache: () => currentObjects(row),
       cachedVersions,
       operation: "catalog.sync",
@@ -578,11 +579,15 @@ export class MachineSummaryDirectory {
       if (!this.canPublish(row) || this.watches.get(target.id)?.client !== client) return;
       if (initial) row.catalogGeneration = (row.catalogGeneration ?? 0) + 1;
       row.catalogRevision = revision;
+      const page = objects.get(pageObject);
+      if (initial || row.nextCursor === (currentObjects(row).get(pageObject) ?? null)) {
+        row.nextCursor = typeof page === "string" ? page : null;
+      }
       useObjects(row, objects);
       row.activityComplete = !row.catalogErrors?.length;
       row.updatedAt = new Date().toISOString();
       this.dirtyCache.add(row.target.id);
-      if (!initial && !row.cached) this.confirm(row);
+      if (initial || !row.cached) this.confirm(row);
       if (initial || removedWorkspaces) this.repairVisible(target, client);
       this.emit();
     });
@@ -592,7 +597,7 @@ export class MachineSummaryDirectory {
     });
     watch = {client, ready: scope.ready(), refresh: scope.refresh, stop: () => {stop(); release?.();}};
     this.watches.set(target.id,watch);
-    try {await watch.ready; await this.headOf(watch);}
+    try {await watch.ready;}
     catch(error) {if (client.connectionState === "closed" && this.watches.get(target.id) === watch) {watch.stop();this.watches.delete(target.id);} throw error;}
   }
 
@@ -643,45 +648,24 @@ export class MachineSummaryDirectory {
     throw new Error("目录正在变化，请重试此页。");
   }
 
-  /** A newer snapshot supersedes an older confirmation pass. */
-  private async headOf(watch: {head?: Promise<void>}): Promise<void> {
-    for (let head = watch.head; head; head = watch.head) { await head; if (watch.head === head) return; }
-  }
   private confirm(row: MachineSummary): void {
     row.cached=false; row.refreshing=false; row.stateSource="daemon"; row.observedAt=new Date().toISOString();
     row.state = row.nextCursor || row.workspaceTotal > MAX_ITEMS_PER_SOURCE || row.catalogErrors?.length ? "partial" : "ready";
     this.retries.delete(row.target.id);
   }
 
-  /** Confirms the newest snapshot after its first history page, then fills project previews. */
+  /** Load only previews needed by the project list. */
   private repairVisible(target: Target, client: Client): void {
     const watch=this.watches.get(target.id), row=this.rows.find(row => row.target.id === target.id);
     if (!watch || watch.client !== client || !row || !this.canPublish(row)) return;
     const pass=(watch.pass ?? 0)+1; watch.pass=pass;
     const live = () => this.canPublish(row) && this.watches.get(target.id) === watch && watch.pass === pass;
-    let confirmed!: () => void;
-    watch.head=new Promise<void>(resolve => {confirmed=resolve;});
     const fail = (error: unknown) => {
       if (!live()) return;
       if (classify(error) === "denied") {this.deny(row); this.emit();}
       else this.diagnostic("summary.repair", classify(error), target.deviceHandle ?? target.id);
     };
     void (async () => {
-      let head = true;
-      if (!row.catalogErrors?.length) {
-        try {
-          const page=await this.currentPage(target,client,null,null,100,live);
-          if (live()) row.nextCursor=page.nextCursor;
-        } catch (error) {
-          if (accessDenied(error)) throw error;
-          fail(error); head=false;
-        }
-      }
-      if (!live()) return;
-      // A complete catalog confirms the source; a failed history page leaves it partial.
-      this.confirm(row);
-      if (!head) row.state="partial";
-      this.emit(); confirmed();
       const bad = new Set(row.catalogErrors?.map(e => e.workspaceId));
       const scopes=row.workspaces.filter(w => !bad.has(w.id) && (row.catalogErrors?.length || row.projectPages?.[w.id] || !w.agentSpace?.parentWorkspaceId && row.workspaces.some(c => c.agentSpace?.parentWorkspaceId === w.id))).slice(0,32);
       // First history stays independent. Project previews share bounded batches
@@ -707,7 +691,7 @@ export class MachineSummaryDirectory {
         }
         this.emit();
       }
-    })().catch(fail).finally(() => confirmed());
+    })().catch(fail);
   }
 
   private async read(target: Target, signal: AbortSignal, force = false, displace = true): Promise<void> {

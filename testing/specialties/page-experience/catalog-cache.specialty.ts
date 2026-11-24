@@ -22,8 +22,8 @@ defineSpecialty({
   const totals=(label:string)=>metrics.filter(r=>r.phase===label&&r.event.kind==="operation"&&r.event.detail.phase==="finish"&&r.event.detail.outcome==="ok")
     .reduce((r,{event:{detail:d}})=>({catalog:r.catalog+(d.operation==="catalog.receive"?Number(d.summaryRows??0):0),
       pages:r.pages+(d.operation==="session.page"?Number(d.summaryRows??0):0),
-      unchanged:r.unchanged+(d.operation==="session.page"?Number(d.unchangedPages??0):0),
-      removed:r.removed+(d.operation==="catalog.receive"?Number(d.removedRows??0):0)}),{catalog:0,pages:0,unchanged:0,removed:0});
+      pageReads:r.pageReads+Number(d.operation==="session.page"),
+      removed:r.removed+(d.operation==="catalog.receive"?Number(d.removedRows??0):0)}),{catalog:0,pages:0,pageReads:0,removed:0});
   try {
     const ids:string[]=[];
     for(let n=0;n<30;n++) {
@@ -65,10 +65,10 @@ defineSpecialty({
     });
     await ready();
     await t.tools.waitUntil(async()=> (await cache()).some(r=>r.sessions.some(s=>s.id===ids[29])&&/^[0-9a-f]{64}$/.test(r.checksum)),15000);
-    t.assertions.assert(totals("first").pages>=30,"initial history was not read through the public page interface");
+    t.assertions.assert(totals("first").catalog===30&&totals("first").pageReads===0,"initial history was not received in one directory snapshot");
     phase="quiet";await browser.restart();await ready();
     const quiet=totals(phase);
-    t.assertions.assert(quiet.catalog===0&&quiet.pages===0&&quiet.unchanged>=1,"browser relaunch retransmitted unchanged summary rows/pages");
+    t.assertions.assert(quiet.catalog===0&&quiet.pageReads===0,"browser relaunch retransmitted unchanged summary rows/pages");
     phase="changed";
     await browser.restart(async()=>{
       await act(o.client, "session.updateMeta", {sessionId:ids[0]!,title:"关闭期间改名"});
@@ -85,9 +85,9 @@ defineSpecialty({
     });await ready();
     t.assertions.assert(o.client.identity?.daemonInstanceId!==instance,"test did not restart the daemon");
     const cold=totals(phase);
-    t.assertions.assert(cold.catalog===0&&cold.pages===0&&cold.unchanged>=1,"daemon restart reused an invalid sequence or retransmitted unchanged page content");
+    t.assertions.assert(cold.catalog===0&&cold.pageReads===0,"daemon restart reused an invalid sequence or retransmitted unchanged page content");
     phase="other-namespace";scope="cache-owner-b";await browser.restart();await ready();
-    t.assertions.assert(totals(phase).pages>=29,"another identity namespace consumed the first identity's history cache");
+    t.assertions.assert(totals(phase).catalog===29&&totals(phase).pageReads===0,"another identity namespace consumed the first identity's history cache");
     await t.tools.waitUntil(async()=> (await cache()).some(r=>r.key.includes("cache-owner-b")&&r.sessions.length===29),15000);
     // Deliberate local-storage corruption, separate from normal consumer setup.
     await browser.page.evaluate(async()=>{
@@ -99,9 +99,9 @@ defineSpecialty({
       });db.close();
     });
     phase="damaged";await browser.restart();await ready();
-    t.assertions.assert(totals(phase).pages>=29,"corrupt cache was treated as confirmed content");
+    t.assertions.assert(totals(phase).catalog===29&&totals(phase).pageReads===0,"corrupt cache was treated as confirmed content");
     phase="storage-denied";denyStorage=true;await browser.restart();await ready();
-    t.assertions.assert(totals(phase).pages>=29&&errors.length===0,`unavailable storage blocked the real workbench: ${errors.slice(0,3).join("; ")}`);
+    t.assertions.assert(totals(phase).catalog===29&&totals(phase).pageReads===0&&errors.length===0,`unavailable storage blocked the real workbench: ${errors.slice(0,3).join("; ")}`);
     phase="revoke";denyStorage=false;await browser.restart();await ready();
     await t.tools.waitUntil(async()=> (await cache()).some(r=>r.key.includes("cache-owner-b")&&r.sessions.length===29),15000);
     await act(o.client, "device.revoke", {deviceId:paired.deviceId});

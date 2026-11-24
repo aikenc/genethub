@@ -343,7 +343,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             }
             Err(error) => return invalid_view(stream, error.to_string()).await,
         },
-        (_, ViewMode::Directory, _) if request.query.is_none() && request.known.is_none() => {
+        (_, ViewMode::Directory, _) if request.known.is_none() && request.query.as_ref().is_none_or(Value::is_boolean) => {
             let valid = request.known_items.as_ref().is_none_or(|known| {
                 known.len() <= 16_096 && known.iter().all(|(key, version)| key.len() <= 900 && version.len() <= 66)
             });
@@ -403,11 +403,10 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             &state.paths.root.join("service-previews"),
         )
     });
-    let read = &read;
-    let workspace = &workspace;
-    handle_projection(stream, services, source, &request, |after, refs| async move {
+    let (read, workspace, request) = (&read, &workspace, &request);
+    handle_projection(stream, services, source, request, |after, refs| async move {
         if view.mode == ViewMode::Directory {
-            return state.sessions.summary_selection(state, &refs, after)
+            return state.sessions.summary_selection(state, &refs, after, request.query.as_ref().and_then(Value::as_bool))
                 .await.map(Projected::Selection);
         }
         state.sync_objects.snapshot(source, async {

@@ -598,6 +598,16 @@ fn digest(value: &impl serde::Serialize) -> Result<String> {
     ))
 }
 
+fn page_anchor(
+    last: &SessionMeta, workspace: Option<String>, archived: bool, active_only: bool,
+    activity_revision: Option<String>,
+) -> String {
+    crate::dataplane::sync::encode_cursor(crate::dataplane::sync::SessionPageAnchor {
+        version: 1, workspace, archived, active_only, activity_revision,
+        at: last.updated_at_ms, id: last.id.clone(), owner: last.workspace_id.clone(),
+    })
+}
+
 impl SessionManager {
     pub fn new(store: Store, registry: Arc<Registry>, replay_window: usize) -> Self {
         Self::new_with_diagnostics(store, registry, replay_window, Arc::new(Diagnostics::new()))
@@ -1828,53 +1838,27 @@ impl SessionManager {
         self.store.session_counts(workspace).await
     }
 
-    async fn project_list(
-        &self,
-        metadata: Vec<SessionMeta>,
-        workspace_id: Option<&str>,
-        started: std::time::Instant,
-    ) -> Vec<SessionSummary> {
-        let metadata_ms = started.elapsed().as_millis() as u64;
-        let mut title_repair_ms = 0u64;
-        let mut out = Vec::with_capacity(metadata.len());
-        let mut budget = crate::blocking::WorkBudget::new();
-        for mut meta in metadata {
-            budget.checkpoint().await;
-            let repair_started = std::time::Instant::now();
-            match self.store.repair_catalog_noise_title(&mut meta) {
-                Ok(true) => {
-                    if let Some(live) = self.sessions.read().await.get(&meta.id) {
-                        let mut live_meta = live.meta.lock().await;
-                        if !live_meta.title_locked {
-                            live_meta.title = meta.title.clone();
-                            live_meta.updated_at_ms = meta.updated_at_ms;
-                        }
+    async fn project_list_row(&self, meta: &mut SessionMeta) -> SessionSummary {
+        match self.store.repair_catalog_noise_title(meta) {
+            Ok(true) => {
+                if let Some(live) = self.sessions.read().await.get(&meta.id) {
+                    let mut live_meta = live.meta.lock().await;
+                    if !live_meta.title_locked {
+                        live_meta.title = meta.title.clone();
+                        live_meta.updated_at_ms = meta.updated_at_ms;
                     }
                 }
-                Ok(false) => {}
-                Err(error) => tracing::warn!(
-                    error = %error,
-                    session_id = %meta.id,
-                    "could not repair a catalog-heading session title"
-                ),
             }
-            title_repair_ms += repair_started.elapsed().as_millis() as u64;
-            let mut summary = self.project_meta(&meta).await;
-            lean_summary(&mut summary);
-            out.push(summary);
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                error = %error,
+                session_id = %meta.id,
+                "could not repair a catalog-heading session title"
+            ),
         }
-        if started.elapsed().as_millis() >= 1000 {
-            tracing::warn!(
-                event = "session_list_slow",
-                scoped = workspace_id.is_some(),
-                sessions = out.len(),
-                metadata_ms,
-                title_repair_ms,
-                total_ms = started.elapsed().as_millis() as u64,
-                "session list exceeded one second"
-            );
-        }
-        out
+        let mut summary = self.project_meta(meta).await;
+        lean_summary(&mut summary);
+        summary
     }
 
     /// Project existing execution and collaboration facts without reading message bodies.
@@ -2029,6 +2013,7 @@ impl SessionManager {
         state: &crate::state::Shared,
         keys: &std::collections::BTreeMap<String, String>,
         after: Option<u64>,
+        history: Option<bool>,
     ) -> Result<crate::dataplane::sync::Selection> {
         use genehub_proto::{CatalogSessionRef, CatalogSessionRow};
         use crate::dataplane::sync::Selection;
@@ -2049,18 +2034,47 @@ impl SessionManager {
                     known.insert(raw, key);
                 }
                 ["workspace", id] if id.len() <= 200 => {}
-                ["errors"] => {}
+                ["errors" | "page"] => {}
                 _ => anyhow::bail!("invalid directory cache reference"),
             }
         }
         if let Some(changed) = changed { candidates.extend(changed); }
         let errors = self.store.catalog_scope_errors();
         let mut selected = Selection::new(cursor);
+        let mut head = HashSet::new();
+        if let Some(include_archived) = history {
+            let page = if errors.is_empty() {
+                let mut rows = self.store.metadata_window(None, include_archived, None, 101).await?;
+                let more = rows.len() > 100;
+                rows.truncate(100);
+                for meta in &rows {
+                    let key = CatalogSessionRef { workspace_id: meta.workspace_id.clone(), id: meta.id.clone() };
+                    let raw = serde_json::to_string(&["session", &key.workspace_id, &key.id])?;
+                    if !keys.contains_key(&raw) {
+                        candidates.insert(key.clone());
+                    }
+                    head.insert(key);
+                }
+                more.then(|| {
+                    let raw = page_anchor(rows.last().unwrap(), None, include_archived, false, None);
+                    crate::dataplane::sync::SourceTokens::new(&state.machine).encode(&raw)
+                })
+            } else {
+                None
+            };
+            selected.put("[\"page\"]".into(), &page, digest(&page)?)?;
+        }
         let mut budget = crate::blocking::WorkBudget::new();
         for meta in self.store.catalog_metadata_keys(&candidates) {
             budget.checkpoint().await;
-            let mut summary = self.project_meta(&meta).await;
-            lean_summary(&mut summary);
+            let row = CatalogSessionRef { workspace_id: meta.workspace_id.clone(), id: meta.id.clone() };
+            let summary = if head.contains(&row) {
+                self.project_list_row(&mut (*meta).clone()).await
+            } else {
+                let mut summary = self.project_meta(&meta).await;
+                lean_summary(&mut summary);
+                summary
+            };
             let active = summary_is_active(&summary);
             let etag = summary_etag(&summary)?;
             let key = serde_json::to_string(&["session", &meta.workspace_id, &meta.id])?;
@@ -2091,10 +2105,9 @@ impl SessionManager {
         request: &genehub_proto::SessionPageRequest,
         include_archived: bool,
     ) -> Result<genehub_proto::SessionPageResult> {
-        use crate::dataplane::sync::{decode_cursor, encode_cursor, SessionPageAnchor};
+        use crate::dataplane::sync::{decode_cursor, SessionPageAnchor};
         let catalog_revision = self.summary_source().revision();
         let active_only = request.active_only.unwrap_or(false);
-        let started = std::time::Instant::now();
         let cursor: Option<SessionPageAnchor> = request
             .cursor
             .as_ref()
@@ -2199,46 +2212,26 @@ impl SessionManager {
         let more = metadata.len() > request.limit as usize;
         metadata.truncate(request.limit as usize);
         active_summaries.truncate(request.limit as usize);
-        let next_cursor = if more {
-            metadata.last().map(|last| {
-                encode_cursor(SessionPageAnchor {
-                    version: 1,
-                    workspace: request.workspace_id.clone(),
-                    archived: include_archived,
-                    active_only,
-                    activity_revision: activity_revision.clone(),
-                    at: last.updated_at_ms,
-                    id: last.id.clone(),
-                    owner: last.workspace_id.clone(),
-                })
-            })
-        } else {
-            None
-        };
+        let next_cursor = more.then(|| {
+            page_anchor(metadata.last().unwrap(), request.workspace_id.clone(), include_archived, active_only, activity_revision)
+        });
         if active_only {
             tracing::debug!(
                 event = "session_activity_page_served",
                 continuation = cursor.is_some(),
                 more = next_cursor.is_some(),
-                rows = metadata.len(),
+                rows = active_summaries.len(),
                 "activity page prepared"
             );
         }
-        let mut sessions = if active_only {
-            active_summaries
-        } else {
-            crate::diagnostics::read::observe(
-                "page_projection",
-                request.workspace_id.as_deref(),
-                None,
-                async {
-                    Ok(self
-                        .project_list(metadata, request.workspace_id.as_deref(), started)
-                        .await)
-                },
-            )
-            .await?
-        };
+        let mut sessions = active_summaries;
+        if !active_only {
+            let mut budget = crate::blocking::WorkBudget::new();
+            for mut meta in metadata {
+                budget.checkpoint().await;
+                sessions.push(self.project_list_row(&mut meta).await);
+            }
+        }
         let catalog_etags = sessions
             .iter()
             .map(|s| Ok((s.id.clone(), summary_etag(s)?)))
