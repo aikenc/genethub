@@ -26,7 +26,6 @@ use tokio::sync::Mutex;
 use super::output::CliFailure;
 use super::query::{connect_error, remote_connect_error, rpc_error};
 use super::rpc::{ConnectError, Refusal, Rpc};
-use super::rpc_wire;
 
 const IDLE: Duration = Duration::from_secs(90);
 const MAX_AGE: Duration = Duration::from_secs(600);
@@ -34,7 +33,7 @@ const SWEEP_EVERY: Duration = Duration::from_secs(30);
 const HOLD_FAILURE: Duration = Duration::from_secs(10);
 
 struct Link {
-    remote: Arc<rpc_wire::Rpc>,
+    remote: Arc<Rpc>,
     opened: Instant,
     used: Instant,
 }
@@ -87,7 +86,7 @@ fn slot(key: &str) -> Slot {
 }
 
 /// A connection for commands that only make calls and open their own streams.
-pub async fn shared(machine_id: &str) -> Result<Rpc, CliFailure> {
+pub async fn shared(machine_id: &str) -> Result<Arc<Rpc>, CliFailure> {
     let key = format!("{:?}\0{machine_id}", super::caller_principal());
     let slot = slot(&key);
     // Held across the dial so concurrent commands to one machine wait for the
@@ -96,7 +95,7 @@ pub async fn shared(machine_id: &str) -> Result<Rpc, CliFailure> {
     let now = Instant::now();
     if let Some(link) = held.link.as_mut().filter(|link| link.usable(now)) {
         link.used = now;
-        return Ok(Rpc::shared(link.remote.clone()));
+        return Ok(link.remote.clone());
     }
     held.link = None;
     if let Some((at, failure)) = &held.failed {
@@ -111,7 +110,7 @@ pub async fn shared(machine_id: &str) -> Result<Rpc, CliFailure> {
         }
     }
     held.failed = None;
-    let outcome = dial(machine_id).await;
+    let outcome = dial(machine_id, false).await;
     let now = Instant::now();
     let result = match outcome {
         Ok(remote) => {
@@ -120,7 +119,7 @@ pub async fn shared(machine_id: &str) -> Result<Rpc, CliFailure> {
                 opened: now,
                 used: now,
             });
-            Ok(Rpc::shared(remote))
+            Ok(remote)
         }
         Err(Failed { failure, spent }) if spent => {
             held.failed = Some((now, failure.clone()));
@@ -186,11 +185,10 @@ fn noted<const N: usize>(
 }
 
 /// A connection of its own, for a command that follows the peer's events.
-pub async fn dedicated(machine_id: &str) -> Result<Rpc, CliFailure> {
-    match dial(machine_id).await {
-        Ok(remote) => Ok(Rpc::from_hosted(remote)),
-        Err(Failed { failure, .. }) => Err(failure),
-    }
+pub async fn dedicated(machine_id: &str) -> Result<Arc<Rpc>, CliFailure> {
+    dial(machine_id, true)
+        .await
+        .map_err(|Failed { failure, .. }| failure)
 }
 
 /// Closes connections nobody reused in time, so an idle machine does not keep
@@ -234,14 +232,14 @@ struct Failed {
     spent: bool,
 }
 
-async fn dial(machine_id: &str) -> Result<Arc<rpc_wire::Rpc>, Failed> {
+async fn dial(machine_id: &str, dedicated: bool) -> Result<Arc<Rpc>, Failed> {
     let mut refused = None;
     for attempt in 0..2 {
         let ticket = ticket(machine_id).await.map_err(|failure| Failed {
             failure,
             spent: attempt > 0,
         })?;
-        match Rpc::dial_hosted(&ticket).await {
+        match Rpc::dial_hosted(ticket, dedicated).await {
             Ok(remote) => return Ok(remote),
             Err(error) => match refused_route(&error) {
                 Some(message) => refused = Some(message),

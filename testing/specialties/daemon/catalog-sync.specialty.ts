@@ -1,6 +1,6 @@
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
-import type {CatalogBatch} from "@genehub/proto";
+import type {DirectoryBatch} from "@genehub/workbench/client";
 import {Client,type WebSocketLike} from "@genehub/workbench/client";
 import {WebSocket} from "ws";
 import {defineSpecialty} from "../../framework/public.ts";
@@ -46,7 +46,7 @@ defineSpecialty({...base,
       const reply=await o.client.call({type:"session.page",payload:{requests:[{workspaceId:o.workspaceId,cursor:null,limit:100,activeOnly:true}],includeArchived:true}});
       return reply?.type==="sessionPages"&&!reply.data[0]?.error&&reply.data[0]?.sessions.length===13;
     },15000);
-    let frames:CatalogBatch[]=[];
+    let frames:DirectoryBatch[]=[];
     const follow=async(known:Record<string,string>) => {
       frames=[];
       const sub=o.client.followCatalog({known:()=>known,onBatch:b=>frames.push(b),onUnavailable:()=>{}});

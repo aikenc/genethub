@@ -4,7 +4,7 @@ import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Endpoint, Target } from "../host";
 import { MachineConnections } from "../protocol/machine-connections";
 import { MachineSummaryDirectory, type MachineSummary, type SummaryDirectory } from "../protocol/summary-directory";
-import { useWorkbench, workbenchForClient, adoptMachineActivity } from "../session/store";
+import { useWorkbench, workbenchForClient } from "../session/store";
 import { hasUnreadReply, initializeReplyReads, useConversationLocalChanges } from "../session/localConversation";
 import { hasCurrentWork, matchesAttention } from "../session/attention";
 import { initialListViews, patchListView, projectFrontTime, projectSearchMatches, type ListViewState, type ListViews } from "../session/project-view";
@@ -48,8 +48,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
 }) {
   const client = useWorkbench(state => state.client), connection = useWorkbench(state => state.connection);
   const activeId = useWorkbench(state => state.activeSessionId);
-  const liveSessions = useWorkbench(state => state.sessions), liveWorkspaces = useWorkbench(state => state.workspaces);
-  const sessionsChecked = useWorkbench(state => state.sessionsCheckedAtMs);
+  const liveSessions = useWorkbench(state => state.sessions);
   const observations = useWorkbench(state => state.sessionObservations);
   useConversationLocalChanges(); useProjectPreferences(); useSessionPreferences();
   const [directory, setDirectory] = useState<SummaryDirectory>({ sources: [], checked: 0, complete: false });
@@ -125,25 +124,15 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   }, [refresh]);
   useEffect(() => { setSelection(new Set()); setConfirming(false); }, [machineId, query, filter, projectFilter, section, includeArchived]);
   const sources = useMemo(() => directory.sources.map(row => {
-    const activity = row.activeSessions ?? [];
-    row = {...row, sessions: [...new Map([...row.sessions, ...activity].map(s => [s.id,s])).values()]};
-    if (row.catalogRevision !== undefined) {
-      if (row.target.deviceHandle !== client?.identity?.machineId || row.state === "denied"
-        || !(row.cached || row.refreshing || !fresh(row))) return row;
-      const checkedAt = row.updatedAt ? Date.parse(row.updatedAt) : 0;
-      const observed = liveSessions.filter(s => (observations[s.id] ?? 0) > checkedAt);
-      return {...row,sessions:[...new Map([...row.sessions,...observed].map(s => [s.id,s])).values()]};
-    }
-    if (row.target.deviceHandle !== client?.identity?.machineId || client?.connectionState !== "ready" || row.state === "denied") return row;
-    return { ...row, state: (["waiting", "loading", "deferred", "notChecked"].includes(row.state) && sessionsChecked ? "partial" : row.state) as MachineSummary["state"], version: client.identity?.daemonVersion ?? row.version, workspaces: liveWorkspaces.length ? liveWorkspaces : row.workspaces,
-      sessions: [...new Map([...row.sessions, ...liveSessions.filter(s => (observations[s.id] ?? 0) > (row.updatedAt ? Date.parse(row.updatedAt) : 0))].map(s => [s.id, s])).values()],
-      updatedAt: sessionsChecked ? new Date(sessionsChecked).toISOString() : row.updatedAt };
-  }), [directory, client, liveSessions, liveWorkspaces, sessionsChecked, observations]);
-  useEffect(() => { onSources?.(sources); }, [sources,onSources]);
-  useEffect(() => {
-    const row = directory.sources.find(row => row.target.deviceHandle === client?.identity?.machineId);
-    if (client && row && row.catalogRevision === undefined) adoptMachineActivity(client,row.activeSessions ?? [],Boolean(row.activityComplete));
-  }, [directory,client]);
+    const ownSource = row.target.deviceHandle === client?.identity?.machineId;
+    const updatedAt = row.updatedAt ? Date.parse(row.updatedAt) : 0;
+    const observed = ownSource && row.state !== "denied" && (row.cached || row.refreshing || !fresh(row))
+      ? liveSessions.filter(session => (observations[session.id] ?? 0) > updatedAt) : [];
+    const sessions = [...new Map([...row.sessions, ...row.activeSessions ?? [], ...observed]
+      .map(session => [session.id, session])).values()];
+    return { ...row, sessions };
+  }), [directory, client, liveSessions, observations]);
+  useEffect(() => { onSources?.(sources); }, [sources, onSources]);
   useEffect(() => { for (const row of directory.sources) if (fresh(row)) initializeReplyReads(row.target.deviceHandle ?? row.target.id, row.sessions); }, [directory]);
   const selectedSources = sources.filter(row => !machineId || row.target.id === machineId);
   const run = async (action: () => Promise<unknown>) => {

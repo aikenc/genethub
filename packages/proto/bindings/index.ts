@@ -511,12 +511,6 @@ export type Catalog = { models: Array<ModelInfo>, modes: Array<ModeInfo>, comman
  */
 runtimeAxes?: Array<RuntimeAxisInfo>, defaultModel?: string, defaultMode?: string, defaultEffort?: string, };
 
-/**
- * Snapshot parts share one revision and finish explicitly. Deltas have an
- * exact previous revision. There is no directory replay or cross-machine clock.
- */
-export type CatalogBatch = { revision: number, previousRevision: number, snapshot: boolean, first: boolean, complete: boolean, resetRequired: boolean, sessions: Array<CatalogSessionRow>, removedSessions: Array<CatalogSessionRef>, active: Array<CatalogSessionRef>, inactive: Array<CatalogSessionRef>, workspaces: Array<CatalogWorkspaceRow>, removedWorkspaces: Array<string>, scopeErrors: Array<CatalogScopeError> | null, };
-
 export type CatalogScopeError = { workspaceId: string | null, message: string, };
 
 export type CatalogSessionRef = { workspaceId: string, id: string, };

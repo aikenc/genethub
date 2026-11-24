@@ -2720,10 +2720,6 @@ function detachMachine(client: Client): void {
 export function workbenchForClient(client: Client): WorkbenchState | undefined {
   return storesByClient.get(client)?.getState();
 }
-export function adoptMachineActivity(client: Client, activitySessions: SessionSummary[], activityComplete: boolean): void {
-  const store = storesByClient.get(client);
-  if (store?.getState().client === client) store.setState({activitySessions,activityComplete});
-}
 function sourceState(client: Client): WorkbenchState {
   return (storesByClient.get(client) ?? activeStore).getState();
 }

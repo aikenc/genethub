@@ -87,6 +87,7 @@ mod tests {
             json!({"type": "provider.list"}),
             json!({"type": "speech.capabilities"}),
             json!({"type": "agentSpace.children", "payload": {"workspaceId": "w"}}),
+            json!({"type": "session.forkRouted", "payload": {"sessionId": "s", "turnId": "t", "workspaceId": "w", "tags": ["Max"]}}),
             json!({"type": "file.tree", "payload": {"workspaceId": "w", "depth": 1}}),
             json!({"type": "git.status", "payload": {"workspaceId": "w"}}),
             json!({"type": "subscribe", "payload": {"sessionId": "s", "sinceSeq": 1}}),
@@ -143,7 +144,7 @@ mod tests {
             json!({"type": "git.commit", "payload": {"workspaceId": "w", "message": "m"}}),
             json!({"type": "workspace.rename", "payload": {"workspaceId": "w", "name": "demo"}}),
             json!({"type": "session.fork", "payload": {"sessionId": "s", "turnId": "t"}}),
-            json!({"type": "session.forkRouted", "payload": {
+            json!({"type": "session.fork", "payload": {
                 "sessionId": "s", "turnId": "t", "workspaceId": "w", "tags": ["Max"]
             }}),
             json!({"type": "session.switchAgent", "payload": {

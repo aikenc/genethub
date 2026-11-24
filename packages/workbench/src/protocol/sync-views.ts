@@ -1,5 +1,5 @@
 import type {
-  FileNode, GitStatus, CatalogBatch,
+  FileNode, GitStatus, CatalogSessionRef,
   CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncRead, Request, Reply,
 } from "@genehub/proto";
 import routes from "@genehub/proto/sync-registry" with { type: "json" };
@@ -21,13 +21,29 @@ export function fileTreeFromSync(objects: ReadonlyMap<string, unknown>): FileNod
   return node(objects.get("root"));
 }
 
+/** Local projection of one validated part of a directory sync publication. */
+export interface DirectoryBatch {
+  revision: number;
+  previousRevision: number;
+  first: boolean;
+  complete: boolean;
+  snapshot: boolean;
+  sessions: CatalogSessionRow[];
+  removedSessions: CatalogSessionRef[];
+  active: CatalogSessionRef[];
+  inactive: CatalogSessionRef[];
+  workspaces: CatalogWorkspaceRow[];
+  removedWorkspaces: string[];
+  scopeErrors: CatalogScopeError[] | null;
+}
+
 // Match the stream writer's bounded set of possible patch bases.
 const DIRECTORY_BASE_KEYS = 512;
 
 export function directoryBatchFromSync(
   message: SyncBatch, bases: Map<string, CatalogSessionRow | CatalogWorkspaceRow>,
   initial: boolean, first: boolean, previous?: number,
-): CatalogBatch {
+): DirectoryBatch {
   const revision = Number(message.version);
   const previousRevision = initial ? revision : revision - 1;
   if (message.reset || !Number.isSafeInteger(revision) || revision < 0 ||
@@ -36,9 +52,9 @@ export function directoryBatchFromSync(
       (previous !== undefined && revision !== previous + (initial || !first ? 0 : 1))) {
     throw new DataPlaneError("directory sync version discontinuity");
   }
-  const batch: CatalogBatch = {
+  const batch: DirectoryBatch = {
     revision, previousRevision, first, complete: message.complete,
-    snapshot: initial, resetRequired: false, sessions: [], removedSessions: [], active: [], inactive: [],
+    snapshot: initial, sessions: [], removedSessions: [], active: [], inactive: [],
     workspaces: [], removedWorkspaces: [], scopeErrors: null,
   };
   for (const operation of message.ops) {

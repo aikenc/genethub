@@ -1,13 +1,13 @@
 //! Directory projection on the existing PageCatalog, subscription bus and
 //! discovery task. No replay log, message-body cache or execution state here.
 use super::*;
-use genehub_proto::{CatalogBatch, CatalogSessionRef, CatalogSessionRow, CatalogWorkspaceRow};
+use genehub_proto::{CatalogSessionRef, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncOp};
 
 const MAX_LIVE_BYTES: usize = 16 * (128 * 1024 - 4096);
 pub(super) const PUBLISH_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) struct CatalogPublication {
-    pub batch: CatalogBatch,
+    pub batch: SyncBatch,
     _bytes: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -32,6 +32,19 @@ fn key(m: &SessionMeta) -> CatalogSessionRef {
         id: m.id.clone(),
     }
 }
+fn put(parts: &[&str], value: &impl serde::Serialize) -> Result<SyncOp> {
+    Ok(SyncOp::Put {
+        key: serde_json::to_string(parts)?,
+        value: serde_json::to_value(value)?,
+    })
+}
+
+fn remove(parts: &[&str]) -> SyncOp {
+    SyncOp::Remove {
+        key: serde_json::to_string(parts).expect("serializable catalog key"),
+    }
+}
+
 pub(super) fn lean_summary(summary: &mut SessionSummary) {
     summary.lineage = None;
     if let Some(preview) = &mut summary.message_preview {
@@ -142,13 +155,13 @@ impl SessionManager {
             (keys, std::mem::take(&mut p.removed))
         });
         keys.extend(active_keys.iter().cloned());
-        let mut batch = CatalogBatch::default();
+        let mut ops = Vec::new();
         let mut budget = crate::blocking::WorkBudget::new();
         for meta in self.store.catalog_metadata_keys(&keys) {
             budget.checkpoint().await;
             let row = self.catalog_row(&meta).await?;
             if self.store.catalog_accept(&meta, &row) {
-                batch.sessions.push(row);
+                ops.push(put(&["session", &meta.workspace_id, &meta.id], &row)?);
             }
         }
         let present: HashSet<_> = self
@@ -160,69 +173,68 @@ impl SessionManager {
         self.store.catalog_edit(|p| {
             for removed in removed.difference(&present) {
                 p.rows.remove(removed);
-                batch.removed_sessions.push(removed.clone());
+                ops.push(remove(&["session", &removed.workspace_id, &removed.id]));
             }
         });
         let spaces = workspaces.catalog_rows(refresh_previews).await?;
-        self.store.catalog_edit(|p| {
-            batch.workspaces = spaces
-                .values()
-                .filter(|row| p.workspaces.get(&row.workspace.id) != Some(&row.etag))
-                .map(|row| (**row).clone())
-                .collect();
-            batch.removed_workspaces = p
-                .workspaces
-                .keys()
-                .filter(|id| !spaces.contains_key(*id))
-                .cloned()
-                .collect();
-            for row in &batch.workspaces {
-                p.workspaces
-                    .insert(row.workspace.id.clone(), row.etag.clone());
-            }
-            for id in &batch.removed_workspaces {
-                p.workspaces.remove(id);
-            }
-        });
         let errors = self.store.catalog_scope_errors();
         let errors_hash = digest(&errors)?;
-        self.store.catalog_edit(|p| {
-            if p.errors != errors_hash {
-                p.errors = errors_hash;
-                batch.scope_errors = Some(errors);
+        let (changed, removed, errors_changed) = self.store.catalog_edit(|p| {
+            let mut changed = Vec::new();
+            for (id, row) in &spaces {
+                if p.workspaces.get(id) != Some(&row.etag) {
+                    changed.push(row.clone());
+                    p.workspaces.insert(id.clone(), row.etag.clone());
+                }
             }
-        });
-        let changed = !batch.sessions.is_empty()
-            || !batch.removed_sessions.is_empty()
-            || !batch.workspaces.is_empty()
-            || !batch.removed_workspaces.is_empty()
-            || batch.scope_errors.is_some();
-        if changed {
-            // Bound what the broadcast retains for slow peers. The sync
-            // writer owns frame sizing and uses a single version per change.
-            let size = crate::dataplane::sync_publication::encoded_len(&batch)?;
-            let permit = if emitting && size <= MAX_LIVE_BYTES {
-                self.catalog_publish_bytes
-                    .clone()
-                    .try_acquire_many_owned(size as u32)
-                    .ok()
-            } else {
-                None
-            };
-            if emitting && permit.is_none() {
-                batch = CatalogBatch {
-                    reset_required: true,
-                    ..Default::default()
-                };
-            }
-            self.store.catalog_edit(|p| {
-                batch.previous_revision = p.revision;
-                p.revision += 1;
-                batch.revision = p.revision;
+            let mut removed = Vec::new();
+            p.workspaces.retain(|id, _| {
+                let present = spaces.contains_key(id);
+                if !present {
+                    removed.push(id.clone());
+                }
+                present
             });
-            batch.first = true;
-            batch.complete = true;
+            let errors_changed = p.errors != errors_hash;
+            p.errors = errors_hash;
+            (changed, removed, errors_changed)
+        });
+        for row in changed {
+            budget.checkpoint().await;
+            ops.push(put(&["workspace", &row.workspace.id], row.as_ref())?);
+        }
+        for id in removed {
+            ops.push(remove(&["workspace", &id]));
+        }
+        if errors_changed {
+            ops.push(put(&["errors"], &errors)?);
+        }
+        if !ops.is_empty() {
+            let previous = self.store.catalog_edit(|p| {
+                p.revision += 1;
+                p.revision - 1
+            });
             if emitting {
+                let mut batch = SyncBatch {
+                    version: (previous + 1).to_string(),
+                    base_version: Some(previous.to_string()),
+                    reset: false,
+                    complete: true,
+                    ops,
+                };
+                let size = crate::dataplane::sync_publication::encoded_len(&batch)?;
+                let permit = (size <= MAX_LIVE_BYTES)
+                    .then(|| {
+                        self.catalog_publish_bytes
+                            .clone()
+                            .try_acquire_many_owned(size as u32)
+                            .ok()
+                    })
+                    .flatten();
+                if permit.is_none() {
+                    batch.reset = true;
+                    batch.ops.clear();
+                }
                 let _ = self.catalog_updates.send(Arc::new(CatalogPublication {
                     batch,
                     _bytes: permit,
@@ -241,7 +253,7 @@ impl SessionManager {
             sessions: known,
             workspaces: known_spaces,
         }: CatalogHints,
-    ) -> Result<(CatalogBatch, broadcast::Receiver<Arc<CatalogPublication>>)> {
+    ) -> Result<(SyncBatch, broadcast::Receiver<Arc<CatalogPublication>>)> {
         anyhow::ensure!(
             known.len() <= 12_000 && known_spaces.len() <= 4096,
             "directory capacity: cached read set is too large"
@@ -260,14 +272,12 @@ impl SessionManager {
         let (spaces, active) = self.refresh_catalog_locked(workspaces, cold).await?;
         let receiver = self.catalog_updates.subscribe();
         let revision = self.store.catalog_edit(|p| p.revision);
-        let mut keys = active.clone();
+        let mut keys = active;
         keys.extend(known.keys().cloned());
         let metadata = self.store.catalog_metadata_keys(&keys);
         let present: HashSet<_> = metadata.iter().map(|m| key(m)).collect();
-        let mut batch = CatalogBatch {
-            scope_errors: Some(self.store.catalog_scope_errors()),
-            ..Default::default()
-        };
+        let errors = self.store.catalog_scope_errors();
+        let mut ops = vec![put(&["errors"], &errors)?];
         let mut budget = crate::blocking::WorkBudget::new();
         for meta in metadata {
             budget.checkpoint().await;
@@ -276,49 +286,42 @@ impl SessionManager {
             match known.get(&reference) {
                 Some((etag, active)) if etag == &row.etag => {
                     if *active != row.active {
-                        if row.active {
-                            batch.active.push(reference);
-                        } else {
-                            batch.inactive.push(reference);
-                        }
+                        ops.push(put(&["active", &meta.workspace_id, &meta.id], &row.active)?);
                     }
                 }
-                _ => batch.sessions.push(row),
+                _ => ops.push(put(&["session", &meta.workspace_id, &meta.id], &row)?),
             }
         }
-        batch.removed_sessions = known
-            .keys()
-            .filter(|k| {
-                !present.contains(*k)
-                    && !batch.scope_errors.as_ref().is_some_and(|errors| {
-                        errors.iter().any(|error| {
-                            error
-                                .workspace_id
-                                .as_ref()
-                                .is_none_or(|id| id == &k.workspace_id)
-                        })
-                    })
-            })
-            .cloned()
-            .collect();
-        batch.workspaces = spaces
+        for key in known.keys().filter(|key| !present.contains(*key)) {
+            if !errors.iter().any(|error| {
+                error
+                    .workspace_id
+                    .as_ref()
+                    .is_none_or(|id| id == &key.workspace_id)
+            }) {
+                ops.push(remove(&["session", &key.workspace_id, &key.id]));
+            }
+        }
+        let mut updated: Vec<_> = spaces
             .values()
             .filter(|row| known_spaces.get(&row.workspace.id) != Some(&row.etag))
-            .map(|row| (**row).clone())
             .collect();
-        batch
-            .workspaces
-            .sort_by(|a, b| a.workspace.name.cmp(&b.workspace.name));
-        batch.removed_workspaces = known_spaces
-            .keys()
-            .filter(|id| !spaces.contains_key(*id))
-            .cloned()
-            .collect();
-        batch.revision = revision;
-        batch.previous_revision = revision;
-        batch.snapshot = true;
-        batch.first = true;
-        batch.complete = true;
-        Ok((batch, receiver))
+        updated.sort_by(|a, b| a.workspace.name.cmp(&b.workspace.name));
+        for row in updated {
+            ops.push(put(&["workspace", &row.workspace.id], row.as_ref())?);
+        }
+        for id in known_spaces.keys().filter(|id| !spaces.contains_key(*id)) {
+            ops.push(remove(&["workspace", id]));
+        }
+        Ok((
+            SyncBatch {
+                version: revision.to_string(),
+                base_version: None,
+                reset: false,
+                complete: true,
+                ops,
+            },
+            receiver,
+        ))
     }
 }

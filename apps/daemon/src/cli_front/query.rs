@@ -7,12 +7,12 @@
 use base64::Engine;
 use genehub_proto::{
     BlobRef, ErrorCode, HelloResult, ProtocolError, Reply, Request, RoundTrunk, SessionPageRequest,
-    SessionSummary, WorkspaceInfo,
+    SessionPageResult, WorkspaceInfo,
 };
 use serde_json::{json, Value};
 
 pub(super) use super::generic::command_metadata;
-use super::generic::{command_input, command_names, CallAlias};
+use super::generic::{command_input, command_names, CallAlias, ReadAlias};
 use super::output::{self, CliFailure, CLI_SCHEMA};
 use super::rpc::{ConnectError, Refusal, Rpc, RpcError};
 use super::target::{self, Routing, Selection};
@@ -51,7 +51,6 @@ enum Query {
         labels: Vec<String>,
         source_kind: Option<String>,
         include_archived: bool,
-        lean: bool,
         active: bool,
         limit: Option<u32>,
         cursor: Option<String>,
@@ -64,7 +63,7 @@ enum Query {
         lean: bool,
     },
     History {
-        view: HistoryAlias,
+        view: ReadAlias,
         query: Value,
     },
     SessionBlob {
@@ -262,88 +261,6 @@ fn parse_workspace(args: &[String]) -> Result<Query, CliFailure> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HistoryAlias {
-    command: &'static str,
-    scope: &'static str,
-    tag: &'static str,
-    field: &'static str,
-    label: &'static str,
-}
-
-const fn history(
-    command: &'static str,
-    scope: &'static str,
-    tag: &'static str,
-    field: &'static str,
-    label: &'static str,
-) -> HistoryAlias {
-    HistoryAlias {
-        command,
-        scope,
-        tag,
-        field,
-        label,
-    }
-}
-
-const GET: HistoryAlias = history(
-    "session.get",
-    "session.get",
-    "session",
-    "summary",
-    "session summary",
-);
-const COMPONENTS: HistoryAlias = history(
-    "session.components",
-    "session.components",
-    "sessionComponents",
-    "components",
-    "session components",
-);
-const INSPECT: HistoryAlias = history(
-    "session.inspect",
-    "session.inspect",
-    "sessionInspection",
-    "inspection",
-    "session inspection",
-);
-const NARRATIVE: HistoryAlias = history(
-    "session.narrative",
-    "session.narrative",
-    "sessionNarrative",
-    "page",
-    "session narrative",
-);
-const ROUNDS: HistoryAlias = history(
-    "session.rounds",
-    "session.rounds",
-    "sessionRounds",
-    "page",
-    "session rounds",
-);
-const TRUNKS: HistoryAlias = history(
-    "session.trunks",
-    "round.trunk.list",
-    "roundLayer",
-    "layer",
-    "round layer",
-);
-const TRUNK: HistoryAlias = history(
-    "session.trunk",
-    "round.trunk.get",
-    "roundTrunk",
-    "trunk",
-    "round trunk",
-);
-const CONTEXT: HistoryAlias = history(
-    "session.context",
-    "session.context",
-    "sessionContext",
-    "context",
-    "session context",
-);
-
 fn parse_session(args: &[String]) -> Result<Query, CliFailure> {
     let Some(verb) = args.first().map(String::as_str) else {
         return Err(CliFailure::invalid_args(
@@ -506,185 +423,41 @@ fn parse_session(args: &[String]) -> Result<Query, CliFailure> {
                 labels,
                 source_kind,
                 include_archived,
-                lean,
                 active,
                 limit,
                 cursor,
             })
         }
-        "get" => match &args[1..] {
-            [id] | [id, _]
-                if !id.trim().is_empty() && args.get(2).is_none_or(|flag| flag == "--summary") =>
-            {
-                Ok(Query::History {
-                    view: GET,
-                    query: json!({"sessionId": id, "summaryOnly": true}),
-                })
-            }
-            _ => Err(CliFailure::invalid_args(
-                "session get needs a session id and optional --summary",
-            )),
-        },
-        "components" => match &args[1..] {
-            [id] if !id.trim().is_empty() => Ok(Query::History {
-                view: COMPONENTS,
-                query: json!({"sessionId": id}),
-            }),
-            _ => Err(CliFailure::invalid_args(
-                "session components needs exactly one session id",
-            )),
-        },
-        "inspect" | "narrative" | "rounds" | "trunks" | "trunk" | "context" => {
-            parse_history(verb, args)
-        }
         "blob" => {
-            let (session_id, flags) = session_id_and_flags(args, "blob")?;
-            reject_unknown_flags(&flags, &["--ref"])?;
+            let [_, session, flag, reference] = args else {
+                return Err(CliFailure::invalid_args(
+                    "genet session blob <id> --ref <opaque-ref>",
+                ));
+            };
+            if flag != "--ref"
+                || [session, reference]
+                    .iter()
+                    .any(|word| word.trim().is_empty() || word.starts_with("--"))
+            {
+                return Err(CliFailure::invalid_args(
+                    "genet session blob <id> --ref <opaque-ref>",
+                ));
+            }
             Ok(Query::SessionBlob {
-                session_id,
-                reference: required_string_flag(&flags, "--ref")?,
+                session_id: session.clone(),
+                reference: reference.clone(),
             })
         }
-        _ => Err(CliFailure::invalid_args(format!(
-            "unknown session command: {verb}"
-        ))),
-    }
-}
-
-fn parse_history(verb: &str, args: &[String]) -> Result<Query, CliFailure> {
-    let (id, flags) = session_id_and_flags(args, verb)?;
-    let (view, allowed): (_, &[&str]) = match verb {
-        "inspect" => (INSPECT, &["--through-round"]),
-        "narrative" => (
-            NARRATIVE,
-            &["--through-round", "--item", "--cursor", "--limit"],
-        ),
-        "rounds" => (ROUNDS, &["--through-round", "--cursor", "--limit"]),
-        "trunks" => (TRUNKS, &["--round", "--cursor", "--limit"]),
-        "trunk" => (TRUNK, &["--round", "--index"]),
-        "context" => (CONTEXT, &["--through-round", "--budget-tokens"]),
-        _ => unreachable!("validated history command"),
-    };
-    reject_unknown_flags(&flags, allowed)?;
-    let item = optional_string_flag(&flags, "--item")?;
-    let cursor = optional_string_flag(&flags, "--cursor")?;
-    if item.is_some() && cursor.is_some() {
-        return Err(CliFailure::invalid_args(
-            "--item and --cursor are mutually exclusive",
-        ));
-    }
-    let mut query = json!({"sessionId": id});
-    for (flag, field) in [
-        ("--through-round", "throughRoundId"),
-        ("--item", "itemId"),
-        ("--cursor", "cursor"),
-    ] {
-        if let Some(value) = optional_string_flag(&flags, flag)? {
-            query[field] = json!(value);
-        }
-    }
-    if view == TRUNK || view == TRUNKS {
-        query["roundId"] = json!(required_string_flag(&flags, "--round")?);
-    }
-    if view == TRUNK {
-        query["trunkIndex"] = json!(required_u32_flag(&flags, "--index")?);
-    }
-    if let Some(limit) = optional_u32_flag(&flags, "--limit")? {
-        query["limit"] = json!(limit);
-    }
-    if let Some(budget) = optional_u64_flag(&flags, "--budget-tokens")? {
-        query["tokenBudget"] = json!(budget);
-    }
-    Ok(Query::History { view, query })
-}
-
-fn session_id_and_flags(
-    args: &[String],
-    verb: &str,
-) -> Result<(String, Vec<(String, String)>), CliFailure> {
-    let session_id = args
-        .get(1)
-        .filter(|value| !value.trim().is_empty() && !value.starts_with("--"))
-        .cloned()
-        .ok_or_else(|| CliFailure::invalid_args(format!("session {verb} needs a session id")))?;
-    let mut flags = Vec::new();
-    let mut index = 2;
-    while index < args.len() {
-        let name = args[index].clone();
-        if !name.starts_with("--") {
-            return Err(CliFailure::invalid_args(format!(
-                "unexpected session {verb} argument: {name}"
-            )));
-        }
-        let value = args
-            .get(index + 1)
-            .ok_or_else(|| CliFailure::invalid_args(format!("{name} needs a value")))?;
-        if value.trim().is_empty() || value.starts_with("--") {
-            return Err(CliFailure::invalid_args(format!("{name} needs a value")));
-        }
-        if flags.iter().any(|(seen, _)| seen == &name) {
-            return Err(CliFailure::invalid_args(format!(
-                "{name} may be supplied only once"
-            )));
-        }
-        flags.push((name, value.clone()));
-        index += 2;
-    }
-    Ok((session_id, flags))
-}
-
-fn optional_string_flag(
-    flags: &[(String, String)],
-    name: &str,
-) -> Result<Option<String>, CliFailure> {
-    Ok(flags
-        .iter()
-        .find(|(flag, _)| flag == name)
-        .map(|(_, value)| value.clone()))
-}
-
-fn required_string_flag(flags: &[(String, String)], name: &str) -> Result<String, CliFailure> {
-    optional_string_flag(flags, name)?
-        .ok_or_else(|| CliFailure::invalid_args(format!("session command requires {name} <value>")))
-}
-
-fn optional_u32_flag(flags: &[(String, String)], name: &str) -> Result<Option<u32>, CliFailure> {
-    optional_number_flag(flags, name)
-}
-
-fn required_u32_flag(flags: &[(String, String)], name: &str) -> Result<u32, CliFailure> {
-    optional_u32_flag(flags, name)?.ok_or_else(|| {
-        CliFailure::invalid_args(format!("session command requires {name} <number>"))
-    })
-}
-
-fn optional_u64_flag(flags: &[(String, String)], name: &str) -> Result<Option<u64>, CliFailure> {
-    optional_number_flag(flags, name)
-}
-
-fn optional_number_flag<T>(flags: &[(String, String)], name: &str) -> Result<Option<T>, CliFailure>
-where
-    T: std::str::FromStr,
-{
-    optional_string_flag(flags, name)?
-        .map(|value| {
-            value.parse().map_err(|_| {
-                CliFailure::invalid_args(format!("{name} needs a non-negative integer"))
+        _ => {
+            let view = super::generic::read_alias(&format!("session.{verb}")).ok_or_else(|| {
+                CliFailure::invalid_args(format!("unknown session command: {verb}"))
+            })?;
+            Ok(Query::History {
+                view,
+                query: view.parse(&args[1..])?,
             })
-        })
-        .transpose()
-}
-
-fn reject_unknown_flags(flags: &[(String, String)], allowed: &[&str]) -> Result<(), CliFailure> {
-    if let Some((name, _)) = flags
-        .iter()
-        .find(|(name, _)| !allowed.contains(&name.as_str()))
-    {
-        return Err(CliFailure::invalid_args(format!(
-            "unknown argument: {name}"
-        )));
+        }
     }
-    Ok(())
 }
 
 async fn execute(
@@ -831,7 +604,6 @@ async fn execute(
             labels,
             source_kind,
             include_archived,
-            lean,
             active,
             limit,
             cursor,
@@ -844,124 +616,54 @@ async fn execute(
                 ));
             }
             let rpc = connect_selected(selection).await?;
-            let mut sessions = Vec::new();
-            if let Some(limit) = limit {
-                let cursor = cursor
+            let mut request = SessionPageRequest {
+                workspace_id: workspace_id.clone(),
+                cursor: cursor
                     .as_deref()
                     .map(|raw| decode_page_cursor(raw, rpc.hello()))
-                    .transpose()?;
-                let reply = rpc
-                    .call(Request::SessionPage {
-                        requests: vec![SessionPageRequest {
-                            workspace_id: workspace_id.clone(),
-                            cursor,
-                            limit,
-                            active_only: active.then_some(true),
-                            if_none_match: None,
-                        }],
-                        include_archived,
-                    })
-                    .await
-                    .map_err(rpc_error)?;
-                let Reply::SessionPages(mut pages) = reply else {
-                    return Err(unexpected_reply("session pages", &reply));
-                };
-                if pages.len() != 1 {
-                    return Err(CliFailure::business(
-                        "invalidReply",
-                        "expected one session page",
-                        None,
-                    ));
-                }
-                let page = pages.remove(0);
-                if page.workspace_id != workspace_id {
-                    return Err(CliFailure::business(
-                        "invalidReply",
-                        "session page has wrong scope",
-                        None,
-                    ));
-                }
+                    .transpose()?,
+                limit: limit.unwrap_or(100),
+                active_only: active.then_some(true),
+                if_none_match: None,
+            };
+            let mut sessions = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut restarts = 0;
+            loop {
+                let page = read_session_page(&rpc, &request, include_archived).await?;
                 if let Some(error) = page.error {
+                    if limit.is_none()
+                        && error == "activity changed; restart activity pages"
+                        && restarts < 2
+                    {
+                        restarts += 1;
+                        sessions.clear();
+                        seen.clear();
+                        request.cursor = None;
+                        continue;
+                    }
                     return Err(CliFailure::business("sessionPageFailed", error, None));
                 }
-                let next = page
-                    .next_cursor
-                    .map(|cursor| encode_page_cursor(cursor, rpc.hello()));
-                return Ok((
-                    "session.list",
-                    json!({"workspaceId": workspace_id, "sessions": page.sessions,
-                    "nextCursor": next, "complete": next.is_none(), "machineId": rpc.hello().machine_id}),
-                ));
-            } else if lean || active {
-                let mut cursor = None;
-                let mut seen = std::collections::HashSet::new();
-                let mut restarts = 0;
-                loop {
-                    let reply = rpc
-                        .call(Request::SessionPage {
-                            requests: vec![SessionPageRequest {
-                                if_none_match: None,
-                                workspace_id: workspace_id.clone(),
-                                limit: 100,
-                                cursor: cursor.clone(),
-                                active_only: active.then_some(true),
-                            }],
-                            include_archived,
-                        })
-                        .await
-                        .map_err(rpc_error)?;
-                    let Reply::SessionPages(mut pages) = reply else {
-                        return Err(unexpected_reply("session pages", &reply));
-                    };
-                    if pages.len() != 1 {
-                        return Err(CliFailure::business(
-                            "invalidReply",
-                            "expected one session page",
-                            None,
-                        ));
-                    }
-                    let page = pages.remove(0);
-                    if let Some(error) = page.error {
-                        // This is a read-only, complete activity query. A
-                        // changed cursor invalidates every earlier page, so
-                        // discard the whole pass, just as the public client
-                        // does. Never reconnect/replay mutations or return a
-                        // partial set as complete, and keep retries bounded.
-                        if active
-                            && error == "activity changed; restart activity pages"
-                            && restarts < 2
-                        {
-                            restarts += 1;
-                            sessions.clear();
-                            seen.clear();
-                            cursor = None;
-                            continue;
-                        }
-                        return Err(CliFailure::business("sessionPageFailed", error, None));
-                    }
-                    sessions.extend(page.sessions);
-                    cursor = page.next_cursor;
-                    let Some(next) = cursor.as_ref() else {
-                        break;
-                    };
-                    if !seen.insert(next.clone()) {
-                        return Err(CliFailure::business(
-                            "invalidReply",
-                            "session cursor did not advance",
-                            None,
-                        ));
-                    }
+                if limit.is_some() {
+                    let next = page
+                        .next_cursor
+                        .map(|cursor| encode_page_cursor(cursor, rpc.hello()));
+                    return Ok((
+                        "session.list",
+                        json!({"workspaceId": workspace_id, "sessions": page.sessions,
+                        "nextCursor": next, "complete": next.is_none(), "machineId": rpc.hello().machine_id}),
+                    ));
                 }
-            } else {
-                sessions = self::sessions(
-                    rpc.call(Request::SessionList {
-                        workspace_id: workspace_id.clone(),
-                        include_archived,
-                        lean,
-                    })
-                    .await
-                    .map_err(rpc_error)?,
-                )?;
+                sessions.extend(page.sessions);
+                let Some(next) = page.next_cursor else { break };
+                if !seen.insert(next.clone()) {
+                    return Err(CliFailure::business(
+                        "invalidReply",
+                        "session cursor did not advance",
+                        None,
+                    ));
+                }
+                request.cursor = Some(next);
             }
             sessions.retain(|session| {
                 labels.iter().all(|label| session.labels.contains(label))
@@ -983,14 +685,14 @@ async fn execute(
                 .map_err(rpc_error)?;
             let tag = reply["type"].as_str().unwrap_or("unknown reply");
             if tag != view.tag {
-                return Err(unexpected_type(view.label, tag));
+                return Err(unexpected_type(view.command, tag));
             }
             let data = reply["data"].take();
             let mut output = json!({view.field: data});
-            if view == COMPONENTS {
+            if view.command == "session.components" {
                 output["sessionId"] = session;
             }
-            if view == TRUNK {
+            if view.command == "session.trunk" {
                 let trunk = serde_json::from_value(data)
                     .map_err(|error| CliFailure::protocol(error.to_string()))?;
                 output["blobRefs"] = json!(encoded_blob_refs(&trunk));
@@ -1014,6 +716,39 @@ async fn execute(
             Ok(("session.blob", json!({"blob": blob})))
         }
     }
+}
+
+async fn read_session_page(
+    rpc: &Rpc,
+    request: &SessionPageRequest,
+    include_archived: bool,
+) -> Result<SessionPageResult, CliFailure> {
+    let reply = rpc
+        .read_view(
+            "session-pages",
+            Some(json!({
+                "requests": [request], "includeArchived": include_archived
+            })),
+        )
+        .await
+        .map_err(rpc_error)?;
+    if reply["type"] != "sessionPages" {
+        return Err(unexpected_type(
+            "session pages",
+            reply["type"].as_str().unwrap_or("unknown reply"),
+        ));
+    }
+    let pages: [SessionPageResult; 1] = serde_json::from_value(reply["data"].clone())
+        .map_err(|error| CliFailure::protocol(error.to_string()))?;
+    let [page] = pages;
+    if page.workspace_id != request.workspace_id {
+        return Err(CliFailure::business(
+            "invalidReply",
+            "session page has wrong scope",
+            None,
+        ));
+    }
+    Ok(page)
 }
 
 pub(super) async fn open_workspace(
@@ -1198,7 +933,7 @@ pub fn remote_connect_error(machine_id: &str, error: ConnectError) -> CliFailure
 /// place where `--machine` turns into a different socket. A command that
 /// forgot to use it would run locally while claiming to run elsewhere, which is
 /// the one failure mode nobody would notice.
-pub async fn connect_selected(selection: &Selection) -> Result<Rpc, CliFailure> {
+pub async fn connect_selected(selection: &Selection) -> Result<std::sync::Arc<Rpc>, CliFailure> {
     let Some(machine_id) = selection.machine.as_deref() else {
         return Rpc::connect().await.map_err(connect_error);
     };
@@ -1215,7 +950,9 @@ pub async fn connect_selected(selection: &Selection) -> Result<Rpc, CliFailure> 
 
 /// The same choice for a command that follows the target's events. Those
 /// belong to one connection, so a hosted target gets one of its own.
-pub async fn connect_selected_dedicated(selection: &Selection) -> Result<Rpc, CliFailure> {
+pub async fn connect_selected_dedicated(
+    selection: &Selection,
+) -> Result<std::sync::Arc<Rpc>, CliFailure> {
     match selection.machine.as_deref() {
         Some(machine_id) if super::machines::lookup(machine_id)?.is_none() => {
             super::hosted::dedicated(machine_id).await
@@ -1606,13 +1343,6 @@ fn workspaces(reply: Reply) -> Result<Vec<WorkspaceInfo>, CliFailure> {
     }
 }
 
-fn sessions(reply: Reply) -> Result<Vec<SessionSummary>, CliFailure> {
-    match reply {
-        Reply::Sessions(sessions) => Ok(sessions),
-        other => Err(unexpected_reply("sessions", &other)),
-    }
-}
-
 fn blob(reply: Reply) -> Result<genehub_proto::BlobPayload, CliFailure> {
     match reply {
         Reply::Blob(value) => Ok(value),
@@ -1702,7 +1432,7 @@ pub fn rpc_error(error: RpcError) -> CliFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use genehub_proto::{SessionStatus, TransportKind};
+    use genehub_proto::TransportKind;
 
     fn words(input: &[&str]) -> Vec<String> {
         input.iter().map(|word| (*word).to_string()).collect()
@@ -1759,7 +1489,7 @@ mod tests {
         for (argv, view, query) in [
             (
                 &["session", "get", "s_1"][..],
-                GET,
+                "session.get",
                 json!({"sessionId": "s_1", "summaryOnly": true}),
             ),
             (
@@ -1774,21 +1504,29 @@ mod tests {
                     "--limit",
                     "10",
                 ],
-                NARRATIVE,
+                "session.narrative",
                 json!({"sessionId": "s_1", "throughRoundId": "r_2", "cursor": "before:20", "limit": 10}),
             ),
             (
                 &["session", "trunk", "s_1", "--round", "r_2", "--index", "3"],
-                TRUNK,
+                "round.trunk.get",
                 json!({"sessionId": "s_1", "roundId": "r_2", "trunkIndex": 3}),
             ),
             (
                 &["session", "context", "s_1", "--budget-tokens", "12000"],
-                CONTEXT,
+                "session.context",
                 json!({"sessionId": "s_1", "tokenBudget": 12_000}),
             ),
         ] {
-            assert_eq!(parse(&words(argv)).unwrap(), Query::History { view, query });
+            let Query::History {
+                view: alias,
+                query: mapped,
+            } = parse(&words(argv)).unwrap()
+            else {
+                panic!("session command does not use a read alias");
+            };
+            assert_eq!(alias.scope, view);
+            assert_eq!(mapped, query);
         }
     }
 
@@ -1801,7 +1539,6 @@ mod tests {
                 labels: Vec::new(),
                 source_kind: None,
                 include_archived: false,
-                lean: false,
                 active: false,
                 limit: Some(50),
                 cursor: None,
@@ -1827,7 +1564,6 @@ mod tests {
                 labels: vec!["4090".into(), "pm".into()],
                 source_kind: Some("system".into()),
                 include_archived: true,
-                lean: false,
                 active: false,
                 limit: None,
                 cursor: None,
@@ -2082,43 +1818,6 @@ mod tests {
         let mismatch = workspaces(Reply::Sessions(Vec::new())).unwrap_err();
         assert_eq!(mismatch.code, "protocolIncompatible");
         assert!(mismatch.message.contains("returned sessions"));
-
-        let summary = SessionSummary {
-            coordination: None,
-            cwd: None,
-            interaction_summary: None,
-            input_summary: None,
-            message_preview: None,
-            draft_count: None,
-            latest_reply: None,
-            id: "s_1".into(),
-            workspace_id: "w_1".into(),
-            agent_id: "genet".into(),
-            routing_tags: Vec::new(),
-            media_tags: Vec::new(),
-            title: None,
-            labels: Vec::new(),
-            description: None,
-            status: SessionStatus::Idle,
-            model_id: None,
-            mode_id: None,
-            effort_id: None,
-            fast: None,
-            runtime_values: None,
-            created_at_ms: 1,
-            updated_at_ms: 1,
-            archived: false,
-            unsupported: None,
-            lineage: None,
-            imported: None,
-            last_activity_at_ms: None,
-            history_only: None,
-        };
-        assert_eq!(
-            sessions(Reply::Sessions(vec![summary.clone()])).unwrap(),
-            vec![summary]
-        );
-        assert!(sessions(Reply::Ack).is_err());
     }
 
     #[test]

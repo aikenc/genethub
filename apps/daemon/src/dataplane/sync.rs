@@ -584,11 +584,6 @@ async fn respond(stream: &mut ServerStream) -> Result<()> {
         .await
 }
 
-fn directory_key(parts: &[&str]) -> String {
-    // A JSON tuple is unambiguous even when an identifier contains separators.
-    json!(parts).to_string()
-}
-
 fn read_directory_hints(request: SyncRead) -> Result<crate::session::manager::CatalogHints> {
     use genehub_proto::CatalogSessionRef;
     let mut hints = crate::session::manager::CatalogHints::default();
@@ -633,20 +628,22 @@ async fn handle_directory(
         }
     };
     let state = &services.state;
-    let (snapshot, mut updates) = match state.sessions.catalog_sync(&state.workspaces, hints).await
-    {
-        Ok(value) => value,
-        Err(error) => return send_error(stream, 503, ErrorCode::Internal, error.to_string()).await,
-    };
+    let (mut snapshot, mut updates) =
+        match state.sessions.catalog_sync(&state.workspaces, hints).await {
+            Ok(value) => value,
+            Err(error) => {
+                return send_error(stream, 503, ErrorCode::Internal, error.to_string()).await
+            }
+        };
     if !may_publish(services) {
         return send_revoked(stream).await;
     }
     let mut objects = DirectoryObjects::default();
-    let initial = directory_batch(&snapshot, &mut objects).await?;
+    objects.encode(&mut snapshot).await?;
     if !respond_and_write(
         stream,
         services,
-        &initial,
+        &snapshot,
         genehub_proto::MAX_SYNC_MESSAGE_BYTES,
     )
     .await?
@@ -656,11 +653,12 @@ async fn handle_directory(
     if watch {
         loop {
             match updates.recv().await {
-                Ok(publication) if !publication.batch.reset_required => {
+                Ok(publication) if !publication.batch.reset => {
                     if !may_publish(services) {
                         break;
                     }
-                    let batch = directory_batch(&publication.batch, &mut objects).await?;
+                    let mut batch = publication.batch.clone();
+                    objects.encode(&mut batch).await?;
                     let publication = Publication::prepare(
                         &batch,
                         genehub_proto::MAX_SYNC_MESSAGE_BYTES,
@@ -688,6 +686,29 @@ struct DirectoryObjects {
 }
 
 impl DirectoryObjects {
+    async fn encode(&mut self, batch: &mut SyncBatch) -> Result<()> {
+        let mut budget = crate::blocking::WorkBudget::new();
+        for op in &mut batch.ops {
+            budget.checkpoint().await;
+            match op {
+                SyncOp::Put { key, value }
+                    if key.starts_with("[\"session\",") || key.starts_with("[\"workspace\",") =>
+                {
+                    *op = self.update(
+                        std::mem::take(key),
+                        std::mem::take(value),
+                        batch.base_version.is_some(),
+                    )?;
+                }
+                SyncOp::Remove { key } => {
+                    self.bases.remove(key);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn update(&mut self, key: String, value: Value, allow_patch: bool) -> Result<SyncOp> {
         if !self.bases.contains_key(&key) && self.bases.len() >= DIRECTORY_BASE_KEYS {
             return Ok(SyncOp::Put { key, value });
@@ -702,66 +723,6 @@ impl DirectoryObjects {
         self.bases.insert(key, fits.then_some(value));
         Ok(update)
     }
-}
-
-async fn directory_batch(
-    batch: &genehub_proto::CatalogBatch,
-    objects: &mut DirectoryObjects,
-) -> Result<SyncBatch> {
-    let mut ops = Vec::new();
-    let mut put = |parts: &[&str], value: Value| -> Result<()> {
-        let key = directory_key(parts);
-        let op = if !matches!(parts.first().copied(), Some("session" | "workspace")) {
-            SyncOp::Put { key, value }
-        } else {
-            objects.update(key, value, !batch.snapshot)?
-        };
-        ops.push(op);
-        Ok(())
-    };
-    let mut budget = crate::blocking::WorkBudget::new();
-    for row in &batch.sessions {
-        budget.checkpoint().await;
-        put(
-            &["session", &row.summary.workspace_id, &row.summary.id],
-            serde_json::to_value(row)?,
-        )?;
-    }
-    for row in &batch.workspaces {
-        budget.checkpoint().await;
-        put(
-            &["workspace", &row.workspace.id],
-            serde_json::to_value(row)?,
-        )?;
-    }
-    for (references, value) in [(&batch.active, true), (&batch.inactive, false)] {
-        for row in references {
-            budget.checkpoint().await;
-            put(&["active", &row.workspace_id, &row.id], Value::Bool(value))?;
-        }
-    }
-    if let Some(errors) = &batch.scope_errors {
-        put(&["errors"], serde_json::to_value(errors)?)?;
-    }
-    for row in &batch.removed_sessions {
-        budget.checkpoint().await;
-        let key = directory_key(&["session", &row.workspace_id, &row.id]);
-        objects.bases.remove(&key);
-        ops.push(SyncOp::Remove { key });
-    }
-    for id in &batch.removed_workspaces {
-        budget.checkpoint().await;
-        let key = directory_key(&["workspace", id]);
-        objects.bases.remove(&key);
-        ops.push(SyncOp::Remove { key });
-    }
-    Ok(SyncBatch {
-        version: batch.revision.to_string(),
-        base_version: (!batch.snapshot).then(|| batch.previous_revision.to_string()),
-        reset: false,
-        complete: true,
-        ops,
-    })
 }
 
 #[cfg(test)]

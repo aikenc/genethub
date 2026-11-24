@@ -342,7 +342,7 @@ fn local(error: std::io::Error) -> Stop {
 struct Opened {
     head: FileReadHead,
     stream: crate::dataplane::client::ClientStream,
-    connection: Rpc,
+    connection: Arc<Rpc>,
 }
 
 async fn open(from: &str, request: &FileReadRequest) -> Result<Opened, Stop> {
@@ -355,7 +355,7 @@ async fn open(from: &str, request: &FileReadRequest) -> Result<Opened, Stop> {
     open_on(rpc, request).await
 }
 
-async fn open_on(rpc: Rpc, request: &FileReadRequest) -> Result<Opened, Stop> {
+async fn open_on(rpc: Arc<Rpc>, request: &FileReadRequest) -> Result<Opened, Stop> {
     let metadata = serde_json::to_value(request).map_err(|error| Stop::Fatal(error.to_string()))?;
     let (head, stream) = rpc
         .open_exchange("file.read", metadata, Vec::new())
@@ -370,7 +370,7 @@ async fn open_on(rpc: Rpc, request: &FileReadRequest) -> Result<Opened, Stop> {
     })
 }
 
-async fn receive(registry: &Registry, live: &Live) -> Result<Rpc, Stop> {
+async fn receive(registry: &Registry, live: &Live) -> Result<Arc<Rpc>, Stop> {
     let (from, source, partial, expected) = {
         let record = live.record.lock().expect("transfer");
         (
@@ -460,7 +460,11 @@ async fn receive(registry: &Registry, live: &Live) -> Result<Rpc, Stop> {
 }
 
 /// Compares the file at `received` with the source's SHA-256.
-async fn verify(live: &Live, received: &Path, connection: Option<Rpc>) -> Result<String, Stop> {
+async fn verify(
+    live: &Live,
+    received: &Path,
+    connection: Option<Arc<Rpc>>,
+) -> Result<String, Stop> {
     let (from, source, identity) = {
         let record = live.record.lock().expect("transfer");
         (
@@ -581,7 +585,7 @@ async fn run(registry: &'static Registry, live: Arc<Live>) {
     });
 }
 
-async fn receive_with_retries(registry: &Registry, live: &Live) -> Result<Rpc, Stop> {
+async fn receive_with_retries(registry: &Registry, live: &Live) -> Result<Arc<Rpc>, Stop> {
     let mut failures = 0u32;
     loop {
         match receive(registry, live).await {

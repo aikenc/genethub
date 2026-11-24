@@ -1930,27 +1930,12 @@ impl SessionManager {
         crate::blocking::coalesce(
             &self.list_reads,
             (workspace_id.map(str::to_owned), include_archived, lean),
-            || self.read_list(workspace_id, include_archived, lean),
-        )
-        .await
-    }
-
-    async fn read_list(
-        &self,
-        workspace_id: Option<&str>,
-        include_archived: bool,
-        lean: bool,
-    ) -> Result<Vec<SessionSummary>> {
-        let started = std::time::Instant::now();
-        let metadata = self.store.list_metadata(workspace_id).await?;
-        let metadata_ms = started.elapsed().as_millis() as u64;
-        self.project_list(
-            metadata,
-            workspace_id,
-            include_archived,
-            lean,
-            started,
-            metadata_ms,
+            || async {
+                let started = std::time::Instant::now();
+                let metadata = self.store.list_metadata(workspace_id).await?;
+                self.project_list(metadata, workspace_id, include_archived, lean, started)
+                    .await
+            },
         )
         .await
     }
@@ -1962,18 +1947,13 @@ impl SessionManager {
         include_archived: bool,
         lean: bool,
         started: std::time::Instant,
-        metadata_ms: u64,
     ) -> Result<Vec<SessionSummary>> {
+        let metadata_ms = started.elapsed().as_millis() as u64;
         let mut title_repair_ms = 0u64;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(metadata.len());
         let mut budget = crate::blocking::WorkBudget::new();
         for mut meta in metadata {
             budget.checkpoint().await;
-            if let Some(workspace) = workspace_id {
-                if meta.workspace_id != workspace {
-                    continue;
-                }
-            }
             if meta.archived && !include_archived {
                 continue;
             }
@@ -2293,7 +2273,6 @@ impl SessionManager {
                 "activity page prepared"
             );
         }
-        let metadata_ms = started.elapsed().as_millis() as u64;
         let mut sessions = if request.active_only.unwrap_or(false) {
             active_summaries
         } else {
@@ -2307,7 +2286,6 @@ impl SessionManager {
                     include_archived,
                     true,
                     started,
-                    metadata_ms,
                 ),
             )
             .await?

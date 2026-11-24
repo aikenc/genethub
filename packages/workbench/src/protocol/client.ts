@@ -2,7 +2,6 @@ import type {
   AssetPreviewError,
   AssetPreviewMetadata,
   AssetPreviewRepresentation,
-  CatalogBatch,
   HelloResult,
   LiveFrame,
   LiveOpen,
@@ -42,6 +41,7 @@ import {
 } from "../dataplane";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncPart, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES } from "./sync";
+import type { DirectoryBatch } from "./sync-views";
 import { directoryBatchFromSync, isBulkRead, readViewReply, syncReadForRequest, viewData, type ReplyData, type ReplyKind } from "./sync-views";
 import {
   CALL_METHOD,
@@ -277,16 +277,15 @@ interface Recovery {
 }
 export interface CatalogHandlers {
   known(): Record<string, string>;
-  onBatch(batch: CatalogBatch): void;
+  onBatch(batch: DirectoryBatch): void;
   onUnavailable(error?: unknown): void;
 }
-interface CatalogSubscription extends Recovery {
-  handlers: CatalogHandlers;
-  stream: DataStream | null;
-  reject?: (error: unknown) => void;
-  resolveReady: () => void;
-  rejectReady: (error: unknown) => void;
-}
+type SyncPart = { batch: SyncBatch; bytes: number; first: boolean };
+type SyncWatch = {
+  ready: Promise<void>;
+  refresh(): Promise<void>;
+  stop(): void;
+};
 interface Subscription extends Recovery {
   seq: number;
   onEvent(event: SequencedEvent): void;
@@ -357,7 +356,7 @@ export class Client {
   private readonly subscriptions = new Map<string, Subscription>();
   private readonly terminals = new Map<string, TerminalStream>();
   private readonly liveStreams = new Map<string, DataStream>();
-  private catalog: CatalogSubscription | null = null;
+  private catalog: SyncWatch | null = null;
   private readonly stateListeners = new Set<(state: ConnectionState) => void>();
   private readonly rtcListeners = new Set<(state: RtcState) => void>();
   private readonly ptyListeners = new Set<(ptyId: string, data: string | null) => void>();
@@ -536,32 +535,11 @@ export class Client {
   private watchScope(scope: string, entry: ScopeWatch, query: unknown): () => void {
     let cache = new Map<string, unknown>();
     let known: string | null = null;
-    let stream: DataStream | null = null;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    const stopStream = () => {
-      const active = stream;
-      stream = null;
-      active?.reset(DataReset.Cancelled);
-      clearTimeout(retry);
-    };
-    const connect = () => {
-      if (stream || this.stopped || this.connectionState !== "ready" || !this.identity) return;
-      const request: SyncRead = { scope, watch: true, known, query };
-      const body = encoder.encode(JSON.stringify(request));
-      const active = this.requireReadyEndpoint().open({
-        version: DATA_PLANE_VERSION, method: "sync", metadata: { watch: true }, bodyLength: body.byteLength,
-      });
-      stream = active;
-      let initial = true;
-      const consume = async () => {
-        const maximum = isBulkRead(scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
+    return this.watchBatches(
+      () => ({ scope, watch: true, known, query }),
+      () => {
         let staged = cache;
-        for await (const { batch, bytes, first } of this.readSync(active, body, maximum)) {
-          if (stream !== active) return;
-          this.diagnostic("operation", {
-            operation: "sync.receive", phase: "finish", scope, version: batch.version,
-            baseVersion: batch.baseVersion ?? null, complete: batch.complete, responseBytes: bytes,
-          });
+        return ({ batch, first }, initial) => {
           if (initial && !batch.reset && (known === null || batch.version !== known || batch.ops.length || !batch.complete)) {
             throw new DataPlaneError("sync confirmation has no matching cached version");
           }
@@ -570,31 +548,157 @@ export class Client {
           }
           if (first) staged = batch.reset ? new Map() : new Map(cache);
           applySyncPart(staged, batch);
-          if (!batch.complete) continue;
-          cache = staged;
-          known = batch.version;
-          entry.current = cache;
-          for (const observer of entry.listeners) this.callListener(() => observer.change(cache, initial));
-          initial = false;
-        }
-        if (stream === active) throw new DataPlaneError("sync stream ended");
-      };
-      void consume().catch((error: unknown) => {
-        if (stream !== active) return;
-        stopStream();
-        this.report(error);
+          if (batch.complete) {
+            cache = staged;
+            known = batch.version;
+            entry.current = cache;
+            for (const observer of entry.listeners) this.callListener(() => observer.change(cache, initial));
+          }
+        };
+      },
+      error => {
+        if (!error) return;
         entry.current = undefined;
         const problem = error instanceof Error ? error.message : String(error);
         for (const observer of entry.listeners) this.callListener(() => observer.error?.(problem));
-        if (!(error instanceof ProtocolError_)) retry = setTimeout(connect, 500);
+      },
+    ).stop;
+  }
+
+  /** The transport lifecycle is shared. Each view decides how to confirm its objects. */
+  private watchBatches(
+    read: () => SyncRead,
+    receive: (requestId: string) => (part: SyncPart, initial: boolean) => void,
+    unavailable: (error?: unknown) => void,
+    directory = false,
+  ): SyncWatch {
+    const operation = directory ? "catalog.sync" : "sync.watch";
+    let active: { stop(error: Error): void; pending: Promise<void> | null } | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let delay = 250;
+    let resolveReady!: () => void;
+    let rejectReady!: (error: unknown) => void;
+    const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+    void ready.catch(() => {});
+    const disconnect = (error: Error) => {
+      clearTimeout(retry);
+      const old = active;
+      active = undefined;
+      old?.stop(error);
+    };
+    const connect = () => {
+      if (active || this.stopped || this.state !== "ready" || !this.identity) return;
+      const requestId = diagnosticId(operation);
+      const controller = new AbortController();
+      let resolve!: () => void;
+      let reject!: (error: unknown) => void;
+      const pending = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
+      void pending.catch(() => {});
+      const attempt = {
+        stop(error: Error) { reject(error); controller.abort(error); },
+        pending: pending as Promise<void> | null,
+      };
+      active = attempt;
+      this.callListener(unavailable);
+      if (active !== attempt) return;
+      const run = async () => {
+        const request = read();
+        const body = encoder.encode(JSON.stringify(request));
+        if (body.byteLength > MAX_SYNC_MESSAGE_BYTES) throw new ClientRequestTooLargeError();
+        const stream = this.requireReadyEndpoint().open({
+          version: DATA_PLANE_VERSION, method: "sync", metadata: { watch: true }, bodyLength: body.byteLength,
+        });
+        const cancel = () => stream.reset(DataReset.Cancelled);
+        controller.signal.addEventListener("abort", cancel, { once: true });
+        const maximum = isBulkRead(request.scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
+        const apply = receive(requestId);
+        let initial = true;
+        const expire = (reason: string) => {
+          const error = new ClientRequestTimeoutError(reason);
+          controller.abort(error);
+        };
+        let idle: ReturnType<typeof setTimeout> | undefined;
+        const total = setTimeout(() => expire("sync snapshot exceeded total budget"), 180_000);
+        const progress = () => {
+          clearTimeout(idle);
+          idle = setTimeout(() => expire("sync snapshot stopped making progress"), 45_000);
+        };
+        progress();
+        this.diagnostic("operation", { operation, requestId, phase: "start", requestBytes: body.byteLength });
+        try {
+          for await (const part of this.readSync(stream, body, maximum)) {
+            if (active !== attempt) return;
+            controller.signal.throwIfAborted();
+            if (initial) progress();
+            if (!directory) this.diagnostic("operation", {
+              operation: "sync.receive", phase: "finish", scope: request.scope, version: part.batch.version,
+              baseVersion: part.batch.baseVersion ?? null, complete: part.batch.complete, responseBytes: part.bytes,
+            });
+            apply(part, initial);
+            if (active !== attempt) return;
+            if (initial && part.batch.complete) {
+              initial = false;
+              clearTimeout(idle);
+              clearTimeout(total);
+              delay = 250;
+              attempt.pending = null;
+              this.diagnostic("operation", { operation, requestId, phase: "finish", outcome: "ok" });
+              resolve();
+              resolveReady();
+            }
+          }
+          throw new DataPlaneError("sync stream ended");
+        } finally {
+          clearTimeout(idle);
+          clearTimeout(total);
+          controller.signal.removeEventListener("abort", cancel);
+          stream.reset(DataReset.Cancelled);
+        }
+      };
+      void run().catch((failure: unknown) => {
+        if (active !== attempt) return;
+        const error = controller.signal.reason ?? failure;
+        active = undefined;
+        reject(error);
+        if (attempt.pending) this.diagnostic("operation", { operation, requestId, phase: "finish", outcome: "error" });
+        const retryable = !(error instanceof ProtocolError_ &&
+          (!directory || ["unauthenticated", "unauthorized", "forbidden", "badRequest", "notFound"].includes(error.detail.code))) &&
+          !(error instanceof ClientRequestTooLargeError) && !String(error).includes("directory capacity");
+        if (retryable && !this.stopped && !this.failure && this.state === "ready") {
+          retry = setTimeout(connect, delay);
+          delay = Math.min(5_000, delay * 2);
+        } else {
+          rejectReady(error);
+        }
+        if (!directory) this.report(error);
+        this.callListener(() => unavailable(error));
       });
     };
     const unbind = this.onStateChange(state => {
       if (state === "ready") connect();
-      else stopStream();
+      else {
+        disconnect(new Error("sync connection interrupted"));
+        this.callListener(unavailable);
+      }
     });
     connect();
-    return () => { unbind(); stopStream(); };
+    return {
+      ready,
+      refresh: async () => {
+        if (!active?.pending) {
+          disconnect(new Error("sync refreshed"));
+          connect();
+        }
+        await active?.pending;
+      },
+      stop: () => {
+        unbind();
+        const error = new DOMException("Cancelled", "AbortError");
+        disconnect(error);
+        rejectReady(error);
+        this.diagnostic("operation", { operation, phase: "stop" });
+      },
+    };
   }
 
   connect(): void {
@@ -633,14 +737,8 @@ export class Client {
     this.redialAbort = null;
     this.redialing = false;
     this.clearTimers();
-    if (this.catalog) {
-      if (this.catalog.retry) clearTimeout(this.catalog.retry);
-      this.catalog.stream?.reset(DataReset.Cancelled);
-      this.catalog.reject?.(new Error("directory connection closed"));
-      this.catalog.rejectReady(new Error("directory connection closed"));
-      this.callListener(() => this.catalog?.handlers.onUnavailable());
-      this.catalog = null;
-    }
+    this.catalog?.stop();
+    this.catalog = null;
     for (const subscription of this.subscriptions.values()) {
       subscription.stopViews?.();
       if (subscription.retry !== null) clearTimeout(subscription.retry);
@@ -984,129 +1082,34 @@ export class Client {
   /** One directory scope on each control peer. The directory owns cached rows. */
   followCatalog(handlers: CatalogHandlers): {ready: Promise<void>; stop(): void} {
     if (this.catalog) throw new Error("this client already has a directory consumer");
-    let resolveReady!: () => void;
-    let rejectReady!: (error: unknown) => void;
-    const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
-    const subscription: CatalogSubscription = {
-      handlers, stream: null, resync: null, needsResync: true, initializing: false,
-      retry: null, retryDelay: 250, resolveReady, rejectReady,
-    };
-    this.catalog = subscription;
-    void this.repairCatalog();
-    return { ready, stop: () => {
-      if (this.catalog !== subscription) return;
+    const watch = this.watchBatches(
+      () => ({ scope: "directory", watch: true, known: null, knownItems: handlers.known() }),
+      requestId => {
+        let revision: number | undefined;
+        const bases: Parameters<typeof directoryBatchFromSync>[1] = new Map();
+        return ({batch: message, bytes, first}, initial) => {
+          const batch = directoryBatchFromSync(message, bases, initial, first, revision);
+          revision = batch.revision;
+          this.diagnostic("operation", { operation: "catalog.receive", requestId, phase: "finish", outcome: "ok",
+            snapshot: batch.snapshot, complete: batch.complete, revision: batch.revision, previousRevision: batch.previousRevision,
+            summaryRows: batch.sessions.length, workspaceRows: batch.workspaces.length, removedRows: batch.removedSessions.length,
+            patchRows: message.ops.filter(op => op.op === "patch").length, responseBytes: bytes });
+          this.callListener(() => handlers.onBatch(batch));
+        };
+      },
+      error => handlers.onUnavailable(error),
+      true,
+    );
+    this.catalog = watch;
+    return { ready: watch.ready, stop: () => {
+      if (this.catalog !== watch) return;
       this.catalog = null;
-      this.diagnostic("operation", { operation: "catalog.sync", phase: "stop" });
-      if (subscription.retry) clearTimeout(subscription.retry);
-      const cancelled = new DOMException("Cancelled", "AbortError");
-      subscription.stream?.reset(DataReset.Cancelled);
-      subscription.reject?.(cancelled);
-      subscription.rejectReady(cancelled);
+      watch.stop();
     } };
   }
 
   async refreshCatalog(): Promise<void> {
-    if (this.catalog?.resync) await this.catalog.resync;
-    else await this.repairCatalog();
-  }
-
-  private async repairCatalog(): Promise<void> {
-    const subscription = this.catalog;
-    if (!subscription || this.stopped) return;
-    subscription.needsResync = true;
-    if (subscription.resync || this.state !== "ready") return;
-    if (subscription.retry) clearTimeout(subscription.retry);
-    subscription.retry = null;
-    subscription.needsResync = false;
-    subscription.initializing = true;
-    subscription.stream?.reset(DataReset.Cancelled);
-    subscription.stream = null;
-    this.callListener(() => subscription.handlers.onUnavailable());
-    const requestId = diagnosticId("catalog");
-    const repair = (async () => {
-      let finish!: () => void;
-      const complete = new Promise<void>((resolve, reject) => { finish = resolve; subscription.reject = reject; });
-      void complete.catch(() => {});
-      const deadline = setTimeout(() => subscription.reject?.(new ClientRequestTimeoutError("directory snapshot exceeded total budget")), 180_000);
-      let stalled: ReturnType<typeof setTimeout>;
-      const progress = () => {
-        clearTimeout(stalled);
-        stalled = setTimeout(() => subscription.reject?.(new ClientRequestTimeoutError("directory snapshot stopped making progress")), 45_000);
-      };
-      progress();
-      try {
-        const request: SyncRead = { scope: "directory", watch: true, known: null,
-          knownItems: subscription.handlers.known() };
-        const body = encoder.encode(JSON.stringify(request));
-        if (body.byteLength > MAX_SYNC_MESSAGE_BYTES) throw new ClientRequestTooLargeError();
-        const stream = this.requireReadyEndpoint().open({
-          version: DATA_PLANE_VERSION, method: "sync", metadata: { watch: true }, bodyLength: body.byteLength,
-        });
-        subscription.stream = stream;
-        this.diagnostic("operation", { operation: "catalog.sync", requestId, phase: "start", requestBytes: body.byteLength });
-        void this.readDirectory(stream, body, requestId, subscription, progress, finish).catch((error: unknown) => {
-          if (subscription.stream !== stream || this.catalog !== subscription) return;
-          subscription.stream = null;
-          stream.reset(DataReset.Cancelled);
-          if (subscription.initializing) subscription.reject?.(error);
-          else {
-            this.callListener(() => subscription.handlers.onUnavailable(error));
-            void this.repairCatalog();
-          }
-        });
-        await complete;
-        subscription.retryDelay = 250;
-        this.diagnostic("operation", { operation: "catalog.sync", requestId, phase: "finish", outcome: "ok" });
-      } catch (error) {
-        if (this.catalog !== subscription || this.stopped) return;
-        subscription.stream?.reset(DataReset.Cancelled);
-        subscription.stream = null;
-        subscription.initializing = false;
-        const refused = error instanceof ProtocolError_ &&
-          ["unauthenticated", "unauthorized", "forbidden", "badRequest", "notFound"].includes(error.detail.code);
-        subscription.needsResync = !refused && !(error instanceof ClientRequestTooLargeError) &&
-          !String(error).includes("directory capacity") && !this.failure;
-        if (!subscription.needsResync) subscription.rejectReady(error);
-        this.diagnostic("operation", { operation: "catalog.sync", requestId, phase: "finish", outcome: "error" });
-        this.callListener(() => subscription.handlers.onUnavailable(error));
-      } finally {
-        clearTimeout(deadline);
-        clearTimeout(stalled!);
-        subscription.reject = undefined;
-      }
-    })();
-    subscription.resync = repair;
-    try { await repair; }
-    finally {
-      if (subscription.resync === repair) subscription.resync = null;
-      if (subscription.needsResync) this.retryRecovery(subscription, () => this.catalog === subscription, () => { void this.repairCatalog(); });
-    }
-  }
-
-  private async readDirectory(
-    stream: DataStream, body: Uint8Array, requestId: string, subscription: CatalogSubscription,
-    progress: () => void, finish: () => void,
-  ): Promise<void> {
-    let initial = true;
-    let revision: number | undefined;
-    const bases: Parameters<typeof directoryBatchFromSync>[1] = new Map();
-    for await (const { batch: message, bytes, first } of this.readSync(stream, body)) {
-      if (this.catalog !== subscription || subscription.stream !== stream) return;
-      const batch = directoryBatchFromSync(message, bases, initial, first, revision);
-      revision = batch.revision;
-      if (initial) progress();
-      this.diagnostic("operation", { operation: "catalog.receive", requestId, phase: "finish", outcome: "ok",
-        snapshot: batch.snapshot, complete: batch.complete, revision: batch.revision, previousRevision: batch.previousRevision,
-        summaryRows: batch.sessions.length, workspaceRows: batch.workspaces.length, removedRows: batch.removedSessions.length, patchRows: message.ops.filter(op => op.op === "patch").length, responseBytes: bytes });
-      this.callListener(() => subscription.handlers.onBatch(batch));
-      if (initial && batch.complete) {
-        initial = false;
-        subscription.initializing = false;
-        finish();
-        subscription.resolveReady();
-      }
-    }
-    throw new DataPlaneError("directory sync stream ended");
+    await this.catalog?.refresh();
   }
 
   async subscribe(
@@ -1582,7 +1585,7 @@ export class Client {
       });
   }
 
-  private async *readSync(stream: DataStream, body: Uint8Array, maximum = MAX_SYNC_MESSAGE_BYTES): AsyncGenerator<{ batch: SyncBatch; bytes: number; first: boolean }> {
+  private async *readSync(stream: DataStream, body: Uint8Array, maximum = MAX_SYNC_MESSAGE_BYTES): AsyncGenerator<SyncPart> {
     await stream.write(body);
     await stream.finish();
     const head = await stream.responseHead;
@@ -1920,7 +1923,6 @@ export class Client {
   }
 
   private async resubscribe(): Promise<void> {
-    void this.repairCatalog();
     await Promise.allSettled([...this.subscriptions.keys()].map(sessionId => this.fillGap(sessionId)));
   }
 
@@ -2493,13 +2495,6 @@ export class Client {
   private setState(state: ConnectionState): void {
     if (this.state === state) return;
     this.state = state;
-    if (state !== "ready" && this.catalog) {
-      const active = this.catalog.stream;
-      this.catalog.stream = null;
-      active?.reset(DataReset.Cancelled);
-      this.catalog.reject?.(new Error("directory connection interrupted"));
-      this.callListener(() => this.catalog?.handlers.onUnavailable());
-    }
     if (this.authorizationTimer !== null) clearTimeout(this.authorizationTimer);
     this.authorizationTimer = null;
     if (state === "ready") this.scheduleAuthorizationRenewal();

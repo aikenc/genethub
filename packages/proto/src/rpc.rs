@@ -950,29 +950,6 @@ pub struct CatalogScopeError {
     pub workspace_id: Option<String>,
     pub message: String,
 }
-/// Snapshot parts share one revision and finish explicitly. Deltas have an
-/// exact previous revision. There is no directory replay or cross-machine clock.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct CatalogBatch {
-    #[ts(type = "number")]
-    pub revision: u64,
-    #[ts(type = "number")]
-    pub previous_revision: u64,
-    pub snapshot: bool,
-    pub first: bool,
-    pub complete: bool,
-    pub reset_required: bool,
-    pub sessions: Vec<CatalogSessionRow>,
-    pub removed_sessions: Vec<CatalogSessionRef>,
-    pub active: Vec<CatalogSessionRef>,
-    pub inactive: Vec<CatalogSessionRef>,
-    pub workspaces: Vec<CatalogWorkspaceRow>,
-    pub removed_workspaces: Vec<String>,
-    pub scope_errors: Option<Vec<CatalogScopeError>>,
-}
-
 /// Explicit destinations and live tag resolution share the same fork pipeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(untagged, deny_unknown_fields)]

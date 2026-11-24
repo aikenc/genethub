@@ -1,7 +1,7 @@
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {MachineSummaryDirectory,type WebSocketLike} from "@genehub/workbench/client";
-import type {CatalogBatch} from "@genehub/proto";
+import type {DirectoryBatch} from "@genehub/workbench/client";
 import {WebSocket} from "ws";
 import {defineSpecialty} from "../../framework/public.ts";
 import {openFabricPool} from "../../framework/flows/branches/fabric-pool.ts";
@@ -47,7 +47,7 @@ defineSpecialty({...base,id:"specialty.catalog.cold-scope-error-preserves-cache"
     await o.client.call({type:"session.delete",payload:{sessionId:removed}});
     o.client.close();o.daemon.stop();await o.mock.stop();writeFileSync(badPath,"{broken metadata");
     o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
-    const batches:CatalogBatch[]=[];const sub=o.client.followCatalog({known:()=>known,onUnavailable:()=>{},onBatch:b=>batches.push(b)});stop=sub.stop;await sub.ready;
+    const batches:DirectoryBatch[]=[];const sub=o.client.followCatalog({known:()=>known,onUnavailable:()=>{},onBatch:b=>batches.push(b)});stop=sub.stop;await sub.ready;
     t.assertions.assert(batches.some(b=>b.scopeErrors?.some(e=>e.workspaceId===o.workspaceId)),"cold damaged scope was not reported unknown");
     t.assertions.assert(!batches.some(b=>b.removedSessions.some(r=>r.id===bad))&&batches.some(b=>b.removedSessions.some(r=>r.id===removed)),"unknown scope was deleted or genuine deletion hidden");
     const good=await o.client.call({type:"session.page",payload:{requests:[{workspaceId:w.data.id,cursor:null,limit:10}],includeArchived:true}});

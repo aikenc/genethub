@@ -20,7 +20,6 @@ mod process;
 mod provider;
 mod query;
 mod rpc;
-mod rpc_wire;
 mod shell;
 mod space;
 mod speech;

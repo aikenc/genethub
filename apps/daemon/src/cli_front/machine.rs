@@ -425,7 +425,7 @@ async fn revoke(args: &[String], selection: &Selection) -> Result<serde_json::Va
 }
 
 /// Local, or the machine named by `--machine`.
-async fn connect(selection: &Selection) -> Result<Rpc, CliFailure> {
+async fn connect(selection: &Selection) -> Result<std::sync::Arc<Rpc>, CliFailure> {
     match &selection.machine {
         Some(machine_id) => {
             let machine = machines::find(machine_id)?;

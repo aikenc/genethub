@@ -37,6 +37,7 @@ export type { DataStream } from "./dataplane";
 export { ServicePreviewClient } from "./preview/serviceClient";
 
 export { MachineSummaryDirectory } from "./protocol/summary-directory";
+export type { DirectoryBatch } from "./protocol/sync-views";
 export type { SummarySource, SummaryState, MachineSummary, SummaryDirectory } from "./protocol/summary-directory";
 
 export type { Endpoint, Target } from "./protocol/target";
