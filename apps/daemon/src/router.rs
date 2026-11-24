@@ -783,14 +783,9 @@ async fn dispatch(
             }
         }).await,
 
-        Request::SessionDrafts { session_id } => Box::pin(async move {
-            state.sessions.drafts(&session_id).await
-                .map(Reply::SessionDrafts).map_err(protocol_failure)
-        }).await,
-
         Request::SessionDraftsReplace { session_id, drafts } => Box::pin(async move {
             state.sessions.replace_drafts(&session_id, drafts).await
-                .map(Reply::SessionDrafts).map_err(protocol_failure)
+                .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::SessionPreviewAnnotationsGet { session_id } => Box::pin(async move {

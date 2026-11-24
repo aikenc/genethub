@@ -1,5 +1,12 @@
 //! Wire names and dispatch modes owned by the sync protocol.
 
+#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq, serde::Serialize)]
+pub enum ObservedSessionView {
+    Drafts,
+    Annotations,
+    LatestRound,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum ViewMode {
     Read,
@@ -9,6 +16,7 @@ pub enum ViewMode {
     Directory,
     NativeRead,
     NativeWatch,
+    SessionWatch(ObservedSessionView),
     Processes,
 }
 
@@ -32,7 +40,6 @@ const VIEWS: &[ViewRegistration] = &[
     view!("file-tree", FileTree),
     view!("git-status", Git),
     view!("session.get", History),
-    view!("session.drafts", History),
     view!("session.previewAnnotations.get", History),
     view!("round.trunk.list", History),
     view!("directory", Directory),
@@ -63,6 +70,7 @@ macro_rules! native_sync_views {
             "round.trunk.read" => (TrunksQuery, round_trunks, "trunks", true; &[("", &["/summary/index"])]);
             "session.importList" => (ImportQuery, session_import_candidates, "listing", true; &[("sources", &["/agentId"])]);
             "workspace.sessionCounts" => (WorkspaceQuery, session_counts, "counts", false);
+            "session.drafts" => (SessionQuery, session_drafts, "drafts", true, SessionWatch: Drafts; &[("", &["/id"])]);
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);
@@ -84,7 +92,10 @@ macro_rules! native_mode {
     () => {
         NativeRead
     };
-    ($mode:ident) => {
+    (SessionWatch: $view:ident) => {
+        SessionWatch(ObservedSessionView::$view)
+    };
+    ($mode:ident: $($source:ident).+) => {
         $mode
     };
 }
@@ -92,7 +103,7 @@ macro_rules! native_mode {
 macro_rules! registrations {
     ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)?);)+) => {
         const NATIVE_READS: &[ViewRegistration] = &[$(ViewRegistration {
-            scope: $scope, mode: native_mode!($($mode)?), reads: &[], object: Some(($key, $bulk)), human_only: false $(|| $human)?,
+            scope: $scope, mode: native_mode!($($mode: $($source).+)?), reads: &[], object: Some(($key, $bulk)), human_only: false $(|| $human)?,
         },)+];
     };
 }

@@ -1985,11 +1985,9 @@ describe("renaming and deleting a conversation", () => {
   it("names an untitled session when a forward is parked, before anything is sent", async () => {
     const untitled = { ...SESSION, id: "s-new", title: undefined };
     const client = {
+      readObject: async () => [],
       call: async (request: { type: string; payload?: { drafts?: unknown; title?: string } }) => {
-        if (request.type === "session.drafts") return { type: "sessionDrafts", data: [] };
-        if (request.type === "session.drafts.replace") {
-          return { type: "sessionDrafts", data: request.payload?.drafts ?? [] };
-        }
+        if (request.type === "session.drafts.replace") return { type: "ack" };
         if (request.type === "session.updateMeta") {
           return { type: "session", data: { ...untitled, title: request.payload?.title } };
         }
@@ -2028,12 +2026,10 @@ describe("renaming and deleting a conversation", () => {
     const named = { ...SESSION, id: "s-old", title: "既有会话" };
     const asked: string[] = [];
     const client = {
+      readObject: async () => [],
       call: async (request: { type: string; payload?: { drafts?: unknown } }) => {
         asked.push(request.type);
-        if (request.type === "session.drafts") return { type: "sessionDrafts", data: [] };
-        if (request.type === "session.drafts.replace") {
-          return { type: "sessionDrafts", data: request.payload?.drafts ?? [] };
-        }
+        if (request.type === "session.drafts.replace") return { type: "ack" };
         return undefined;
       },
       subscribe: async () => ({

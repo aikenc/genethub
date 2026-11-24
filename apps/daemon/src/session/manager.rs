@@ -43,6 +43,7 @@ use crate::adapter::registry::Registry;
 use crate::adapter::usage::{self as token_usage};
 use crate::adapter::{AgentSession, PersistHandle, PromptInput, ProviderMap, SessionConfig};
 use crate::diagnostics::Diagnostics;
+use genehub_proto::registry::ObservedSessionView;
 
 #[path = "activity.rs"]
 mod activity;
@@ -163,13 +164,6 @@ impl LlmRounds {
     fn clear(&mut self) {
         *self = Self::default();
     }
-}
-
-#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
-pub(crate) enum ObservedSessionView {
-    Drafts,
-    Annotations,
-    LatestRound,
 }
 
 #[derive(Default)]
@@ -3899,7 +3893,7 @@ impl SessionManager {
         &self,
         session_id: &str,
         drafts: Vec<genehub_proto::SessionDraft>,
-    ) -> Result<Vec<genehub_proto::SessionDraft>> {
+    ) -> Result<()> {
         if drafts.len() > 5 {
             anyhow::bail!("a session supports at most 5 drafts");
         }
@@ -3916,13 +3910,13 @@ impl SessionManager {
         {
             let mut meta = live.meta.lock().await;
             let mut next = meta.clone();
-            next.drafts = drafts.clone();
+            next.drafts = drafts;
             next.updated_at_ms = now_ms();
             self.store.save_meta(&next)?;
             *meta = next;
         }
         live.projections.invalidate(ObservedSessionView::Drafts);
-        Ok(drafts)
+        Ok(())
     }
 
     pub async fn preview_annotations(

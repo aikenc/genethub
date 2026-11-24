@@ -57,7 +57,7 @@ defineSpecialty({
       const result = await opened.client.call({ type: "session.drafts.replace", payload: {
         sessionId: ids[0]!, drafts: text ? [{ id: "other-device-draft", text, attachments: [] }] : [],
       } });
-      t.assertions.assert(result?.type === "sessionDrafts", "second connection could not write the durable draft");
+      t.assertions.assert(result?.type === "ack", "second connection could not write the durable draft");
     };
     const draftButton = (text: string) => page.getByRole("checkbox", { name: `选择草稿 ${text}`, exact: true });
     await replaceDraft("远程写入草稿");

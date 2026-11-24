@@ -46,10 +46,10 @@ defineSpecialty({
     t.assertions.assert(reply?.type === "snapshot" && reply.data.summary.id === target, "wrong native conversation opened");
     t.assertions.assert(elapsed < 1000, `small cold conversation took ${Math.round(elapsed)}ms with unrelated metadata`);
     const [drafts, annotations] = await Promise.all([
-      opened.client.call({ type: "session.drafts", payload: { sessionId: target } }),
+      opened.client.readObject<import("@genehub/proto").SessionDraft[]>("session.drafts", { sessionId: target }),
       opened.client.call({ type: "session.previewAnnotations.get", payload: { sessionId: target } }),
     ]);
-    t.assertions.assert(drafts?.type === "sessionDrafts" && annotations?.type === "previewAnnotations", "cold read lost auxiliary session data");
+    t.assertions.assert(Array.isArray(drafts) && annotations?.type === "previewAnnotations", "cold read lost auxiliary session data");
   } finally { opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
 });
 

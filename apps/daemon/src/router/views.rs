@@ -15,7 +15,8 @@ use std::collections::BTreeMap;
 
 macro_rules! projection {
     ($state:ident) => { None };
-    ($state:ident, $($source:ident).+) => { Some(&$state.$($source).+) };
+    ($state:ident, SessionWatch: $view:ident) => { None };
+    ($state:ident, $mode:ident: $($source:ident).+) => { Some(&$state.$($source).+) };
 }
 
 macro_rules! rows {
@@ -44,7 +45,7 @@ macro_rules! handlers {
             state: &'a Shared, scope: &str,
         ) -> Option<&'a crate::dataplane::sync::Projection> {
             match scope {
-                $($scope => projection!(state $(, $($source).+)?),)+
+                $($scope => projection!(state $(, $mode: $($source).+)?),)+
                 _ => None,
             }
         }
@@ -304,6 +305,24 @@ async fn session_counts(
     state
         .sessions
         .session_counts(&query.workspace_id)
+        .await
+        .map_err(protocol_failure)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionQuery {
+    pub(crate) session_id: String,
+}
+
+async fn session_drafts(
+    state: &Shared,
+    _: &Principal,
+    query: SessionQuery,
+) -> Result<Vec<genehub_proto::SessionDraft>, ProtocolError> {
+    state
+        .sessions
+        .drafts(&query.session_id)
         .await
         .map_err(protocol_failure)
 }

@@ -291,6 +291,7 @@ interface Subscription extends Recovery {
   seq: number;
   onEvent(event: SequencedEvent): void;
   onResync(snapshot: unknown, replayed: SequencedEvent[], reset: boolean): void;
+  observeViews?(source: Client): () => void;
   onView?(reply: Reply): void;
   onViewError?(problem: string): void;
   stopViews?: () => void;
@@ -1132,7 +1133,7 @@ export class Client {
 
   async subscribe(
     sessionId: string,
-    handlers: Pick<Subscription, "onEvent" | "onResync" | "onView" | "onViewError">,
+    handlers: Pick<Subscription, "onEvent" | "onResync" | "observeViews" | "onView" | "onViewError">,
     options: { expandLastRound?: boolean; recentRounds?: number } = {},
   ): Promise<{ snapshot: unknown; replayed: SequencedEvent[]; reset: boolean }> {
     const body = this.bulkSubscriptions.has(sessionId) && this.bulkClient
@@ -1177,17 +1178,19 @@ export class Client {
     subscription.initializing = false;
     // Let the caller install the initial snapshot before delivering a repair.
     if (subscription.needsResync) this.retrySubscription(sessionId, subscription, 0);
+    const dispose = handlers.observeViews?.(this);
     if (handlers.onView) {
       const onError = (problem: string) => handlers.onViewError?.(problem);
       const sources = [
-        ["session.drafts", { sessionId }],
         ["session.previewAnnotations.get", { sessionId }],
         ["round.trunk.list", { sessionId, roundId: "latest", cursor: null, limit: 20 }],
       ] as const;
       const stop = sources.map(([scope, query]) => this.followSync(
         scope, objects => handlers.onView?.(readViewReply(objects)), { query, onError },
       ));
-      subscription.stopViews = () => { for (const release of stop) release(); };
+      subscription.stopViews = () => { dispose?.(); for (const release of stop) release(); };
+    } else {
+      subscription.stopViews = dispose;
     }
     return reply.data;
   }

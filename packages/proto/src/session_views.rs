@@ -33,7 +33,6 @@ pub fn project_reply(reply: Reply) -> serde_json::Result<BTreeMap<String, Value>
     let collections: &[(&str, &[&str])] = match &reply {
         Reply::Snapshot(_) => &[("items", &["/id"]), ("rounds", &["/roundId"])],
         Reply::RoundLayer(_) => &[("trunks", &["/index"])],
-        Reply::SessionDrafts(_) => &[("", &["/id"])],
         Reply::PreviewAnnotations(_) => &[("annotations", &["/id"])],
         _ => &[],
     };

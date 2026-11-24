@@ -207,13 +207,39 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             })
             .await
         }
+        ViewMode::SessionWatch(view) if request.watch && request.known_items.is_none() => {
+            let state = &services.state;
+            let caller = services.principal();
+            let query = request.query.clone().unwrap_or_default();
+            let session: crate::router::views::SessionQuery = match serde_json::from_value(query) {
+                Ok(session) => session,
+                Err(_) => {
+                    return send_error(stream, 400, ErrorCode::BadRequest, "invalid view query")
+                        .await
+                }
+            };
+            let source = match state.sessions.observe_view(&session.session_id, view).await {
+                Ok(source) => source,
+                Err(error) => {
+                    return send_error(stream, 404, ErrorCode::NotFound, error.to_string()).await
+                }
+            };
+            let scope = request.scope.clone();
+            let query = request.query.clone();
+            handle_projection(stream, services, &source, request, || async {
+                crate::router::views::snapshot(state, &caller, &scope, query.clone())
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.message))
+            })
+            .await
+        }
         ViewMode::Directory if request.known.is_none() && request.query.is_none() => {
             handle_directory(stream, services, request).await
         }
         mode if request.known_items.is_none()
             && (mode == ViewMode::History
                 || !request.watch
-                    && (mode == ViewMode::NativeRead
+                    && (matches!(mode, ViewMode::NativeRead | ViewMode::SessionWatch(_))
                         || mode == ViewMode::Processes && request.known.is_none()
                         || !view.reads.is_empty() && request.known.is_none())) =>
         {
@@ -241,7 +267,10 @@ async fn handle_read_view(
     let state = &services.state;
     let caller = services.principal();
     let query = request.query.take();
-    let result = if matches!(mode, ViewMode::NativeRead | ViewMode::Processes) {
+    let result = if matches!(
+        mode,
+        ViewMode::NativeRead | ViewMode::SessionWatch(_) | ViewMode::Processes
+    ) {
         crate::router::views::snapshot(state, &caller, &request.scope, query).await
     } else {
         let Ok(query) = session_views::read_request(&request.scope, query) else {
@@ -302,10 +331,9 @@ async fn follow_session_view(
     request: SyncRead,
     query: genehub_proto::Request,
 ) -> Result<()> {
-    use crate::session::manager::ObservedSessionView;
+    use genehub_proto::registry::ObservedSessionView;
     use genehub_proto::{Reply, Request};
     let (session_id, view) = match &query {
-        Request::SessionDrafts { session_id } => (session_id, ObservedSessionView::Drafts),
         Request::SessionPreviewAnnotationsGet { session_id } => {
             (session_id, ObservedSessionView::Annotations)
         }
@@ -335,7 +363,7 @@ async fn follow_session_view(
     };
     handle_projection(stream, services, &source, request, || async {
         let reply = match view {
-            ObservedSessionView::Drafts => Reply::SessionDrafts(sessions.drafts(session_id).await?),
+            ObservedSessionView::Drafts => unreachable!("drafts use the registered observer"),
             ObservedSessionView::Annotations => {
                 Reply::PreviewAnnotations(sessions.preview_annotations(session_id).await?)
             }

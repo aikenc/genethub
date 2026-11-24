@@ -1,4 +1,5 @@
-import { readAllSessions, defineJourney } from "../../framework/public.ts";
+import type { SessionDraft } from "@genehub/proto";
+import { act, readAllSessions, defineJourney } from "../../framework/public.ts";
 
 defineJourney(
   {
@@ -20,11 +21,10 @@ defineJourney(
       { id: "draft-2", text: "补充验收说明", attachments: [] },
     ];
     try {
-      const saved = await first.client.call({
-        type: "session.drafts.replace",
-        payload: { sessionId, drafts },
-      });
-      t.assertions.assert(saved?.type === "sessionDrafts" && saved.data.length === 2, "draft replace did not return two drafts");
+      const saved = await act(first.client, "session.drafts.replace", { sessionId, drafts });
+      t.assertions.assert(saved?.type === "ack", "draft replacement was not acknowledged");
+      const rows = await first.client.readObject<SessionDraft[]>("session.drafts", { sessionId });
+      t.assertions.assert(rows.length === 2, "draft view did not expose two drafts");
       const listed = await readAllSessions(first.client, first.workspaceId, false);
       t.assertions.assert(
         Array.isArray(listed) && listed.find((item) => item.id === sessionId)?.draftCount === 2,
@@ -38,9 +38,9 @@ defineJourney(
 
     const second = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
-      const restored = await second.client.call({ type: "session.drafts", payload: { sessionId } });
+      const restored = await second.client.readObject<SessionDraft[]>("session.drafts", { sessionId });
       t.assertions.assert(
-        restored?.type === "sessionDrafts" && restored.data.map((item) => item.text).join("|") === "继续完善第一段|补充验收说明",
+        restored.map((item) => item.text).join("|") === "继续完善第一段|补充验收说明",
         "draft order or payload changed across restart",
       );
       let refused = false;

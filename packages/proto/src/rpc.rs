@@ -113,8 +113,6 @@ pub enum Request {
         #[ts(optional)]
         before_item_id: Option<String>,
     },
-    #[serde(rename = "session.drafts", rename_all = "camelCase")]
-    SessionDrafts { session_id: String },
     #[serde(rename = "session.drafts.replace", rename_all = "camelCase")]
     SessionDraftsReplace {
         session_id: String,
@@ -603,7 +601,6 @@ pub enum Reply {
     Update(UpdateStatus),
     Session(SessionSummary),
     ForkTransfer(ForkTransfer),
-    SessionDrafts(Vec<crate::SessionDraft>),
     PreviewAnnotations(crate::PreviewReviewDraft),
     Snapshot(SessionSnapshot),
     RoundLayer(RoundLayer),

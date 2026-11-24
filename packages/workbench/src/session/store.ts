@@ -1210,19 +1210,12 @@ return create<WorkbenchState>((set, get) => ({
     const loaded = await client.subscribe(
       sessionId,
       {
+        observeViews: source => source.observeObject<SessionDraft[]>("session.drafts", drafts => {
+          if (ownsSelection()) set(state => draftState(state, sessionId, drafts));
+        }, { query: { sessionId }, onError: problem => { if (ownsSelection()) reportError(set, problem); } }),
         onView: reply => {
           if (!ownsSelection()) return;
           switch (reply.type) {
-            case "sessionDrafts": {
-              const drafts = reply.data;
-              set(state => ({
-                sessionDrafts: drafts,
-                sessions: state.sessions.map(entry => entry.id === sessionId && entry.draftCount !== drafts.length
-                  ? { ...entry, draftCount: drafts.length }
-                  : entry),
-              }));
-              break;
-            }
             case "previewAnnotations": set({ previewReview: reply.data }); break;
             case "roundLayer": applyRoundLayer(sessionId, set, reply.data); break;
           }
@@ -1784,10 +1777,9 @@ return create<WorkbenchState>((set, get) => ({
       if (!sessionId) sessionId = await start(get, set, null);
       if (!sessionId) throw new Error("无法创建用于保存转发草稿的会话");
       const client = require_(get().client);
-      const currentReply = await client.call({ type: "session.drafts", payload: { sessionId } });
-      if (currentReply?.type !== "sessionDrafts") throw new Error("读取会话草稿失败");
-      if (currentReply.data.length >= 5) throw new Error("每个会话最多保存 5 条草稿");
-      const next: SessionDraft[] = [...currentReply.data, {
+      const drafts = await client.readObject<SessionDraft[]>("session.drafts", { sessionId });
+      if (drafts.length >= 5) throw new Error("每个会话最多保存 5 条草稿");
+      const next: SessionDraft[] = [...drafts, {
         id: `draft-${crypto.randomUUID()}`,
         text: draft.capsule,
         attachments: draft.attachments ?? [],
@@ -1799,20 +1791,16 @@ return create<WorkbenchState>((set, get) => ({
         },
       }];
       const reply = await client.call({ type: "session.drafts.replace", payload: { sessionId, drafts: next } });
-      if (reply?.type !== "sessionDrafts") throw new Error("保存转发草稿失败");
-      const savedDrafts = reply.data;
-      set((state) => ({
-        forwardDraft: null,
-        ...(state.activeSessionId === sessionId ? { sessionDrafts: savedDrafts } : {}),
-        sessions: state.sessions.map((entry) => entry.id === sessionId ? { ...entry, draftCount: savedDrafts.length } : entry),
-      }));
+      if (reply?.type !== "ack") throw new Error("保存转发草稿失败");
       forwardMemory.delete(key);
+      if (get().client !== client) return;
+      set(state => ({ ...draftState(state, sessionId, next), forwardDraft: null }));
       const sourceName = (item: SessionDraft) =>
         item.forward ? [item.forward.sourceTitle || item.forward.sourceSessionId] : [];
       const previousTitle = forwardedFromNames(
-        currentReply.data.flatMap(sourceName),
+        drafts.flatMap(sourceName),
       );
-      const nextTitle = forwardedFromNames(savedDrafts.flatMap(sourceName));
+      const nextTitle = forwardedFromNames(next.flatMap(sourceName));
       const currentTitle = get().sessions.find((entry) => entry.id === sessionId)?.title?.trim() || null;
       if (nextTitle && (!currentTitle || currentTitle === previousTitle)) {
         await get().renameSession(sessionId, nextTitle);
@@ -1860,13 +1848,10 @@ return create<WorkbenchState>((set, get) => ({
     const sessionId = get().activeSessionId;
     if (!sessionId) return false;
     try {
-      const reply = await require_(get().client).call({ type: "session.drafts.replace", payload: { sessionId, drafts } });
-      if (reply?.type !== "sessionDrafts") throw new Error("保存会话草稿失败");
-      const savedDrafts = reply.data;
-      set((state) => ({
-        sessionDrafts: savedDrafts,
-        sessions: state.sessions.map((entry) => entry.id === sessionId ? { ...entry, draftCount: savedDrafts.length } : entry),
-      }));
+      const client = require_(get().client);
+      const reply = await client.call({ type: "session.drafts.replace", payload: { sessionId, drafts } });
+      if (reply?.type !== "ack") throw new Error("保存会话草稿失败");
+      if (get().client === client) set(state => draftState(state, sessionId, drafts));
       return true;
     } catch (error) {
       reportError(set, error);
@@ -2559,6 +2544,14 @@ type Setter = (
     | Partial<WorkbenchState>
     | ((state: WorkbenchState) => Partial<WorkbenchState>),
 ) => void;
+
+function draftState(state: WorkbenchState, sessionId: string, drafts: SessionDraft[]): Partial<WorkbenchState> {
+  return {
+    ...(state.activeSessionId === sessionId ? { sessionDrafts: drafts } : {}),
+    sessions: state.sessions.map(entry => entry.id === sessionId && entry.draftCount !== drafts.length
+      ? { ...entry, draftCount: drafts.length } : entry),
+  };
+}
 
 function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchState, set: Setter): void {
   if (get().client !== client || row.catalogRevision === undefined && row.state !== "denied") return;

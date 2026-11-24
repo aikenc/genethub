@@ -1,7 +1,6 @@
 {
   "bulkReads": [
     "session.get",
-    "session.drafts",
     "session.previewAnnotations.get",
     "round.trunk.list",
     "session.components",
@@ -11,6 +10,7 @@
     "session.context",
     "round.trunk.read",
     "session.importList",
+    "session.drafts",
     "agent-logs"
   ],
   "call": {
@@ -54,7 +54,6 @@
   },
   "history": [
     "session.get",
-    "session.drafts",
     "session.previewAnnotations.get",
     "round.trunk.list"
   ],
@@ -80,6 +79,7 @@
     "session.components": "components",
     "session.context": "context",
     "session.creationReceipt": "receipt",
+    "session.drafts": "drafts",
     "session.importList": "listing",
     "session.inspect": "inspection",
     "session.narrative": "page",
@@ -139,5 +139,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 30
+  "webProtocol": 31
 }

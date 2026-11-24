@@ -30,6 +30,7 @@ const removedRequests = [
   "settings.setProvider", "settings.forgetProvider",
   "session.importList",
   "session.list",
+  "session.drafts",
   "blob.get", "blob.batchGet",
   "device.list", "device.remoteAttach", "device.remoteDetach",
   "process.list", "process.workspaceList", "process.kill", "process.killAll", "speech.runtime.probe", "workspace.remove", "workspace.terminate", "workspace.resume",
