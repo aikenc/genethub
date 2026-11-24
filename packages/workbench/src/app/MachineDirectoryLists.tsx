@@ -266,12 +266,8 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
             if (section === "projects") {
               const operation = action === "apply" ? "remove" : action;
               if (state && operation === "remove") { await state.removeWorkspace(item.id); return; }
-              const workspaces = state
-                ? await state.terminateWorkspace(item.id, operation === "resume")
-                : await changeWorkspaceLifecycle(target, item.id, operation);
-              if (operation === "remove") {
-                source.current?.acceptWorkspaceRemoval(row.target, row.workspaces.filter(w => !workspaces.some(next => next.id === w.id)).map(w => w.id));
-              } else source.current?.acceptWorkspaces(row.target, workspaces);
+              if (state) await state.terminateWorkspace(item.id, operation === "resume");
+              else await changeWorkspaceLifecycle(target, item.id, operation);
               return;
             }
             if (state) {
@@ -280,7 +276,6 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
             }
             const reply = await target.call({ type: "session.updateMeta", payload: { sessionId: item.id, archived: !includeArchived } });
             if (reply?.type !== "session" || reply.data.archived === includeArchived) throw new Error("未收到确认，请核对后再操作");
-            source.current?.acceptSessionSummary(row.target, reply.data);
           });
           succeeded++;
         } catch (e) { failures.push(`${"name" in item ? item.name : item.title}: ${e instanceof Error ? e.message : String(e)}`); }

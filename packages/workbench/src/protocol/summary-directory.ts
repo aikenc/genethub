@@ -3,13 +3,11 @@ import type { Endpoint, Target } from "./target";
 import { type Client, type ClientOptions } from "./client";
 import { MachineConnections, abortable, accessDenied, type MachineRetireReason } from "./machine-connections";
 import { readPages, readSessionPages } from "./scopes";
-import { directoryCacheEpoch, onDirectoryCachesCleared, readDirectoryCache, writeDirectoryCache, removeDirectoryCache } from "./summary-directory-cache";
+import { forgetScope, onScopeCachesCleared, persistScope, restoreScope, scopeCacheEpoch, scopeCacheKey } from "./scope-cache";
 
 export interface SummarySource { targets():Promise<Target[]>; openTarget(id:string,options?:{remember?:boolean}):Promise<Endpoint>; }
 export type SummaryState = "deferred" | "waiting" | "loading" | "ready" | "offline" | "denied" | "timeout" | "unavailable" | "notChecked" | "partial" | "rateLimited";
 export interface MachineSummary {
-  sessionEtags?: Record<string,string>;
-  workspaceEtags?: Record<string,string>;
   catalogRevision?: number;
   catalogGeneration?: number;
   daemonInstanceId?: string;
@@ -44,13 +42,8 @@ export interface SummaryDirectory {
 // body store reads this view instead of running another summary synchronizer.
 const clientSources = new WeakMap<Client, {
   read(): MachineSummary | undefined;
-  removed(ids: readonly string[]): void;
-  session(summary: SessionSummary): void;
   history(workspaceId: string, complete: boolean, signal: AbortSignal): Promise<void>;
 }>();
-/** Apply acknowledged mutations to the same directory owner, without a refresh. */
-export function acceptWorkspaceRemoval(client: Client, ids: readonly string[]): void {clientSources.get(client)?.removed(ids);}
-export function acceptSessionSummary(client: Client, summary: SessionSummary): void {clientSources.get(client)?.session(summary);}
 const sourceReaders = new WeakMap<Client, Set<(row: MachineSummary) => void>>();
 export function observeCatalogSource(client: Client, reader: (row: MachineSummary) => void): () => void {
   let readers = sourceReaders.get(client);
@@ -91,7 +84,54 @@ function currentObjects(row: MachineSummary): SummaryObjects {
   return revisions.get(row) ?? materializeObjects(row);
 }
 
-function materializeObjects(row: MachineSummary): SummaryObjects {
+type CacheRows = Pick<MachineSummary, "sessions" | "activeSessions" | "workspaces" | "updatedAt" | "pageViews"> & {
+  sessionEtags?: Record<string, string>;
+  workspaceEtags?: Record<string, string>;
+};
+
+function validRows(row: CacheRows): boolean {
+  return Boolean(row && Array.isArray(row.sessions) && Array.isArray(row.workspaces)
+    && row.sessions.length <= 12_000 && row.workspaces.length <= 4096
+    && row.sessions.every(s => typeof s?.id === "string" && typeof s.workspaceId === "string"
+      && typeof s.agentId === "string" && typeof s.status === "string" && Number.isFinite(s.updatedAtMs))
+    && row.workspaces.every(w => typeof w?.id === "string" && typeof w.name === "string" && typeof w.root === "string"));
+}
+
+function scopeRows(row: CacheRows, sessions: SessionSummary[], workspaces: WorkspaceInfo[]): CacheRows {
+  const ids = new Set(sessions.map(s => s.id));
+  const spaces = new Set(workspaces.map(w => w.id));
+  return { ...row, sessions, workspaces,
+    activeSessions: row.activeSessions?.filter(s => ids.has(s.id)),
+    sessionEtags: Object.fromEntries(Object.entries(row.sessionEtags ?? {}).filter(([id]) => ids.has(id))),
+    workspaceEtags: Object.fromEntries(Object.entries(row.workspaceEtags ?? {}).filter(([id]) => spaces.has(id))),
+    pageViews: Object.fromEntries(Object.entries(row.pageViews ?? {}).filter(([, view]) => view.ids.every(id => ids.has(id)))),
+  };
+}
+
+function trimRows(row: CacheRows): CacheRows | null {
+  const {sessions, workspaces} = row;
+  if (!sessions.length && !workspaces.length) return null;
+  return sessions.length >= workspaces.length
+    ? scopeRows(row, sessions.slice(0, Math.floor(sessions.length / 2)), workspaces)
+    : scopeRows(row, sessions, workspaces.slice(0, Math.floor(workspaces.length / 2)));
+}
+
+function cacheRows(row: MachineSummary): CacheRows {
+  const active = row.activeSessions ?? [];
+  const history = [...row.sessions].sort((a,b) => b.updatedAtMs - a.updatedAtMs).slice(0, 500);
+  const sessions = [...new Map([...history, ...active].map(s => [s.id, s])).values()].slice(0, 12_000);
+  const archived: CacheRows & { sessionEtags: Record<string, string>; workspaceEtags: Record<string, string> } = { sessions, activeSessions: active, workspaces: row.workspaces, updatedAt: row.updatedAt,
+    pageViews: row.pageViews, sessionEtags: {}, workspaceEtags: {} } satisfies CacheRows;
+  for (const value of currentObjects(row).values()) {
+    const item = value as CatalogSessionRow | CatalogWorkspaceRow;
+    if (!item.etag) continue;
+    if ("summary" in item) archived.sessionEtags[item.summary.id] = item.etag;
+    else archived.workspaceEtags[item.workspace.id] = item.etag;
+  }
+  return scopeRows(archived, sessions, row.workspaces);
+}
+
+function materializeObjects(row: CacheRows & { catalogErrors?: CatalogScopeError[] }): SummaryObjects {
   const active = new Set(row.activeSessions?.map(session => session.id));
   const objects = new Map<string, unknown>();
   for (const summary of row.sessions) {
@@ -123,21 +163,18 @@ function cachedVersions(objects: SummaryObjects): Record<string, string> {
 
 function useObjects(row: MachineSummary, objects: SummaryObjects): void {
   const sessions: SessionSummary[] = [], active: SessionSummary[] = [], workspaces: WorkspaceInfo[] = [];
-  const sessionEtags: Record<string, string> = {}, workspaceEtags: Record<string, string> = {};
   for (const value of objects.values()) {
     if (!value || typeof value !== "object") continue;
     if ("summary" in value) {
       const item = value as CatalogSessionRow;
       sessions.push(item.summary);
       if (item.active) active.push(item.summary);
-      if (item.etag) sessionEtags[item.summary.id] = item.etag;
     } else if ("workspace" in value) {
       const item = value as CatalogWorkspaceRow;
       workspaces.push(item.workspace);
-      if (item.etag) workspaceEtags[item.workspace.id] = item.etag;
     }
   }
-  Object.assign(row, { sessions, activeSessions: active, workspaces, sessionEtags, workspaceEtags,
+  Object.assign(row, { sessions, activeSessions: active, workspaces,
     sessionTotal: sessions.length, workspaceTotal: workspaces.length,
     catalogErrors: objects.get(errorsObject) ?? [],
   });
@@ -190,7 +227,7 @@ export class MachineSummaryDirectory {
   private watches = new Map<string, {client: Client; stop():void; ready:Promise<void>; head?:Promise<void>; pass?:number; refresh(): Promise<void>}>();
   private backingOff(id: string): boolean { return (this.retries.get(id)?.at ?? 0) > Date.now(); }
   private cacheScope = "";
-  private cacheEpoch = directoryCacheEpoch();
+  private cacheEpoch = scopeCacheEpoch();
   private hydrated = new Set<string>();
   private stopCacheClear: () => void;
   private dirtyCache = new Set<string>();
@@ -211,7 +248,7 @@ export class MachineSummaryDirectory {
     const shared = source instanceof MachineConnections ? source : options.connections;
     this.ownsConnections = !shared;
     this.connections = shared ?? new MachineConnections(source as SummarySource, options);
-    this.stopCacheClear=onDirectoryCachesCleared(() => {
+    this.stopCacheClear=onScopeCachesCleared(() => {
       for (const row of this.rows) this.deny(row);
       this.connections.invalidateAll(); this.emit();
     });
@@ -295,9 +332,10 @@ export class MachineSummaryDirectory {
       this.rows = rows;
       if (scope) await Promise.all(rows.filter(row => !this.hydrated.has(row.target.id)).map(async row => {
         this.hydrated.add(row.target.id);
-        const cached = await readDirectoryCache(scope,row.target);
+        const cached = await restoreScope(scopeCacheKey(scope, row.target), validRows);
         if (cached && row.catalogRevision === undefined && !this.disposed && generation === this.generation && !controller.signal.aborted && row.state !== "denied") {
-          Object.assign(row,cached,{cached:true,activityComplete:false,sessionTotal:cached.sessions.length,workspaceTotal:cached.workspaces.length});
+          useObjects(row, materializeObjects(cached));
+          Object.assign(row, { cached: true, activityComplete: false, updatedAt: cached.updatedAt, pageViews: cached.pageViews });
         }
       }));
       const emit = () => { if (!controller.signal.aborted && this.generation === generation) this.emit(); };
@@ -409,7 +447,9 @@ export class MachineSummaryDirectory {
     if (this.cacheScope && this.dirtyCache.size && !this.persistTimer) this.persistTimer = setTimeout(() => {
       this.persistTimer=undefined;
       const dirty=this.dirtyCache; this.dirtyCache=new Set();
-      for (const row of this.rows) if (dirty.has(row.target.id) && this.canPublish(row) && row.activityComplete) void writeDirectoryCache(this.cacheScope,row.target,row,this.cacheEpoch);
+      for (const row of this.rows) if (dirty.has(row.target.id) && this.canPublish(row) && row.activityComplete) {
+        void persistScope(scopeCacheKey(this.cacheScope, row.target), this.cacheEpoch, cacheRows(row), trimRows);
+      }
     }, 300);
   }
   private diagnostic(operation: string, outcome: string, sourceId?: string): void {
@@ -419,50 +459,9 @@ export class MachineSummaryDirectory {
     const watch = this.watches.get(row.target.id); watch?.stop(); this.watches.delete(row.target.id);
     if (watch) clientSources.delete(watch.client);
     revisions.delete(row);
-    void removeDirectoryCache(this.cacheScope,row.target);
-    Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),sessions:[],activeSessions:[],activityComplete:false,workspaces:[],projectPages:undefined,sessionTotal:0,workspaceTotal:0,updatedAt:null,nextCursor:null,version:undefined,sessionEtags:undefined,workspaceEtags:undefined,catalogRevision:undefined,cached:false});
+    void forgetScope(scopeCacheKey(this.cacheScope, row.target));
+    Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),sessions:[],activeSessions:[],activityComplete:false,workspaces:[],projectPages:undefined,sessionTotal:0,workspaceTotal:0,updatedAt:null,nextCursor:null,version:undefined,catalogRevision:undefined,cached:false});
     if (watch) for (const reader of sourceReaders.get(watch.client) ?? []) {try {reader(row);} catch {this.diagnostic("summary.reader","failed");}}
-  }
-  acceptWorkspaceRemoval(target: Target, idsToRemove: readonly string[]): void {
-    const row = this.rows.find(row => sameMachine(row.target,target));
-    if (!row || !this.canPublish(row)) return;
-    const removed = new Set(idsToRemove.filter(id => row.workspaces.some(w => w.id === id)));
-    if (!removed.size) return;
-    row.workspaces = row.workspaces.filter(w => !removed.has(w.id));
-    row.sessions = row.sessions.filter(s => !removed.has(s.workspaceId));
-    row.activeSessions = row.activeSessions?.filter(s => !removed.has(s.workspaceId));
-    row.workspaceEtags = Object.fromEntries(Object.entries(row.workspaceEtags ?? {}).filter(([id]) => !removed.has(id)));
-    const ids = new Set(row.sessions.map(s => s.id));
-    row.sessionEtags = Object.fromEntries(Object.entries(row.sessionEtags ?? {}).filter(([id]) => ids.has(id)));
-    row.projectPages = Object.fromEntries(Object.entries(row.projectPages ?? {}).filter(([id]) => !removed.has(id)));
-    row.pageViews = undefined;
-    row.catalogGeneration = (row.catalogGeneration ?? 0) + 1;
-    row.sessionTotal = row.sessions.length; row.workspaceTotal = row.workspaces.length;
-    revisions.set(row, materializeObjects(row));
-    this.dirtyCache.add(row.target.id); this.emit();
-  }
-  /** Applies an action's own reply until the catalog sync repeats it. */
-  acceptWorkspaces(target: Target, updated: readonly WorkspaceInfo[]): void {
-    const row = this.rows.find(row => sameMachine(row.target,target));
-    if (!row || !this.canPublish(row)) return;
-    const next = new Map(updated.map(w => [w.id, w]));
-    if (!row.workspaces.some(w => next.has(w.id))) return;
-    row.workspaces = row.workspaces.map(w => next.get(w.id) ?? w);
-    revisions.set(row, materializeObjects(row));
-    row.catalogGeneration = (row.catalogGeneration ?? 0) + 1;
-    this.dirtyCache.add(row.target.id); this.emit();
-  }
-  acceptSessionSummary(target: Target, summary: SessionSummary): void {
-    const row = this.rows.find(row => sameMachine(row.target,target));
-    if (!row || !this.canPublish(row)) return;
-    row.sessions = [...new Map([...row.sessions,summary].map(s => [s.id,s])).values()];
-    row.activeSessions = row.activeSessions?.map(s => s.id === summary.id ? summary : s);
-    if (row.sessionEtags) delete row.sessionEtags[summary.id];
-    row.pageViews = undefined;
-    row.catalogGeneration = (row.catalogGeneration ?? 0) + 1;
-    row.sessionTotal = row.sessions.length;
-    revisions.set(row, materializeObjects(row));
-    this.dirtyCache.add(row.target.id); this.emit();
   }
   async workspacePage(target: Target, workspaceId: string, cursor: string | null = null) {
     const page = await this.useSource(target, client => this.currentPage(target,client,workspaceId,cursor,10));
@@ -498,8 +497,6 @@ export class MachineSummaryDirectory {
     return this.connections.use(target, async client => {
       clientSources.set(client, {
         read: () => this.rows.find(row => sameMachine(row.target,target)),
-        removed: ids => this.acceptWorkspaceRemoval(target,ids),
-        session: summary => this.acceptSessionSummary(target,summary),
         history: (id, complete, signal) => this.history(target, client, id, complete, signal),
       });
       target.deviceHandle ??= client.identity?.machineId;

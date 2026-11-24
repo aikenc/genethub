@@ -47,7 +47,7 @@ import {
 import type { AddressScope } from "../location/workbench";
 import type { Client, ConnectionState } from "../protocol/client";
 import { readPages, readSessionPages } from "../protocol/scopes";
-import { acceptSessionSummary, acceptWorkspaceRemoval, observeCatalogSource, readCatalogSource, type MachineSummary } from "../protocol/summary-directory";
+import { observeCatalogSource, readCatalogSource, type MachineSummary } from "../protocol/summary-directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
 import { uploadSessionArtifact } from "../preview/sessionArtifactUpload";
@@ -388,7 +388,7 @@ interface WorkbenchState {
    * from running anything there until `resume`. The mark lives in the project,
    * so every channel that knows it honours it; resuming restarts nothing.
    */
-  terminateWorkspace(workspaceId: string, resume?: boolean): Promise<WorkspaceInfo[]>;
+  terminateWorkspace(workspaceId: string, resume?: boolean): Promise<void>;
   /** Applies one Human-authored AgentSpace change under the displayed CAS revision. */
   configureAgentSpace(
     workspaceId: string,
@@ -956,18 +956,17 @@ return create<WorkbenchState>((set, get) => ({
 
   async terminateWorkspace(workspaceId, resume = false) {
     const client = require_(get().client);
-    const workspaces = await changeWorkspaceLifecycle(client, workspaceId, resume ? "resume" : "terminate");
+    await changeWorkspaceLifecycle(client, workspaceId, resume ? "resume" : "terminate");
     if (get().client !== client) throw new Error("设备已切换");
-    // Merge rather than replace: a concurrent removal's reply may be older.
-    const changed = new Map(workspaces.map(w => [w.id, w]));
-    set((state) => ({ workspaces: state.workspaces.map(w => changed.get(w.id) ?? w) }));
-    return workspaces;
   },
 
   async removeWorkspace(workspaceId) {
     const client = require_(get().client);
     const { workspaces: catalog, sessions: summary } = get();
-    const remaining = await changeWorkspaceLifecycle(client, workspaceId, "remove");
+    await changeWorkspaceLifecycle(client, workspaceId, "remove");
+    const remaining = await client.readObject<WorkspaceInfo[]>("workspace-list").catch(error => {
+      throw new Error("设备已确认项目状态变更，目录读取失败。请刷新项目列表。", { cause: error });
+    });
     if (get().client !== client) throw new Error("设备已切换");
     const before = get();
     const removedIds = new Set(catalog.filter(w => !remaining.some(r => r.id === w.id)).map(w => w.id));
@@ -1005,7 +1004,6 @@ return create<WorkbenchState>((set, get) => ({
         ),
       };
     });
-    acceptWorkspaceRemoval(client, [...removedIds]);
     if (removedWasActive && nextWorkspaceId) {
       get().newSession(nextWorkspaceId, null, { addressScope: "workspace" });
     }
@@ -2163,7 +2161,6 @@ return create<WorkbenchState>((set, get) => ({
     const reply = await asked(set, () => client.call({type: "session.updateMeta", payload: {sessionId, archived}}));
     if (!reply || reply.type !== "session" || reply.data.id !== sessionId || reply.data.archived !== archived) return false;
     set(state => ({sessions: upsertBy(state.sessions,reply.data,s => s.id), sessionObservations: {...state.sessionObservations,[sessionId]:Date.now()}}));
-    acceptSessionSummary(client, reply.data);
     return true;
   },
 
@@ -2475,12 +2472,9 @@ function draftState(state: WorkbenchState, sessionId: string, drafts: SessionDra
 
 export async function changeWorkspaceLifecycle(
   client: Client, workspaceId: string, operation: import("@genehub/proto").WorkspaceLifecycle,
-): Promise<WorkspaceInfo[]> {
+): Promise<void> {
   const reply = await client.call({ type: "workspace.lifecycle", payload: { workspaceId, operation, stop: operation === "remove" } });
   if (reply?.type !== "ack") throw new Error("设备未确认项目状态变更");
-  return client.readObject<WorkspaceInfo[]>("workspace-list").catch(error => {
-    throw new Error("设备已确认项目状态变更，目录读取失败。请刷新项目列表。", { cause: error });
-  });
 }
 
 function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchState, set: Setter): void {

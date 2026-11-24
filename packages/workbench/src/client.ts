@@ -46,6 +46,6 @@ export type { MachineRef, MachineLease, MachineSource, MachineConnectionOptions 
 
 export { readActivitySessions } from "./protocol/scopes";
 
-export { clearDirectoryCaches } from "./protocol/summary-directory-cache";
+export { clearDirectoryCaches } from "./protocol/scope-cache";
 
 export { fileTreeFromSync, gitStatusFromSync } from "./protocol/sync";
