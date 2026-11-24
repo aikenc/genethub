@@ -116,7 +116,7 @@ defineSpecialty({
 defineSpecialty({
   id: "specialty.connectivity.directory-confirmation-before-history",
   title: "A source is confirmed when its catalog snapshot completes, not after every project preview",
-  oracle: "One real daemon with twelve opened projects is forced to resynchronise; when the directory first republishes the source as current, only its first history request has finished. All twelve project previews are repaired in two bounded per-source requests",
+  oracle: "One real daemon with twelve opened projects is forced to resynchronise; when the directory first republishes the source as current its first history is already visible and no separate page request has finished. All twelve project previews are repaired in two bounded per-source requests",
   catches: ["source confirmation waits for sequential history previews", "decoupling confirmation drops project previews"],
   tags: ["sync-kernel-gate", "connectivity", "team-summary"], llm: { default: "none" },
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 1, browser: 0 },
@@ -128,13 +128,13 @@ defineSpecialty({
   const { nodes, extra } = await openNodes(t, 1, "confirm-history-");
   let pool: MachineConnections | undefined, directory: MachineSummaryDirectory | undefined, stop = () => {};
   try {
-    const node = nodes[0]!, projects: string[] = [];
+    const node = nodes[0]!, projects: string[] = [], sessions: string[] = [];
     for (let i = 0; i < 12; i++) {
       const root = join(t.env.root, "projects", `p${i}`); mkdirSync(root, { recursive: true });
       const opened = await act(node.client, "workspace.open", { root });
       if (!opened) throw new Error("workspace.open failed");
       projects.push(opened.id);
-      await t.flows.main.createBuiltinSession(node.client, opened.id);
+      sessions.push(await t.flows.main.createBuiltinSession(node.client, opened.id));
     }
     const targets = targetsOf(nodes);
     let pages = 0;
@@ -145,19 +145,22 @@ defineSpecialty({
     await directory.refresh();
     for (const id of projects) await directory.workspacePage(targets[0]!, id);
     const baseline = pages;
-    let resyncing = false, pagesAtConfirm: number | undefined;
+    let resyncing = false, pagesAtConfirm: number | undefined, historyAtConfirm = false;
     stop = directory.subscribe(value => {
       const row = value.sources[0];
       if (!row) return;
       if (row.cached) resyncing = true;
-      else if (resyncing && pagesAtConfirm === undefined && !row.refreshing && (row.state === "ready" || row.state === "partial")) pagesAtConfirm = pages - baseline;
+      else if (resyncing && pagesAtConfirm === undefined && !row.refreshing && (row.state === "ready" || row.state === "partial")) {
+        pagesAtConfirm = pages - baseline;
+        historyAtConfirm = sessions.every(id => row.sessions.some(session => session.id === id));
+      }
     });
     await directory.refresh(undefined, undefined, undefined, true);
-    await t.tools.waitUntil(() => projects.every(id => directory!.value.sources[0]?.projectPages?.[id] && !directory!.value.sources[0]?.projectPages?.[id]?.error) && pages - baseline >= 3, 20000);
+    await t.tools.waitUntil(() => projects.every(id => directory!.value.sources[0]?.projectPages?.[id] && !directory!.value.sources[0]?.projectPages?.[id]?.error) && pages - baseline >= 2, 20000);
     t.note(JSON.stringify({ projects: projects.length, resyncing, pagesAtConfirm, pagesAfter: pages - baseline }));
     t.assertions.assert(resyncing && pagesAtConfirm !== undefined, "forced resynchronisation was not observable");
-    t.assertions.assert(pagesAtConfirm === 1, "source confirmation waited for project preview transport");
-    t.assertions.assert(pages - baseline === 3, "project preview repair exceeded two bounded batches");
+    t.assertions.assert(historyAtConfirm && pagesAtConfirm === 0, "history was absent from the confirming snapshot or source confirmation waited for a separate request");
+    t.assertions.assert(pages - baseline === 2, "project preview repair exceeded two bounded batches");
   } finally {
     stop(); directory?.close(); pool?.close(); await closeNodes(nodes, extra);
   }
