@@ -32,7 +32,9 @@
       "settings.setAgentPreferences",
       "update.check",
       "update.download",
-      "update.dismiss"
+      "update.dismiss",
+      "process.serviceStop",
+      "process.stop"
     ],
     "receipts": {
       "agentSpace.configure": "actionId",
@@ -50,7 +52,9 @@
       "settings.setAgentPreferences",
       "update.check",
       "update.download",
-      "update.dismiss"
+      "update.dismiss",
+      "process.serviceStop",
+      "process.stop"
     ],
     "subjects": [
       [
@@ -162,5 +166,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 39
+  "webProtocol": 40
 }

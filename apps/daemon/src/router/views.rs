@@ -1,10 +1,10 @@
 use std::path::Path;
 
 use genehub_proto::{
-    AccessReport, AgentSpaceChangePlan, AgentSpacePlanQuery, CallerAuthority, DeviceInventory,
+    AccessReport, AgentSpaceChangePlan, AgentSpacePlanQuery, BackgroundProcess, CallerAuthority, DeviceInventory,
     DirectoryListing, ErrorCode, FileAccessInfo, HubMachine, LogEntry, LogTail, ProtocolError,
     SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery,
-    SpeechContextPack, SupportDiagnostics, WorkspaceInfo,
+    SpeechContextPack, SupportDiagnostics, WorkspaceInfo, WorkspaceQuery,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -111,7 +111,7 @@ macro_rules! action_handlers {
             state: &Shared, caller: &Principal, action: genehub_proto::registry::NativeAction,
         ) -> Result<Vec<u8>, ProtocolError> {
             if !caller.is_full() {
-                return super::rejected(ErrorCode::Forbidden, "this connection does not permit this operation").and_then(reply_body);
+                return super::rejected(ErrorCode::Forbidden, "this connection does not permit this operation");
             }
             let name = action.name();
             let result = match action {
@@ -525,17 +525,11 @@ async fn hub_machines(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WorkspaceQuery {
-    workspace_id: String,
-}
-
 async fn processes(
     state: &Shared,
     caller: &Principal,
     query: Option<WorkspaceQuery>,
-) -> Result<Vec<genehub_proto::BackgroundProcess>, ProtocolError> {
+) -> Result<Vec<BackgroundProcess>, ProtocolError> {
     let workspace = query.as_ref().map(|query| query.workspace_id.as_str());
     let rows = crate::dataplane::service_preview::process_snapshot(state, caller, workspace)
         .await

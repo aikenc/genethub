@@ -1,30 +1,15 @@
-import type { BackgroundProcess } from "@genehub/proto";
-import { useEffect } from "react";
-import { useWorkbench } from "../session/store";
+import { useSyncExternalStore } from "react";
+import { useScope } from "../protocol/scopes";
+import type { Client } from "../protocol/client";
 
-/** Process work is needed only while a panel or the active conversation shows it. */
-export function useProcessObservation(enabled = true): void {
-  const client = useWorkbench(state => state.client);
-  useEffect(() => {
-    if (!enabled || !client) return;
-    let stop: (() => void) | undefined;
-    const visibility = () => {
-      if (document.visibilityState === "hidden") {
-        stop?.();
-        stop = undefined;
-      } else {
-        stop ??= client.observeObject<BackgroundProcess[]>("processes", rows => {
-          if (useWorkbench.getState().client === client) {
-            useWorkbench.setState({ backgroundProcesses: rows });
-          }
-        });
-      }
-    };
-    document.addEventListener("visibilitychange", visibility);
-    visibility();
-    return () => {
-      document.removeEventListener("visibilitychange", visibility);
-      stop?.();
-    };
-  }, [client, enabled]);
+const subscribe = (change: () => void) => {
+  document.addEventListener("visibilitychange", change);
+  return () => document.removeEventListener("visibilitychange", change);
+};
+const visible = () => document.visibilityState !== "hidden";
+
+/** Stop observing processes when a panel or conversation is hidden. */
+export function useProcessObservation(client: Client | null, enabled = true) {
+  const visiblePage = useSyncExternalStore(subscribe, visible, () => false);
+  return useScope(enabled && visiblePage ? client : null, "processes") ?? [];
 }

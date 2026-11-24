@@ -8,7 +8,6 @@ import type {
   AgentUserRequest,
   AgentSelectionPreferences,
   Attachment,
-  BackgroundProcess,
   ForkTarget,
   HubClaim,
   HubStatus,
@@ -343,7 +342,6 @@ interface WorkbenchState {
    * and after anything is ended, because those are the moments a stale answer
    * would be visible as a wrong one.
    */
-  backgroundProcesses: BackgroundProcess[];
   settings: Settings | null;
   /** The log being read, if the log tab has been opened. */
   log: LogTail | null;
@@ -562,9 +560,6 @@ interface WorkbenchState {
   /** A fresh link into this machine's identity, to open on another device. */
   claimLink(): Promise<HubClaim | null>;
   unpair(): Promise<void>;
-  refreshBackgroundProcesses(): Promise<void>;
-  killBackgroundProcess(sessionId: string, pid: number): Promise<void>;
-  killBackgroundProcesses(sessionId: string): Promise<void>;
 }
 
 /**
@@ -715,7 +710,6 @@ return create<WorkbenchState>((set, get) => ({
   hiddenAgentRequests: [],
   agentConfig: null,
   repairingAgentIds: [],
-  backgroundProcesses: [],
   workspaces: [],
   activeWorkspaceId: null,
   sessions: [],
@@ -774,7 +768,7 @@ return create<WorkbenchState>((set, get) => ({
       agents: [], workspaces: [], activeWorkspaceId: null, activeSessionId: null, draft: null,
       tabs: [], activeTabId: null, timeline: emptyTimeline(), sessionTimelines: {},
       rightPanel: null, previewFloat: null, forwardDraft: null,
-      settings: null, hub: null, backgroundProcesses: [],
+      settings: null, hub: null,
       update: null, appUpdate: null, updating: false, appUpdating: false,
       sessionDrafts: [], previewReview: null, completionNotice: null, subscribedSessionIds: [], subscriptionOwner: null,
       sessions: [], sessionsLoaded: false, sessionsError: false,
@@ -2357,23 +2351,6 @@ return create<WorkbenchState>((set, get) => ({
 
   async unpair() {
     await require_(get().client).call({ type: "hub.unpair" });
-  },
-
-  async refreshBackgroundProcesses() {
-    const client = require_(get().client);
-    const previous = get().backgroundProcesses;
-    const rows = await client.readObject<BackgroundProcess[]>("processes");
-    if (get().client === client && get().backgroundProcesses === previous) {
-      set({ backgroundProcesses: rows });
-    }
-  },
-
-  async killBackgroundProcess(sessionId, pid) {
-    await require_(get().client).call({ type: "process.stop", payload: { sessionId, pid } });
-  },
-
-  async killBackgroundProcesses(sessionId) {
-    await require_(get().client).call({ type: "process.stop", payload: { sessionId } });
   },
 
   async answerPermission(outcome) {

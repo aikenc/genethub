@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { cp, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ServicePreviewClient } from "@genehub/workbench/client";
-import { BlockedError, defineSpecialty } from "../../framework/public.ts";
+import { act, BlockedError, defineSpecialty } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.preview.inventory-project-aliases",
@@ -75,7 +75,7 @@ defineSpecialty({
     const alias = aliases.at(-1)!;
     const scoped = await o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: alias.id });
     t.assertions.assert(Array.isArray(scoped) && scoped.some(p => p.service?.runId === runId) && scoped.every(p => p.workspaceId === alias.id), "scoped alias inventory returned other project entries");
-    await o.client.call({ type: "process.serviceStop", payload: { workspaceId: alias.id, entryPath: alias.entryPath, runId } });
+    await act(o.client, "process.serviceStop", { workspaceId: alias.id, entryPath: alias.entryPath, runId });
     await t.tools.waitUntil(() => app.exitCode !== null, 10000);
     const stopped = await list();
     t.assertions.assert(Array.isArray(stopped) && !stopped.some(p => p.service?.runId === runId), "authenticated alias stop left a retained Run");

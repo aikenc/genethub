@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use ts_rs::TS;
 
 use crate::{
@@ -56,16 +56,6 @@ impl Call {
         }
     }
 
-    pub fn encode(request: Request) -> serde_json::Result<Self> {
-        let Value::Object(mut encoded) = serde_json::to_value(request)? else {
-            return Err(invalid("expected a typed operation"));
-        };
-        let Some(Value::String(name)) = encoded.remove("type") else {
-            return Err(invalid("typed operation has no name"));
-        };
-        Self::from_payload(&name, encoded.remove("payload"))
-    }
-
     pub fn from_arguments(name: &str, args: Value) -> serde_json::Result<Self> {
         Self::from_payload(name, Some(args))
     }
@@ -94,21 +84,16 @@ impl Call {
             self.op_id.map(Value::String),
         )?;
         let native = native_action(&self.name).is_some();
-        let body = named_payload(self.name, args);
+        let body = match args {
+            Some(payload) => json!({"type": self.name, "payload": payload}),
+            None => json!({"type": self.name}),
+        };
         if native {
             serde_json::from_value(body).map(CallOperation::Native)
         } else {
             serde_json::from_value(body).map(CallOperation::Legacy)
         }
     }
-}
-
-fn named_payload(name: String, args: Option<Value>) -> Value {
-    let mut request = Map::from_iter([("type".into(), Value::String(name))]);
-    if let Some(args) = args {
-        request.insert("payload".into(), args);
-    }
-    Value::Object(request)
 }
 
 fn subject(args: Option<&Value>) -> String {
@@ -201,8 +186,10 @@ mod tests {
                 r#"["session","s_1"]"#,
             ),
         ] {
+            let name = typed["type"].clone();
+            let payload = typed.get("payload").cloned();
             let request: Request = serde_json::from_value(typed).unwrap();
-            let call = Call::encode(request.clone()).unwrap();
+            let call = Call::from_payload(name.as_str().unwrap(), payload).unwrap();
             assert_eq!(call.key, key);
             let encoded = serde_json::to_vec(&call).unwrap();
             let decoded = serde_json::from_slice::<Call>(&encoded)

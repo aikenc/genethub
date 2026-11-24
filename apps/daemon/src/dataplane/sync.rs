@@ -390,7 +390,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     };
     let source = source.projection();
     let _observation = (view.mode == ViewMode::Processes).then(|| {
-        if source.invalidation.receiver_count() == 0 {
+        if request.known.is_some() || source.invalidation.receiver_count() == 0 {
             source.invalidate();
         }
         state.processes.observation.open(

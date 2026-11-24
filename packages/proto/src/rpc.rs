@@ -396,23 +396,34 @@ pub enum Request {
         #[serde(default)]
         paths: Vec<String>,
     },
+}
 
-    // -- background processes ----------------------------------------------
-    /// Authenticated application shutdown; never signals a caller-supplied PID.
-    #[serde(rename = "process.serviceStop", rename_all = "camelCase")]
-    ProcessServiceStop {
-        workspace_id: String,
-        entry_path: String,
-        run_id: String,
-    },
-    /// Stop one owned process tree, or all background processes of a named session.
-    #[serde(rename = "process.stop", rename_all = "camelCase")]
-    ProcessStop {
-        #[ts(optional)]
-        session_id: Option<String>,
-        #[ts(optional)]
-        pid: Option<u32>,
-    },
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "index.ts")]
+pub struct WorkspaceQuery {
+    pub workspace_id: String,
+}
+
+/// Authenticated application shutdown. Its registered identity selects the run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "index.ts")]
+pub struct ProcessServiceStopArgs {
+    pub workspace_id: String,
+    pub entry_path: String,
+    pub run_id: String,
+}
+
+/// Stop one owned process tree or all background processes of a session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "index.ts")]
+pub struct ProcessStopArgs {
+    #[ts(optional)]
+    pub session_id: Option<String>,
+    #[ts(optional)]
+    pub pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

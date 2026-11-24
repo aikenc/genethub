@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { BackgroundProcess } from "@genehub/proto";
+import { useAction } from "../protocol/scopes";
 import { useWorkbench } from "../session/store";
 import { useProcessObservation } from "./useProcessObservation";
 
@@ -7,10 +8,10 @@ const keyOf = (p: BackgroundProcess) => `${p.workspaceId ?? ""}:${p.sessionId}:$
 
 /** Processes and explicitly registered preview applications share one workspace view. */
 export function ProcessesPanel({ sessionId }: { sessionId?: string }) {
-  const { backgroundProcesses, refreshBackgroundProcesses, killBackgroundProcess,
-    killBackgroundProcesses, sessions, workspaces, activeWorkspaceId, client, connection,
-    openPreviewFloat } = useWorkbench();
-  useProcessObservation();
+  const { sessions, workspaces, activeWorkspaceId, client, connection, openPreviewFloat } = useWorkbench();
+  const backgroundProcesses = useProcessObservation(client);
+  const stop = useAction(client, "process.stop");
+  const stopService = useAction(client, "process.serviceStop");
   const [selected, setSelected] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
@@ -55,7 +56,7 @@ export function ProcessesPanel({ sessionId }: { sessionId?: string }) {
     <div className="flex max-h-64 shrink-0 flex-col border-b border-line md:max-h-none md:w-80 md:border-b-0 md:border-r">
       <div className="flex flex-wrap items-center gap-2 border-b border-line p-2 text-xs">
         <span>{workspaceName} · 后台运行</span>
-        <button type="button" onClick={() => void act(refreshBackgroundProcesses)} disabled={busy || connection !== "ready"}>刷新</button>
+        <button type="button" onClick={() => void act(() => client!.watchScope("processes").refresh())} disabled={busy || connection !== "ready"}>刷新</button>
         <label><input type="checkbox" checked={servicesOnly} onChange={e => setServicesOnly(e.target.checked)} /> 仅服务</label>
       </div>
       {connection !== "ready" ? <p role="status" className="p-2 text-xs">源电脑未连接，运行状态待更新。</p> : null}
@@ -72,11 +73,11 @@ export function ProcessesPanel({ sessionId }: { sessionId?: string }) {
             <button type="button" className="rounded border border-line px-2 py-1" disabled={connection !== "ready"}
               onClick={() => { if (client?.identity) openPreviewFloat({deviceHandle:client.identity.machineId, workspaceHandle:chosen.workspaceId!, path:chosen.service!.entryPath, ...(chosen.sessionId ? {sessionId:chosen.sessionId}: {})}); }}>打开预览</button>
             <button type="button" className="rounded border border-line px-2 py-1" disabled={busy || connection !== "ready" || !chosen.service.canStop}
-              onClick={() => void act(async () => { await client!.call({type:"process.serviceStop",payload:{workspaceId:chosen.workspaceId!,entryPath:chosen.service!.entryPath,runId:chosen.service!.runId}}); })}>停止应用</button>
+              onClick={() => void act(() => stopService({ workspaceId: chosen.workspaceId!, entryPath: chosen.service!.entryPath, runId: chosen.service!.runId }))}>停止应用</button>
             <p className="w-full text-muted">关闭预览只断开访问；停止应用会请求该次运行清理它管理的进程。</p>
           </> : chosen.sessionId ? <>
-            <button type="button" disabled={busy || connection !== "ready"} onClick={() => void act(() => killBackgroundProcess(chosen.sessionId, chosen.pid))}>结束进程树</button>
-            <button type="button" disabled={busy || connection !== "ready"} onClick={() => void act(() => killBackgroundProcesses(chosen.sessionId))}>结束该会话的全部</button>
+            <button type="button" disabled={busy || connection !== "ready"} onClick={() => void act(() => stop({ sessionId: chosen.sessionId, pid: chosen.pid }))}>结束进程树</button>
+            <button type="button" disabled={busy || connection !== "ready"} onClick={() => void act(() => stop({ sessionId: chosen.sessionId }))}>结束该会话的全部</button>
           </> : null}
         </div>
       </> : <p className="text-muted">选择一个运行查看详情或打开预览。</p>}

@@ -1,4 +1,4 @@
-import { defineJourney } from "../../framework/public.ts";
+import { act, defineJourney } from "../../framework/public.ts";
 
 defineJourney(
   {
@@ -19,7 +19,7 @@ defineJourney(
       const listed = await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes");
       t.assertions.assert(Array.isArray(listed) && listed.length === 0, "the process inventory was not empty");
       await t.assertions.expectProtocolCode(
-        () => opened.client.call({ type: "process.stop", payload: { sessionId, pid: 1 } }),
+        () => act(opened.client, "process.stop", { sessionId, pid: 1 }),
         "notFound",
       );
     } finally {

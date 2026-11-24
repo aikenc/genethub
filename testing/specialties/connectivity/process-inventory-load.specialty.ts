@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BackgroundProcess } from "@genehub/proto";
-import { readAllSessions, defineSpecialty } from "../../framework/public.ts";
+import { act, readAllSessions, defineSpecialty } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.process-inventory.concurrent-live-descendants",
@@ -68,7 +68,7 @@ defineSpecialty({
     process.kill(independent.pid, "SIGTERM");
     await t.tools.waitUntil(() => !watched!.some(row => isOwner(row, independent)), 4000);
     t.note(JSON.stringify({ nativeExitMs: Math.round(performance.now() - exitAt) }));
-    for (const owner of owners) await o.client.call({ type: "process.stop", payload: { sessionId: owner.id } });
+    for (const owner of owners) await act(o.client, "process.stop", { sessionId: owner.id });
     await t.tools.waitUntil(() => !watched!.some(row => owners.some(owner => isOwner(row, owner))), 15000);
     const after = await o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes");
     t.assertions.assert(Array.isArray(after) && !after.some(p => owners.some(owner => owner.pid === p.pid)), "completed cleanup reused an old in-flight inventory");

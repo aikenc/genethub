@@ -1074,7 +1074,7 @@ inputModalities?: Array<string>,
  */
 supportsFast: boolean, };
 
-export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null };
+export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs };
 
 /**
  * How a peer proves possession of an end-to-end secret during carrier setup.
@@ -1196,6 +1196,16 @@ export type PreviewShareLink = { shareId: string, token: string, redeemUrl: stri
 export type PreviewSourceInfo = { machineName: string, projectName: string, rootName: string, rootHandle: string, path: string, relativePath: string, displayPath: string, absolutePath: string, version: string, feedbackWritable?: boolean, };
 
 export type ProbeState = { "state": "ready" } | { "state": "notInstalled" } | { "state": "unavailable", reason: string, };
+
+/**
+ * Authenticated application shutdown. Its registered identity selects the run.
+ */
+export type ProcessServiceStopArgs = { workspaceId: string, entryPath: string, runId: string, };
+
+/**
+ * Stop one owned process tree or all background processes of a session.
+ */
+export type ProcessStopArgs = { sessionId?: string, pid?: number, };
 
 export type ProtocolError = { code: ErrorCode, message: string, };
 
@@ -1386,7 +1396,7 @@ workspaceId?: string, } } | { "type": "speech.runtime.configure", "payload": { c
 /**
  * Empty means "everything currently changed".
  */
-paths: Array<string>, } } | { "type": "process.serviceStop", "payload": { workspaceId: string, entryPath: string, runId: string, } } | { "type": "process.stop", "payload": { sessionId?: string, pid?: number, } };
+paths: Array<string>, } };
 
 /**
  * Whether text outside the retained GeneHub window can be read again.
@@ -2390,3 +2400,5 @@ agentSpace?: AgentSpaceInfo,
 terminatedAtMs?: number, };
 
 export type WorkspaceLifecycle = "remove" | "terminate" | "resume";
+
+export type WorkspaceQuery = { workspaceId: string, };

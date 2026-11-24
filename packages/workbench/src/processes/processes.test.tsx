@@ -1,4 +1,4 @@
-import type { BackgroundProcess, Reply, Request } from "@genehub/proto";
+import type { BackgroundProcess } from "@genehub/proto";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -8,27 +8,29 @@ import { useWorkbench } from "../session/store";
 import { BackgroundBadge } from "./BackgroundBadge";
 import { ProcessesPanel } from "./ProcessesPanel";
 
-function stubDaemon(inventory: () => BackgroundProcess[], answers: Partial<Record<Request["type"], (payload: never) => Reply>> = {}) {
-  const calls: Array<Request | { type: "processes" }> = [];
+function stubDaemon(inventory: () => BackgroundProcess[]) {
+  const calls: Array<{ type: string; payload?: unknown }> = [];
+  const listeners = new Set<() => void>();
+  let objects = new Map([["processes", inventory()]]);
   const client = {
-    call: async (request: Request) => {
-      calls.push(request);
-      const answer = answers[request.type];
-      return answer?.((request as { payload?: never }).payload as never);
+    async act(type: string, payload: unknown) {
+      calls.push({ type, payload });
     },
-    onPty: () => () => {},
-    onNotice: () => () => {},
-    readObject: async (scope: string) => {
+    watchScope(scope: string) {
       if (scope !== "processes") throw new Error(`unexpected scope ${scope}`);
-      calls.push({ type: "processes" });
-      return inventory();
+      return {
+        snapshot: () => objects,
+        subscribe: (listener: () => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        refresh: async () => {
+          calls.push({ type: "processes" });
+          objects = new Map([["processes", inventory()]]);
+          for (const listener of listeners) listener();
+        },
+      };
     },
-    observeObject: (scope: string, listen: (rows: BackgroundProcess[]) => void) => {
-      if (scope !== "processes") return () => {};
-      listen(inventory());
-      return () => {};
-    },
-    onStateChange: () => () => {},
   } as unknown as Client;
   return { client, calls };
 }
@@ -46,7 +48,6 @@ beforeEach(() => {
     client: null,
     connection: "ready",
     activeWorkspaceId: null,
-    backgroundProcesses: [],
     sessions: [],
     activeSessionId: null,
     tabs: [],
@@ -80,9 +81,7 @@ describe("the background process panel", () => {
   });
 
   it("shows the whole of what is known once a process is picked, and ends that one", async () => {
-    const { client, calls } = stubDaemon(() => [server], {
-      "process.stop": () => ({ type: "ack" }),
-    });
+    const { client, calls } = stubDaemon(() => [server]);
     useWorkbench.setState({ client });
 
     render(<ProcessesPanel />);
@@ -95,15 +94,13 @@ describe("the background process panel", () => {
       expect(kill).toBeDefined();
       // The session travels with the pid: the daemon refuses a pid that is not
       // that session's, and it can only check that if it is told both.
-      expect((kill as { payload: unknown }).payload).toEqual({ sessionId: "s_one", pid: 4242 });
+      expect(kill?.payload).toEqual({ sessionId: "s_one", pid: 4242 });
       expect(calls.map(call => call.type)).toEqual(["process.stop"]);
     });
   });
 
   it("offers to end everything one conversation left, which is the usual wish", async () => {
-    const { client, calls } = stubDaemon(() => [server], {
-      "process.stop": () => ({ type: "ack" }),
-    });
+    const { client, calls } = stubDaemon(() => [server]);
     useWorkbench.setState({ client });
 
     render(<ProcessesPanel />);
@@ -114,7 +111,7 @@ describe("the background process panel", () => {
     });
   });
 
-  it("does one fresh inventory read when the user clicks refresh", async () => {
+  it("refreshes the shared inventory when the user clicks refresh", async () => {
     let rows: BackgroundProcess[] = [];
     const { client, calls } = stubDaemon(() => rows);
     useWorkbench.setState({ client });
@@ -139,7 +136,7 @@ describe("the badge on the chat panel", () => {
     useWorkbench.setState({
       activeSessionId: "s_one",
       sessions: [{ id: "s_one", title: "把首页跑起来" }] as never,
-      backgroundProcesses: [server, { ...server, sessionId: "s_other", pid: 4243 }],
+      client: stubDaemon(() => [server, { ...server, sessionId: "s_other", pid: 4243 }]).client,
     });
 
     render(<BackgroundBadge />);

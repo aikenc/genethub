@@ -4,7 +4,7 @@ import { createServer } from "node:net";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ServicePreviewClient } from "@genehub/workbench/client";
-import { BlockedError, defineSpecialty, openWorkspacePeer } from "../../framework/public.ts";
+import { act, BlockedError, defineSpecialty, openWorkspacePeer } from "../../framework/public.ts";
 
 defineSpecialty(
   {
@@ -217,7 +217,7 @@ defineSpecialty(
       }
       t.assertions.assert(denied, "undeclared route accepted");
       phase = "stop";
-      await opened.client.call({type:"process.serviceStop",payload:{workspaceId:opened.workspaceId,entryPath:`${opened.rootHandle}/index.html`,runId:active.descriptor.runId}});
+      await act(opened.client, "process.serviceStop", {workspaceId:opened.workspaceId,entryPath:`${opened.rootHandle}/index.html`,runId:active.descriptor.runId});
       await t.tools.waitUntil(() => runner.exitCode !== null,10000);
       await t.tools.waitUntil(async () => {
         try {

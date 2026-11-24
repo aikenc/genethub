@@ -44,7 +44,7 @@ requiredArtifacts:["genehub-host-local","genehub_guest.wasm"],
     return found as unknown as ServicePreviewClient;
   };
   const list=()=>opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:opened.workspaceId});
-  const stop=(runId:string)=>opened.client.call({type:"process.serviceStop",payload:{workspaceId:opened.workspaceId,entryPath,runId}});
+  const stop=(runId:string)=>act(opened.client, "process.serviceStop", {workspaceId:opened.workspaceId,entryPath,runId});
   try {
     active=await discover();
     const firstRun=active.descriptor.runId;

@@ -18,7 +18,7 @@ use crate::{files, git};
 
 type ReplyResult = Result<Reply, ProtocolError>;
 
-fn rejected(code: ErrorCode, message: impl Into<String>) -> ReplyResult {
+fn rejected<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, ProtocolError> {
     Err(ProtocolError {
         code,
         message: message.into(),
@@ -1401,39 +1401,41 @@ async fn dispatch(
             state.workspace_views.changed(&workspace_id);
             Ok(Reply::GitCommit { commit })
         }).await,
+    }
+}
 
-        Request::ProcessServiceStop { workspace_id, entry_path, run_id } => Box::pin(async move {
-            crate::dataplane::service_preview::stop_registered(state, &workspace_id, &entry_path, &run_id)
-                .await.map(|()| Reply::Ack).map_err(protocol_failure)
-        }).await,
-        Request::ProcessStop { session_id, pid } => Box::pin(async move {
-            let session_id = match (session_id, pid) {
-                (Some(session_id), _) => session_id,
-                (None, Some(pid)) => crate::dataplane::service_preview::process_snapshot(state, caller, None)
-                    .await.map_err(protocol_failure)?.into_iter().find(|row| row.pid == pid)
-                    .map(|row| row.session_id).ok_or_else(|| ProtocolError {
-                        code: ErrorCode::NotFound,
-                        message: format!("no process {pid} is running for any session on this machine"),
-                    })?,
-                (None, None) => return rejected(ErrorCode::BadRequest, "provide a process id or an exact session id"),
-            };
-            let Some(pid) = pid else {
-                state.processes.stop_all(&session_id).await;
-                return Ok(Reply::Ack);
-            };
-            match state.processes.stop(&session_id, pid).await {
-                crate::processes::Stopped::Yes => Ok(Reply::Ack),
-                crate::processes::Stopped::NotThisSession => rejected(
-                    ErrorCode::NotFound,
-                    format!("no process {pid} belongs to {session_id}"),
-                ),
-                crate::processes::Stopped::Unknown => rejected(
-                    ErrorCode::Internal,
-                    "this machine could not be asked what is running",
-                ),
-            }
-        }).await,
+async fn stop_service(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    genehub_proto::ProcessServiceStopArgs { workspace_id, entry_path, run_id }: genehub_proto::ProcessServiceStopArgs,
+) -> Result<(), ProtocolError> {
+    crate::dataplane::service_preview::stop_registered(state, &workspace_id, &entry_path, &run_id)
+        .await.map_err(protocol_failure)
+}
 
+async fn stop_process(
+    state: &Shared,
+    caller: &crate::authz::Principal,
+    genehub_proto::ProcessStopArgs { session_id, pid }: genehub_proto::ProcessStopArgs,
+) -> Result<(), ProtocolError> {
+    let session_id = match (session_id, pid) {
+        (Some(session_id), _) => session_id,
+        (None, Some(pid)) => crate::dataplane::service_preview::process_snapshot(state, caller, None)
+            .await.map_err(protocol_failure)?.into_iter().find(|row| row.pid == pid)
+            .map(|row| row.session_id).ok_or_else(|| ProtocolError {
+                code: ErrorCode::NotFound,
+                message: format!("no process {pid} is running for any session on this machine"),
+            })?,
+        (None, None) => return rejected(ErrorCode::BadRequest, "provide a process id or an exact session id"),
+    };
+    let Some(pid) = pid else {
+        state.processes.stop_all(&session_id).await;
+        return Ok(());
+    };
+    match state.processes.stop(&session_id, pid).await {
+        crate::processes::Stopped::Yes => Ok(()),
+        crate::processes::Stopped::NotThisSession => rejected(ErrorCode::NotFound, format!("no process {pid} belongs to {session_id}")),
+        crate::processes::Stopped::Unknown => rejected(ErrorCode::Internal, "this machine could not be asked what is running"),
     }
 }
 

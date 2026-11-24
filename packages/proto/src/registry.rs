@@ -51,7 +51,7 @@ macro_rules! native_sync_views {
             "agents" => ((), agents, "agents", false, NativeWatch: agent_sync; &[("", &["/id"])]);
             "agent-requests" => ((), (registry.requests), "requests", false, NativeWatch: registry.request_sync.view @ true; &[("", &["/agentId", "/id"])]);
             "devices" => ((), devices => DeviceInventory, "inventory", false, NativeWatch: devices.projection; &[("devices", &["/id"])]);
-            "processes" => (Option<WorkspaceQuery>, processes, "processes", false, Processes: processes.projection; PROCESS_ROWS);
+            "processes" => (Option<WorkspaceQuery>, processes => Vec<BackgroundProcess>, "processes", false, Processes: processes.projection; PROCESS_ROWS);
             "access" => ((), access, "access", false);
             "file-access" => ((), file_access, "fileAccess", false);
             "hub-status" => ((), hub_status_view, "status", false, NativeWatch: hub_sync);
@@ -143,6 +143,8 @@ macro_rules! native_sync_actions {
             "update.check" => (UpdateCheck, UpdateComponent, check_update, "", false => UpdateStatus);
             "update.download" => (UpdateDownload, (), apply_update, "", false => ());
             "update.dismiss" => (UpdateDismiss, (), dismiss_update, "", false => ());
+            "process.serviceStop" => (ProcessServiceStop, ProcessServiceStopArgs, stop_service, "", false => ());
+            "process.stop" => (ProcessStop, ProcessStopArgs, stop_process, "", false => ());
         }
     };
 }
@@ -177,7 +179,8 @@ macro_rules! register_actions {
 }
 use crate::{
     AgentSelectionPreferences, AgentSpaceConfigureArgs, DeviceClaimArgs, DeviceRemoteChange,
-    DeviceRevokeArgs, ProviderOperationArgs, ProviderSettingsChange, SessionCreateArgs, UpdateComponent,
+    DeviceRevokeArgs, ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs,
+    ProviderSettingsChange, SessionCreateArgs, UpdateComponent,
 };
 native_sync_actions!(register_actions);
 
@@ -222,6 +225,8 @@ mod tests {
             fn visit<T: TS + 'static + ?Sized>(&mut self) {
                 if T::output_path().is_some() {
                     self.0.insert(T::name());
+                } else {
+                    T::visit_generics(self);
                 }
             }
         }

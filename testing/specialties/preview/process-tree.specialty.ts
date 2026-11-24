@@ -1,4 +1,4 @@
-import { defineSpecialty, parseJson, runGenetAsync } from "../../framework/public.ts";
+import { act, defineSpecialty, parseJson, runGenetAsync } from "../../framework/public.ts";
 
 defineSpecialty({
   id:"specialty.processes.stop-subtree-keeps-agent",
@@ -29,7 +29,7 @@ defineSpecialty({
     const before=opened.events.filter(e=>e.type==='turnCompleted').length;
     await t.flows.main.sendPrompt(opened.client,opened.sessionId,'Continue after ending the child.');
     await t.tools.waitUntil(()=>opened.events.filter(e=>e.type==='turnCompleted').length>before,15000);
-    await opened.client.call({type:'process.stop',payload:{sessionId:opened.sessionId}});
+    await act(opened.client, "process.stop", {sessionId:opened.sessionId});
     await t.tools.waitUntil(()=>!t.flows.branches.processAlive(sibling),10000);
   }finally{await opened.dispose()}
 });
