@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { defineSpecialty } from "../../framework/public.ts";
+import { readAllSessions, defineSpecialty } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.session-catalog.live-pumps-and-fifty-readers",
@@ -50,18 +50,14 @@ defineSpecialty({
         await t.flows.main.sendPrompt(o.client, residents[0]!, "Record one further observation and finish.");
       }
       const at = performance.now();
-      const bulk = Array.from({ length: 50 }, (_, i) => o.client.call({
-        type: "session.list", payload: { workspaceId: null, includeArchived: true, lean: i % 2 === 0 },
-      }));
-      const scoped = workspaces.slice(0, 10).map(workspaceId => o.client.call({
-        type: "session.list", payload: { workspaceId, includeArchived: true, lean: true },
-      }));
+      const bulk = Array.from({ length: 50 }, () => readAllSessions(o.client, null, true));
+      const scoped = workspaces.slice(0, 10).map(workspaceId => readAllSessions(o.client, workspaceId, true));
       const [all, subsets, processes] = await Promise.all([
         Promise.all(bulk), Promise.all(scoped),
         o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: o.workspaceId }),
       ]);
-      t.assertions.assert(all.every(reply => reply?.type === "sessions" && reply.data.length === 400 && reply.data.every(s => expected.has(s.id)) && new Set(reply.data.map(s => s.id)).size === 400), "a complete catalog lost rows under resident Agent load");
-      t.assertions.assert(subsets.every((reply, i) => reply?.type === "sessions" && reply.data.length === 4 && reply.data.every(s => s.workspaceId === workspaces[i])), "scoped readers received another project snapshot");
+      t.assertions.assert(all.every(reply => Array.isArray(reply) && reply.length === 400 && reply.every(s => expected.has(s.id)) && new Set(reply.map(s => s.id)).size === 400), "a complete catalog lost rows under resident Agent load");
+      t.assertions.assert(subsets.every((reply, i) => Array.isArray(reply) && reply.length === 4 && reply.every(s => s.workspaceId === workspaces[i])), "scoped readers received another project snapshot");
       t.assertions.assert(Array.isArray(processes), "process query failed during catalog load");
       samples.push(Math.round(performance.now() - at));
       t.assertions.assert(samples.at(-1)! < 10000, `61-way read batch exceeded 10s: ${samples.at(-1)}ms`);
@@ -72,12 +68,12 @@ defineSpecialty({
     const fresh = await t.flows.main.createBuiltinSession(o.client, o.workspaceId);
     await o.client.call({ type: "session.updateMeta", payload: { sessionId: fresh, title: "New after shared reads" } });
     await o.client.call({ type: "session.updateMeta", payload: { sessionId: fresh, archived: true } });
-    const visible = await o.client.call({ type: "session.list", payload: { workspaceId: o.workspaceId, includeArchived: false, lean: true } });
-    const archived = await o.client.call({ type: "session.list", payload: { workspaceId: o.workspaceId, includeArchived: true, lean: false } });
-    t.assertions.assert(visible?.type === "sessions" && !visible.data.some(s => s.id === fresh) && archived?.type === "sessions" && archived.data.some(s => s.id === fresh && s.title === "New after shared reads" && s.archived), "post-batch creation/rename/archive was hidden by a retained snapshot");
+    const visible = await readAllSessions(o.client, o.workspaceId, false);
+    const archived = await readAllSessions(o.client, o.workspaceId, true);
+    t.assertions.assert(Array.isArray(visible) && !visible.some(s => s.id === fresh) && Array.isArray(archived) && archived.some(s => s.id === fresh && s.title === "New after shared reads" && s.archived), "post-batch creation/rename/archive was hidden by a retained snapshot");
     await o.client.call({ type: "session.delete", payload: { sessionId: fresh } });
-    const deleted = await o.client.call({ type: "session.list", payload: { workspaceId: null, includeArchived: true, lean: true } });
-    t.assertions.assert(deleted?.type === "sessions" && deleted.data.length === 400 && !deleted.data.some(s => s.id === fresh), "post-batch deletion reused a stale catalog");
+    const deleted = await readAllSessions(o.client, null, true);
+    t.assertions.assert(Array.isArray(deleted) && deleted.length === 400 && !deleted.some(s => s.id === fresh), "post-batch deletion reused a stale catalog");
     t.note(JSON.stringify({ sessions: 400, projects: 100, realResidentAgents: residents.length, globalReaders: 50, rounds: samples.length, batchMs: samples, quietMetadataRewrites: 0, laterTurnCompleted: true }));
   } finally { o.client.close(); o.daemon.stop(); await o.mock.stop(); }
 });
@@ -105,29 +101,28 @@ defineSpecialty({
       const file = join(t.env.workspace, ".genethub", "sessions", id, "meta.json");
       writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), futureExtension: extension }));
     }
-    const request = { type: "session.list" as const, payload: { workspaceId: null, includeArchived: true, lean: true } };
     const first = await t.flows.main.openSecondClient(o, "catalog-initializer"); clients.push(first);
     // A new registered home requires a genuinely cold read set. A warm cached
     // read is now correctly fast, so expiry alone cannot prove cancellation.
     const coldRoot = join(t.env.root, "cold-registry"); mkdirSync(coldRoot);
     await o.client.call({type:"workspace.open",payload:{root:coldRoot}});
     let settled = false;
-    const abandoned = first.call(request).then(() => { settled = true; }, () => { settled = true; });
+    const abandoned = readAllSessions(first, null, true).then(() => { settled = true; }, () => { settled = true; });
     await new Promise(resolve => setTimeout(resolve, 20));
     t.assertions.assert(!settled, "fixture read finished before carrier cancellation");
-    const surviving = o.client.call(request);
+    const surviving = readAllSessions(o.client, null, true);
     first.close(); await abandoned;
     const result = await surviving;
-    t.assertions.assert(result?.type === "sessions" && result.data.length === 64 && result.data.every(s => ids.includes(s.id)), "surviving consumer lost the catalog after initializer disconnect");
+    t.assertions.assert(Array.isArray(result) && result.length === 64 && result.every(s => ids.includes(s.id)), "surviving consumer lost the catalog after initializer disconnect");
     const abandonedClients = await Promise.all(Array.from({ length: 4 }, (_, i) => t.flows.main.openSecondClient(o, `catalog-abandon-${i}`)));
     clients.push(...abandonedClients);
     const nextRoot = join(t.env.root, "cold-registry-again"); mkdirSync(nextRoot);
     await o.client.call({type:"workspace.open",payload:{root:nextRoot}});
-    const pending = abandonedClients.map(client => client.call(request).catch(() => undefined));
+    const pending = abandonedClients.map(client => readAllSessions(client, null, true).catch(() => undefined));
     await new Promise(resolve => setTimeout(resolve, 20));
     abandonedClients.forEach(client => client.close()); await Promise.all(pending);
-    const next = await o.client.call(request);
-    t.assertions.assert(next?.type === "sessions" && next.data.length === 64, "all-consumer cancellation stranded later reads");
+    const next = await readAllSessions(o.client, null, true);
+    t.assertions.assert(Array.isArray(next) && next.length === 64, "all-consumer cancellation stranded later reads");
     t.note("Real carrier cancellation preserved the surviving consumer and the later fresh read; no RPC error was injected.");
   } finally { clients.forEach(client => client.close()); o.client.close(); o.daemon.stop(); await o.mock.stop(); }
 });

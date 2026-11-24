@@ -1,4 +1,4 @@
-import { defineJourney } from "../../framework/public.ts";
+import { readAllSessions, defineJourney } from "../../framework/public.ts";
 
 defineJourney(
   {
@@ -24,12 +24,9 @@ defineJourney(
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnCompleted"), 45_000);
       await opened.client.unsubscribe(sessionId);
       await opened.client.call({ type: "session.close", payload: { sessionId } });
-      const listed = await opened.client.call({
-        type: "session.list",
-        payload: { workspaceId: opened.workspaceId, includeArchived: false, lean: true },
-      });
-      t.assertions.assert(listed?.type === "sessions", "session.list failed");
-      const found = listed?.type === "sessions" ? listed.data.find((item) => item.id === sessionId) : undefined;
+      const listed = await readAllSessions(opened.client, opened.workspaceId, false);
+      t.assertions.assert(Array.isArray(listed), "session.list failed");
+      const found = Array.isArray(listed) ? listed.find((item) => item.id === sessionId) : undefined;
       t.assertions.assert(Boolean(found), "closed session vanished from the list");
       t.assertions.assert(Boolean(found?.title), "a session with no title is unfindable");
       const { snapshot } = await opened.client.subscribe(found!.id, {

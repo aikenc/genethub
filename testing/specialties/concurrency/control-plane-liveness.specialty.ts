@@ -6,7 +6,7 @@
 // These cases hold the escape hatches to a wall clock. "Eventually" is not a
 // property a person waiting on a frozen chat can observe.
 
-import { defineSpecialty, type CaseContext } from "../../framework/public.ts";
+import { readAllSessions, defineSpecialty, type CaseContext } from "../../framework/public.ts";
 
 type ControlledAgent = Awaited<
   ReturnType<CaseContext["flows"]["branches"]["openControlledAgentSession"]>
@@ -145,10 +145,7 @@ livenessCase(
   async (t, session) => {
     const wedge = await wedgeControlPlane(t, session);
     const listed = await t.flows.branches.timeControlCall(() =>
-      session.client.call({
-        type: "session.list",
-        payload: { workspaceId: session.workspaceId, includeArchived: false, lean: true },
-      }),
+      readAllSessions(session.client, session.workspaceId, false),
     );
     const created = await t.flows.branches.timeControlCall(() =>
       t.flows.main.createBuiltinSession(session.client, session.workspaceId),

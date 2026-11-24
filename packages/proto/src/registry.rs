@@ -31,7 +31,6 @@ const VIEWS: &[ViewRegistration] = &[
     view!("workspace-list", Read, "workspace.list"),
     view!("file-tree", FileTree),
     view!("git-status", Git),
-    view!("session-list", Read, "session.list"),
     view!("session.get", History),
     view!("session.drafts", History),
     view!("session.previewAnnotations.get", History),
@@ -63,6 +62,7 @@ macro_rules! native_sync_views {
             "session.context" => (HistoryQuery, history_context, "context", true);
             "round.trunk.read" => (TrunksQuery, round_trunks, "trunks", true; &[("", &["/summary/index"])]);
             "session.importList" => (ImportQuery, session_import_candidates, "listing", true; &[("sources", &["/agentId"])]);
+            "workspace.sessionCounts" => (WorkspaceQuery, session_counts, "counts", false);
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);

@@ -1,3 +1,4 @@
+import { readAllSessions } from "../../framework/public.ts";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -129,13 +130,10 @@ persistenceCase(
     }
     const workspaceId = opened.workspaceId;
     opened = await harness.restart(opened);
-    const listed = await opened.client.call({
-      type: "session.list",
-      payload: { workspaceId, includeArchived: true, lean: true },
-    });
-    t.assertions.assert(listed?.type === "sessions", `session.list returned ${listed?.type}`);
+    const listed = await readAllSessions(opened.client, workspaceId, true);
+    t.assertions.assert(Array.isArray(listed), `session.list returned ${typeof listed}`);
     for (const expected of sessions) {
-      const found = listed?.type === "sessions" ? listed.data.find((entry) => entry.id === expected.id) : undefined;
+      const found = Array.isArray(listed) ? listed.find((entry) => entry.id === expected.id) : undefined;
       t.assertions.assert(found?.title === expected.title, `lost session metadata: ${JSON.stringify({ expected, found })}`);
       t.assertions.assert(itemCount(await snapshot(opened, expected.id)) > 0, `session ${expected.id} lost history`);
     }
@@ -206,16 +204,10 @@ persistenceCase(
     await opened.client.call({ type: "session.updateMeta", payload: { sessionId, title } });
     await opened.client.call({ type: "session.updateMeta", payload: { sessionId, archived: true } });
     opened = await harness.restart(opened);
-    const live = await opened.client.call({
-      type: "session.list",
-      payload: { workspaceId: opened.workspaceId, includeArchived: false, lean: true },
-    });
-    const all = await opened.client.call({
-      type: "session.list",
-      payload: { workspaceId: opened.workspaceId, includeArchived: true, lean: true },
-    });
-    t.assertions.assert(live?.type === "sessions" && !live.data.some((entry) => entry.id === sessionId), "archive state was lost");
-    const archived = all?.type === "sessions" ? all.data.find((entry) => entry.id === sessionId) : undefined;
+    const live = await readAllSessions(opened.client, opened.workspaceId, false);
+    const all = await readAllSessions(opened.client, opened.workspaceId, true);
+    t.assertions.assert(Array.isArray(live) && !live.some((entry) => entry.id === sessionId), "archive state was lost");
+    const archived = Array.isArray(all) ? all.find((entry) => entry.id === sessionId) : undefined;
     t.assertions.assert(archived?.title === title, `archived title changed: ${JSON.stringify(archived)}`);
     await opened.client.call({ type: "session.updateMeta", payload: { sessionId, archived: false } });
     await completeTurn(t, opened, sessionId, "Continue after restore.", "continued after restore");

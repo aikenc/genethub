@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { defineSpecialty, openTeam, openWorkbenchPage, daemonEndpoint, runGenetAsync, parseJson, openBrowser, openPreviewBrowser } from "../../framework/public.ts";
+import { readAllSessions, defineSpecialty, openTeam, openWorkbenchPage, daemonEndpoint, runGenetAsync, parseJson, openBrowser, openPreviewBrowser } from "../../framework/public.ts";
 
 const common = {
   tags: ["core", "task-owner"], llm: { default: "none" as const },
@@ -36,8 +36,8 @@ defineSpecialty({
     const ids = replies.map(r => r?.type === "session" ? r.data.id : "missing");
     const id = ids[0]!;
     t.assertions.assert(id !== "missing" && new Set(ids).size === 1, "one creation operation produced multiple or missing native sessions");
-    const catalog = await o.client.call({ type: "session.list", payload: { workspaceId: o.workspaceId, includeArchived: true, lean: true } });
-    t.assertions.assert(catalog?.type === "sessions" && catalog.data.filter(s => s.id === id).length === 1, "native catalog did not retain one creation");
+    const catalog = await readAllSessions(o.client, o.workspaceId, true);
+    t.assertions.assert(Array.isArray(catalog) && catalog.filter(s => s.id === id).length === 1, "native catalog did not retain one creation");
     let conflict = false;
     try { await o.client.call({ type: "session.create", payload: { ...payload, title: "different goal" } }); } catch { conflict = true; }
     t.assertions.assert(conflict, "same creation operation accepted conflicting parameters");

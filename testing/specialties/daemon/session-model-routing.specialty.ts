@@ -1,3 +1,4 @@
+import { readAllSessions } from "../../framework/public.ts";
 // Which Agent and model a Session runs on has to be something a script can read, choose and change with
 // the shipped `genet`, not something only the workbench can see. These cases drive the real CLI against a
 // real daemon with the built-in Agent on a mock provider whose two models carry machine-global tiers and
@@ -76,12 +77,9 @@ function modelCase(
           return reply.data;
         };
         const sessionIds = async (): Promise<string[]> => {
-          const reply = await opened.client.call({
-            type: "session.list",
-            payload: { workspaceId: opened.workspaceId, includeArchived: false, lean: true },
-          });
-          if (reply?.type !== "sessions") throw new Error(`session.list returned ${reply?.type}`);
-          return reply.data.map((entry) => entry.id);
+          const reply = await readAllSessions(opened.client, opened.workspaceId, false);
+          if (!Array.isArray(reply)) throw new Error(`session.list returned ${typeof reply}`);
+          return reply.map((entry) => entry.id);
         };
         await run(t, {
           cli: localGenetCli(t.openRoot, t.env),

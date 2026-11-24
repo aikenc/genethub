@@ -24,7 +24,7 @@ defineSpecialty({
     let targets: Target[] = [a, b].map((node, i) => ({ id: `route-${i}`, deviceHandle: node.client.identity!.machineId,
       fingerprint: node.client.identity!.fingerprint, label: `Machine ${i}`, kind: "remote", online: true }));
     const original = targets.slice();
-    let sockets = 0, live = 0, peak = 0, fullLists = 0;
+    let sockets = 0, live = 0, peak = 0, pageReads = 0;
     pool = new MachineConnections({ targets: async () => targets, openTarget: async id => ({ ...daemonEndpoint(id === "route-0" || id === "alias-0" ? a.daemon : b!.daemon), via: "loopback", label: id }) }, {
       limit: 2, idleMs: 250,
       socketFactory: url => {
@@ -32,7 +32,7 @@ defineSpecialty({
         const socket = new WebSocket(url); socket.once("close", () => { live--; });
         return socket as unknown as WebSocketLike;
       },
-      onDiagnostic: event => { if (event.kind === "operation" && event.detail.operation === "session.list") fullLists++; },
+      onDiagnostic: event => { if (event.kind === "operation" && event.detail.operation === "session.page" && event.detail.phase === "start") pageReads++; },
     });
     const first = await pool.acquire(targets[0]!, { foreground: true });
     const [same, alias] = await Promise.all([pool.acquire(targets[0]!), pool.acquire({ ...targets[0]!, id: "alias-0" })]);
@@ -45,7 +45,7 @@ defineSpecialty({
     directory = new MachineSummaryDirectory({ targets: async () => targets, openTarget: async () => ({ ...daemonEndpoint(a.daemon), via: "loopback", label: "Machine A" }) }, { connections: pool });
     const result = await directory.refresh(() => {});
     t.assertions.assert(result.complete && result.sources.length === 2 && result.sources[0]!.sessions.some(s => s.id === sessionA) && result.sources[1]!.sessions.some(s => s.id === sessionB), "shared directory omitted source facts");
-    t.assertions.assert(sockets === 2 && fullLists === 0 && peak <= 2, "summary opened duplicate clients or used full session.list");
+    t.assertions.assert(sockets === 2 && pageReads === 2 && peak <= 2, "summary opened duplicate clients or repeated the first page");
     directory.close(); directory = undefined;
     const reply = await first.client.call({ type: "workspace.list" });
     t.assertions.assert(reply?.type === "workspaces", "closing directory closed the active machine");
@@ -59,7 +59,7 @@ defineSpecialty({
     t.assertions.assert(invalidated === 1 && first.client.connectionState === "closed", "removed authority retained an active connection");
     first.release(); first.release();
     await t.tools.waitUntil(() => live === 0, 10_000);
-    t.note(JSON.stringify({ sockets, peak, fullLists, sourceSafe: true, cancelledReaderPreservedActive: true, removedAuthorityClosed: invalidated }));
+    t.note(JSON.stringify({ sockets, peak, pageReads, sourceSafe: true, cancelledReaderPreservedActive: true, removedAuthorityClosed: invalidated }));
   } finally {
     directory?.close(); pool?.close();
     for (const opened of [a, b]) if (opened) { opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }

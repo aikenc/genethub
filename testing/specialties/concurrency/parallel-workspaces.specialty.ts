@@ -2,7 +2,7 @@ import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Request, SequencedEvent, SessionRoundPage, SessionSnapshot } from "@genehub/proto";
-import { defineSpecialty, readTrunk, type CaseContext } from "../../framework/public.ts";
+import { defineSpecialty, readAllSessions, readTrunk, type CaseContext } from "../../framework/public.ts";
 
 type Client = Awaited<ReturnType<CaseContext["flows"]["main"]["openSecondClient"]>>;
 type Entry = { id:string; session:string; root:string; handle:string; events:Array<{type?:string;raw:unknown}> };
@@ -106,8 +106,7 @@ for(const profile of profiles)defineSpecialty({
         let previous="";let iteration=0;
         while(polling){
           const entry=entries[(observer+iteration++)%entries.length]!;
-          const sessions=await sampled(client,{type:"session.list",payload:{workspaceId:null,includeArchived:false,lean:false}});
-          t.assertions.assert(sessions?.type==="sessions","session.list under load failed");
+          await measure("session.page", () => readAllSessions(client, null, false));
           const snapshot=await client.subscribe(entry.session,{onEvent:()=>{},onResync:()=>{}});
           t.assertions.assert((snapshot.snapshot as SessionSnapshot).summary.id===entry.session,"conversation open crossed sessions");
           operations.set("subscribe",(operations.get("subscribe")??0)+1);
@@ -214,7 +213,7 @@ for(const profile of profiles)defineSpecialty({
           t.note(`${profile.name}/${phase}: sessions=${count}, modelRequests=${requests.length}, toolCalls=${count*6}, concurrentFirstRequests=${firstRequests}`);
         }
       }finally{polling=false;const error=await pollsDone;if(error){t.note(`observer diagnostics=${JSON.stringify(connectionDiagnostics)}`);throw error;}for(const observer of observers)observer.close();}
-      for(const operation of ["session.list","session.rounds","subscribe","unsubscribe","file.tree","asset.preview","round.trunk.list","round.trunk.read","blob.read"]){
+      for(const operation of ["session.page","session.rounds","subscribe","unsubscribe","file.tree","asset.preview","round.trunk.list","round.trunk.read","blob.read"]){
         t.assertions.assert((operations.get(operation)??0)>0,`missing active interaction ${operation}`);
       }
       for(const entry of entries)await opened.client.call({type:"session.close",payload:{sessionId:entry.session}});

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 import type { SessionSnapshot, TimelineItem } from "@genehub/proto";
-import { allocatePort, defineSpecialty, startHub, startRelay } from "../../framework/public.ts";
+import { readAllSessions, allocatePort, defineSpecialty, startHub, startRelay } from "../../framework/public.ts";
 
 const read = (file: string): string => (existsSync(file) ? readFileSync(file, "utf8") : "");
 const scrub = (text: string): string => text.replace(/https?:\/\/\S+|wss?:\/\/\S+/g, "[endpoint]").slice(-600);
@@ -70,9 +70,9 @@ defineSpecialty({
     const target = await t.flows.main.createBuiltinSession(opened.client, other.data.id);
     const sender = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     const listIds = async (): Promise<string[]> => {
-      const listed = await opened.client.call({ type: "session.list", payload: { workspaceId: opened.workspaceId, includeArchived: false, lean: true } });
-      if (listed?.type !== "sessions") throw new Error(`session.list returned ${listed?.type}`);
-      return listed.data.map(session => session.id);
+      const listed = await readAllSessions(opened.client, opened.workspaceId, false);
+      if (!Array.isArray(listed)) throw new Error(`session.list returned ${typeof listed}`);
+      return listed.map(session => session.id);
     };
     const before = new Set(await listIds());
 

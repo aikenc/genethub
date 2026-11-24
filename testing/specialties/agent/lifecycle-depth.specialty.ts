@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 
-import { defineSpecialty, type CaseContext } from "../../framework/public.ts";
+import { readAllSessions, defineSpecialty, type CaseContext } from "../../framework/public.ts";
 
 type Opened = Awaited<ReturnType<CaseContext["flows"]["main"]["openWorkspace"]>>;
 type EventLog = Array<{ type?: string; raw: unknown }>;
@@ -157,19 +157,13 @@ lifecycleCase(
     const logs = await Promise.all(sessions.map((session) => t.flows.main.attachEventLog(opened.client, session)));
     await Promise.all(sessions.map((session, index) => t.flows.main.sendPrompt(opened.client, session, `Active ${index}`)));
     await t.tools.waitUntil(() => logs.every((events) => events.some((event) => event.type === "turnStarted")), 30_000);
-    const during = await opened.client.call({
-      type: "session.list",
-      payload: { workspaceId: opened.workspaceId, includeArchived: true, lean: true },
-    });
-    t.assertions.assert(during?.type === "sessions", "session.list failed during activity");
-    const duringIds = new Set(during?.type === "sessions" ? during.data.map((session) => session.id) : []);
+    const during = await readAllSessions(opened.client, opened.workspaceId, true);
+    t.assertions.assert(Array.isArray(during), "session.list failed during activity");
+    const duringIds = new Set(Array.isArray(during) ? during.map((session) => session.id) : []);
     t.assertions.assert(sessions.every((session) => duringIds.has(session)), "active list omitted a session");
     await t.tools.waitUntil(() => logs.every((events) => events.some((event) => event.type === "turnCompleted")), 60_000);
-    const after = await opened.client.call({
-      type: "session.list",
-      payload: { workspaceId: opened.workspaceId, includeArchived: true, lean: true },
-    });
-    const afterIds = new Set(after?.type === "sessions" ? after.data.map((session) => session.id) : []);
+    const after = await readAllSessions(opened.client, opened.workspaceId, true);
+    const afterIds = new Set(Array.isArray(after) ? after.map((session) => session.id) : []);
     t.assertions.assert(sessions.every((session) => afterIds.has(session)), "completed list omitted a session");
   },
   50_000,

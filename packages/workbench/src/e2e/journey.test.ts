@@ -1,3 +1,4 @@
+import { readSessionPage } from "../protocol/session-pages";
 import { fileTreeFromSync } from "../protocol/sync-views";
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
@@ -359,13 +360,8 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
         '{"multiRoot":true}\n',
       );
 
-      const sessionsBefore = await client.call({
-        type: "session.list",
-        payload: { workspaceId, includeArchived: true, lean: true },
-      });
-      expect(sessionsBefore?.type).toBe("sessions");
-      if (sessionsBefore?.type !== "sessions") return;
-      expect(sessionsBefore.data.length).toBeGreaterThan(0);
+      const sessionsBefore = (await readSessionPage(client, workspaceId, null, 100, true)).sessions;
+      expect(sessionsBefore.length).toBeGreaterThan(0);
 
       const removed = await client.call({
         type: "workspace.lifecycle", payload: { operation: "remove", workspaceId },
@@ -378,12 +374,8 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
 
       // An unregistered scope is unavailable, rather than a successful empty
       // catalog. Reopening it below must still recover the original history.
-      await expect(client.call({
-        type: "session.list",
-        payload: { workspaceId, includeArchived: true, lean: true },
-      })).rejects.toMatchObject({
-        name: "ProtocolError", detail: { message: `no such workspace: ${workspaceId}` },
-      });
+      await expect(readSessionPage(client, workspaceId, null, 100, true))
+        .rejects.toThrow(`no such workspace: ${workspaceId}`);
 
       const reopened = await client.call({
         type: "workspace.open",
@@ -393,10 +385,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       if (reopened?.type !== "workspace") return;
       expect(reopened.data.id).toBe(workspaceId);
 
-      const sessionsAfter = await client.call({
-        type: "session.list",
-        payload: { workspaceId, includeArchived: true, lean: true },
-      });
+      const sessionsAfter = (await readSessionPage(client, workspaceId, null, 100, true)).sessions;
       expect(sessionsAfter).toEqual(sessionsBefore);
     }, 20_000);
   },

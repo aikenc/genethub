@@ -1,3 +1,4 @@
+import { readAllSessions } from "../../framework/public.ts";
 // An expert is a Space tree plus one script. This journey builds `alice` from the shipped template with
 // the shipped SpaceBuilder, starts the shipped daemon, uses `team.py init` to create a second expert `bob`
 // on the live daemon, and then plays the front desk's part: it runs `tools/team.py` the way an Agent's
@@ -89,9 +90,9 @@ defineJourney(
       const root = listed.find((space) => space.name === "alice");
       t.assertions.assert(root, `alice is not registered: ${JSON.stringify(listed.map((s) => s.name))}`);
       const sessionsOf = async (workspaceId: string) => {
-        const reply = await opened.client.call({ type: "session.list", payload: { workspaceId, includeArchived: false, lean: true } });
-        if (reply?.type !== "sessions") throw new Error(`session.list returned ${reply?.type}`);
-        return reply.data as unknown as Array<{ id: string; title?: string; labels?: string[]; description?: string; status?: string }>;
+        const reply = await readAllSessions(opened.client, workspaceId, false);
+        if (!Array.isArray(reply)) throw new Error(`session.list returned ${typeof reply}`);
+        return reply as unknown as Array<{ id: string; title?: string; labels?: string[]; description?: string; status?: string }>;
       };
       const itemsOf = async (sessionId: string): Promise<Item[]> => {
         const reply = await opened.client.call({ type: "session.get", payload: { sessionId } });

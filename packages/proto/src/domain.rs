@@ -752,6 +752,15 @@ pub struct SessionImportSource {
     pub error: Option<String>,
 }
 
+/// The size of the authoritative workspace catalog, grouped by archive status.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct SessionCounts {
+    pub unarchived: u32,
+    pub archived: u32,
+}
+
 /// Result of the lightweight discovery pass. Selecting one candidate performs
 /// the separate full-history import, so opening this dialog stays bounded even
 /// when an Agent owns years of sessions.

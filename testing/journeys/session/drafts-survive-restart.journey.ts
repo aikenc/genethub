@@ -1,4 +1,4 @@
-import { defineJourney } from "../../framework/public.ts";
+import { readAllSessions, defineJourney } from "../../framework/public.ts";
 
 defineJourney(
   {
@@ -25,12 +25,9 @@ defineJourney(
         payload: { sessionId, drafts },
       });
       t.assertions.assert(saved?.type === "sessionDrafts" && saved.data.length === 2, "draft replace did not return two drafts");
-      const listed = await first.client.call({
-        type: "session.list",
-        payload: { workspaceId: first.workspaceId, includeArchived: false, lean: true },
-      });
+      const listed = await readAllSessions(first.client, first.workspaceId, false);
       t.assertions.assert(
-        listed?.type === "sessions" && listed.data.find((item) => item.id === sessionId)?.draftCount === 2,
+        Array.isArray(listed) && listed.find((item) => item.id === sessionId)?.draftCount === 2,
         "session list did not project the draft count",
       );
     } finally {

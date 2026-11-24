@@ -1,3 +1,4 @@
+import { fixtureSessionPage } from "../protocol/fake-socket";
 import type { AgentInfo, AgentSelectionPreferences, Request, SequencedEvent, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -688,11 +689,12 @@ describe("live session status in the sidebar", () => {
     };
     const calls: string[] = [];
     const client = {
+      readObject: async (scope: string) => {
+        calls.push(scope);
+        return scope === "session.page" ? fixtureSessionPage([{ ...running, status: "idle" }]) : [];
+      },
       call: async (request: { type: string }) => {
         calls.push(request.type);
-        if (request.type === "session.list") {
-          return { type: "sessions", data: [{ ...running, status: "idle" }] };
-        }
         if (request.type === "workspace.list") {
           return { type: "workspaces", data: [root, executor] };
         }
@@ -703,7 +705,7 @@ describe("live session status in the sidebar", () => {
 
     await useWorkbench.getState().refreshSessions();
 
-    expect(calls).toEqual(["workspace.list", "session.list"]);
+    expect(calls).toEqual(["workspace.list", "session.page"]);
     expect(useWorkbench.getState().workspaces.map(({ id }) => id)).toEqual(["w1", "w2"]);
   });
 
@@ -2516,15 +2518,15 @@ describe("removing a workspace registration", () => {
     const unsubscribe = vi.fn(async () => {});
     const client = {
       unsubscribe,
+      readObject: async (scope: string) => {
+        return scope === "session.page" ? fixtureSessionPage([SESSION, other]) : [];
+      },
       call: async (request: Request) => {
         if (request.type === "workspace.list") {
           return { type: "workspaces", data: [first, second] };
         }
         if (request.type === "workspace.lifecycle" && request.payload.operation === "remove") {
           return { type: "workspaces", data: [second] };
-        }
-        if (request.type === "session.list") {
-          return { type: "sessions", data: [SESSION, other] };
         }
         return undefined;
       },
@@ -2566,7 +2568,9 @@ describe("landing from a bookmark", () => {
       onNotice: () => {},
       observeView: () => () => {},
       observeObject: () => () => {},
-      readObject: async () => [],
+      readObject: async (scope: string) => {
+        return scope === "session.page" ? fixtureSessionPage([older, newer]) : [];
+      },
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2581,9 +2585,6 @@ describe("landing from a bookmark", () => {
               },
             ],
           };
-        }
-        if (request.type === "session.list") {
-          return { type: "sessions", data: [older, newer] };
         }
         return undefined;
       },
@@ -2619,7 +2620,9 @@ describe("landing from a bookmark", () => {
       onNotice: () => {},
       observeView: () => () => {},
       observeObject: () => () => {},
-      readObject: async () => [],
+      readObject: async (scope: string) => {
+        return scope === "session.page" ? fixtureSessionPage([talk]) : [];
+      },
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2634,9 +2637,6 @@ describe("landing from a bookmark", () => {
               },
             ],
           };
-        }
-        if (request.type === "session.list") {
-          return { type: "sessions", data: [talk] };
         }
         return undefined;
       },
@@ -2773,13 +2773,12 @@ function catalogClient(
     onNotice: () => {},
     observeView: () => () => {},
     observeObject: () => () => {},
-    readObject: async () => [],
+    readObject: async (scope: string) => {
+      return scope === "session.page" ? fixtureSessionPage(sessions) : [];
+    },
     call: async (request: { type: string }) => {
       if (request.type === "workspace.list") {
         return { type: "workspaces", data: workspaces };
-      }
-      if (request.type === "session.list") {
-        return { type: "sessions", data: sessions };
       }
       return undefined;
     },

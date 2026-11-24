@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BackgroundProcess } from "@genehub/proto";
-import { defineSpecialty } from "../../framework/public.ts";
+import { readAllSessions, defineSpecialty } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.process-inventory.concurrent-live-descendants",
@@ -54,11 +54,11 @@ defineSpecialty({
       const start = performance.now();
       const global = Array.from({ length: 20 }, () => o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes"));
       const scoped = owners.map(owner => o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: owner.workspace }));
-      const catalogs = Array.from({ length: 10 }, () => o.client.call({ type: "session.list", payload: { workspaceId: null, includeArchived: true, lean: true } }));
+      const catalogs = Array.from({ length: 10 }, () => readAllSessions(o.client, null, true));
       const [inventories, subsets, lists] = await Promise.all([Promise.all(global), Promise.all(scoped), Promise.all(catalogs)]);
       t.assertions.assert(inventories.every(reply => Array.isArray(reply) && owners.every(owner => reply.some(p => p.pid === owner.pid && p.sessionId === owner.id && p.workspaceId === owner.workspace))), "global inventory lost a real native descendant or its execution owner");
       t.assertions.assert(subsets.every((reply, i) => Array.isArray(reply) && reply.some(p => p.pid === owners[i]!.pid && p.sessionId === owners[i]!.id) && reply.every(p => p.workspaceId === owners[i]!.workspace)), "scoped inventory was empty or included another project");
-      t.assertions.assert(lists.every(reply => reply?.type === "sessions" && owners.every(owner => reply.data.some(s => s.id === owner.id && s.workspaceId === owner.workspace))), "inventory observers starved or corrupted conversation reads");
+      t.assertions.assert(lists.every(reply => Array.isArray(reply) && owners.every(owner => reply.some(s => s.id === owner.id && s.workspaceId === owner.workspace))), "inventory observers starved or corrupted conversation reads");
       samples.push(Math.round(performance.now() - start));
       t.assertions.assert(samples.at(-1)! < 5000, "concurrent process/catalog batch exceeded five seconds: " + samples.at(-1));
       await new Promise(resolve => setTimeout(resolve, 500));

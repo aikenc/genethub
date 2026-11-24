@@ -296,6 +296,18 @@ async fn session_import_candidates(
         .map_err(protocol_failure)
 }
 
+async fn session_counts(
+    state: &Shared,
+    _: &Principal,
+    query: WorkspaceQuery,
+) -> Result<genehub_proto::SessionCounts, ProtocolError> {
+    state
+        .sessions
+        .session_counts(&query.workspace_id)
+        .await
+        .map_err(protocol_failure)
+}
+
 async fn session_pages(
     state: &Shared,
     _: &Principal,

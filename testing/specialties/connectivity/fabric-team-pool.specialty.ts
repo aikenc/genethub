@@ -2,7 +2,7 @@ import { stripVTControlCharacters } from "node:util";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { defineSpecialty, readControlledAgentJournal } from "../../framework/public.ts";
+import { readAllSessions, defineSpecialty, readControlledAgentJournal } from "../../framework/public.ts";
 import { openScaleFleet } from "../../framework/flows/branches/scale-fleet.ts";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve,ms));
@@ -76,8 +76,8 @@ for (const [browsers,nodes,automatic,members] of [[1,1,false,20],[2,1,false,20],
     let exactReplies=0,remoteCompleted=0,verificationError="";
     await t.stage("recover",async()=>{
       await Promise.all(fleet.nodes.map(async node=>{
-        const r=await node.control.call({type:"session.list",payload:{workspaceId:null,includeArchived: false, lean: true}});
-        if(r?.type==="sessions") remoteCompleted+=r.data.filter(s=>s.status==="idle"&&!!s.latestReply).length;
+        const r=await readAllSessions(node.control, null, false);
+        if(Array.isArray(r)) remoteCompleted+=r.filter(s=>s.status==="idle"&&!!s.latestReply).length;
         for(let i=0;i<node.sessions.length;i++) {
           const reply=await node.dataClients[i%node.dataClients.length]!.call({type:"session.get",payload:{sessionId:node.sessions[i]!,recentRounds:1}});
           if(reply?.type==="snapshot") { const text=reply.data.items.filter(item=>item.type==="assistantMessage").map(item=>item.type==="assistantMessage"?item.text:"").join(""); if(createHash("sha256").update(text).digest("hex")===createHash("sha256").update(expected).digest("hex"))exactReplies++; }

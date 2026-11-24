@@ -1,4 +1,4 @@
-import type { BlobRef, DeviceInventory, DeviceRemoteChange, RoundTrunk } from "@genehub/proto";
+import type { BlobRef, DeviceInventory, DeviceRemoteChange, RoundTrunk, SessionPageResult, SessionSummary } from "@genehub/proto";
 import { WebSocket } from "ws";
 
 import {
@@ -17,6 +17,28 @@ export function act<Name extends NamedRequest["type"]>(
   client: Client, name: Name, args: Extract<NamedRequest, { type: Name }>["payload"],
 ) {
   return client.call({ type: name, payload: args } as NamedRequest);
+}
+
+/** Read bounded catalog pages through one authenticated test client. */
+export async function readAllSessions(client: Client, workspaceId: string | null, includeArchived: boolean): Promise<SessionSummary[]> {
+  const rows: SessionSummary[] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const pages: SessionPageResult[] = await client.readObject<SessionPageResult[]>("session.page", {
+      requests: [{ workspaceId, cursor, limit: 100 }],
+      includeArchived,
+    });
+    const page: SessionPageResult | undefined = pages[0];
+    if (!page || page.workspaceId !== workspaceId || page.error) {
+      throw new Error(page?.error ?? "the daemon did not return the requested history page");
+    }
+    rows.push(...page.sessions);
+    cursor = page.nextCursor;
+    if (cursor && seen.has(cursor)) throw new Error("session cursor did not advance");
+    if (cursor) seen.add(cursor);
+  } while (cursor);
+  return rows;
 }
 
 export async function readTrunk(client: Client, sessionId: string, roundId: string, trunkIndex: number) {

@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { defineSpecialty, type CaseContext } from "../../framework/public.ts";
+import { readAllSessions, defineSpecialty, type CaseContext } from "../../framework/public.ts";
 
 type Opened = Awaited<ReturnType<CaseContext["flows"]["main"]["openWorkspace"]>>;
 
@@ -194,21 +194,15 @@ daemonCase(
     await withWorkspace(t, async (opened) => {
       const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       await opened.client.call({ type: "session.updateMeta", payload: { sessionId, archived: true } });
-      const hidden = await opened.client.call({
-        type: "session.list",
-        payload: { workspaceId: opened.workspaceId, includeArchived: false, lean: true },
-      });
+      const hidden = await readAllSessions(opened.client, opened.workspaceId, false);
       t.assertions.assert(
-        hidden?.type === "sessions" && !hidden.data.some((item) => item.id === sessionId),
+        Array.isArray(hidden) && !hidden.some((item) => item.id === sessionId),
         "archived session remained live",
       );
       await opened.client.call({ type: "session.updateMeta", payload: { sessionId, archived: false } });
-      const restored = await opened.client.call({
-        type: "session.list",
-        payload: { workspaceId: opened.workspaceId, includeArchived: false, lean: true },
-      });
+      const restored = await readAllSessions(opened.client, opened.workspaceId, false);
       t.assertions.assert(
-        restored?.type === "sessions" && restored.data.filter((item) => item.id === sessionId).length === 1,
+        Array.isArray(restored) && restored.filter((item) => item.id === sessionId).length === 1,
         "restored session missing or duplicated",
       );
     });
@@ -226,12 +220,9 @@ daemonCase(
       const observer = await t.flows.main.openSecondClient(opened, "session-delete-observer");
       try {
         await opened.client.call({ type: "session.delete", payload: { sessionId } });
-        const listed = await observer.call({
-          type: "session.list",
-          payload: { workspaceId: opened.workspaceId, includeArchived: true, lean: true },
-        });
+        const listed = await readAllSessions(observer, opened.workspaceId, true);
         t.assertions.assert(
-          listed?.type === "sessions" && !listed.data.some((item) => item.id === sessionId),
+          Array.isArray(listed) && !listed.some((item) => item.id === sessionId),
           "deleted session remained listed",
         );
         try {

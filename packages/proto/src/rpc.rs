@@ -102,13 +102,6 @@ pub enum Request {
     },
 
     // -- sessions ----------------------------------------------------------
-    #[serde(rename = "session.list", rename_all = "camelCase")]
-    SessionList {
-        workspace_id: Option<String>,
-        #[serde(default)]
-        include_archived: bool,
-        lean: bool,
-    },
     #[serde(rename = "session.get", rename_all = "camelCase")]
     SessionGet {
         session_id: String,
@@ -610,7 +603,6 @@ pub enum Reply {
     Update(UpdateStatus),
     Session(SessionSummary),
     ForkTransfer(ForkTransfer),
-    Sessions(Vec<SessionSummary>),
     SessionDrafts(Vec<crate::SessionDraft>),
     PreviewAnnotations(crate::PreviewReviewDraft),
     Snapshot(SessionSnapshot),

@@ -43,6 +43,7 @@ fn main() -> Result<(), ts_rs::ExportError> {
     SessionImportCandidate::export_all_to(dir)?;
     SessionImportSource::export_all_to(dir)?;
     SessionImportListing::export_all_to(dir)?;
+    SessionCounts::export_all_to(dir)?;
     SessionImportOrigin::export_all_to(dir)?;
     RetrievalCapability::export_all_to(dir)?;
     HistoryCoverage::export_all_to(dir)?;

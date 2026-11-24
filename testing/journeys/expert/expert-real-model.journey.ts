@@ -15,7 +15,7 @@ import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { defineJourney, seedScriptAgentRuntime } from "../../framework/public.ts";
+import { readAllSessions, defineJourney, seedScriptAgentRuntime } from "../../framework/public.ts";
 
 const TEMPLATE = "apps/daemon/builtin-skills/genehub/references/team-template";
 const BUILDER = "apps/daemon/builtin-skills/genehub/references/spacebuilder/spacebuilder.py";
@@ -91,9 +91,9 @@ defineJourney(
       t.assertions.assert(root && work, "alice is not registered with its work Space");
 
       const sessionsOf = async (workspaceId: string) => {
-        const reply = await opened.client.call({ type: "session.list", payload: { workspaceId, includeArchived: false, lean: true } });
-        if (reply?.type !== "sessions") throw new Error(`session.list returned ${reply?.type}`);
-        return reply.data as unknown as Array<{ id: string; labels?: string[]; description?: string; status: string }>;
+        const reply = await readAllSessions(opened.client, workspaceId, false);
+        if (!Array.isArray(reply)) throw new Error(`session.list returned ${typeof reply}`);
+        return reply as unknown as Array<{ id: string; labels?: string[]; description?: string; status: string }>;
       };
       const snapshot = async (sessionId: string) => {
         const reply = await opened.client.call({ type: "session.get", payload: { sessionId } });

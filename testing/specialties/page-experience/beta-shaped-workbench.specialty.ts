@@ -1,3 +1,4 @@
+import { readAllSessions } from "../../framework/public.ts";
 import type { SessionPageResult } from "@genehub/proto";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -125,8 +126,8 @@ async function seed<Label extends string>(t: CaseContext, fixtures: FleetFixture
     t.assertions.assert(Boolean(item) && (item?.agentSpace?.parentWorkspaceId ?? null) === (parent === null ? null : byName.get(nameOf(parent))?.id),
       `source ${label} changed the recorded workspace hierarchy at ${index}`);
   }
-  const listed = await daemon.client.call({ type: "session.list", payload: { workspaceId: null, lean: true, includeArchived: true } });
-  t.assertions.assert(listed?.type === "sessions" && listed.data.length === seeded.length + 1,
+  const listed = await readAllSessions(daemon.client, null, true);
+  t.assertions.assert(Array.isArray(listed) && listed.length === seeded.length + 1,
     `source ${label} did not expose its exact seeded history plus one foreground conversation`);
   const active = await daemon.client.readObject<SessionPageResult[]>("session.page", {
     requests: [{ workspaceId: null, limit: 100, cursor: null, activeOnly: true }], includeArchived: false,

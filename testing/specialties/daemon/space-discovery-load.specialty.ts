@@ -1,7 +1,7 @@
 import type { Settings } from "@genehub/proto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { defineSpecialty } from "../../framework/public.ts";
+import { readAllSessions, defineSpecialty } from "../../framework/public.ts";
 
 // P01/P04/P08/P11: public production client + signed Guest; persistent files
 // and actual callback output are independent oracles, with no internal mocks.
@@ -77,10 +77,10 @@ defineSpecialty({
       do {
         const [spaces, list] = await Promise.all([
           opened.client.call({ type: "workspace.list" }),
-          opened.client.call({ type: "session.list", payload: { workspaceId: null, includeArchived: true, lean: true } }),
+          readAllSessions(opened.client, null, true),
         ]);
         t.assertions.assert(spaces?.type === "workspaces" && spaces.data.some(w => w.id === first.id), "registered project disappeared");
-        t.assertions.assert(list?.type === "sessions" && list.data.length === expected.size && list.data.every(s => expected.has(s.id)), "parallel query returned partial or wrong history");
+        t.assertions.assert(Array.isArray(list) && list.length === expected.size && list.every(s => expected.has(s.id)), "parallel query returned partial or wrong history");
         completedLists++;
         await new Promise(resolve => setTimeout(resolve, 150));
       } while (performance.now() - started < 12_000);

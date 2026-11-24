@@ -550,7 +550,6 @@ pub struct SessionManager {
     catalog_gate: Mutex<()>,
     catalog_updates: broadcast::Sender<Arc<catalog::CatalogPublication>>,
     catalog_publish_bytes: Arc<Semaphore>,
-    list_reads: crate::blocking::InFlightReads<(Option<String>, bool, bool), Vec<SessionSummary>>,
     page_reads: crate::blocking::InFlightReads<String, genehub_proto::SessionPageResult>,
     registry: Arc<Registry>,
     diagnostics: Arc<Diagnostics>,
@@ -596,7 +595,6 @@ impl SessionManager {
             catalog_gate: Mutex::new(()),
             catalog_updates: broadcast::channel(32).0,
             catalog_publish_bytes: Arc::new(Semaphore::new(catalog::PUBLISH_QUEUE_BYTES)),
-            list_reads: Default::default(),
             page_reads: Default::default(),
             registry,
             diagnostics,
@@ -1911,46 +1909,25 @@ impl SessionManager {
         ids
     }
 
-    /// `lean` keeps only the fields a sidebar needs: it drops fork lineage
-    /// and truncates the message preview. The one-line description and the
-    /// last-reply cursor stay because expert directories and fleet
-    /// verification read them. Session detail reads remain complete.
-    pub async fn list_with_projection(
+    pub(crate) async fn session_counts(
         &self,
-        workspace_id: Option<&str>,
-        include_archived: bool,
-        lean: bool,
-    ) -> Result<Vec<SessionSummary>> {
-        crate::blocking::coalesce(
-            &self.list_reads,
-            (workspace_id.map(str::to_owned), include_archived, lean),
-            || async {
-                let started = std::time::Instant::now();
-                let metadata = self.store.list_metadata(workspace_id).await?;
-                self.project_list(metadata, workspace_id, include_archived, lean, started)
-                    .await
-            },
-        )
-        .await
+        workspace: &str,
+    ) -> Result<genehub_proto::SessionCounts> {
+        self.store.session_counts(workspace).await
     }
 
     async fn project_list(
         &self,
         metadata: Vec<SessionMeta>,
         workspace_id: Option<&str>,
-        include_archived: bool,
-        lean: bool,
         started: std::time::Instant,
-    ) -> Result<Vec<SessionSummary>> {
+    ) -> Vec<SessionSummary> {
         let metadata_ms = started.elapsed().as_millis() as u64;
         let mut title_repair_ms = 0u64;
         let mut out = Vec::with_capacity(metadata.len());
         let mut budget = crate::blocking::WorkBudget::new();
         for mut meta in metadata {
             budget.checkpoint().await;
-            if meta.archived && !include_archived {
-                continue;
-            }
             let repair_started = std::time::Instant::now();
             match self.store.repair_catalog_noise_title(&mut meta) {
                 Ok(true) => {
@@ -1971,16 +1948,13 @@ impl SessionManager {
             }
             title_repair_ms += repair_started.elapsed().as_millis() as u64;
             let mut summary = self.project_meta(&meta).await;
-            if lean {
-                catalog::lean_summary(&mut summary);
-            }
+            catalog::lean_summary(&mut summary);
             out.push(summary);
         }
         if started.elapsed().as_millis() >= 1000 {
             tracing::warn!(
                 event = "session_list_slow",
                 scoped = workspace_id.is_some(),
-                lean,
                 sessions = out.len(),
                 metadata_ms,
                 title_repair_ms,
@@ -1988,7 +1962,7 @@ impl SessionManager {
                 "session list exceeded one second"
             );
         }
-        Ok(out)
+        out
     }
 
     /// Project existing execution and collaboration facts without reading message bodies.
@@ -2093,10 +2067,9 @@ impl SessionManager {
         request: &genehub_proto::SessionPageRequest,
         include_archived: bool,
     ) -> Result<genehub_proto::SessionPageResult> {
-        // CLI --lean also uses pages. Overlapping readers of the same page
-        // share projection work just like the legacy list, without retaining
-        // a snapshot after its last reader leaves. Include the full query so
-        // cursors, activity, archives and conditional replies stay isolated.
+        // Overlapping readers of the same page share projection work until
+        // its last reader leaves. The full query keeps cursors, activity,
+        // archives and conditional replies isolated.
         crate::diagnostics::read::observe(
             "session_page",
             request.workspace_id.as_deref(),
@@ -2104,7 +2077,7 @@ impl SessionManager {
             crate::blocking::coalesce(
                 &self.page_reads,
                 serde_json::to_string(&(request, include_archived))?,
-                || self.read_page(request, include_archived),
+                || Box::pin(self.read_page(request, include_archived)),
             ),
         )
         .await
@@ -2272,13 +2245,11 @@ impl SessionManager {
                 "page_projection",
                 request.workspace_id.as_deref(),
                 None,
-                self.project_list(
-                    metadata,
-                    request.workspace_id.as_deref(),
-                    include_archived,
-                    true,
-                    started,
-                ),
+                async {
+                    Ok(self
+                        .project_list(metadata, request.workspace_id.as_deref(), started)
+                        .await)
+                },
             )
             .await?
         };
@@ -8432,6 +8403,23 @@ mod tests {
         SessionManager::new(test_store(root), Arc::new(Registry::builtin_only()), 16)
     }
 
+    async fn listed_sessions(
+        manager: &SessionManager,
+        workspace: Option<&str>,
+    ) -> Vec<SessionSummary> {
+        let request = genehub_proto::SessionPageRequest {
+            workspace_id: workspace.map(str::to_owned),
+            limit: 100,
+            cursor: None,
+            active_only: None,
+            if_none_match: None,
+        };
+        Box::pin(manager.page(&request, false))
+            .await
+            .unwrap()
+            .sessions
+    }
+
     #[tokio::test]
     async fn a_retry_after_upgrade_keeps_the_receipt_an_older_daemon_issued() {
         // An older daemon accepted this message with no origin, as the Human's.
@@ -9776,10 +9764,7 @@ mod tests {
             })])),
             16,
         );
-        other
-            .list_with_projection(None, false, false)
-            .await
-            .unwrap();
+        listed_sessions(&other, None).await;
         let fork = other
             .fork(&source.id, "source-turn", None, &ProviderMap::new())
             .await
@@ -10539,10 +10524,7 @@ mod tests {
             )
             .unwrap();
 
-        let listed = sessions
-            .list_with_projection(None, false, false)
-            .await
-            .unwrap();
+        let listed = listed_sessions(&sessions, None).await;
         assert_eq!(listed[0].title.as_deref(), Some("genet-beta 更新到最新"));
         assert_eq!(
             sessions
@@ -10706,11 +10688,7 @@ mod tests {
         std::fs::write(residual.join("meta.json"), saved).unwrap();
 
         let restarted = manager(dir.path());
-        assert!(restarted
-            .list_with_projection(None, false, false)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(listed_sessions(&restarted, None).await.is_empty());
         let refused = restarted.store.save_meta(&meta()).unwrap_err();
         assert!(
             refused
@@ -10767,11 +10745,7 @@ mod tests {
         );
 
         let restarted = manager(dir.path());
-        assert!(restarted
-            .list_with_projection(None, false, false)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(listed_sessions(&restarted, None).await.is_empty());
         assert!(residual.exists(), "cleanup raced the legacy writer");
         drop(legacy);
         // This bare manager has no Daemon discovery task. Drive its real
@@ -10780,11 +10754,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while residual.exists() && tokio::time::Instant::now() < deadline {
             restarted.store.reconcile_catalog().await.unwrap();
-            assert!(restarted
-                .list_with_projection(None, false, false)
-                .await
-                .unwrap()
-                .is_empty());
+            assert!(listed_sessions(&restarted, None).await.is_empty());
             if residual.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
@@ -13706,10 +13676,7 @@ mod tests {
             16,
         );
 
-        let listed = release
-            .list_with_projection(Some("w_other"), false, false)
-            .await
-            .unwrap();
+        let listed = listed_sessions(&release, Some("w_other")).await;
         assert_eq!(
             listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             ["s1"],
@@ -13739,10 +13706,7 @@ mod tests {
         )
         .unwrap();
 
-        let listed = sessions
-            .list_with_projection(None, false, false)
-            .await
-            .unwrap();
+        let listed = listed_sessions(&sessions, None).await;
         let [session] = listed.as_slice() else {
             panic!("a conversation in the user's own folder vanished from the list: {listed:?}");
         };
@@ -13792,11 +13756,7 @@ mod tests {
             "the refusal gives no continuation path: {refused}"
         );
         assert_eq!(
-            other
-                .list_with_projection(None, false, false)
-                .await
-                .unwrap()
-                .len(),
+            listed_sessions(&other, None).await.len(),
             2,
             "losing the write lock must not hide the conversations"
         );

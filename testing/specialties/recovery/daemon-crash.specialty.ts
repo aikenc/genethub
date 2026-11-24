@@ -1,3 +1,4 @@
+import { readAllSessions } from "../../framework/public.ts";
 import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -161,11 +162,8 @@ recoveryCase(
       t.assertions.assert(snapshot?.type === "snapshot", `session.get returned ${snapshot?.type}`);
       t.assertions.assert(snapshot?.type === "snapshot" && snapshot.data.summary.id === sessionId, "session id changed");
       t.assertions.assert(snapshot?.type === "snapshot" && snapshot.data.summary.title === "survives hard crash", "title was lost");
-      const live = await second.client.call({
-        type: "session.list",
-        payload: { workspaceId: first.workspaceId, includeArchived: false, lean: true },
-      });
-      t.assertions.assert(live?.type === "sessions" && !live.data.some((item) => item.id === sessionId), "archive state was lost");
+      const live = await readAllSessions(second.client, first.workspaceId, false);
+      t.assertions.assert(Array.isArray(live) && !live.some((item) => item.id === sessionId), "archive state was lost");
     } finally {
       if (second) {
         second.client.close();

@@ -1,4 +1,4 @@
-import { defineJourney, localGenetCli } from "../../framework/public.ts";
+import { readAllSessions, defineJourney, localGenetCli } from "../../framework/public.ts";
 
 defineJourney(
   {
@@ -17,29 +17,20 @@ defineJourney(
     try {
       const first = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-      const listed = await opened.client.call({
-        type: "session.list",
-        payload: { workspaceId: opened.workspaceId, includeArchived: false, lean: true },
-      });
-      t.assertions.assert(listed?.type === "sessions" && listed.data.length === 2, "expected two live sessions");
+      const listed = await readAllSessions(opened.client, opened.workspaceId, false);
+      t.assertions.assert(Array.isArray(listed) && listed.length === 2, "expected two live sessions");
       await opened.client.call({
         type: "session.updateMeta",
         payload: { sessionId: first, archived: true },
       });
-      const live = await opened.client.call({
-        type: "session.list",
-        payload: { workspaceId: opened.workspaceId, includeArchived: false, lean: true },
-      });
-      t.assertions.assert(live?.type === "sessions" && live.data.length === 1, "archived session still listed");
+      const live = await readAllSessions(opened.client, opened.workspaceId, false);
+      t.assertions.assert(Array.isArray(live) && live.length === 1, "archived session still listed");
       t.assertions.assert(
-        live?.type === "sessions" && !live.data.some((item) => item.id === first),
+        Array.isArray(live) && !live.some((item) => item.id === first),
         "archived session still visible",
       );
-      const all = await opened.client.call({
-        type: "session.list",
-        payload: { workspaceId: opened.workspaceId, includeArchived: true, lean: true },
-      });
-      t.assertions.assert(all?.type === "sessions" && all.data.length === 2, "includeArchived lost a session");
+      const all = await readAllSessions(opened.client, opened.workspaceId, true);
+      t.assertions.assert(Array.isArray(all) && all.length === 2, "includeArchived lost a session");
 
       const cli = localGenetCli(t.openRoot, t.env);
       const cliLive = (cli(["session", "list", "--workspace", opened.workspaceId, "--limit", "100"]).envelope?.data as { sessions: Array<{ id: string }> }).sessions;

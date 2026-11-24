@@ -12,7 +12,7 @@ defineSpecialty({
   expectedDurationMs: 60000, timeoutMs: 180000,
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 1, browser: 1, pool: "browser" },
   surfaces: ["workbench-ui", "daemon", "agent-sdk", "browser-lifecycle"],
-  productInterfaces: ["@genehub/workbench", "session.create", "subscribe", "unsubscribe", "session.list", "session.drafts.replace", "sync"],
+  productInterfaces: ["@genehub/workbench", "session.create", "subscribe", "unsubscribe", "session.page", "session.drafts.replace", "sync"],
   requirements: [{ kind: "environment", env: "DISPLAY", format: "text" }],
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"], retention: true,
 }, async t => {
@@ -110,7 +110,7 @@ defineSpecialty({
     const hiddenAt = Date.now();
     await t.tools.waitUntil(() => readControlledAgentJournal(agent).filter(e => e.event === "answered").length === 1, 25000);
     await new Promise(resolve => setTimeout(resolve, Math.max(0, 6500 - (Date.now() - hiddenAt))));
-    const hiddenPolls = await page.evaluate(at => window.sessionLifecycleEvidence.filter(e => e.at >= at && e.operation === "session.list" && e.phase === "start").length, hiddenAt);
+    const hiddenPolls = await page.evaluate(at => window.sessionLifecycleEvidence.filter(e => e.at >= at && e.operation === "session.page" && e.phase === "start").length, hiddenAt);
     t.assertions.assert(hiddenPolls === 0, "hidden page started new full catalog polls");
     await t.tools.waitUntil(() => page.evaluate(at => window.sessionLifecycleEvidence.some(e =>
       e.at >= at && e.operation === "catalog.sync" && e.phase === "stop"), hiddenAt), 15000);

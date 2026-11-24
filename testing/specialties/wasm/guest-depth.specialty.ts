@@ -1,3 +1,4 @@
+import { readAllSessions } from "../../framework/public.ts";
 import type { HubStatus } from "@genehub/proto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -970,9 +971,9 @@ defineSpecialty(
     try {
       const cmd = procCmdline(Number(cliJson(t, ["daemon", "status"]).pid));
       t.assertions.assert(cmd.includes("genehub_guest.wasm"), `restarted as native: ${cmd}`);
-      const listed = await again.client.call({ type: "session.list", payload: { workspaceId: again.workspaceId, includeArchived: false, lean: true } });
-      t.assertions.assert(listed?.type === "sessions", `session.list ${listed?.type}`);
-      const ids = listed?.type === "sessions" ? listed.data.map((row: { id: string }) => row.id) : [];
+      const listed = await readAllSessions(again.client, again.workspaceId, false);
+      t.assertions.assert(Array.isArray(listed), `session.list ${typeof listed}`);
+      const ids = Array.isArray(listed) ? listed.map((row: { id: string }) => row.id) : [];
       t.assertions.assert(ids.includes(sessionId), `session ${sessionId} missing after restart: ${ids.join(",")}`);
       const got = await again.client.call({ type: "session.get", payload: { sessionId } });
       t.assertions.assert(got?.type === "snapshot", `session.get ${got?.type}`);

@@ -1477,17 +1477,6 @@ impl PageCatalog {
         }
         Ok(())
     }
-    fn metadata(&self, workspace: Option<&str>, strict: bool) -> Result<Vec<SessionMeta>> {
-        self.check_scope(workspace, strict)?;
-        Ok(self
-            .order
-            .values()
-            .rev()
-            .filter_map(|path| self.files.get(path)?.meta.as_deref())
-            .filter(|meta| workspace.is_none_or(|id| id == meta.workspace_id))
-            .cloned()
-            .collect())
-    }
 }
 
 #[derive(Clone)]
@@ -2043,8 +2032,29 @@ impl Store {
         Ok(rows)
     }
 
-    pub(super) async fn list_metadata(&self, workspace: Option<&str>) -> Result<Vec<SessionMeta>> {
-        self.catalog_metadata(workspace, false).await
+    pub(crate) async fn session_counts(
+        &self,
+        workspace: &str,
+    ) -> Result<genehub_proto::SessionCounts> {
+        self.check_catalog_scope(Some(workspace)).await?;
+        let catalog = self
+            .page_catalog
+            .lock()
+            .map_err(|_| anyhow!("page catalog poisoned"))?;
+        let mut counts = genehub_proto::SessionCounts::default();
+        for meta in catalog
+            .order
+            .values()
+            .filter_map(|path| catalog.files.get(path)?.meta.as_deref())
+            .filter(|meta| meta.workspace_id == workspace)
+        {
+            if meta.archived {
+                counts.archived += 1;
+            } else {
+                counts.unarchived += 1;
+            }
+        }
+        Ok(counts)
     }
 
     fn invalidate_page_catalog(&self) {
@@ -2098,18 +2108,6 @@ impl Store {
             self.validate_scope(id).await?;
         }
         Ok(())
-    }
-
-    async fn catalog_metadata(
-        &self,
-        workspace: Option<&str>,
-        strict: bool,
-    ) -> Result<Vec<SessionMeta>> {
-        self.check_catalog_scope(workspace).await?;
-        self.page_catalog
-            .lock()
-            .map_err(|_| anyhow!("page catalog poisoned"))?
-            .metadata(workspace, strict)
     }
 
     pub(super) async fn metadata_window(
@@ -4551,13 +4549,16 @@ mod project_home_tests {
     }
 
     async fn title_of(store: &Store, workspace: Option<&str>, id: &str) -> Option<String> {
-        store
-            .list_metadata(workspace)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|meta| meta.id == id)
-            .and_then(|meta| meta.title)
+        store.check_catalog_scope(workspace).await.unwrap();
+        let cached = store.page_catalog.lock().unwrap();
+        cached
+            .by_id
+            .get(id)?
+            .iter()
+            .filter_map(|path| cached.files.get(path)?.meta.as_deref())
+            .find(|meta| workspace.is_none_or(|workspace| workspace == meta.workspace_id))?
+            .title
+            .clone()
     }
 
     impl Store {

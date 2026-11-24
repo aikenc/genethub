@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ProtocolError_ } from "@genehub/workbench/client";
-import { defineSpecialty } from "../../framework/public.ts";
+import { readAllSessions, defineSpecialty } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.daemon.cold-session-read-isolation",
@@ -35,16 +35,14 @@ defineSpecialty({
     }
     // User navigation competes with other windows and Team observers. Keep
     // those real public reads in flight rather than measuring an idle daemon.
-    const background = Array.from({ length: 12 }, () => opened.client.call({
-      type: "session.list", payload: { workspaceId: null, includeArchived: true, lean: true },
-    }));
+    const background = Array.from({ length: 12 }, () => readAllSessions(opened.client, null, true));
     await new Promise(resolve => setTimeout(resolve, 50));
     const start = performance.now();
     const reply = await opened.client.call({ type: "session.get", payload: { sessionId: target, recentRounds: 1 } });
     const elapsed = performance.now() - start;
     const lists = await Promise.all(background);
     t.note(`coldSessionGetMs=${Math.round(elapsed)} unrelatedMetadataBytes=${64 * extension.length}`);
-    t.assertions.assert(lists.every(list => list?.type === "sessions" && list.data.some(session => session.id === target)), "background queries lost the native conversation");
+    t.assertions.assert(lists.every(list => Array.isArray(list) && list.some(session => session.id === target)), "background queries lost the native conversation");
     t.assertions.assert(reply?.type === "snapshot" && reply.data.summary.id === target, "wrong native conversation opened");
     t.assertions.assert(elapsed < 1000, `small cold conversation took ${Math.round(elapsed)}ms with unrelated metadata`);
     const [drafts, annotations] = await Promise.all([
@@ -114,8 +112,8 @@ defineSpecialty({
       catch (error) { refused = error instanceof ProtocolError_; }
       t.assertions.assert(refused, "invalid, deleted or unsupported conversation did not return a public protocol refusal");
     }
-    const catalog = await o.client.call({ type: "session.list", payload: { workspaceId: null, includeArchived: true, lean: true } });
-    t.assertions.assert(catalog?.type === "sessions" && catalog.data.some(s => s.id === future && Boolean(s.unsupported)) && !catalog.data.some(s => s.id === deleted), "catalog lost future-format visibility or deletion fence");
-    t.assertions.assert(catalog?.type === "sessions" && catalog.data.find(row => row.id === target)?.workspaceId === opened.data.id && catalog.data.find(row => row.id === target)?.title === copy.title, "cold point lookup and catalog disagreed on copied conversation ownership");
+    const catalog = await readAllSessions(o.client, null, true);
+    t.assertions.assert(Array.isArray(catalog) && catalog.some(s => s.id === future && Boolean(s.unsupported)) && !catalog.some(s => s.id === deleted), "catalog lost future-format visibility or deletion fence");
+    t.assertions.assert(Array.isArray(catalog) && catalog.find(row => row.id === target)?.workspaceId === opened.data.id && catalog.find(row => row.id === target)?.title === copy.title, "cold point lookup and catalog disagreed on copied conversation ownership");
   } finally { o.client.close(); o.daemon.stop(); await o.mock.stop(); }
 });

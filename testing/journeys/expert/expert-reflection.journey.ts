@@ -1,3 +1,4 @@
+import { readAllSessions } from "../../framework/public.ts";
 // The reflect session, end to end, with the shipped daemon, template, SpaceBuilder and timer hook. The front desk is
 // an ordinary session that a person talks to; the timer (every second here) counts the person's rounds and the notes
 // and starts the reflect session in its own Space when it should. Sessions use the script Agent fixture, so no model
@@ -84,9 +85,9 @@ defineJourney(
       const reflectSpace = listed.find((space) => space.name === "team-reflect" && space.agentSpace?.parentWorkspaceId === root!.id);
       t.assertions.assert(reflectSpace, "alice's reflect Space is not registered");
       const sessionsOf = async (workspaceId: string): Promise<Listed[]> => {
-        const reply = await opened.client.call({ type: "session.list", payload: { workspaceId, includeArchived: false, lean: true } });
-        if (reply?.type !== "sessions") throw new Error(`session.list returned ${reply?.type}`);
-        return reply.data as unknown as Listed[];
+        const reply = await readAllSessions(opened.client, workspaceId, false);
+        if (!Array.isArray(reply)) throw new Error(`session.list returned ${typeof reply}`);
+        return reply as unknown as Listed[];
       };
       const snapshot = async (sessionId: string): Promise<{ items: Item[]; summary: { status: string } }> => {
         const reply = await opened.client.call({ type: "session.get", payload: { sessionId } });

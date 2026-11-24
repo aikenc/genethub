@@ -1,3 +1,4 @@
+import { fixtureSessionPage } from "../protocol/fake-socket";
 import type { AgentInfo, NativeAction, Reply, Request, WorkspaceInfo } from "@genehub/proto";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -24,9 +25,9 @@ vi.mock("../protocol/summary-directory", async (original) => {
  * greyed out and no explanation. These cases exist so that cannot come back.
  */
 
-type PickerReply = Reply | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "agents"; data: AgentInfo[] };
+type PickerReply = Reply | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "agents"; data: AgentInfo[] } | { type: "session.page"; data: import("@genehub/proto").SessionPageResult[] };
 
-type PickerRequest = Request | NativeAction | { type: "hub-status" | "settings" | "agents" } | { type: "directory.list"; payload: { path: string | null } };
+type PickerRequest = Request | NativeAction | { type: "hub-status" | "settings" | "agents" | "session.page" } | { type: "directory.list"; payload: { path: string | null } };
 
 function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: never) => PickerReply>>) {
   const calls: PickerRequest[] = [];
@@ -42,7 +43,7 @@ function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: nev
     setDataChannelEnabled() {},
     setRtcEnabled() {},
     call,
-    readObject: async (scope: "directory.list" | "settings" | "hub-status" | "agents", payload: { path: string | null }) => {
+    readObject: async (scope: "directory.list" | "settings" | "hub-status" | "agents" | "session.page", payload: { path: string | null }) => {
       const result = await call(scope === "directory.list" ? { type: scope, payload } : {type: scope});
       if (result && "data" in result) return result.data;
       return null;
@@ -197,7 +198,7 @@ describe("the first run", () => {
         type: "workspace",
         data: workspace("w1", "app", "/home/me/app", true),
       }),
-      "session.list": () => ({ type: "sessions", data: [] }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
     });
     const pickDirectory = vi.fn(async () => "/home/me/app");
     await start(client, hostWith({ pickDirectory }));
@@ -229,7 +230,7 @@ describe("the first run", () => {
           ],
         },
       }),
-      "session.list": () => ({ type: "sessions", data: [] }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
     });
     const pickWorkspaceFile = vi.fn(async () => "/home/me/suite.code-workspace");
     await start(
@@ -287,7 +288,7 @@ describe("the first run", () => {
         type: "workspace",
         data: workspace("w1", "app", "/srv/app", false),
       }),
-      "session.list": () => ({ type: "sessions", data: [] }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "directory.list": (payload: { path: string | null }) => ({
         type: "directory",
         data: payload.path
@@ -324,7 +325,7 @@ describe("the first run", () => {
         type: "workspaces",
         data: [workspace("w1", "current", "/srv/current", false)],
       }),
-      "session.list": () => ({ type: "sessions", data: [] }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "directory.list": (payload: { path: string | null }) => ({
         type: "directory",
@@ -398,7 +399,7 @@ describe("the first run", () => {
           ],
         },
       }),
-      "session.list": () => ({ type: "sessions", data: [] }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "directory.list": () => ({
         type: "directory",
         data: {
@@ -433,7 +434,7 @@ describe("the first run", () => {
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace.list": () => ({ type: "workspaces", data: [] }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
-      "session.list": () => ({ type: "sessions", data: [] }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "directory.list": (payload: { path: string | null }) => {
         if (payload.path === "") {
           return {
@@ -483,7 +484,7 @@ describe("the first run", () => {
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace.list": () => ({ type: "workspaces", data: [] }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
-      "session.list": () => ({ type: "sessions", data: [] }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "directory.list": () => ({
         type: "directory",
         data: {
@@ -536,7 +537,7 @@ describe("the first run", () => {
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace.list": () => ({ type: "workspaces", data: [] }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
-      "session.list": () => ({ type: "sessions", data: [] }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "directory.list": () => ({
         type: "directory",
         data: { path: "/nope", parent: "/", directories: [], workspaceFiles: [], roots: false },
@@ -572,7 +573,7 @@ describe("the first run", () => {
         type: "workspaces",
         data: [workspace("w1", "app", "/home/me/app", true)],
       }),
-      "session.list": () => ({ type: "sessions", data: [] }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "settings": () => ({ type: "settings", data: { lanEnabled: false, presets: [], providers: [] } }),
     });
@@ -609,7 +610,7 @@ describe("the first run", () => {
         type: "workspaces",
         data: [workspace("w1", "app", "/home/me/app", true)],
       }),
-      "session.list": () => ({ type: "sessions", data: [] }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     await start(client, hostWith());
@@ -636,7 +637,7 @@ describe("the first run", () => {
         type: "workspaces",
         data: [workspace("w1", "GeneHub", "/home/me/GeneHub", false)],
       }),
-      "session.list": () => ({ type: "sessions", data: [] }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.create": () => ({ type: "session", data: session("s1", 0) }),
     });
@@ -660,7 +661,7 @@ describe("the first run", () => {
         type: "workspaces",
         data: [workspace("w1", "GeneHub", "/home/me/GeneHub", false)],
       }),
-      "session.list": () => ({ type: "sessions", data: [] }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.create": () => ({ type: "session", data: session("s1", 0) }),
     });
@@ -693,7 +694,7 @@ describe("the first run", () => {
         type: "workspaces",
         data: [workspace("w1", "GeneHub", "/home/me/GeneHub", false)],
       }),
-      "session.list": () => ({ type: "sessions", data: [] }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.create": () => ({
         type: "session",
@@ -717,10 +718,7 @@ describe("the first run", () => {
         data: [workspace("w1", "app", "/home/me/app", true)],
       }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
-      "session.list": () => ({
-        type: "sessions",
-        data: [session("older", 10), session("newest", 99), session("middle", 50)],
-      }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([session("older", 10), session("newest", 99), session("middle", 50)]) }),
     });
     (client as unknown as { subscribe: (id: string) => Promise<unknown> }).subscribe = async (
       id,
@@ -744,10 +742,7 @@ describe("the first run", () => {
         data: [workspace("w1", "app", "/home/me/app", true)],
       }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
-      "session.list": () => ({
-        type: "sessions",
-        data: [session("older", 10), session("newest", 99)],
-      }),
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([session("older", 10), session("newest", 99)]) }),
     });
     Object.assign(client, { identity: { machineId: "m_17ef85c530554af9bb7de6c19116aff0" } });
     (client as unknown as { subscribe: (id: string) => Promise<unknown> }).subscribe = async (
@@ -774,9 +769,7 @@ describe("a stopped interaction", () => {
     const { client } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace.list": () => ({ type: "workspaces", data: [project] }),
-      "session.list": () => ({
-        type: "sessions",
-        data: [
+      "session.page": () => ({ type: "session.page", data: fixtureSessionPage([
           {
             id: "s1",
             workspaceId: project.id,
@@ -787,8 +780,7 @@ describe("a stopped interaction", () => {
             archived: false,
             status: "waiting",
           },
-        ],
-      }),
+        ]) }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     await start(client, hostWith());

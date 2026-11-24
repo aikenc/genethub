@@ -1,3 +1,4 @@
+import type { SessionPageResult, SessionSummary } from "@genehub/proto";
 import { requestNameForView } from "./sync-views";
 import type {
   Call,
@@ -452,14 +453,20 @@ function immediateBytes(data: string | ArrayBuffer | ArrayBufferView | Blob): Ui
   throw new TypeError("FakeSocket only accepts synchronously readable WebSocket messages");
 }
 
+export function fixtureSessionPage(sessions: SessionSummary[]): SessionPageResult[] {
+  return [{ workspaceId: null, sessions, nextCursor: null, error: null }];
+}
+
 /** Unit-only projection for narrow store clients that do not construct a carrier. */
 export async function fixtureCatalogSource(client: Client): Promise<MachineSummary> {
   const [projects, history] = await Promise.all([
     client.call({ type: "workspace.list" }),
-    client.call({ type: "session.list", payload: { workspaceId: null, includeArchived: true, lean: true } }),
+    client.readObject?.<SessionPageResult[]>("session.page", {
+      requests: [{ workspaceId: null, cursor: null, limit: 100 }], includeArchived: true,
+    }),
   ]);
   const workspaces = projects?.type === "workspaces" ? projects.data : [];
-  const sessions = history?.type === "sessions" ? history.data : [];
+  const sessions = history?.[0]?.sessions ?? [];
   const id = client.identity?.machineId ?? "test-machine";
   const at = new Date().toISOString();
   return {

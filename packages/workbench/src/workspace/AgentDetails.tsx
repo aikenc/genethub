@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
+import type { SessionCounts, WorkspaceInfo } from "@genehub/proto";
 import { useWorkbench } from "../session/store";
 import type { Host, Endpoint } from "../host";
 import { OpenProject } from "./OpenProject";
@@ -15,19 +15,17 @@ export function AgentDetails({ workspace, deviceName, compact = false }: { works
   const connection = useWorkbench((s) => s.connection);
   const workspaces = useWorkbench((s) => s.workspaces);
   const [reload, setReload] = useState(0);
-  const [result, setResult] = useState<{ owner: string; sessions?: SessionSummary[]; error?: string } | null>(null);
+  const [result, setResult] = useState<{ owner: string; counts?: SessionCounts; error?: string } | null>(null);
   useEffect(() => {
     let cancelled = false;
     setResult(null);
     if (!client || connection !== "ready") return;
-    void client.call({ type: "session.list", payload: { workspaceId: workspace.id, includeArchived: true, lean: true } }).then((reply) => {
-      if (cancelled) return;
-      if (reply?.type !== "sessions") throw new Error("设备未返回会话数量");
-      setResult({ owner: workspace.id, sessions: reply.data.filter((s) => s.workspaceId === workspace.id) });
+    void client.readObject<SessionCounts>("workspace.sessionCounts", { workspaceId: workspace.id }).then((counts) => {
+      if (!cancelled) setResult({ owner: workspace.id, counts });
     }).catch((e) => { if (!cancelled) setResult({ owner: workspace.id, error: e instanceof Error ? e.message : "读取失败" }); });
     return () => { cancelled = true; };
   }, [client, connection, workspace.id, reload]);
-  const rows = result?.owner === workspace.id ? result.sessions : undefined;
+  const counts = result?.owner === workspace.id ? result.counts : undefined;
   const components = workspace.agentSpace?.components.filter((c) => c.enabled).map((c) => c.role ? `${c.componentId} · ${c.role}` : c.componentId) ?? [];
   const parent = workspaces.find((w) => w.id === workspace.agentSpace?.parentWorkspaceId);
   const worktreeDir = workspace.folders.find((f) => f.root !== workspace.root)?.root;
@@ -40,7 +38,7 @@ export function AgentDetails({ workspace, deviceName, compact = false }: { works
       {workspace.workspaceFile && <Fact label="工作区文件">{workspace.workspaceFile}</Fact>}
       {parent && <Fact label="上级项目">{parent.name}</Fact>}
       <Fact label="会话数量">
-        {rows ? <span>{rows.length} 个 · 未归档 {rows.filter((s) => !s.archived).length} · 已归档 {rows.filter((s) => s.archived).length}</span> : <span>{connection !== "ready" ? "设备未连接，暂时无法读取" : result?.error ? "读取失败" : "正在读取…"}</span>}
+        {counts ? <span>{counts.unarchived + counts.archived} 个 · 未归档 {counts.unarchived} · 已归档 {counts.archived}</span> : <span>{connection !== "ready" ? "设备未连接，暂时无法读取" : result?.error ? "读取失败" : "正在读取…"}</span>}
         <button type="button" disabled={connection !== "ready"} className="ml-2 min-h-8 text-xs text-accent disabled:opacity-40" onClick={() => setReload((n) => n + 1)}>刷新数量</button>
         {result?.owner === workspace.id && result.error && <p role="alert" className="mt-1 break-words text-xs text-danger">{result.error}</p>}
       </Fact>

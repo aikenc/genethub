@@ -1,3 +1,4 @@
+import { readAllSessions } from "../../framework/public.ts";
 // A script that coordinates Sessions needs two things the platform did not
 // give it: a way to tell a Session something that is NOT a request (so it does
 // not interrupt the Session's work or undo a pause the person set), and a
@@ -94,12 +95,9 @@ async function snapshot(session: Session): Promise<SessionSnapshot> {
 }
 
 async function sessionIds(session: Session): Promise<string[]> {
-  const reply = await session.client.call({
-    type: "session.list",
-    payload: { workspaceId: session.workspaceId, includeArchived: false, lean: true },
-  });
-  if (reply?.type !== "sessions") throw new Error(`session.list returned ${reply?.type}`);
-  return reply.data.map((entry) => entry.id);
+  const reply = await readAllSessions(session.client, session.workspaceId, false);
+  if (!Array.isArray(reply)) throw new Error(`session.list returned ${typeof reply}`);
+  return reply.map((entry) => entry.id);
 }
 
 const prompts = (session: Session) => session.journal().filter((entry) => entry.event === "prompt").length;

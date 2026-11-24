@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { defineSpecialty, readControlledAgentJournal } from "../../framework/public.ts";
+import { readAllSessions, defineSpecialty, readControlledAgentJournal } from "../../framework/public.ts";
 import { openScaleFleet } from "../../framework/flows/branches/scale-fleet.ts";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -24,7 +24,7 @@ for (const [runningPerMachine, watchedPerMachine] of [[5, 5], [8, 8], [20, 8]] a
   stages: ["fleet", "load", "recover"], expectedDurationMs: 180000, timeoutMs: 360000,
   resources: { environments: 1, cpu: 12, memoryMb: 16384, io: 2, browser: 0, pool: "exclusive" },
   surfaces: ["daemon", "relay", "agent-sdk", "workbench-client", "tcp"],
-  productInterfaces: ["@genehub/workbench/client", "workspace.list", "session.list", "subscribe", "asset.preview"],
+  productInterfaces: ["@genehub/workbench/client", "workspace.list", "session.page", "subscribe", "asset.preview"],
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"], retention: true,
 }, async t => {
   let measuring = false;
@@ -37,7 +37,7 @@ for (const [runningPerMachine, watchedPerMachine] of [[5, 5], [8, 8], [20, 8]] a
         const { requestId, phase, durationMs, firstByteMs, transferMs } = event.detail;
         previewOperations.push({ machine, requestId, phase, at: Date.parse(event.at), durationMs, firstByteMs, transferMs });
       }
-      if (!measuring || event.kind !== "operation" || !["workspace.list", "session.list"].includes(String(event.detail.operation)) || typeof event.detail.requestId !== "string") return;
+      if (!measuring || event.kind !== "operation" || !["workspace.list", "session.page"].includes(String(event.detail.operation)) || typeof event.detail.requestId !== "string") return;
       const id = event.detail.requestId;
       if (event.detail.phase === "start") started.set(id, { machine, operation: String(event.detail.operation), at: Date.parse(event.at) });
       else if (event.detail.phase === "finish") {
@@ -99,17 +99,17 @@ for (const [runningPerMachine, watchedPerMachine] of [[5, 5], [8, 8], [20, 8]] a
           let running = 0, bytes = 0, elapsed: number;
           try {
             const reply = sessions
-              ? await node.control.call({ type: "session.list", payload: { workspaceId: null, includeArchived: false, lean: true } })
+              ? await readAllSessions(node.control, null, false)
               : await node.control.call({ type: "workspace.list" });
             elapsed = performance.now() - began;
             bytes = Buffer.byteLength(JSON.stringify(reply) ?? "");
             if (sessions) {
-              if (reply?.type !== "sessions") errors++;
+              if (!Array.isArray(reply)) errors++;
               else {
-                if (reply.data.length !== 20 || node.sessions.some(id => !reply.data.some(s => s.id === id))) wrongCatalogs++;
-                running = reply.data.filter(s => s.status === "running").length;
+                if (reply.length !== 20 || node.sessions.some(id => !reply.some(s => s.id === id))) wrongCatalogs++;
+                running = reply.filter(s => s.status === "running").length;
               }
-            } else if (reply?.type !== "workspaces") errors++;
+            } else if (Array.isArray(reply) || reply?.type !== "workspaces") errors++;
           } catch { elapsed = performance.now() - began; errors++; }
           timings[sessions ? "sessions" : "workspaces"].push(elapsed);
           replyBytes[sessions ? "sessions" : "workspaces"].push(bytes);
@@ -165,7 +165,7 @@ for (const [runningPerMachine, watchedPerMachine] of [[5, 5], [8, 8], [20, 8]] a
         ingressToHandlerMs: serverEndAt !== null && serverMs !== null && typeof began?.at === "number" ? serverEndAt - serverMs - began.at : null,
         native: Object.fromEntries(["worker_wait_us", "scan_us", "scan_open_us", "scan_read_us", "scan_hash_us", "scan_probe_us", "scan_snapshot_us", "scan_yield_us", "scan_steps", "send_us", "read_us", "write_budget_us", "write_enqueue_us", "write_completion_us", "write_actor_queue_us", "write_actor_send_us", "write_wake_us", "finish_us"].map(key => [key, field(stage, key)])) }));
     }
-    for (const operation of ["workspace.list", "session.list"]) {
+    for (const operation of ["workspace.list", "session.page"]) {
       const causal = measured.filter(call => call.operation === operation).sort((a, b) => b.duration - a.duration).slice(0, 1).map(call => {
         const lines = logs[call.machine]!.filter(line => line.includes(call.requestId));
         const find = (name: string) => lines.find(line => line.includes(name));
@@ -191,15 +191,15 @@ for (const [runningPerMachine, watchedPerMachine] of [[5, 5], [8, 8], [20, 8]] a
       // accepting an input is not a completion receipt. The case budget stays.
       await t.tools.waitUntil(async () => {
         const completed = await Promise.all(fleet.nodes.map(async node => {
-          const reply = await node.control.call({ type: "session.list", payload: { workspaceId: null, includeArchived: false, lean: true } });
-          return reply?.type === "sessions" && node.sessions.slice(0, runningPerMachine)
-            .every(id => reply.data.some(session => session.id === id && session.status === "idle"));
+          const reply = await readAllSessions(node.control, null, false);
+          return Array.isArray(reply) && node.sessions.slice(0, runningPerMachine)
+            .every(id => reply.some(session => session.id === id && session.status === "idle"));
         }));
         return completed.every(Boolean);
       }, 60000);
       await Promise.all(fleet.nodes.map(async node => {
-        const catalog = await node.control.call({ type: "session.list", payload: { workspaceId: null, includeArchived: false, lean: true } });
-        if (catalog?.type === "sessions") catalogCount += catalog.data.length;
+        const catalog = await readAllSessions(node.control, null, false);
+        if (Array.isArray(catalog)) catalogCount += catalog.length;
         for (let i = 0; i < node.sessions.length; i++) {
           const reply = await node.client.call({ type: "session.get", payload: { sessionId: node.sessions[i]!, recentRounds: 1 } });
           if (reply?.type !== "snapshot") continue;

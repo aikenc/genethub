@@ -1,3 +1,4 @@
+import { fixtureSessionPage } from "../protocol/fake-socket";
 import type { Client } from "../protocol/client";
 import type {
   AgentInfo,
@@ -245,15 +246,14 @@ describe("switching from the sidebar", () => {
         observeObject: () => () => {},
         onEvent: () => () => {},
         onPty: () => () => {},
-        readObject: async (scope: string) => scope === "agents" ? [agent(remote ? "claude" : "codex", !remote)]
+        readObject: async (scope: string) => scope === "session.page" ? fixtureSessionPage([summary])
+          : scope === "agents" ? [agent(remote ? "claude" : "codex", !remote)]
           : {presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor(remote ? "claude" : "codex")},
         call: async (request: Request): Promise<Reply | null> => {
           calls.push(request);
           switch (request.type) {
             case "workspace.list":
               return { type: "workspaces", data: [remote ? remoteWorkspace : sourceWorkspace] };
-            case "session.list":
-              return { type: "sessions", data: [summary] };
             case "session.forkExport":
               return {
                 type: "forkTransfer",
@@ -438,15 +438,14 @@ describe("switching from the sidebar", () => {
       observeObject: () => () => {},
       onEvent: () => () => {},
       onPty: () => () => {},
-      readObject: async (scope: string) => scope === "agents" ? [cursor]
+      readObject: async (scope: string) => scope === "session.page" ? fixtureSessionPage([sourceSession])
+        : scope === "agents" ? [cursor]
         : {presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor("cursor")},
       call: async (request: Request): Promise<Reply | null> => {
         calls.push(request);
         switch (request.type) {
           case "workspace.list":
             return { type: "workspaces", data: [workspace] };
-          case "session.list":
-            return { type: "sessions", data: [sourceSession] };
           case "session.fork":
             return { type: "session", data: forkedSession };
           default:

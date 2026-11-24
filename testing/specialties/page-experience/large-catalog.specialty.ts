@@ -1,4 +1,4 @@
-import { defineSpecialty, daemonEndpoint, openWorkbenchPage, registerControlledAgent, readControlledAgentJournal, startSharedBottleneck } from "../../framework/public.ts";
+import { readAllSessions, defineSpecialty, daemonEndpoint, openWorkbenchPage, registerControlledAgent, readControlledAgentJournal, startSharedBottleneck } from "../../framework/public.ts";
 
 type Observed = { at: number; operation?: string; phase?: string; outcome?: string; sessionId?: string; requestId?: string; epoch?: number; lane?: string; state?: string };
 declare global { interface Window { catalogEvidence: Observed[] } }
@@ -11,7 +11,7 @@ defineSpecialty({
   tags: ["page-experience", "large-catalog", "team-scale"], runner: "playwright", llm: { default: "none" },
   expectedDurationMs: 120000, timeoutMs: 300000,
   resources: { environments: 1, cpu: 3, memoryMb: 4096, io: 1, browser: 1, pool: "browser" },
-  surfaces: ["workbench-ui", "daemon", "agent-sdk", "tcp"], productInterfaces: ["@genehub/workbench", "workspace.list", "session.list", "subscribe", "unsubscribe"],
+  surfaces: ["workbench-ui", "daemon", "agent-sdk", "tcp"], productInterfaces: ["@genehub/workbench", "workspace.list", "session.page", "subscribe", "unsubscribe"],
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"], retention: true,
 }, async t => {
   const agent = registerControlledAgent(t.env, { id: "catalog-agent", profile: "flood-events", floods: 200, delayMs: 1000 });
@@ -29,8 +29,8 @@ defineSpecialty({
       }));
       ids.push(...batch);
     }
-    const listed = await opened.client.call({ type: "session.list", payload: { workspaceId: null, includeArchived: false, lean: true } });
-    t.assertions.assert(listed?.type === "sessions" && listed.data.length === 802, "fixture did not contain exactly 802 sessions");
+    const listed = await readAllSessions(opened.client, null, false);
+    t.assertions.assert(Array.isArray(listed) && listed.length === 802, "fixture did not contain exactly 802 sessions");
     // This page scenario shapes a real local carrier. Both relay legs and
     // aggregate channel fairness are independently covered by team-mixed.
     link = await startSharedBottleneck(daemonEndpoint(opened.daemon).url, { bandwidthMbps: 5, rttMs: 200 });
@@ -69,13 +69,13 @@ defineSpecialty({
     await t.tools.waitUntil(() => readControlledAgentJournal(agent).filter(e => e.event === "answered").length === 7, 15000);
     const answeredAt = Date.now();
     // Refresh through the real directory control, then cut its in-flight
-    // incremental synchronization; the current UI does not poll session.list.
+    // incremental synchronization; the current UI does not poll session.page.
     await page.waitForTimeout(6500);
     await list.getByRole("button", { name: "列表选项", exact: true }).click();
     await list.getByRole("menuitem", { name: "刷新列表", exact: true }).click();
     await t.tools.waitUntil(() => page.evaluate(() => {
       const active = new Set<string>();
-      for (const e of window.catalogEvidence) if ((e.operation === "catalog.sync" || e.operation === "session.list" || e.operation === "workspace.list") && e.requestId) {
+      for (const e of window.catalogEvidence) if ((e.operation === "catalog.sync" || e.operation === "session.page" || e.operation === "workspace.list") && e.requestId) {
         if (e.phase === "start") active.add(e.requestId);
         else if (e.phase === "finish") active.delete(e.requestId);
       }
@@ -111,10 +111,10 @@ defineSpecialty({
     const body = await opened.client.call({ type: "session.get", payload: { sessionId: ids[6]!, recentRounds: 1 } });
     t.assertions.assert(body?.type === "snapshot", "last selected session disappeared");
     t.note(JSON.stringify({ catalog: 802, visited: 7, activeBody, burstWorkspacePeak: peak(beforeCut.filter(e => e.at >= mark), "workspace.list"),
-      workspacePeak: peak(events, "workspace.list"), sessionPeak: peak(events, "session.list"), catalogSyncPeak: peak(events, "catalog.sync"),
+      workspacePeak: peak(events, "workspace.list"), sessionPeak: peak(events, "session.page"), catalogSyncPeak: peak(events, "catalog.sync"),
       recoveryWorkspaceReads: afterCut.filter(e => e.operation === "workspace.list" && e.phase === "start").length,
       sourcePrompts: readControlledAgentJournal(agent).filter(e => e.event === "prompt").length, answered: 7 }));
-    t.note(JSON.stringify({ catalogSequence: events.filter(e => e.at >= mark && (e.state || e.operation === "workspace.list" || e.operation === "session.list"))
+    t.note(JSON.stringify({ catalogSequence: events.filter(e => e.at >= mark && (e.state || e.operation === "workspace.list" || e.operation === "session.page"))
       .slice(-24).map(e => ({ ms: e.at - mark, op: e.operation, phase: e.phase, state: e.state, epoch: e.epoch })), cutAtMs: cutAt - mark }));
     await page.getByText(/f199\b/).first().waitFor();
     // A task's completion can legitimately refresh the Workspace catalog after
@@ -122,7 +122,7 @@ defineSpecialty({
     // retain the first cut to test an RPC that survives physical recovery.
     await t.tools.waitUntil(() => page.evaluate(answeredAt => {
       const events = window.catalogEvidence;
-      const catalog = events.filter(e => e.operation === "catalog.sync" || e.operation === "session.list" || e.operation === "workspace.list");
+      const catalog = events.filter(e => e.operation === "catalog.sync" || e.operation === "session.page" || e.operation === "workspace.list");
       const active = new Set<string>();
       for (const e of catalog) if (e.requestId) {
         if (e.phase === "start") active.add(e.requestId);
@@ -136,9 +136,9 @@ defineSpecialty({
     await page.waitForTimeout(6500);
     const finalEvents = await page.evaluate(() => window.catalogEvidence);
     const quietWorkspaceReads = finalEvents.slice(quietOffset).filter(e => (e.operation === "catalog.sync" || e.operation === "workspace.list") && e.phase === "start").length;
-    t.note(JSON.stringify({ phase: "quiescent-recovery", quietWorkspaceReads, workspacePeak: peak(finalEvents, "workspace.list"), sessionPeak: peak(finalEvents, "session.list"), catalogSyncPeak: peak(finalEvents, "catalog.sync") }));
+    t.note(JSON.stringify({ phase: "quiescent-recovery", quietWorkspaceReads, workspacePeak: peak(finalEvents, "workspace.list"), sessionPeak: peak(finalEvents, "session.page"), catalogSyncPeak: peak(finalEvents, "catalog.sync") }));
     t.assertions.assert(activeBody === 1, "background tabs retained body consumers after seven real page visits");
-    t.assertions.assert(peak(finalEvents, "workspace.list") <= 1 && peak(finalEvents, "session.list") <= 1 && peak(finalEvents, "catalog.sync") <= 1, "same-page catalog requests overlapped");
+    t.assertions.assert(peak(finalEvents, "workspace.list") <= 1 && peak(finalEvents, "session.page") <= 1 && peak(finalEvents, "catalog.sync") <= 1, "same-page catalog requests overlapped");
     t.assertions.assert(quietWorkspaceReads <= 1, "quiescent physical recovery triggered repeated workspace hydration");
     t.assertions.assert(await list.locator(".conversation-row").count() === 802 && readControlledAgentJournal(agent).filter(e => e.event === "prompt").length === 7, "recovery lost directory rows or repeated source tasks");
   } finally {

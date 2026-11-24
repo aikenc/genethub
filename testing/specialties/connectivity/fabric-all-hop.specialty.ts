@@ -1,3 +1,4 @@
+import { readAllSessions } from "../../framework/public.ts";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -39,7 +40,7 @@ for (const v of variants) defineSpecialty({
   const management: Array<{ at: number; peer: number; requestId: string; operation: string; elapsed: number; outcome: unknown }> = [];
   const uploadEvents: Array<{ at: number; peer: number; requestId: string; phase: unknown; outcome: unknown }> = [];
   const pool = await openFabricPool(t, v.nodes, v.browsers, v.both, false, (event, peer) => {
-    if (v.scenario === "hot-drop" && event.kind === "operation" && ["workspace.list", "session.list"].includes(String(event.detail.operation)) && typeof event.detail.requestId === "string") {
+    if (v.scenario === "hot-drop" && event.kind === "operation" && ["workspace.list", "session.page"].includes(String(event.detail.operation)) && typeof event.detail.requestId === "string") {
       const requestId = event.detail.requestId, key = `${peer}:${requestId}`;
       if (event.detail.phase === "start" && managementStarts.size < 64) managementStarts.set(key, { at: Date.parse(event.at), peer, requestId, operation: String(event.detail.operation) });
       else if (event.detail.phase === "finish") {
@@ -125,7 +126,10 @@ for (const v of variants) defineSpecialty({
     const rpc: number[] = []; const wire: number[][] = []; let errors=0;
     while (performance.now()-start < (narrow ? 26000 : 20000)) {
       const began = performance.now();
-      try { const reply = await control.call({ type: rpc.length%2 ? "session.list" : "workspace.list", ...(rpc.length%2 ? { payload: { workspaceId: null, includeArchived: false, lean: true } } : {}) } as Parameters<typeof control.call>[0]); if (reply?.type !== "workspaces" && reply?.type !== "sessions") errors++; }
+      try {
+        if (rpc.length % 2) await readAllSessions(control, null, false);
+        else if ((await control.call({ type: "workspace.list" }))?.type !== "workspaces") errors++;
+      }
       catch { errors++; }
       rpc.push(performance.now()-began);
       if (v.scenario === "duplex" && wire.length < 8 && performance.now()-start >= (wire.length + 1) * 2000) {

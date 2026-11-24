@@ -141,10 +141,15 @@ defineSpecialty({
         visitorKey: crypto.randomUUID(), operation: { kind: "draft", id: secondId } } });
     } catch { foreignDraftRejected = true; }
     t.assertions.assert(foreignDraftRejected, "another browser with the same share received the visitor's feedback draft");
-    for (const request of [{ type: "workspace.list" as const }, { type: "session.list" as const, payload: { workspaceId: opened.workspaceId, includeArchived: false, lean: true } }, {type:"pty.open" as const,payload:{workspaceId:opened.workspaceId,cols:80,rows:24}}]) {
+    for (const request of [{ type: "workspace.list" as const }, { type: "scope.read" as const, payload: { scope: "session.page", query: { requests: [{ workspaceId: opened.workspaceId, cursor: null, limit: 10 }] }, watch: false, known: null } }, {type:"pty.open" as const,payload:{workspaceId:opened.workspaceId,cols:80,rows:24}}]) {
       let denied = false; try { await shared.call(request); } catch { denied = true; }
       t.assertions.assert(denied, `share admitted machine RPC ${request.type}`);
     }
+    const sharedWorkspaceId = opened.workspaceId;
+    await t.assertions.expectProtocolCode(
+      () => shared!.readObject("workspace.sessionCounts", { workspaceId: sharedWorkspaceId }),
+      "forbidden",
+    );
     let settingsDenied = false;
     try { await shared.readObject("settings"); } catch { settingsDenied = true; }
     t.assertions.assert(settingsDenied, "share admitted the settings sync source");

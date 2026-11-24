@@ -90,10 +90,10 @@
     "speech-capabilities": "capabilities",
     "speech.context.preview": "context",
     "speech.runtime.probe": "status",
-    "update": "download"
+    "update": "download",
+    "workspace.sessionCounts": "counts"
   },
   "reads": {
-    "session.list": "session-list",
     "workspace.list": "workspace-list"
   },
   "scopes": [
@@ -118,7 +118,6 @@
     "providers",
     "round.trunk.list",
     "round.trunk.read",
-    "session-list",
     "session.changes",
     "session.components",
     "session.context",
@@ -137,7 +136,8 @@
     "speech.context.preview",
     "speech.runtime.probe",
     "update",
-    "workspace-list"
+    "workspace-list",
+    "workspace.sessionCounts"
   ],
-  "webProtocol": 29
+  "webProtocol": 30
 }

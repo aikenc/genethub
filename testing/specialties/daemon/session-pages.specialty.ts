@@ -1,21 +1,21 @@
-import type { SessionPageResult } from "@genehub/proto";
+import type { SessionCounts, SessionPageResult } from "@genehub/proto";
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SessionPageRequest } from "@genehub/proto";
-import { defineSpecialty, daemonEndpoint, openWorkbenchPage } from "../../framework/public.ts";
+import { readAllSessions, defineSpecialty, daemonEndpoint, openWorkbenchPage } from "../../framework/public.ts";
 
 const shared = {
   tags: ["core", "session-pages", "session-read"], llm: { default: "none" as const },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   surfaces: ["daemon", "filesystem", "workbench-client"],
-  productInterfaces: ["session.page", "session.list", "session.updateMeta", "session.delete", "workspace.remove"],
+  productInterfaces: ["session.page", "workspace.sessionCounts", "session.updateMeta", "session.delete", "workspace.remove"],
 };
 
 defineSpecialty({ ...shared,
   id: "specialty.daemon.legacy-catalog-reconciliation",
-  title: "Legacy readers reuse a bounded catalog without weakening strict pages or hiding writes",
-  oracle: "With 1500 real external records a warm legacy read keeps its observed snapshot until reconciliation, strict pages still report corrupt metadata, records created next to a session this daemon just wrote reconcile within 12 seconds, an in-place edit by another process within the 30s cold period, and committed rename/delete appear immediately",
-  catches: ["each sequential observer rescans all history", "tolerant legacy cache hides a strict page error", "cache never reconciles external writers", "committed mutation leaves cached stale history"],
+  title: "Project counts and history share metadata while pages report corrupt records",
+  oracle: "With 1500 external records, paged history and project totals agree before and after file edits. The scoped count remains available when strict history reports corrupt metadata. A committed rename, archive or delete is reflected immediately.",
+  catches: ["each sequential observer rescans all history", "tolerant counts hide a strict page error", "cache never reconciles external writers", "committed mutation leaves cached stale history"],
   tags: ["core", "session-pages", "session-read", "catalog-pressure"],
   expectedDurationMs: 45_000, timeoutMs: 150_000,
   resources: { environments: 1, cpu: 1, memoryMb: 768, io: 2, browser: 0, pool: "standard" },
@@ -33,15 +33,10 @@ defineSpecialty({ ...shared,
     }
     const target = "s_catalog_external_0";
     const targetFile = join(home, target, "meta.json");
-    const corrupt = join(home, "s_catalog_corrupt"); mkdirSync(corrupt);
-    const corruptFile = join(corrupt, "meta.json"); writeFileSync(corruptFile, "{");
-    const listed = async () => {
-      const r = await o.client.call({ type: "session.list", payload: {
-        workspaceId: null, includeArchived: true, lean: true,
-      } });
-      if (r?.type !== "sessions") throw Error("legacy catalog reply missing");
-      return r.data;
-    };
+    const listed = () => readAllSessions(o.client, null, true);
+    const counts = () => o.client.readObject<SessionCounts>("workspace.sessionCounts", {
+      workspaceId: o.workspaceId,
+    });
     const coldStart = performance.now();
     // Other real readers (including built-in Agents) may have refreshed the
     // snapshot during setup. External writers have a bounded reconciliation
@@ -56,35 +51,45 @@ defineSpecialty({ ...shared,
     const coldMs = performance.now() - coldStart;
     t.note(`external reconciliation: initial=${initialCount}, observed=${first.length}, elapsedMs=${Math.round(coldMs)}`);
     t.assertions.assert(first.length === 1501 && first.some(s => s.id === target && s.title === "external 0"),
-      `legacy catalog lost compatible records or admitted corrupt metadata: count=${first.length}, target=${JSON.stringify(first.find(s => s.id === target) ?? null)}, coldMs=${Math.round(coldMs)}`);
+      `catalog missed compatible external records: count=${first.length}, target=${JSON.stringify(first.find(s => s.id === target) ?? null)}, coldMs=${Math.round(coldMs)}`);
     const changed = { ...JSON.parse(readFileSync(targetFile, "utf8")), title: "external writer changed" };
     writeFileSync(targetFile, JSON.stringify(changed));
     const warmStart = performance.now();
     const warm = await listed();
     t.assertions.assert(warm.some(s => s.id === target && s.title === "external 0"),
       "the next observer rescanned external metadata instead of reusing its bounded snapshot");
-    const page = await o.client.readObject<SessionPageResult[]>("session.page", {
-      requests: [{ workspaceId: null, limit: 10, cursor: null }], includeArchived: true,
-    });
-    t.assertions.assert(Array.isArray(page) && Boolean(page[0]?.error),
-      "a tolerant legacy snapshot suppressed the strict page corruption error");
-    unlinkSync(corruptFile);
     const warmMs = performance.now() - warmStart;
     await t.tools.waitUntil(async () => (await listed()).some(s => s.id === target && s.title === changed.title), 35_000);
+
+    const corrupt = join(home, "s_catalog_corrupt"); mkdirSync(corrupt);
+    const corruptFile = join(corrupt, "meta.json"); writeFileSync(corruptFile, "{");
+    const page = () => o.client.readObject<SessionPageResult[]>("session.page", {
+      requests: [{ workspaceId: o.workspaceId, limit: 10, cursor: null }], includeArchived: true,
+    });
+    await t.tools.waitUntil(async () => Boolean((await page())[0]?.error), 12_000);
+    const whileCorrupt = await counts();
+    t.assertions.assert(whileCorrupt.unarchived === 1501 && whileCorrupt.archived === 0,
+      "corrupt metadata changed the project count or hid compatible sessions");
+    t.assertions.assert(Boolean((await page())[0]?.error), "a project count suppressed the strict page error");
+    unlinkSync(corruptFile);
+    await t.tools.waitUntil(async () => !(await page())[0]?.error, 12_000);
     await o.client.call({ type: "session.updateMeta", payload: { sessionId: target, title: "committed rename" } });
     t.assertions.assert((await listed()).some(s => s.id === target && s.title === "committed rename"),
-      "warm legacy catalog hid a committed rename");
+      "warm catalog hid a committed rename");
+    await o.client.call({ type: "session.updateMeta", payload: { sessionId: target, archived: true } });
+    const archived = await counts();
+    t.assertions.assert(archived.unarchived === 1500 && archived.archived === 1, "archiving did not move the same session between counts");
     await o.client.call({ type: "session.delete", payload: { sessionId: target } });
-    t.assertions.assert(!(await listed()).some(s => s.id === target), "warm legacy catalog resurrected a deleted session");
-    t.note(`1500 external records: cold=${Math.round(coldMs)}ms warm-and-strict-error=${Math.round(warmMs)}ms; external reconciliation and immediate mutations verified`);
+    t.assertions.assert(!(await listed()).some(s => s.id === target) && (await counts()).archived === 0, "a deleted session reappeared in a warm catalog");
+    t.note(`1500 external records: cold=${Math.round(coldMs)}ms warm=${Math.round(warmMs)}ms; external reconciliation and immediate mutations verified`);
   } finally { o.client.close(); o.daemon.stop(); await o.mock.stop(); }
 });
 
 defineSpecialty({ ...shared,
   id: "specialty.daemon.session-pages-contract",
   title: "Session pages are bounded, complete and immediately reflect writes, deletions and registry edits",
-  oracle: "Static page concatenation equals native full-list IDs; warm pages reflect real public mutations, external metadata becomes visible after reconciliation, and malformed scope/cursor/size requests never masquerade as successful empty data",
-  catches: ["page truncates legacy list", "cursor loses equal-time records", "cached deletion resurrects", "scope removal leaves cached sessions visible", "equal-time page boundaries lose records"],
+  oracle: "Static pages use the same IDs across different page sizes; warm pages reflect real public mutations, external metadata becomes visible after reconciliation, and malformed scope/cursor/size requests never masquerade as successful empty data",
+  catches: ["page boundaries lose a session", "cursor loses equal-time records", "cached deletion resurrects", "scope removal leaves cached sessions visible", "equal-time page boundaries lose records"],
   expectedDurationMs: 20_000, timeoutMs: 120_000,
 }, async t => {
   const o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
@@ -114,9 +119,9 @@ defineSpecialty({ ...shared,
       writeFileSync(file, JSON.stringify({ ...meta, titleLocked: true, updatedAtMs: tiedAt }));
     }
     await new Promise(resolve => setTimeout(resolve, 5100));
-    const listed = await o.client.call({ type: "session.list", payload: { workspaceId: o.workspaceId, includeArchived: true, lean: true } });
+    const listed = await readAllSessions(o.client, o.workspaceId, true);
     const pages = await all();
-    t.assertions.assert(listed?.type === "sessions" && pages.length === 25 && new Set(pages).size === 25 && pages.every(id => ids.includes(id)), "pagination lost/duplicated native history or changed legacy list");
+    t.assertions.assert(listed.length === 25 && pages.length === 25 && new Set(pages).size === 25 && pages.every(id => ids.includes(id) && listed.some(row => row.id === id)), "pagination lost or duplicated native history");
     t.assertions.assert(pages.join(",") === [...ids].sort().reverse().join(","), "equal-time cursor did not preserve deterministic ID order");
     const target = ids[0]!;
     await o.client.call({ type: "session.updateMeta", payload: { sessionId: target, title: "warm catalog changed" } });

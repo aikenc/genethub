@@ -752,23 +752,6 @@ async fn dispatch(
                 .map_err(|error| agent_error(state, &agent_id, error))
         }).await,
 
-        Request::SessionList {
-            workspace_id,
-            include_archived,
-            lean,
-        } => Box::pin(async move {
-            match state
-                .sessions
-                .list_with_projection(workspace_id.as_deref(), include_archived, lean)
-                .await
-            {
-                Ok(sessions) => {
-                    Ok(Reply::Sessions(sessions))
-                }
-                Err(error) => failed(error),
-            }
-        }).await,
-
         Request::SessionGet {
             session_id,
             summary_only,
