@@ -14,31 +14,66 @@ const SIGNAL_CHECK: Duration = Duration::from_millis(150);
 /// Sparse reconciliation covers notifications lost by a backing filesystem.
 const CONTROL_RECONCILIATION: Duration = Duration::from_secs(120);
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) struct TreeQuery {
-    pub workspace_id: String,
-    pub path: Option<String>,
-    pub depth: Option<u32>,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize)]
+#[serde(
+    tag = "mode",
+    content = "query",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub(super) enum View {
-    Tree(TreeQuery),
-    Git(String),
+    FileTree {
+        workspace_id: String,
+        path: Option<String>,
+        depth: Option<u32>,
+    },
+    Git {
+        workspace_id: String,
+    },
 }
 
 impl View {
+    pub(super) async fn snapshot(&self, state: &crate::state::Shared) -> anyhow::Result<Objects> {
+        match self {
+            Self::FileTree {
+                workspace_id,
+                path,
+                depth,
+            } => {
+                let tree = state
+                    .workspaces
+                    .tree(workspace_id, path.as_deref(), depth.unwrap_or(2).min(8))
+                    .await?;
+                let mut objects = Objects::from([("root".into(), json!(tree.path))]);
+                append_node(tree, &mut objects)?;
+                Ok(objects)
+            }
+            Self::Git { workspace_id } => {
+                let root = state.workspaces.get(workspace_id).await?.root;
+                let mut status = serde_json::to_value(crate::git::status(&root).await?)?;
+                let mut objects = genehub_proto::session_views::project_rows(
+                    &mut status,
+                    &[("changes", &["/path", "/staged"])],
+                );
+                objects.insert("status".into(), status);
+                Ok(objects)
+            }
+        }
+    }
+
     async fn watch_paths(
         &self,
         state: &crate::state::Shared,
     ) -> anyhow::Result<Vec<(PathBuf, bool)>> {
         match self {
-            Self::Tree(query) => {
-                if let Some(path) = &query.path {
-                    let resolved = state.workspaces.resolve(&query.workspace_id, path).await?;
+            Self::FileTree {
+                workspace_id, path, ..
+            } => {
+                if let Some(path) = path {
+                    let resolved = state.workspaces.resolve(workspace_id, path).await?;
                     Ok(vec![(resolved.absolute, false)])
                 } else {
-                    let workspace = state.workspaces.get(&query.workspace_id).await?;
+                    let workspace = state.workspaces.get(workspace_id).await?;
                     Ok(workspace
                         .folders
                         .into_iter()
@@ -46,21 +81,19 @@ impl View {
                         .collect())
                 }
             }
-            Self::Git(workspace) => {
-                let root = state.workspaces.get(workspace).await?.root;
-                let mut paths = vec![(root.clone(), true)];
-                if let Some(git_dir) = crate::git::linked_git_dir(&root) {
-                    paths.push((git_dir, false));
-                }
-                Ok(paths)
+            Self::Git { workspace_id } => {
+                let root = state.workspaces.get(workspace_id).await?.root;
+                let git_dir = crate::git::linked_git_dir(&root);
+                Ok(std::iter::once((root, true))
+                    .chain(git_dir.map(|path| (path, false)))
+                    .collect())
             }
         }
     }
 
     fn workspace(&self) -> &str {
         match self {
-            Self::Tree(query) => &query.workspace_id,
-            Self::Git(workspace) => workspace,
+            Self::FileTree { workspace_id, .. } | Self::Git { workspace_id } => workspace_id,
         }
     }
 }
@@ -155,13 +188,6 @@ impl WorkspaceViews {
             }
         }
     }
-}
-
-pub(super) fn tree_objects(tree: FileNode) -> anyhow::Result<Objects> {
-    let mut objects = Objects::new();
-    objects.insert("root".into(), json!(tree.path));
-    append_node(tree, &mut objects)?;
-    Ok(objects)
 }
 
 fn append_node(mut node: FileNode, objects: &mut Objects) -> anyhow::Result<()> {

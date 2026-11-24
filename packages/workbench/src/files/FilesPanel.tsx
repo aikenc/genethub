@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { warnOp } from "../session/op-log";
 import { currentWorkspace, useWorkbench } from "../session/store";
+import { fileTreeFromSync } from "../protocol/sync-views";
 import { FileTree } from "./FileTree";
 
 type Clipboard = {
@@ -53,7 +54,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
 
   const observe = useCallback((path: string | null) => {
     if (!client || !activeWorkspaceId) return;
-    const stop = client.observeView("file-tree", "fileTree", subtree => accept(path, subtree), {
+    const stop = client.observeScope("file-tree", fileTreeFromSync, subtree => accept(path, subtree), {
       query: { workspaceId: activeWorkspaceId, path, depth: 1 },
       onError: problem => {
         if (owner.current.client === client && owner.current.workspace === activeWorkspaceId) setViewError(problem);
@@ -76,10 +77,8 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     if (!client || !activeWorkspaceId || refreshing) return;
     setRefreshing(true);
     try {
-      const reply = await client.call({
-        type: "file.tree", payload: { workspaceId: activeWorkspaceId, path: null, depth: 1 },
-      });
-      if (reply?.type === "fileTree") accept(null, reply.data);
+      const objects = await client.readScope("file-tree", { workspaceId: activeWorkspaceId, path: null, depth: 1 });
+      accept(null, fileTreeFromSync(objects));
     } catch (cause) {
       setViewError(String(cause));
     } finally {

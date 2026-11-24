@@ -56,20 +56,25 @@ pub fn project_reply(reply: Reply) -> serde_json::Result<BTreeMap<String, Value>
             ],
         )],
         Reply::Devices { .. } => &[("devices", &["/id"])],
-        Reply::GitStatus(_) => &[("changes", &["/path", "/staged"])],
         Reply::PreviewAnnotations(_) => &[("annotations", &["/id"])],
         _ => &[],
     };
     let mut result = serde_json::to_value(reply)?;
+    let mut rows = result
+        .get_mut("data")
+        .map_or_else(BTreeMap::new, |data| project_rows(data, collections));
+    rows.insert("result".into(), result);
+    Ok(rows)
+}
+
+pub fn project_rows(data: &mut Value, collections: &[(&str, &[&str])]) -> BTreeMap<String, Value> {
     let mut rows = BTreeMap::new();
     let mut layout = serde_json::Map::new();
     for (field, identity) in collections {
         let values = if field.is_empty() {
-            Some(result["data"].take())
+            Some(data.take())
         } else {
-            result["data"]
-                .as_object_mut()
-                .and_then(|data| data.remove(*field))
+            data.as_object_mut().and_then(|data| data.remove(*field))
         };
         let Some(Value::Array(values)) = values else {
             continue;
@@ -101,8 +106,7 @@ pub fn project_reply(reply: Reply) -> serde_json::Result<BTreeMap<String, Value>
     if !layout.is_empty() {
         rows.insert("layout".into(), Value::Object(layout));
     }
-    rows.insert("result".into(), result);
-    Ok(rows)
+    rows
 }
 
 pub fn restore_reply(

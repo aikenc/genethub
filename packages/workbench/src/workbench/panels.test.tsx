@@ -1,4 +1,4 @@
-import type { Reply, Request } from "@genehub/proto";
+import type { FileNode, GitStatus, Reply, Request } from "@genehub/proto";
 import type { ProviderInfo } from "@genehub/proto";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -8,12 +8,26 @@ import { AgentConfigDialog } from "../agents/AgentConfigDialog";
 import { ChangesPanel } from "../changes/ChangesPanel";
 import { FilesPanel } from "../files/FilesPanel";
 import { LogsPanel } from "../logs/LogsPanel";
+import { fileViewObjects } from "../protocol/fake-socket";
 import type { Client } from "../protocol/client";
 import { SettingsPanel } from "../settings/SettingsPanel";
 import { CHANNEL, type BuildIdentity } from "../channel";
 import { PROVIDERS_TARGET, useWorkbench } from "../session/store";
 import { UI_SCALE_KEY, useUiScale } from "../theme/scale";
 import { browserHost } from "../host";
+
+type ScopeFixture =
+  | { type: "file.tree"; payload: { workspaceId: string; path?: string | null; depth?: number } }
+  | { type: "git.status"; payload: { workspaceId: string } };
+type PanelFixture = Request | ScopeFixture;
+type PanelReply = Reply | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus };
+type ScopeObjects = ReadonlyMap<string, unknown>;
+
+function scopeRows(reply: PanelReply | undefined): ScopeObjects {
+  if (reply?.type === "fileTree") return fileViewObjects(reply.data);
+  if (reply?.type === "gitStatus") return new Map([["status", reply.data]]);
+  return new Map();
+}
 
 /**
  * A daemon that answers from a fixture.
@@ -22,22 +36,26 @@ import { browserHost } from "../host";
  * thing and put the answer somewhere a person can see it. A stub at the
  * protocol boundary tests exactly that and nothing about React.
  */
-function stubDaemon(answers: Partial<Record<Request["type"], (payload: never) => Reply>>) {
-  const calls: Request[] = [];
+function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: never) => PanelReply>>) {
+  const calls: PanelFixture[] = [];
   const observed = new Set<() => void>();
-  const answer = (request: Request): Reply | undefined => {
+  const answer = (request: PanelFixture): PanelReply | undefined => {
     const handler = answers[request.type];
     if (handler) return handler((request as { payload?: never }).payload as never);
     if (request.type === "access.list") return { type: "access", data: { platform: "linux", items: [], checkedAt: "2026-11-20T00:00:00Z" } };
     return undefined;
   };
-  const observe = (request: Request, listener: (reply: Reply | undefined) => void) => {
+  const observe = (request: PanelFixture, listener: (reply: PanelReply | undefined) => void) => {
     calls.push(request);
     const publish = () => listener(answer(request));
     observed.add(publish);
     publish();
     return () => { observed.delete(publish); };
   };
+  const scopeRequest = (scope: string, query: ScopeFixture["payload"]): ScopeFixture =>
+    scope === "file-tree"
+      ? { type: "file.tree", payload: query }
+      : { type: "git.status", payload: query };
   const client = {
     call: async (request: Request) => {
       calls.push(request);
@@ -47,14 +65,17 @@ function stubDaemon(answers: Partial<Record<Request["type"], (payload: never) =>
       }
       return result;
     },
-    observeView: (scope: string, type: string, listener: (data: unknown) => void, options?: { query: unknown }) => {
-      const query = options?.query as { workspaceId: string; path: string | null; depth: number };
-      if (scope === "file-tree") return observe({ type: "file.tree", payload: query }, reply => {
-        if (reply?.type === type && "data" in reply) listener(reply.data);
+    readScope: async (scope: string, query: ScopeFixture["payload"]) => {
+      const request = scopeRequest(scope, query);
+      calls.push(request);
+      return scopeRows(answer(request));
+    },
+    observeScope: (scope: string, project: (rows: ScopeObjects) => unknown, listener: (data: unknown) => void, options?: { query: ScopeFixture["payload"] }) => {
+      return observe(scopeRequest(scope, options!.query), reply => {
+        if (reply) listener(project(scopeRows(reply)));
       });
-      if (scope === "git-status") return observe({ type: "git.status", payload: query }, reply => {
-        if (reply?.type === type && "data" in reply) listener(reply.data);
-      });
+    },
+    observeView: (scope: string, _type: string, listener: (data: unknown) => void) => {
       if (scope === "settings") {
         const reply = answer({ type: "settings.get" });
         if (reply?.type === "settings") listener(reply.data);

@@ -1,3 +1,4 @@
+import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Request, SequencedEvent, SessionSnapshot } from "@genehub/proto";
@@ -122,7 +123,9 @@ for(const profile of profiles)defineSpecialty({
               if(blob)t.assertions.assert((await sampled(client,{type:"blob.get",payload:{sessionId:entry.session,blob}}))?.type==="blob","tool detail failed");
             }
           }
-          t.assertions.assert((await sampled(client,{type:"file.tree",payload:{workspaceId:entry.id,path:null,depth:2}}))?.type==="fileTree","file tree failed");
+          const tree = fileTreeFromSync(await client.readScope("file-tree", { workspaceId: entry.id, path: null, depth: 2 }));
+          t.assertions.assert(tree.isDir, "file tree failed");
+          operations.set("file.tree", (operations.get("file.tree") ?? 0) + 1);
           const preview=await client.preview(entry.id,`${entry.handle}/notes.md`);
           t.assertions.assert(Buffer.from(preview.bytes).equals(Buffer.from("preview fixture\n".repeat(4096))),"preview bytes lost");
           operations.set("asset.preview",(operations.get("asset.preview")??0)+1);

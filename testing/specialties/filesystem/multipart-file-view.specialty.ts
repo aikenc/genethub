@@ -1,3 +1,4 @@
+import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -15,7 +16,7 @@ defineSpecialty({
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 2, browser: 0 },
   surfaces: ["daemon", "workbench-client", "filesystem", "tcp"],
-  productInterfaces: ["@genehub/workbench/client Client.observeView", "sync"],
+  productInterfaces: ["@genehub/workbench/client Client.observeScope", "sync"],
   expectedDurationMs: 12000,
   timeoutMs: 90000,
   retention: true,
@@ -50,10 +51,10 @@ defineSpecialty({
     });
     fault.blackholeAfterServerBytes(420000);
     const query = { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/fixture`, depth: 1 };
-    stop = peer.observeView("file-tree", "fileTree", tree => {
+    stop = peer.observeScope("file-tree", fileTreeFromSync, tree => {
       snapshots.push(new Set(tree.children?.map(node => node.name)));
     }, { query });
-    stopSecond = peer.observeView("file-tree", "fileTree", tree => {
+    stopSecond = peer.observeScope("file-tree", fileTreeFromSync, tree => {
       second.push(new Set(tree.children?.map(node => node.name)));
     }, { query });
     await t.tools.waitUntil(() => fault.heldBytes().server > 0 && frames.some(frame => !frame.complete), 15000);

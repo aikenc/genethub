@@ -79,14 +79,14 @@
       "description": "协议包手写源：对象只定义一次，读取不再有逐族 Request/Reply",
       "main": 6817,
       "adopted": 7222,
-      "ceiling": 7203,
+      "ceiling": 7196,
       "target": 6000
     },
     "lines.daemon-sync": {
       "description": "daemon 同步入口与动作分派：由注册表驱动",
       "main": 4440,
       "adopted": 4988,
-      "ceiling": 4931,
+      "ceiling": 4909,
       "target": 4000
     },
     "lines.daemon-state": {
@@ -100,21 +100,21 @@
       "description": "工作台状态层：通用对象仓库替代逐族缓存、刷新与包装",
       "main": 17662,
       "adopted": 17832,
-      "ceiling": 17772,
+      "ceiling": 17763,
       "target": 14500
     },
     "protocol.requestNames": {
       "description": "Request 枚举的命名操作（含仅本机与受限解码的名字）",
       "main": 132,
       "adopted": 116,
-      "ceiling": 114,
+      "ceiling": 112,
       "target": 70
     },
     "protocol.replyVariants": {
       "description": "Reply 枚举变体。状态读取直接返回已注册对象，不再逐族包回复",
       "main": 63,
       "adopted": 63,
-      "ceiling": 61,
+      "ceiling": 59,
       "target": 24
     },
     "protocol.callNames": {

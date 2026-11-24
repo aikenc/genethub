@@ -1,5 +1,5 @@
 import type {
-  FileNode, CatalogBatch,
+  FileNode, GitStatus, CatalogBatch,
   CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncRead, Request, Reply,
 } from "@genehub/proto";
 import routes from "@genehub/proto/sync-registry" with { type: "json" };
@@ -107,25 +107,33 @@ export function syncReadForRequest(request: Request): SyncRead | undefined {
   }
 }
 
-export function readViewReply(scope: string, objects: ReadonlyMap<string, unknown>): Reply {
-  if (scope === "file-tree") return { type: "fileTree", data: fileTreeFromSync(objects) };
-  const reply = objects.get("result") as Reply | undefined;
-  if (!reply || typeof reply.type !== "string") throw new DataPlaneError("state view result missing");
+function layoutData(objects: ReadonlyMap<string, unknown>, metadata: unknown): unknown {
   const layout = objects.get("layout") as Record<string, string[]> | undefined;
-  if (!layout) return reply;
-  if (!("data" in reply) || typeof reply.data !== "object") {
-    throw new DataPlaneError("invalid state view metadata");
-  }
-  const data = { ...reply.data };
+  if (!layout) return metadata;
+  if (typeof metadata !== "object") throw new DataPlaneError("invalid state view metadata");
+  const data = { ...metadata };
   for (const [field, keys] of Object.entries(layout)) {
     if (!Array.isArray(keys) || keys.some(key => !objects.has(key))) {
       throw new DataPlaneError("invalid state row order");
     }
     const items = keys.map(key => objects.get(key));
-    if (!field) return { ...reply, data: items } as Reply;
+    if (!field) return items;
     Object.defineProperty(data, field, { value: items, enumerable: true });
   }
-  return { ...reply, data } as Reply;
+  return data;
+}
+
+export function gitStatusFromSync(objects: ReadonlyMap<string, unknown>): GitStatus {
+  const status = layoutData(objects, objects.get("status")) as GitStatus | undefined;
+  if (!Array.isArray(status?.changes)) throw new DataPlaneError("git status scope result missing");
+  return status;
+}
+
+export function readViewReply(objects: ReadonlyMap<string, unknown>): Reply {
+  const reply = objects.get("result") as Reply | undefined;
+  if (!reply || typeof reply.type !== "string") throw new DataPlaneError("state view result missing");
+  const data = layoutData(objects, "data" in reply ? reply.data : undefined);
+  return data === undefined ? reply : { ...reply, data } as Reply;
 }
 
 type DataReply = Extract<Reply, { data: unknown }>;
@@ -133,9 +141,9 @@ export type ReplyKind = DataReply["type"];
 export type ReplyData<K extends ReplyKind> = Extract<DataReply, { type: K }>["data"];
 
 export function viewData<K extends ReplyKind>(
-  scope: string, objects: ReadonlyMap<string, unknown>, type: K,
+  objects: ReadonlyMap<string, unknown>, type: K,
 ): ReplyData<K> {
-  const reply = readViewReply(scope, objects);
+  const reply = readViewReply(objects);
   if (reply.type !== type || !("data" in reply)) throw new DataPlaneError("unexpected view reply");
   return reply.data as unknown as ReplyData<K>;
 }

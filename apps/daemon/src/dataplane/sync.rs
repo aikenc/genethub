@@ -164,7 +164,9 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     };
     let base_view = request.query.is_none() && request.known_items.is_none();
     match view.mode {
-        ViewMode::Workspace => handle_workspace_view(stream, services, request).await,
+        ViewMode::FileTree | ViewMode::Git => {
+            handle_workspace_view(stream, services, request, view.mode).await
+        }
         ViewMode::History => handle_read_view(stream, services, request).await,
         ViewMode::Directory if request.known.is_none() && request.query.is_none() => {
             handle_directory(stream, services, request).await
@@ -395,13 +397,13 @@ async fn handle_workspace_view(
     stream: &mut ServerStream,
     services: &PeerServices,
     mut request: SyncRead,
+    mode: genehub_proto::registry::ViewMode,
 ) -> Result<()> {
-    use super::workspace_views::{tree_objects, TreeQuery, View};
-    use genehub_proto::{Reply, Request};
+    use super::workspace_views::View;
 
-    let mut query =
-        match genehub_proto::session_views::read_request(&request.scope, request.query.take()) {
-            Ok(query) => query,
+    let view: View =
+        match serde_json::from_value(json!({"mode": mode, "query": request.query.take()})) {
+            Ok(view) => view,
             Err(_) => {
                 return send_error(
                     stream,
@@ -412,24 +414,8 @@ async fn handle_workspace_view(
                 .await
             }
         };
-    let view = match &mut query {
-        Request::FileTree {
-            workspace_id,
-            path,
-            depth,
-        } => {
-            *depth = Some(depth.unwrap_or(2).min(8));
-            View::Tree(TreeQuery {
-                workspace_id: workspace_id.clone(),
-                path: path.clone(),
-                depth: *depth,
-            })
-        }
-        Request::GitStatus { workspace_id } => View::Git(workspace_id.clone()),
-        _ => anyhow::bail!("unexpected workspace view request"),
-    };
     if request.known_items.is_some()
-        || (request.watch && matches!(&view, View::Tree(query) if query.depth != Some(1)))
+        || (request.watch && matches!(&view, View::FileTree { depth, .. } if *depth != Some(1)))
     {
         return send_error(
             stream,
@@ -440,15 +426,6 @@ async fn handle_workspace_view(
         .await;
     }
     let state = &services.state;
-    let read = || async {
-        let principal = services.principal();
-        crate::router::handle(state, services.access.transport, &principal, query.clone()).await
-    };
-    let objects = |reply| match reply {
-        Reply::FileTree(tree) => tree_objects(tree),
-        reply @ Reply::GitStatus(_) => Ok(genehub_proto::session_views::project_reply(reply)?),
-        _ => anyhow::bail!("unexpected workspace view result"),
-    };
     if request.watch {
         let source = match state.workspace_views.observe(state, view.clone()).await {
             Ok(Some(source)) => source,
@@ -466,22 +443,25 @@ async fn handle_workspace_view(
             }
         };
         return handle_projection(stream, services, &source.source, request, || async {
-            match read().await {
-                Ok(reply) => objects(reply),
+            match view.snapshot(state).await {
+                Ok(objects) => Ok(objects),
                 Err(error) => Ok(Objects::from([(
                     "error".into(),
-                    serde_json::to_value(error)?,
+                    serde_json::to_value(crate::router::protocol_failure(error))?,
                 )])),
             }
         })
         .await;
     }
 
-    let reply = match read().await {
-        Ok(reply) => reply,
-        Err(error) => return send_error(stream, 400, error.code, error.message).await,
+    let objects = match view.snapshot(state).await {
+        Ok(objects) => objects,
+        Err(error) => {
+            let error = crate::router::protocol_failure(error);
+            return send_error(stream, 400, error.code, error.message).await;
+        }
     };
-    finish_snapshot(stream, services, &request, objects(reply)?).await
+    finish_snapshot(stream, services, &request, objects).await
 }
 
 async fn handle_projection<Read, Reading>(

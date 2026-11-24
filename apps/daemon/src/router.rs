@@ -2047,21 +2047,6 @@ async fn dispatch(
             }
         }).await,
 
-        Request::FileTree {
-            workspace_id,
-            path,
-            depth,
-        } => Box::pin(async move {
-            match state
-                .workspaces
-                .tree(&workspace_id, path.as_deref(), depth.unwrap_or(2).min(8))
-                .await
-            {
-                Ok(tree) => Ok(Reply::FileTree(tree)),
-                Err(error) => failed(error),
-            }
-        }).await,
-
         Request::FileWrite {
             workspace_id,
             path,
@@ -2182,17 +2167,6 @@ async fn dispatch(
                     tracing::info!(%workspace_id, count = paths.len(), "file.delete");
                     Ok(Reply::Ack)
                 }
-                Err(error) => failed(error),
-            }
-        }).await,
-
-        Request::GitStatus { workspace_id } => Box::pin(async move {
-            let workspace = match state.workspaces.get(&workspace_id).await {
-                Ok(workspace) => workspace,
-                Err(error) => return failed(error),
-            };
-            match git::status(&workspace.root).await {
-                Ok(status) => Ok(Reply::GitStatus(status)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -2340,13 +2314,11 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::WorkspaceResume { .. } => Some("workspace.resume"),
         Request::DirectoryList { .. } => Some("directory.list"),
         Request::DirectoryMkdir { .. } => Some("directory.mkdir"),
-        Request::FileTree { .. } => Some("file.tree"),
         Request::FileWrite { .. } => Some("file.write"),
         Request::FileMkdir { .. } => Some("file.mkdir"),
         Request::FileCopy { .. } => Some("file.copy"),
         Request::FileMove { .. } => Some("file.move"),
         Request::FileDelete { .. } => Some("file.delete"),
-        Request::GitStatus { .. } => Some("git.status"),
         Request::GitDiff { .. } => Some("git.diff"),
         Request::GitCommit { .. } => Some("git.commit"),
         _ => None,

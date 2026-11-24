@@ -1,3 +1,4 @@
+import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -286,9 +287,9 @@ pressureCase(
           do{
             const start=Date.now();
             const list=await opened.client.call({type:"workspace.list"});
-            const tree=await opened.client.call({type:"file.tree",payload:{workspaceId:opened.workspaceId,path:null,depth:1}});
+            const tree=fileTreeFromSync(await opened.client.readScope("file-tree",{workspaceId:opened.workspaceId,path:null,depth:1}));
             latencies.push(Date.now()-start);
-            t.assertions.assert(list?.type==="workspaces"&&tree?.type==="fileTree","independent reads failed during flood");
+            t.assertions.assert(list?.type==="workspaces"&&tree.isDir,"independent reads failed during flood");
             if(mode==="paused")await new Promise(resolve=>setTimeout(resolve,100));
           }while(Date.now()<deadline);
         }finally{link.clearBlackhole();}

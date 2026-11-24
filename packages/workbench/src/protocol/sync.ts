@@ -4,40 +4,6 @@ import { DataPlaneError } from "../dataplane";
 export const MAX_SYNC_MESSAGE_BYTES = 2_900_000;
 
 /** The carrier may cut a length prefix or message at any byte. */
-export async function* readMessages(body: AsyncIterable<Uint8Array>, maximum: number): AsyncGenerator<Uint8Array> {
-  const prefix = new Uint8Array(4);
-  const length = new DataView(prefix.buffer);
-  let prefixBytes = 0;
-  let message: Uint8Array | undefined;
-  let messageBytes = 0;
-  for await (const chunk of body) {
-    let offset = 0;
-    while (offset < chunk.byteLength) {
-      if (!message) {
-        const take = Math.min(4 - prefixBytes, chunk.byteLength - offset);
-        prefix.set(chunk.subarray(offset, offset + take), prefixBytes);
-        prefixBytes += take;
-        offset += take;
-        if (prefixBytes < 4) break;
-        const size = length.getUint32(0, false);
-        if (size === 0 || size > maximum) throw new DataPlaneError("invalid stream message length");
-        message = new Uint8Array(size);
-      }
-      const take = Math.min(message.byteLength - messageBytes, chunk.byteLength - offset);
-      message.set(chunk.subarray(offset, offset + take), messageBytes);
-      messageBytes += take;
-      offset += take;
-      if (messageBytes === message.byteLength) {
-        yield message;
-        message = undefined;
-        messageBytes = 0;
-        prefixBytes = 0;
-      }
-    }
-  }
-  if (prefixBytes !== 0) throw new DataPlaneError("truncated stream message");
-}
-
 export function decodeSyncBatch(bytes: Uint8Array): SyncBatch {
   const batch = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as SyncBatch;
   if (!batch || typeof batch.version !== "string" || !Array.isArray(batch.ops) || typeof batch.reset !== "boolean" || typeof batch.complete !== "boolean" ||

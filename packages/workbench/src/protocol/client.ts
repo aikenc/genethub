@@ -29,6 +29,7 @@ import {
   binaryMessage,
   collectBody,
   collectBodyExact,
+  readMessages,
   openRtcDataLink,
   preparePeerHandshake,
   RtcUpgradeError,
@@ -39,7 +40,7 @@ import {
   type RtcPhase,
 } from "../dataplane";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
-import { applySyncPart, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES, readMessages } from "./sync";
+import { applySyncPart, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES } from "./sync";
 import { directoryBatchFromSync, isSessionRead, readViewReply, syncReadForRequest, viewData, type ReplyData, type ReplyKind } from "./sync-views";
 import {
   CALL_METHOD,
@@ -303,8 +304,8 @@ type TerminalRequest =
   | { type: "pty.resize"; payload: { ptyId: string; cols: number; rows: number } }
   | { type: "pty.close"; payload: { ptyId: string } };
 
-type ClientRequest = Request | TerminalRequest | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } };
-export type ClientReply = Reply | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> } | { type: "pty"; data: { ptyId: string } };
+type ClientRequest = Request | { type: "scope.read"; payload: SyncRead } | TerminalRequest | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } };
+export type ClientReply = Reply | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> } | { type: "pty"; data: { ptyId: string } };
 type CallOptions = { timeoutMs?: number };
 
 interface TerminalStream {
@@ -482,11 +483,24 @@ export class Client {
   observeView<K extends ReplyKind>(
     scope: string, type: K, listener: (value: ReplyData<K>, initial: boolean) => void, options?: ScopeOptions,
   ): () => void {
+    return this.observeScope(scope, objects => viewData(objects, type), listener, options);
+  }
+
+  observeScope<T>(
+    scope: string, project: (objects: ReadonlyMap<string, unknown>) => T,
+    listener: (value: T, initial: boolean) => void, options?: ScopeOptions,
+  ): () => void {
     return this.followSync(scope, (objects, initial) => {
       const problem = objects.get("error") as ProtocolError | undefined;
       if (problem) options?.onError?.(problem.message);
-      else listener(viewData(scope, objects, type), initial);
+      else listener(project(objects), initial);
     }, options);
+  }
+
+  async readScope(scope: string, query?: unknown, options?: CallOptions): Promise<ReadonlyMap<string, unknown>> {
+    const reply = await this.call({ type: "scope.read", payload: { scope, query, watch: false, known: null } }, options);
+    if (reply?.type !== "scope") throw new DataPlaneError("sync scope result missing");
+    return reply.data;
   }
 
   /** Share one source stream per scope and query. The last consumer releases it. */
@@ -501,16 +515,7 @@ export class Client {
     } else {
       const entry: ScopeWatch = { listeners: new Set([listener]), stop: () => {} };
       this.scopes.set(key, entry);
-      entry.stop = this.watchScope(scope, (objects, initial) => {
-        entry.current = objects;
-        for (const observer of entry.listeners) this.callListener(() => observer.change(objects, initial));
-      }, {
-        query: options?.query,
-        onError: problem => {
-          entry.current = undefined;
-          for (const observer of entry.listeners) this.callListener(() => observer.error?.(problem));
-        },
-      });
+      entry.stop = this.watchScope(scope, entry, options?.query);
       watch = entry;
     }
     const subscription = watch;
@@ -521,7 +526,7 @@ export class Client {
     };
   }
 
-  private watchScope(scope: string, onChange: ScopeChange, options: ScopeOptions): () => void {
+  private watchScope(scope: string, entry: ScopeWatch, query: unknown): () => void {
     let cache = new Map<string, unknown>();
     let known: string | null = null;
     let stream: DataStream | null = null;
@@ -534,7 +539,7 @@ export class Client {
     };
     const connect = () => {
       if (stream || this.stopped || this.connectionState !== "ready" || !this.identity) return;
-      const request: SyncRead = { scope, watch: true, known, query: options.query };
+      const request: SyncRead = { scope, watch: true, known, query };
       const body = encoder.encode(JSON.stringify(request));
       const active = this.requireReadyEndpoint().open({
         version: DATA_PLANE_VERSION, method: "sync", metadata: { watch: true }, bodyLength: body.byteLength,
@@ -561,7 +566,8 @@ export class Client {
           if (!batch.complete) continue;
           cache = staged;
           known = batch.version;
-          this.callListener(() => onChange(cache, initial));
+          entry.current = cache;
+          for (const observer of entry.listeners) this.callListener(() => observer.change(cache, initial));
           initial = false;
         }
         if (stream === active) throw new DataPlaneError("sync stream ended");
@@ -570,7 +576,9 @@ export class Client {
         if (stream !== active) return;
         stopStream();
         this.report(error);
-        options.onError?.(error instanceof Error ? error.message : String(error));
+        entry.current = undefined;
+        const problem = error instanceof Error ? error.message : String(error);
+        for (const observer of entry.listeners) this.callListener(() => observer.error?.(problem));
         if (!(error instanceof ProtocolError_)) retry = setTimeout(connect, 500);
       });
     };
@@ -656,7 +664,7 @@ export class Client {
       const body = await this.prepareDataChannel();
       if (body !== this) return body.call(request, options);
     }
-    const operation = request.type;
+    const operation = request.type === "scope.read" ? scopeOperation(request.payload.scope) : request.type;
     const id = diagnosticId("op");
     const queuedAt = this.now();
     const serializedRequest = JSON.stringify(request);
@@ -1154,7 +1162,7 @@ export class Client {
         ["round.trunk.list", { sessionId, roundId: "latest", cursor: null, limit: 20 }],
       ] as const;
       const stop = sources.map(([scope, query]) => this.followSync(
-        scope, objects => handlers.onView?.(readViewReply(scope, objects)), { query, onError },
+        scope, objects => handlers.onView?.(readViewReply(objects)), { query, onError },
       ));
       subscription.stopViews = () => { for (const release of stop) release(); };
     }
@@ -1615,12 +1623,13 @@ export class Client {
       this.closeLive(request.payload.sessionId);
       return { type: "ack" };
     }
-    const view = syncReadForRequest(request);
-    const body = view ? encoder.encode(JSON.stringify(view)) : this.businessCodec.encodeRequest(request);
+    const view = request.type === "scope.read" ? request.payload : syncReadForRequest(request);
+    const body = request.type === "scope.read" || view
+      ? encoder.encode(JSON.stringify(view)) : this.businessCodec.encodeRequest(request);
     const stream = endpoint.open({
       version: DATA_PLANE_VERSION,
       method: view ? "sync" : CALL_METHOD,
-      metadata: { diagnosticId: requestId, operation: request.type },
+      metadata: { diagnosticId: requestId, operation: request.type === "scope.read" ? scopeOperation(request.payload.scope) : request.type },
       bodyLength: body.byteLength,
       timeoutMs: budget,
     });
@@ -1631,12 +1640,12 @@ export class Client {
         const maximum = isSessionRead(view.scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
         for await (const { batch } of this.readSync(stream, body, maximum)) {
           if (complete) throw new DataPlaneError("multiple publications in a one-shot state view");
-          if (!batch.reset) throw new DataPlaneError("sync snapshot did not provide a base");
+          if (batch.baseVersion != null) throw new DataPlaneError("sync snapshot did not provide a base");
           applySyncPart(snapshot, batch);
           complete = batch.complete;
         }
         if (!complete) throw new DataPlaneError("incomplete sync snapshot");
-        return readViewReply(view.scope, snapshot);
+        return request.type === "scope.read" ? { type: "scope" as const, data: snapshot } : readViewReply(snapshot);
       }
       if (body.byteLength > 0) await stream.write(body);
       await stream.finish();
@@ -2692,19 +2701,28 @@ function isTerminalRequest(request: ClientRequest): request is TerminalRequest {
   return request.type.startsWith("pty.");
 }
 
+function scopeOperation(scope: string): string {
+  return scope.replace("-", ".");
+}
+
 function diagnosticContext(request: ClientRequest): ClientDiagnosticDetail {
   switch (request.type) {
+    case "scope.read": {
+      const { workspaceId, path } = asRecord(request.payload.query);
+      return {
+        workspaceId: typeof workspaceId === "string" ? workspaceId : null,
+        path: typeof path === "string" ? path : null,
+      };
+    }
     case "subscribe":
     case "unsubscribe":
       return { sessionId: request.payload.sessionId };
-    case "file.tree":
     case "file.write":
     case "git.diff":
       return {
         workspaceId: request.payload.workspaceId,
         path: request.payload.path ?? null,
       };
-    case "git.status":
     case "git.commit":
     case "pty.open":
     case "workspace.rename":

@@ -1,3 +1,4 @@
+import { gitStatusFromSync } from "@genehub/workbench/client";
 import type { GitStatus } from "@genehub/proto";
 import { defineJourney } from "../../framework/public.ts";
 
@@ -24,17 +25,14 @@ defineJourney(
     });
     let observed: GitStatus | undefined;
     let observationError: string | undefined;
-    const stop = result.client.observeView("git-status", "gitStatus", status => { observed = status; },
+    const stop = result.client.observeScope("git-status", gitStatusFromSync, status => { observed = status; },
       { query: { workspaceId: result.workspaceId }, onError: error => { observationError = error; } });
     try {
       await t.tools.waitUntil(() => observed?.changes.some(change => change.path === "result.txt") ?? false, 10000);
-      const status = await result.client.call({
-        type: "git.status",
-        payload: { workspaceId: result.workspaceId },
-      });
-      t.assertions.assert(status?.type === "gitStatus" && !status.data.clean, "git.status stayed clean");
+      const status = gitStatusFromSync(await result.client.readScope("git-status", { workspaceId: result.workspaceId }));
+      t.assertions.assert(!status.clean, "git.status stayed clean");
       t.assertions.assert(
-        status?.type === "gitStatus" && status.data.changes.some((change) => change.path.includes("result.txt")),
+        status.changes.some((change) => change.path.includes("result.txt")),
         "result.txt missing from git.status",
       );
       const commit = await result.client.call({
@@ -47,11 +45,8 @@ defineJourney(
       );
       await t.tools.waitUntil(() => observed?.clean === true, 10000);
       t.assertions.assert(!observationError, "git observation reported an error");
-      const after = await result.client.call({
-        type: "git.status",
-        payload: { workspaceId: result.workspaceId },
-      });
-      t.assertions.assert(after?.type === "gitStatus" && after.data.clean, "tree dirty after commit");
+      const after = gitStatusFromSync(await result.client.readScope("git-status", { workspaceId: result.workspaceId }));
+      t.assertions.assert(after.clean, "tree dirty after commit");
     } finally {
       stop();
       result.client.close();

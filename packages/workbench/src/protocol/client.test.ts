@@ -637,15 +637,13 @@ describe("RPC exchanges are independent logical streams", () => {
     const { client, socket } = await connected({
       onDiagnostic: (event) => diagnostics.push(event),
     });
-    const call = client.call({
-      type: "file.tree",
-      payload: { workspaceId: "workspace-1", path: "r_root/docs", depth: 2 },
-    });
-    await waitFor(() => socket.sent.some((message) => message.type === "file.tree"));
-    socket.reply(socket.lastOf("file.tree").id, {
-      type: "fileTree",
-      data: { name: "docs", path: "r_root/docs", isDir: true, children: [] },
-    });
+    const call = client.readScope("file-tree", { workspaceId: "workspace-1", path: "r_root/docs", depth: 2 });
+    await waitFor(() => socket.sent.some(message => message.type === "file-tree"));
+    socket.replyScope(socket.lastOf("file-tree").id, new Map<string, unknown>([
+      ["root", "r_root/docs"],
+      ["node/r_root/docs", { name: "docs", path: "r_root/docs", isDir: true }],
+      ["children/r_root/docs", []],
+    ]));
     await call;
 
     const operation = diagnostics.filter(

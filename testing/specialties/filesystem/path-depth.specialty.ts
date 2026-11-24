@@ -1,3 +1,4 @@
+import { fileTreeFromSync } from "@genehub/workbench/client";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -86,7 +87,7 @@ pathCase(
     t.assertions.assert(created?.type === "ack", "Unicode directory was not created");
     await writeFile(opened, `${directory}/${filename}`, "第一行\nemoji: 🧪\ncombining: e\u0301\n");
     t.assertions.fileEquals(opened.workspaceRoot, `${directory}/${filename}`, "第一行\nemoji: 🧪\ncombining: e\u0301\n");
-    const tree = await opened.client.call({ type: "file.tree", payload: { workspaceId: opened.workspaceId, path: null, depth: 3 } });
+    const tree = fileTreeFromSync(await opened.client.readScope("file-tree", { workspaceId: opened.workspaceId, path: null, depth: 3 }));
     const serialized = JSON.stringify(tree);
     t.assertions.assert(serialized.includes(directory) && serialized.includes(filename), `Unicode names absent from tree: ${serialized}`);
   },
@@ -133,11 +134,10 @@ pathCase(
     const relative = `${segments.join("/")}/deep.txt`;
     await writeFile(opened, relative, "deep-value");
     t.assertions.fileEquals(opened.workspaceRoot, relative, "deep-value");
-    const tree = await opened.client.call({
-      type: "file.tree",
-      payload: { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/${segments.join("/")}`, depth: 1 },
-    });
-    t.assertions.assert(tree?.type === "fileTree" && JSON.stringify(tree).includes("deep.txt"), "deep file absent from tree");
+    const tree = fileTreeFromSync(await opened.client.readScope("file-tree", {
+      workspaceId: opened.workspaceId, path: `${opened.rootHandle}/${segments.join("/")}`, depth: 1,
+    }));
+    t.assertions.assert(JSON.stringify(tree).includes("deep.txt"), "deep file absent from tree");
   },
 );
 

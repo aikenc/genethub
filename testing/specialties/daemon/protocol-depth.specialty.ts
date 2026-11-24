@@ -1,3 +1,4 @@
+import { fileTreeFromSync } from "@genehub/workbench/client";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
@@ -129,14 +130,10 @@ protocolCase(
   ["negative depth wraps to a huge traversal", "signed value silently clamps", "tree service remains poisoned"],
   async (t, opened) => {
     await expectProtocolClose(opened, {
-      type: "file.tree",
-      payload: { workspaceId: opened.workspaceId, path: null, depth: -1 },
+      type: "scope.read", payload: { scope: "file-tree", query: { workspaceId: opened.workspaceId, path: null, depth: -1 }, watch: false, known: null },
     });
-    const tree = await opened.client.call({
-      type: "file.tree",
-      payload: { workspaceId: opened.workspaceId, path: null, depth: 1 },
-    });
-    t.assertions.assert(tree?.type === "fileTree", `valid tree failed after negative depth: ${JSON.stringify(tree)}`);
+    const tree = fileTreeFromSync(await opened.client.readScope("file-tree", { workspaceId: opened.workspaceId, path: null, depth: 1 }));
+    t.assertions.assert(tree.isDir, `valid tree failed after negative depth: ${JSON.stringify(tree)}`);
   },
 );
 

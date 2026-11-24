@@ -1,7 +1,7 @@
 import type { Call, Reply, Request } from "@genehub/proto";
 import routes from "@genehub/proto/sync-registry" with { type: "json" };
 
-export const WEB_PROTOCOL_VERSION = 13;
+export const WEB_PROTOCOL_VERSION = 14;
 export const CALL_METHOD = "call";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });

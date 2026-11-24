@@ -47,3 +47,5 @@ export type { MachineRef, MachineLease, MachineSource, MachineConnectionOptions 
 export { readActivitySessions } from "./protocol/session-pages";
 
 export { clearDirectoryCaches } from "./protocol/summary-directory-cache";
+
+export { fileTreeFromSync, gitStatusFromSync } from "./protocol/sync-views";

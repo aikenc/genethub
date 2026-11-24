@@ -1,6 +1,7 @@
 import type { GitChangeKind, GitStatus } from "@genehub/proto";
 import { useEffect, useRef, useState } from "react";
 
+import { gitStatusFromSync } from "../protocol/sync-views";
 import { currentWorkspace, useWorkbench } from "../session/store";
 
 /**
@@ -29,7 +30,7 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     setSelected(null);
     setError(null);
     if (!client || !target) return;
-    return client.observeView("git-status", "gitStatus", status => {
+    return client.observeScope("git-status", gitStatusFromSync, status => {
       setGit(status);
       setError(null);
     }, { query: { workspaceId: target }, onError: setError });
@@ -38,9 +39,10 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const refreshGit = async () => {
     if (!client || !target) return;
     try {
-      const reply = await client.call({ type: "git.status", payload: { workspaceId: target } });
+      const status = gitStatusFromSync(await client.readScope("git-status", { workspaceId: target }));
       if (owner.current.client !== client || owner.current.target !== target) return;
-      if (reply?.type === "gitStatus") { setGit(reply.data); setError(null); }
+      setGit(status);
+      setError(null);
     } catch (cause) { setError(String(cause)); }
   };
 

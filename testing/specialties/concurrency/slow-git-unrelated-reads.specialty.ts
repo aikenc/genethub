@@ -1,3 +1,4 @@
+import { fileTreeFromSync, gitStatusFromSync } from "@genehub/workbench/client";
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
@@ -42,23 +43,20 @@ defineSpecialty(
       const extra = await opened.client.call({ type: "workspace.open", payload: { root: gitRoot } });
       t.assertions.assert(extra?.type === "workspace", `workspace.open returned ${extra?.type}`);
       const workspaceId = extra?.type === "workspace" ? extra.data.id : "";
-      const gitStatus = opened.client.call({ type: "git.status", payload: { workspaceId } });
+      const gitStatus = opened.client.readScope("git-status", { workspaceId }).then(gitStatusFromSync);
       await t.tools.waitUntil(() => existsSync(marker), 10_000);
       const readStarted = Date.now();
       const listed = await reader.call({ type: "workspace.list" });
       const readMs = Date.now() - readStarted;
       const treeStarted = Date.now();
-      const tree = await reader.call({
-        type: "file.tree",
-        payload: { workspaceId, path: null, depth: 1 },
-      });
+      const tree = fileTreeFromSync(await reader.readScope("file-tree", { workspaceId, path: null, depth: 1 }));
       const treeMs = Date.now() - treeStarted;
       t.assertions.assert(listed?.type === "workspaces", `workspace.list returned ${listed?.type}`);
-      t.assertions.assert(tree?.type === "fileTree", `file.tree returned ${tree?.type}`);
+      t.assertions.assert(tree.isDir, "file.tree result has no root directory");
       t.assertions.assert(readMs < 500, `unrelated read during slow git took ${readMs}ms`);
       t.assertions.assert(treeMs < 500, `unrelated file.tree during slow git took ${treeMs}ms`);
       const status = await gitStatus;
-      t.assertions.assert(status?.type === "gitStatus", `git.status returned ${status?.type}`);
+      t.assertions.assert(Array.isArray(status.changes), "git.status changes are missing");
     } finally {
       reader.close();
       opened.client.close();

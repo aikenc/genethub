@@ -1,3 +1,4 @@
+import { fileTreeFromSync } from "../protocol/sync-views";
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
 import {
@@ -260,19 +261,9 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
 
 
     it("serves the panels from the same connection", async () => {
-      const tree = await client.call({
-        type: "file.tree",
-        payload: { workspaceId, path: null, depth: 1 },
-      });
-      expect(tree?.type).toBe("fileTree");
-      if (tree?.type === "fileTree") {
-        expect(tree.data.children?.map((child) => child.name)).toContain(
-          "notes.md",
-        );
-        expect(
-          tree.data.children?.find((child) => child.name === "docs")?.children,
-        ).toBeUndefined();
-      }
+      const tree = fileTreeFromSync(await client.readScope("file-tree", { workspaceId, path: null, depth: 1 }));
+      expect(tree.children?.map(child => child.name)).toContain("notes.md");
+      expect(tree.children?.find(child => child.name === "docs")?.children).toBeUndefined();
 
       const preview = await client.preview(
         workspaceId,
@@ -341,17 +332,9 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       const docsHandle = opened.data.folders[1]!.rootHandle;
       expect(docsHandle).not.toBe(productHandle);
 
-      const root = await client.call({
-        type: "file.tree",
-        payload: { workspaceId: opened.data.id, path: null, depth: 1 },
-      });
-      expect(root?.type).toBe("fileTree");
-      if (root?.type !== "fileTree") return;
-      expect(root.data.children?.map((node) => node.path)).toEqual([
-        productHandle,
-        docsHandle,
-      ]);
-      expect(root.data.children?.[0]?.children).toBeUndefined();
+      const root = fileTreeFromSync(await client.readScope("file-tree", { workspaceId: opened.data.id, path: null, depth: 1 }));
+      expect(root.children?.map(node => node.path)).toEqual([productHandle, docsHandle]);
+      expect(root.children?.[0]?.children).toBeUndefined();
 
       const preview = await client.preview(
         opened.data.id,

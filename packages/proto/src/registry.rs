@@ -1,10 +1,11 @@
 //! Wire names and dispatch modes owned by the sync protocol.
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum ViewMode {
     Read,
     History,
-    Workspace,
+    FileTree,
+    Git,
     Directory,
     Agents,
     AgentRequests,
@@ -37,8 +38,8 @@ const VIEWS: &[ViewRegistration] = &[
     view!("file-access", Read, "fileAccess.list"),
     view!("speech-capabilities", Read, "speech.capabilities"),
     view!("space-children", Read, "agentSpace.children"),
-    view!("file-tree", Workspace, "file.tree"),
-    view!("git-status", Workspace, "git.status"),
+    view!("file-tree", FileTree),
+    view!("git-status", Git),
     view!("hub-status", HubStatus, "hub.status"),
     view!("hub-machines", Read, "hub.machines"),
     view!("devices", Devices, "device.list"),

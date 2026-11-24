@@ -1,3 +1,4 @@
+import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
@@ -93,16 +94,13 @@ defineSpecialty(
           disk.folders[0].name === "Primary",
         "unknown configuration fields lost",
       );
-      const tree = await opened.client.call({
-        type: "file.tree",
-        payload: {
+      const tree = fileTreeFromSync(await opened.client.readScope("file-tree", {
           workspaceId: id,
           path: added.data.folders[1]!.rootHandle,
           depth: 1,
-        },
-      });
+        }));
       t.assertions.assert(
-        tree?.type === "fileTree" && JSON.stringify(tree).includes("proof.txt"),
+        JSON.stringify(tree).includes("proof.txt"),
         "added root not accessible",
       );
       const committed = readFileSync(source, "utf8");

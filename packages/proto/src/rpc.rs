@@ -758,14 +758,6 @@ pub enum Request {
     },
 
     // -- files -------------------------------------------------------------
-    #[serde(rename = "file.tree", rename_all = "camelCase")]
-    FileTree {
-        workspace_id: String,
-        #[serde(default)]
-        path: Option<String>,
-        #[serde(default)]
-        depth: Option<u32>,
-    },
     #[serde(rename = "file.write", rename_all = "camelCase")]
     FileWrite {
         workspace_id: String,
@@ -797,8 +789,6 @@ pub enum Request {
     },
 
     // -- git ---------------------------------------------------------------
-    #[serde(rename = "git.status", rename_all = "camelCase")]
-    GitStatus { workspace_id: String },
     #[serde(rename = "git.diff", rename_all = "camelCase")]
     GitDiff {
         workspace_id: String,
@@ -920,8 +910,6 @@ pub enum Reply {
     FileAccess(FileAccessInfo),
     Access(AccessReport),
     AccessSetup(AccessSetupResult),
-    FileTree(FileNode),
-    GitStatus(GitStatus),
     #[serde(rename_all = "camelCase")]
     GitDiff {
         diff: String,

@@ -4,7 +4,6 @@ import type {
   HelloResult,
   LiveOpen,
   FileNode,
-  SyncOp,
   PeerHello,
   ProtocolError,
   SequencedEvent,
@@ -42,17 +41,17 @@ function lengthFrame(value: unknown): Uint8Array {
   return packet;
 }
 
-function fileTreeOps(root: FileNode): SyncOp[] {
-  const ops: SyncOp[] = [{ op: "put", key: "root", value: root.path }];
+export function fileViewObjects(root: FileNode): ReadonlyMap<string, unknown> {
+  const rows = new Map<string, unknown>([["root", root.path]]);
   const append = ({ children, ...node }: FileNode) => {
-    ops.push({ op: "put", key: `node/${node.path}`, value: node });
+    rows.set(`node/${node.path}`, node);
     if (children) {
-      ops.push({ op: "put", key: `children/${node.path}`, value: children.map(child => child.path) });
+      rows.set(`children/${node.path}`, children.map(child => child.path));
       children.forEach(append);
     }
   };
   append(root);
-  return ops;
+  return rows;
 }
 
 export const TEST_PEER_SECRET = "a".repeat(64);
@@ -169,18 +168,19 @@ export class FakeSocket implements WebSocketLike {
       return;
     }
     if (stream?.requestHead.method === "sync" && payload) {
-      const ops = payload.type === "fileTree" ? fileTreeOps(payload.data) : [{ op: "put", key: "result", value: payload }];
-      const batch = new TextEncoder().encode(JSON.stringify({ reset: true, complete: true, version: "test", ops }));
-      const packet = new Uint8Array(4 + batch.byteLength);
-      new DataView(packet.buffer).setUint32(0, batch.byteLength, false);
-      packet.set(batch, 4);
-      this.background(this.respond(id, { status: 200, metadata: { codec: "json-u32be" } }, packet));
+      this.replyScope(id, new Map([["result", payload]]));
       return;
     }
     const bytes = payload === undefined
       ? new Uint8Array()
       : new TextEncoder().encode(JSON.stringify(payload));
     this.background(this.respond(id, { status: 200, metadata: null }, bytes));
+  }
+
+  replyScope(id: string, objects: ReadonlyMap<string, unknown>): void {
+    const ops = Array.from(objects, ([key, value]) => ({ op: "put", key, value }));
+    const packet = lengthFrame({ reset: true, complete: true, version: "test", ops });
+    this.background(this.respond(id, { status: 200, metadata: { codec: "json-u32be" } }, packet));
   }
 
   /** Returns a protocol error on one captured logical stream. */
@@ -314,7 +314,7 @@ export class FakeSocket implements WebSocketLike {
     if (method === "sync") {
       const request = JSON.parse(new TextDecoder().decode(body)) as SyncRead;
       this.sent.push({
-        id, type: request.watch ? method : requestNameForView(request.scope, request.query != null) ?? method,
+        id, type: request.watch ? method : requestNameForView(request.scope, request.query != null) ?? request.scope,
         payload: request.query && typeof request.query === "object" ? request.query as Record<string, unknown> : { ...request },
       });
       this.streams.set(id, stream);

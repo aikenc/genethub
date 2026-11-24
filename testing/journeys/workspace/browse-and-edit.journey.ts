@@ -1,3 +1,4 @@
+import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -25,18 +26,14 @@ defineJourney(
     let observationError: string | undefined;
     let resumed: FileNode | undefined;
     let stopResumed: (() => void) | undefined;
-    const stop = opened.client.observeView("file-tree", "fileTree", node => { directory = node; }, {
+    const stop = opened.client.observeScope("file-tree", fileTreeFromSync, node => { directory = node; }, {
       query: { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/src`, depth: 1 },
       onError: message => { observationError = message; },
     });
     try {
-      const tree = await opened.client.call({
-        type: "file.tree",
-        payload: { workspaceId: opened.workspaceId, path: null, depth: 3 },
-      });
-      t.assertions.assert(tree?.type === "fileTree", `unexpected ${tree?.type}`);
+      const tree = fileTreeFromSync(await opened.client.readScope("file-tree", { workspaceId: opened.workspaceId, path: null, depth: 3 }));
       await t.tools.waitUntil(() => directory?.children?.some(node => node.name === "main.rs") ?? false, 10000);
-      const children = tree?.type === "fileTree" ? tree.data.children ?? [] : [];
+      const children = tree.children ?? [];
       t.assertions.assert(
         children.some((node) => node.name === "src" && node.isDir),
         "src directory missing from file.tree",
@@ -66,7 +63,7 @@ defineJourney(
       const lastSeen = directory;
       stop();
       writeFileSync(path.join(t.env.workspace, "src/while-closed.rs"), "fn closed() {}");
-      stopResumed = opened.client.observeView("file-tree", "fileTree", node => { resumed = node; }, {
+      stopResumed = opened.client.observeScope("file-tree", fileTreeFromSync, node => { resumed = node; }, {
         query: { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/src`, depth: 1 },
         onError: error => { observationError = error; },
       });
