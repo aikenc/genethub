@@ -261,7 +261,7 @@ async fn read_snapshot(
     };
     let snapshot = Snapshot::new(objects)?;
     let batch = snapshot.batch(None, request.known.as_deref());
-    if respond_and_write(stream, services, &batch, snapshot_limit(request)).await? {
+    if publish(stream, services, &batch, snapshot_limit(request), true).await? {
         stream.finish().await?;
     }
     Ok(())
@@ -365,11 +365,12 @@ where
         return send_revoked(stream).await;
     }
     let maximum = snapshot_limit(&request);
-    if !respond_and_write(
+    if !publish(
         stream,
         services,
         &current.batch(None, request.known.as_deref()),
         maximum,
+        true,
     )
     .await?
     {
@@ -391,48 +392,41 @@ where
         }
         if next.version != current.version {
             let batch = next.batch(Some(&current), None);
-            let publication =
-                Publication::prepare(&batch, maximum, genehub_proto::MAX_SYNC_READ_BYTES).await?;
-            write_publication(stream, services, &publication).await?;
+            publish(stream, services, &batch, maximum, false).await?;
             current = next;
         }
     }
     stream.finish().await
 }
 
-async fn respond_and_write(
+async fn publish(
     stream: &mut ServerStream,
     services: &PeerServices,
     batch: &SyncBatch,
     maximum: usize,
+    initial: bool,
 ) -> Result<bool> {
     let publication =
         match Publication::prepare(batch, maximum, genehub_proto::MAX_SYNC_READ_BYTES).await {
             Ok(publication) => publication,
-            Err(error) => {
+            Err(error) if initial => {
                 send_error(stream, 413, ErrorCode::BadRequest, error.to_string()).await?;
                 return Ok(false);
             }
+            Err(error) => return Err(error),
         };
-    if !may_publish(services) {
-        send_revoked(stream).await?;
-        return Ok(false);
+    if initial {
+        if !may_publish(services) {
+            send_revoked(stream).await?;
+            return Ok(false);
+        }
+        respond(stream).await?;
     }
-    respond(stream).await?;
-    write_publication(stream, services, &publication).await?;
-    Ok(true)
-}
-
-async fn write_publication(
-    stream: &mut ServerStream,
-    services: &PeerServices,
-    publication: &Publication<'_>,
-) -> Result<()> {
     for body in publication.frames() {
         anyhow::ensure!(may_publish(services), "sync authorization revoked");
         write_message_body(stream, &body?).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn write_message_body(stream: &mut ServerStream, body: &[u8]) -> Result<()> {
@@ -509,11 +503,12 @@ async fn handle_directory(
     }
     let mut objects = DirectoryObjects::default();
     objects.encode(&mut snapshot).await?;
-    if !respond_and_write(
+    if !publish(
         stream,
         services,
         &snapshot,
         genehub_proto::MAX_SYNC_MESSAGE_BYTES,
+        true,
     )
     .await?
     {
@@ -528,13 +523,14 @@ async fn handle_directory(
                     }
                     let mut batch = publication.batch.clone();
                     objects.encode(&mut batch).await?;
-                    let publication = Publication::prepare(
+                    publish(
+                        stream,
+                        services,
                         &batch,
                         genehub_proto::MAX_SYNC_MESSAGE_BYTES,
-                        genehub_proto::MAX_SYNC_READ_BYTES,
+                        false,
                     )
                     .await?;
-                    write_publication(stream, services, &publication).await?;
                 }
                 _ => break,
             }

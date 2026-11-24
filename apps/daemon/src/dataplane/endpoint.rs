@@ -433,12 +433,7 @@ impl ServerStream {
         self.local_finished = true;
         let _ = self
             .writer
-            .send(Frame {
-                kind: Kind::Reset,
-                stream_id: self.id,
-                value: code,
-                payload: Vec::new(),
-            })
+            .send(reset_frame(self.id, code))
             .await;
         let _ = self.commands.send(EndpointCommand::Retire(self.id)).await;
     }
@@ -706,6 +701,27 @@ pub(crate) async fn serve_streams(
     outcome
 }
 
+fn reset_frame(stream_id: u32, reason: u32) -> Frame {
+    Frame {
+        kind: Kind::Reset,
+        stream_id,
+        value: reason,
+        payload: Vec::new(),
+    }
+}
+
+fn refuse_inbound(
+    streams: &mut HashMap<u32, StreamState>,
+    writer: &Writer,
+    stream_id: u32,
+) -> Result<()> {
+    if let Some(handler) = streams.get(&stream_id).and_then(|stream| stream.handler.as_ref()) {
+        handler.abort();
+    }
+    streams.remove(&stream_id);
+    writer.try_send(reset_frame(stream_id, RESET_REFUSED))
+}
+
 fn dispatch(
     frame: Frame,
     receive_budget: &Arc<Semaphore>,
@@ -737,17 +753,13 @@ fn dispatch(
             || frame.payload.is_empty()
             || frame.payload.len() > genehub_proto::MAX_EXCHANGE_HEAD_BYTES
         {
-            writer.try_send(Frame {
-                kind: Kind::Reset,
-                stream_id: frame.stream_id,
-                value: RESET_REFUSED,
-                payload: Vec::new(),
-            })?;
+            writer.try_send(reset_frame(frame.stream_id, RESET_REFUSED))?;
             return Ok(());
         }
         let head: ExchangeRequestHead =
             serde_json::from_slice(&frame.payload).context("invalid exchange request head")?;
         if head.version != genehub_proto::DATA_PLANE_VERSION
+            || frame.value != 0
             || head.method.is_empty()
             || head.method.len() > 128
             || head
@@ -757,21 +769,7 @@ fn dispatch(
                 .timeout_ms
                 .is_some_and(|timeout| timeout == 0 || timeout > 3_600_000)
         {
-            writer.try_send(Frame {
-                kind: Kind::Reset,
-                stream_id: frame.stream_id,
-                value: RESET_PROTOCOL,
-                payload: Vec::new(),
-            })?;
-            return Ok(());
-        }
-        if frame.value != 0 {
-            writer.try_send(Frame {
-                kind: Kind::Reset,
-                stream_id: frame.stream_id,
-                value: RESET_PROTOCOL,
-                payload: Vec::new(),
-            })?;
+            writer.try_send(reset_frame(frame.stream_id, RESET_PROTOCOL))?;
             return Ok(());
         }
         let (inbound, receiver) = mpsc::channel(STREAM_CHUNK_QUEUE);
@@ -821,12 +819,7 @@ fn dispatch(
 
     let Some(stream) = streams.get_mut(&frame.stream_id) else {
         if !matches!(frame.kind, Kind::Reset) {
-            writer.try_send(Frame {
-                kind: Kind::Reset,
-                stream_id: frame.stream_id,
-                value: RESET_PROTOCOL,
-                payload: Vec::new(),
-            })?;
+            writer.try_send(reset_frame(frame.stream_id, RESET_PROTOCOL))?;
         }
         return Ok(());
     };
@@ -868,17 +861,7 @@ fn dispatch(
                     .ok()
             })();
             if queued.is_none() {
-                if let Some(handler) = &stream.handler {
-                    handler.abort();
-                }
-                streams.remove(&frame.stream_id);
-                writer.try_send(Frame {
-                    kind: Kind::Reset,
-                    stream_id: frame.stream_id,
-                    value: RESET_REFUSED,
-                    payload: Vec::new(),
-                })?;
-                return Ok(());
+                return refuse_inbound(streams, writer, frame.stream_id);
             }
             stream.remote_sequence = expected;
             stream.remote_bytes = next_bytes;
@@ -894,17 +877,7 @@ fn dispatch(
                 anyhow::bail!("malformed stream FIN");
             }
             if stream.inbound.try_send(Incoming::Fin).is_err() {
-                if let Some(handler) = &stream.handler {
-                    handler.abort();
-                }
-                streams.remove(&frame.stream_id);
-                writer.try_send(Frame {
-                    kind: Kind::Reset,
-                    stream_id: frame.stream_id,
-                    value: RESET_REFUSED,
-                    payload: Vec::new(),
-                })?;
-                return Ok(());
+                return refuse_inbound(streams, writer, frame.stream_id);
             }
             if let Some(request_id) = &stream.diagnostic_id {
                 tracing::debug!(target: "diagnostic", request_id,
@@ -974,42 +947,21 @@ async fn handle_stream(mut stream: ServerStream, services: Arc<PeerServices>) ->
                 support_status_code(status, result.is_err()),
             );
         }
+        macro_rules! log_operation {
+            ($level:expr, $message:literal) => {
+                tracing::event!(
+                    target: "diagnostic", $level, operation, request_id,
+                    transport = services.carrier_kind.as_str(), status, duration_ms,
+                    request_bytes, response_bytes = stream.local_bytes, $message
+                );
+            };
+        }
         if outcome == "error" {
-            tracing::warn!(
-                target: "diagnostic",
-                operation,
-                request_id,
-                transport = services.carrier_kind.as_str(),
-                status,
-                duration_ms,
-                request_bytes,
-                response_bytes = stream.local_bytes,
-                "data operation failed"
-            );
+            log_operation!(tracing::Level::WARN, "data operation failed");
         } else if exchange_method == CALL_METHOD && duration_ms >= 250 {
-            tracing::debug!(
-                target: "diagnostic",
-                operation,
-                request_id,
-                transport = services.carrier_kind.as_str(),
-                status,
-                duration_ms,
-                request_bytes,
-                response_bytes = stream.local_bytes,
-                "call exchange completed"
-            );
+            log_operation!(tracing::Level::DEBUG, "call exchange completed");
         } else if exchange_method == "asset.preview" || exchange_method == "rtc.negotiate" {
-            tracing::info!(
-                target: "diagnostic",
-                operation,
-                request_id,
-                transport = services.carrier_kind.as_str(),
-                status,
-                duration_ms,
-                request_bytes,
-                response_bytes = stream.local_bytes,
-                "data operation completed"
-            );
+            log_operation!(tracing::Level::INFO, "data operation completed");
         }
     }
     result

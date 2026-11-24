@@ -52,14 +52,14 @@
       "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
       "main": 193475,
       "adopted": 195708,
-      "ceiling": 190855,
+      "ceiling": 190803,
       "target": 188475
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
-      "ceiling": 195764,
+      "ceiling": 195712,
       "target": 193384
     },
     "lines.generated": {
@@ -87,7 +87,7 @@
       "description": "daemon 同步入口与动作分派：由注册表驱动",
       "main": 4440,
       "adopted": 4988,
-      "ceiling": 4757,
+      "ceiling": 4705,
       "target": 4663
     },
     "lines.daemon-state": {
