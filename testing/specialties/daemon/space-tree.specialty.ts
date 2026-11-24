@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions } from "../../framework/public.ts";
 // A Space tree is a directory with `agent-space.genet.json` files, nothing more.
 // A script (or a person) lays one down under `<data>/spaces/`, and the daemon
@@ -50,12 +51,9 @@ const byPath = (list: Info[], dir: string): Info | undefined =>
   list.find((w) => (w.folders?.[0]?.path ?? w.root) === dir);
 
 async function create(opened: Opened, workspaceId: string): Promise<{ id: string; labels?: string[] }> {
-  const reply = await opened.client.call({
-    type: "session.create",
-    payload: { workspaceId, agentId: "genet", modelId: "deepseek/deepseek-v4-flash", modeId: null, title: null, cwd: null },
-  });
-  if (reply?.type !== "session") throw new Error(`session.create returned ${reply?.type}`);
-  return reply.data as unknown as { id: string; labels?: string[] };
+  const reply = await act(opened.client, "session.create", { workspaceId, agentId: "genet", modelId: "deepseek/deepseek-v4-flash", modeId: null, title: null, cwd: null });
+  if (!reply?.id) throw new Error(`session.create returned ${reply?.id}`);
+  return reply as unknown as { id: string; labels?: string[] };
 }
 
 /** Where the session's own shell starts: the summary has no cwd, so ask the shell. */

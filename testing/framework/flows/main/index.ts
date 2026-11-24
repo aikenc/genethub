@@ -393,19 +393,16 @@ export async function createBuiltinSession(
   workspaceId: string,
   cwd: string | null = null,
 ): Promise<string> {
-  const session = await client.call({
-    type: "session.create",
-    payload: {
+  const session = await act(client, "session.create", {
       workspaceId,
       agentId: "genet",
       modelId: "deepseek/deepseek-v4-flash",
       modeId: null,
       title: null,
       cwd,
-    },
-  });
-  if (session?.type !== "session") throw new Error("session.create failed");
-  return session.data.id;
+    });
+  if (!session?.id) throw new Error("session.create failed");
+  return session.id;
 }
 
 /**
@@ -492,19 +489,16 @@ export async function createAgentSession(
   client: ProductSession["client"],
   input: { workspaceId: string; agentId: string; modelId: string | null },
 ): Promise<string> {
-  const created = await client.call({
-    type: "session.create",
-    payload: {
+  const created = await act(client, "session.create", {
       workspaceId: input.workspaceId,
       agentId: input.agentId,
       modelId: input.modelId,
       modeId: null,
       title: null,
       cwd: null,
-    },
-  });
-  if (created?.type !== "session") throw new Error(`session.create returned ${created?.type}`);
-  return created.data.id;
+    });
+  if (!created?.id) throw new Error(`session.create returned ${created?.id}`);
+  return created.id;
 }
 
 export async function attachEventLog(

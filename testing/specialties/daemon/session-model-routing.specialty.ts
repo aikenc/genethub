@@ -298,12 +298,9 @@ modelCase(
     t.assertions.assert(typeof expected === "string" && expected.length > 0, `genet reports no default model: ${JSON.stringify(catalog)}`);
 
     mock.script({ text: "ok" });
-    const reply = await client.call({
-      type: "session.create",
-      payload: { workspaceId, agentId: "genet", modelId: null, modeId: null, title: null, cwd: null },
-    });
-    if (reply?.type !== "session") throw new Error(`session.create returned ${reply?.type}`);
-    const id = (reply.data as unknown as { id: string }).id;
+    const reply = await act(client, "session.create", { workspaceId, agentId: "genet", modelId: null, modeId: null, title: null, cwd: null });
+    if (!reply?.id) throw new Error(`session.create returned ${reply?.id}`);
+    const id = (reply as unknown as { id: string }).id;
     t.assertions.assert((await snapshot(id)).summary.modelId == null, "the model was invented before anything started");
 
     await t.flows.main.sendPrompt(client, id, "hello");

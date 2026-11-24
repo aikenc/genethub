@@ -132,7 +132,7 @@ macro_rules! native_sync_actions {
     ($register:ident) => {
         $register! {
             "agentSpace.configure" => (AgentSpaceConfigure, AgentSpaceConfigureArgs, configure_agent_space, "actionId", true => WorkspaceInfo);
-            "session.create" => (SessionCreate, Box<SessionCreateArgs>, create_session, "creationId", false);
+            "session.create" => (SessionCreate, Box<SessionCreateArgs>, create_session, "creationId", false => SessionSummary);
             "device.invite" => (DeviceInvite, Option<serde_json::Value>, device_invite, "", false => DeviceInvite);
             "device.claim" => (DeviceClaim, DeviceClaimArgs, device_claim, "", false => DeviceCredential);
             "device.revoke" => (DeviceRevoke, DeviceRevokeArgs, device_revoke, "", false => ());
@@ -190,15 +190,8 @@ macro_rules! native_sync_actions {
     };
 }
 
-#[cfg(test)]
-macro_rules! result_name {
-    ($name:literal, $output:ty) => {
-        $name
-    };
-}
-
 macro_rules! register_actions {
-    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? $(=> $output:ty)?);)+) => {
+    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? => $output:ty);)+) => {
         #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
         #[serde(tag = "type", content = "payload")]
         #[ts(export, export_to = "index.ts")]
@@ -211,9 +204,6 @@ macro_rules! register_actions {
                 match self { $(Self::$variant(..) => $name,)+ }
             }
         }
-
-        #[cfg(test)]
-        const RESULT_ACTIONS: &[&str] = &[$($(result_name!($name, $output),)?)+];
 
         const NATIVE_ACTIONS: &[(&str, &str, bool)] = &[$(($name, $receipt, $guard),)+];
     }
@@ -283,11 +273,11 @@ mod tests {
             };
         }
         macro_rules! actions {
-            ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? $(=> $output:ty)?);)+) => {
-                vec![$($({
+            ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? => $output:ty);)+) => {
+                vec![$({
                     types.visit::<$output>();
                     format!("  {:?}: {};", $name, <$output as TS>::name())
-                },)?)+]
+                },)+]
             };
         }
         let views = native_sync_views!(views).join("\n");
@@ -320,7 +310,6 @@ mod tests {
             "scopes": scopes, "bulkReads": bulk_reads, "nativeKeys": native_keys,
             "call": {
                 "subjects": CALL_SUBJECTS,
-                "resultActions": RESULT_ACTIONS,
                 "guards": NATIVE_ACTIONS.iter().filter_map(|&(name, _, guard)| guard.then_some(name)).collect::<Vec<_>>(),
                 "receipts": NATIVE_ACTIONS.iter().filter_map(|&(name, receipt, _)| (!receipt.is_empty()).then_some((name, receipt))).collect::<BTreeMap<_, _>>(),
                 "nativeActions": NATIVE_ACTIONS.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(),

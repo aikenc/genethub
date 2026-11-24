@@ -50,8 +50,7 @@ defineSpecialty({
     const tags = {workspaceId:other.id,tags:["Flash"]};
     const resource = {kind:"transfer" as const,data:transfer};
     const results = [
-      await act(caller, "session.create", {workspaceId:other.id,tags:["Flash"],mediaTags:[],title:null,cwd:null})
-        .then(reply => reply?.type === "session" ? reply.data : undefined),
+      await act(caller, "session.create", {workspaceId:other.id,tags:["Flash"],mediaTags:[],title:null,cwd:null}),
       await forkSession(caller, session, turnId, { target }),
       await act(caller, "session.fork", { source: resource, destination: { target } }),
       await forkSession(caller, session, turnId, tags),

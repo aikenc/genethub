@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readFileSync } from "node:fs";
 import { readTrunk, readBlob, defineSpecialty, forkSession, registerScriptedCodex, runGenetAsync } from "../../framework/public.ts";
 
@@ -47,11 +48,11 @@ defineSpecialty({
   let restarted: typeof opened | undefined;
   try {
     await t.flows.branches.waitForAgent(client, "codex", t.flows.branches.agentReady, { timeoutMs: 60_000, what: "ready on the app-server double" });
-    const created = await client.call({ type: "session.create", payload: {
+    const created = await act(client, "session.create", {
       workspaceId: opened.workspaceId, agentId: "codex", modelId: "scripted", modeId: null, title: null, cwd: null,
-    } });
-    if (created?.type !== "session") throw new Error("Codex session was not created");
-    const sessionId = created.data.id;
+    });
+    if (!created?.id) throw new Error("Codex session was not created");
+    const sessionId = created.id;
     const send = async (prompt: string) => {
       await t.flows.main.sendPrompt(client, sessionId, prompt);
       await t.tools.waitUntil(async () => {

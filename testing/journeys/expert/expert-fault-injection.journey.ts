@@ -86,12 +86,9 @@ defineJourney(
       const work = spaces.find((space) => space.name === "leader" && space.agentSpace?.parentWorkspaceId === root.id)!;
       t.assertions.assert(root && work, "alice is not registered with its work Space");
 
-      const created = await opened.client.call({
-        type: "session.create",
-        payload: { workspaceId: root.id, agentId: "ctl-normal", modelId: null, modeId: null, title: "front", cwd: null },
-      });
-      if (created?.type !== "session") throw new Error(`session.create returned ${created?.type}`);
-      const front = (created.data as unknown as { id: string }).id;
+      const created = await act(opened.client, "session.create", { workspaceId: root.id, agentId: "ctl-normal", modelId: null, modeId: null, title: "front", cwd: null });
+      if (!created?.id) throw new Error(`session.create returned ${created?.id}`);
+      const front = (created as unknown as { id: string }).id;
 
       const itemsOf = async (sessionId: string): Promise<Item[]> => {
         const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
@@ -160,12 +157,9 @@ defineJourney(
       // quiet reflect failure: a background reflect session (quiet=true, requester=null) that dies must close its
       // pending record silently and NEVER send a report notice to the front.
       const reflectSpace = spaces.find((space) => space.name === "team-reflect" && space.agentSpace?.parentWorkspaceId === root.id)!;
-      const badReflectCreated = await opened.client.call({
-        type: "session.create",
-        payload: { workspaceId: reflectSpace.id, agentId: "ctl-exit-without-terminal", modelId: null, modeId: null, title: "反思：测试静默失败", cwd: null },
-      });
-      if (badReflectCreated?.type !== "session") throw new Error(`session.create returned ${badReflectCreated?.type}`);
-      const badReflectId = (badReflectCreated.data as unknown as { id: string }).id;
+      const badReflectCreated = await act(opened.client, "session.create", { workspaceId: reflectSpace.id, agentId: "ctl-exit-without-terminal", modelId: null, modeId: null, title: "反思：测试静默失败", cwd: null });
+      if (!badReflectCreated?.id) throw new Error(`session.create returned ${badReflectCreated?.id}`);
+      const badReflectId = (badReflectCreated as unknown as { id: string }).id;
       writeFileSync(
         path.join(alice, ".genethub/team/pending", `${badReflectId}.json`),
         JSON.stringify({

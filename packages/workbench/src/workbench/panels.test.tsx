@@ -1,4 +1,4 @@
-import type { FileNode, GitStatus, NativeAction, Reply, UpdateComponent, UpdateStatus } from "@genehub/proto";
+import type { FileNode, GitStatus, NativeAction, UpdateComponent, UpdateStatus } from "@genehub/proto";
 import type { ProviderInfo } from "@genehub/proto";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -20,7 +20,7 @@ type ScopeFixture =
   | { type: "file.tree"; payload: { workspaceId: string; path?: string | null; depth?: number } }
   | { type: "git.status"; payload: { workspaceId: string } };
 type PanelFixture = NativeAction | { type: "update.check"; payload: UpdateComponent } | { type: "update.download"; payload: null } | { type: "settings" | "hub-status" | "speech.runtime.probe" } | ScopeFixture | { type: "git.diff"; payload: { workspaceId: string; path: string | null } } | { type: "log.tail"; payload: { name: string | null } };
-type PanelReply = Reply | { type: "ack" } | { type: "hubStatus"; data: import("@genehub/proto").HubStatus } | { type: "update"; data: UpdateStatus } | { type: "speechRuntimeStatus"; data: import("@genehub/proto").SpeechRuntimeStatus } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "log"; data: import("@genehub/proto").LogTail } | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus } | { type: "gitDiff"; data: { diff: string } } | { type: "gitCommit"; data: { commit: string } };
+type PanelReply = { type: "ack" } | { type: "hubStatus"; data: import("@genehub/proto").HubStatus } | { type: "update"; data: UpdateStatus } | { type: "speechRuntimeStatus"; data: import("@genehub/proto").SpeechRuntimeStatus } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "log"; data: import("@genehub/proto").LogTail } | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus } | { type: "gitDiff"; data: { diff: string } } | { type: "gitCommit"; data: { commit: string } };
 type ScopeObjects = ReadonlyMap<string, unknown>;
 
 function scopeRows(reply: PanelReply | undefined): ScopeObjects {

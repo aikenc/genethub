@@ -336,14 +336,6 @@ pub enum WorkspaceLifecycle {
     Resume,
 }
 
-/// Successful payloads, one per request that returns something.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "type", content = "data", rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub enum Reply {
-    Session(Box<SessionSummary>),
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionPagesQuery {

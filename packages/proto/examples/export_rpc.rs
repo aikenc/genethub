@@ -118,7 +118,6 @@ fn main() -> Result<(), ts_rs::ExportError> {
     SessionStatus::export_all_to(dir)?;
     SequencedEvent::export_all_to(dir)?;
     ProtocolIdentity::export_all_to(dir)?;
-    Reply::export_all_to(dir)?;
     SessionArtifactFile::export_all_to(dir)?;
     SessionArtifactUpload::export_all_to(dir)?;
     SessionArtifactStoredFile::export_all_to(dir)?;

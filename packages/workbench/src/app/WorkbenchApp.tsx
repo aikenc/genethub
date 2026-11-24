@@ -751,23 +751,18 @@ export function App({
           if (target.kind === "session") {
             sessionId = target.sessionId;
           } else {
-            const created = await client.call({
-              type: "session.create",
-              payload: {
-                workspaceId: target.workspaceId,
-                agentId: target.target.agentId,
-                modelId: target.target.modelId ?? null,
-                ...(target.target.effortId ? { effortId: target.target.effortId } : {}),
-                modeId: target.target.modeId ?? null,
-                runtimeValues: target.target.runtimeValues,
-                title: null,
-                cwd: null,
-              },
+            const created = await client.act("session.create", {
+              workspaceId: target.workspaceId,
+              agentId: target.target.agentId,
+              modelId: target.target.modelId ?? null,
+              ...(target.target.effortId ? { effortId: target.target.effortId } : {}),
+              modeId: target.target.modeId ?? null,
+              runtimeValues: target.target.runtimeValues,
+              title: null,
+              cwd: null,
             });
-            if (created?.type !== "session") {
-              throw new Error("目标机器没有创建会话。");
-            }
-            sessionId = created.data.id;
+            if (!created?.id) throw new Error("目标机器没有创建会话。");
+            sessionId = created.id;
           }
           await client.act("session.send", { sessionId, text: capsule, attachments: [] });
           return { sessionId };

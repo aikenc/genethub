@@ -229,19 +229,16 @@ describe.skipIf(
       throw new Error("the machine offered no workspace to work in");
     }
 
-    const created = await guest.call({
-      type: "session.create",
-      payload: {
-        workspaceId: workspaces[0].id,
-        agentId: "genet",
-        modelId: null,
-        modeId: null,
-        title: null,
-        cwd: null,
-      },
+    const created = await guest.act("session.create", {
+      workspaceId: workspaces[0].id,
+      agentId: "genet",
+      modelId: null,
+      modeId: null,
+      title: null,
+      cwd: null,
     });
-    if (created?.type !== "session") throw new Error("no session was created");
-    const sessionId = created.data.id;
+    if (!created?.id) throw new Error("no session was created");
+    const sessionId = created.id;
 
     // Reduced with the same code the workbench uses, so what is asserted is
     // what someone would have seen on screen.

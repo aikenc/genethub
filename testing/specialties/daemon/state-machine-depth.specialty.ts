@@ -223,7 +223,7 @@ defineSpecialty({
       t.assertions.assert(committed?.sessionId === committedId && committed.workspaceId === opened.workspaceId,
         "the receipt view did not identify the commit after its route was disabled");
       const retried = await act(opened.client, "session.create", creationArgs);
-      t.assertions.assert(retried?.type === "session" && retried.data.id === committedId,
+      t.assertions.assert(retried?.id && retried.id === committedId,
         "a confirmed commit could not be retrieved after its route was disabled");
       for (const change of [{ title: "different payload" }, { creationId: "new-action-on-disabled-route" }]) {
         let denied = false;

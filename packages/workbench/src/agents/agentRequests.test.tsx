@@ -1,4 +1,4 @@
-import type { AgentInfo, AgentSelectionPreferences, AgentUserRequest, NativeAction, Reply } from "@genehub/proto";
+import type { AgentInfo, AgentSelectionPreferences, AgentUserRequest, NativeAction } from "@genehub/proto";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -60,7 +60,7 @@ type Listeners = {
 
 type AgentFixture = NativeAction;
 
-function fakeClient(answers: Partial<Record<AgentFixture["type"], (request: AgentFixture) => Reply | { type: "ack" } | undefined>>) {
+function fakeClient(answers: Partial<Record<AgentFixture["type"], (request: AgentFixture) => { type: "ack" } | undefined>>) {
   let requests: AgentUserRequest[] = [];
   const changes = new Set<NonNullable<Listeners["requests"]>>();
   const listeners: Listeners = {

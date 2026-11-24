@@ -832,7 +832,7 @@ async fn create(rpc: &Rpc, run: &Run, here: bool) -> Result<SessionSummary, CliF
     args["workspaceId"] = json!(workspace_id);
     args["cwd"] = json!(cwd);
     args["title"] = json!(run.title);
-    call_data(rpc, "session.create", args, "session").await
+    call_data(rpc, "session.create", args, "action").await
 }
 
 /// Turns `--workspace` or `--cwd` into the pair the daemon wants.

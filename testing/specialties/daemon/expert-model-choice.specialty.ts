@@ -11,13 +11,13 @@ defineSpecialty({
 }, async t => {
   const r = await openTeam(t);
   try {
-    const configured = await r.client.call({ type: "session.create", payload: {
+    const configured = await act(r.client, "session.create", {
       workspaceId: r.project.id, agentId: "ctl-normal", modelId: "fixture", modeId: "keep-mode",
       fast: false, runtimeValues: { opaque: "keep-value" }, title: "Keep runtime choices", cwd: null,
-    } });
-    if (configured?.type !== "session") throw new Error("configured session was not created");
-    await act(r.client, "session.configure", { sessionId: configured.data.id, modelId: "fixture-alt" });
-    const kept = (await r.snapshot(configured.data.id)).summary;
+    });
+    if (!configured?.id) throw new Error("configured session was not created");
+    await act(r.client, "session.configure", { sessionId: configured.id, modelId: "fixture-alt" });
+    const kept = (await r.snapshot(configured.id)).summary;
     t.assertions.assert(kept.agentId === "ctl-normal" && kept.modeId === "keep-mode" && kept.fast === false && kept.runtimeValues?.opaque === "keep-value",
       "choosing a shared model discarded the current Agent's runtime choices");
     await act(r.client, "session.configure", { sessionId: r.front, modelId: "fixture-alt" });

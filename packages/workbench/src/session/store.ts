@@ -2480,30 +2480,27 @@ async function start(
     set({ notice: "请先在模型选择中选择一个可用的 Agent 与模型。" });
     return null;
   }
-  const reply = await asked(set, () =>
-    require_(state.client).call({
-      type: "session.create",
-      payload: {
-        workspaceId: draft.workspaceId,
-        agentId: draft.agentId!,
-        modelId: draft.modelId,
-        ...(draft.effortId ? { effortId: draft.effortId } : {}),
-        ...(draft.fast ? { fast: true } : {}),
-        modeId: draft.modeId,
-        runtimeValues: draft.runtimeValues,
-        title: null,
-        cwd: null,
-      },
+  const created = await asked(set, () =>
+    require_(state.client).act("session.create", {
+      workspaceId: draft.workspaceId,
+      agentId: draft.agentId!,
+      modelId: draft.modelId,
+      ...(draft.effortId ? { effortId: draft.effortId } : {}),
+      ...(draft.fast ? { fast: true } : {}),
+      modeId: draft.modeId,
+      runtimeValues: draft.runtimeValues,
+      title: null,
+      cwd: null,
     }),
   );
-  if (reply?.type !== "session" || get().client !== state.client) return null;
+  if (!created?.id || get().client !== state.client) return null;
 
   set((current) => ({
-    sessions: [reply.data, ...current.sessions],
+    sessions: [created, ...current.sessions],
     // A forward capsule parked on the unstarted conversation belongs to the
     // session that conversation just became; re-key it or the card vanishes.
     ...(current.draft?.localId === draft.localId && current.forwardDraft?.sessionId === null
-      ? { forwardDraft: { ...current.forwardDraft, sessionId: reply.data.id } }
+      ? { forwardDraft: { ...current.forwardDraft, sessionId: created.id } }
       : {}),
     // Seed before `selectSession` so the first paint of the new session still
     // holds the message that is in flight; otherwise subscribe's empty
@@ -2512,21 +2509,21 @@ async function start(
       ? {
           sessionTimelines: {
             ...current.sessionTimelines,
-            [reply.data.id]: { ...(current.sessionTimelines[reply.data.id] ?? emptyTimeline()), pending },
+            [created.id]: { ...(current.sessionTimelines[created.id] ?? emptyTimeline()), pending },
           },
         }
       : {}),
   }));
-  if (get().forwardDraft?.sessionId === reply.data.id) {
+  if (get().forwardDraft?.sessionId === created.id) {
     const moved = get().forwardDraft;
-    forwardMemory.set(forwardKey(get(), reply.data.id), moved);
+    forwardMemory.set(forwardKey(get(), created.id), moved);
     if (draft.localId) { forwardMemory.delete(forwardKey(get(), draft.localId)); saveLocalValue(forwardKey(get(), draft.localId), null); }
   }
   if (!pending && draft.localId && state.client?.identity) forgetDraftIdentity(state.client.identity.machineId, draft.localId);
   // Only the originating draft may follow this late create response.
-  if (get().draft?.localId === draft.localId && !get().activeSessionId) await get().selectSession(reply.data.id);
-  if (pending) patchTimeline(reply.data.id, set, () => ({ pending }));
-  return reply.data.id;
+  if (get().draft?.localId === draft.localId && !get().activeSessionId) await get().selectSession(created.id);
+  if (pending) patchTimeline(created.id, set, () => ({ pending }));
+  return created.id;
 }
 
 function mediaRequiredBy(pending: PendingMessage | null): Array<"image" | "video"> {

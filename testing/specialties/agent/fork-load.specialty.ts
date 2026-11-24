@@ -24,11 +24,11 @@ defineSpecialty({
   let reader = await t.flows.main.openSecondClient(opened);
   try {
     await t.flows.branches.waitForAgent(opened.client, "codex", t.flows.branches.agentReady, { timeoutMs: 60_000, what: "ready on the app-server double" });
-    const created = await opened.client.call({ type: "session.create", payload: {
+    const created = await act(opened.client, "session.create", {
       workspaceId: opened.workspaceId, agentId: "codex", modelId: "scripted", modeId: null, title: null, cwd: null,
-    } });
-    if (created?.type !== "session") throw new Error("missing source");
-    const source = created.data.id;
+    });
+    if (!created?.id) throw new Error("missing source");
+    const source = created.id;
     for (let i = 0; i < count; i++) {
       await t.flows.main.sendPrompt(opened.client, source, `request ${i}`);
       await t.tools.waitUntil(async () => {

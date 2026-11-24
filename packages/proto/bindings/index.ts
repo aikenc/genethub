@@ -1403,11 +1403,6 @@ channels?: Array<RemoteAccessChannel>, };
 export type RemoteAccessChannel = { id: number, url: string, online: boolean, };
 
 /**
- * Successful payloads, one per request that returns something.
- */
-export type Reply = { "type": "session", "data": SessionSummary };
-
-/**
  * Whether text outside the retained GeneHub window can be read again.
  */
 export type RetrievalCapability = "genehub" | "external" | "nativeOnly" | "unavailable";

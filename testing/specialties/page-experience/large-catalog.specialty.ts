@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions, defineSpecialty, daemonEndpoint, openWorkbenchPage, registerControlledAgent, readControlledAgentJournal, startSharedBottleneck } from "../../framework/public.ts";
 
 type Observed = { at: number; operation?: string; phase?: string; outcome?: string; sessionId?: string; requestId?: string; epoch?: number; lane?: string; state?: string };
@@ -23,9 +24,9 @@ defineSpecialty({
     const ids: string[] = [];
     for (let offset = 0; offset < 802; offset += 6) {
       const batch = await Promise.all(Array.from({ length: Math.min(6, 802 - offset) }, async (_, i) => {
-        const reply = await opened.client.call({ type: "session.create", payload: { workspaceId: opened.workspaceId, agentId: "catalog-agent", modelId: null, modeId: null, title: `目录会话 ${String(offset + i).padStart(3, "0")}`, cwd: null } });
-        if (reply?.type !== "session") throw new Error("public catalog seeding failed");
-        return reply.data.id;
+        const reply = await act(opened.client, "session.create", { workspaceId: opened.workspaceId, agentId: "catalog-agent", modelId: null, modeId: null, title: `目录会话 ${String(offset + i).padStart(3, "0")}`, cwd: null });
+        if (!reply?.id) throw new Error("public catalog seeding failed");
+        return reply.id;
       }));
       ids.push(...batch);
     }

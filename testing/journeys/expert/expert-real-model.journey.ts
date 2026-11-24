@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 // The expert with a real model: the shipped template, SpaceBuilder, daemon, timer and `tools/team.py`, driven
 // by the built-in Agent on the cheapest model the Beta channel's provider configuration offers. Nothing is
 // scripted: the front reads the rules and Skills SpaceBuilder wrote under `front/`, decides for itself, and the
@@ -123,13 +124,10 @@ defineJourney(
       };
 
       // The front: an ordinary session in the expert's root Space, started where agentCwd says.
-      const created = await opened.client.call({
-        type: "session.create",
-        payload: { workspaceId: root.id, agentId: "genet", modelId: MODEL, modeId: null, title: "front", cwd: null },
-      });
-      if (created?.type !== "session") throw new Error(`session.create returned ${created?.type}`);
-      const front = (created.data as unknown as { id: string; modelId?: string }).id;
-      const frontModel = (created.data as unknown as { modelId?: string | null }).modelId;
+      const created = await act(opened.client, "session.create", { workspaceId: root.id, agentId: "genet", modelId: MODEL, modeId: null, title: "front", cwd: null });
+      if (!created?.id) throw new Error(`session.create returned ${created?.id}`);
+      const front = (created as unknown as { id: string; modelId?: string }).id;
+      const frontModel = (created as unknown as { modelId?: string | null }).modelId;
       if (frontModel !== MODEL) throw new Error(`the front is on ${String(frontModel)}, not ${MODEL}; refusing to spend on another model`);
       const say = async (text: string): Promise<void> => {
         await t.flows.main.sendPrompt(opened.client, front, text, null, `u_${Math.random().toString(16).slice(2)}${Date.now().toString(16)}`);

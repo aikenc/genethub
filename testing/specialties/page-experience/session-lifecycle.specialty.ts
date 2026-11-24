@@ -24,9 +24,9 @@ defineSpecialty({
     await t.flows.main.requireAgentReady(opened.client, "lifecycle-agent");
     const ids: string[] = [];
     for (const label of ["A", "B"]) {
-      const r = await opened.client.call({ type: "session.create", payload: { workspaceId: opened.workspaceId, agentId: "lifecycle-agent", modelId: null, modeId: null, title: `生命周期 ${label}`, cwd: null } });
-      if (r?.type !== "session") throw new Error("public session creation failed");
-      ids.push(r.data.id);
+      const r = await act(opened.client, "session.create", { workspaceId: opened.workspaceId, agentId: "lifecycle-agent", modelId: null, modeId: null, title: `生命周期 ${label}`, cwd: null });
+      if (!r?.id) throw new Error("public session creation failed");
+      ids.push(r.id);
     }
     link = await startSharedBottleneck(daemonEndpoint(opened.daemon).url, { bandwidthMbps: 5, rttMs: 200 });
     browser = await openWorkbenchPage(t.openRoot, () => { const e = daemonEndpoint(opened.daemon); return { ...e, url: link!.urlFor(e.url) }; }, opened.workspaceId, ids[0]!, { viewport: { width: 1280, height: 900 } }, { trace: false, naturalVisibility: true,

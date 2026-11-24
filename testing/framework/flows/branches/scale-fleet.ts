@@ -52,11 +52,11 @@ export async function openScaleFleet(t: CaseContext, machines: number, members: 
         const workspace = await act(opened.client, "workspace.open", { root });
         if (!workspace) throw new Error("member workspace was not opened");
         node.workspaces.push(workspace.id);
-        const session = await opened.client.call({ type: "session.create", payload: {
+        const session = await act(opened.client, "session.create", {
           workspaceId: workspace.id, agentId: "scale-agent", modelId: null, modeId: null, title: `Team ${machine} member ${member}`, cwd: null,
-        } });
-        if (session?.type !== "session") throw new Error("member session was not created");
-        node.sessions.push(session.data.id);
+        });
+        if (!session?.id) throw new Error("member session was not created");
+        node.sessions.push(session.id);
       }
       const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, `scale-manager-${machine}`);
       paired.client.close();

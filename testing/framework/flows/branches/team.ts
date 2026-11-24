@@ -54,11 +54,11 @@ export async function openTeam(t: CaseContext, name = "review-team", extraAgents
   }, 30_000);
   const project = spaces.find(row => row.root === root)!;
   const create = async (agentId = "ctl-normal", workspaceId = project.id) => {
-    const reply = await opened.client.call({ type: "session.create", payload: {
+    const reply = await act(opened.client, "session.create", {
       workspaceId, agentId, modelId: null, modeId: null, title: "Review conversation", cwd: null,
-    } });
-    if (reply?.type !== "session") throw new Error("session.create did not return session");
-    return reply.data.id;
+    });
+    if (!reply?.id) throw new Error("session.create did not return session");
+    return reply.id;
   };
   const front = await create();
   const snapshot = async (id: string): Promise<SessionSnapshot> => {

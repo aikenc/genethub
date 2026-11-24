@@ -580,7 +580,7 @@ describe("a message that has been sent and not yet confirmed", () => {
   it("returns the text to the composer when there was no conversation to send into", async () => {
     const client = {
       identity: { machineId: "m_send" },
-      call: async () => ({ type: "error" }),
+      act: async () => undefined,
       unsubscribe: async () => {},
     } as unknown as Client;
     // A draft, not a session: `session.create` is what fails here, so there is
@@ -1100,12 +1100,9 @@ describe("opening a new conversation", () => {
     const client = {
       watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
       identity: { machineId: "m_send" },
-      act: async (type: string) => { calls.push(type); return null; },
-      call: async (request: { type: string }) => {
-        calls.push(request.type);
-        return request.type === "session.create"
-          ? ({ type: "session", data: created } as const)
-          : undefined;
+      act: async (type: string) => {
+        calls.push(type);
+        return type === "session.create" ? created : null;
       },
       subscribe: async () => ({
         snapshot: { seq: 0, items: [], summary: created },
@@ -1146,11 +1143,9 @@ describe("opening a new conversation", () => {
     const sent: Array<{ type: string; payload?: { agentId?: string } }> = [];
     const recording = {
       ...client,
-      call: async (request: { type: string; payload?: { agentId?: string } }) => {
-        sent.push(request);
-        return request.type === "session.create"
-          ? ({ type: "session", data: { ...SESSION, id: "s-new", agentId: "codex" } } as const)
-          : undefined;
+      act: async (type: string, payload?: { agentId?: string }) => {
+        sent.push({ type, payload });
+        return type === "session.create" ? { ...SESSION, id: "s-new", agentId: "codex" } : null;
       },
     } as unknown as Client;
     const agents = [
@@ -1280,15 +1275,9 @@ describe("opening a new conversation", () => {
     const sent: unknown[] = [];
     const recording = {
       ...client,
-      act: async (type: string, payload: AgentSelectionPreferences) => {
+      act: async (type: string, payload: unknown) => {
         sent.push({ type, payload });
-        return null;
-      },
-      call: async (request: { type: string; payload?: unknown }) => {
-        sent.push(request);
-        return request.type === "session.create"
-          ? ({ type: "session", data: { ...SESSION, id: "s-new" } } as const)
-          : undefined;
+        return type === "session.create" ? { ...SESSION, id: "s-new" } : null;
       },
     } as unknown as Client;
     useWorkbench.setState({ client: recording, sessions: [], activeWorkspaceId: "w1" });
@@ -1661,22 +1650,7 @@ describe("machine-global model selection", () => {
       identity: { machineId: "m_send" },
       act: async (type: string, payload: Record<string, unknown>) => {
         sent.push({ type, payload });
-        return null;
-      },
-      call: async (request: { type: string; payload?: Record<string, unknown> }) => {
-        sent.push(request);
-        if (request.type === "session.create") {
-          return {
-            type: "session",
-            data: {
-              ...SESSION,
-              id: "s-ranked",
-              agentId: "claude",
-              modelId: "opus",
-            },
-          };
-        }
-        return undefined;
+        return type === "session.create" ? { ...SESSION, id: "s-ranked", agentId: "claude", modelId: "opus" } : null;
       },
       subscribe: async () => ({
         snapshot: {
@@ -1739,22 +1713,7 @@ describe("machine-global model selection", () => {
             mediaTags: ["图片理解"],
           };
         }
-        return null;
-      },
-      call: async (request: { type: string; payload?: Record<string, unknown> }) => {
-        sent.push(request);
-        if (request.type === "session.create") {
-          return {
-            type: "session",
-            data: {
-              ...SESSION,
-              id: "s-media",
-              agentId: "claude",
-              modelId: "opus",
-            },
-          };
-        }
-        return undefined;
+        return type === "session.create" ? { ...SESSION, id: "s-media", agentId: "claude", modelId: "opus" } : null;
       },
       identity: { machineId: "machine-1", features: ["agent-tag-routing.v1"] },
       subscribe: async () => ({

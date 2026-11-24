@@ -17,6 +17,7 @@ export {
   exportFork,
 } from "./protocol/client";
 export type {
+  ActionArgs,
   ClientDiagnosticDetail,
   ClientDiagnosticEvent,
   ClientDiagnosticKind,

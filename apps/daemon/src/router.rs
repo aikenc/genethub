@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use genehub_proto::{ErrorCode, ProtocolError, Reply, SessionAgentTarget, TransportKind};
+use genehub_proto::{ErrorCode, ProtocolError, SessionAgentTarget, TransportKind};
 
 pub(crate) mod views;
 
@@ -14,8 +14,6 @@ use crate::state::Shared;
 use crate::{files, git};
 
 use crate::access::request as request_access;
-
-type ReplyResult = Result<Reply, ProtocolError>;
 
 fn rejected<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, ProtocolError> {
     Err(ProtocolError {
@@ -311,7 +309,7 @@ async fn create_session(
     state: &Shared,
     caller: &crate::authz::Principal,
     args: Box<genehub_proto::SessionCreateArgs>,
-) -> ReplyResult {
+) -> Result<genehub_proto::SessionSummary, ProtocolError> {
     use crate::agent_routing::*;
     use genehub_proto::SessionCreationRoute;
     let parameters = session_creation_parameters(&args);
@@ -334,9 +332,7 @@ async fn create_session(
             .await
             .map_err(protocol_failure)?
         {
-            return Ok(Reply::Session(Box::new(
-                mark_if_started_by_a_session(state, caller, summary).await,
-            )));
+            return Ok(mark_if_started_by_a_session(state, caller, summary).await);
         }
     }
     let start_in = match cwd {
@@ -416,9 +412,7 @@ async fn create_session(
         )
         .await
         .map_err(protocol_failure)?;
-    Ok(Reply::Session(Box::new(
-        mark_if_started_by_a_session(state, caller, summary).await,
-    )))
+    Ok(mark_if_started_by_a_session(state, caller, summary).await)
 }
 
 pub(crate) async fn configure_agent_space(

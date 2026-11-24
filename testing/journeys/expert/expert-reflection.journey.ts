@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions } from "../../framework/public.ts";
 // The reflect session, end to end, with the shipped daemon, template, SpaceBuilder and timer hook. The front desk is
 // an ordinary session that a person talks to; the timer (every second here) counts the person's rounds and the notes
@@ -109,12 +110,9 @@ defineJourney(
         }
       };
 
-      const created = await opened.client.call({
-        type: "session.create",
-        payload: { workspaceId: root!.id, agentId: "ctl-normal", modelId: null, modeId: null, title: "front", cwd: null },
-      });
-      if (created?.type !== "session") throw new Error(`session.create returned ${created?.type}`);
-      const front = (created.data as unknown as { id: string }).id;
+      const created = await act(opened.client, "session.create", { workspaceId: root!.id, agentId: "ctl-normal", modelId: null, modeId: null, title: "front", cwd: null });
+      if (!created?.id) throw new Error(`session.create returned ${created?.id}`);
+      const front = (created as unknown as { id: string }).id;
       const genet = locateGenet(t.openRoot);
       const env = { ...genetEnv(t.openRoot, { ...t.env.env, GENEHUB_LOCAL_DATA_DIR: t.env.data }), GENEHUB_CLI: genet };
       const expert = (...args: string[]) => {

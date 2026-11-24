@@ -32,34 +32,34 @@ defineSpecialty({
     const retryPrepare = await runGenetAsync(o.daemon.genet, prepareArgs, o.daemon.env);
     t.assertions.assert(retryPrepare.code === 0 && (parseJson(retryPrepare.stdout) as any).data.sessionId === preparedData.sessionId, "repeated preparation did not retain one SID");
     const payload = { workspaceId: o.workspaceId, agentId: "genet", modelId: null, modeId: null, title: "original creation", cwd: null, creationId: "task.create.original" };
-    const create = () => o.client.call({ type: "session.create", payload });
+    const create = () => act(o.client, "session.create", payload);
     const replies = await Promise.all(Array.from({ length: 12 }, create));
-    const ids = replies.map(r => r?.type === "session" ? r.data.id : "missing");
+    const ids = replies.map(r => r?.id ?? "missing");
     const id = ids[0]!;
     t.assertions.assert(id !== "missing" && new Set(ids).size === 1, "one creation operation produced multiple or missing native sessions");
     const catalog = await readAllSessions(o.client, o.workspaceId, true);
     t.assertions.assert(Array.isArray(catalog) && catalog.filter(s => s.id === id).length === 1, "native catalog did not retain one creation");
     let conflict = false;
-    try { await o.client.call({ type: "session.create", payload: { ...payload, title: "different goal" } }); } catch { conflict = true; }
+    try { await act(o.client, "session.create", { ...payload, title: "different goal" }); } catch { conflict = true; }
     t.assertions.assert(conflict, "same creation operation accepted conflicting parameters");
     await act(o.client, "session.updateMeta", { sessionId: id, add: ["retained"], remove: [] });
     o.client.close(); o.daemon.stop(); await o.mock.stop();
     o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     const again = await create();
-    t.assertions.assert(again?.type === "session" && again.data.id === id && again.data.labels?.includes("retained"), "restart retry replaced the original native state");
+    t.assertions.assert(again?.id === id && again.labels?.includes("retained"), "restart retry replaced the original native state");
     // Preserve the real reservation and remove only an unstarted metadata
     // write after stopping the real process: the disk boundary left by a
     // creation interrupted before its first metadata commit, with no input.
-    const half = await o.client.call({ type: "session.create", payload: { ...payload, creationId: "task.create.before-meta" } });
-    if (half?.type !== "session") throw new Error("interrupted creation baseline missing");
-    const halfId = half.data.id;
+    const half = await act(o.client, "session.create", { ...payload, creationId: "task.create.before-meta" });
+    if (!half?.id) throw new Error("interrupted creation baseline missing");
+    const halfId = half.id;
     o.client.close(); o.daemon.stop(); await o.mock.stop();
     const home = join(t.env.workspace, ".genethub/sessions", halfId);
     t.assertions.assert(existsSync(join(home, "creation.json")), "operation was not persisted before metadata");
     unlinkSync(join(home, "meta.json"));
     o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
-    const recovered = await o.client.call({ type: "session.create", payload: { ...payload, creationId: "task.create.before-meta" } });
-    t.assertions.assert(recovered?.type === "session" && recovered.data.id === halfId, "interrupted pre-input creation lost its original identity");
+    const recovered = await act(o.client, "session.create", { ...payload, creationId: "task.create.before-meta" });
+    t.assertions.assert(recovered?.id && recovered.id === halfId, "interrupted pre-input creation lost its original identity");
     await act(o.client, "session.delete", { sessionId: id });
     let deleted = false; try { await create(); } catch { deleted = true; }
     t.assertions.assert(deleted, "old creation operation resurrected a deleted conversation");

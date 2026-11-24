@@ -1,5 +1,5 @@
 import { fixtureSessionPage } from "../protocol/fake-socket";
-import type { AgentInfo, NativeAction, Reply, WorkspaceInfo } from "@genehub/proto";
+import type { AgentInfo, NativeAction, WorkspaceInfo } from "@genehub/proto";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -25,7 +25,7 @@ vi.mock("../protocol/summary-directory", async (original) => {
  * greyed out and no explanation. These cases exist so that cannot come back.
  */
 
-type PickerReply = Reply | { type: "ack" } | { type: "workspace"; data: WorkspaceInfo } | { type: "hubStatus"; data: import("@genehub/proto").HubStatus } | { type: "workspace-list"; data: WorkspaceInfo[] } | { type: "directory"; data: import("@genehub/proto").DirectoryListing } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "agents"; data: AgentInfo[] } | { type: "session.page"; data: import("@genehub/proto").SessionPageResult[] };
+type PickerReply = { type: "action"; data: import("@genehub/proto").SessionSummary } | { type: "ack" } | { type: "workspace"; data: WorkspaceInfo } | { type: "hubStatus"; data: import("@genehub/proto").HubStatus } | { type: "workspace-list"; data: WorkspaceInfo[] } | { type: "directory"; data: import("@genehub/proto").DirectoryListing } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "agents"; data: AgentInfo[] } | { type: "session.page"; data: import("@genehub/proto").SessionPageResult[] };
 
 type PickerRequest = NativeAction | { type: "hub-status" | "settings" | "agents" | "session.page" | "workspace-list" } | { type: "directory.list"; payload: { path: string | null } };
 
@@ -639,7 +639,7 @@ describe("the first run", () => {
       }),
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
-      "session.create": () => ({ type: "session", data: session("s1", 0) }),
+      "session.create": () => ({ type: "action", data: session("s1", 0) }),
     });
     await start(client, hostWith());
 
@@ -663,7 +663,7 @@ describe("the first run", () => {
       }),
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
-      "session.create": () => ({ type: "session", data: session("s1", 0) }),
+      "session.create": () => ({ type: "action", data: session("s1", 0) }),
     });
     Object.assign(client, { identity: { machineId: "m_onboarding" } });
     await start(client, hostWith());
@@ -698,7 +698,7 @@ describe("the first run", () => {
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.create": () => ({
-        type: "session",
+        type: "action",
         data: { ...session("s1", 0), title: undefined },
       }),
     });

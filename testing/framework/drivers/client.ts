@@ -1,12 +1,12 @@
 import type { BlobRef, DeviceInventory, DeviceRemoteChange, HelloResult, RoundTrunk, SessionPageResult, SessionSummary } from "@genehub/proto";
 import { WebSocket } from "ws";
-import registered from "@genehub/proto/sync-registry" with { type: "json" };
 
 import {
   Client,
   ProtocolError_,
   readBlobs,
   exportFork,
+  type ActionArgs,
   type ClientDiagnosticEvent,
   type InviteChannelCredential,
   type LocalServerProof,
@@ -14,22 +14,10 @@ import {
   type WebSocketLike,
 } from "@genehub/workbench/client";
 
-type ClientRequest = Parameters<Client["call"]>[0];
-type NamedRequest = Extract<ClientRequest, { payload: unknown }>;
-
 type ActionName = Parameters<Client["act"]>[0];
-type ActionArgs<Name extends ActionName> = Extract<NamedRequest, { type: Name }>["payload"];
-type ActionResults = import("@genehub/proto/sync-types").RegisteredActionResults;
 
-export function act<Name extends ActionName>(
-  client: Client, name: Name, args: ActionArgs<Name>,
-): Promise<ActionResults[Name]>;
-export function act<Name extends Exclude<NamedRequest["type"], ActionName>>(
-  client: Client, name: Name, args: Extract<NamedRequest, { type: Name }>["payload"],
-): ReturnType<Client["call"]>;
-export function act(client: Client, name: NamedRequest["type"], args: unknown) {
-  if (registered.call.resultActions.includes(name)) return client.act(name as ActionName, args as ActionArgs<ActionName>);
-  return client.call({ type: name, payload: args } as NamedRequest);
+export function act<Name extends ActionName>(client: Client, name: Name, args: ActionArgs<Name>) {
+  return client.act(name, args);
 }
 
 /** Sample the authenticated identity on the control path under test. */

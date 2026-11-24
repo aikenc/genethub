@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { spawnSync } from "node:child_process";
 
 import { BlockedError, defineJourney, seedScriptAgentRuntime } from "../../framework/public.ts";
@@ -29,19 +30,16 @@ defineJourney(
       // ready (absent login, slow probe) is an environment fact.
       const codex = await t.flows.main.requireAgentReady(opened.client, "codex", 60_000);
       const modelId = codex.catalog.models[0]?.id ?? null;
-      const created = await opened.client.call({
-        type: "session.create",
-        payload: {
+      const created = await act(opened.client, "session.create", {
           workspaceId: opened.workspaceId,
           agentId: "codex",
           modelId,
           modeId: null,
           title: null,
           cwd: null,
-        },
-      });
-      t.assertions.assert(created?.type === "session", `session.create returned ${created?.type}`);
-      const sessionId = created?.type === "session" ? created.data.id : "";
+        });
+      t.assertions.assert(created?.id, `session.create returned ${created?.id}`);
+      const sessionId = created?.id ? created.id : "";
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
       await t.flows.main.sendPrompt(opened.client, sessionId, "Reply with exactly one word: pong");
       try {

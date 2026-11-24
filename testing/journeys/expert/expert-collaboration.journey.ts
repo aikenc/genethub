@@ -102,12 +102,9 @@ defineJourney(
       };
 
       // The front: an ordinary session, created by the person, in the expert's root Space.
-      const created = await opened.client.call({
-        type: "session.create",
-        payload: { workspaceId: root!.id, agentId: "ctl-normal", modelId: null, modeId: null, title: "front", cwd: null },
-      });
-      if (created?.type !== "session") throw new Error(`session.create returned ${created?.type}`);
-      const front = (created.data as unknown as { id: string }).id;
+      const created = await act(opened.client, "session.create", { workspaceId: root!.id, agentId: "ctl-normal", modelId: null, modeId: null, title: "front", cwd: null });
+      if (!created?.id) throw new Error(`session.create returned ${created?.id}`);
+      const front = (created as unknown as { id: string }).id;
 
       // What an Agent's shell has: the CLI binding, and the lease's own daemon.
       const genet = locateGenet(t.openRoot);

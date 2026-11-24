@@ -104,11 +104,6 @@ pub(crate) fn action_body<T: serde::Serialize>(data: T) -> Result<Vec<u8>, Proto
     reply_body(ActionReply { kind: "action", data })
 }
 
-macro_rules! action_response {
-    ($result:expr) => { $result.and_then(reply_body) };
-    ($result:expr, $output:ty) => { $result.and_then(|value: $output| action_body(value)) };
-}
-
 use genehub_proto::{AccessSetupResult, AgentTestResult, ClientDebugValue, DeviceCredential, DeviceInvite, HubClaimResult, HubTicket, PreviewFeedbackResponse, ProviderOperationReceipt, SessionArtifactBundle, SessionArtifactUpload, SpeechCapabilities, SpeechFeedbackReceipt, UpdateDownload, UpdateStatus};
 
 macro_rules! scoped_peer {
@@ -120,7 +115,7 @@ macro_rules! peer_arg {
 }
 
 macro_rules! action_handlers {
-    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? $(=> $output:ty)?);)+) => {
+    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? => $output:ty);)+) => {
         pub(crate) async fn execute_action(
             state: &Shared, caller: &Principal, transport: genehub_proto::TransportKind,
             action: genehub_proto::registry::NativeAction,
@@ -135,7 +130,10 @@ macro_rules! action_handlers {
                     $(if transport != genehub_proto::TransportKind::$transport {
                         super::rejected(ErrorCode::Forbidden, $denial)
                     } else)?
-                    { action_response!(super::$handler(state, caller, args $(, peer_arg!($scope, peer))?).await $(, $output)?) }
+                    {
+                        let reply: Result<$output, ProtocolError> = super::$handler(state, caller, args $(, peer_arg!($scope, peer))?).await;
+                        reply.and_then(action_body)
+                    }
                 },)+
             };
             if !matches!(name, "client.debug" | "preview.feedback") { super::record_operation(state, name, &result); }

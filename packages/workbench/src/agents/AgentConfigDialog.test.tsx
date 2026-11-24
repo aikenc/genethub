@@ -1,5 +1,5 @@
 import type { NativeAction } from "@genehub/proto";
-import type { AgentInfo, ProviderInfo, Reply } from "@genehub/proto";
+import type { AgentInfo, ProviderInfo } from "@genehub/proto";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -70,7 +70,7 @@ function stub(providers: ProviderInfo[] = []) {
     onNotice: () => () => {},
     observeView: () => () => {},
     watchScope: (scope: string) => ({ snapshot: () => scope === "settings" ? settings : undefined, subscribe: () => () => {} }),
-    call: async (request: NativeAction): Promise<Reply | undefined> => {
+    call: async (request: NativeAction) => {
       calls.push(request);
       return undefined;
     },

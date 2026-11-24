@@ -161,22 +161,19 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
     it("streams a reply back to the browser's timeline", async () => {
       model.script({ text: "读完了，没发现问题。" });
 
-      const session = await client.call({
-        type: "session.create",
-        payload: {
-          workspaceId,
-          agentId: "genet",
-          modelId: "deepseek/deepseek-v4-flash",
-          modeId: null,
-          title: null,
-          cwd: null,
-        },
+      const session = await client.act("session.create", {
+        workspaceId,
+        agentId: "genet",
+        modelId: "deepseek/deepseek-v4-flash",
+        modeId: null,
+        title: null,
+        cwd: null,
       });
-      if (session?.type !== "session")
+      if (!session?.id)
         throw new Error("the session would not start");
 
       let timeline = emptyTimeline();
-      const { snapshot, replayed } = await client.subscribe(session.data.id, {
+      const { snapshot, replayed } = await client.subscribe(session.id, {
         onEvent: (event) => {
           timeline = applySequenced(timeline, event);
         },
@@ -188,7 +185,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       );
 
       await client.act("session.send", {
-          sessionId: session.data.id,
+          sessionId: session.id,
           text: "看看 notes.md",
           attachments: [],
         });
@@ -212,22 +209,19 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
         { text: "写好了。" },
       );
 
-      const session = await client.call({
-        type: "session.create",
-        payload: {
-          workspaceId,
-          agentId: "genet",
-          modelId: "deepseek/deepseek-v4-flash",
-          modeId: null,
-          title: null,
-          cwd: null,
-        },
+      const session = await client.act("session.create", {
+        workspaceId,
+        agentId: "genet",
+        modelId: "deepseek/deepseek-v4-flash",
+        modeId: null,
+        title: null,
+        cwd: null,
       });
-      if (session?.type !== "session")
+      if (!session?.id)
         throw new Error("the session would not start");
 
       let timeline = emptyTimeline();
-      await client.subscribe(session.data.id, {
+      await client.subscribe(session.id, {
         onEvent: (event) => {
           timeline = applySequenced(timeline, event);
         },
@@ -235,7 +229,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       });
 
       await client.act("session.send", {
-          sessionId: session.data.id,
+          sessionId: session.id,
           text: "写个 result.txt",
           attachments: [],
         });

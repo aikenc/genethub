@@ -21,6 +21,7 @@ export type RegisteredRawScope = "file-tree" | "git-status" | "directory";
 
 export interface RegisteredActionResults {
   "agentSpace.configure": WorkspaceInfo;
+  "session.create": SessionSummary;
   "device.invite": DeviceInvite;
   "device.claim": DeviceCredential;
   "device.revoke": null;

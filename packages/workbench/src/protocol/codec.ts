@@ -1,4 +1,4 @@
-import type { Call, NativeAction, Reply } from "@genehub/proto";
+import type { Call, NativeAction } from "@genehub/proto";
 import routes from "@genehub/proto/sync-registry" with { type: "json" };
 
 export const WEB_PROTOCOL_VERSION = routes.webProtocol;
@@ -24,7 +24,7 @@ export function encodeCall(request: CallRequest): Uint8Array {
   return encoder.encode(JSON.stringify(actionCall(request.type, "payload" in request ? request.payload : undefined)));
 }
 
-export type CallReply = Reply | { type: "action"; data: unknown };
+export type CallReply = { type: "action"; data: unknown };
 
 export function decodeReply(bytes: Uint8Array): CallReply {
   return JSON.parse(decoder.decode(bytes)) as CallReply;

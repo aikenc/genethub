@@ -1,7 +1,7 @@
 import type { SessionPageResult } from "@genehub/proto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { daemonEndpoint, defineSpecialty, openTeam, parseJson, runGenet } from "../../framework/public.ts";
+import { act, daemonEndpoint, defineSpecialty, openTeam, parseJson, runGenet } from "../../framework/public.ts";
 
 const PROJECTS = 450, SESSIONS = 2500, QUIET_MS = 20_000, SLOW_TASKS = 8;
 // Two core-seconds per 20s quiet window (10%): unchanged files are only looked
@@ -25,19 +25,14 @@ defineSpecialty({
   try {
     const config = path.join(r.root, ".genethub/open.env");
     writeFileSync(config, readFileSync(config, "utf8") + "\nTEAM_BOARD_PORT=0\nTEAM_WAKE_ROUNDS=9999\nTEAM_PLATFORM_CHECK=99999\n");
-    const call = async (request: Parameters<typeof r.client.call>[0]) => {
-      const reply = await r.client.call(request);
-      if (!reply || (reply as { type?: string }).type === "error") throw new Error(`${request.type}: ${JSON.stringify(reply).slice(0, 300)}`);
-      return reply as { type: string; data: any };
-    };
     const projects: Array<{ id: string; root: string }> = [];
     for (let n = 0; n < PROJECTS; n++) {
       const root = path.join(t.env.workspace, "projects", `p${String(n).padStart(3, "0")}`);
       mkdirSync(root, { recursive: true });
-      projects.push({ id: (await call({ type: "workspace.open", payload: { root } })).data.id, root });
+      projects.push({ id: (await act(r.client, "workspace.open", {root})).id, root });
     }
-    const created = await call({ type: "session.create", payload: { workspaceId: projects[0]!.id, agentId: "ctl-normal", modelId: null, modeId: null, title: "seed", cwd: null } });
-    const example = JSON.parse(readFileSync(path.join(projects[0]!.root, ".genethub/sessions", created.data.id, "meta.json"), "utf8"));
+    const created = await act(r.client, "session.create", { workspaceId: projects[0]!.id, agentId: "ctl-normal", modelId: null, modeId: null, title: "seed", cwd: null });
+    const example = JSON.parse(readFileSync(path.join(projects[0]!.root, ".genethub/sessions", created.id, "meta.json"), "utf8"));
     // Another writer of the same on-disk format: files are replaced atomically,
     // as the daemon itself writes them, and never through the daemon.
     const writeElsewhere = (project: { id: string; root: string }, id: string, title: string, updatedAtMs = Date.now() - 3_600_000) => {
@@ -102,9 +97,9 @@ defineSpecialty({
     while (!changes.complete) changes = cli(["session", "list", ...scope, "--since", changes.cursor]);
     const quiet = cli(["session", "list", ...scope, "--since", changes.cursor]);
     t.assertions.assert(quiet.sessions.length === 0 && quiet.removed.length === 0 && quiet.reset === false, `a quiet cursor returned rows: ${JSON.stringify(quiet).slice(0, 300)}`);
-    await call({ type: "session.updateMeta", payload: { sessionId: created.data.id, title: "renamed while synced" } });
+    await act(r.client, "session.updateMeta", { sessionId: created.id, title: "renamed while synced" });
     const renamed = cli(["session", "list", ...scope, "--since", quiet.cursor]);
-    t.assertions.assert(renamed.sessions.length === 1 && renamed.sessions[0].id === created.data.id && renamed.sessions[0].title === "renamed while synced",
+    t.assertions.assert(renamed.sessions.length === 1 && renamed.sessions[0].id === created.id && renamed.sessions[0].title === "renamed while synced",
       `the cursor did not return exactly the renamed session: ${JSON.stringify(renamed.sessions.map((s: { id: string }) => s.id))}`);
 
     const page = async (workspaceId: string | null) => {
