@@ -1,5 +1,12 @@
 import type { Target } from "./target";
 
+export type ScopeObjects = ReadonlyMap<string, unknown>;
+
+export interface ScopeCache {
+  objects: ScopeObjects;
+  versions?(objects: ScopeObjects): Record<string, string>;
+}
+
 const DB = "genehub-directory-v1", STORE = "sources", CLEAR_KEY = "genehub.directory.cleared";
 const MAX_BYTES = 8 * 1024 * 1024, MAX_SOURCES = 16;
 let opened: Promise<IDBDatabase | null> | undefined;

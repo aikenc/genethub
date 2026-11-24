@@ -16,7 +16,7 @@ defineSpecialty({...base,id:"specialty.catalog.first-sync-recovers",title:"An in
 },async t=>{
   const pool=await openFabricPool(t,2,1);pool.clients[0]!.close();const o=pool.opened;
   let injected=false;let reads=0;
-  const directory=new MachineSummaryDirectory({targets:async()=>[{id:"source",deviceHandle:o.client.identity!.machineId,label:"Recovery source",kind:"remote",online:true}],openTarget:async()=>({url:pool.browserFaults[0]!.url,credential:pool.credential,via:"relay",label:"Recovery source"})},{socketFactory:u=>new WebSocket(u) as unknown as WebSocketLike,onDiagnostic:e=>{
+  const directory=new MachineSummaryDirectory({targets:async()=>[{id:"source",deviceHandle:o.client.identity!.machineId,label:"Recovery source",kind:"remote" as const,online:true}],openTarget:async()=>({url:pool.browserFaults[0]!.url,credential:pool.credential,via:"relay",label:"Recovery source"})},{socketFactory:u=>new WebSocket(u) as unknown as WebSocketLike,onDiagnostic:e=>{
     if(e.detail.operation==="catalog.sync"&&e.detail.phase==="start"&&!injected){injected=true;pool.browserFaults[0]!.cutAfterClientBytes(1);}
     if(e.detail.operation==="session.page"&&e.detail.phase==="finish"&&e.detail.outcome==="ok")reads++;
   }});
@@ -51,7 +51,7 @@ defineSpecialty({...base,id:"specialty.catalog.cold-scope-error-preserves-cache"
     o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
     const scopes: CatalogScopeError[][] = [];
     const removals: string[] = [];
-    const sub=observeScope(o.client, "directory", { readCache: () => new Map(), cachedVersions: () => known }, ({batch}) => {
+    const sub=observeScope(o.client, "directory", { cache: { objects: new Map(), versions: () => known } }, ({batch}) => {
       for (const op of batch.ops) {
         if (op.op === "put" && op.key === '["errors"]') scopes.push(op.value as CatalogScopeError[]);
         if (op.op === "remove") removals.push(op.key);

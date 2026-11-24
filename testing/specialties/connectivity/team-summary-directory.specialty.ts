@@ -16,7 +16,7 @@ defineSpecialty({
   const pool=await openFabricPool(t,2,1);const o=pool.opened;
   let sockets=0,closed=0,body=0;const operations:string[]=[];
   const directory=new MachineSummaryDirectory({
-    targets:async()=>[{id:"source",deviceHandle:o.client.identity!.machineId,label:"Summary source",kind:"remote",online:true}],
+    targets:async()=>[{id:"source",deviceHandle:o.client.identity!.machineId,label:"Summary source",kind:"remote" as const,online:true}],
     openTarget:async()=>({url:pool.browserFaults[0]!.url,credential:pool.credential,via:"relay",label:"Summary source"}),
   },{socketFactory:u=>{sockets++;const ws=new WebSocket(u);ws.on("close",()=>closed++);return ws as unknown as WebSocketLike;},onDiagnostic(e){if(e.detail.lane==="body")body++;if(e.kind==="operation"&&e.detail.phase==="finish")operations.push(String(e.detail.operation));}});
   try{
@@ -67,7 +67,7 @@ defineSpecialty({
     await t.tools.waitUntil(async()=>{const me=await json<Me>("/app/me");machineId=me.machines.find(m=>m.online)?.id??"";return !!machineId;},30000);
     const session=(await json<Me>("/app/me")).session.id;
     await t.flows.main.createBuiltinSession(o.client,o.workspaceId);
-    directory=new MachineSummaryDirectory({targets:async()=>(await json<Me>("/app/me")).machines.filter(m=>m.id===machineId).map(m=>({id:m.id,label:m.name,kind:"remote",online:m.online})),openTarget:async id=>{
+    directory=new MachineSummaryDirectory({targets:async()=>(await json<Me>("/app/me")).machines.filter(m=>m.id===machineId).map(m=>({id:m.id,label:m.name,kind:"remote" as const,online:m.online})),openTarget:async id=>{
       const ticket=await json<{url:string;fingerprint:string;channelCapability:string;channelSecret:string;fabricRouteTicket:string;fabricAuthorizationExpiresAt?:string}>(`/app/machines/${id}/connect`,"POST");
       return {url:ticket.url,label:"Summary authority",via:"relay",fingerprint:ticket.fingerprint,channelCredential:{capabilityId:ticket.channelCapability,secret:ticket.channelSecret},fabricRouteTicket:ticket.fabricRouteTicket,fabricAuthorizationExpiresAt:ticket.fabricAuthorizationExpiresAt};
     }},{socketFactory:u=>new WebSocket(u) as unknown as WebSocketLike});

@@ -49,7 +49,7 @@ defineSpecialty({...base,
     let frames:ScopePublication[]=[];
     const follow=async(known:Record<string,string>) => {
       frames=[];
-      const sub=observeScope(o.client, "directory", { readCache: () => new Map(), cachedVersions: () => known }, b=>frames.push(b));
+      const sub=observeScope(o.client, "directory", { cache: { objects: new Map(), versions: () => known } }, b=>frames.push(b));
       stop=sub.stop;await sub.ready;
       return frames.filter(b=>b.initial).flatMap(publishedSessions);
     };
@@ -124,7 +124,7 @@ defineSpecialty({...base,
     },12000);
     const received=new Set<string>();let rows=0,bytes=0,maxPart=0,parts=0;
     const began=performance.now();
-    const sub=observeScope(o.client, "directory", { readCache: () => new Map(), cachedVersions: () => ({}) }, part=>{
+    const sub=observeScope(o.client, "directory", { cache: { objects: new Map(), versions: () => ({}) } }, part=>{
       if(!part.initial)return;bytes+=part.bytes;maxPart=Math.max(maxPart,part.bytes);parts++;
       for(const row of publishedSessions(part)){rows++;received.add(row.summary.id);}
     });stop=sub.stop;
@@ -177,10 +177,9 @@ defineSpecialty({...base,
     peer=new Client({...endpoint(),rtcEnabled:false,separateDataChannel:false,redial:async()=>endpoint(),socketFactory:url=>{socket=new WebSocket(url);return socket as unknown as WebSocketLike;},onDiagnostic:event=>{if(event.kind==="connection"){connections.push({state:event.detail.state,closeReason:event.detail.closeReason,errorName:event.detail.errorName});if(connections.length>15)connections.shift();}}});
     peer.connect();await t.tools.waitUntil(()=>peer!.connectionState==="ready",10000);
     const sub=observeScope(peer, "directory", {
-      readCache: () => new Map(),
-      cachedVersions:()=>Object.fromEntries([...state].map(([id,r])=>[
+      cache: { objects: new Map(), versions:()=>Object.fromEntries([...state].map(([id,r])=>[
         JSON.stringify(["session", r.workspaceId, id]), `${r.etag}:${Number(r.active)}`,
-      ])),
+      ])) },
       onUnavailable(error) {
         if (error instanceof Error && error.message === "sync stream ended") invalidations++;
       },

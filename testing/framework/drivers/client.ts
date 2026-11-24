@@ -77,7 +77,7 @@ export type ScopePublication = SyncPart & { initial: boolean };
 
 /** Capture public sync publications while using the shared Workbench reader. */
 export function observeScope(
-  client: Client, scope: string, options: Pick<WatchOptions, "readCache" | "cachedVersions" | "onUnavailable">,
+  client: Client, scope: string, options: Pick<WatchOptions, "cache" | "onUnavailable">,
   receive: (publication: ScopePublication) => void,
 ) {
   const watch = client.watchScope(scope, { ...options, onPublication: (part, initial) => receive({ ...part, initial }) });

@@ -1,11 +1,11 @@
 import type { CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SessionPageRequest, SessionSummary, WorkspaceInfo } from "@genehub/proto";
-import type { Endpoint, Target } from "./target";
+import type { Target } from "./target";
 import { type Client, type ClientOptions } from "./client";
-import { MachineConnections, abortable, accessDenied, type MachineRetireReason } from "./machine-connections";
+import { MachineConnections, abortable, accessDenied, sameMachine, type MachineRetireReason, type MachineSource } from "./machine-connections";
 import { readPages, readSessionPages } from "./scopes";
-import { forgetScope, onScopeCachesCleared, persistScope, restoreScope, scopeCacheEpoch, scopeCacheKey } from "./scope-cache";
+import { forgetScope, onScopeCachesCleared, persistScope, restoreScope, scopeCacheEpoch, scopeCacheKey, type ScopeCache, type ScopeObjects } from "./scope-cache";
 
-export interface SummarySource { targets():Promise<Target[]>; openTarget(id:string,options?:{remember?:boolean}):Promise<Endpoint>; }
+export type SummarySource = MachineSource;
 export type SummaryState = "deferred" | "waiting" | "loading" | "ready" | "offline" | "denied" | "timeout" | "unavailable" | "notChecked" | "partial" | "rateLimited";
 export interface MachineSummary {
   catalogRevision?: number;
@@ -73,16 +73,15 @@ export async function readWorkspaceHistory(client: Client, workspaceId: string, 
   await source.history(workspaceId, complete, signal);
 }
 
-type SummaryObjects = ReadonlyMap<string, unknown>;
-
-const revisions = new WeakMap<MachineSummary, SummaryObjects>();
+const caches = new WeakMap<MachineSummary, ScopeCache>();
 const sessionObject = (workspace: string, session: string) => JSON.stringify(["session", workspace, session]);
 const workspaceObject = (workspace: string) => JSON.stringify(["workspace", workspace]);
 const errorsObject = JSON.stringify(["errors"]);
 const pageObject = JSON.stringify(["page"]);
 
-function currentObjects(row: MachineSummary): SummaryObjects {
-  return revisions.get(row) ?? new Map();
+function cacheOf(row: MachineSummary): ScopeCache {
+  if (!caches.has(row)) caches.set(row, { objects: new Map(), versions: cachedVersions });
+  return caches.get(row)!;
 }
 
 type CacheRows = Pick<MachineSummary, "updatedAt" | "pageViews"> & {
@@ -133,7 +132,7 @@ function cacheRows(row: MachineSummary): CacheRows {
   const recent = [...row.sessions].sort((a, b) => b.updatedAtMs - a.updatedAtMs).slice(0, 500);
   const selected = new Set([...recent, ...(row.activeSessions ?? [])].map(s => sessionObject(s.workspaceId, s.id)));
   const sessions = new Set([...selected].slice(0, 12_000));
-  const source = currentObjects(row);
+  const source = cacheOf(row).objects;
   const objects: CacheRows["objects"] = [];
   for (const key of sessions) {
     const value = source.get(key) as CatalogSessionRow | undefined;
@@ -147,7 +146,7 @@ function cacheRows(row: MachineSummary): CacheRows {
   return withObjects({ objects, updatedAt: row.updatedAt, pageViews: row.pageViews }, objects);
 }
 
-function cachedVersions(objects: SummaryObjects): Record<string, string> {
+function cachedVersions(objects: ScopeObjects): Record<string, string> {
   const versions: Record<string, string> = {};
   let sessions = 0;
   for (const [key, value] of objects) {
@@ -160,7 +159,7 @@ function cachedVersions(objects: SummaryObjects): Record<string, string> {
   return versions;
 }
 
-function useObjects(row: MachineSummary, objects: SummaryObjects): void {
+function useObjects(row: MachineSummary, objects: ScopeObjects): void {
   const sessions: SessionSummary[] = [], active: SessionSummary[] = [], workspaces: WorkspaceInfo[] = [];
   for (const value of objects.values()) {
     if (!value || typeof value !== "object") continue;
@@ -177,15 +176,9 @@ function useObjects(row: MachineSummary, objects: SummaryObjects): void {
     sessionTotal: sessions.length, workspaceTotal: workspaces.length,
     catalogErrors: objects.get(errorsObject) ?? [],
   });
-  revisions.set(row, objects);
+  cacheOf(row).objects = objects;
 }
 
-function sameMachine(a: Target, b: Target): boolean {
-  if (a.fingerprint && b.fingerprint && a.fingerprint !== b.fingerprint) return false;
-  if (a.deviceHandle && b.deviceHandle) return a.deviceHandle === b.deviceHandle;
-  if (a.fingerprint && b.fingerprint) return a.fingerprint === b.fingerprint;
-  return a.id === b.id;
-}
 const MAX_SOURCES = 32;
 const MAX_ITEMS_PER_SOURCE = 500;
 const CONCURRENCY = 2;
@@ -242,10 +235,9 @@ export class MachineSummaryDirectory {
   subscribe(observer: (value: SummaryDirectory) => void): () => void {
     this.observers.add(observer); observer(this.snapshot()); return () => this.observers.delete(observer);
   }
-  constructor(source: SummarySource | MachineConnections, private options: Pick<ClientOptions, "socketFactory" | "onDiagnostic"> & { connections?: MachineConnections; cacheScope?: () => Promise<string | null> } = {}) {
-    const shared = source instanceof MachineConnections ? source : options.connections;
-    this.ownsConnections = !shared;
-    this.connections = shared ?? new MachineConnections(source as SummarySource, options);
+  constructor(source: SummarySource | MachineConnections, private options: Pick<ClientOptions, "socketFactory" | "onDiagnostic"> & { cacheScope?: () => Promise<string | null> } = {}) {
+    this.ownsConnections = !(source instanceof MachineConnections);
+    this.connections = source instanceof MachineConnections ? source : new MachineConnections(source, options);
     this.stopCacheClear=onScopeCachesCleared(() => {
       for (const row of this.rows) this.deny(row);
       this.connections.invalidateAll(); this.emit();
@@ -268,7 +260,7 @@ export class MachineSummaryDirectory {
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
     try {
-      const listed = await withReadDeadline(() => this.connections.targets(), controller.signal, "machine directory");
+      const targets = await withReadDeadline(() => this.connections.targets(), controller.signal, "machine directory");
       controller.signal.throwIfAborted();
       this.directoryDenied = false;
       let scope=this.cacheScope;
@@ -278,12 +270,6 @@ export class MachineSummaryDirectory {
         this.rows=[]; this.hydrated.clear();
       }
       this.cacheScope = scope;
-      const unique = new Map<string, Target>();
-      for (const target of listed) {
-        const key = target.deviceHandle ?? target.id, previous = unique.get(key);
-        if (!previous || previous.online === false && target.online !== false) unique.set(key,target);
-      }
-      const targets = [...unique.values()];
       for (const id of this.retries.keys()) {
         if (!targets.some(target => target.id === id)) this.retries.delete(id);
       }
@@ -456,7 +442,7 @@ export class MachineSummaryDirectory {
   private deny(row: MachineSummary): void {
     const watch = this.watches.get(row.target.id); watch?.stop(); this.watches.delete(row.target.id);
     if (watch) clientSources.delete(watch.client);
-    revisions.delete(row);
+    caches.delete(row);
     void forgetScope(scopeCacheKey(this.cacheScope, row.target));
     Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),sessions:[],activeSessions:[],activityComplete:false,workspaces:[],projectPages:undefined,sessionTotal:0,workspaceTotal:0,updatedAt:null,nextCursor:null,version:undefined,catalogRevision:undefined,cached:false});
     if (watch) for (const reader of sourceReaders.get(watch.client) ?? []) {try {reader(row);} catch {this.diagnostic("summary.reader","failed");}}
@@ -539,17 +525,20 @@ export class MachineSummaryDirectory {
     row.version = client.identity?.daemonVersion;
     if (changedInstance) {row.nextCursor=null; row.projectPages=undefined;}
     let removedWorkspaces = false;
-    let revision = 0;
+    let revision = 0, previousPage: unknown;
+    const cache = cacheOf(row);
     const scope = client.watchScope("directory", {
       query: this.includeArchived,
-      readCache: () => currentObjects(row),
-      cachedVersions,
+      cache,
       operation: "catalog.sync",
       onPublication: ({batch, bytes, first}, initial, requestId) => {
         for (const op of batch.ops) {
           if (op.op === "put" && !matchesObject(op.key, op.value)) throw new Error("invalid summary object identity");
         }
-        if (first) removedWorkspaces = false;
+        if (first) {
+          previousPage = cache.objects.get(pageObject);
+          removedWorkspaces = false;
+        }
         const removed = batch.ops.filter(op => op.op === "remove");
         removedWorkspaces ||= removed.some(op => op.key.startsWith('["workspace",'));
         revision = Number(batch.version);
@@ -580,7 +569,7 @@ export class MachineSummaryDirectory {
       if (initial) row.catalogGeneration = (row.catalogGeneration ?? 0) + 1;
       row.catalogRevision = revision;
       const page = objects.get(pageObject);
-      if (initial || row.nextCursor === (currentObjects(row).get(pageObject) ?? null)) {
+      if (initial || row.nextCursor === (previousPage ?? null)) {
         row.nextCursor = typeof page === "string" ? page : null;
       }
       useObjects(row, objects);
@@ -627,7 +616,7 @@ export class MachineSummaryDirectory {
       if (generation !== row.catalogGeneration || revision !== row.catalogRevision ||
           pages.some(page => !page.error && (page.catalogRevision ?? -1) < (revision ?? 0))) continue;
 
-      const objects = new Map(currentObjects(row));
+      const objects = new Map(cacheOf(row).objects);
       const pageViews = { ...row.pageViews };
       for (const [index, page] of pages.entries()) {
         if (page.error) continue;

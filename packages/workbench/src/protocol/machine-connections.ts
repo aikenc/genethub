@@ -66,6 +66,14 @@ export function machineRefs(targets: Target[]): MachineRef[] {
   return [...unique.values()];
 }
 
+export function sameMachine(
+  a: Target, b: Target, deviceHandle = b.deviceHandle, fingerprint = b.fingerprint,
+): boolean {
+  if (a.fingerprint && fingerprint && a.fingerprint !== fingerprint) return false;
+  if (a.deviceHandle && deviceHandle) return a.deviceHandle === deviceHandle;
+  return Boolean(a.fingerprint && fingerprint) || a.id === b.id;
+}
+
 /** The page's sole owner of machine clients. Readers borrow; only the owner closes. */
 export class MachineConnections {
   private entries = new Set<Entry>();
@@ -209,13 +217,8 @@ export class MachineConnections {
     finally { this.available.delete(wake); }
   }
   private matches(entry: Entry, target: Target): boolean {
-    if (entry.removed) return false;
     const identity = entry.client?.identity;
-    const device = identity?.machineId ?? entry.target.deviceHandle;
-    if (target.deviceHandle && device) return target.deviceHandle === device;
-    const fingerprint = identity?.fingerprint ?? entry.target.fingerprint;
-    if (target.fingerprint && fingerprint) return target.fingerprint === fingerprint;
-    return entry.target.id === target.id;
+    return !entry.removed && sameMachine(target, entry.target, identity?.machineId, identity?.fingerprint);
   }
   private async open(entry: Entry, supplied?: Endpoint, redial?: Redial): Promise<void> {
     try {

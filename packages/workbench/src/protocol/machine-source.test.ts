@@ -1,0 +1,32 @@
+import { describe, expect, it } from "vitest";
+
+import { sameMachine, MachineConnections } from "./machine-connections";
+import { MachineSummaryDirectory } from "./summary-directory";
+import type { Target } from "./target";
+
+describe("machine source identity", () => {
+  it("keeps a route whose name equals a different source's device ID", async () => {
+    const targets: Target[] = [
+      { id: "shared-spelling", label: "Route only", kind: "remote" },
+      { id: "paired-route", deviceHandle: "shared-spelling", label: "Paired", kind: "remote" },
+    ];
+    const pool = new MachineConnections({
+      targets: async () => targets,
+      openTarget: async () => { throw new Error("an unopened directory should not dial"); },
+    });
+    const directory = new MachineSummaryDirectory(pool);
+    try {
+      const result = await directory.refresh(undefined, undefined, new Set());
+      expect(result.sources.map(row => row.target.id)).toEqual(["shared-spelling", "paired-route"]);
+    } finally {
+      directory.close();
+      pool.close();
+    }
+  });
+
+  it("separates changed fingerprints while recognizing two routes to the same peer", () => {
+    const first: Target = { id: "a", label: "A", kind: "remote", deviceHandle: "m", fingerprint: "first" };
+    expect(sameMachine(first, { ...first, id: "b" })).toBe(true);
+    expect(sameMachine(first, { ...first, fingerprint: "replacement" })).toBe(false);
+  });
+});

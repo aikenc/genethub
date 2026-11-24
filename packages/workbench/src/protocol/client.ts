@@ -1,3 +1,4 @@
+import type { ScopeCache } from "./scope-cache";
 import type {
   BlobPayload,
   BlobRead,
@@ -224,8 +225,7 @@ type ScopeData<Name extends string> = Name extends keyof RegisteredViews
 type ScopeChange<T = unknown> = (value: T, initial: boolean) => void;
 type ScopeOptions = {
   query?: unknown;
-  readCache?(): ReadonlyMap<string, unknown>;
-  cachedVersions?(objects: ReadonlyMap<string, unknown>): Record<string, string>;
+  cache?: ScopeCache;
   onUnavailable?(error?: unknown): void;
   onPublication?(part: SyncPart, initial: boolean, requestId: string): ClientDiagnosticDetail | void;
   operation?: string;
@@ -234,7 +234,7 @@ type ScopeOptions = {
 type ScopeListener = { change: ScopeChange; error?: ScopeOptions["onError"] };
 type ScopeWatch = {
   listeners: Set<ScopeListener>;
-  current?: Map<string, unknown>;
+  cache: ScopeCache;
   value?: unknown;
   confirmed?: boolean;
   watch?: SyncWatch;
@@ -439,12 +439,12 @@ export class Client {
       subscribe: (change: ScopeChange<ScopeData<Name>>) => {
         const listener: ScopeListener = { error: options?.onError, change: change as ScopeChange };
         const existing = this.scopes.get(key);
-        const entry: ScopeWatch = existing ?? { listeners: new Set() };
+        const entry: ScopeWatch = existing ?? { listeners: new Set(), cache: options?.cache ?? { objects: new Map() } };
         entry.listeners.add(listener);
         if (!existing) {
           this.scopes.set(key, entry);
           entry.watch = this.runScope(scope, entry, options);
-        } else if (entry.current && entry.confirmed && this.state === "ready") {
+        } else if (entry.confirmed && this.state === "ready") {
           this.notifyScope(listener, entry, true);
         }
         return () => {
@@ -469,7 +469,7 @@ export class Client {
 
   private notifyScope(listener: ScopeListener, entry: ScopeWatch, initial: boolean) {
     this.callListener(() => {
-      const problem = entry.current?.get("error") as ProtocolError | undefined;
+      const problem = entry.cache.objects.get("error") as ProtocolError | undefined;
       if (problem) listener.error?.(problem.message);
       else listener.change(entry.value, initial);
     });
@@ -477,26 +477,26 @@ export class Client {
 
   private runScope(scope: string, entry: ScopeWatch, options?: ScopeOptions): SyncWatch {
     let known: string | null = null;
-    let cached: ReadonlyMap<string, unknown> | undefined;
+    let cached = entry.cache.objects;
     return this.watchBatches(
       () => {
-        cached = options?.readCache?.();
-        const versions = cached && options?.cachedVersions?.(cached);
+        cached = entry.cache.objects;
+        const versions = entry.cache.versions?.(cached);
         return { scope, watch: true, known: versions ? null : known, query: options?.query, knownItems: versions };
       },
       requestId => {
         let staged = new Map<string, unknown>();
         return (part, initial) => {
           const {batch, first} = part;
-          confirmSyncBase(batch, initial, known, cached !== undefined);
-          if (first) staged = batch.reset ? new Map() : new Map((initial ? cached : options?.readCache?.()) ?? entry.current);
+          confirmSyncBase(batch, initial, known, Boolean(entry.cache.versions));
+          if (first) staged = batch.reset ? new Map() : new Map(initial ? cached : entry.cache.objects);
           applySyncPart(staged, batch);
           const trace = options?.onPublication?.(part, initial, requestId);
           if (trace) this.diagnostic("operation", trace);
           if (batch.complete) {
             entry.value = staged.has("error") ? undefined : scopeValue(scope, staged);
             known = batch.version;
-            entry.current = staged;
+            entry.cache.objects = staged;
             entry.confirmed = true;
             for (const observer of entry.listeners) this.notifyScope(observer, entry, initial);
           }
