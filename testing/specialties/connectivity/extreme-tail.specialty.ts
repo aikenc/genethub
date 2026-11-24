@@ -21,7 +21,7 @@ for (const manualClose of [false, true]) defineSpecialty({
   const relay = await startRelay({ openRoot: t.openRoot });
   const link = await startShapedTcpProxy({ targetUrl: relay.origin, profile: { rttMs: 0, bandwidthMbps: 1000 } });
   let peer: Client | undefined;
-  let stream: ReturnType<Client["openShellStream"]> | undefined;
+  let stream: ReturnType<Client["stream"]> | undefined;
   let drain: Promise<void> | undefined;
   const diagnostics: Array<{ ms: number; state: unknown; reason: unknown }> = [];
   try {
@@ -41,8 +41,8 @@ for (const manualClose of [false, true]) defineSpecialty({
       } },
     }); peer.connect(); await t.tools.waitUntil(() => peer!.connectionState === "ready", 15000);
     const owner = peer.logicalConnectionId;
-    stream = peer.openShellStream({ workspaceId: opened.workspaceId, cwd: opened.workspaceRoot, timeoutMs: 80000,
-      argv: ["python3", "-c", "import pathlib,sys,time\np=pathlib.Path('extreme-go')\nwhile not p.exists():time.sleep(0.01)\nfor n in range(60000):\n sys.stdout.write('x'*128+'\\n');sys.stdout.flush();time.sleep(0.001)"] });
+    stream = peer.stream({ method: "shell.run", metadata: { workspaceId: opened.workspaceId, cwd: opened.workspaceRoot, timeoutMs: 80000,
+      argv: ["python3", "-c", "import pathlib,sys,time\np=pathlib.Path('extreme-go')\nwhile not p.exists():time.sleep(0.01)\nfor n in range(60000):\n sys.stdout.write('x'*128+'\\n');sys.stdout.flush();time.sleep(0.001)"] } }, "bulk");
     await stream.finish(); await stream.responseHead;
     let bytes = 0;
     drain = (async () => { try { for await (const data of stream!.body()) bytes += data.length; } catch { /* terminal recorded by diagnostics */ } })();

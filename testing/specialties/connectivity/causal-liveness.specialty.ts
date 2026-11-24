@@ -117,7 +117,7 @@ defineSpecialty({ ...meta(mode === "loopback" ? "stream-output-shaped-liveness" 
       if (diagnostics.length > 50) diagnostics.shift();
     },
   });
-  let stream: ReturnType<Client["openShellStream"]> | undefined;
+  let stream: ReturnType<Client["stream"]> | undefined;
   let drain: Promise<void> | undefined;
   let responseBytes = 0, streamError: string | null = null;
   const abort = new AbortController();
@@ -133,8 +133,8 @@ defineSpecialty({ ...meta(mode === "loopback" ? "stream-output-shaped-liveness" 
       drain = peer.preview(opened.workspaceId, `${opened.rootHandle}/causal-control.png`, "original", abort.signal)
         .then(r => { responseBytes = r.bytes.length; }, e => { streamError = e instanceof Error ? e.name : "unknown"; });
     } else {
-      stream = peer.openShellStream({ workspaceId: opened.workspaceId, cwd: opened.workspaceRoot, timeoutMs: 80000,
-      argv: ["python3", "-c", `import sys,time\nfor n in range(${mode === "fabric" ? 1536 : 512}):\n sys.stdout.write('x'*16384+'\\n');sys.stdout.flush();time.sleep(0.001)`] });
+      stream = peer.stream({ method: "shell.run", metadata: { workspaceId: opened.workspaceId, cwd: opened.workspaceRoot, timeoutMs: 80000,
+      argv: ["python3", "-c", `import sys,time\nfor n in range(${mode === "fabric" ? 1536 : 512}):\n sys.stdout.write('x'*16384+'\\n');sys.stdout.flush();time.sleep(0.001)`] } }, "bulk");
     await stream.finish(); await stream.responseHead;
     const body = stream.body();
     drain = (async () => {
@@ -185,7 +185,7 @@ defineSpecialty(meta(queuedKiB === 0 ? "fabric-congestion-heartbeat-eviction" : 
   const relay = await startRelay({ openRoot: t.openRoot });
   const nodeLink = await startShapedTcpProxy({ targetUrl: relay.origin, profile: { rttMs: 0, bandwidthMbps: 1000 } });
   let peer: Client | undefined;
-  let stream: ReturnType<Client["openShellStream"]> | undefined;
+  let stream: ReturnType<Client["stream"]> | undefined;
   let drain: Promise<void> | undefined;
   const diagnostics: Array<{ atMs: number; state?: unknown; closeReason?: unknown }> = [];
   const began = performance.now();
@@ -213,8 +213,8 @@ defineSpecialty(meta(queuedKiB === 0 ? "fabric-congestion-heartbeat-eviction" : 
       onDiagnostic(e) { if (e.kind === "connection") { diagnostics.push({ atMs: Math.round(performance.now() - began), state: e.detail.state, closeReason: e.detail.closeReason }); if (diagnostics.length > 30) diagnostics.shift(); } },
       socketFactory: u => new WebSocket(u) as unknown as WebSocketLike });
     peer.connect(); await t.tools.waitUntil(() => peer!.connectionState === "ready", 15000);
-    stream = peer.openShellStream({ workspaceId: opened.workspaceId, cwd: opened.workspaceRoot, timeoutMs: 70000,
-      argv: ["python3", "-c", "import pathlib,sys,time\np=pathlib.Path('tail-go')\nwhile not p.exists():time.sleep(0.01)\nfor n in range(50000):\n sys.stdout.write('x'*128+'\\n');sys.stdout.flush();time.sleep(0.001)"] });
+    stream = peer.stream({ method: "shell.run", metadata: { workspaceId: opened.workspaceId, cwd: opened.workspaceRoot, timeoutMs: 70000,
+      argv: ["python3", "-c", "import pathlib,sys,time\np=pathlib.Path('tail-go')\nwhile not p.exists():time.sleep(0.01)\nfor n in range(50000):\n sys.stdout.write('x'*128+'\\n');sys.stdout.flush();time.sleep(0.001)"] } }, "bulk");
     await stream.finish(); await stream.responseHead;
     let responseBytes = 0;
     const body = stream.body();

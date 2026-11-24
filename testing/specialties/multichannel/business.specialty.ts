@@ -281,8 +281,8 @@ defineSpecialty(meta("slow-stream-cancel-fairness", "An unread infinite stream i
     const peer = await connect(t, o);
     const owner = peer.logicalConnectionId;
     const marker = join(o.workspaceRoot, "slow-start");
-    const stream = peer.openShellStream({ workspaceId: o.workspaceId, cwd: o.workspaceRoot, timeoutMs: 20000,
-      argv: ["python3", "-c", "import pathlib,sys,time,os\npathlib.Path('slow-start').open('a').write(str(os.getpid())+'\\n')\nwhile not pathlib.Path('slow-go').exists():time.sleep(.01)\nn=0\nwhile True:\n sys.stdout.write('x'*16384+'\\n'); sys.stdout.flush(); n+=1; pathlib.Path('slow-progress').write_text(str(n)); time.sleep(0.001)"] });
+    const stream = peer.stream({ method: "shell.run", metadata: { workspaceId: o.workspaceId, cwd: o.workspaceRoot, timeoutMs: 20000,
+      argv: ["python3", "-c", "import pathlib,sys,time,os\npathlib.Path('slow-start').open('a').write(str(os.getpid())+'\\n')\nwhile not pathlib.Path('slow-go').exists():time.sleep(.01)\nn=0\nwhile True:\n sys.stdout.write('x'*16384+'\\n'); sys.stdout.flush(); n+=1; pathlib.Path('slow-progress').write_text(str(n)); time.sleep(0.001)"] } }, "bulk");
     let ended = false, refusal: unknown;
     const terminal = stream.done.then(() => { ended = true; }, (error: unknown) => { refusal = error; ended = true; });
     const capacityRefused = (error: unknown) => error instanceof Error && error.name === "DataStreamResetError"
@@ -451,8 +451,8 @@ defineSpecialty(meta("offline-cancel-no-side-effect", "Loss cancels its shell wh
     let peer: Client | undefined;
     try {
       peer = await connect(t, o, link);
-      const stream = peer.openShellStream({ workspaceId: o.workspaceId, cwd: o.workspaceRoot, timeoutMs: 20000,
-        argv: ["python3", "-c", "import pathlib,time; pathlib.Path('cancel-start').write_text('started'); time.sleep(8); pathlib.Path('cancel-effect').write_text('bad')"] });
+      const stream = peer.stream({ method: "shell.run", metadata: { workspaceId: o.workspaceId, cwd: o.workspaceRoot, timeoutMs: 20000,
+        argv: ["python3", "-c", "import pathlib,time; pathlib.Path('cancel-start').write_text('started'); time.sleep(8); pathlib.Path('cancel-effect').write_text('bad')"] } }, "bulk");
       void stream.done.catch(() => {});
       await stream.finish(); await stream.responseHead;
       await t.tools.waitUntil(() => existsSync(join(o.workspaceRoot, "cancel-start")), 8000);
@@ -581,8 +581,8 @@ defineSpecialty(meta("cancel-process-tree", "Cancelling an active shell retires 
     const birth = (pid: number) => {
       try { const f = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" "); return f[0] === "Z" ? "" : f[19]!; } catch { return ""; }
     };
-    const stream = peer.openShellStream({ workspaceId: o.workspaceId, cwd: o.workspaceRoot, timeoutMs: 25000,
-      argv: ["python3", "-c", "import os,pathlib,subprocess,time; c=subprocess.Popen(['python3','-c',\"import time,pathlib; time.sleep(8); pathlib.Path('tree-effect').write_text('bad')\"]); pathlib.Path('tree-pids').write_text(str(os.getpid())+' '+str(c.pid)); time.sleep(20)"] });
+    const stream = peer.stream({ method: "shell.run", metadata: { workspaceId: o.workspaceId, cwd: o.workspaceRoot, timeoutMs: 25000,
+      argv: ["python3", "-c", "import os,pathlib,subprocess,time; c=subprocess.Popen(['python3','-c',\"import time,pathlib; time.sleep(8); pathlib.Path('tree-effect').write_text('bad')\"]); pathlib.Path('tree-pids').write_text(str(os.getpid())+' '+str(c.pid)); time.sleep(20)"] } }, "bulk");
     void stream.done.catch(() => {});
     try {
       await stream.finish(); await stream.responseHead;

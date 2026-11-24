@@ -229,8 +229,8 @@ export function startShell(
   client: ProductSession["client"],
   request: ShellAsk,
   stdin: Uint8Array = new Uint8Array(),
-): { stream: ReturnType<ProductSession["client"]["openShellStream"]>; result: Promise<ShellResult> } {
-  const stream = client.openShellStream(request);
+): { stream: ReturnType<ProductSession["client"]["stream"]>; result: Promise<ShellResult> } {
+  const stream = client.stream({ method: "shell.run", metadata: request }, "bulk");
   const result = (async () => {
     if (stdin.byteLength > 0) await stream.write(stdin);
     await stream.finish();
@@ -241,7 +241,7 @@ export function startShell(
 }
 
 /** Allows a real consumer to start reading only after a deliberate pause. */
-export async function collectShellResult(stream: ReturnType<ProductSession["client"]["openShellStream"]>): Promise<ShellResult> {
+export async function collectShellResult(stream: ReturnType<ProductSession["client"]["stream"]>): Promise<ShellResult> {
   const head = await stream.responseHead;
   const frames = head.status === 200 ? await collectLengthPrefixedJson(stream.body()) : [];
   return { status: head.status, metadata: head.metadata, frames };

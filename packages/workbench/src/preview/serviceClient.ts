@@ -122,10 +122,11 @@ export class ServicePreviewClient {
     workspaceHandle: string,
     entryPath: string,
   ): Promise<ServicePreviewClient | null> {
-    const stream = client.openServicePreview({
-      workspaceHandle,
-      entryPath,
-      operation: "describe",
+    const stream = client.stream({
+      method: "service.preview",
+      metadata: { workspaceHandle, entryPath, operation: "describe" },
+      bodyLength: 0,
+      timeoutMs: 10_000,
     });
     try {
       await stream.finish();
@@ -158,13 +159,13 @@ export class ServicePreviewClient {
     }
   }
   async ice(allowTurn: boolean): Promise<RTCIceServer[]> {
-    const stream = this.client.openServicePreview({
-      workspaceHandle: this.workspaceHandle,
-      entryPath: this.entryPath,
-      operation: "ice",
-      runId: this.descriptor.runId,
-      allowTurn,
-    }, { policy: "relay-allowed" });
+    const stream = this.client.stream({
+      method: "service.preview",
+      metadata: { workspaceHandle: this.workspaceHandle, entryPath: this.entryPath,
+        operation: "ice", runId: this.descriptor.runId, allowTurn },
+      bodyLength: 0,
+      timeoutMs: 10_000,
+    });
     this.streams.add(stream);
     try {
       await stream.finish();
@@ -192,12 +193,11 @@ export class ServicePreviewClient {
   }
   private open(): DataStream {
     if (this.closed) throw new Error("服务预览已关闭");
-    const stream = this.client.openServicePreview({
-      workspaceHandle: this.workspaceHandle,
-      entryPath: this.entryPath,
-      operation: "connect",
-      runId: this.descriptor.runId,
-    }, { policy: this.descriptor.dataPolicy === "direct-only" ? "direct-only" : "relay-allowed" });
+    const stream = this.client.stream({
+      method: "service.preview",
+      metadata: { workspaceHandle: this.workspaceHandle, entryPath: this.entryPath,
+        operation: "connect", runId: this.descriptor.runId },
+    }, this.descriptor.dataPolicy === "direct-only" ? "direct" : "control");
     this.streams.add(stream);
     void stream.done.finally(() => this.streams.delete(stream)).catch(() => {});
     return stream;

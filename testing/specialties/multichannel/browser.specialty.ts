@@ -276,7 +276,7 @@ for (const rtc of [false, true]) {
       t.note("authorizedSubscriptionObserved=true repairs=" + await stack.page.evaluate(() => (window as any).mc.repairs));
       await stack.page.evaluate(async request => {
         const m = (window as any).mc;
-        m.running = m.client.openShellStream(request); await m.running.finish(); await m.running.responseHead;
+        m.running = m.client.stream({ method: "shell.run", metadata: request }, "bulk"); await m.running.finish(); await m.running.responseHead;
         m.streamEnded = false;
         void m.running.done.then(() => { m.streamEnded = true; }, () => { m.streamEnded = true; });
       }, { workspaceId: stack.opened.workspaceId, cwd: stack.opened.workspaceRoot, timeoutMs: 30000,

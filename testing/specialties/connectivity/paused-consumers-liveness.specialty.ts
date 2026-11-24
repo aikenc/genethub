@@ -37,7 +37,7 @@ defineSpecialty({
       if (diagnostics.length > 40) diagnostics.shift();
     },
   });
-  const streams: ReturnType<Client["openShellStream"]>[] = [];
+  const streams: ReturnType<Client["stream"]>[] = [];
   const progress = (n: number) => {
     try { return Number(readFileSync(join(opened.workspaceRoot, `paused-${n}`), "utf8")); }
     catch { return 0; }
@@ -47,9 +47,9 @@ defineSpecialty({
     await t.tools.waitUntil(() => peer.connectionState === "ready", 10000);
     const owner = peer.logicalConnectionId;
     for (let n = 0; n < 2; n++) {
-      const stream = peer.openShellStream({ workspaceId: opened.workspaceId, cwd: opened.workspaceRoot,
+      const stream = peer.stream({ method: "shell.run", metadata: { workspaceId: opened.workspaceId, cwd: opened.workspaceRoot,
         timeoutMs: 70000, argv: ["python3", "-c",
-          `import pathlib,sys,time\np=pathlib.Path('paused-${n}'); n=0\nwhile True:\n sys.stdout.write('x'*16384+'\\n'); sys.stdout.flush(); n+=1; p.write_text(str(n)); time.sleep(0.001)`] });
+          `import pathlib,sys,time\np=pathlib.Path('paused-${n}'); n=0\nwhile True:\n sys.stdout.write('x'*16384+'\\n'); sys.stdout.flush(); n+=1; p.write_text(str(n)); time.sleep(0.001)`] } }, "bulk");
       streams.push(stream);
       await stream.finish();
       await stream.responseHead;

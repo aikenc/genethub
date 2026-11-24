@@ -113,14 +113,14 @@ defineSpecialty({
   surfaces:["daemon","relay","workbench-client","shell","tcp"],productInterfaces:["@genehub/workbench/client"],requiredArtifacts:["genet","genehub-host-local","genehub_guest.wasm"],
   expectedDurationMs:20000,timeoutMs:60000,
 },async t=>{
-  const p=await openFabricPool(t,2,1);let client:Client|undefined;let stream:ReturnType<Client["openShellStream"]>|undefined;
+  const p=await openFabricPool(t,2,1);let client:Client|undefined;let stream:ReturnType<Client["stream"]>|undefined;
   try{
     const url=p.browserFaults[0]!.url;
     client=new Client({url,credential:p.credential,rtcEnabled:false,redial:async()=>({url}),socketFactory:u=>new WebSocket(u) as unknown as WebSocketLike});
     client.connect();await t.tools.waitUntil(()=>client!.connectionState==="ready",10000);
     const body=await client.prepareDataChannel();t.assertions.assert(body!==client,"data lane was not automatically admitted");
     const owners=[client.logicalConnectionId,body.logicalConnectionId];
-    stream=client.openShellStream({workspaceId:p.opened.workspaceId,cwd:p.opened.workspaceRoot,timeoutMs:45000,argv:["python3","-c","import pathlib,sys,time\npathlib.Path('resize-starts').open('a').write('once\\n')\nwhile not pathlib.Path('resize-go').exists():time.sleep(.01)\nfor i in range(512):sys.stdout.write('R'*16384);sys.stdout.flush();time.sleep(.001)"]});
+    stream=client.stream({ method: "shell.run", metadata: {workspaceId:p.opened.workspaceId,cwd:p.opened.workspaceRoot,timeoutMs:45000,argv:["python3","-c","import pathlib,sys,time\npathlib.Path('resize-starts').open('a').write('once\\n')\nwhile not pathlib.Path('resize-go').exists():time.sleep(.01)\nfor i in range(512):sys.stdout.write('R'*16384);sys.stdout.flush();time.sleep(.001)"]} }, "bulk");
     await stream.finish();await stream.responseHead;
     const result=collectShellResult(stream);void result.catch(()=>{});
     p.link.setProfile({bandwidthMbps:2,rttMs:200});writeFileSync(join(p.opened.workspaceRoot,"resize-go"),"go");await new Promise(r=>setTimeout(r,500));
@@ -133,7 +133,7 @@ defineSpecialty({
     t.assertions.assert(readFileSync(join(p.opened.workspaceRoot,"resize-starts"),"utf8")==="once\n"&&client.logicalConnectionId===owners[0]&&body.logicalConnectionId!==owners[1],"resize replayed source or replaced the healthy primary");
     t.assertions.assert(Array.isArray((await body.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"))),"fresh body endpoint cannot use surviving primary");
     // A new finite business command independently proves byte correctness.
-    const fresh=client.openShellStream({workspaceId:p.opened.workspaceId,cwd:p.opened.workspaceRoot,timeoutMs:15000,argv:["python3","-c","import sys;sys.stdout.write('R'*8388608)"]});
+    const fresh=client.stream({ method: "shell.run", metadata: {workspaceId:p.opened.workspaceId,cwd:p.opened.workspaceRoot,timeoutMs:15000,argv:["python3","-c","import sys;sys.stdout.write('R'*8388608)"]} }, "bulk");
     await fresh.finish();const r=await collectShellResult(fresh),text=t.flows.main.shellText(r.frames,"stdout");
     t.assertions.assert(createHash("sha256").update(text).digest("hex")===createHash("sha256").update(Buffer.alloc(8*1024*1024,82)).digest("hex")&&t.flows.main.shellExit(r.frames)?.code===0,"fresh command lost body bytes or exit");
     t.note(JSON.stringify({freshBytes:Buffer.byteLength(text),sourceExecutions:1,primaryRetained:true,bodyReplaced:true,nodeChannels:1}));

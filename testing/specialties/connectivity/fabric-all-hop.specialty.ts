@@ -56,7 +56,7 @@ for (const v of variants) defineSpecialty({
   const setProfile = (profile: Parameters<typeof link.setProfile>[0]) => { link.setProfile(profile); pool.browserLink?.setProfile(profile); };
   const control = clients[0]!;
   const owners = clients.map(c => c.logicalConnectionId);
-  const streams: ReturnType<typeof control.openShellStream>[] = [];
+  const streams: ReturnType<typeof control.stream>[] = [];
   const sourcePeers: number[] = [];
   const failedStreams: boolean[] = [];
   const streamErrors: Array<{ name: string; code?: number }> = [];
@@ -79,8 +79,8 @@ for (const v of variants) defineSpecialty({
       const peer = v.browsers === 1 ? 0 : 1+i%(v.browsers-1);
       sourcePeers.push(peer);
       const client = clients[peer]!;
-      const stream = client.openShellStream({ workspaceId: o.workspaceId, cwd: o.workspaceRoot, timeoutMs: 120000,
-        argv: ["python3", "-c", `import pathlib,sys,time,os\np=pathlib.Path('pool-starts');p.open('a').write('${i}\\n')\npathlib.Path('pool-pid-${i}').write_text(str(os.getpid()))\nwhile not pathlib.Path('pool-go').exists():time.sleep(.01)\nfor n in range(512):\n sys.stdout.write('${String.fromCharCode(65+i)}'*16384);sys.stdout.flush();time.sleep(.005)`] });
+      const stream = client.stream({ method: "shell.run", metadata: { workspaceId: o.workspaceId, cwd: o.workspaceRoot, timeoutMs: 120000,
+        argv: ["python3", "-c", `import pathlib,sys,time,os\np=pathlib.Path('pool-starts');p.open('a').write('${i}\\n')\npathlib.Path('pool-pid-${i}').write_text(str(os.getpid()))\nwhile not pathlib.Path('pool-go').exists():time.sleep(.01)\nfor n in range(512):\n sys.stdout.write('${String.fromCharCode(65+i)}'*16384);sys.stdout.flush();time.sleep(.005)`] } }, "bulk");
       streams.push(stream); await stream.finish(); await stream.responseHead;
       if (v.scenario !== "slow-consumer") results.push(collectShellResult(stream).then(r => { finished++; return r; }, () => { failedStreams[i] = true; return null; }));
     }

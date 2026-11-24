@@ -3,6 +3,7 @@ import type {
   AssetPreviewMetadata,
   AssetPreviewRepresentation,
   Call,
+  ExchangeRequestHead,
   HelloResult,
   LiveFrame,
   LiveOpen,
@@ -1039,54 +1040,15 @@ export class Client {
     return this.readObject("diagnostics.snapshot");
   }
 
-  /**
-   * Opens the Qwen3-ASR speech stream. The community model runtime terminates
-   * at a user device; this logical stream can travel over loopback, Fabric or
-   * RTC without exposing runtime-specific transport to the UI.
-   */
-  /** Public, permission-gated service Preview stream. Targets are daemon registrations. */
-  openServicePreview(request: { workspaceHandle: string; entryPath: string; operation: "describe" | "connect" | "ice"; runId?: string; allowTurn?: boolean }, options: { policy: "relay-allowed" | "direct-only" } = { policy: "direct-only" }): DataStream {
-    const direct = request.operation === "describe" || options.policy === "relay-allowed" || this.identity?.transport === "loopback" ? this.endpoint : this.rtcLink?.endpoint;
-    if (this.state !== "ready" || !direct || direct.state !== "open") throw new DataPlaneError("the service requires an available direct connection");
-    return direct.open({
-      version: DATA_PLANE_VERSION,
-      method: "service.preview",
-      metadata: request,
-      ...(request.operation !== "connect" ? { bodyLength: 0, timeoutMs: 10_000 } : {}),
-    });
-  }
-
-  openSpeechStream(): DataStream {
-    return this.requireReadyEndpoint().open({
-      version: DATA_PLANE_VERSION,
-      method: "speech.transcribe",
-      metadata: null,
-    });
-  }
-
-  /**
-   * Opens the daemon `shell.run` stream. argv is a list, never a command line;
-   * the request body is the command's already-decided standard input.
-   * The same method the CLI publishes as `genet shell`.
-   */
-  openShellStream(request: {
-    workspaceId: string;
-    argv: string[];
-    cwd?: string | null;
-    env?: Record<string, string>;
-    timeoutMs?: number | null;
-  }): DataStream {
-    return (this.bulkClient?.connectionState === "ready" ? this.bulkClient : this).requireReadyEndpoint().open({
-      version: DATA_PLANE_VERSION,
-      method: "shell.run",
-      metadata: {
-        workspaceId: request.workspaceId,
-        argv: request.argv,
-        cwd: request.cwd ?? null,
-        env: request.env ?? {},
-        timeoutMs: request.timeoutMs ?? null,
-      },
-    });
+  stream(request: Omit<ExchangeRequestHead, "version">, route: "control" | "bulk" | "direct" = "control"): DataStream {
+    const client = route === "bulk" && this.bulkClient?.state === "ready" ? this.bulkClient : this;
+    const endpoint = route === "direct" && this.identity?.transport !== "loopback"
+      ? this.rtcLink?.endpoint
+      : client.requireReadyEndpoint();
+    if (endpoint?.state !== "open" || (route === "direct" && this.state !== "ready")) {
+      throw new DataPlaneError("the service requires an available direct connection");
+    }
+    return endpoint.open({ ...request, version: DATA_PLANE_VERSION });
   }
 
   async subscribe(

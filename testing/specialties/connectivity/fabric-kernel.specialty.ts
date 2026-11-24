@@ -28,14 +28,14 @@ for(const nodes of [1,2])for(const outage of [false,true])defineSpecialty({
   const relayCapacity=()=>pool.relay.logTail().split("\n").flatMap(line=>{
     try{const row=JSON.parse(line) as Record<string,unknown>;return row.msg==="fabric: transport-flow capacity refused"?[{reason:row.reason,pendingBytes:row.pendingBytes}]:[];}catch{return [];}
   }).slice(-8);
-  const streams:ReturnType<typeof control.openShellStream>[]=[],outputs:Array<Promise<Awaited<ReturnType<typeof collectShellResult>>|null>>=[];
+  const streams:ReturnType<typeof control.stream>[]=[],outputs:Array<Promise<Awaited<ReturnType<typeof collectShellResult>>|null>>=[];
   const outputErrors:Array<{name:string;message:string;code?:string}>=[];
   let netem:ReturnType<typeof startKernelNetem>|undefined,dropTimer:NodeJS.Timeout|undefined,restoreTimer:NodeJS.Timeout|undefined,drainTimer:NodeJS.Timeout|undefined;
   let blackoutApplied=false,blackoutRestored=false;
   try{
     for(let i=0;i<3;i++){
       const body=pool.clients[nodes===1?0:1]!;
-      const stream=body.openShellStream({workspaceId:o.workspaceId,cwd:o.workspaceRoot,timeoutMs:120000,argv:["python3","-c",`import pathlib,sys,time\npathlib.Path('kernel-starts').open('a').write('${i}\\n')\nwhile not pathlib.Path('kernel-go').exists():time.sleep(.01)\nfor n in range(512):\n sys.stdout.write('${String.fromCharCode(65+i)}'*16384);sys.stdout.flush();time.sleep(.005)`]});
+      const stream=body.stream({ method: "shell.run", metadata: {workspaceId:o.workspaceId,cwd:o.workspaceRoot,timeoutMs:120000,argv:["python3","-c",`import pathlib,sys,time\npathlib.Path('kernel-starts').open('a').write('${i}\\n')\nwhile not pathlib.Path('kernel-go').exists():time.sleep(.01)\nfor n in range(512):\n sys.stdout.write('${String.fromCharCode(65+i)}'*16384);sys.stdout.flush();time.sleep(.005)`]} }, "bulk");
       streams.push(stream);await stream.finish();await stream.responseHead;outputs.push(collectShellResult(stream).catch((error:unknown)=>{
         outputErrors[i]={name:error instanceof Error?error.name:typeof error,message:error instanceof Error?error.message.slice(0,200):"non-Error rejection",...(error instanceof Error&&"code" in error?{code:String(error.code)}:{})};
         return null;

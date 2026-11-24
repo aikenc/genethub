@@ -73,7 +73,7 @@ export class SpeechTranscription {
     expectedRuntime: SpeechRuntimeDescriptor,
     handlers: SpeechTranscriptionHandlers = {},
   ): Promise<SpeechTranscription> {
-    const stream = client.openSpeechStream();
+    const stream = client.stream({ method: "speech.transcribe", metadata: null });
     const transcription = new SpeechTranscription(stream, start, expectedRuntime, handlers);
     try {
       const head = await within(

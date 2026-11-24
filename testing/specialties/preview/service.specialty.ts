@@ -128,10 +128,11 @@ defineSpecialty(
         "files-only",
       );
       try {
-        const probe = narrow.client.openServicePreview({
-          workspaceHandle: opened.workspaceId,
-          entryPath: `${opened.rootHandle}/index.html`,
-          operation: "describe",
+        const probe = narrow.client.stream({
+          method: "service.preview",
+          metadata: { workspaceHandle: opened.workspaceId, entryPath: `${opened.rootHandle}/index.html`, operation: "describe" },
+          bodyLength: 0,
+          timeoutMs: 10_000,
         });
         await probe.finish();
         const head = await probe.responseHead;

@@ -16,8 +16,8 @@ defineSpecialty({
 }, async t => {
   const pool = await openFabricPool(t, 1, 1), { clients, opened: o, link } = pool, client = clients[0]!;
   const owner = client.logicalConnectionId;
-  const stream = client.openShellStream({ workspaceId: o.workspaceId, cwd: o.workspaceRoot, timeoutMs: 30000,
-    argv: ["python3", "-c", "import pathlib;pathlib.Path('custody-started').write_text('unexpected')"] });
+  const stream = client.stream({ method: "shell.run", metadata: { workspaceId: o.workspaceId, cwd: o.workspaceRoot, timeoutMs: 30000,
+    argv: ["python3", "-c", "import pathlib;pathlib.Path('custody-started').write_text('unexpected')"] } }, "bulk");
   let write: Promise<void> | undefined, writeState = "pending";
   try {
     const before = link.stats(); link.setProfile({ bandwidthMbps: 2, rttMs: 200 });
