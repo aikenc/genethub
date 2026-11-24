@@ -52,7 +52,8 @@ for (const busy of [false, true]) defineSpecialty({
       return;
     }
     const removed = await opened.client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId:root.id}});
-    t.assertions.assert(removed?.type === "workspaces" && ids.every(id => !removed.data.some(w=>w.id===id)), "single RPC left descendants registered");
+    const removedRoster = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    t.assertions.assert(removed?.type === "ack" && ids.every(id => !removedRoster.some(w=>w.id===id)), "single RPC left descendants registered");
     await opened.client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId:root.id}});
     const env = {...opened.daemon.env, GENEHUB_CLI:opened.daemon.genet};
     for (const args of [["directory"],["directory","--team","removed-team"]]) {

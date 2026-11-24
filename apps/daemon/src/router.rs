@@ -1481,7 +1481,7 @@ async fn dispatch(
             }
             tracing::info!(workspace = %workspace_id, ?caller, ?operation, members = planned.len(), stop, "workspace.lifecycle");
             if operation != Remove {
-                return Ok(Reply::Workspaces(state.workspaces.list().await));
+                return Ok(Reply::Ack);
             }
             if state.sessions.has_blocking_workspace_sessions(&planned).await.map_err(protocol_failure)? {
                 let message = if stop {
@@ -1491,9 +1491,9 @@ async fn dispatch(
                 };
                 return rejected(ErrorCode::Conflict, message);
             }
-            let workspaces = state.workspaces.remove_planned(&workspace_id, &planned).await.map_err(bad_request)?;
+            state.workspaces.remove_planned(&workspace_id, &planned).await.map_err(bad_request)?;
             if stop { state.hooks.stop(&planned); }
-            Ok(Reply::Workspaces(workspaces))
+            Ok(Reply::Ack)
         }).await,
 
         Request::DirectoryMkdir { parent, name } => {

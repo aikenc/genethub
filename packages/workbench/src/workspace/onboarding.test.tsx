@@ -25,7 +25,7 @@ vi.mock("../protocol/summary-directory", async (original) => {
  * greyed out and no explanation. These cases exist so that cannot come back.
  */
 
-type PickerReply = Reply | { type: "directory"; data: import("@genehub/proto").DirectoryListing } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "agents"; data: AgentInfo[] } | { type: "session.page"; data: import("@genehub/proto").SessionPageResult[] };
+type PickerReply = Reply | { type: "workspace-list"; data: WorkspaceInfo[] } | { type: "directory"; data: import("@genehub/proto").DirectoryListing } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "agents"; data: AgentInfo[] } | { type: "session.page"; data: import("@genehub/proto").SessionPageResult[] };
 
 type PickerRequest = Request | NativeAction | { type: "hub-status" | "settings" | "agents" | "session.page" | "workspace-list" } | { type: "directory.list"; payload: { path: string | null } };
 
@@ -179,7 +179,7 @@ describe("the first run", () => {
   it("does not ask for a project while the socket is still coming up", async () => {
     const { client } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
-      "workspace-list": () => ({ type: "workspaces", data: [] }),
+      "workspace-list": () => ({ type: "workspace-list", data: [] }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     (client as { connect: () => void }).connect = () => {};
@@ -192,7 +192,7 @@ describe("the first run", () => {
   it("asks for a project before anything else, and opens the one that is picked", async () => {
     const { client, calls } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
-      "workspace-list": () => ({ type: "workspaces", data: [] }),
+      "workspace-list": () => ({ type: "workspace-list", data: [] }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "workspace.open": () => ({
         type: "workspace",
@@ -217,7 +217,7 @@ describe("the first run", () => {
   it("uses the native .code-workspace picker when the desktop offers it", async () => {
     const { client, calls } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
-      "workspace-list": () => ({ type: "workspaces", data: [] }),
+      "workspace-list": () => ({ type: "workspace-list", data: [] }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "workspace.open": () => ({
         type: "workspace",
@@ -255,7 +255,7 @@ describe("the first run", () => {
   it("does not browse this device when the desktop shell is connected to a remote machine", async () => {
     const { client } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
-      "workspace-list": () => ({ type: "workspaces", data: [] }),
+      "workspace-list": () => ({ type: "workspace-list", data: [] }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     const pickDirectory = vi.fn(async () => "/local/path");
@@ -282,7 +282,7 @@ describe("the first run", () => {
   it("browses and selects a folder on a remote machine", async () => {
     const { client, calls } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
-      "workspace-list": () => ({ type: "workspaces", data: [] }),
+      "workspace-list": () => ({ type: "workspace-list", data: [] }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "workspace.open": () => ({
         type: "workspace",
@@ -322,7 +322,7 @@ describe("the first run", () => {
     const { client, calls } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace-list": () => ({
-        type: "workspaces",
+        type: "workspace-list",
         data: [workspace("w1", "current", "/srv/current", false)],
       }),
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
@@ -354,7 +354,7 @@ describe("the first run", () => {
     localStorage.setItem("genehub:project-picker:loopback:本机", "/srv/remembered");
     const { client, calls } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
-      "workspace-list": () => ({ type: "workspaces", data: [] }),
+      "workspace-list": () => ({ type: "workspace-list", data: [] }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "directory.list": (payload: { path: string | null }) => ({
         type: "directory",
@@ -383,7 +383,7 @@ describe("the first run", () => {
   it("opens a .code-workspace file exposed by the remote directory picker", async () => {
     const { client, calls } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
-      "workspace-list": () => ({ type: "workspaces", data: [] }),
+      "workspace-list": () => ({ type: "workspace-list", data: [] }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "workspace.open": () => ({
         type: "workspace",
@@ -432,7 +432,7 @@ describe("the first run", () => {
   it("climbs from a Windows drive root into the machine roots listing", async () => {
     const { client, calls } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
-      "workspace-list": () => ({ type: "workspaces", data: [] }),
+      "workspace-list": () => ({ type: "workspace-list", data: [] }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "directory.list": (payload: { path: string | null }) => {
@@ -482,7 +482,7 @@ describe("the first run", () => {
     let directories = [{ name: "app", path: "/srv/app" }];
     const { client, calls } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
-      "workspace-list": () => ({ type: "workspaces", data: [] }),
+      "workspace-list": () => ({ type: "workspace-list", data: [] }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "directory.list": () => ({
@@ -528,7 +528,7 @@ describe("the first run", () => {
   it("says a directory that is not there is not there, instead of doing nothing", async () => {
     const { client } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
-      "workspace-list": () => ({ type: "workspaces", data: [] }),
+      "workspace-list": () => ({ type: "workspace-list", data: [] }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
       "directory.list": () => ({
@@ -541,7 +541,7 @@ describe("the first run", () => {
     ) => {
       if (request.type === "workspace.open") throw new Error("no such directory: /nope");
       if (request.type === "agents") return { type: "agents", data: [READY_AGENT] };
-      if (request.type === "workspace-list") return { type: "workspaces", data: [] };
+      if (request.type === "workspace-list") return { type: "workspace-list", data: [] };
       return { type: "hubStatus", data: { state: "unpaired" } };
     };
     await start(client, hostWith());
@@ -563,7 +563,7 @@ describe("the first run", () => {
     const { client, calls } = stubClient({
       "agents": () => ({ type: "agents", data: [UNCONFIGURED_AGENT] }),
       "workspace-list": () => ({
-        type: "workspaces",
+        type: "workspace-list",
         data: [workspace("w1", "app", "/home/me/app", true)],
       }),
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
@@ -600,7 +600,7 @@ describe("the first run", () => {
     const { client } = stubClient({
       "agents": () => ({ type: "agents", data: [opencode] }),
       "workspace-list": () => ({
-        type: "workspaces",
+        type: "workspace-list",
         data: [workspace("w1", "app", "/home/me/app", true)],
       }),
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
@@ -627,7 +627,7 @@ describe("the first run", () => {
     const { client, calls } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace-list": () => ({
-        type: "workspaces",
+        type: "workspace-list",
         data: [workspace("w1", "GeneHub", "/home/me/GeneHub", false)],
       }),
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
@@ -651,7 +651,7 @@ describe("the first run", () => {
     const { client, calls } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace-list": () => ({
-        type: "workspaces",
+        type: "workspace-list",
         data: [workspace("w1", "GeneHub", "/home/me/GeneHub", false)],
       }),
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
@@ -684,7 +684,7 @@ describe("the first run", () => {
     const { client } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace-list": () => ({
-        type: "workspaces",
+        type: "workspace-list",
         data: [workspace("w1", "GeneHub", "/home/me/GeneHub", false)],
       }),
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([]) }),
@@ -707,7 +707,7 @@ describe("the first run", () => {
     const { client, calls } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace-list": () => ({
-        type: "workspaces",
+        type: "workspace-list",
         data: [workspace("w1", "app", "/home/me/app", true)],
       }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
@@ -731,7 +731,7 @@ describe("the first run", () => {
     const { client } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace-list": () => ({
-        type: "workspaces",
+        type: "workspace-list",
         data: [workspace("w1", "app", "/home/me/app", true)],
       }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
@@ -761,7 +761,7 @@ describe("a stopped interaction", () => {
     const project = workspace("w1", "game", "/home/me/game", true);
     const { client } = stubClient({
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
-      "workspace-list": () => ({ type: "workspaces", data: [project] }),
+      "workspace-list": () => ({ type: "workspace-list", data: [project] }),
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([
           {
             id: "s1",

@@ -366,11 +366,9 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       const removed = await client.call({
         type: "workspace.lifecycle", payload: { operation: "remove", workspaceId },
       });
-      expect(removed?.type).toBe("workspaces");
-      if (removed?.type !== "workspaces") return;
-      expect(removed.data.some((workspace) => workspace.id === workspaceId)).toBe(
-        false,
-      );
+      expect(removed?.type).toBe("ack");
+      const registered = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+      expect(registered.some((workspace) => workspace.id === workspaceId)).toBe(false);
 
       // An unregistered scope is unavailable, rather than a successful empty
       // catalog. Reopening it below must still recover the original history.

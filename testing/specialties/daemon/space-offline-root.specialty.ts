@@ -53,7 +53,8 @@ defineSpecialty({
     lay("offline-local-first", [{path: "."}, external]);
     await t.tools.waitUntil(() => saved().some(x => x.id === w.id && x.name === "offline-local-first"), 15_000);
     const removed = await o.client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId: w.id}});
-    t.assertions.assert(removed?.type === "workspaces" && !removed.data.some(x => x.id === w.id), "remove failed");
+    const removedRoster = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    t.assertions.assert(removed?.type === "ack" && !removedRoster.some(x => x.id === w.id), "remove failed");
     lay("must-stay-removed", [{path: "."}, external]);
     // A sibling's registration witnesses a subsequent discovery pass.
     const sibling = join(t.env.data, "spaces", "scan-witness"); mkdirSync(sibling);

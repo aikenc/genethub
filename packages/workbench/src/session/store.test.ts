@@ -2495,15 +2495,17 @@ describe("removing a workspace registration", () => {
     };
     const other = { ...SESSION, id: "s2", workspaceId: "w2" };
     const unsubscribe = vi.fn(async () => {});
+    let workspaces = [first, second];
     const client = {
       unsubscribe,
       readObject: async (scope: string) => {
-        if (scope === "workspace-list") return [first, second];
+        if (scope === "workspace-list") return workspaces;
         return scope === "session.page" ? fixtureSessionPage([SESSION, other]) : [];
       },
       call: async (request: Request) => {
         if (request.type === "workspace.lifecycle" && request.payload.operation === "remove") {
-          return { type: "workspaces", data: [second] };
+          workspaces = [second];
+          return { type: "ack" };
         }
         return undefined;
       },

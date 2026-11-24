@@ -571,7 +571,6 @@ pub enum Reply {
     SessionArtifactUpload(SessionArtifactUpload),
     SessionArtifact(SessionArtifactBundle),
     Workspace(WorkspaceInfo),
-    Workspaces(Vec<WorkspaceInfo>),
     FileAccess(FileAccessInfo),
     AccessSetup(AccessSetupResult),
     #[serde(rename_all = "camelCase")]

@@ -310,7 +310,7 @@ hookCase("removed-project-stops-starts", "removing a project stops hook launches
     writeHook(root, "membership", { event: "timer", every: "1s", exec: [process.execPath, "-e", "require('fs').appendFileSync('membership.log','tick\\n')"] });
     await t.tools.waitUntil(() => lines(root,"membership.log").length >= 1, 12000);
     const removed = await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: opened.workspaceId } });
-    t.assertions.assert(removed?.type === "workspaces", "project removal failed");
+    t.assertions.assert(removed?.type === "ack", "project removal failed");
     const before = lines(root,"membership.log").length;
     await sleep(2500);
     t.assertions.assert(lines(root,"membership.log").length === before && existsSync(root), "removed project continued launching hooks or lost files");

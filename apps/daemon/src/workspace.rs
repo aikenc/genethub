@@ -1578,7 +1578,7 @@ impl Workspaces {
 
     /// Commit an activity-checked subtree in one durable config write. A changed
     /// tree must be checked again; never silently remove a newly added member.
-    pub async fn remove_planned(&self, id: &str, checked: &[String]) -> Result<Vec<WorkspaceInfo>> {
+    pub async fn remove_planned(&self, id: &str, checked: &[String]) -> Result<()> {
         let mut entries = self.entries.write().await;
         let mut config = self.config.write().await;
         let planned = removal_ids(&entries, &config, id)?;
@@ -1609,12 +1609,7 @@ impl Workspaces {
             }
             self.changed.notify_one();
         }
-        Ok(active_descriptions(
-            entries.values(),
-            &config,
-            &self.config_path,
-            &self.terminations.lock().expect("never poisoned"),
-        ))
+        Ok(())
     }
 
     /// Records, durably and before anything is stopped, that the user
@@ -1801,32 +1796,6 @@ fn removal_ids(
     let mut planned: Vec<_> = ids.into_iter().collect();
     planned.sort();
     Ok(planned)
-}
-
-fn active_descriptions<'a>(
-    entries: impl Iterator<Item = &'a WorkspaceEntry>,
-    config: &Config,
-    config_path: &Path,
-    terminations: &HashMap<PathBuf, i64>,
-) -> Vec<WorkspaceInfo> {
-    let mut out: Vec<_> = entries
-        .filter(|entry| !entry.removed)
-        .map(|entry| {
-            let mut info = describe(entry);
-            let builtin_root = config_path
-                .parent()
-                .map(|root| root.join("spaces").join("admin"));
-            info.builtin = builtin_root
-                .filter(|root| *root == entry.root)
-                .map(|_| true);
-            apply_space_projection(&mut info, config);
-            apply_space_health(&mut info, entry, config);
-            apply_termination(&mut info, config, terminations);
-            info
-        })
-        .collect();
-    out.sort_by(|left, right| left.name.cmp(&right.name));
-    out
 }
 
 /// `id` and its registered ancestors, nearest first: the Spaces whose
@@ -3401,11 +3370,7 @@ mod tests {
         );
         let opened = spaces.open(&project, None).await.unwrap();
 
-        assert!(spaces
-            .remove_planned(&opened.id, &spaces.removal_plan(&opened.id).await.unwrap())
-            .await
-            .unwrap()
-            .is_empty());
+        spaces.remove_planned(&opened.id, &spaces.removal_plan(&opened.id).await.unwrap()).await.unwrap();
         assert!(spaces.list().await.is_empty());
         assert!(spaces.catalog().await.workspaces.is_empty());
         assert!(spaces.get(&opened.id).await.is_err());

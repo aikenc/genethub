@@ -58,7 +58,7 @@ export function ExpertDirectories({ workspace }: { workspace: WorkspaceInfo }) {
         if (!client) throw new Error("设备尚未连接");
         const reply = await client.call({ type: "workspace.addRoot", payload: { workspaceId: workspace.id, root } });
         if (reply?.type !== "workspace") throw new Error("未收到目录更新结果");
-        if (useWorkbench.getState().client === client) await useWorkbench.getState().refreshWorkspaces();
+        if (useWorkbench.getState().client === client) await useWorkbench.getState().refreshSessions();
       }}} /><p className="mt-2 text-xs text-muted">新增目录会写入 .code-workspace，新会话使用更新后的目录。</p></div>}
     </section>
   );

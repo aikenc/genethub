@@ -379,7 +379,6 @@ interface WorkbenchState {
   /** Restore the focused body after its page becomes visible again. */
   resumeSessionBody(): void;
   /** Refreshes AgentSpace composition, Parent tree, Pack and health facts. */
-  refreshWorkspaces(): Promise<void>;
   /** Refreshes daemon-owned session status for the sidebar. */
   refreshSessions(): Promise<void>;
   /** One more page for every project root that still has an older cursor. */
@@ -892,10 +891,6 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   async refreshSessions() {
-    await get().refreshWorkspaces();
-  },
-
-  async refreshWorkspaces() {
     const client = get().client;
     if (!client) return;
     await readCatalogSource(client).then(row => adoptCatalog(client, row, get, set)).catch(unattended(client, get, set));
@@ -962,29 +957,22 @@ return create<WorkbenchState>((set, get) => ({
 
   async terminateWorkspace(workspaceId, resume = false) {
     const client = require_(get().client);
-    const reply = await client.call({ type: "workspace.lifecycle", payload: { workspaceId, operation: resume ? "resume" : "terminate" } });
-    if (reply?.type !== "workspaces") throw new Error(resume ? "未收到恢复结果" : "未收到终止结果");
+    const workspaces = await changeWorkspaceLifecycle(client, workspaceId, resume ? "resume" : "terminate");
     if (get().client !== client) throw new Error("设备已切换");
     // Merge rather than replace: a concurrent removal's reply may be older.
-    const changed = new Map(reply.data.map(w => [w.id, w]));
+    const changed = new Map(workspaces.map(w => [w.id, w]));
     set((state) => ({ workspaces: state.workspaces.map(w => changed.get(w.id) ?? w) }));
-    return reply.data;
+    return workspaces;
   },
 
   async removeWorkspace(workspaceId) {
     const client = require_(get().client);
-    // The daemon owns subtree membership and activity checks. One request
-    // commits the full registration change, avoiding per-member round trips
-    // and partial removals while background clients query the same team.
-    const catalog = { data: get().workspaces };
-    const summary = { data: get().sessions };
-    const reply = await client.call({ type: "workspace.lifecycle", payload: { workspaceId, operation: "remove", stop: true } });
-    if (reply?.type !== "workspaces") throw new Error("未收到移除结果");
+    const { workspaces: catalog, sessions: summary } = get();
+    const remaining = await changeWorkspaceLifecycle(client, workspaceId, "remove");
     if (get().client !== client) throw new Error("设备已切换");
-    const remaining = reply.data;
     const before = get();
-    const removedIds = new Set(catalog.data.filter(w => !remaining.some(r => r.id === w.id)).map(w => w.id));
-    const removedSessionIds = new Set(summary.data.filter(s => removedIds.has(s.workspaceId)).map(s => s.id));
+    const removedIds = new Set(catalog.filter(w => !remaining.some(r => r.id === w.id)).map(w => w.id));
+    const removedSessionIds = new Set(summary.filter(s => removedIds.has(s.workspaceId)).map(s => s.id));
     const removedTabs = before.tabs.filter(tab =>
       (tab.sessionId && removedSessionIds.has(tab.sessionId)) ||
       (tab.id === DRAFT_TAB && before.draft && removedIds.has(before.draft.workspaceId)));
@@ -1038,7 +1026,7 @@ return create<WorkbenchState>((set, get) => ({
       return receipt ? { type: "workspace" as const, data: receipt } : client.call(request);
     });
     if (result?.type !== "workspace") throw new Error("未收到项目配置更新结果");
-    if (get().client === client) await get().refreshWorkspaces();
+    if (get().client === client) await get().refreshSessions();
   },
 
   newSession(workspaceId, agentId, options) {
@@ -2545,6 +2533,16 @@ function draftState(state: WorkbenchState, sessionId: string, drafts: SessionDra
     sessions: state.sessions.map(entry => entry.id === sessionId && entry.draftCount !== drafts.length
       ? { ...entry, draftCount: drafts.length } : entry),
   };
+}
+
+export async function changeWorkspaceLifecycle(
+  client: Client, workspaceId: string, operation: import("@genehub/proto").WorkspaceLifecycle,
+): Promise<WorkspaceInfo[]> {
+  const reply = await client.call({ type: "workspace.lifecycle", payload: { workspaceId, operation, stop: operation === "remove" } });
+  if (reply?.type !== "ack") throw new Error("设备未确认项目状态变更");
+  return client.readObject<WorkspaceInfo[]>("workspace-list").catch(error => {
+    throw new Error("设备已确认项目状态变更，目录读取失败。请刷新项目列表。", { cause: error });
+  });
 }
 
 function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchState, set: Setter): void {

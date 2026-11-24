@@ -4,7 +4,7 @@ import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Endpoint, Target } from "../host";
 import { MachineConnections } from "../protocol/machine-connections";
 import { MachineSummaryDirectory, type MachineSummary, type SummaryDirectory } from "../protocol/summary-directory";
-import { useWorkbench, workbenchForClient } from "../session/store";
+import { changeWorkspaceLifecycle, useWorkbench, workbenchForClient } from "../session/store";
 import { hasUnreadReply, initializeReplyReads, useConversationLocalChanges } from "../session/localConversation";
 import { hasCurrentWork, matchesAttention } from "../session/attention";
 import { initialListViews, patchListView, projectFrontTime, projectSearchMatches, type ListViewState, type ListViews } from "../session/project-view";
@@ -266,11 +266,9 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
             if (section === "projects") {
               const operation = action === "apply" ? "remove" : action;
               if (state && operation === "remove") { await state.removeWorkspace(item.id); return; }
-              const workspaces = state ? await state.terminateWorkspace(item.id, operation === "resume") : await (async () => {
-                const reply = await target.call({type: "workspace.lifecycle", payload: {workspaceId: item.id, operation, stop: true}});
-                if (reply?.type !== "workspaces") throw new Error("未收到确认，请核对后再操作");
-                return reply.data;
-              })();
+              const workspaces = state
+                ? await state.terminateWorkspace(item.id, operation === "resume")
+                : await changeWorkspaceLifecycle(target, item.id, operation);
               if (operation === "remove") {
                 source.current?.acceptWorkspaceRemoval(row.target, row.workspaces.filter(w => !workspaces.some(next => next.id === w.id)).map(w => w.id));
               } else source.current?.acceptWorkspaces(row.target, workspaces);
