@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { warnOp } from "../session/op-log";
 import { currentWorkspace, useWorkbench } from "../session/store";
-import { fileTreeFromSync } from "../protocol/sync-views";
+import { fileTreeFromSync } from "../protocol/sync";
 import { FileTree } from "./FileTree";
 
 type Clipboard = {

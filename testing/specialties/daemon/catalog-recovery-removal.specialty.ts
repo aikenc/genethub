@@ -1,8 +1,8 @@
-import type { SessionPageResult } from "@genehub/proto";
+import { observeScope } from "../../framework/drivers/client.ts";
+import type { CatalogScopeError, SessionPageResult } from "@genehub/proto";
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {MachineSummaryDirectory,type WebSocketLike} from "@genehub/workbench/client";
-import type {DirectoryBatch} from "@genehub/workbench/client";
 import {WebSocket} from "ws";
 import {defineSpecialty} from "../../framework/public.ts";
 import {openFabricPool} from "../../framework/flows/branches/fabric-pool.ts";
@@ -48,13 +48,22 @@ defineSpecialty({...base,id:"specialty.catalog.cold-scope-error-preserves-cache"
     await o.client.call({type:"session.delete",payload:{sessionId:removed}});
     o.client.close();o.daemon.stop();await o.mock.stop();writeFileSync(badPath,"{broken metadata");
     o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
-    const batches:DirectoryBatch[]=[];const sub=o.client.followCatalog({known:()=>known,onUnavailable:()=>{},onBatch:b=>batches.push(b)});stop=sub.stop;await sub.ready;
-    t.assertions.assert(batches.some(b=>b.scopeErrors?.some(e=>e.workspaceId===o.workspaceId)),"cold damaged scope was not reported unknown");
-    t.assertions.assert(!batches.some(b=>b.removedSessions.some(r=>r.id===bad))&&batches.some(b=>b.removedSessions.some(r=>r.id===removed)),"unknown scope was deleted or genuine deletion hidden");
+    const scopes: CatalogScopeError[][] = [];
+    const removals: string[] = [];
+    const sub=observeScope(o.client, "directory", { readCache: () => new Map(), cachedVersions: () => known }, ({batch}) => {
+      for (const op of batch.ops) {
+        if (op.op === "put" && op.key === '["errors"]') scopes.push(op.value as CatalogScopeError[]);
+        if (op.op === "remove") removals.push(op.key);
+      }
+    });
+    stop=sub.stop;await sub.ready;
+    t.assertions.assert(scopes.some(errors=>errors.some(e=>e.workspaceId===o.workspaceId)),"cold damaged scope was not reported unknown");
+    const removedKey = (id: string) => Object.keys(known).some(key => JSON.parse(key)[2] === id && removals.includes(key));
+    t.assertions.assert(!removedKey(bad) && removedKey(removed),"unknown scope was deleted or genuine deletion hidden");
     const good=await o.client.readObject<SessionPageResult[]>("session.page", {requests:[{workspaceId:w.data.id,cursor:null,limit:10}],includeArchived:true});
     t.assertions.assert(Array.isArray(good)&&!good[0]?.error&&good[0]?.sessions.some(s=>s.id===healthy),"healthy project became unreadable");
     writeFileSync(badPath,original);
-    await t.tools.waitUntil(()=>batches.some(b=>b.scopeErrors!==null&&b.scopeErrors.length===0),15000);
+    await t.tools.waitUntil(()=>scopes.some(errors=>errors.length===0),15000);
     t.note("cold scope remained unknown; genuine removal and independent healthy history stayed correct; repaired scope recovered");
   }finally{stop();o.client.close();o.daemon.stop();await o.mock.stop();}
 });

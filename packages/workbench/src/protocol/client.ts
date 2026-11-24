@@ -43,9 +43,7 @@ import {
 } from "../dataplane";
 import { deferred } from "../dataplane/deferred";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
-import { applySyncPart, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES, scopeValue } from "./sync";
-import type { DirectoryBatch } from "./sync-views";
-import { directoryBatchFromSync, isBulkRead } from "./sync-views";
+import { applySyncPart, confirmSyncBase, decodeSyncBatch, isBulkRead, MAX_SYNC_MESSAGE_BYTES, scopeValue } from "./sync";
 import {
   CALL_METHOD,
   actionCall,
@@ -265,13 +263,21 @@ export class ClientQueueFullError extends Error {
 }
 
 type ScopeChange = (objects: ReadonlyMap<string, unknown>, initial: boolean) => void;
-type ScopeOptions = { query?: unknown; onError?(problem: string): void };
+type ScopeOptions = {
+  query?: unknown;
+  readCache?(): ReadonlyMap<string, unknown>;
+  cachedVersions?(objects: ReadonlyMap<string, unknown>): Record<string, string>;
+  onUnavailable?(error?: unknown): void;
+  onPublication?(part: SyncPart, initial: boolean, requestId: string): void;
+  operation?: string;
+  onError?(problem: string): void;
+};
 type ScopeListener = { change: ScopeChange; error?: ScopeOptions["onError"] };
 type ScopeWatch = {
   listeners: Set<ScopeListener>;
   current?: Map<string, unknown>;
   confirmed?: boolean;
-  stop(): void;
+  watch?: SyncWatch;
 };
 
 interface Recovery {
@@ -280,11 +286,6 @@ interface Recovery {
   initializing: boolean;
   retry: ReturnType<typeof setTimeout> | null;
   retryDelay: number;
-}
-export interface CatalogHandlers {
-  known(): Record<string, string>;
-  onBatch(batch: DirectoryBatch): void;
-  onUnavailable(error?: unknown): void;
 }
 type SyncPart = { batch: SyncBatch; bytes: number; first: boolean };
 type SyncWatch = {
@@ -363,7 +364,6 @@ export class Client {
   private readonly subscriptions = new Map<string, Subscription>();
   private readonly terminals = new Map<string, TerminalStream>();
   private readonly liveStreams = new Map<string, DataStream>();
-  private catalog: SyncWatch | null = null;
   private readonly stateListeners = new Set<(state: ConnectionState) => void>();
   private readonly rtcListeners = new Set<(state: RtcState) => void>();
   private readonly ptyListeners = new Set<(ptyId: string, data: string | null) => void>();
@@ -491,6 +491,8 @@ export class Client {
     const key = JSON.stringify([scope, options?.query ?? null]);
     return {
       snapshot: () => this.scopes.get(key)?.current,
+      ready: () => this.scopes.get(key)?.watch?.ready ?? Promise.resolve(),
+      refresh: () => this.scopes.get(key)?.watch?.refresh() ?? Promise.resolve(),
       subscribe: (change: ScopeChange) => {
         const listener: ScopeListener = { error: options?.onError, change(objects, initial) {
           const problem = objects.get("error") as ProtocolError | undefined;
@@ -498,11 +500,11 @@ export class Client {
           else change(objects, initial);
         } };
         const existing = this.scopes.get(key);
-        const entry: ScopeWatch = existing ?? { listeners: new Set(), stop: () => {} };
+        const entry: ScopeWatch = existing ?? { listeners: new Set() };
         entry.listeners.add(listener);
         if (!existing) {
           this.scopes.set(key, entry);
-          entry.stop = this.runScope(scope, entry, options?.query);
+          entry.watch = this.runScope(scope, entry, options);
         } else if (entry.current && entry.confirmed && this.state === "ready") {
           const current = entry.current;
           this.callListener(() => listener.change(current, true));
@@ -510,7 +512,7 @@ export class Client {
         return () => {
           if (!entry.listeners.delete(listener) || entry.listeners.size) return;
           this.scopes.delete(key);
-          entry.stop();
+          entry.watch?.stop();
         };
       },
     };
@@ -532,21 +534,23 @@ export class Client {
     return this.watchScope(scope, options).subscribe((objects, initial) => listener(scopeValue<T>(scope, objects), initial));
   }
 
-  private runScope(scope: string, entry: ScopeWatch, query: unknown): () => void {
+  private runScope(scope: string, entry: ScopeWatch, options?: ScopeOptions): SyncWatch {
     let known: string | null = null;
+    let cached: ReadonlyMap<string, unknown> | undefined;
     return this.watchBatches(
-      () => ({ scope, watch: true, known, query }),
       () => {
-        let staged = entry.current ?? new Map<string, unknown>();
-        return ({ batch, first }, initial) => {
-          if (initial && !batch.reset && (known === null || batch.version !== known || batch.ops.length || !batch.complete)) {
-            throw new DataPlaneError("sync confirmation has no matching cached version");
-          }
-          if (!initial && batch.baseVersion !== known) {
-            throw new DataPlaneError("sync update base does not match the last applied version");
-          }
-          if (first) staged = batch.reset ? new Map() : new Map(entry.current);
+        cached = options?.readCache?.();
+        const versions = cached && options?.cachedVersions?.(cached);
+        return { scope, watch: true, known: versions ? null : known, query: options?.query, knownItems: versions };
+      },
+      requestId => {
+        let staged = new Map<string, unknown>();
+        return (part, initial) => {
+          const {batch, first} = part;
+          confirmSyncBase(batch, initial, known, cached !== undefined);
+          if (first) staged = batch.reset ? new Map() : new Map((initial ? cached : options?.readCache?.()) ?? entry.current);
           applySyncPart(staged, batch);
+          options?.onPublication?.(part, initial, requestId);
           if (batch.complete) {
             known = batch.version;
             entry.current = staged;
@@ -556,22 +560,24 @@ export class Client {
         };
       },
       error => {
-        if (!error) return;
         entry.confirmed = false;
-        const problem = error instanceof Error ? error.message : String(error);
-        for (const observer of entry.listeners) this.callListener(() => observer.error?.(problem));
+        options?.onUnavailable?.(error);
+        if (error) {
+          if (!options?.onUnavailable) this.report(error);
+          const problem = error instanceof Error ? error.message : String(error);
+          for (const observer of entry.listeners) this.callListener(() => observer.error?.(problem));
+        }
       },
-    ).stop;
+      options?.operation ?? "sync.watch",
+    );
   }
 
-  /** The transport lifecycle is shared. Each view decides how to confirm its objects. */
   private watchBatches(
     read: () => SyncRead,
     receive: (requestId: string) => (part: SyncPart, initial: boolean) => void,
     unavailable: (error?: unknown) => void,
-    directory = false,
+    operation: string,
   ): SyncWatch {
-    const operation = directory ? "catalog.sync" : "sync.watch";
     let active: { stop(error: Error): void; pending: Promise<void> | null } | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let delay = 250;
@@ -636,7 +642,7 @@ export class Client {
             if (active !== attempt) return;
             controller.signal.throwIfAborted();
             if (initial) progress();
-            if (!directory) this.diagnostic("operation", {
+            if (operation === "sync.watch") this.diagnostic("operation", {
               operation: "sync.receive", phase: "finish", scope: request.scope, version: part.batch.version,
               baseVersion: part.batch.baseVersion ?? null, complete: part.batch.complete, responseBytes: part.bytes,
             });
@@ -667,16 +673,14 @@ export class Client {
         active = undefined;
         pending.reject(error);
         finish("error");
-        const retryable = !(error instanceof ProtocolError_ &&
-          (!directory || ["unauthenticated", "unauthorized", "forbidden", "badRequest", "notFound"].includes(error.detail.code))) &&
-          !(error instanceof ClientRequestTooLargeError) && !String(error).includes("directory capacity");
+        const retryable = !(error instanceof ClientRequestTooLargeError) &&
+          (!(error instanceof ProtocolError_) || error.detail.code === "internal");
         if (retryable && !this.stopped && !this.failure && this.state === "ready") {
           retry = setTimeout(connect, delay);
           delay = Math.min(5_000, delay * 2);
         } else {
           ready.reject(error);
         }
-        if (!directory) this.report(error);
         this.callListener(() => unavailable(error));
       });
     };
@@ -743,8 +747,6 @@ export class Client {
     this.redialAbort = null;
     this.redialing = false;
     this.clearTimers();
-    this.catalog?.stop();
-    this.catalog = null;
     for (const subscription of this.subscriptions.values()) {
       subscription.stopViews?.();
       if (subscription.retry !== null) clearTimeout(subscription.retry);
@@ -1084,38 +1086,6 @@ export class Client {
         timeoutMs: request.timeoutMs ?? null,
       },
     });
-  }
-
-  /** One directory scope on each control peer. The directory owns cached rows. */
-  followCatalog(handlers: CatalogHandlers): {ready: Promise<void>; stop(): void} {
-    if (this.catalog) throw new Error("this client already has a directory consumer");
-    const watch = this.watchBatches(
-      () => ({ scope: "directory", watch: true, known: null, knownItems: handlers.known() }),
-      requestId => {
-        let revision: number | undefined;
-        return ({batch: message, bytes, first}, initial) => {
-          const batch = directoryBatchFromSync(message, initial, first, revision);
-          revision = batch.revision;
-          this.diagnostic("operation", { operation: "catalog.receive", requestId, phase: "finish", outcome: "ok",
-            snapshot: batch.snapshot, complete: batch.complete, revision: batch.revision, previousRevision: batch.previousRevision,
-            summaryRows: batch.sessions.length, workspaceRows: batch.workspaces.length, removedRows: batch.removedSessions.length,
-            responseBytes: bytes });
-          this.callListener(() => handlers.onBatch(batch));
-        };
-      },
-      error => handlers.onUnavailable(error),
-      true,
-    );
-    this.catalog = watch;
-    return { ready: watch.ready, stop: () => {
-      if (this.catalog !== watch) return;
-      this.catalog = null;
-      watch.stop();
-    } };
-  }
-
-  async refreshCatalog(): Promise<void> {
-    await this.catalog?.refresh();
   }
 
   async subscribe(

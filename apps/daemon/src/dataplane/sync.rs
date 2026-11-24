@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -106,6 +106,8 @@ impl Default for Projection {
 }
 
 impl Projection {
+    pub(crate) fn revision(&self) -> u64 { *self.invalidation.borrow() }
+
     pub(crate) fn invalidate(&self) {
         self.invalidation.send_modify(|version| *version += 1);
     }
@@ -199,6 +201,54 @@ impl Snapshot {
     }
 }
 
+/// A view may confirm only the selected rows. Unreadable rows and rows outside
+/// the selection retain the receiver's last confirmed value.
+pub(crate) struct Selection {
+    cursor: u64,
+    rows: Objects,
+    versions: BTreeMap<String, String>,
+    unconfirmed: BTreeSet<String>,
+}
+
+impl Selection {
+    pub(crate) fn new(cursor: u64) -> Self {
+        Self { cursor, rows: Objects::new(), versions: BTreeMap::new(), unconfirmed: BTreeSet::new() }
+    }
+
+    pub(crate) fn put(
+        &mut self, key: String, data: impl serde::Serialize, version: String,
+    ) -> Result<()> {
+        self.rows.insert(key.clone(), serde_json::to_value(data)?);
+        self.versions.insert(key, version);
+        Ok(())
+    }
+
+    pub(crate) fn retain(&mut self, key: String) {
+        self.unconfirmed.insert(key);
+    }
+
+    fn apply(self, known: &mut BTreeMap<String, String>) -> Vec<SyncOp> {
+        let mut ops = Vec::new();
+        known.retain(|key, _| {
+            let keep = self.versions.contains_key(key) || self.unconfirmed.contains(key);
+            if !keep { ops.push(SyncOp::Remove { key: key.clone() }); }
+            keep
+        });
+        for (key, value) in self.rows {
+            if self.versions.get(&key) != known.get(&key) {
+                ops.push(SyncOp::Put { key, value });
+            }
+        }
+        known.extend(self.versions);
+        ops
+    }
+}
+
+enum Projected {
+    Snapshot(Arc<Snapshot>),
+    Selection(Selection),
+}
+
 fn may_publish(services: &PeerServices) -> bool {
     services.admission_valid() && services.principal().permits_stream(StreamMethod::Sync)
 }
@@ -252,10 +302,6 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         )
         .await;
     }
-    if view.mode == ViewMode::Directory && request.known.is_none() && request.query.is_none() {
-        return handle_directory(stream, services, request).await;
-    }
-
     let workspace = if matches!(view.mode, ViewMode::FileTree | ViewMode::Git) {
         match serde_json::from_value::<super::workspace_views::View>(
             json!({"mode": view.mode, "query": request.query.take()}),
@@ -266,7 +312,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     } else {
         None
     };
-    if request.known_items.is_some() {
+    if request.known_items.is_some() && view.mode != ViewMode::Directory {
         let message = if workspace.is_some() {
             "invalid workspace observation scope"
         } else {
@@ -293,6 +339,13 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             }
             Err(error) => return invalid_view(stream, error.to_string()).await,
         },
+        (_, ViewMode::Directory, _) if request.query.is_none() && request.known.is_none() => {
+            let valid = request.known_items.as_ref().is_none_or(|known| {
+                known.len() <= 16_096 && known.iter().all(|(key, version)| key.len() <= 900 && version.len() <= 66)
+            });
+            if !valid { return invalid_view(stream, "invalid cached read set").await; }
+            Some(Source::Fixed(state.sessions.summary_source()))
+        }
         (_, ViewMode::SessionWatch(view), true) => {
             let Ok(query) = serde_json::from_value::<crate::router::views::SessionQuery>(
                 request.query.clone().unwrap_or_default(),
@@ -346,17 +399,23 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             &state.paths.root.join("service-previews"),
         )
     });
-    handle_projection(stream, services, source, &request, || async {
-        match read().await {
-            Ok(objects) => Ok(objects),
-            Err(error) if workspace.is_some() => Ok(Objects::from([(
-                "error".into(),
-                serde_json::to_value(error)?,
-            )])),
-            Err(error) => Err(anyhow::anyhow!(error.message)),
+    let read = &read;
+    let workspace = &workspace;
+    handle_projection(stream, services, source, &request, |after, refs| async move {
+        if view.mode == ViewMode::Directory {
+            return state.sessions.summary_selection(&state.workspaces, &refs, after)
+                .await.map(Projected::Selection);
         }
-    })
-    .await
+        state.sync_objects.snapshot(source, async {
+            match read().await {
+                Ok(objects) => Ok(objects),
+                Err(error) if workspace.is_some() => Ok(Objects::from([(
+                    "error".into(), serde_json::to_value(error)?,
+                )])),
+                Err(error) => Err(anyhow::anyhow!(error.message)),
+            }
+        }).await.map(Projected::Snapshot)
+    }).await
 }
 
 async fn read_snapshot(
@@ -387,55 +446,73 @@ fn snapshot_limit(request: &SyncRead) -> usize {
     }
 }
 
-async fn handle_projection<Read, Reading>(
+async fn handle_projection<F>(
     stream: &mut ServerStream,
     services: &PeerServices,
     source: &Projection,
     request: &SyncRead,
-    read: Read,
+    read: impl Fn(Option<u64>, Arc<BTreeMap<String, String>>) -> F,
 ) -> Result<()>
 where
-    Read: Fn() -> Reading,
-    Reading: Future<Output = Result<Objects>>,
+    F: Future<Output = Result<Projected>>,
 {
     let mut changes = source.invalidation.subscribe();
-    // Subscribe before the initial read. A change during the read remains
-    // pending on this receiver and the next publication will include it.
-    changes.borrow_and_update();
-    let mut current = services.state.sync_objects.snapshot(source, read()).await?;
-    if !may_publish(services) {
-        return send_revoked(stream).await;
-    }
     let maximum = snapshot_limit(request);
-    if !publish(
-        stream,
-        services,
-        &current.batch(None, request.known.as_deref()),
-        maximum,
-        true,
-    )
-    .await?
-    {
-        return Ok(());
-    }
-    // The data-plane runtime aborts this handler on reset or peer teardown.
-    while request.watch && changes.changed().await.is_ok() {
+    let mut last = None;
+    let mut cursor = None;
+    let mut known = Arc::new(request.known_items.clone().unwrap_or_default());
+    let mut published_version = None;
+    let mut initial = true;
+    loop {
+        let revision = *changes.borrow_and_update();
+        let projected = match read(cursor, known.clone()).await {
+            Ok(value) => value,
+            Err(error) if initial => {
+                return send_error(stream, 503, ErrorCode::Internal, error.to_string()).await;
+            }
+            Err(error) => return Err(error),
+        };
         if !may_publish(services) {
+            if initial { return send_revoked(stream).await; }
             break;
         }
-        if request.scope == "round.latest" {
-            // Bound recompute while the visible trunk receives a burst of tool items.
-            tokio::time::sleep(std::time::Duration::from_millis(125)).await;
-            changes.borrow_and_update();
+        let batch = match projected {
+            Projected::Snapshot(snapshot) => {
+                let batch = snapshot.batch(last.as_deref(), request.known.as_deref());
+                last = Some(snapshot);
+                batch
+            }
+            Projected::Selection(selection) => {
+                cursor = Some(selection.cursor);
+                SyncBatch {
+                    ops: selection.apply(Arc::make_mut(&mut known)),
+                    version: revision.to_string(),
+                    base_version: published_version.clone(),
+                    complete: true,
+                    reset: initial && request.known_items.is_none(),
+                }
+            }
+        };
+        if initial || !batch.ops.is_empty() {
+            // An oversized change starts a fresh snapshot on the same carrier.
+            // A slow observer never holds a publisher's queue.
+            if cursor.is_some() && !initial
+                && super::sync_publication::encoded_len(&batch)? > 16 * (128 * 1024 - 4096)
+            {
+                break;
+            }
+            if !publish(stream, services, &batch, maximum, initial).await? {
+                return Ok(());
+            }
+            published_version = Some(batch.version);
         }
-        let next = services.state.sync_objects.snapshot(source, read()).await?;
-        if !may_publish(services) {
+        initial = false;
+        if !request.watch || changes.changed().await.is_err() {
             break;
         }
-        if next.version != current.version {
-            let batch = next.batch(Some(&current), None);
-            publish(stream, services, &batch, maximum, false).await?;
-            current = next;
+        let debounce = if request.scope == "round.latest" { 125 } else if cursor.is_some() { 100 } else { 0 };
+        if debounce != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(debounce)).await;
         }
     }
     stream.finish().await
@@ -489,97 +566,27 @@ async fn respond(stream: &mut ServerStream) -> Result<()> {
         .await
 }
 
-fn read_directory_hints(request: SyncRead) -> Result<crate::session::manager::CatalogHints> {
-    use genehub_proto::CatalogSessionRef;
-    let mut hints = crate::session::manager::CatalogHints::default();
-    for (key, version) in request.known_items.unwrap_or_default() {
-        let parts: Vec<String> = serde_json::from_str(&key)?;
-        let parts: Vec<_> = parts.iter().map(String::as_str).collect();
-        let unique = match parts.as_slice() {
-            ["session", workspace_id, id] => {
-                let (etag, active) = version
-                    .split_once(':')
-                    .ok_or_else(|| anyhow::anyhow!("invalid session cache hint"))?;
-                anyhow::ensure!(matches!(active, "0" | "1"), "invalid session activity hint");
-                hints
-                    .sessions
-                    .insert(
-                        CatalogSessionRef {
-                            workspace_id: (*workspace_id).into(),
-                            id: (*id).into(),
-                        },
-                        (etag.into(), active == "1"),
-                    )
-                    .is_none()
-            }
-            ["workspace", id] => hints.workspaces.insert((*id).into(), version).is_none(),
-            _ => anyhow::bail!("unknown directory cache key"),
-        };
-        anyhow::ensure!(unique, "duplicate directory cache key");
-    }
-    Ok(hints)
-}
-
-async fn handle_directory(
-    stream: &mut ServerStream,
-    services: &PeerServices,
-    request: SyncRead,
-) -> Result<()> {
-    let watch = request.watch;
-    let hints = match read_directory_hints(request) {
-        Ok(value) => value,
-        Err(error) => {
-            return send_error(stream, 400, ErrorCode::BadRequest, error.to_string()).await
-        }
-    };
-    let state = &services.state;
-    let (snapshot, mut updates) =
-        match state.sessions.catalog_sync(&state.workspaces, hints).await {
-            Ok(value) => value,
-            Err(error) => {
-                return send_error(stream, 503, ErrorCode::Internal, error.to_string()).await
-            }
-        };
-    if !may_publish(services) {
-        return send_revoked(stream).await;
-    }
-    if !publish(
-        stream,
-        services,
-        &snapshot,
-        genehub_proto::MAX_SYNC_MESSAGE_BYTES,
-        true,
-    )
-    .await?
-    {
-        return Ok(());
-    }
-    if watch {
-        loop {
-            match updates.recv().await {
-                Ok(publication) if !publication.batch.reset => {
-                    if !may_publish(services) {
-                        break;
-                    }
-                    publish(
-                        stream,
-                        services,
-                        &publication.batch,
-                        genehub_proto::MAX_SYNC_MESSAGE_BYTES,
-                        false,
-                    )
-                    .await?;
-                }
-                _ => break,
-            }
-        }
-    }
-    stream.finish().await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_snapshot_retains_unreadable_keys_and_deletes_confirmed_absences() {
+        let mut known = BTreeMap::from([
+            ("unreadable".into(), "old".into()), ("gone".into(), "old".into()),
+            ("same".into(), "unchanged".into()), ("changed".into(), "old".into()),
+        ]);
+        let mut selection = Selection::new(3);
+        selection.retain("unreadable".into());
+        selection.put("same".into(), Value::Null, "unchanged".into()).unwrap();
+        selection.put("changed".into(), Value::Bool(true), "current".into()).unwrap();
+        assert_eq!(selection.apply(&mut known), vec![
+            SyncOp::Remove { key: "gone".into() },
+            SyncOp::Put { key: "changed".into(), value: Value::Bool(true) },
+        ]);
+        assert_eq!(known.get("unreadable").map(String::as_str), Some("old"));
+        assert_eq!(known.get("changed").map(String::as_str), Some("current"));
+    }
 
     #[test]
     fn backward_pages_return_the_same_opaque_cursor_and_move_selected_values() {

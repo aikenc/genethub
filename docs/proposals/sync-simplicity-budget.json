@@ -52,14 +52,14 @@
       "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
       "main": 193475,
       "adopted": 195708,
-      "ceiling": 190452,
+      "ceiling": 190127,
       "target": 178475
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
-      "ceiling": 195361,
+      "ceiling": 195036,
       "target": 183384
     },
     "lines.generated": {
@@ -87,21 +87,21 @@
       "description": "daemon 同步入口与动作分派：由注册表驱动",
       "main": 4440,
       "adopted": 4988,
-      "ceiling": 4666,
+      "ceiling": 4655,
       "target": 4300
     },
     "lines.daemon-state": {
       "description": "daemon 各业务族的状态投影、变化发现与恢复",
       "main": 28967,
       "adopted": 29138,
-      "ceiling": 28701,
+      "ceiling": 28454,
       "target": 22000
     },
     "lines.workbench-state": {
       "description": "工作台状态层：通用对象仓库替代逐族缓存、刷新与包装",
       "main": 17662,
       "adopted": 17832,
-      "ceiling": 17055,
+      "ceiling": 16998,
       "target": 12500
     },
     "protocol.requestNames": {
@@ -192,21 +192,21 @@
       "description": "架构清单：会话目录专用路径（handle_directory、catalog_sync、CatalogPublication、followCatalog 等）和时间线序号重放（SequencedEvent、since_seq 等）的名字在产品代码中的出现次数。v9 §3.1",
       "main": 95,
       "adopted": 97,
-      "ceiling": 86,
+      "ceiling": 51,
       "target": 0
     },
     "arch.forbiddenFiles": {
       "description": "架构清单：须删除的专用文件（session/catalog.rs、summary-directory*.ts、session-pages.ts、sync-views.ts）",
       "main": 4,
       "adopted": 5,
-      "ceiling": 5,
+      "ceiling": 3,
       "target": 0
     },
     "arch.clientDataMethods": {
       "description": "工作台 Client 在连接生命周期之外、除 readScope/watchScope/act/stream 以外的公开方法数",
       "main": 17,
       "adopted": 15,
-      "ceiling": 13,
+      "ceiling": 11,
       "target": 0
     }
   },

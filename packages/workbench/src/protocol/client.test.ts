@@ -21,7 +21,7 @@ import {
   type FakePeerOptions,
   type FakeSocket,
 } from "./fake-socket";
-import { directoryBatchFromSync } from "./sync-views";
+import { applySyncPart, confirmSyncBase } from "./sync";
 
 describe("directory state updates", () => {
   it("replaces a whole row only against the immediately preceding version", () => {
@@ -29,9 +29,12 @@ describe("directory state updates", () => {
     const value = { summary: { workspaceId: "w", id: "s", title: "after" }, etag: "new", active: true };
     const update = { version: "7", baseVersion: "6", reset: false, complete: true,
       ops: [{ op: "put" as const, key, value }] };
-    expect(() => directoryBatchFromSync(update, true, false, 6)).toThrow("version discontinuity");
-    expect(() => directoryBatchFromSync({ ...update, baseVersion: "5" }, false, true, 6)).toThrow("version discontinuity");
-    expect(directoryBatchFromSync(update, false, true, 6).sessions).toEqual([value]);
+    expect(() => confirmSyncBase(update, true, "6", true)).toThrow("last applied version");
+    expect(() => confirmSyncBase({ ...update, baseVersion: "5" }, false, "6", true)).toThrow("last applied version");
+    confirmSyncBase(update, false, "6", true);
+    const objects = new Map<string, unknown>([[key, { etag: "old", obsolete: true }]]);
+    applySyncPart(objects, update);
+    expect(objects.get(key)).toEqual(value);
   });
 });
 

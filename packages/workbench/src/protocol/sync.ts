@@ -1,6 +1,6 @@
+import type { FileNode, GitStatus } from "@genehub/proto";
 import type { SyncBatch } from "@genehub/proto";
 import registry from "@genehub/proto/sync-registry" with { type: "json" };
-import { layoutData } from "./sync-views";
 import { DataPlaneError } from "../dataplane";
 
 export const MAX_SYNC_MESSAGE_BYTES = 2_900_000;
@@ -13,6 +13,15 @@ export function decodeSyncBatch(bytes: Uint8Array): SyncBatch {
     throw new DataPlaneError("invalid sync batch");
   }
   return batch;
+}
+
+export function confirmSyncBase(batch: SyncBatch, initial: boolean, known: string | null, selected: boolean): void {
+  if (initial && !batch.reset && !selected && (known === null || batch.version !== known || batch.ops.length || !batch.complete)) {
+    throw new DataPlaneError("sync confirmation has no matching cached version");
+  }
+  if (initial ? batch.baseVersion != null : batch.baseVersion !== known) {
+    throw new DataPlaneError("sync update base does not match the last applied version");
+  }
 }
 
 export function applySyncPart(next: Map<string, unknown>, batch: SyncBatch): void {
@@ -30,4 +39,43 @@ export function scopeValue<T>(scope: keyof typeof registry.nativeKeys, objects: 
   const value = objects.get(registry.nativeKeys[scope]);
   if (value === undefined) throw new DataPlaneError("sync object missing");
   return layoutData(objects, value) as T;
+}
+
+export function fileTreeFromSync(objects: ReadonlyMap<string, unknown>): FileNode {
+  const seen = new Set<string>();
+  function node(path: unknown): FileNode {
+    if (typeof path !== "string" || seen.has(path)) throw new DataPlaneError("invalid file tree path");
+    seen.add(path);
+    const value = objects.get(`node/${path}`) as FileNode | undefined;
+    if (!value || value.path !== path) throw new DataPlaneError("file tree has a missing node");
+    const children = objects.get(`children/${path}`);
+    if (children === undefined) return value;
+    if (!Array.isArray(children)) throw new DataPlaneError("invalid file tree membership");
+    return { ...value, children: children.map(node) };
+  }
+  return node(objects.get("root"));
+}
+
+export const isBulkRead = (scope: string): boolean => registry.bulkReads.includes(scope);
+
+export function layoutData(objects: ReadonlyMap<string, unknown>, metadata: unknown): unknown {
+  const layout = objects.get("layout") as Record<string, string[]> | undefined;
+  if (!layout) return metadata;
+  if (typeof metadata !== "object") throw new DataPlaneError("invalid state view metadata");
+  const data = { ...metadata };
+  for (const [field, keys] of Object.entries(layout)) {
+    if (!Array.isArray(keys) || keys.some(key => !objects.has(key))) {
+      throw new DataPlaneError("invalid state row order");
+    }
+    const items = keys.map(key => objects.get(key));
+    if (!field) return items;
+    Object.defineProperty(data, field, { value: items, enumerable: true });
+  }
+  return data;
+}
+
+export function gitStatusFromSync(objects: ReadonlyMap<string, unknown>): GitStatus {
+  const status = layoutData(objects, objects.get("status")) as GitStatus | undefined;
+  if (!Array.isArray(status?.changes)) throw new DataPlaneError("git status scope result missing");
+  return status;
 }

@@ -1,5 +1,4 @@
-import type { DirectoryBatch } from "./sync-views";
-import type { CatalogScopeError, SessionPageRequest, SessionSummary, WorkspaceInfo } from "@genehub/proto";
+import type { CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SessionPageRequest, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Endpoint, Target } from "./target";
 import { type Client, type ClientOptions } from "./client";
 import { MachineConnections, abortable, accessDenied, type MachineRetireReason } from "./machine-connections";
@@ -81,6 +80,70 @@ export async function readWorkspaceHistory(client: Client, workspaceId: string, 
   await source.history(workspaceId, complete, signal);
 }
 
+type SummaryObjects = ReadonlyMap<string, unknown>;
+
+const revisions = new WeakMap<MachineSummary, SummaryObjects>();
+const sessionObject = (workspace: string, session: string) => JSON.stringify(["session", workspace, session]);
+const workspaceObject = (workspace: string) => JSON.stringify(["workspace", workspace]);
+const errorsObject = JSON.stringify(["errors"]);
+
+function currentObjects(row: MachineSummary): SummaryObjects {
+  return revisions.get(row) ?? materializeObjects(row);
+}
+
+function materializeObjects(row: MachineSummary): SummaryObjects {
+  const active = new Set(row.activeSessions?.map(session => session.id));
+  const objects = new Map<string, unknown>();
+  for (const summary of row.sessions) {
+    objects.set(sessionObject(summary.workspaceId, summary.id), {
+      summary, etag: row.sessionEtags?.[summary.id] ?? "", active: active.has(summary.id),
+    } satisfies CatalogSessionRow);
+  }
+  for (const workspace of row.workspaces) {
+    objects.set(workspaceObject(workspace.id), {
+      workspace, etag: row.workspaceEtags?.[workspace.id] ?? "",
+    } satisfies CatalogWorkspaceRow);
+  }
+  objects.set(errorsObject, row.catalogErrors ?? []);
+  return objects;
+}
+
+function cachedVersions(objects: SummaryObjects): Record<string, string> {
+  const versions: Record<string, string> = {};
+  let sessions = 0;
+  for (const [key, value] of objects) {
+    const row = value as CatalogSessionRow | CatalogWorkspaceRow;
+    if (!/^[0-9a-f]{64}$/.test(row.etag)) continue;
+    if ("summary" in row) {
+      if (++sessions <= 12_000) versions[key] = row.etag + ":" + Number(row.active);
+    } else versions[key] = row.etag;
+  }
+  return versions;
+}
+
+function useObjects(row: MachineSummary, objects: SummaryObjects): void {
+  const sessions: SessionSummary[] = [], active: SessionSummary[] = [], workspaces: WorkspaceInfo[] = [];
+  const sessionEtags: Record<string, string> = {}, workspaceEtags: Record<string, string> = {};
+  for (const value of objects.values()) {
+    if (!value || typeof value !== "object") continue;
+    if ("summary" in value) {
+      const item = value as CatalogSessionRow;
+      sessions.push(item.summary);
+      if (item.active) active.push(item.summary);
+      if (item.etag) sessionEtags[item.summary.id] = item.etag;
+    } else if ("workspace" in value) {
+      const item = value as CatalogWorkspaceRow;
+      workspaces.push(item.workspace);
+      if (item.etag) workspaceEtags[item.workspace.id] = item.etag;
+    }
+  }
+  Object.assign(row, { sessions, activeSessions: active, workspaces, sessionEtags, workspaceEtags,
+    sessionTotal: sessions.length, workspaceTotal: workspaces.length,
+    catalogErrors: objects.get(errorsObject) ?? [],
+  });
+  revisions.set(row, objects);
+}
+
 function sameMachine(a: Target, b: Target): boolean {
   if (a.fingerprint && b.fingerprint && a.fingerprint !== b.fingerprint) return false;
   if (a.deviceHandle && b.deviceHandle) return a.deviceHandle === b.deviceHandle;
@@ -124,7 +187,7 @@ export class MachineSummaryDirectory {
   private observer: ((value: SummaryDirectory) => void) | null = null;
   private observers = new Set<(value: SummaryDirectory) => void>();
   /** head: the newest catalog snapshot is confirmed with its first history page. */
-  private watches = new Map<string, {client: Client; stop():void; ready:Promise<void>; head?:Promise<void>; pass?:number}>();
+  private watches = new Map<string, {client: Client; stop():void; ready:Promise<void>; head?:Promise<void>; pass?:number; refresh(): Promise<void>}>();
   private backingOff(id: string): boolean { return (this.retries.get(id)?.at ?? 0) > Date.now(); }
   private cacheScope = "";
   private cacheEpoch = directoryCacheEpoch();
@@ -355,6 +418,7 @@ export class MachineSummaryDirectory {
   private deny(row: MachineSummary): void {
     const watch = this.watches.get(row.target.id); watch?.stop(); this.watches.delete(row.target.id);
     if (watch) clientSources.delete(watch.client);
+    revisions.delete(row);
     void removeDirectoryCache(this.cacheScope,row.target);
     Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),sessions:[],activeSessions:[],activityComplete:false,workspaces:[],projectPages:undefined,sessionTotal:0,workspaceTotal:0,updatedAt:null,nextCursor:null,version:undefined,sessionEtags:undefined,workspaceEtags:undefined,catalogRevision:undefined,cached:false});
     if (watch) for (const reader of sourceReaders.get(watch.client) ?? []) {try {reader(row);} catch {this.diagnostic("summary.reader","failed");}}
@@ -374,6 +438,7 @@ export class MachineSummaryDirectory {
     row.pageViews = undefined;
     row.catalogGeneration = (row.catalogGeneration ?? 0) + 1;
     row.sessionTotal = row.sessions.length; row.workspaceTotal = row.workspaces.length;
+    revisions.set(row, materializeObjects(row));
     this.dirtyCache.add(row.target.id); this.emit();
   }
   /** Applies an action's own reply until the catalog sync repeats it. */
@@ -383,6 +448,7 @@ export class MachineSummaryDirectory {
     const next = new Map(updated.map(w => [w.id, w]));
     if (!row.workspaces.some(w => next.has(w.id))) return;
     row.workspaces = row.workspaces.map(w => next.get(w.id) ?? w);
+    revisions.set(row, materializeObjects(row));
     row.catalogGeneration = (row.catalogGeneration ?? 0) + 1;
     this.dirtyCache.add(row.target.id); this.emit();
   }
@@ -395,13 +461,13 @@ export class MachineSummaryDirectory {
     row.pageViews = undefined;
     row.catalogGeneration = (row.catalogGeneration ?? 0) + 1;
     row.sessionTotal = row.sessions.length;
+    revisions.set(row, materializeObjects(row));
     this.dirtyCache.add(row.target.id); this.emit();
   }
   async workspacePage(target: Target, workspaceId: string, cursor: string | null = null) {
     const page = await this.useSource(target, client => this.currentPage(target,client,workspaceId,cursor,10));
     const row = this.rows.find(row => row.target.id === target.id);
     if (row && this.canPublish(row)) {
-      if (page.catalogRevision !== undefined && page.catalogRevision !== row.catalogRevision) throw new Error("目录已更新，请重试此页。");
       row.projectPages = { ...row.projectPages, [workspaceId]: {nextCursor: page.nextCursor, error: page.error} };
       this.emit();
     }
@@ -472,7 +538,7 @@ export class MachineSummaryDirectory {
     const current = () => this.rows.find(row => row.target.id === target.id);
     if (watch?.client === client) {
       if (client.connectionState !== "ready") throw new Error("目录连接尚未恢复，上次状态仍保留。 ");
-      if (force || current()?.cached) await client.refreshCatalog();
+      if (force || current()?.cached) await watch.refresh();
       else await watch.ready;
       await this.headOf(watch);
       if (current()?.cached) throw new Error("目录尚未恢复，上次状态仍保留。");
@@ -486,18 +552,34 @@ export class MachineSummaryDirectory {
     row.version = client.identity?.daemonVersion;
     if (changedInstance) {row.nextCursor=null; row.projectPages=undefined;}
     let removedWorkspaces = false;
-    const subscription = client.followCatalog({
-      known: () => {
-        const row = current();
-        if (!row) return {};
-        const active = new Set(row.activeSessions?.map(s => s.id));
-        const hash = /^[0-9a-f]{64}$/;
-        return Object.fromEntries([
-          ...row.sessions.filter(s => hash.test(row.sessionEtags?.[s.id] ?? "")).slice(0, 12_000)
-            .map(s => [JSON.stringify(["session", s.workspaceId, s.id]), `${row.sessionEtags![s.id]}:${active.has(s.id) ? 1 : 0}`]),
-          ...row.workspaces.filter(w => hash.test(row.workspaceEtags?.[w.id] ?? ""))
-            .map(w => [JSON.stringify(["workspace", w.id]), row.workspaceEtags![w.id]]),
-        ]);
+    let revision = 0;
+    const scope = client.watchScope("directory", {
+      readCache: () => currentObjects(row),
+      cachedVersions,
+      operation: "catalog.sync",
+      onPublication: ({batch, bytes, first}, initial, requestId) => {
+        for (const op of batch.ops) {
+          if (op.op !== "put") continue;
+          if (op.key === errorsObject && Array.isArray(op.value)) continue;
+          const value = op.value as CatalogSessionRow | CatalogWorkspaceRow | null;
+          if (value && typeof value === "object") {
+            if ("summary" in value && value.summary &&
+                op.key === sessionObject(value.summary.workspaceId, value.summary.id)) continue;
+            if ("workspace" in value && value.workspace && op.key === workspaceObject(value.workspace.id)) continue;
+          }
+          throw new Error("invalid summary object identity");
+        }
+        if (first) removedWorkspaces = false;
+        const removed = batch.ops.filter(op => op.op === "remove");
+        removedWorkspaces ||= removed.some(op => op.key.startsWith('["workspace",'));
+        revision = Number(batch.version);
+        try { this.options.onDiagnostic?.({kind: "operation", at: new Date().toISOString(), detail: {
+          operation: "catalog.receive", requestId, phase: "finish", outcome: "ok", snapshot: initial,
+          complete: batch.complete, revision, previousRevision: initial ? revision : Number(batch.baseVersion),
+          summaryRows: batch.ops.filter(op => op.op === "put" && op.key.startsWith('["session",')).length,
+          workspaceRows: batch.ops.filter(op => op.op === "put" && op.key.startsWith('["workspace",')).length,
+          removedRows: removed.filter(op => op.key.startsWith('["session",')).length, responseBytes: bytes,
+        }}); } catch { /* Diagnostics cannot change the publication. */ }
       },
       onUnavailable: error => {
         const row = current(), owner = this.watches.get(target.id);
@@ -512,52 +594,27 @@ export class MachineSummaryDirectory {
         if (error && client.connectionState === "ready") row.state=classify(error);
         this.emit();
       },
-      onBatch: batch => {
-        const row = current(); if (!row || !this.canPublish(row) || this.watches.get(target.id)?.client !== client) return;
-        if (batch.first) removedWorkspaces = false;
-        removedWorkspaces ||= batch.removedWorkspaces.length > 0;
-        this.applyCatalog(row,batch);
-        if (batch.complete && !batch.snapshot && !row.cached) this.confirm(row);
-        if (batch.complete && (batch.snapshot || removedWorkspaces)) this.repairVisible(target,client);
-        this.emit();
-      },
+    });
+    const stop = scope.subscribe((objects, initial) => {
+      if (!this.canPublish(row) || this.watches.get(target.id)?.client !== client) return;
+      if (initial) row.catalogGeneration = (row.catalogGeneration ?? 0) + 1;
+      row.catalogRevision = revision;
+      useObjects(row, objects);
+      row.activityComplete = !row.catalogErrors?.length;
+      row.updatedAt = new Date().toISOString();
+      this.dirtyCache.add(row.target.id);
+      if (!initial && !row.cached) this.confirm(row);
+      if (initial || removedWorkspaces) this.repairVisible(target, client);
+      this.emit();
     });
     const release = this.connections.retain(client, {
       retired: reason => this.retire(target.id, client, reason),
       preferred: () => this.preferredIds.has(target.id),
     });
-    watch = {client, ready: subscription.ready, stop: () => {subscription.stop(); release?.();}};
+    watch = {client, ready: scope.ready(), refresh: scope.refresh, stop: () => {stop(); release?.();}};
     this.watches.set(target.id,watch);
     try {await watch.ready; await this.headOf(watch);}
     catch(error) {if (client.connectionState === "closed" && this.watches.get(target.id) === watch) {watch.stop();this.watches.delete(target.id);} throw error;}
-  }
-
-  private applyCatalog(row: MachineSummary, batch: DirectoryBatch): void {
-    if (batch.first) {if (batch.snapshot) row.catalogGeneration=(row.catalogGeneration ?? 0)+1;row.activityComplete=false;}
-    if (batch.complete) row.catalogRevision=batch.revision;
-    const sessions = new Map(row.sessions.map(s => [s.id,s]));
-    const active = new Map((row.activeSessions ?? []).map(s => [s.id,s]));
-    const spaces = new Map(row.workspaces.map(w => [w.id,w]));
-    row.sessionEtags={...row.sessionEtags}; row.workspaceEtags={...row.workspaceEtags};
-    for (const ref of batch.removedSessions) {
-      if (sessions.get(ref.id)?.workspaceId === ref.workspaceId) {sessions.delete(ref.id); active.delete(ref.id); delete row.sessionEtags[ref.id];}
-    }
-    for (const id of batch.removedWorkspaces) {
-      spaces.delete(id); delete row.workspaceEtags[id];
-      for (const [sid, session] of sessions) if (session.workspaceId === id) {sessions.delete(sid);active.delete(sid);delete row.sessionEtags[sid];}
-    }
-    for (const value of batch.sessions) {
-      sessions.set(value.summary.id,value.summary);row.sessionEtags[value.summary.id]=value.etag;
-      if (value.active) active.set(value.summary.id,value.summary); else active.delete(value.summary.id);
-    }
-    for (const ref of batch.active) {const session=sessions.get(ref.id); if (session?.workspaceId === ref.workspaceId) active.set(ref.id,session);}
-    for (const ref of batch.inactive) active.delete(ref.id);
-    for (const value of batch.workspaces) {spaces.set(value.workspace.id,value.workspace); row.workspaceEtags[value.workspace.id]=value.etag;}
-    row.sessions=[...sessions.values()];row.activeSessions=[...active.values()];row.workspaces=[...spaces.values()];
-    if (batch.scopeErrors !== null) {row.catalogErrors=batch.scopeErrors; if (!batch.snapshot && batch.scopeErrors.length === 0) row.activityComplete=true;}
-    row.activityComplete=batch.complete && !row.catalogErrors?.length;
-    row.sessionTotal=row.sessions.length; row.workspaceTotal=row.workspaces.length;
-    row.updatedAt=new Date().toISOString(); this.dirtyCache.add(row.target.id);
   }
 
   private async currentPage(target: Target, client: Client, workspaceId: string | null, cursor: string | null, limit: number, wanted?: () => boolean) {
@@ -570,7 +627,7 @@ export class MachineSummaryDirectory {
     for (let attempt = 0; attempt < 3; attempt++) {
       const row = this.rows.find(row => row.target.id === target.id);
       if (!row || !this.canPublish(row) || !wanted()) throw new DOMException("Cancelled", "AbortError");
-      const generation = row.catalogGeneration;
+      const generation = row.catalogGeneration, revision = row.catalogRevision;
       const views = requests.map(({ workspaceId, cursor, limit }) => {
         const key = JSON.stringify([workspaceId, cursor, limit, this.includeArchived]);
         const cached = row.pageViews?.[key];
@@ -582,35 +639,24 @@ export class MachineSummaryDirectory {
         return view ? { ...request, ifNoneMatch: view.etag } : request;
       }), this.includeArchived);
       if (!this.canPublish(row)) throw new DOMException("Cancelled", "AbortError");
-      const revision = Math.max(-1, ...pages.map(page => page.catalogRevision ?? -1));
-      if (revision > (row.catalogRevision ?? -1)) {
-        await new Promise<void>(resolve => {
-          let stop = () => {};
-          const timer = setTimeout(() => { stop(); resolve(); }, 3000);
-          stop = this.subscribe(() => {
-            if ((row.catalogRevision ?? -1) >= revision || generation !== row.catalogGeneration) {
-              clearTimeout(timer); queueMicrotask(() => stop()); resolve();
-            }
-          });
-        });
-      }
       if (!wanted()) throw new DOMException("Cancelled", "AbortError");
-      if (generation !== row.catalogGeneration ||
-          pages.some(page => !page.error && page.catalogRevision !== row.catalogRevision)) continue;
+      if (generation !== row.catalogGeneration || revision !== row.catalogRevision ||
+          pages.some(page => !page.error && (page.catalogRevision ?? -1) < (revision ?? 0))) continue;
 
-      const sessions = new Map(row.sessions.map(session => [session.id, session]));
-      const tags = { ...row.sessionEtags };
+      const objects = new Map(currentObjects(row));
       const pageViews = { ...row.pageViews };
       for (const [index, page] of pages.entries()) {
         if (page.error) continue;
-        for (const [id, tag] of Object.entries(page.catalogEtags ?? {})) if (typeof tag === "string") tags[id] = tag;
-        for (const session of page.sessions) sessions.set(session.id, session);
+        for (const summary of page.sessions) {
+          const key = sessionObject(summary.workspaceId, summary.id);
+          const current = objects.get(key) as CatalogSessionRow | undefined;
+          objects.set(key, { summary, etag: page.catalogEtags?.[summary.id] ?? "", active: current?.active ?? false });
+        }
         const { key, known } = views[index]!;
         if (page.notModified && !known) throw new Error("会话页缺少已确认的缓存。");
         if (page.etag) pageViews[key] = { etag: page.etag, ids: page.notModified ? known!.ids : page.sessions.map(s => s.id) };
       }
-      row.sessionEtags = tags;
-      row.sessions = [...sessions.values()];
+      useObjects(row, objects);
       row.pageViews = pageViews;
       this.dirtyCache.add(row.target.id);
       return pages;
@@ -646,7 +692,6 @@ export class MachineSummaryDirectory {
       if (!row.catalogErrors?.length) {
         try {
           const page=await this.currentPage(target,client,null,null,100,live);
-          if (page.catalogRevision !== row.catalogRevision) throw new Error("目录已更新，请重试此页。");
           if (live()) row.nextCursor=page.nextCursor;
         } catch (error) {
           if (accessDenied(error)) throw error;

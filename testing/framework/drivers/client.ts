@@ -29,6 +29,20 @@ export function act(client: Client, name: NamedRequest["type"], args: unknown) {
   return client.call({ type: name, payload: args } as NamedRequest);
 }
 
+type WatchOptions = NonNullable<Parameters<Client["watchScope"]>[1]>;
+type SyncPart = Parameters<NonNullable<WatchOptions["onPublication"]>>[0];
+export type ScopePublication = SyncPart & { initial: boolean };
+
+/** Capture public sync publications while using the shared Workbench reader. */
+export function observeScope(
+  client: Client, scope: string, options: Pick<WatchOptions, "readCache" | "cachedVersions" | "onUnavailable">,
+  receive: (publication: ScopePublication) => void,
+) {
+  const watch = client.watchScope(scope, { ...options, onPublication: (part, initial) => receive({ ...part, initial }) });
+  const stop = watch.subscribe(() => {});
+  return { ready: watch.ready(), stop };
+}
+
 /** Read bounded catalog pages through one authenticated test client. */
 export async function readAllSessions(client: Client, workspaceId: string | null, includeArchived: boolean): Promise<SessionSummary[]> {
   const rows: SessionSummary[] = [];

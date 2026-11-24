@@ -1,5 +1,5 @@
 import { readSessionPage } from "../protocol/session-pages";
-import { fileTreeFromSync } from "../protocol/sync-views";
+import { fileTreeFromSync } from "../protocol/sync";
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
 import {

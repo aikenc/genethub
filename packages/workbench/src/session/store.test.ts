@@ -2,7 +2,7 @@ import { fixtureSessionPage } from "../protocol/fake-socket";
 import type { AgentInfo, AgentSelectionPreferences, Request, SequencedEvent, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { Client } from "../protocol/client";
+import { Client } from "../protocol/client";
 import { ConnectionOutcomeUnknownError } from "../protocol/client";
 import { setLandingIntent } from "../location/landing";
 import { resolveComposerPhase } from "./Composer";
@@ -13,7 +13,7 @@ import { emptyTimeline } from "./timeline";
 vi.mock("../protocol/summary-directory", async (original) => {
   const actual = await original<typeof import("../protocol/summary-directory")>();
   const { fixtureCatalogSource } = await import("../protocol/fake-socket");
-  return { ...actual, readCatalogSource: (client: Client) => typeof client.followCatalog === "function"
+  return { ...actual, readCatalogSource: (client: Client) => client instanceof Client
     ? actual.readCatalogSource(client) : fixtureCatalogSource(client) };
 });
 

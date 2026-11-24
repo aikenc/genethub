@@ -995,7 +995,6 @@ struct PageCatalog {
     by_id: HashMap<String, Vec<PathBuf>>,
     pending: HashSet<PathBuf>,
     errors: HashMap<PathBuf, (Vec<String>, String)>,
-    projection: CatalogProjection,
     /// When each listed session's `meta.json` is next looked at, whether or
     /// not that file exists yet.
     watches: HashMap<PathBuf, crate::fs_stamp::Watch>,
@@ -1199,15 +1198,6 @@ fn tombstone_names(dir: &Path) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-#[derive(Default)]
-pub(super) struct CatalogProjection {
-    pub revision: u64,
-    pub dirty: HashSet<genehub_proto::CatalogSessionRef>,
-    pub removed: HashSet<genehub_proto::CatalogSessionRef>,
-    pub rows: HashMap<genehub_proto::CatalogSessionRef, (String, bool)>,
-    pub workspaces: HashMap<String, String>,
-    pub errors: String,
-}
 type MetadataStamp = crate::fs_stamp::Stamp;
 #[derive(Clone)]
 struct CatalogFile {
@@ -1456,8 +1446,7 @@ impl PageCatalog {
                 workspace_id: old.workspace_id.clone(),
                 id: old.id.clone(),
             };
-            self.changes.remove(session.clone());
-            self.projection.removed.insert(session);
+            self.changes.remove(session);
         }
         self.order
             .remove(&(old.updated_at_ms, old.id.clone(), old.workspace_id.clone()));
@@ -1480,8 +1469,7 @@ impl PageCatalog {
                 workspace_id: meta.workspace_id.clone(),
                 id: meta.id.clone(),
             };
-            self.changes.touch(session.clone());
-            self.projection.dirty.insert(session);
+            self.changes.touch(session);
             self.order.insert(
                 (
                     meta.updated_at_ms,
@@ -1530,7 +1518,7 @@ pub struct Store {
     /// synchronize only with scans of the same physical sessions directory.
     sweep: Arc<tokio::sync::Mutex<()>>,
     page_catalog: Arc<std::sync::Mutex<PageCatalog>>,
-    catalog_wake: Arc<tokio::sync::Notify>,
+    pub(super) summary_source: Arc<crate::dataplane::sync::Projection>,
 }
 
 impl Store {
@@ -1541,7 +1529,7 @@ impl Store {
             catalog_reads: Default::default(),
             sweep: Default::default(),
             page_catalog: Default::default(),
-            catalog_wake: Default::default(),
+            summary_source: Default::default(),
         }
     }
 
@@ -1939,7 +1927,7 @@ impl Store {
                 cache.checked_at = None;
             }
         }
-        self.catalog_wake.notify_one();
+        self.summary_source.invalidate();
         Ok(())
     }
 
@@ -2138,7 +2126,7 @@ impl Store {
                 home.metadata_due = Some(now);
             }
         }
-        self.catalog_wake.notify_one();
+        self.summary_source.invalidate();
     }
 
     async fn check_catalog_scope(&self, workspace: Option<&str>) -> Result<()> {
@@ -2324,20 +2312,9 @@ impl Store {
         errors
     }
 
-    pub(super) fn catalog_wake(&self) -> Arc<tokio::sync::Notify> {
-        self.catalog_wake.clone()
-    }
-
     pub(super) fn mark_catalog_dirty(&self, workspace: &str, session: &str) {
-        if let Ok(mut cache) = self.page_catalog.lock() {
-            let session = genehub_proto::CatalogSessionRef {
-                workspace_id: workspace.into(),
-                id: session.into(),
-            };
-            cache.changes.touch(session.clone());
-            cache.projection.dirty.insert(session);
-        }
-        self.catalog_wake.notify_one();
+        self.note_activity(workspace, session);
+        self.summary_source.invalidate();
     }
 
     /// A running session published something. Only change cursors care: the
@@ -2431,9 +2408,19 @@ impl Store {
         })
     }
 
-    pub(super) fn catalog_edit<R>(&self, edit: impl FnOnce(&mut CatalogProjection) -> R) -> R {
-        let mut cache = self.page_catalog.lock().unwrap_or_else(|e| e.into_inner());
-        edit(&mut cache.projection)
+    pub(super) fn metadata_changes_since(
+        &self, after: Option<u64>,
+    ) -> (u64, Option<HashSet<genehub_proto::CatalogSessionRef>>) {
+        let cache = self.page_catalog.lock().unwrap_or_else(|e| e.into_inner());
+        let changes = &cache.changes;
+        let touched = after.filter(|revision| *revision >= changes.floor).map(|after| {
+            changes.last.iter().map(|(key, seq)| (key, *seq))
+                .chain(changes.removed.iter().map(|(seq, key)| (key, *seq)))
+                .filter(|(_, seq)| *seq > after)
+                .map(|(key, _)| key.clone())
+                .collect()
+        });
+        (changes.seq, touched)
     }
 
     pub(super) fn catalog_metadata_keys(
@@ -2454,38 +2441,17 @@ impl Store {
             .collect()
     }
 
-    /// A late projection cannot publish over a durable write or deletion.
-    pub(super) fn catalog_accept(
-        &self,
-        meta: &Arc<SessionMeta>,
-        row: &genehub_proto::CatalogSessionRow,
-    ) -> bool {
-        let mut cache = self.page_catalog.lock().unwrap_or_else(|e| e.into_inner());
-        let current = cache.by_id.get(&meta.id).is_some_and(|paths| {
-            paths.iter().any(|p| {
-                cache
-                    .files
-                    .get(p)
-                    .and_then(|f| f.meta.as_ref())
-                    .is_some_and(|m| Arc::ptr_eq(meta, m))
-            })
-        });
-        if !current {
-            return false;
-        }
-        let key = genehub_proto::CatalogSessionRef {
-            workspace_id: meta.workspace_id.clone(),
-            id: meta.id.clone(),
-        };
-        let value = (row.etag.clone(), row.active);
-        if cache.projection.rows.get(&key) == Some(&value) {
-            return false;
-        }
-        cache.projection.rows.insert(key, value);
-        true
+    /// A projection computed during a concurrent durable write cannot
+    /// invalidate or publish over the newer value.
+    pub(super) fn is_current_metadata(&self, meta: &Arc<SessionMeta>) -> bool {
+        let cache = self.page_catalog.lock().unwrap_or_else(|e| e.into_inner());
+        cache.by_id.get(&meta.id).is_some_and(|paths| paths.iter().any(|path| {
+            cache.files.get(path).and_then(|file| file.meta.as_ref())
+                .is_some_and(|current| Arc::ptr_eq(meta, current))
+        }))
     }
 
-    async fn ensure_catalog(&self) -> Result<()> {
+    pub(super) async fn ensure_catalog(&self) -> Result<()> {
         let revision = self
             .homes
             .revision

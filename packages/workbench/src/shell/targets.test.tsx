@@ -1,5 +1,5 @@
 import { fixtureSessionPage } from "../protocol/fake-socket";
-import type { Client } from "../protocol/client";
+import { Client } from "../protocol/client";
 import type {
   AgentInfo,
   AgentSelectionPreferences,
@@ -22,7 +22,7 @@ import { useWorkbench } from "../session/store";
 vi.mock("../protocol/summary-directory", async (original) => {
   const actual = await original<typeof import("../protocol/summary-directory")>();
   const { fixtureCatalogSource } = await import("../protocol/fake-socket");
-  return { ...actual, readCatalogSource: (client: Client) => typeof client.followCatalog === "function"
+  return { ...actual, readCatalogSource: (client: Client) => client instanceof Client
     ? actual.readCatalogSource(client) : fixtureCatalogSource(client) };
 });
 
@@ -69,6 +69,7 @@ function stubClient() {
     onStateChange: () => () => {},
     onNotice: () => () => {},
     observeView: () => () => {},
+    watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
     observeObject: () => () => {},
     onEvent: () => () => {},
     onPty: () => () => {},
@@ -243,6 +244,7 @@ describe("switching from the sidebar", () => {
         onStateChange: () => () => {},
         onNotice: () => () => {},
         observeView: () => () => {},
+        watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
         observeObject: (scope: string, listener: (agents: AgentInfo[]) => void) => {
           if (scope === "agents") listener([agent(remote ? "claude" : "codex", !remote)]);
           return () => {};
@@ -437,6 +439,7 @@ describe("switching from the sidebar", () => {
       onStateChange: () => () => {},
       onNotice: () => () => {},
       observeView: () => () => {},
+      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
       observeObject: (scope: string, listener: (agents: AgentInfo[]) => void) => {
         if (scope === "agents") listener([cursor]);
         return () => {};

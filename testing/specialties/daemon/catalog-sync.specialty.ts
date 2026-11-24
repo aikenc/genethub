@@ -1,11 +1,15 @@
-import type { SessionPageResult } from "@genehub/proto";
+import { observeScope, type ScopePublication } from "../../framework/drivers/client.ts";
+import type { CatalogSessionRow, SessionPageResult } from "@genehub/proto";
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
-import type {DirectoryBatch} from "@genehub/workbench/client";
 import {Client,type WebSocketLike} from "@genehub/workbench/client";
 import {WebSocket} from "ws";
 import {defineSpecialty} from "../../framework/public.ts";
 import {openFabricPool} from "../../framework/flows/branches/fabric-pool.ts";
+
+function publishedSessions({ batch }: ScopePublication): CatalogSessionRow[] {
+  return batch.ops.flatMap(op => op.op === "put" && op.key.startsWith('["session",') ? [op.value as CatalogSessionRow] : []);
+}
 
 const base = {
   tags:["core","catalog-sync"],llm:{default:"none" as const},
@@ -42,12 +46,12 @@ defineSpecialty({...base,
       const reply=await o.client.readObject<SessionPageResult[]>("session.page", {requests:[{workspaceId:o.workspaceId,cursor:null,limit:100,activeOnly:true}],includeArchived:true});
       return Array.isArray(reply)&&!reply[0]?.error&&reply[0]?.sessions.length===13;
     },15000);
-    let frames:DirectoryBatch[]=[];
+    let frames:ScopePublication[]=[];
     const follow=async(known:Record<string,string>) => {
       frames=[];
-      const sub=o.client.followCatalog({known:()=>known,onBatch:b=>frames.push(b),onUnavailable:()=>{}});
+      const sub=observeScope(o.client, "directory", { readCache: () => new Map(), cachedVersions: () => known }, b=>frames.push(b));
       stop=sub.stop;await sub.ready;
-      return frames.filter(b=>b.snapshot).flatMap(b=>b.sessions);
+      return frames.filter(b=>b.initial).flatMap(publishedSessions);
     };
     const first=await follow({});
     t.assertions.assert(first.length===13&&new Set(first.map(r=>r.summary.id)).size===13&&first.every(r=>r.active&&ids.includes(r.summary.id)),"initial current work is incomplete");
@@ -56,8 +60,8 @@ defineSpecialty({...base,
     ]));
     const target=ids[0]!,deleted=ids[1]!;
     await o.client.call({type:"session.updateMeta",payload:{sessionId:target,title:"one online change"}});
-    await t.tools.waitUntil(()=>frames.some(b=>!b.snapshot&&b.sessions.some(r=>r.summary.id===target&&r.summary.title==="one online change")),10000);
-    const online=frames.filter(b=>!b.snapshot).flatMap(b=>b.sessions);
+    await t.tools.waitUntil(()=>frames.some(b=>!b.initial&&publishedSessions(b).some(r=>r.summary.id===target&&r.summary.title==="one online change")),10000);
+    const online=frames.filter(b=>!b.initial).flatMap(publishedSessions);
     t.assertions.assert(online.length===1,"one rename retransmitted unrelated summary rows");
     const cache=first.map(r=>online.find(next=>next.summary.id===r.summary.id)??r);
     stop();
@@ -67,9 +71,9 @@ defineSpecialty({...base,
     await o.client.call({type:"session.updateMeta",payload:{sessionId:target,title:"changed while browser closed"}});
     await o.client.call({type:"session.delete",payload:{sessionId:deleted}});
     const changed=await follow(known(cache));
-    const removed=frames.filter(b=>b.snapshot).flatMap(b=>b.removedSessions);
+    const removed=frames.filter(b=>b.initial).flatMap(b=>b.batch.ops.flatMap(op=>op.op==="remove" && op.key.startsWith('["session",') ? [JSON.parse(op.key)[2]] : []));
     t.assertions.assert(changed.length===1&&changed[0]?.summary.id===target&&changed[0].summary.title==="changed while browser closed"
-      && removed.length===1&&removed[0]?.id===deleted,"conditional repair lost a rename or retained a deleted reference");
+      && removed.length===1&&removed[0]===deleted,"conditional repair lost a rename or retained a deleted reference");
     const current=cache.filter(r=>r.summary.id!==deleted).map(r=>changed.find(next=>next.summary.id===r.summary.id)??r);
     stop();
     const oldInstance=o.client.identity?.daemonInstanceId;
@@ -77,7 +81,7 @@ defineSpecialty({...base,
     o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
     t.assertions.assert(o.client.identity?.daemonInstanceId!==oldInstance,"cold recovery did not create another daemon instance");
     const cold=await follow(known(current));
-    t.assertions.assert(cold.length===0&&!frames.some(b=>b.sessions.some(r=>r.summary.id===deleted)),"new process retransmitted unchanged content or resurrected a deleted row");
+    t.assertions.assert(cold.length===0&&!frames.some(b=>publishedSessions(b).some(r=>r.summary.id===deleted)),"new process retransmitted unchanged content or resurrected a deleted row");
     t.note(JSON.stringify({activities:13,onlineChangedRows:online.length,quietRepairRows:unchanged.length,closedChangedRows:changed.length,removed:removed.length,coldChangedRows:cold.length}));
   }finally{stop();o.client.close();o.daemon.stop();await o.mock.stop();}
 });
@@ -120,10 +124,10 @@ defineSpecialty({...base,
     },12000);
     const received=new Set<string>();let rows=0,bytes=0,maxPart=0,parts=0;
     const began=performance.now();
-    const sub=o.client.followCatalog({known:()=>({}),onUnavailable:()=>{},onBatch:batch=>{
-      if(!batch.snapshot)return;const size=Buffer.byteLength(JSON.stringify(batch));bytes+=size;maxPart=Math.max(maxPart,size);parts++;
-      for(const row of batch.sessions){rows++;received.add(row.summary.id);}
-    }});stop=sub.stop;
+    const sub=observeScope(o.client, "directory", { readCache: () => new Map(), cachedVersions: () => ({}) }, part=>{
+      if(!part.initial)return;bytes+=part.bytes;maxPart=Math.max(maxPart,part.bytes);parts++;
+      for(const row of publishedSessions(part)){rows++;received.add(row.summary.id);}
+    });stop=sub.stop;
     const process=o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:o.workspaceId}, {timeoutMs:30000});
     void process.catch(()=>{});
     await sub.ready;
@@ -170,20 +174,23 @@ defineSpecialty({...base,
     // reads while downlink consumption is paused. This uses the workbench's real
     // Fabric route, rather than a paused local development peer's 15s idle
     // expiry. Production heartbeat and queue capacities remain unchanged.
-    peer=new Client({...endpoint(),rtcEnabled:false,separateDataChannel:false,redial:async()=>endpoint(),socketFactory:url=>{socket=new WebSocket(url);return socket as unknown as WebSocketLike;},onDiagnostic:event=>{if(event.kind==="connection"){connections.push({state:event.detail.state,closeReason:event.detail.closeReason,errorName:event.detail.errorName});if(connections.length>15)connections.shift();}if(event.detail.operation==="catalog.receive"){
-      const revision=Number(event.detail.revision),previous=Number(event.detail.previousRevision);
-      if(event.detail.snapshot)lastRevision=revision;
-      else if(revision>lastRevision){if(previous!==lastRevision)gaps++;lastRevision=revision;}
-    }}});
+    peer=new Client({...endpoint(),rtcEnabled:false,separateDataChannel:false,redial:async()=>endpoint(),socketFactory:url=>{socket=new WebSocket(url);return socket as unknown as WebSocketLike;},onDiagnostic:event=>{if(event.kind==="connection"){connections.push({state:event.detail.state,closeReason:event.detail.closeReason,errorName:event.detail.errorName});if(connections.length>15)connections.shift();}}});
     peer.connect();await t.tools.waitUntil(()=>peer!.connectionState==="ready",10000);
-    const sub=peer.followCatalog({
-      known:()=>Object.fromEntries([...state].map(([id,r])=>[
+    const sub=observeScope(peer, "directory", {
+      readCache: () => new Map(),
+      cachedVersions:()=>Object.fromEntries([...state].map(([id,r])=>[
         JSON.stringify(["session", r.workspaceId, id]), `${r.etag}:${Number(r.active)}`,
       ])),
       onUnavailable(error) {
         if (error instanceof Error && error.message === "sync stream ended") invalidations++;
       },
-      onBatch:b=>{if(b.snapshot&&snapshots===0)initialParts++;if(b.snapshot&&b.complete)snapshots++;for(const ref of b.removedSessions)state.delete(ref.id);for(const row of b.sessions)state.set(row.summary.id,{pending:row.summary.coordination?.pending??0,etag:row.etag,workspaceId:row.summary.workspaceId,active:row.active});},
+    }, part => {
+      const {batch,initial}=part;
+      const revision=Number(batch.version),previous=Number(batch.baseVersion);
+      if (initial) { lastRevision=revision; if(snapshots===0)initialParts++; if(batch.complete)snapshots++; }
+      else if(revision>lastRevision){if(previous!==lastRevision)gaps++;lastRevision=revision;}
+      for (const op of batch.ops) if(op.op==="remove" && op.key.startsWith('["session",')) state.delete(JSON.parse(op.key)[2]);
+      for (const row of publishedSessions(part)) state.set(row.summary.id,{pending:row.summary.coordination?.pending??0,etag:row.etag,workspaceId:row.summary.workspaceId,active:row.active});
     });stop=sub.stop;await sub.ready;
     t.assertions.assert(state.size===1300&&initialParts>16,"fixture must exceed the live batch part budget");
     const logicalOwner=peer.logicalConnectionId;

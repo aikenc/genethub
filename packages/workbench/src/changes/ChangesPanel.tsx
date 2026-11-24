@@ -1,7 +1,7 @@
 import type { GitChangeKind, GitStatus } from "@genehub/proto";
 import { useEffect, useRef, useState } from "react";
 
-import { gitStatusFromSync } from "../protocol/sync-views";
+import { gitStatusFromSync } from "../protocol/sync";
 import { currentWorkspace, useWorkbench } from "../session/store";
 
 /**

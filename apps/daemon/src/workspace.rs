@@ -110,6 +110,7 @@ pub struct Workspaces {
 #[derive(Default)]
 struct CatalogRows {
     rows: HashMap<String, CachedWorkspace>,
+    previews_checked_at: Option<std::time::Instant>,
     topology: HashMap<String, SpaceTopology>,
     terminations: HashMap<PathBuf, i64>,
 }
@@ -802,15 +803,17 @@ impl Workspaces {
     /// Directory subscribers share the same descriptions and content hashes.
     /// Project files are read on discovery, cold subscribe, or for a changed
     /// registry entry. A session update only compares in-memory facts.
-    pub(crate) async fn catalog_rows(
-        &self,
-        refresh_previews: bool,
-    ) -> Result<HashMap<String, Arc<CatalogWorkspaceRow>>> {
+    pub(crate) async fn catalog_rows(&self) -> Result<HashMap<String, Arc<CatalogWorkspaceRow>>> {
         let entries = self.entries.read().await;
         let config = self.config.read().await;
         let descriptors = self.descriptors.lock().expect("never poisoned");
         let terminations = self.terminations.lock().expect("never poisoned");
         let mut cache = self.catalog_rows.lock().expect("never poisoned");
+        let refresh_previews = cache.previews_checked_at.is_none_or(|at|
+            at.elapsed() >= std::time::Duration::from_secs(2));
+        if refresh_previews {
+            cache.previews_checked_at = Some(std::time::Instant::now());
+        }
         let mut spaces = HashMap::new();
         let mut topology: HashMap<String, SpaceTopology> = HashMap::new();
         for space in &config.agent_spaces {
