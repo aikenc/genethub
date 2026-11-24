@@ -9,6 +9,7 @@ import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent }
 import { createPortal } from "react-dom";
 
 import { QrCode } from "../devices/QrCode";
+import { useScope } from "../protocol/scopes";
 import { agentRequestKey, useWorkbench } from "../session/store";
 
 /**
@@ -19,12 +20,10 @@ import { agentRequestKey, useWorkbench } from "../session/store";
  * never in the store or a log.
  */
 export function AgentRequestDialog() {
-  const request = useWorkbench(
-    (state) =>
-      state.agentRequests.find(
-        (entry) => !state.hiddenAgentRequests.includes(agentRequestKey(entry.agentId, entry.id)),
-      ) ?? null,
-  );
+  const client = useWorkbench(state => state.connection === "closed" ? null : state.client);
+  const hidden = useWorkbench(state => state.hiddenAgentRequests);
+  const requests = useScope(client, "agent-requests");
+  const request = requests?.find(entry => !hidden.includes(agentRequestKey(entry.agentId, entry.id)));
   const agentLabel = useWorkbench((state) =>
     request ? state.agents.find((agent) => agent.id === request.agentId)?.label : undefined,
   );

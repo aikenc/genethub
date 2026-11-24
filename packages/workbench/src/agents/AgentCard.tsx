@@ -2,6 +2,7 @@ import type { AgentActionInfo, AgentInfo } from "@genehub/proto";
 import { useState } from "react";
 
 import { AgentMark } from "../presentation/AgentMark";
+import { useScope } from "../protocol/scopes";
 import { agentRequestKey, useWorkbench } from "../session/store";
 import {
   AgentActionButton,
@@ -43,12 +44,11 @@ export function AgentCard({ agent }: { agent: AgentInfo }) {
   const repairAgent = useWorkbench((state) => state.repairAgent);
   const showAgentRequest = useWorkbench((state) => state.showAgentRequest);
   const repairing = useWorkbench((state) => state.repairingAgentIds.includes(agent.id));
-  const hiddenRequest = useWorkbench((state) =>
-    state.agentRequests.find(
-      (request) =>
-        request.agentId === agent.id &&
-        state.hiddenAgentRequests.includes(agentRequestKey(request.agentId, request.id)),
-    ),
+  const client = useWorkbench(state => state.connection === "closed" ? null : state.client);
+  const hidden = useWorkbench(state => state.hiddenAgentRequests);
+  const requests = useScope(client, "agent-requests");
+  const hiddenRequest = requests?.find(request =>
+    request.agentId === agent.id && hidden.includes(agentRequestKey(request.agentId, request.id)),
   );
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState<string | null>(null);

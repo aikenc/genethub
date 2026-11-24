@@ -61,7 +61,14 @@ type Listeners = {
 type AgentFixture = Request | NativeAction;
 
 function fakeClient(answers: Partial<Record<AgentFixture["type"], (request: AgentFixture) => Reply | undefined>>) {
-  const listeners: Listeners = {};
+  let requests: AgentUserRequest[] = [];
+  const changes = new Set<NonNullable<Listeners["requests"]>>();
+  const listeners: Listeners = {
+    requests: (next, initial) => {
+      requests = next;
+      for (const change of changes) change(next, initial);
+    },
+  };
   const calls: AgentFixture[] = [];
   const dispatch = (request: AgentFixture) => {
     calls.push(request);
@@ -75,11 +82,13 @@ function fakeClient(answers: Partial<Record<AgentFixture["type"], (request: Agen
     },
     onNotice: () => () => {},
     watchScope: (scope: string) => ({
-      snapshot: () => undefined,
-      subscribe: (listener: Listeners["agents"] | Listeners["requests"]) => {
+      snapshot: () => scope === "agent-requests" ? requests : undefined,
+      subscribe: (listener: NonNullable<Listeners["agents"] | Listeners["requests"]>) => {
         if (scope === "agents") listeners.agents = listener as Listeners["agents"];
-        if (scope === "agent-requests") listeners.requests = listener as Listeners["requests"];
-        return () => {};
+        if (scope !== "agent-requests") return () => {};
+        const change = listener as NonNullable<Listeners["requests"]>;
+        changes.add(change);
+        return () => changes.delete(change);
       },
     }),
     readScope: async () => [],
@@ -96,7 +105,6 @@ beforeEach(() => {
   useWorkbench.setState({
     client: null,
     agents: [],
-    agentRequests: [],
     hiddenAgentRequests: [],
     repairingAgentIds: [],
     notice: null,
@@ -104,25 +112,29 @@ beforeEach(() => {
 });
 
 describe("Agent-level user requests in the store", () => {
-  it("reads and applies the ordered request view, including removals and changes", async () => {
+  it("renders ordered requests and distinguishes equal IDs on separate Agents", async () => {
     const { client, listeners } = fakeClient({});
     await useWorkbench.getState().attach(client);
+    render(<AgentRequestDialog />);
     const duplicateId = { ...LOGIN, id: INSTALL.id };
-    listeners.requests?.([INSTALL, duplicateId], true);
-    expect(useWorkbench.getState().agentRequests).toEqual([INSTALL, duplicateId]);
+    act(() => listeners.requests?.([INSTALL, duplicateId], false));
+    expect(screen.getByRole("dialog", { name: INSTALL.title })).toBeInTheDocument();
 
     const retried = { ...INSTALL, title: "安装 Cursor（重试）" };
-    listeners.requests?.([retried, duplicateId, LOGIN], false);
-    expect(useWorkbench.getState().agentRequests).toEqual([retried, duplicateId, LOGIN]);
+    act(() => listeners.requests?.([retried, duplicateId, LOGIN], false));
+    expect(screen.getByRole("dialog", { name: retried.title })).toBeInTheDocument();
 
-    listeners.requests?.([duplicateId, LOGIN], false);
-    expect(useWorkbench.getState().agentRequests).toEqual([duplicateId, LOGIN]);
+    act(() => useWorkbench.getState().hideAgentRequest(INSTALL.agentId, INSTALL.id));
+    expect(screen.getByRole("dialog", { name: duplicateId.title })).toBeInTheDocument();
+    act(() => listeners.requests?.([duplicateId, LOGIN], false));
+    expect(useWorkbench.getState().hiddenAgentRequests).toEqual([]);
+    expect(screen.getByRole("dialog", { name: duplicateId.title })).toBeInTheDocument();
   });
 
   it("keeps recovered requests on their Agent cards and opens new live requests", async () => {
     const { client, listeners } = fakeClient({});
     render(<AgentRequestDialog />);
-    await useWorkbench.getState().attach(client);
+    await act(async () => useWorkbench.getState().attach(client));
 
     act(() => listeners.requests?.([INSTALL], true));
     expect(useWorkbench.getState().hiddenAgentRequests).toHaveLength(1);
@@ -136,12 +148,13 @@ describe("Agent-level user requests in the store", () => {
   it("keeps a request first discovered on reconnect out of the way", async () => {
     const { client, listeners } = fakeClient({});
     render(<AgentRequestDialog />);
-    await useWorkbench.getState().attach(client);
+    await act(async () => useWorkbench.getState().attach(client));
     act(() => listeners.requests?.([], true));
-    listeners.state?.("reconnecting");
-    listeners.state?.("ready");
+    act(() => {
+      listeners.state?.("reconnecting");
+      listeners.state?.("ready");
+    });
     act(() => listeners.requests?.([LOGIN], true));
-    expect(useWorkbench.getState().agentRequests).toEqual([LOGIN]);
     expect(screen.queryByRole("dialog")).toBeNull();
 
     act(() => useWorkbench.getState().showAgentRequest("codex", "r_login"));
@@ -151,14 +164,15 @@ describe("Agent-level user requests in the store", () => {
   it("receives Agent metadata independently of the request view", async () => {
     const { client, listeners, calls } = fakeClient({});
     await useWorkbench.getState().attach(client);
+    render(<AgentRequestDialog />);
     const count = calls.length;
     const agents = [{ id: "codex", label: "Codex", pendingRequests: [{ id: LOGIN.id, title: LOGIN.title }] }] as unknown as AgentInfo[];
-    listeners.agents?.(agents);
+    act(() => listeners.agents?.(agents));
     expect(useWorkbench.getState().agents).toBe(agents);
-    expect(useWorkbench.getState().agentRequests).toEqual([]);
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(calls).toHaveLength(count);
-    listeners.requests?.([LOGIN], false);
-    expect(useWorkbench.getState().agentRequests).toEqual([LOGIN]);
+    act(() => listeners.requests?.([LOGIN], false));
+    expect(screen.getByRole("dialog", { name: LOGIN.title })).toBeInTheDocument();
   });
 
   it("keeps a failed answer retryable until the source closes the request", async () => {
@@ -171,14 +185,15 @@ describe("Agent-level user requests in the store", () => {
     });
     await useWorkbench.getState().attach(client);
     listeners.requests?.([LOGIN], false);
+    render(<AgentRequestDialog />);
 
     expect(await useWorkbench.getState().answerAgentRequest("codex", "r_login", { type: "canceled" })).toBe(false);
-    expect(useWorkbench.getState().agentRequests).toEqual([LOGIN]);
+    expect(screen.getByRole("dialog", { name: LOGIN.title })).toBeInTheDocument();
 
     fail = false;
     expect(await useWorkbench.getState().answerAgentRequest("codex", "r_login", { type: "canceled" })).toBe(true);
-    listeners.requests?.([], false);
-    expect(useWorkbench.getState().agentRequests).toEqual([]);
+    act(() => listeners.requests?.([], false));
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(calls.at(-1)).toEqual({
       type: "agent.requestAnswer",
       payload: { agentId: "codex", requestId: "r_login", outcome: { type: "canceled" } },
@@ -206,17 +221,15 @@ describe("Agent-level user requests in the store", () => {
     const { client, listeners } = fakeClient({});
     await useWorkbench.getState().attach(client);
     listeners.requests?.([INSTALL, LOGIN], true);
-    expect(useWorkbench.getState().agentRequests).toHaveLength(2);
+    expect(useWorkbench.getState().hiddenAgentRequests).toHaveLength(2);
     useWorkbench.getState().hideAgentRequest("codex", "r_login");
 
     listeners.state?.("reconnecting");
     listeners.state?.("ready");
     listeners.requests?.([LOGIN], true);
-    expect(useWorkbench.getState().agentRequests).toEqual([LOGIN]);
     expect(useWorkbench.getState().hiddenAgentRequests).toHaveLength(1);
 
     listeners.requests?.([], false);
-    expect(useWorkbench.getState().agentRequests).toEqual([]);
     expect(useWorkbench.getState().hiddenAgentRequests).toEqual([]);
   });
 
@@ -226,10 +239,11 @@ describe("Agent-level user requests in the store", () => {
     });
     await useWorkbench.getState().attach(client);
     listeners.requests?.([LOGIN], false);
+    render(<AgentRequestDialog />);
     const answering = useWorkbench.getState().answerAgentRequest("codex", "r_login", { type: "canceled" });
-    listeners.requests?.([], false);
+    act(() => listeners.requests?.([], false));
     expect(await answering).toBe(false);
-    expect(useWorkbench.getState().agentRequests).toEqual([]);
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("keeps the current agents view when an earlier action is acknowledged", async () => {
@@ -466,13 +480,22 @@ describe("AgentRequestDialog", () => {
     await waitFor(() => expect(screen.getByRole("dialog", { name: "登录 Codex" })).toBeInTheDocument());
   });
 
+  it("hides a previously published request when its source closes", async () => {
+    const { client, listeners } = fakeClient({});
+    await useWorkbench.getState().attach(client);
+    listeners.requests?.([LOGIN], false);
+    render(<AgentRequestDialog />);
+    expect(screen.getByRole("dialog", { name: LOGIN.title })).toBeInTheDocument();
+
+    act(() => listeners.state?.("closed"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("sets a request aside on Escape and shows the next one, without cancelling", async () => {
-    const { client, calls } = fakeClient({});
-    useWorkbench.setState({
-      client,
-      agents: [{ id: "cursor", label: "Cursor" }] as unknown as AgentInfo[],
-      agentRequests: [INSTALL, LOGIN],
-    });
+    const { client, calls, listeners } = fakeClient({});
+    await useWorkbench.getState().attach(client);
+    listeners.requests?.([INSTALL, LOGIN], false);
+    useWorkbench.setState({ agents: [{ id: "cursor", label: "Cursor" }] as unknown as AgentInfo[] });
     render(<AgentRequestDialog />);
     expect(screen.getByRole("dialog", { name: "安装 Cursor" })).toBeInTheDocument();
     act(() => {

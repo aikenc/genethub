@@ -5,7 +5,6 @@ import type {
   AgentInfo,
   AgentRequestOutcome,
   AgentRuntimePreference,
-  AgentUserRequest,
   AgentSelectionPreferences,
   Attachment,
   ForkTarget,
@@ -239,7 +238,6 @@ interface WorkbenchState {
   connection: ConnectionState;
   agents: AgentInfo[];
   /** Agent-level user requests waiting for a person, oldest first. In memory only. */
-  agentRequests: AgentUserRequest[];
   /** Requests this window set aside (`agentRequestKey`); still pending on the daemon. */
   hiddenAgentRequests: string[];
   /** Agents a "让内置 Agent 修复" session was opened for in this window. */
@@ -693,7 +691,6 @@ return create<WorkbenchState>((set, get) => ({
   client: null,
   connection: "connecting",
   agents: [],
-  agentRequests: [],
   hiddenAgentRequests: [],
   agentConfig: null,
   repairingAgentIds: [],
@@ -759,7 +756,7 @@ return create<WorkbenchState>((set, get) => ({
       sessions: [], sessionsLoaded: false, sessionsError: false,
       activitySessions: [], activityComplete: false,
       sessionsCheckedAtMs: 0, sessionsFailedAtMs: 0, sessionObservations: {},
-      agentRequests: [], hiddenAgentRequests: [], repairingAgentIds: [], agentConfig: null });
+      hiddenAgentRequests: [], repairingAgentIds: [], agentConfig: null });
     attachedListeners.push(observeCatalogSource(client, row => adoptCatalog(client, row, get, set)));
     let wasReady = false;
     attachedListeners.push(client.onStateChange((connection) => {
@@ -819,19 +816,15 @@ return create<WorkbenchState>((set, get) => ({
       set({ agents });
       if (landWhenAgentsReady && agents.some(canStartAgent)) landWhenAgentsReady();
     }));
+    let previousRequests = new Set<string>();
     attachedListeners.push(client.watchScope("agent-requests").subscribe((requests, initial) => {
       if (get().client !== client) return;
-      set(state => {
-        const live = new Set(requests.map(request => agentRequestKey(request.agentId, request.id)));
-        const hidden = new Set(state.hiddenAgentRequests.filter(key => live.has(key)));
-        if (initial) {
-          const previous = new Set(state.agentRequests.map(request =>
-            agentRequestKey(request.agentId, request.id)));
-          // Requests discovered on connect stay on their Agent cards.
-          for (const key of live) if (!previous.has(key)) hidden.add(key);
-        }
-        return { agentRequests: requests, hiddenAgentRequests: [...hidden] };
-      });
+      const live = new Set(requests.map(request => agentRequestKey(request.agentId, request.id)));
+      const hidden = new Set(get().hiddenAgentRequests.filter(key => live.has(key)));
+      // Requests discovered on connect stay on their Agent cards.
+      if (initial) for (const key of live) if (!previousRequests.has(key)) hidden.add(key);
+      previousRequests = live;
+      set({ hiddenAgentRequests: [...hidden] });
     }));
     try {
       const initial = get();
@@ -2224,7 +2217,8 @@ function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchS
     get().pauseSessionBody();
     set({sessions:[],workspaces:[],activitySessions:[],activityComplete:false,sessionsLoaded:false,
       activeSessionId:null,activeWorkspaceId:null,timeline:emptyTimeline(),sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
-      draft:null,forwardDraft:null,preferenceEdit:null,agents:[],agentRequests:[]});
+      draft:null,forwardDraft:null,preferenceEdit:null,agents:[],
+      hiddenAgentRequests: client.watchScope("agent-requests").snapshot()?.map(request => agentRequestKey(request.agentId, request.id)) ?? []});
     return;
   }
   set(state => {
