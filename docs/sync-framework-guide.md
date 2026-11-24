@@ -1,53 +1,30 @@
 # 同步框架开发引导
 
-> 读者：给 GeneHub 新增或迁移状态、动作、CLI 命令的开发 Agent 和评审者。<br>
-> 配套：[同步内核 v9](proposals/sync-kernel-v9-20261115.md) 定义协议语义，[CLI 通用客户端](proposals/cli-generic-client-20261124.md) 定义命令形态，
-> [简化预算](proposals/sync-simplicity-budget.json) 由 `scripts/sync-simplicity-gate.py` 执行。<br>
-> 关系：门禁只说“不能变多”。本文说明**正确的做法只有一条，而且它比绕路更省事**。门禁失败时按第 5 节找到对应做法。
+本文用于新增状态视图、动作或 CLI 命令。配套文档说明协议语义和命令形态。 [同步内核 v9](proposals/sync-kernel-v9-20261115.md) · [CLI 通用客户端](proposals/cli-generic-client-20261124.md)
 
-## 1. 一句话模型
+## 1. 对象和注册
 
-**一个对象类型在 Rust 里定义一次，注册一次；读取、订阅、恢复、CLI、TS 类型、命令帮助全部由注册派生。**
-
-```text
-#[derive(SyncObject)] struct X      ← 唯一定义：字段、对象键、版本来源
-registry: view "xs" → source fn      ← 唯一注册：范围名、查询类型、数据源、授权
-          action "x.update" → handler ← 唯一注册：参数类型、条件版本、持久回执
-                │
-     ┌──────────┼───────────────┬──────────────────┐
-  daemon sync   proto 生成 TS    CLI 命令表与 schema   工作台 useScope("xs")
-  （通用分派）   （ts-rs）         （通用转发与输出）     （通用对象仓库）
-```
-
-业务代码只写三样：**对象结构、数据源函数、动作处理器**。其余每一行都应来自框架。
+对象字段在 Rust 定义，TS 类型由 ts-rs 导出。`packages/proto/src/registry.rs` 的 `native_sync_views!` 注册查询类型、数据源、对象键及可选的失效源。`native_sync_actions!` 注册动作参数、处理器、回执字段，以及是否接收条件版本。Daemon 与 CLI 读取这两处的注册信息，工作台使用生成的范围键。
 
 ## 2. 新增一个状态视图
 
-| 步骤 | 写在哪里 | 写什么 |
-| --- | --- | --- |
-| 1 | `packages/proto` | 对象结构体，派生序列化与 TS 导出，标注对象键字段 |
-| 2 | 视图注册表 | 范围名、查询类型（无则省略）、对象类型、授权要求 |
-| 3 | daemon 数据源 | `read(query) -> objects` 与失效来源（已提交写入或文件/进程观察） |
-| 4 | 工作台 | 组件里 `useScope(source, "xs", query)`，直接渲染对象 |
-| 5 | CLI | 不写。`genet sync xs` 自动可用；需要人类别名时在命令表加一行 |
-| 6 | 测试 | 一个数据源单元测试，加一条真实 daemon 的订阅/断线/删除用例 |
+1. 复用已有协议类型，或在 `packages/proto` 定义对象并派生序列化和 TS 类型。
+2. 在 `native_sync_views!` 放一条范围声明。查询类型为 `()` 时接受空查询。数组可以申报主键路径，框架按键传输对象并保留数组顺序。只有需要独立数据通道的大体积范围才启用 bulk。
+3. 在 `apps/daemon/src/router/views.rs` 实现类型化的读取函数，参数为共享状态、已解析的连接主体和原生查询。按连接主体做视图需要的权限和归属检查。
+4. 工作台一次读取使用 `client.readObject<T>(scope, query)`。需要监听的组件订阅已注册的观察范围，使用 `client.observeObject<T>(scope, listener, { query, onError })`。组件卸载时释放订阅。
+5. 验收数据源的范围边界。可观察视图还应验证变化、删除和断线后的恢复。
 
-**不应该出现的改动**：新增 `Request`/`Reply` 变体、在 `dataplane/sync.rs` 加 `match` 分支、在 `protocol/client.ts` 加 `onXxx`/`followSync("xs")` 包装、在 CLI 前端构造请求或匹配回复、编辑手写的路由 JSON 或命令名数组、在工作台加 `setInterval` 刷新。出现任何一项，说明框架缺一块能力：**先补框架，再接业务**，并在同一提交删掉已有的同类特例。
+### 观察与失效
 
-### 失效：只写“什么变了”，不写“通知谁”
-
-- daemon 自己提交的写入：在事务提交后调用 `invalidate(scope, keys)`。不要广播、不要重算整个范围。
-- 外部变化（文件、进程）：注册观察器，回调里只做 `invalidate`。框架负责合并、按需求启停和休眠后核对。
-- 视图成员与实体分开：对象被删用实体删除；对象仅移出排序视图只更新视图成员。
+由持久写入触发的长期状态范围注册 `NativeWatch` 和对应的 `Projection` 字段。写入提交后调用该投影的 `invalidate()`。领域中的进程或文件监听按实际订阅启停。Daemon 重查该范围的当前值，框架传输差异，恢复时仍以数据源为准。
 
 ## 3. 新增一个持久动作
 
-1. 在动作注册表声明：名称、参数类型、目标对象键（决定由哪个 daemon 执行）、是否需要条件版本 `ifToken`、持久回执字段。
-2. 处理器在既有锁或事务里重读事实、检查条件版本、写入，并在同一提交保存回执。
-3. 返回值只说明是否成功和回执；**调用方从订阅看到新状态**，不要返回整个新对象让调用方自己合并。
-4. 测试必须覆盖：丢回执后用同一回执 ID 重试只执行一次；同 ID 改参数被拒；并发条件写只有一个成功。
+1. 在 `native_sync_actions!` 注册参数类型、处理器和回执字段。框架从场景已有的 `sessionId` 或 `workspaceId` 等字段计算目标对象键，并验证外层 `key` 相符。
+2. 在原锁或事务内核对当前事实和条件版本，再一起保存写入与回执。需要条件版本时由注册声明启用，`Call.ifToken` 进入处理器时恢复为 `expectedRevision`。动作的持久 ID 对应线上 `Call.opId`。
+3. 调用方通过已注册视图读取结果。对持久回执验证提交后断线、同 ID 重试、同 ID 改参数和查询未知回执。使用条件写的动作还要验证两个并发写入只有一个获准提交。
 
-同一业务事务的多个变体（如设置模型/模式/强度）合并为一个动作加枚举参数，前提是权限、失败和重试语义相同。只把名字藏进参数而保留多套分派，不算合并。
+现有演练把 `session.create` 接入动作注册，并通过查询视图 `session.creationReceipt` 取回原结果。提交 `6589f1c5` 新增的范围和动作复用同一组创建参数，测试制造提交成功后的连接中断，随后核对原会话、拒绝更改参数，以及重试不产生第二条会话。验收器 `S-guide` 同时核对演练结果和提交的文件范围。[演练用例](../testing/specialties/daemon/state-machine-depth.specialty.ts)
 
 ## 4. CLI
 
