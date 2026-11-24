@@ -173,28 +173,11 @@ impl Snapshot {
 
     fn batch(&self, base: Option<&Self>, known: Option<&str>) -> SyncBatch {
         let reset = base.is_none() && known != Some(self.version.as_str());
-        let mut ops = Vec::new();
-        if reset || base.is_some_and(|previous| previous.version != self.version) {
-            for (key, value) in &self.objects {
-                let old = base.and_then(|previous| previous.objects.get(key));
-                if old != Some(value) {
-                    ops.push(SyncOp::Put {
-                        key: key.clone(),
-                        value: value.clone(),
-                    });
-                }
-            }
-            if let Some(previous) = base {
-                ops.extend(
-                    previous
-                        .objects
-                        .keys()
-                        .filter(|key| !self.objects.contains_key(*key))
-                        .cloned()
-                        .map(|key| SyncOp::Remove { key }),
-                );
-            }
-        }
+        let ops = if reset || base.is_some_and(|previous| previous.version != self.version) {
+            object_changes(base.map(|view| &view.objects), &self.objects, &self.objects, |_| false)
+        } else {
+            Vec::new()
+        };
         SyncBatch {
             complete: true,
             version: self.version.clone(),
@@ -232,20 +215,26 @@ impl Selection {
     }
 
     fn apply(self, known: &mut BTreeMap<String, String>) -> Vec<SyncOp> {
-        let mut ops = Vec::new();
-        known.retain(|key, _| {
-            let keep = self.versions.contains_key(key) || self.unconfirmed.contains(key);
-            if !keep { ops.push(SyncOp::Remove { key: key.clone() }); }
-            keep
-        });
-        for (key, value) in self.rows {
-            if self.versions.get(&key) != known.get(&key) {
-                ops.push(SyncOp::Put { key, value });
-            }
-        }
+        let ops = object_changes(Some(known), &self.versions, &self.rows, |key| self.unconfirmed.contains(key));
+        known.retain(|key, _| self.versions.contains_key(key) || self.unconfirmed.contains(key));
         known.extend(self.versions);
         ops
     }
+}
+
+fn object_changes<V: PartialEq>(
+    previous: Option<&BTreeMap<String, V>>,
+    current: &BTreeMap<String, V>,
+    rows: &Objects,
+    retain: impl Fn(&str) -> bool,
+) -> Vec<SyncOp> {
+    let removals = previous.into_iter().flat_map(BTreeMap::keys)
+        .filter(|key| !current.contains_key(*key) && !retain(key))
+        .map(|key| SyncOp::Remove { key: key.clone() });
+    let updates = rows.iter()
+        .filter(|(key, _)| previous.and_then(|old| old.get(*key)) != current.get(*key))
+        .map(|(key, value)| SyncOp::Put { key: key.clone(), value: value.clone() });
+    removals.chain(updates).collect()
 }
 
 enum Projected {
