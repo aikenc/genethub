@@ -21,6 +21,7 @@
 //! tokens streamed (`docs/daemon.md` §4).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1072,9 +1073,17 @@ fn home_owners(projects: &[(String, WorkspaceHome)]) -> HomeOwners {
 struct HomeSeen {
     owners: HomeOwners,
     listing: Option<MetadataStamp>,
-    sessions: std::collections::BTreeSet<String>,
+    sessions: std::collections::BTreeSet<OsString>,
     tombstones: Option<MetadataStamp>,
     deleted: std::collections::BTreeSet<String>,
+}
+
+impl HomeSeen {
+    fn live_names(&self) -> impl Iterator<Item = &OsString> {
+        self.sessions
+            .iter()
+            .filter(|name| !self.deleted.contains(name.to_string_lossy().as_ref()))
+    }
 }
 
 struct HomeSweep {
@@ -1094,7 +1103,7 @@ struct HomePlan {
     prior: Option<HomeSeen>,
     list: bool,
     tombstones: bool,
-    entries: Vec<(String, Option<MetadataStamp>, bool)>,
+    entries: Vec<(OsString, Option<MetadataStamp>, bool)>,
 }
 
 enum Look {
@@ -1127,6 +1136,17 @@ struct SweepCounts {
     listings: usize,
     stats: usize,
     reads: usize,
+    entries: usize,
+    yield_wait: std::time::Duration,
+    max_yield: std::time::Duration,
+}
+
+impl SweepCounts {
+    async fn checkpoint(&mut self, budget: &mut crate::blocking::WorkBudget) {
+        let waited = budget.checkpoint().await;
+        self.yield_wait += waited;
+        self.max_yield = self.max_yield.max(waited);
+    }
 }
 
 /// Session ids with a tombstone in `dir`.
@@ -1181,7 +1201,7 @@ impl PageCatalog {
         let id = path
             .parent()
             .and_then(Path::file_name)
-            .map(|name| name.to_string_lossy().into_owned());
+            .map(OsStr::to_os_string);
         if let (Some(id), Some(home)) = (
             id,
             path.parent()
@@ -1209,7 +1229,7 @@ impl PageCatalog {
         let HomeLooked {
             sessions,
             scopes,
-            seen,
+            mut seen,
             listing_error,
             reap_pending,
             listed,
@@ -1220,7 +1240,7 @@ impl PageCatalog {
             .homes
             .get(&sessions)
             .is_none_or(|known| known.seen.owners != seen.owners);
-        if fresh {
+        if fresh && listing_error.is_none() {
             let listed = &seen.sessions;
             let orphaned: Vec<PathBuf> = self
                 .files
@@ -1232,7 +1252,7 @@ impl PageCatalog {
                         && path
                             .parent()
                             .and_then(Path::file_name)
-                            .is_none_or(|id| !listed.contains(&*id.to_string_lossy()))
+                            .is_none_or(|id| !listed.contains(id))
                 })
                 .cloned()
                 .collect();
@@ -1240,6 +1260,11 @@ impl PageCatalog {
                 self.drop_path(&path);
                 self.watches.remove(&path);
             }
+        }
+        if fresh && listing_error.is_some() {
+            // A partial listing cannot establish the new owners' complete
+            // view. Keep the next sweep eligible for fresh reconciliation.
+            seen.owners.clear();
         }
         // Homes present at startup were spread by the first load; one that
         // appears later belongs to a project just opened, so it starts hot.
@@ -1350,8 +1375,7 @@ impl PageCatalog {
         if let Some(home) = self.homes.get_mut(&sessions) {
             home.metadata_due = home
                 .seen
-                .sessions
-                .difference(&home.seen.deleted)
+                .live_names()
                 .map(|id| {
                     self.watches
                         .get(&sessions.join(id).join("meta.json"))
@@ -2587,7 +2611,7 @@ impl Store {
         cache.homes.clear();
         for (sessions, seen) in std::mem::take(&mut scan.homes) {
             let mut metadata_due: Option<std::time::Instant> = None;
-            for id in seen.sessions.difference(&seen.deleted) {
+            for id in seen.live_names() {
                 let path = sessions.join(id).join("meta.json");
                 let stamp = scan.files.get(&path).and_then(|file| file.stamp);
                 let watch =
@@ -2649,12 +2673,11 @@ impl Store {
             .map(|(_, sessions)| sessions.clone())
             .collect();
         let mut budget = crate::blocking::WorkBudget::new();
-        let mut yield_wait = std::time::Duration::ZERO;
         let mut lock_wait = std::time::Duration::ZERO;
         let mut counts = SweepCounts::default();
         let mut looked = Vec::new();
         for (projects, sessions) in registered {
-            yield_wait += budget.checkpoint().await;
+            counts.checkpoint(&mut budget).await;
             if scope.is_none() {
                 let cache = self
                     .page_catalog
@@ -2734,9 +2757,7 @@ impl Store {
                     }
                     let entries: Vec<_> = home
                         .seen
-                        .sessions
-                        .iter()
-                        .filter(|id| !home.seen.deleted.contains(*id))
+                        .live_names()
                         .filter_map(|id| {
                             let path = sessions.join(id).join("meta.json");
                             let due =
@@ -2787,11 +2808,7 @@ impl Store {
                 "catalog_home_scan",
                 scope,
                 Some(&home_path),
-                async {
-                    Ok(self
-                        .sweep_home(plan, &mut budget, &mut yield_wait, &mut counts)
-                        .await)
-                },
+                async { Ok(self.sweep_home(plan, &mut budget, &mut counts).await) },
             )
             .await?;
             tracing::debug!(
@@ -2881,15 +2898,15 @@ impl Store {
                 stats = counts.stats,
                 metadata_read = counts.reads,
                 lock_wait_ms = lock_wait.as_millis() as u64,
-                yield_wait_ms = yield_wait.as_millis() as u64,
+                yield_wait_ms = counts.yield_wait.as_millis() as u64,
                 inline_ms = elapsed
-                    .saturating_sub(yield_wait)
+                    .saturating_sub(counts.yield_wait)
                     .saturating_sub(lock_wait)
                     .as_millis() as u64,
                 elapsed_ms = elapsed.as_millis() as u64,
                 "session metadata sweep exceeded one second"
             );
-            workload.report(elapsed, yield_wait);
+            workload.report(elapsed, counts.yield_wait);
         }
         Ok(true)
     }
@@ -2898,7 +2915,6 @@ impl Store {
         &self,
         plan: HomePlan,
         budget: &mut crate::blocking::WorkBudget,
-        yield_wait: &mut std::time::Duration,
         counts: &mut SweepCounts,
     ) -> HomeLooked {
         use crate::fs_stamp::settled;
@@ -2936,7 +2952,7 @@ impl Store {
                 let waiting: Vec<String> = seen
                     .deleted
                     .iter()
-                    .filter(|id| fresh || seen.sessions.contains(*id))
+                    .filter(|id| fresh || seen.sessions.contains(OsStr::new(id)))
                     .cloned()
                     .collect();
                 for id in waiting {
@@ -2946,7 +2962,7 @@ impl Store {
                     if dir.exists() {
                         reap_pending = true;
                     } else {
-                        seen.sessions.remove(&id);
+                        seen.sessions.remove(OsStr::new(&id));
                     }
                 }
             }
@@ -2959,51 +2975,69 @@ impl Store {
             let stamp = MetadataStamp::read(&plan.sessions);
             if fresh || stamp != seen.listing || !settled(seen.listing.as_ref()) {
                 counts.listings += 1;
-                let listed = {
+                let directory = {
                     let _work = crate::diagnostics::work::FileScope::new(
                         crate::diagnostics::work::FileWork::CatalogDirectory,
                     );
-                    fs::read_dir(&plan.sessions).map(|entries| {
-                        entries
-                            .flatten()
-                            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                            .collect::<std::collections::BTreeSet<_>>()
-                    })
+                    fs::read_dir(&plan.sessions)
                 };
-                let listed = match listed {
-                    Ok(listed) => Some(listed),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Default::default()),
-                    Err(e) => {
-                        listing_error =
-                            Some((scopes.clone(), format!("reading session directory: {e}")));
-                        None
+                let mut listed = std::collections::BTreeSet::new();
+                match directory {
+                    Ok(directory) => {
+                        for entry in directory {
+                            counts.checkpoint(budget).await;
+                            match entry {
+                                Ok(entry) => {
+                                    counts.entries += 1;
+                                    listed.insert(entry.file_name());
+                                }
+                                Err(error) => {
+                                    listing_error = Some((
+                                        scopes.clone(),
+                                        format!("reading session entry: {error}"),
+                                    ))
+                                }
+                            }
+                        }
                     }
-                };
-                if let Some(listed) = listed {
-                    for gone in seen.sessions.difference(&listed) {
-                        looked.push((plan.sessions.join(gone).join("meta.json"), None, Look::Gone));
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        listing_error = Some((
+                            scopes.clone(),
+                            format!("reading session directory: {error}"),
+                        ))
                     }
-                    let known: HashSet<&String> = entries.iter().map(|(id, _, _)| id).collect();
-                    let added: Vec<String> = listed
-                        .iter()
-                        .filter(|id| fresh || !seen.sessions.contains(*id))
-                        .filter(|id| !known.contains(id))
-                        .cloned()
-                        .collect();
-                    entries.extend(added.into_iter().map(|id| (id, None, false)));
-                    seen.sessions = listed;
+                }
+                if listing_error.is_some() {
+                    // An incomplete listing supplies observations only for the
+                    // names it did return. Retry without forgetting other rows.
+                    listed.extend(seen.sessions.iter().cloned());
+                } else {
                     seen.listing = stamp;
                 }
+                for gone in seen.sessions.difference(&listed) {
+                    looked.push((plan.sessions.join(gone).join("meta.json"), None, Look::Gone));
+                }
+                let known: HashSet<&OsString> = entries.iter().map(|(id, _, _)| id).collect();
+                let added: Vec<OsString> = listed
+                    .iter()
+                    .filter(|id| fresh || !seen.sessions.contains(*id))
+                    .filter(|id| !known.contains(id))
+                    .cloned()
+                    .collect();
+                entries.extend(added.into_iter().map(|id| (id, None, false)));
+                seen.sessions = listed;
             }
         }
-        for (id, prior, trusted) in entries {
-            *yield_wait += budget.checkpoint().await;
-            let path = plan.sessions.join(&id).join("meta.json");
-            if !seen.sessions.contains(&id) {
+        for (name, prior, trusted) in entries {
+            counts.checkpoint(budget).await;
+            let path = plan.sessions.join(&name).join("meta.json");
+            if !seen.sessions.contains(&name) {
                 looked.push((path, None, Look::Gone));
                 continue;
             }
-            if seen.deleted.contains(&id) {
+            let id = name.to_string_lossy();
+            if seen.deleted.contains(id.as_ref()) {
                 looked.push((path, None, Look::Deleted));
                 continue;
             }
@@ -3024,7 +3058,7 @@ impl Store {
             }
             // A tombstone written since the last listing of tombstones/ wins.
             if tombstones_dir.join(format!("{id}.json")).exists() {
-                seen.deleted.insert(id);
+                seen.deleted.insert(id.into_owned());
                 looked.push((path, None, Look::Deleted));
                 continue;
             }
@@ -3104,112 +3138,43 @@ impl Store {
     async fn scan_metadata(&self, workspace: Option<&str>) -> Result<CatalogScan> {
         let started = std::time::Instant::now();
         let workload = crate::diagnostics::work::Window::start();
-        let mut yield_wait = std::time::Duration::ZERO;
-        let mut max_yield = std::time::Duration::ZERO;
-        let mut directories = 0usize;
-        let mut entries_read = 0usize;
-        let mut metadata_read = 0usize;
+        let mut counts = SweepCounts::default();
         let mut budget = crate::blocking::WorkBudget::new();
         let mut out = CatalogScan::default();
-        for (workspaces, sessions) in self.homes.session_dirs_for(workspace) {
-            directories += 1;
-            let scopes: Vec<_> = workspaces.iter().map(|(id, _)| id.clone()).collect();
-            let waited = budget.checkpoint().await;
-            yield_wait += waited;
-            max_yield = max_yield.max(waited);
-            // Stamps are taken before the listings they describe, so a change
-            // made while listing shows up as a changed stamp next time.
-            let tombstones_dir = sessions.with_file_name(TOMBSTONES_DIR);
-            let tombstones = MetadataStamp::read(&tombstones_dir);
-            let deleted = tombstone_names(&tombstones_dir);
-            if let Some((id, _)) = workspaces.first() {
-                for session_id in &deleted {
-                    self.reap_tombstoned_session(id, session_id, &sessions.join(session_id));
-                }
-            }
-            if let Some(home) = sessions.parent().filter(|home| home.exists()) {
-                let _ = self.establish_home(home);
-            }
-            let listing = MetadataStamp::read(&sessions);
-            let mut seen = HomeSeen {
-                owners: home_owners(&workspaces),
-                listing,
-                sessions: Default::default(),
-                tombstones,
-                deleted,
+        for (projects, sessions) in self.homes.session_dirs_for(workspace) {
+            counts.checkpoint(&mut budget).await;
+            // A recovery read starts with no saved stamps or directory names.
+            let plan = HomePlan {
+                sessions,
+                projects,
+                prior: None,
+                list: true,
+                tombstones: true,
+                entries: Vec::new(),
             };
-            let directory = {
-                let _work = crate::diagnostics::work::FileScope::new(
-                    crate::diagnostics::work::FileWork::CatalogDirectory,
-                );
-                fs::read_dir(&sessions)
-            };
-            let entries = match directory {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    out.homes.insert(sessions, seen);
-                    continue;
-                }
-                Err(e) => {
-                    out.errors.insert(
-                        sessions,
-                        (scopes, format!("reading session directory: {e}")),
-                    );
-                    continue;
-                }
-            };
-            let mut complete = true;
-            for entry in entries {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(e) => {
-                        complete = false;
-                        out.errors.insert(
-                            sessions.clone(),
-                            (scopes.clone(), format!("reading session entry: {e}")),
-                        );
-                        continue;
+            let home = self.sweep_home(plan, &mut budget, &mut counts).await;
+            for (path, _, look) in home.looked {
+                if let Look::Changed(file) = look {
+                    if let Some(error) = &file.error {
+                        out.errors
+                            .insert(path.clone(), (home.scopes.clone(), error.clone()));
                     }
-                };
-                entries_read += 1;
-                let waited = budget.checkpoint().await;
-                yield_wait += waited;
-                max_yield = max_yield.max(waited);
-                let _work = crate::diagnostics::work::FileScope::new(
-                    crate::diagnostics::work::FileWork::CatalogEntry,
-                );
-                let session_id = entry.file_name().to_string_lossy().into_owned();
-                seen.sessions.insert(session_id.clone());
-                if seen.deleted.contains(&session_id) {
-                    continue;
+                    out.files.insert(path, file);
                 }
-                let path = entry.path().join("meta.json");
-                let stamp = MetadataStamp::read(&path);
-                if stamp.is_none() {
-                    continue;
-                }
-                metadata_read += 1;
-                let Some(file) = self.read_catalog_file(&workspaces, &session_id, &path, stamp)
-                else {
-                    continue;
-                };
-                if let Some(error) = &file.error {
-                    out.errors
-                        .insert(path.clone(), (scopes.clone(), error.clone()));
-                }
-                out.files.insert(path, file);
             }
-            if complete {
-                out.homes.insert(sessions, seen);
+            if let Some(error) = home.listing_error {
+                out.errors.insert(home.sessions, error);
+            } else {
+                out.homes.insert(home.sessions, home.seen);
             }
         }
         let count = out.files.values().filter(|f| f.meta.is_some()).count();
         tracing::debug!(
             event = "session_catalog_reconciled",
             scoped = workspace.is_some(),
-            directories,
-            entries_read,
-            metadata_read,
+            directories = counts.homes,
+            entries_read = counts.entries,
+            metadata_read = counts.reads,
             sessions = count,
             errors = out.errors.len(),
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -3219,17 +3184,20 @@ impl Store {
             tracing::warn!(
                 event = "session_catalog_slow",
                 scoped = workspace.is_some(),
-                directories,
-                entries_read,
-                metadata_read,
+                directories = counts.homes,
+                entries_read = counts.entries,
+                metadata_read = counts.reads,
                 sessions = count,
-                yield_wait_ms = yield_wait.as_millis() as u64,
-                max_yield_ms = max_yield.as_millis() as u64,
-                inline_ms = started.elapsed().saturating_sub(yield_wait).as_millis() as u64,
+                yield_wait_ms = counts.yield_wait.as_millis() as u64,
+                max_yield_ms = counts.max_yield.as_millis() as u64,
+                inline_ms = started
+                    .elapsed()
+                    .saturating_sub(counts.yield_wait)
+                    .as_millis() as u64,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "session metadata enumeration exceeded one second"
             );
-            workload.report(started.elapsed(), yield_wait);
+            workload.report(started.elapsed(), counts.yield_wait);
         }
         Ok(out)
     }
