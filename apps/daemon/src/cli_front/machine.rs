@@ -369,6 +369,46 @@ mod tests {
     }
 
     #[test]
+    fn local_and_direct_pairing_appear_together() {
+        let direct =
+            json!({"machineId": "m_paired", "name": "工作机", "source": "paired", "online": null});
+        let rows = merge_directory("m_self", "这台电脑", vec![direct], vec![]);
+        assert_eq!(rows.len(), 2);
+        let local = rows.iter().find(|row| row["local"] == true).unwrap();
+        assert_eq!(local["machineId"], "m_self");
+        assert_eq!(local["online"], true);
+        let paired = rows
+            .iter()
+            .find(|row| row["machineId"] == "m_paired")
+            .unwrap();
+        assert_eq!(paired["name"], "工作机");
+        assert_eq!(paired["sources"], json!(["paired"]));
+        assert!(paired["online"].is_null());
+    }
+
+    #[test]
+    fn hub_handles_merge_direct_credentials_and_the_local_machine() {
+        let direct = json!({"machineId": "m_paired", "name": "旧名称", "source": "paired"});
+        let hub = vec![
+            json!({"machineId": "mch_here", "deviceHandle": "m_self", "name": "本机", "source": "hub", "online": false}),
+            json!({"machineId": "mch_far", "deviceHandle": "m_paired", "name": "工作机", "source": "hub", "online": false}),
+        ];
+        let rows = merge_directory("m_self", "本机", vec![direct], hub);
+        assert_eq!(rows.len(), 2);
+        let local = rows.iter().find(|row| row["local"] == true).unwrap();
+        assert_eq!(local["deviceHandle"], "m_self");
+        assert_eq!(local["sources"], json!(["local", "hub"]));
+        assert_eq!(local["online"], true);
+        let paired = rows
+            .iter()
+            .find(|row| row["deviceHandle"] == "m_paired")
+            .unwrap();
+        assert_eq!(paired["sources"], json!(["paired", "hub"]));
+        assert_eq!(paired["name"], "工作机");
+        assert_eq!(paired["online"], false);
+    }
+
+    #[test]
     fn unpaired_local_installation_still_has_a_local_target() {
         let rows = merge_directory("self", "genethub-server-beta", vec![], vec![]);
         assert_eq!(rows.len(), 1);

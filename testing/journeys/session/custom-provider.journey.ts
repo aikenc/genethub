@@ -5,7 +5,7 @@ defineJourney(
   {
     id: "journey.session.custom-provider",
     title: "A provider the user adds works like the ones we ship",
-    oracle: "settings.setProvider inhouse appears in agent.list labels; forgetProvider removes it but not deepseek",
+    oracle: "The already open Agent catalog shows the new provider after saving the key; removing it clears its models while built-in entries remain protected",
     catches: ["custom provider never reaches the picker"],
     tags: ["core", "session", "parity"],
     llm: { default: "mock" },
@@ -20,8 +20,13 @@ defineJourney(
     seedScriptAgentRuntime(t.env);
     hideHostAgentClis(t.env);
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+    const catalog = t.flows.branches.recordAgentPushes(opened.client);
+    const hasModel = () => catalog.lists.at(-1)?.some(agent => agent.id === "genet" &&
+      agent.catalog.models.some(model => model.label.startsWith("公司内网:"))) ?? false;
     try {
       await t.flows.main.configureMockProvider(opened.client, opened.mock);
+      await t.tools.waitUntil(() => catalog.lists.some(agents => agents.some(agent => agent.id === "genet")), 10_000);
+      t.assertions.assert(!hasModel(), "the custom provider already appeared before saving");
       const saved = await opened.client.call({
         type: "settings.setProvider",
         payload: {
@@ -38,13 +43,9 @@ defineJourney(
       t.assertions.assert(Boolean(added?.custom), "only ours are built in");
       t.assertions.assert(added?.label === "公司内网", `label ${added?.label}`);
       t.assertions.assert((added?.models.length ?? 0) > 0, "it was asked and it answered");
-      const agents = await opened.client.call({ type: "agent.refresh" });
-      const genet = agents?.type === "agents" ? agents.data.find((agent) => agent.id === "genet") : undefined;
-      t.assertions.assert(
-        (genet?.catalog.models ?? []).some((model) => model.label.startsWith("公司内网:")),
-        `the added provider's models never reached the picker: ${(genet?.catalog.models ?? []).map((model) => model.label).join(",")}`,
-      );
+      await t.tools.waitUntil(hasModel, 15_000);
       await opened.client.call({ type: "settings.forgetProvider", payload: { providerId: "inhouse" } });
+      await t.tools.waitUntil(() => !hasModel(), 15_000);
       const after = await opened.client.readObject<Settings>("settings");
       t.assertions.assert(
         Array.isArray(after.providers) && !after.providers.some((item) => item.id === "inhouse"),
@@ -55,6 +56,7 @@ defineJourney(
         "badRequest",
       );
     } finally {
+      catalog.stop();
       opened.client.close();
       opened.daemon.stop();
       await opened.mock.stop();
