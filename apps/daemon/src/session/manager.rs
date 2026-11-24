@@ -48,6 +48,7 @@ use crate::diagnostics::Diagnostics;
 mod activity;
 #[path = "catalog.rs"]
 mod catalog;
+pub(crate) use catalog::CatalogHints;
 #[path = "inbox.rs"]
 mod inbox;
 #[path = "managed_update.rs"]

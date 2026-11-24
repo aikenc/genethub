@@ -56,9 +56,6 @@ pub enum Request {
         #[ts(optional)]
         recent_rounds: Option<u32>,
     },
-    #[serde(rename = "unsubscribe", rename_all = "camelCase", skip_deserializing)]
-    #[ts(rename = "unsubscribe", rename_all = "camelCase")]
-    Unsubscribe { session_id: String },
     // -- agents ------------------------------------------------------------
     /// Client operation encoded as a one-shot state exchange.
     #[serde(rename = "agent.list")]
@@ -960,10 +957,6 @@ pub enum Reply {
     GitCommit {
         commit: String,
     },
-    #[serde(rename_all = "camelCase")]
-    Pty {
-        pty_id: String,
-    },
     Processes(Vec<BackgroundProcess>),
     /// Nothing to return, but the call succeeded.
     Ack,
@@ -1032,22 +1025,6 @@ pub struct CatalogSessionRef {
     pub id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct CatalogKnownSession {
-    pub workspace_id: String,
-    pub id: String,
-    pub etag: String,
-    pub active: bool,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct CatalogKnownWorkspace {
-    pub id: String,
-    pub etag: String,
-}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "index.ts")]

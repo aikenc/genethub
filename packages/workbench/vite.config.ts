@@ -73,7 +73,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),
-      "@genehub/proto/view-routes": fileURLToPath(new URL("../proto/src/view-routes.json", import.meta.url)),
+      "@genehub/proto/sync-registry": fileURLToPath(new URL("../proto/bindings/sync-registry.json", import.meta.url)),
       "@genehub/proto": fileURLToPath(new URL("../proto/bindings/index.ts", import.meta.url)),
     },
   },

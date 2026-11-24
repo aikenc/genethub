@@ -20,6 +20,7 @@ pub mod live;
 pub use live::*;
 pub mod pty;
 pub use pty::*;
+pub mod registry;
 pub mod remote_desktop;
 pub mod rpc;
 pub mod session_views;

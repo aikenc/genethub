@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 
 const sources = {
   requests: "packages/proto/src/rpc.rs",
-  viewRoutes: "packages/proto/src/view-routes.json",
+  viewRoutes: "packages/proto/bindings/sync-registry.json",
   calls: "packages/proto/src/call.rs",
   endpoint: "apps/daemon/src/dataplane/endpoint.rs",
   streamMethods: "apps/daemon/src/authz.rs",
@@ -96,7 +96,7 @@ export function checkSyncContract(input) {
       namedRequests: requests.size,
       callNames: [...requests].filter(([name, attrs]) => !attrs.includes("skip_deserializing")
         && !(callChecksViews && routedReads.has(name))).map(([name]) => name).sort(),
-      syncScopes: [...new Set([...Object.values(routes.reads), ...routes.history, "directory", "update"])].sort(),
+      syncScopes: [...routes.scopes].sort(),
       advertisedLiteralFeatures: advertised,
       guardedReadOperations: syncReads.length,
     },

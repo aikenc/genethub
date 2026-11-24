@@ -29,7 +29,6 @@ pub struct Rpc {
 }
 
 struct LiveSubscription {
-    session_id: String,
     events: mpsc::Receiver<Payload>,
     reader: tokio::task::JoinHandle<()>,
 }
@@ -154,16 +153,6 @@ impl Rpc {
                 })
                 .await
             }
-            Request::Unsubscribe { session_id } => {
-                let mut events = self.events.lock().await;
-                if events
-                    .as_ref()
-                    .is_some_and(|open| open.session_id == session_id)
-                {
-                    events.take();
-                }
-                Ok(Reply::Ack)
-            }
             request => rpc_call(&self.endpoint, request).await,
         }
     }
@@ -234,7 +223,6 @@ impl Rpc {
             }
         });
         *self.events.lock().await = Some(LiveSubscription {
-            session_id,
             events: receiver,
             reader,
         });

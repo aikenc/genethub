@@ -95,7 +95,7 @@ defineSpecialty({
     const added = await t.flows.main.createBuiltinSession(nodes[0]!.client, nodes[0]!.workspaceId);
     await nodes[0]!.client.call({ type: "workspace.rename", payload: { workspaceId: nodes[0]!.workspaceId, name: "Renamed while directory retired" } });
     let daemonRevision = oldRevision;
-    const catalog = nodes[0]!.client.followCatalog({ known: () => ({ sessions: [], workspaces: [] }), onUnavailable: () => {}, onBatch: b => { daemonRevision = b.revision; } });
+    const catalog = nodes[0]!.client.followCatalog({ known: () => ({}), onUnavailable: () => {}, onBatch: b => { daemonRevision = b.revision; } });
     stopCatalog = catalog.stop; await catalog.ready;
     t.assertions.assert(daemonRevision > oldRevision, "real daemon catalog did not advance");
     const started = performance.now();

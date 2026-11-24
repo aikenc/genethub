@@ -1,10 +1,7 @@
 //! Directory projection on the existing PageCatalog, subscription bus and
 //! discovery task. No replay log, message-body cache or execution state here.
 use super::*;
-use genehub_proto::{
-    CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace, CatalogSessionRef, CatalogSessionRow,
-    CatalogWorkspaceRow,
-};
+use genehub_proto::{CatalogBatch, CatalogSessionRef, CatalogSessionRow, CatalogWorkspaceRow};
 
 const MAX_LIVE_BYTES: usize = 16 * (128 * 1024 - 4096);
 pub(super) const PUBLISH_QUEUE_BYTES: usize = 4 * 1024 * 1024;
@@ -23,6 +20,12 @@ pub(super) fn is_active(s: &SessionSummary) -> bool {
             .as_ref()
             .is_some_and(|c| c.active || c.pending > 0 || c.ready > 0 || c.unknown > 0 || c.stale)
 }
+#[derive(Default)]
+pub(crate) struct CatalogHints {
+    pub sessions: HashMap<CatalogSessionRef, (String, bool)>,
+    pub workspaces: HashMap<String, String>,
+}
+
 fn key(m: &SessionMeta) -> CatalogSessionRef {
     CatalogSessionRef {
         workspace_id: m.workspace_id.clone(),
@@ -235,20 +238,22 @@ impl SessionManager {
     pub(crate) async fn catalog_sync(
         &self,
         workspaces: &crate::workspace::Workspaces,
-        known_sessions: Vec<CatalogKnownSession>,
-        known_workspaces: Vec<CatalogKnownWorkspace>,
+        CatalogHints {
+            sessions: known,
+            workspaces: known_spaces,
+        }: CatalogHints,
     ) -> Result<(CatalogBatch, broadcast::Receiver<Arc<CatalogPublication>>)> {
         anyhow::ensure!(
-            known_sessions.len() <= 12_000 && known_workspaces.len() <= 4096,
+            known.len() <= 12_000 && known_spaces.len() <= 4096,
             "directory capacity: cached read set is too large"
         );
         anyhow::ensure!(
-            known_sessions
-                .iter()
-                .all(|k| k.id.len() <= 200 && k.workspace_id.len() <= 200 && k.etag.len() <= 64)
-                && known_workspaces
+            known.iter().all(|(key, (etag, _))| key.id.len() <= 200
+                && key.workspace_id.len() <= 200
+                && etag.len() <= 64)
+                && known_spaces
                     .iter()
-                    .all(|k| k.id.len() <= 200 && k.etag.len() <= 64),
+                    .all(|(id, etag)| id.len() <= 200 && etag.len() <= 64),
             "invalid directory cache reference"
         );
         let _gate = self.catalog_gate.lock().await;
@@ -256,18 +261,6 @@ impl SessionManager {
         let (spaces, active) = self.refresh_catalog_locked(workspaces, cold).await?;
         let receiver = self.catalog_updates.subscribe();
         let revision = self.store.catalog_edit(|p| p.revision);
-        let known: HashMap<_, _> = known_sessions
-            .into_iter()
-            .map(|k| {
-                (
-                    CatalogSessionRef {
-                        workspace_id: k.workspace_id.clone(),
-                        id: k.id.clone(),
-                    },
-                    k,
-                )
-            })
-            .collect();
         let mut keys = active.clone();
         keys.extend(known.keys().cloned());
         let metadata = self.store.catalog_metadata_keys(&keys);
@@ -282,8 +275,8 @@ impl SessionManager {
             let row = self.catalog_row(&meta).await?;
             let reference = key(&meta);
             match known.get(&reference) {
-                Some(old) if old.etag == row.etag => {
-                    if old.active != row.active {
+                Some((etag, active)) if etag == &row.etag => {
+                    if *active != row.active {
                         if row.active {
                             batch.active.push(reference);
                         } else {
@@ -308,10 +301,6 @@ impl SessionManager {
                     })
             })
             .cloned()
-            .collect();
-        let known_spaces: HashMap<_, _> = known_workspaces
-            .into_iter()
-            .map(|w| (w.id, w.etag))
             .collect();
         batch.workspaces = spaces
             .values()

@@ -706,7 +706,7 @@ export async function connectWithoutAdmission(daemon: DaemonHandle): Promise<"cl
 export async function handshakeAndList(input: {
   openRoot: string;
   lease: EnvironmentLease;
-}): Promise<Reply | undefined> {
+}) {
   const started = await startLocalEnvironment(input);
   try {
     return await started.client.call({ type: "workspace.list" });

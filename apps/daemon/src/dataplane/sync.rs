@@ -159,148 +159,32 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             return send_error(stream, 400, ErrorCode::BadRequest, "invalid sync request").await
         }
     };
-    let has_query = request.query.is_some();
-    match request.scope.as_str() {
-        "file-tree" | "git-status" => handle_workspace_view(stream, services, request).await,
-        scope if genehub_proto::session_views::is_session_view(scope) => {
-            handle_read_view(stream, services, request).await
-        }
-        "agents" if request.known_items.is_none() && !has_query => {
-            handle_projection(
-                stream,
-                services,
-                &services.state.agent_sync,
-                request,
-                || async {
-                    let agents = crate::router::agent_infos(&services.state, false).await;
-                    Ok(genehub_proto::session_views::project_reply(
-                        genehub_proto::Reply::Agents(agents),
-                    )?)
-                },
-            )
-            .await
-        }
-        "agent-requests" if request.known_items.is_none() && !has_query => {
-            if matches!(
-                Principal::of(&services.state, &services.access),
-                Principal::SessionController { .. }
-            ) {
-                return send_error(
-                    stream,
-                    403,
-                    ErrorCode::Forbidden,
-                    "Agent requests require a human connection",
-                )
-                .await;
-            }
-            handle_projection(
-                stream,
-                services,
-                &services.state.registry.request_sync.view,
-                request,
-                || async {
-                    let reply =
-                        genehub_proto::Reply::AgentRequests(services.state.registry.requests());
-                    Ok(genehub_proto::session_views::project_reply(reply)?)
-                },
-            )
-            .await
-        }
-        "processes" if request.watch && request.known_items.is_none() && !has_query => {
-            let processes = &services.state.processes;
-            let source = &processes.projection;
-            let caller = Principal::of(&services.state, &services.access);
-            let observation = processes.observation.open(
-                processes,
-                caller.is_full(),
-                &services.state.paths.root.join("service-previews"),
-            );
-            // While nobody is watching, the OS and external registrations
-            // can change without any daemon event. Resample on first demand.
-            if source.invalidation.receiver_count() == 0 {
-                source.invalidate();
-            }
-            handle_projection(stream, services, source, request, || async {
-                let rows = super::service_preview::process_snapshot(&services.state, &caller, None)
-                    .await?;
-                observation.published(&rows);
-                Ok(genehub_proto::session_views::project_reply(
-                    genehub_proto::Reply::Processes(rows),
-                )?)
-            })
-            .await
-        }
-        "update" if request.known_items.is_none() && !has_query => {
-            handle_projection(
-                stream,
-                services,
-                &services.state.updates.projection,
-                request,
-                || async {
-                    Ok(genehub_proto::session_views::project_reply(
-                        genehub_proto::Reply::UpdateDownload(services.state.updates.state()),
-                    )?)
-                },
-            )
-            .await
-        }
-        "hub-status" if request.known_items.is_none() && !has_query => {
-            handle_projection(
-                stream,
-                services,
-                &services.state.hub_sync,
-                request,
-                || async {
-                    let reply = genehub_proto::Reply::HubStatus(
-                        crate::router::hub_status(&services.state).await,
-                    );
-                    Ok(genehub_proto::session_views::project_reply(reply)?)
-                },
-            )
-            .await
-        }
-        "devices" if request.known_items.is_none() && !has_query => {
-            handle_projection(
-                stream,
-                services,
-                &services.state.devices.projection,
-                request,
-                || async {
-                    let (devices, remote) = crate::router::device_view(&services.state).await;
-                    let reply = genehub_proto::Reply::Devices { devices, remote };
-                    Ok(genehub_proto::session_views::project_reply(reply)?)
-                },
-            )
-            .await
-        }
-        "settings" if request.known_items.is_none() && !has_query => {
-            handle_projection(
-                stream,
-                services,
-                &services.state.settings_sync,
-                request,
-                || async {
-                    let reply = genehub_proto::Reply::Settings(services.state.settings().await);
-                    Ok(genehub_proto::session_views::project_reply(reply)?)
-                },
-            )
-            .await
-        }
-        "directory" if request.known.is_none() && !has_query => {
+    use genehub_proto::registry::{view_registration, ViewMode};
+    let Some(view) = view_registration(&request.scope) else {
+        return send_error(stream, 404, ErrorCode::NotFound, "unknown sync scope").await;
+    };
+    let base_view = request.query.is_none() && request.known_items.is_none();
+    match view.mode {
+        ViewMode::Workspace => handle_workspace_view(stream, services, request).await,
+        ViewMode::History => handle_read_view(stream, services, request).await,
+        ViewMode::Directory if request.known.is_none() && request.query.is_none() => {
             handle_directory(stream, services, request).await
         }
-        scope
-            if genehub_proto::session_views::is_view_scope(scope)
-                && !request.watch
-                && request.known.is_none()
-                && request.known_items.is_none() =>
+        source
+            if base_view
+                && !matches!(source, ViewMode::Read | ViewMode::Directory)
+                && (source != ViewMode::Processes || request.watch) =>
+        {
+            handle_machine_view(stream, services, request, source).await
+        }
+        _ if !view.reads.is_empty()
+            && !request.watch
+            && request.known.is_none()
+            && request.known_items.is_none() =>
         {
             handle_read_view(stream, services, request).await
         }
-        scope
-            if matches!(scope, "update" | "directory")
-                || genehub_proto::session_views::is_view_scope(scope) =>
-        {
+        _ => {
             send_error(
                 stream,
                 400,
@@ -309,8 +193,79 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             )
             .await
         }
-        _ => send_error(stream, 404, ErrorCode::NotFound, "unknown sync scope").await,
     }
+}
+
+async fn handle_machine_view(
+    stream: &mut ServerStream,
+    services: &PeerServices,
+    request: SyncRead,
+    kind: genehub_proto::registry::ViewMode,
+) -> Result<()> {
+    use genehub_proto::{registry::ViewMode::*, Reply};
+
+    let state = &services.state;
+    let caller = Principal::of(state, &services.access);
+    if kind == AgentRequests && matches!(caller, Principal::SessionController { .. }) {
+        return send_error(
+            stream,
+            403,
+            ErrorCode::Forbidden,
+            "Agent requests require a human connection",
+        )
+        .await;
+    }
+    let source = match kind {
+        Agents => &state.agent_sync,
+        AgentRequests => &state.registry.request_sync.view,
+        Processes => &state.processes.projection,
+        Update => &state.updates.projection,
+        HubStatus => &state.hub_sync,
+        Devices => &state.devices.projection,
+        Settings => &state.settings_sync,
+        _ => anyhow::bail!("unregistered projection source"),
+    };
+    let observation = (kind == Processes).then(|| {
+        // External registrations and the OS can change when no one watches.
+        if source.invalidation.receiver_count() == 0 {
+            source.invalidate();
+        }
+        state.processes.observation.open(
+            &state.processes,
+            caller.is_full(),
+            &state.paths.root.join("service-previews"),
+        )
+    });
+    let query = match kind {
+        AgentRequests | Update => None,
+        _ => Some(genehub_proto::session_views::read_request(
+            &request.scope,
+            None,
+        )?),
+    };
+    handle_projection(stream, services, source, request, || async {
+        let reply = match kind {
+            AgentRequests => Reply::AgentRequests(state.registry.requests()),
+            Update => Reply::UpdateDownload(state.updates.state()),
+            _ => match crate::router::handle(
+                state,
+                services.access.transport,
+                &caller,
+                query.clone().unwrap(),
+            )
+            .await
+            .reply
+            {
+                Ok(reply) => reply,
+                Err(error) => anyhow::bail!("{}", error.message),
+            },
+        };
+        if let (Some(observation), Reply::Processes(rows)) = (&observation, &reply) {
+            observation.published(rows);
+        }
+        Ok(genehub_proto::session_views::project_reply(reply)?)
+    })
+    .await
 }
 
 async fn handle_read_view(
@@ -658,39 +613,35 @@ fn directory_key(parts: &[&str]) -> String {
     json!(parts).to_string()
 }
 
-fn read_directory_hints(
-    request: SyncRead,
-) -> Result<(
-    Vec<genehub_proto::CatalogKnownSession>,
-    Vec<genehub_proto::CatalogKnownWorkspace>,
-)> {
-    use genehub_proto::{CatalogKnownSession, CatalogKnownWorkspace};
-    let mut sessions = Vec::new();
-    let mut workspaces = Vec::new();
+fn read_directory_hints(request: SyncRead) -> Result<crate::session::manager::CatalogHints> {
+    use genehub_proto::CatalogSessionRef;
+    let mut hints = crate::session::manager::CatalogHints::default();
     for (key, version) in request.known_items.unwrap_or_default() {
         let parts: Vec<String> = serde_json::from_str(&key)?;
         let parts: Vec<_> = parts.iter().map(String::as_str).collect();
-        match parts.as_slice() {
+        let unique = match parts.as_slice() {
             ["session", workspace_id, id] => {
                 let (etag, active) = version
                     .split_once(':')
                     .ok_or_else(|| anyhow::anyhow!("invalid session cache hint"))?;
                 anyhow::ensure!(matches!(active, "0" | "1"), "invalid session activity hint");
-                sessions.push(CatalogKnownSession {
-                    workspace_id: (*workspace_id).into(),
-                    id: (*id).into(),
-                    etag: etag.into(),
-                    active: active == "1",
-                });
+                hints
+                    .sessions
+                    .insert(
+                        CatalogSessionRef {
+                            workspace_id: (*workspace_id).into(),
+                            id: (*id).into(),
+                        },
+                        (etag.into(), active == "1"),
+                    )
+                    .is_none()
             }
-            ["workspace", id] => workspaces.push(CatalogKnownWorkspace {
-                id: (*id).into(),
-                etag: version,
-            }),
+            ["workspace", id] => hints.workspaces.insert((*id).into(), version).is_none(),
             _ => anyhow::bail!("unknown directory cache key"),
-        }
+        };
+        anyhow::ensure!(unique, "duplicate directory cache key");
     }
-    Ok((sessions, workspaces))
+    Ok(hints)
 }
 
 async fn handle_directory(
@@ -699,17 +650,14 @@ async fn handle_directory(
     request: SyncRead,
 ) -> Result<()> {
     let watch = request.watch;
-    let (sessions, workspaces) = match read_directory_hints(request) {
+    let hints = match read_directory_hints(request) {
         Ok(value) => value,
         Err(error) => {
             return send_error(stream, 400, ErrorCode::BadRequest, error.to_string()).await
         }
     };
     let state = &services.state;
-    let (snapshot, mut updates) = match state
-        .sessions
-        .catalog_sync(&state.workspaces, sessions, workspaces)
-        .await
+    let (snapshot, mut updates) = match state.sessions.catalog_sync(&state.workspaces, hints).await
     {
         Ok(value) => value,
         Err(error) => return send_error(stream, 503, ErrorCode::Internal, error.to_string()).await,

@@ -1,6 +1,6 @@
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
-import type {CatalogBatch, CatalogKnownSession} from "@genehub/proto";
+import type {CatalogBatch} from "@genehub/proto";
 import {Client,type WebSocketLike} from "@genehub/workbench/client";
 import {WebSocket} from "ws";
 import {defineSpecialty} from "../../framework/public.ts";
@@ -47,15 +47,17 @@ defineSpecialty({...base,
       return reply?.type==="sessionPages"&&!reply.data[0]?.error&&reply.data[0]?.sessions.length===13;
     },15000);
     let frames:CatalogBatch[]=[];
-    const follow=async(known:CatalogKnownSession[]) => {
+    const follow=async(known:Record<string,string>) => {
       frames=[];
-      const sub=o.client.followCatalog({known:()=>({sessions:known,workspaces:[]}),onBatch:b=>frames.push(b),onUnavailable:()=>{}});
+      const sub=o.client.followCatalog({known:()=>known,onBatch:b=>frames.push(b),onUnavailable:()=>{}});
       stop=sub.stop;await sub.ready;
       return frames.filter(b=>b.snapshot).flatMap(b=>b.sessions);
     };
-    const first=await follow([]);
+    const first=await follow({});
     t.assertions.assert(first.length===13&&new Set(first.map(r=>r.summary.id)).size===13&&first.every(r=>r.active&&ids.includes(r.summary.id)),"initial current work is incomplete");
-    const known=(rows:typeof first):CatalogKnownSession[]=>rows.map(r=>({id:r.summary.id,workspaceId:r.summary.workspaceId,etag:r.etag,active:r.active}));
+    const known=(rows:typeof first)=>Object.fromEntries(rows.map(r=>[
+      JSON.stringify(["session", r.summary.workspaceId, r.summary.id]), `${r.etag}:${Number(r.active)}`,
+    ]));
     const target=ids[0]!,deleted=ids[1]!;
     await o.client.call({type:"session.updateMeta",payload:{sessionId:target,title:"one online change"}});
     await t.tools.waitUntil(()=>frames.some(b=>!b.snapshot&&b.sessions.some(r=>r.summary.id===target&&r.summary.title==="one online change")),10000);
@@ -124,7 +126,7 @@ defineSpecialty({...base,
     },12000);
     const received=new Set<string>();let rows=0,bytes=0,maxPart=0,parts=0;
     const began=performance.now();
-    const sub=o.client.followCatalog({known:()=>({sessions:[],workspaces:[]}),onUnavailable:()=>{},onBatch:batch=>{
+    const sub=o.client.followCatalog({known:()=>({}),onUnavailable:()=>{},onBatch:batch=>{
       if(!batch.snapshot)return;const size=Buffer.byteLength(JSON.stringify(batch));bytes+=size;maxPart=Math.max(maxPart,size);parts++;
       for(const row of batch.sessions){rows++;received.add(row.summary.id);}
     }});stop=sub.stop;
@@ -181,7 +183,9 @@ defineSpecialty({...base,
     }}});
     peer.connect();await t.tools.waitUntil(()=>peer!.connectionState==="ready",10000);
     const sub=peer.followCatalog({
-      known:()=>({sessions:[...state].map(([id,r])=>({id,workspaceId:r.workspaceId,etag:r.etag,active:r.active})),workspaces:[]}),
+      known:()=>Object.fromEntries([...state].map(([id,r])=>[
+        JSON.stringify(["session", r.workspaceId, id]), `${r.etag}:${Number(r.active)}`,
+      ])),
       onUnavailable(error) {
         if (error instanceof Error && error.message === "directory sync stream ended") invalidations++;
       },

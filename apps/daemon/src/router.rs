@@ -672,8 +672,6 @@ async fn dispatch(
             }
         }).await,
 
-        Request::Unsubscribe { .. } => Handled::ok(Reply::Ack),
-
         Request::AgentList => Box::pin(async move {
             Handled::ok(Reply::Agents(agent_infos(state, false).await))
         }).await,

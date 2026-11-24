@@ -12,7 +12,7 @@ const fixture = {
     Subscribe,
 }
 `,
-  viewRoutes: '{"reads":{},"history":["session.get"]}',
+  viewRoutes: '{"reads":{},"history":["session.get"],"scopes":["session.get"]}',
   calls: 'if crate::session_views::view_scope(&self.name).is_some() { return Err(invalid("use sync")); }',
   endpoint: "async fn serve_stream() {\n    if stream.head.method == CALL_METHOD {}\n}",
   streamMethods: "pub fn parse(method: &str) {\n    match method {}\n}",

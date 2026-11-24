@@ -5,67 +5,24 @@ use std::collections::BTreeMap;
 
 use crate::Reply;
 
-#[derive(serde::Deserialize)]
-struct ViewRoutes {
-    reads: BTreeMap<String, String>,
-    history: Vec<String>,
-    call: CallFields,
-}
-
-#[derive(serde::Deserialize)]
-pub(crate) struct CallFields {
-    pub subjects: Vec<(String, String)>,
-    pub guards: Vec<String>,
-    pub receipts: BTreeMap<String, String>,
-}
-
-pub(crate) fn call_fields() -> &'static CallFields {
-    &ROUTES.call
-}
-
-static ROUTES: std::sync::LazyLock<ViewRoutes> = std::sync::LazyLock::new(|| {
-    serde_json::from_str(include_str!("view-routes.json")).expect("valid protocol view routes")
-});
-
-pub fn is_session_view(scope: &str) -> bool {
-    ROUTES.history.iter().any(|name| name == scope)
-}
-
-pub fn view_scope(name: &str) -> Option<&str> {
-    ROUTES.reads.get(name).map(String::as_str).or_else(|| {
-        ROUTES
-            .history
-            .iter()
-            .find(|scope| scope.as_str() == name)
-            .map(String::as_str)
-    })
-}
-
-pub fn is_view_scope(scope: &str) -> bool {
-    is_session_view(scope) || ROUTES.reads.values().any(|value| value == scope)
-}
+pub use crate::registry::{is_session_view, view_scope};
+use crate::registry::{view_registration, ViewMode};
 
 pub fn read_request(scope: &str, query: Option<Value>) -> serde_json::Result<crate::Request> {
-    let name = if is_session_view(scope) {
-        scope
-    } else if scope == "processes" && query.is_some() {
-        "process.workspaceList"
+    let view = view_registration(scope).ok_or_else(invalid_layout)?;
+    let name = if matches!(view.mode, ViewMode::History) {
+        view.scope
     } else {
-        ROUTES
-            .reads
-            .iter()
-            .find(|(_, view)| view.as_str() == scope)
-            .map(|(name, _)| name.as_str())
+        view.reads
+            .get(usize::from(query.is_some()))
+            .or(view.reads.first())
+            .copied()
             .ok_or_else(invalid_layout)?
     };
-    let mut arguments = json!({ "type": name });
-    if let Some(query) = &query {
-        arguments["payload"] = query.clone();
-    }
-    let request = serde_json::from_value(arguments)?;
+    let request = crate::call::decode_request(name.into(), query.clone())?;
     // The plain query structs rejected extra keys. Use the typed request's
     // serialized fields to keep that check without a second argument schema.
-    if !is_session_view(scope) {
+    if !matches!(view.mode, ViewMode::History) {
         if let Some(query) = query {
             let typed = serde_json::to_value(&request)?;
             let allowed = typed["payload"].as_object().ok_or_else(invalid_layout)?;

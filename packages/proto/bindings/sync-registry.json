@@ -1,0 +1,108 @@
+{
+  "call": {
+    "guards": [
+      "agentSpace.configure",
+      "agentSpace.changePlan",
+      "fileAccess.configure",
+      "session.previewAnnotations.upsert",
+      "session.previewAnnotations.remove"
+    ],
+    "receipts": {
+      "agentSpace.configure": "actionId",
+      "session.create": "creationId",
+      "session.send": "messageId"
+    },
+    "subjects": [
+      [
+        "sessionId",
+        "session"
+      ],
+      [
+        "workspaceId",
+        "workspace"
+      ],
+      [
+        "agentId",
+        "agent"
+      ],
+      [
+        "deviceId",
+        "device"
+      ],
+      [
+        "ptyId",
+        "pty"
+      ]
+    ]
+  },
+  "history": [
+    "session.get",
+    "session.drafts",
+    "session.previewAnnotations.get",
+    "session.components",
+    "session.inspect",
+    "session.narrative",
+    "session.rounds",
+    "session.context",
+    "round.trunk.list",
+    "round.trunk.get",
+    "round.trunk.batchGet"
+  ],
+  "queryReads": {
+    "processes": "process.workspaceList"
+  },
+  "reads": {
+    "access.list": "access",
+    "agent.list": "agents",
+    "agent.requests": "agent-requests",
+    "agentSpace.children": "space-children",
+    "device.list": "devices",
+    "file.tree": "file-tree",
+    "fileAccess.list": "file-access",
+    "git.status": "git-status",
+    "hub.machines": "hub-machines",
+    "hub.status": "hub-status",
+    "process.list": "processes",
+    "process.workspaceList": "processes",
+    "provider.list": "providers",
+    "session.changes": "session-changes",
+    "session.list": "session-list",
+    "session.page": "session-pages",
+    "settings.get": "settings",
+    "speech.capabilities": "speech-capabilities",
+    "workspace.list": "workspace-list"
+  },
+  "scopes": [
+    "access",
+    "agent-requests",
+    "agents",
+    "devices",
+    "directory",
+    "file-access",
+    "file-tree",
+    "git-status",
+    "hub-machines",
+    "hub-status",
+    "processes",
+    "providers",
+    "round.trunk.batchGet",
+    "round.trunk.get",
+    "round.trunk.list",
+    "session-changes",
+    "session-list",
+    "session-pages",
+    "session.components",
+    "session.context",
+    "session.drafts",
+    "session.get",
+    "session.inspect",
+    "session.narrative",
+    "session.previewAnnotations.get",
+    "session.rounds",
+    "settings",
+    "space-children",
+    "speech-capabilities",
+    "update",
+    "workspace-list"
+  ]
+}

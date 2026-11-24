@@ -1,8 +1,8 @@
 import type {
-  FileNode, CatalogBatch, CatalogKnownSession, CatalogKnownWorkspace,
+  FileNode, CatalogBatch,
   CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncRead, Request, Reply,
 } from "@genehub/proto";
-import routes from "@genehub/proto/view-routes" with { type: "json" };
+import routes from "@genehub/proto/sync-registry" with { type: "json" };
 import { DataPlaneError } from "../dataplane";
 import { applySyncUpdate } from "./sync";
 
@@ -19,17 +19,6 @@ export function fileTreeFromSync(objects: ReadonlyMap<string, unknown>): FileNod
     return { ...value, children: children.map(node) };
   }
   return node(objects.get("root"));
-}
-
-export function directorySyncHints(known: { sessions: CatalogKnownSession[]; workspaces: CatalogKnownWorkspace[] }): Record<string, string> {
-  const items: Record<string, string> = {};
-  for (const row of known.sessions) {
-    items[JSON.stringify(["session", row.workspaceId, row.id])] = `${row.etag}:${row.active ? 1 : 0}`;
-  }
-  for (const row of known.workspaces) {
-    items[JSON.stringify(["workspace", row.id])] = row.etag;
-  }
-  return items;
 }
 
 // Match the stream writer's bounded set of possible patch bases.
@@ -106,8 +95,8 @@ export function isSessionRead(scope: string): boolean {
 
 export function requestNameForView(scope: string, hasQuery: boolean): string | undefined {
   if (isSessionRead(scope)) return scope;
-  if (scope === "processes" && hasQuery) return "process.workspaceList";
-  return Object.entries(routes.reads).find(([, value]) => value === scope)?.[0];
+  const queryName = hasQuery && (routes.queryReads as Record<string, string>)[scope];
+  return queryName || Object.entries(routes.reads).find(([, value]) => value === scope)?.[0];
 }
 
 export function syncReadForRequest(request: Request): SyncRead | undefined {

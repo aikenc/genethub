@@ -24,8 +24,15 @@ class BudgetCannotBeLoosened(unittest.TestCase):
 
     def test_ceiling_cannot_rise_above_adopted(self):
         def change(b):
-            b["metrics"]["lines.cli-front"]["ceiling"] += 1
+            row = b["metrics"]["lines.cli-front"]
+            row["ceiling"] = row["adopted"] + 1
         self.assertTrue(any("may not exceed adopted" in e for e in mutated(change)))
+
+    def test_previously_reduced_ceiling_cannot_increase(self):
+        previous = copy.deepcopy(BUDGET)
+        previous["metrics"]["lines.cli-front"]["ceiling"] -= 1
+        self.assertIn("lines.cli-front", gate.validate_ratchet(BUDGET, previous)[0])
+        self.assertEqual(gate.validate_ratchet(previous, BUDGET), [])
 
     def test_metric_cannot_be_dropped(self):
         self.assertTrue(mutated(lambda b: b["metrics"].pop("cli.replyMatches")))

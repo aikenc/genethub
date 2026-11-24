@@ -456,11 +456,15 @@ export class MachineSummaryDirectory {
     const subscription = client.followCatalog({
       known: () => {
         const row = current();
-        const active = new Set(row?.activeSessions?.map(s => s.id));
-        return {sessions:(row?.sessions ?? []).filter(s => /^[0-9a-f]{64}$/.test(row?.sessionEtags?.[s.id] ?? "")).slice(0,12_000)
-          .map(s => ({id:s.id,workspaceId:s.workspaceId,etag:row!.sessionEtags![s.id]!,active:active.has(s.id)})),
-          workspaces:(row?.workspaces ?? []).filter(w => /^[0-9a-f]{64}$/.test(row?.workspaceEtags?.[w.id] ?? ""))
-          .map(w => ({id:w.id,etag:row!.workspaceEtags![w.id]!}))};
+        if (!row) return {};
+        const active = new Set(row.activeSessions?.map(s => s.id));
+        const hash = /^[0-9a-f]{64}$/;
+        return Object.fromEntries([
+          ...row.sessions.filter(s => hash.test(row.sessionEtags?.[s.id] ?? "")).slice(0, 12_000)
+            .map(s => [JSON.stringify(["session", s.workspaceId, s.id]), `${row.sessionEtags![s.id]}:${active.has(s.id) ? 1 : 0}`]),
+          ...row.workspaces.filter(w => hash.test(row.workspaceEtags?.[w.id] ?? ""))
+            .map(w => [JSON.stringify(["workspace", w.id]), row.workspaceEtags![w.id]]),
+        ]);
       },
       onUnavailable: error => {
         const row = current(), owner = this.watches.get(target.id);

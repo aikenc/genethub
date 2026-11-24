@@ -71,16 +71,20 @@ impl Call {
             id_field(&self.name),
             self.op_id.map(Value::String),
         )?;
-        let mut request = Map::from_iter([("type".into(), Value::String(self.name))]);
-        if let Some(args) = args {
-            request.insert("payload".into(), args);
-        }
-        serde_json::from_value(Value::Object(request))
+        decode_request(self.name, args)
     }
 }
 
+pub(crate) fn decode_request(name: String, args: Option<Value>) -> serde_json::Result<Request> {
+    let mut request = Map::from_iter([("type".into(), Value::String(name))]);
+    if let Some(args) = args {
+        request.insert("payload".into(), args);
+    }
+    serde_json::from_value(Value::Object(request))
+}
+
 fn subject(args: Option<&Value>) -> String {
-    for (field, kind) in &crate::session_views::call_fields().subjects {
+    for &(field, kind) in crate::registry::CALL_SUBJECTS {
         if let Some(id) = args
             .and_then(|args| args.get(field))
             .and_then(Value::as_str)
@@ -92,18 +96,15 @@ fn subject(args: Option<&Value>) -> String {
 }
 
 fn guard_field(operation: &str) -> Option<&'static str> {
-    crate::session_views::call_fields()
-        .guards
-        .iter()
-        .any(|name| name == operation)
+    crate::registry::CALL_GUARDS
+        .contains(&operation)
         .then_some("expectedRevision")
 }
 
 fn id_field(operation: &str) -> Option<&'static str> {
-    crate::session_views::call_fields()
-        .receipts
-        .get(operation)
-        .map(String::as_str)
+    crate::registry::CALL_RECEIPTS
+        .iter()
+        .find_map(|&(name, field)| (name == operation).then_some(field))
 }
 
 fn restore(
@@ -111,18 +112,11 @@ fn restore(
     field: Option<&str>,
     value: Option<Value>,
 ) -> serde_json::Result<()> {
-    let Some(field) = field else {
-        return if value.is_none() {
-            Ok(())
-        } else {
-            Err(invalid("operation has no such guard or receipt id"))
-        };
-    };
-    let Some(Value::Object(args)) = args else {
-        return if value.is_none() {
-            Ok(())
-        } else {
-            Err(invalid("operation arguments must be an object"))
+    let Some((args, field)) = args.as_mut().and_then(Value::as_object_mut).zip(field) else {
+        return match (field, value) {
+            (_, None) => Ok(()),
+            (None, Some(_)) => Err(invalid("operation has no such guard or receipt id")),
+            _ => Err(invalid("operation arguments must be an object")),
         };
     };
     if args.contains_key(field) {

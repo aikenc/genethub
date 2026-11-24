@@ -2607,7 +2607,6 @@ pub fn reply_kind(reply: &Reply) -> &'static str {
         Reply::GitStatus(_) => "git status",
         Reply::GitDiff { .. } => "git diff",
         Reply::GitCommit { .. } => "git commit",
-        Reply::Pty { .. } => "pty",
         Reply::Processes(_) => "background processes",
         Reply::PreviewFeedback(_) => "preview feedback",
         Reply::FileAccess(_) => "fileAccess",

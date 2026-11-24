@@ -141,7 +141,8 @@ def measure(revision, families):
         count_structure(path, text, family, metrics)
     requests, calls, replies = protocol_names(
         files.get("packages/proto/src/rpc.rs", ""),
-        read_blob(revision, "packages/proto/src/view-routes.json"),
+        read_blob(revision, "packages/proto/bindings/sync-registry.json")
+        or read_blob(revision, "packages/proto/src/view-routes.json"),
         files.get("packages/proto/src/call.rs", ""),
     )
     metrics["protocol.requestNames"] = requests
@@ -190,6 +191,23 @@ def validate_budget(budget, adopted_measured=ADOPTED_VALUES):
     return errors
 
 
+def validate_ratchet(budget, previous):
+    if not previous:
+        return []
+    errors = []
+    if budget["families"] != previous["families"]:
+        errors.append("ratcheted family coverage cannot change")
+    for name in METRICS:
+        old = previous["metrics"][name]
+        row = budget["metrics"][name]
+        if row["main"] != old["main"]:
+            errors.append(f"{name}: recorded main baseline cannot change")
+        for limit in ("ceiling", "target"):
+            if row[limit] > old[limit]:
+                errors.append(f"{name}: {limit} {row[limit]} exceeds the ratcheted {old[limit]}")
+    return errors
+
+
 def evaluate(budget, measured, mode):
     rows = []
     for name in METRICS:
@@ -227,6 +245,11 @@ def main(argv):
         print(json.dumps({"revision": revision, "metrics": measured}, indent=2))
         return 0
     errors = validate_budget(budget)
+    if not errors:
+        parents = ["HEAD"] if args.rev == "INDEX" else ledger.git("show", "-s", "--format=%P", revision).decode().split()
+        for parent in parents:
+            previous = read_blob(parent, "docs/proposals/sync-simplicity-budget.json")
+            errors.extend(validate_ratchet(budget, json.loads(previous) if previous else None))
     notes = []
     has_adopted = subprocess.run(["git", "cat-file", "-e", ADOPTED + "^{commit}"], cwd=ROOT).returncode == 0
     if args.verify_adopted and not has_adopted:

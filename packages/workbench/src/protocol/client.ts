@@ -3,8 +3,6 @@ import type {
   AssetPreviewMetadata,
   AssetPreviewRepresentation,
   CatalogBatch,
-  CatalogKnownSession,
-  CatalogKnownWorkspace,
   HelloResult,
   LiveFrame,
   PeerWelcome,
@@ -41,7 +39,7 @@ import {
 } from "../dataplane";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncPart, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES, readMessages } from "./sync";
-import { directoryBatchFromSync, directorySyncHints, isSessionRead, readViewReply, syncReadForRequest, viewData, type ReplyData, type ReplyKind } from "./sync-views";
+import { directoryBatchFromSync, isSessionRead, readViewReply, syncReadForRequest, viewData, type ReplyData, type ReplyKind } from "./sync-views";
 import {
   CALL_METHOD,
   WEB_PROTOCOL_VERSION,
@@ -275,7 +273,7 @@ interface Recovery {
   retryDelay: number;
 }
 export interface CatalogHandlers {
-  known(): {sessions: CatalogKnownSession[]; workspaces: CatalogKnownWorkspace[]};
+  known(): Record<string, string>;
   onBatch(batch: CatalogBatch): void;
   onUnavailable(error?: unknown): void;
 }
@@ -304,7 +302,9 @@ type TerminalRequest =
   | { type: "pty.resize"; payload: { ptyId: string; cols: number; rows: number } }
   | { type: "pty.close"; payload: { ptyId: string } };
 
-type ClientRequest = Request | TerminalRequest;
+type ClientRequest = Request | TerminalRequest | { type: "unsubscribe"; payload: { sessionId: string } };
+type ClientReply = Reply | { type: "pty"; data: { ptyId: string } };
+type CallOptions = { timeoutMs?: number };
 
 interface TerminalStream {
   endpoint: DataEndpoint;
@@ -321,7 +321,7 @@ interface PendingCall {
   queuedAt: number;
   request: ClientRequest;
   bytes: number;
-  resolve(value: Reply | undefined): void;
+  resolve(value: ClientReply | undefined): void;
   reject(error: unknown): void;
   queueTimer: ReturnType<typeof setTimeout> | null;
   started: boolean;
@@ -647,7 +647,7 @@ export class Client {
     this.setState("closed");
   }
 
-  async call(request: ClientRequest, options: { timeoutMs?: number } = {}): Promise<Reply | undefined> {
+  async call(request: ClientRequest, options: CallOptions = {}): Promise<ClientReply | undefined> {
     if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) throw new Error("request deadline must be positive");
     // Decide before opening an operation. A failed operation is never retried
     // on another owner: it may already have executed on the daemon.
@@ -693,7 +693,7 @@ export class Client {
       });
       throw new ClientQueueFullError();
     }
-    return new Promise<Reply | undefined>((resolve, reject) => {
+    return new Promise<ClientReply | undefined>((resolve, reject) => {
       const pending: PendingCall = {
         id,
         operation,
@@ -1025,7 +1025,7 @@ export class Client {
       progress();
       try {
         const request: SyncRead = { scope: "directory", watch: true, known: null,
-          knownItems: directorySyncHints(subscription.handlers.known()) };
+          knownItems: subscription.handlers.known() };
         const body = encoder.encode(JSON.stringify(request));
         if (body.byteLength > MAX_SYNC_MESSAGE_BYTES) throw new ClientRequestTooLargeError();
         const stream = this.requireReadyEndpoint().open({
@@ -1606,7 +1606,7 @@ export class Client {
     request: ClientRequest,
     timeoutMs?: number,
     requestId = diagnosticId("internal"),
-  ): Promise<Reply | undefined> {
+  ): Promise<ClientReply | undefined> {
     const budget = timeoutMs ?? this.options.requestTimeoutMs ?? 60_000;
     if (isTerminalRequest(request)) return this.terminalCall(endpoint, request, budget);
     if (request.type === "subscribe") return this.openLive(endpoint, request.payload, budget);
@@ -1782,7 +1782,7 @@ export class Client {
     for (const listener of this.ptyListeners) this.callListener(() => listener(ptyId, data));
   }
 
-  private async terminalCall(endpoint: DataEndpoint, request: TerminalRequest, budget: number): Promise<Reply> {
+  private async terminalCall(endpoint: DataEndpoint, request: TerminalRequest, budget: number): Promise<ClientReply> {
     if (request.type === "pty.open") {
       const opened = this.openTerminalStream(endpoint, { type: "open", ...request.payload }, budget);
       return { type: "pty", data: { ptyId: await opened.ready } };
