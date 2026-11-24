@@ -141,7 +141,6 @@ mod tests {
     fn every_request_variant_parses_from_its_wire_name() {
         let cases = [
             json!({"type": "session.send", "payload": {"sessionId": "s", "text": "go"}}),
-            json!({"type": "git.commit", "payload": {"workspaceId": "w", "message": "m"}}),
             json!({"type": "session.fork", "payload": {"sessionId": "s", "turnId": "t"}}),
             json!({"type": "session.fork", "payload": {
                 "sessionId": "s", "turnId": "t", "workspaceId": "w", "tags": ["Max"]
@@ -166,6 +165,13 @@ mod tests {
         assert!(matches!(
             rename.decode().unwrap(),
             CallOperation::Native(registry::NativeAction::WorkspaceRename(_))
+        ));
+        let commit =
+            Call::from_arguments("git.commit", json!({"workspaceId": "w", "message": "m"}))
+                .unwrap();
+        assert!(matches!(
+            commit.decode().unwrap(),
+            CallOperation::Native(registry::NativeAction::GitCommit(args)) if args.paths.is_empty()
         ));
     }
 

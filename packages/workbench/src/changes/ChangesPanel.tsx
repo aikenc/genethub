@@ -1,8 +1,13 @@
-import type { GitChangeKind, GitStatus } from "@genehub/proto";
-import { useEffect, useRef, useState } from "react";
+import type { GitChangeKind } from "@genehub/proto";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
+import { collectBody } from "../dataplane/exchange";
+import { MAX_RPC_BODY_BYTES, ProtocolError_ } from "../protocol/client";
 import { gitStatusFromSync } from "../protocol/sync";
 import { currentWorkspace, useWorkbench } from "../session/store";
+
+const noSnapshot = () => undefined;
+const noSubscription = () => () => {};
 
 /**
  * What the agent actually changed, and a way to commit it.
@@ -14,7 +19,6 @@ import { currentWorkspace, useWorkbench } from "../session/store";
 export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const client = useWorkbench(state => state.client);
   const target = useWorkbench(state => workspaceId ?? currentWorkspace(state));
-  const [git, setGit] = useState<GitStatus | null>(null);
   const [diff, setDiff] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const owner = useRef({ client, target });
@@ -24,41 +28,40 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    setGit(null);
-    setDiff(null);
-    setSelected(null);
-    setError(null);
-    if (!client || !target) return;
-    return client.watchScope("git-status", { query: { workspaceId: target }, onError: setError }).subscribe(objects => {
-      setGit(gitStatusFromSync(objects));
-      setError(null);
-    });
-  }, [client, target]);
+  const status = useMemo(() => client && target
+    ? client.watchScope("git-status", { query: { workspaceId: target }, onError: setError })
+    : null, [client, target]);
+  const objects = useSyncExternalStore(status?.subscribe ?? noSubscription, status?.snapshot ?? noSnapshot, noSnapshot);
+  const git = objects && !objects.has("error") ? gitStatusFromSync(objects) : null;
 
-  const refreshGit = async () => {
-    if (!client || !target) return;
-    try {
-      const status = gitStatusFromSync(await client.readScope("git-status", { workspaceId: target }));
-      if (owner.current.client !== client || owner.current.target !== target) return;
-      setGit(status);
-      setError(null);
-    } catch (cause) { setError(String(cause)); }
-  };
+  useEffect(() => { setDiff(null); setSelected(null); setError(null); }, [client, target]);
+  useEffect(() => { if (objects && !objects.has("error")) setError(null); }, [objects]);
+  const refreshGit = () => void status?.refresh().catch(cause => setError(String(cause)));
 
   const loadDiff = async (path?: string) => {
     if (!client || !target) return;
     const sequence = ++diffSequence.current;
     try {
-      const reply = await client.call({ type: "git.diff", payload: { workspaceId: target, path: path ?? null } });
-      if (owner.current.client !== client || owner.current.target !== target || sequence !== diffSequence.current) return;
-      if (reply?.type === "gitDiff") setDiff(reply.data.diff);
-    } catch (cause) { setError(String(cause)); }
+      const stream = client.stream({ method: "git.diff", metadata: { workspaceId: target, path: path ?? null },
+        bodyLength: 0, timeoutMs: 60_000 }, "bulk");
+      try {
+        await stream.finish();
+        const head = await stream.responseHead;
+        if (head.error) throw new ProtocolError_(head.error);
+        if (head.status !== 200) throw new Error("读取文件差异失败");
+        const data = await collectBody(stream.body(), MAX_RPC_BODY_BYTES);
+        if (owner.current.client === client && owner.current.target === target && sequence === diffSequence.current)
+          setDiff(new TextDecoder().decode(data));
+      } finally { stream.reset(); }
+    } catch (cause) {
+      if (owner.current.client === client && owner.current.target === target && sequence === diffSequence.current)
+        setError(String(cause));
+    }
   };
 
   const commit = async (message: string) => {
     if (!client || !target) return;
-    await client.call({ type: "git.commit", payload: { workspaceId: target, message, paths: [] } });
+    await client.act("git.commit", { workspaceId: target, message, paths: [] });
     if (owner.current.client === client && owner.current.target === target) {
       diffSequence.current += 1;
       setDiff(null);

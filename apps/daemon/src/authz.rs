@@ -125,6 +125,7 @@ pub enum StreamMethod {
     /// Provider-neutral speech-to-text duplex flow.
     SpeechTranscribe,
     ServicePreview,
+    GitDiff,
 }
 
 impl StreamMethod {
@@ -138,6 +139,7 @@ impl StreamMethod {
             "service.preview" => Some(StreamMethod::ServicePreview),
             "shell.run" => Some(StreamMethod::ShellRun),
             "file.read" => Some(StreamMethod::FileRead),
+            "git.diff" => Some(StreamMethod::GitDiff),
             "rtc.negotiate" => Some(StreamMethod::RtcNegotiate),
             "rtc.config" => Some(StreamMethod::RtcConfig),
             genehub_proto::SPEECH_TRANSCRIBE_METHOD => Some(StreamMethod::SpeechTranscribe),

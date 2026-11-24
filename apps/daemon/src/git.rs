@@ -114,37 +114,23 @@ fn parse_status(raw: &str) -> Vec<GitChange> {
         let worktree = bytes[1] as char;
         let path = entry[3..].to_string();
 
-        // A rename entry is followed by its original path, which we consume so
-        // it is not mistaken for another change.
-        if index == 'R' || worktree == 'R' {
-            let _ = fields.next();
-            changes.push(GitChange {
-                path,
-                kind: GitChangeKind::Renamed,
-                staged: index != ' ',
-            });
-            continue;
-        }
-
-        if index == '?' && worktree == '?' {
-            changes.push(GitChange {
-                path,
-                kind: GitChangeKind::Untracked,
-                staged: false,
-            });
-            continue;
-        }
-
-        // The worktree column wins when both are set: it is the newer state.
-        let (code, staged) = if worktree != ' ' {
-            (worktree, false)
-        } else {
-            (index, true)
-        };
-        let kind = match code {
-            'A' => GitChangeKind::Added,
-            'D' => GitChangeKind::Deleted,
-            _ => GitChangeKind::Modified,
+        let (kind, staged) = match (index, worktree) {
+            ('R', _) | (_, 'R') => {
+                // The next field is the original path.
+                fields.next();
+                (GitChangeKind::Renamed, index != ' ')
+            }
+            ('?', '?') => (GitChangeKind::Untracked, false),
+            _ => {
+                // The worktree column wins when it has a newer change.
+                let staged = worktree == ' ';
+                let kind = match if staged { index } else { worktree } {
+                    'A' => GitChangeKind::Added,
+                    'D' => GitChangeKind::Deleted,
+                    _ => GitChangeKind::Modified,
+                };
+                (kind, staged)
+            }
         };
         changes.push(GitChange { path, kind, staged });
     }
@@ -152,7 +138,7 @@ fn parse_status(raw: &str) -> Vec<GitChange> {
 }
 
 pub async fn diff(root: &Path, path: Option<&str>) -> Result<String> {
-    let mut args = vec!["diff", "HEAD", "--no-color"];
+    let mut args = vec!["diff", "--no-color", "HEAD"];
     if let Some(path) = path {
         args.push("--");
         args.push(path);
@@ -163,11 +149,7 @@ pub async fn diff(root: &Path, path: Option<&str>) -> Result<String> {
         // back to the index. Returning an error here would make a fresh repo
         // look broken.
         _ => {
-            let mut args = vec!["diff", "--no-color"];
-            if let Some(path) = path {
-                args.push("--");
-                args.push(path);
-            }
+            args.remove(2);
             git(root, &args).await
         }
     }

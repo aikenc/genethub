@@ -19,8 +19,8 @@ import { browserHost } from "../host";
 type ScopeFixture =
   | { type: "file.tree"; payload: { workspaceId: string; path?: string | null; depth?: number } }
   | { type: "git.status"; payload: { workspaceId: string } };
-type PanelFixture = Request | NativeAction | { type: "update.check"; payload: UpdateComponent } | { type: "update.download"; payload: null } | { type: "settings" | "hub-status" | "speech.runtime.probe" } | ScopeFixture | { type: "log.tail"; payload: { name: string | null } };
-type PanelReply = Reply | { type: "hubStatus"; data: import("@genehub/proto").HubStatus } | { type: "update"; data: UpdateStatus } | { type: "speechRuntimeStatus"; data: import("@genehub/proto").SpeechRuntimeStatus } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "log"; data: import("@genehub/proto").LogTail } | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus };
+type PanelFixture = Request | NativeAction | { type: "update.check"; payload: UpdateComponent } | { type: "update.download"; payload: null } | { type: "settings" | "hub-status" | "speech.runtime.probe" } | ScopeFixture | { type: "git.diff"; payload: { workspaceId: string; path: string | null } } | { type: "log.tail"; payload: { name: string | null } };
+type PanelReply = Reply | { type: "hubStatus"; data: import("@genehub/proto").HubStatus } | { type: "update"; data: UpdateStatus } | { type: "speechRuntimeStatus"; data: import("@genehub/proto").SpeechRuntimeStatus } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "log"; data: import("@genehub/proto").LogTail } | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus } | { type: "gitDiff"; data: { diff: string } } | { type: "gitCommit"; data: { commit: string } };
 type ScopeObjects = ReadonlyMap<string, unknown>;
 
 function scopeRows(reply: PanelReply | undefined): ScopeObjects {
@@ -62,19 +62,33 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       calls.push(request);
       const reply = answer(request);
       if (reply?.type === "settings") for (const listener of settingsListeners) listener(reply.data);
+      if (request.type === "git.commit" && reply?.type === "gitCommit") {
+        for (const publish of observed) publish();
+        return reply.data.commit;
+      }
       return reply?.type === "update" ? reply.data : null;
     },
     call: async (request: Request) => {
       calls.push(request);
       const result = answer(request);
-      if (request.type === "git.commit" && result?.type === "gitCommit") {
-        for (const publish of observed) publish();
-      }
       if (result?.type === "settings") {
         for (const listener of settingsListeners) listener(result.data);
         return { type: "ack" };
       }
       return result;
+    },
+    stream: ({ method, metadata }: { method: string; metadata: { workspaceId: string; path: string | null } }) => {
+      if (method !== "git.diff") throw new Error(`unexpected exchange ${method}`);
+      const request = { type: method, payload: metadata } as const;
+      calls.push(request);
+      const reply = answer(request);
+      if (reply?.type !== "gitDiff") throw new Error("git diff fixture missing");
+      return {
+        finish: async () => {},
+        responseHead: Promise.resolve({ status: 200 }),
+        async *body() { yield new TextEncoder().encode(reply.data.diff); },
+        reset: () => {},
+      };
     },
     readScope: async (scope: string, payload?: ScopeFixture["payload"] | { name: string | null }) => {
       if (scope === "file-tree" || scope === "git-status") {
@@ -99,8 +113,15 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
         const objects = reply?.type === "hubStatus" ? new Map([["status", reply.data]]) : undefined;
         return { snapshot: () => objects, subscribe: () => () => {} };
       }
-      return { subscribe: (listener: (rows: ScopeObjects) => void) =>
-        observe(scopeRequest(scope, options.query), reply => { if (reply) listener(scopeRows(reply)); }),
+      let snapshot: ScopeObjects | undefined;
+      return {
+        snapshot: () => snapshot,
+        subscribe: (listener: (rows: ScopeObjects) => void) => observe(scopeRequest(scope, options.query), reply => {
+          if (!reply) return;
+          snapshot = scopeRows(reply);
+          listener(snapshot);
+        }),
+        refresh: async () => { for (const publish of observed) publish(); },
       };
     },
     observeView: () => () => {},

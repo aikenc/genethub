@@ -263,20 +263,6 @@ pub enum Request {
         #[serde(flatten)]
         edit: FileEdit,
     },
-    // -- git ---------------------------------------------------------------
-    #[serde(rename = "git.diff", rename_all = "camelCase")]
-    GitDiff {
-        workspace_id: String,
-        path: Option<String>,
-    },
-    #[serde(rename = "git.commit", rename_all = "camelCase")]
-    GitCommit {
-        workspace_id: String,
-        message: String,
-        /// Empty means "everything currently changed".
-        #[serde(default)]
-        paths: Vec<String>,
-    },
 }
 
 macro_rules! action_arguments {
@@ -359,6 +345,13 @@ action_arguments! {
         pub operation: WorkspaceLifecycle,
         #[ts(optional)]
         pub stop: Option<bool>,
+    }
+    GitCommitArgs {
+        pub workspace_id: String,
+        pub message: String,
+        /// Empty means all current changes.
+        #[serde(default)]
+        pub paths: Vec<String>,
     }
     DirectoryMkdirArgs {
         pub parent: String,
@@ -446,14 +439,6 @@ pub enum Reply {
     SessionArtifactUpload(SessionArtifactUpload),
     SessionArtifact(SessionArtifactBundle),
     AccessSetup(AccessSetupResult),
-    #[serde(rename_all = "camelCase")]
-    GitDiff {
-        diff: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    GitCommit {
-        commit: String,
-    },
     /// Nothing to return, but the call succeeded.
     Ack,
 }

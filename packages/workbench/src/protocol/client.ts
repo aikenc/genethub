@@ -2633,9 +2633,7 @@ function diagnosticContext(request: QueuedRequest): ClientDiagnosticDetail {
     case "unsubscribe":
       return { sessionId: request.payload.sessionId };
     case "file.edit":
-    case "git.diff":
       return {workspaceId: request.payload.workspaceId, path: "path" in request.payload ? request.payload.path ?? null : null};
-    case "git.commit":
     case "pty.open":
     case "session.create":
       return { workspaceId: request.payload.workspaceId };

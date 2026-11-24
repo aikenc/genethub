@@ -1,3 +1,6 @@
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { act } from "../../framework/drivers/client.ts";
 import { gitStatusFromSync } from "@genehub/workbench/client";
 import type { GitStatus } from "@genehub/proto";
 import { defineJourney } from "../../framework/public.ts";
@@ -36,18 +39,30 @@ defineJourney(
         status.changes.some((change) => change.path.includes("result.txt")),
         "result.txt missing from git.status",
       );
-      const commit = await result.client.call({
-        type: "git.commit",
-        payload: { workspaceId: result.workspaceId, message: "add result", paths: [] },
+      const commit = await act(result.client, "git.commit", {
+        workspaceId: result.workspaceId, message: "add result", paths: [],
       });
-      t.assertions.assert(
-        commit?.type === "gitCommit" && commit.data.commit.length === 40,
-        "git.commit did not return a SHA",
-      );
+      t.assertions.assert(commit.length === 40, "git.commit did not return a SHA");
       await t.tools.waitUntil(() => observed?.clean === true, 10000);
       t.assertions.assert(!observationError, "git observation reported an error");
       const after = gitStatusFromSync(await result.client.readScope("git-status", { workspaceId: result.workspaceId }));
       t.assertions.assert(after.clean, "tree dirty after commit");
+      await writeFile(join(result.workspaceRoot, "result.txt"), "DONE\n修改已验证\n");
+      const stream = result.client.stream({
+        method: "git.diff", metadata: { workspaceId: result.workspaceId, path: "result.txt" },
+        bodyLength: 0, timeoutMs: 10_000,
+      });
+      try {
+        await stream.finish();
+        const head = await stream.responseHead;
+        t.assertions.assert(head.status === 200, "the patch request was refused");
+        const chunks: Buffer[] = [];
+        for await (const chunk of stream.body()) chunks.push(Buffer.from(chunk));
+        const patch = Buffer.concat(chunks).toString("utf8");
+        t.assertions.assert(patch.includes("diff --git a/result.txt b/result.txt") &&
+          patch.includes("+修改已验证"), "git.diff did not return the UTF-8 patch");
+      } finally { stream.reset(); }
+
     } finally {
       stop();
       result.client.close();

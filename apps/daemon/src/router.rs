@@ -678,6 +678,23 @@ pub(crate) async fn peer_identity(
     }
 }
 
+async fn commit_workspace(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: genehub_proto::GitCommitArgs,
+) -> Result<String, ProtocolError> {
+    let workspace = state
+        .workspaces
+        .get(&args.workspace_id)
+        .await
+        .map_err(protocol_failure)?;
+    let commit = git::commit(&workspace.root, &args.message, &args.paths)
+        .await
+        .map_err(protocol_failure)?;
+    state.workspace_views.changed(&args.workspace_id);
+    Ok(commit)
+}
+
 async fn configure_file_access(
     state: &Shared,
     _: &crate::authz::Principal,
@@ -1188,19 +1205,6 @@ async fn dispatch(
             state.workspace_views.changed(&workspace_id);
             result.map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
-
-        Request::GitDiff { workspace_id, path } => Box::pin(async move {
-            let workspace = state.workspaces.get(&workspace_id).await.map_err(protocol_failure)?;
-            git::diff(&workspace.root, path.as_deref()).await
-                .map(|diff| Reply::GitDiff { diff }).map_err(protocol_failure)
-        }).await,
-
-        Request::GitCommit { workspace_id, message, paths } => Box::pin(async move {
-            let workspace = state.workspaces.get(&workspace_id).await.map_err(protocol_failure)?;
-            let commit = git::commit(&workspace.root, &message, &paths).await.map_err(protocol_failure)?;
-            state.workspace_views.changed(&workspace_id);
-            Ok(Reply::GitCommit { commit })
-        }).await,
     }
 }
 
@@ -1403,8 +1407,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::SessionRespondPermission { .. } => Some("session.respondPermission"),
         Request::SessionAsk { .. } => Some("session.ask"),
         Request::FileEdit { .. } => Some("file.edit"),
-        Request::GitDiff { .. } => Some("git.diff"),
-        Request::GitCommit { .. } => Some("git.commit"),
         _ => None,
     }
 }

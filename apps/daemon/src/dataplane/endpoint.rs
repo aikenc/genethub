@@ -1001,6 +1001,7 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
         }
         StreamMethod::ShellRun => crate::dataplane::exec::handle(stream, services).await,
         StreamMethod::FileRead => crate::dataplane::file_read::handle(stream, services).await,
+        StreamMethod::GitDiff => super::file_read::git_diff(stream, services).await,
         StreamMethod::RtcNegotiate => crate::dataplane::rtc::handle(stream, services).await,
         StreamMethod::RtcConfig => crate::dataplane::rtc::config_handle(stream, services).await,
         StreamMethod::SpeechTranscribe => crate::speech::handle(stream, services).await,
@@ -1165,14 +1166,9 @@ fn diagnostic_field(metadata: &serde_json::Value, key: &str, limit: usize) -> Op
 }
 
 fn support_stream_operation(method: &str) -> Option<&'static str> {
-    match method {
-        "asset.preview" => Some("asset.preview"),
-        "service.preview" => Some("service.preview"),
-        "rtc.negotiate" => Some("rtc.negotiate"),
-        "shell.run" => Some("shell.run"),
-        "file.read" => Some("file.read"),
-        _ => None,
-    }
+    ["asset.preview", "service.preview", "rtc.negotiate", "shell.run", "file.read", "git.diff"]
+        .into_iter()
+        .find(|operation| *operation == method)
 }
 
 fn support_status_code(status: Option<u16>, transport_error: bool) -> Option<&'static str> {
@@ -1187,7 +1183,7 @@ fn support_status_code(status: Option<u16>, transport_error: bool) -> Option<&'s
     }
 }
 
-async fn send_reply(stream: &mut ServerStream, reply: Result<Vec<u8>, ProtocolError>) -> Result<()> {
+pub(super) async fn send_reply(stream: &mut ServerStream, reply: Result<Vec<u8>, ProtocolError>) -> Result<()> {
     let body = match reply {
         Ok(body) => body,
         Err(error) => return send_protocol_error(stream, error).await,

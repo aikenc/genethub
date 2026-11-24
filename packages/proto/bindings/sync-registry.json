@@ -54,6 +54,7 @@
       "workspace.addRoot",
       "workspace.rename",
       "workspace.lifecycle",
+      "git.commit",
       "directory.mkdir"
     ],
     "receipts": {
@@ -95,6 +96,7 @@
       "workspace.addRoot",
       "workspace.rename",
       "workspace.lifecycle",
+      "git.commit",
       "directory.mkdir"
     ],
     "subjects": [
@@ -207,5 +209,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 49
+  "webProtocol": 50
 }

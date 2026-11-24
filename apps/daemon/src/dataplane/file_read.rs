@@ -15,6 +15,35 @@ use sha2::{Digest, Sha256};
 use super::endpoint::{send_error, PeerServices, ServerStream};
 use crate::transfer::wire::{FileIdentity, FileReadHead, FileReadRequest};
 
+pub(super) async fn git_diff(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DiffQuery {
+        workspace_id: String,
+        path: Option<String>,
+    }
+    stream.read_body(0).await?;
+    let query: DiffQuery = match serde_json::from_value(stream.head.metadata.clone()) {
+        Ok(query) => query,
+        Err(error) => {
+            return send_error(stream, 400, ErrorCode::BadRequest, error.to_string()).await
+        }
+    };
+    let diff = async {
+        let workspace = services.state.workspaces.get(&query.workspace_id).await?;
+        crate::git::diff(&workspace.root, query.path.as_deref()).await
+    }
+    .await;
+    if !services.admission_valid() {
+        return send_error(stream, 401, ErrorCode::Unauthorized, "connection authorization revoked").await;
+    }
+    super::endpoint::send_reply(
+        stream,
+        diff.map(String::into_bytes).map_err(crate::router::protocol_failure),
+    )
+    .await
+}
+
 const READ_STEP_BYTES: usize = 256 * 1024;
 
 pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) -> Result<()> {

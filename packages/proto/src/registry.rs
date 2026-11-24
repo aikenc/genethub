@@ -164,6 +164,7 @@ macro_rules! native_sync_actions {
             "workspace.addRoot" => (WorkspaceAddRoot, WorkspaceAddRootArgs, add_workspace_root, "", false => WorkspaceInfo);
             "workspace.rename" => (WorkspaceRename, WorkspaceRenameArgs, rename_workspace, "", false => WorkspaceInfo);
             "workspace.lifecycle" => (WorkspaceLifecycle, WorkspaceLifecycleArgs, workspace_lifecycle, "", false => ());
+            "git.commit" => (GitCommit, GitCommitArgs, commit_workspace, "", false => String);
             "directory.mkdir" => (DirectoryMkdir, DirectoryMkdirArgs, create_directory, "", false => ());
         }
     };
@@ -199,7 +200,7 @@ macro_rules! register_actions {
 }
 use crate::{
     AgentSelectionPreferences, AgentSpaceConfigureArgs, DeviceClaimArgs, DeviceRemoteChange,
-    DeviceRevokeArgs, DirectoryMkdirArgs, FileAccessConfigureArgs, HubConnectionTarget, HubEnrollment,
+    DeviceRevokeArgs, DirectoryMkdirArgs, FileAccessConfigureArgs, GitCommitArgs, HubConnectionTarget, HubEnrollment,
     ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
     SessionCreateArgs, SessionDraftsArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs,
     SessionSwitchAgentArgs, UpdateComponent, WorkspaceAddRootArgs,
