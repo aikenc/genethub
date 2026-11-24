@@ -63,88 +63,12 @@ pub const RESERVED: [&str; 26] = [
     "preview",
 ];
 
-pub(crate) const ROUTABLE: [&str; 61] = [
-    "sync",
-    "call",
-    "stream",
-    "context",
-    "provider.list",
-    "provider.configure",
-    "provider.get",
-    "provider.verify",
-    "shell",
-    "workspace.open",
-    "workspace.add-root",
-    "file-access.list",
-    "file-access.configure",
-    "access.status",
-    "access.request",
-    "process.list",
-    "process.kill",
-    "process.killAll",
-    "workspace.list",
-    "workspace.show",
-    "session.list",
-    "session.get",
-    "session.inspect",
-    "session.narrative",
-    "session.rounds",
-    "session.trunks",
-    "session.trunk",
-    "session.blob",
-    "session.context",
-    "session.send",
-    "session.ask",
-    "session.respond",
-    "session.interrupt",
-    "session.close",
-    "session.archive",
-    "session.label",
-    "session.describe",
-    "session.model",
-    "agent.list",
-    "agent.run",
-    "agent.show",
-    "agent.action",
-    "agent.reload",
-    "agent.reset",
-    "agent.test",
-    "agent.logs",
-    "device.list",
-    "device.invite",
-    "device.revoke",
-    "client.list",
-    "client.attach",
-    "client.status",
-    "client.result",
-    "client.inspect",
-    "client.eval",
-    "client.act",
-    "client.events",
-    "client.screenshot",
-    "client.reload",
-    "client.revoke",
-    "preview.feedback",
-];
-
-const STATIC: [&str; 2] = ["schema", "capabilities"];
-
-/// Commands that carry a working directory. Everything else rejects `--cwd`
-/// rather than accepting and ignoring it.
-const TAKES_CWD: [&str; 2] = ["agent.run", "shell"];
-
 pub fn routing(command: &str) -> Routing {
-    if STATIC.contains(&command) {
-        Routing::Static
-    } else if ROUTABLE.contains(&command) {
-        Routing::Routable
-    } else {
-        Routing::LocalOnly
-    }
+    super::query::command_metadata(command).map_or(Routing::LocalOnly, |metadata| metadata.routing)
 }
 
 pub fn accepts_cwd(command: &str) -> bool {
-    TAKES_CWD.contains(&command)
+    super::query::command_metadata(command).is_some_and(|metadata| metadata.cwd)
 }
 
 /// The canonical dotted name for an argument list, used to look up routing and

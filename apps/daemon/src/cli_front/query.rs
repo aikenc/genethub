@@ -15,52 +15,6 @@ use super::output::{self, CliFailure, CLI_SCHEMA};
 use super::rpc::{ConnectError, Refusal, Rpc, RpcError};
 use super::target::{self, Routing, Selection};
 
-/// Commands that change something on the target machine. Read by agents that
-/// need to know what is safe to retry, so it is a property of the command
-/// rather than a judgement made at each call site.
-fn mutates(name: &str) -> bool {
-    if name.starts_with("client.") {
-        return !matches!(name, "client.list" | "client.status");
-    }
-    matches!(
-        name,
-        "shell"
-            | "call"
-            | "stream"
-            | "update.live"
-            | "update.app"
-            | "space.open"
-            | "provider.configure"
-            | "provider.verify"
-            | "file.download"
-            | "file.transfer.cancel"
-            | "process.kill"
-            | "process.killAll"
-            | "agent.run"
-            | "agent.action"
-            | "agent.reload"
-            | "agent.reset"
-            | "session.send"
-            | "session.ask"
-            | "session.respond"
-            | "session.interrupt"
-            | "session.close"
-            | "session.archive"
-            | "session.label"
-            | "session.describe"
-            | "session.model"
-            | "workspace.remove"
-            | "workspace.terminate"
-            | "workspace.resume"
-            | "machine.pair"
-            | "machine.forget"
-            | "device.invite"
-            | "device.revoke"
-            | "speech.runtime.register"
-            | "speech.runtime.unregister"
-    )
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Query {
     Schema {
@@ -1453,13 +1407,15 @@ fn capabilities_data() -> Value {
                 .collect::<Vec<_>>(),
             "inferred": false,
         },
-        "commands": command_names().iter().map(|name| json!({
-            "name": name,
-            "requiresDaemon": command_schema(name)["requiresDaemon"],
-            "mutation": mutates(name),
-            "routable": matches!(target::routing(name), Routing::Routable),
-            "streaming": streams(name),
-        })).collect::<Vec<_>>(),
+        "commands": command_names().iter().map(|name| {
+            let (_, requires_daemon, _) = command_input(name);
+            let metadata = command_metadata(name).expect("cataloged command");
+            json!({
+                "name": name, "requiresDaemon": requires_daemon,
+                "mutation": metadata.mutates(), "routable": metadata.routing == Routing::Routable,
+                "streaming": metadata.streams(),
+            })
+        }).collect::<Vec<_>>(),
     })
 }
 
@@ -1472,10 +1428,58 @@ fn schema_data(command: Option<&str>) -> Value {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CommandBehavior {
+    Read,
+    Write,
+    ReadStream,
+    WriteStream,
+}
+
+pub(super) struct CommandMetadata {
+    pub routing: Routing,
+    pub cwd: bool,
+    behavior: CommandBehavior,
+}
+
+impl CommandMetadata {
+    fn mutates(&self) -> bool {
+        matches!(
+            self.behavior,
+            CommandBehavior::Write | CommandBehavior::WriteStream
+        )
+    }
+
+    fn streams(&self) -> bool {
+        matches!(
+            self.behavior,
+            CommandBehavior::ReadStream | CommandBehavior::WriteStream
+        )
+    }
+}
+
+macro_rules! takes_cwd {
+    () => {
+        false
+    };
+    (cwd) => {
+        true
+    };
+}
+
 macro_rules! command_catalog {
-    ($name:ident; $($( $command:literal )|+ => $input:expr),+ $(,)?) => {
+    ($name:ident; $($( $command:literal ($routing:ident, $behavior:ident $(, $cwd:ident)?) )|+ => $input:expr),+ $(,)?) => {
         fn command_names() -> &'static [&'static str] {
             &[$($($command,)+)+]
+        }
+        pub(super) fn command_metadata(name: &str) -> Option<CommandMetadata> {
+            match name {
+                $($($command => Some(CommandMetadata {
+                    routing: Routing::$routing, cwd: takes_cwd!($($cwd)?),
+                    behavior: CommandBehavior::$behavior,
+                }),)+)+
+                _ => None,
+            }
         }
         fn command_input($name: &str) -> (&'static str, bool, Value) {
             match $name {
@@ -1489,27 +1493,27 @@ macro_rules! command_catalog {
 // CLI discovery and schema share one catalogue in the published command order.
 command_catalog! {
     name;
-        "schema" => (
+        "schema" (Static, Read) => (
             "genet schema [command]",
             false,
             object_input(json!({"command": {"type": "string"}}), &[]),
         ),
-        "status" | "daemon.status" => (
+        "status" (LocalOnly, Read) | "daemon.status" (LocalOnly, Read) => (
             if name == "status" { "genet status" } else { "genet daemon status" },
             false,
             object_input(json!({}), &[]),
         ),
-        "context" => ("genet context", true, object_input(json!({}), &[])),
-        "capabilities" => ("genet capabilities", false, object_input(json!({}), &[])),
-        "update.check" => ("genet update check",true,object_input(json!({}),&[])),
-        "update.live" | "update.app" => ("genet update live|app [--request-id <id>] [--resume-session <id>] [--wait]",true,object_input(json!({"requestId":{"type":"string"},"resumeSession":{"type":"string"},"wait":{"type":"boolean"}}),&[])),
-        "update.status" => ("genet update status --request-id <id> [--wait]",false,object_input(json!({"requestId":{"type":"string"},"wait":{"type":"boolean"}}),&["requestId"])),
-        "provider.list" => ("genet provider list", true, object_input(json!({}), &[])),
-        "provider.configure" => ("genet provider configure <id> --session <id> --action <stable-id> --base-url <url> --dialect <openai|anthropic> --label <name> [--model <id>]", true,
+        "context" (Routable, Read) => ("genet context", true, object_input(json!({}), &[])),
+        "capabilities" (Static, Read) => ("genet capabilities", false, object_input(json!({}), &[])),
+        "update.check" (LocalOnly, Read) => ("genet update check",true,object_input(json!({}),&[])),
+        "update.live" (LocalOnly, Write) | "update.app" (LocalOnly, Write) => ("genet update live|app [--request-id <id>] [--resume-session <id>] [--wait]",true,object_input(json!({"requestId":{"type":"string"},"resumeSession":{"type":"string"},"wait":{"type":"boolean"}}),&[])),
+        "update.status" (LocalOnly, Read) => ("genet update status --request-id <id> [--wait]",false,object_input(json!({"requestId":{"type":"string"},"wait":{"type":"boolean"}}),&["requestId"])),
+        "provider.list" (Routable, Read) => ("genet provider list", true, object_input(json!({}), &[])),
+        "provider.configure" (Routable, Write) => ("genet provider configure <id> --session <id> --action <stable-id> --base-url <url> --dialect <openai|anthropic> --label <name> [--model <id>]", true,
             object_input(json!({"providerId":{"type":"string"},"sessionId":{"type":"string"},"actionId":{"type":"string"},"baseUrl":{"type":"string"},"dialect":{"enum":["openai","anthropic"]},"label":{"type":"string"},"models":{"type":"array","items":{"type":"string"}}}), &["providerId","sessionId","actionId","baseUrl","dialect","label"])),
-        "provider.get" | "provider.verify" => ("genet provider <get|verify> <action-id> --session <session-id>", true,
+        "provider.get" (Routable, Read) | "provider.verify" (Routable, Write) => ("genet provider <get|verify> <action-id> --session <session-id>", true,
             object_input(json!({"actionId":{"type":"string"},"sessionId":{"type":"string"}}), &["actionId","sessionId"])),
-        "shell" => (
+        "shell" (Routable, WriteStream, cwd) => (
             "genet shell [--workspace <id> | --cwd <dir>] [--machine <id>] [--env NAME=VALUE]... \
              [--timeout <s>] [--max-output <bytes>] -- <command> [args...]",
             true,
@@ -1553,7 +1557,7 @@ command_catalog! {
                 &["argv"],
             ),
         ),
-        "file.download" => (
+        "file.download" (LocalOnly, WriteStream) => (
             "genet file download --from <machineId> <source> <destination> [--overwrite] \
              [--no-wait] [--timeout <s>]",
             true,
@@ -1588,22 +1592,22 @@ command_catalog! {
                 &["from", "source", "destination"],
             ),
         ),
-        "file.transfer.status" => (
+        "file.transfer.status" (LocalOnly, Read) => (
             "genet file transfer status [<transferId>]",
             true,
             object_input(json!({"transferId": {"type": ["string", "null"]}}), &[]),
         ),
-        "file.transfer.cancel" => (
+        "file.transfer.cancel" (LocalOnly, Write) => (
             "genet file transfer cancel <transferId>",
             true,
             object_input(json!({"transferId": {"type": "string", "minLength": 1}}), &["transferId"]),
         ),
-        "process.list" => (
+        "process.list" (Routable, Read) => (
             "genet process list [--machine <id>]",
             true,
             object_input(json!({}), &[]),
         ),
-        "hook.list" => (
+        "hook.list" (LocalOnly, Read) => (
             "genet hook list [--workspace <id>]",
             true,
             object_input(
@@ -1614,7 +1618,7 @@ command_catalog! {
                 &[],
             ),
         ),
-        "process.kill" => (
+        "process.kill" (Routable, Write) => (
             "genet process kill <pid> [--session <id>] [--machine <id>]",
             true,
             object_input(
@@ -1630,7 +1634,7 @@ command_catalog! {
                 &["pid"],
             ),
         ),
-        "process.killAll" => (
+        "process.killAll" (Routable, Write) => (
             "genet process kill-all --session <id> [--machine <id>]",
             true,
             object_input(
@@ -1638,14 +1642,14 @@ command_catalog! {
                 &["sessionId"],
             ),
         ),
-        "file-access.list" => ("genet file-access list", true, object_input(json!({}), &[])),
-        "file-access.configure" => ("genet file-access configure --expected-revision <revision> [--directory <path>]...", true, object_input(json!({"expectedRevision":{"type":"string"},"directories":{"type":"array","items":{"type":"string"}}}), &["expectedRevision"])),
-        "access.status" => ("genet access status", true, object_input(json!({}), &[])),
-        "access.request" => ("genet access request [--all | <id>...]", true, object_input(json!({"ids":{"type":"array","items":{"type":"string"}}}), &[])),
-        "workspace.open" => ("genet workspace open <path>", true, object_input(json!({"root":{"type":"string"}}), &["root"])),
-        "workspace.add-root" => ("genet workspace add-root <id> <path>", true, object_input(json!({"workspaceId":{"type":"string"},"root":{"type":"string"}}), &["workspaceId","root"])),
-        "workspace.list" => ("genet workspace list", true, object_input(json!({}), &[])),
-        "workspace.show" => (
+        "file-access.list" (Routable, Read) => ("genet file-access list", true, object_input(json!({}), &[])),
+        "file-access.configure" (Routable, Read) => ("genet file-access configure --expected-revision <revision> [--directory <path>]...", true, object_input(json!({"expectedRevision":{"type":"string"},"directories":{"type":"array","items":{"type":"string"}}}), &["expectedRevision"])),
+        "access.status" (Routable, Read) => ("genet access status", true, object_input(json!({}), &[])),
+        "access.request" (Routable, Read) => ("genet access request [--all | <id>...]", true, object_input(json!({"ids":{"type":"array","items":{"type":"string"}}}), &[])),
+        "workspace.open" (Routable, Read) => ("genet workspace open <path>", true, object_input(json!({"root":{"type":"string"}}), &["root"])),
+        "workspace.add-root" (Routable, Read) => ("genet workspace add-root <id> <path>", true, object_input(json!({"workspaceId":{"type":"string"},"root":{"type":"string"}}), &["workspaceId","root"])),
+        "workspace.list" (Routable, Read) => ("genet workspace list", true, object_input(json!({}), &[])),
+        "workspace.show" (Routable, Read) => (
             "genet workspace show <id>",
             true,
             object_input(
@@ -1653,7 +1657,7 @@ command_catalog! {
                 &["workspaceId"],
             ),
         ),
-        "workspace.remove" => (
+        "workspace.remove" (LocalOnly, Write) => (
             "genet workspace remove <id> [--terminate]",
             true,
             object_input(
@@ -1663,7 +1667,7 @@ command_catalog! {
                 &["workspaceId"],
             ),
         ),
-        "workspace.terminate" => (
+        "workspace.terminate" (LocalOnly, Write) => (
             "genet workspace terminate <id>",
             true,
             object_input(
@@ -1672,7 +1676,7 @@ command_catalog! {
                 &["workspaceId"],
             ),
         ),
-        "workspace.resume" => (
+        "workspace.resume" (LocalOnly, Write) => (
             "genet workspace resume <id>",
             true,
             object_input(
@@ -1681,14 +1685,14 @@ command_catalog! {
                 &["workspaceId"],
             ),
         ),
-        "space.open" => (
+        "space.open" (LocalOnly, Write) => (
             "genet space open <root>",
             true,
             object_input(json!({"root": {"type":"string", "minLength":1,
                 "description":"Space directory or agent-space.genet.json on this machine"}}), &["root"]),
         ),
-        "preview.feedback" => ("genet preview feedback show <id> [--workspace <workspace-id>]",true,object_input(json!({"id":{"type":"string"},"workspaceId":{"type":"string"}}), &["id"])),
-        "session.list" => (
+        "preview.feedback" (Routable, Read) => ("genet preview feedback show <id> [--workspace <workspace-id>]",true,object_input(json!({"id":{"type":"string"},"workspaceId":{"type":"string"}}), &["id"])),
+        "session.list" (Routable, Read) => (
             "genet session list [--limit <1..100>] [--cursor <nextCursor>] [--active] [--workspace <id>] [--include-archived] [--lean] | --since <start|cursor> --workspace <id>... [--include-archived] [--lean]",
             true,
             object_input(
@@ -1710,7 +1714,7 @@ command_catalog! {
                 &[],
             ),
         ),
-        "session.get" => (
+        "session.get" (Routable, Read) => (
             "genet session get <id> [--summary]",
             true,
             object_input(
@@ -1719,12 +1723,12 @@ command_catalog! {
                 &["sessionId"],
             ),
         ),
-        "session.components" => session_schema("genet session components <id>", json!({})),
-        "session.inspect" => session_schema(
+        "session.components" (LocalOnly, Read) => session_schema("genet session components <id>", json!({})),
+        "session.inspect" (Routable, Read) => session_schema(
             "genet session inspect <id> [--through-round <round-id>]",
             json!({"throughRoundId": nullable_string()}),
         ),
-        "session.narrative" => session_schema(
+        "session.narrative" (Routable, Read) => session_schema(
             "genet session narrative <id> [--through-round <round-id>] [--item <item-id> | --cursor <cursor>] [--limit <n>]",
             json!({
                 "throughRoundId": nullable_string(),
@@ -1733,7 +1737,7 @@ command_catalog! {
                 "limit": nullable_integer(),
             }),
         ),
-        "session.rounds" => session_schema(
+        "session.rounds" (Routable, Read) => session_schema(
             "genet session rounds <id> [--through-round <round-id>] [--cursor <cursor>] [--limit <n>]",
             json!({
                 "throughRoundId": nullable_string(),
@@ -1741,7 +1745,7 @@ command_catalog! {
                 "limit": nullable_integer(),
             }),
         ),
-        "session.trunks" => session_schema_required(
+        "session.trunks" (Routable, Read) => session_schema_required(
             "genet session trunks <id> --round <round-id> [--cursor <cursor>] [--limit <n>]",
             json!({
                 "roundId": {"type": "string", "minLength": 1},
@@ -1750,7 +1754,7 @@ command_catalog! {
             }),
             &["sessionId", "roundId"],
         ),
-        "session.trunk" => session_schema_required(
+        "session.trunk" (Routable, Read) => session_schema_required(
             "genet session trunk <id> --round <round-id> --index <n>",
             json!({
                 "roundId": {"type": "string", "minLength": 1},
@@ -1758,19 +1762,19 @@ command_catalog! {
             }),
             &["sessionId", "roundId", "index"],
         ),
-        "session.blob" => session_schema_required(
+        "session.blob" (Routable, Read) => session_schema_required(
             "genet session blob <id> --ref <opaque-ref>",
             json!({"ref": {"type": "string", "minLength": 1}}),
             &["sessionId", "ref"],
         ),
-        "session.context" => session_schema(
+        "session.context" (Routable, Read) => session_schema(
             "genet session context <id> [--through-round <round-id>] [--budget-tokens <n>]",
             json!({
                 "throughRoundId": nullable_string(),
                 "tokenBudget": nullable_integer(),
             }),
         ),
-        "agent.list" => (
+        "agent.list" (Routable, Read) => (
             "genet agent list [--routes] [--tag <tier>]... [--media image|video]",
             true,
             object_input(
@@ -1785,7 +1789,7 @@ command_catalog! {
                 &[],
             ),
         ),
-        "agent.run" => (
+        "agent.run" (Routable, WriteStream, cwd) => (
             "genet agent run (--agent <id> | --tag <tier>... [--media image|video]) \"<prompt>\" [--cwd <dir> | --workspace <id>] \
              [--session <id>] [--model <id>] [--mode <id>] [--effort <id>] [--title <t>] \
              [--label <label>]... [--description <text>] [--system] [--creation-id <id>] [--prepare-only] [--message-id <id>] [--wait|--no-wait] [--since-seq <n>] \
@@ -1823,8 +1827,8 @@ command_catalog! {
                 &["prompt"],
             ),
         ),
-        "agent.show" => agent_lifecycle_input(name),
-        "agent.action" => (
+        "agent.show" (Routable, Read) => agent_lifecycle_input(name),
+        "agent.action" (Routable, Write) => (
             "genet agent action <id> <action>",
             true,
             object_input(
@@ -1836,9 +1840,9 @@ command_catalog! {
                 &["agentId", "actionId"],
             ),
         ),
-        "agent.reload" => agent_lifecycle_input(name),
-        "agent.reset" => agent_lifecycle_input(name),
-        "agent.test" => (
+        "agent.reload" (Routable, Write) => agent_lifecycle_input(name),
+        "agent.reset" (Routable, Write) => agent_lifecycle_input(name),
+        "agent.test" (Routable, Read) => (
             "genet agent test <id> [--live]",
             true,
             object_input(
@@ -1849,7 +1853,7 @@ command_catalog! {
                 &["agentId"],
             ),
         ),
-        "agent.logs" => (
+        "agent.logs" (Routable, Read) => (
             "genet agent logs <id> [--lines <1-500>]",
             true,
             object_input(
@@ -1860,7 +1864,7 @@ command_catalog! {
                 &["agentId"],
             ),
         ),
-        "session.send" => (
+        "session.send" (Routable, WriteStream) => (
             "genet session send <id> \"<text>\" [--system] [--message-id <id> [--task-run <run>]] [--wait|--no-wait] [--timeout <s>]",
             true,
             object_input(
@@ -1879,7 +1883,7 @@ command_catalog! {
                 &["sessionId", "prompt"],
             ),
         ),
-        "session.ask" => (
+        "session.ask" (Routable, Write) => (
             "genet session ask <id> --question <text> [--choice <label>]... [--request-id <id>] [--title <text>] [--no-text]",
             false,
             object_input(json!({
@@ -1891,7 +1895,7 @@ command_catalog! {
                 "freeform": {"type": "boolean", "default": true},
             }), &["sessionId", "question"]),
         ),
-        "session.respond" => (
+        "session.respond" (Routable, Write) => (
             "genet session respond <id> --request <rid> (--choose <optionId> | --text \"...\" [--question <qid>])",
             true,
             object_input(
@@ -1905,7 +1909,7 @@ command_catalog! {
                 &["sessionId", "requestId"],
             ),
         ),
-        "session.interrupt" | "session.close" => (
+        "session.interrupt" (Routable, Write) | "session.close" (Routable, Write) => (
             if name == "session.close" {
                 "genet session close <id>"
             } else {
@@ -1917,7 +1921,7 @@ command_catalog! {
                 &["sessionId"],
             ),
         ),
-        "session.archive" => (
+        "session.archive" (Routable, Write) => (
             "genet session archive <id> [--unarchive]",
             true,
             object_input(
@@ -1928,7 +1932,7 @@ command_catalog! {
                 &["sessionId"],
             ),
         ),
-        "session.label" => (
+        "session.label" (Routable, Write) => (
             "genet session label <id> [--add <label>]... [--remove <label>]...",
             true,
             object_input(
@@ -1942,7 +1946,7 @@ command_catalog! {
                 &["sessionId"],
             ),
         ),
-        "session.describe" => (
+        "session.describe" (Routable, Write) => (
             "genet session describe <id> \"<text>\"",
             true,
             object_input(
@@ -1954,7 +1958,7 @@ command_catalog! {
                 &["sessionId", "text"],
             ),
         ),
-        "session.model" => (
+        "session.model" (Routable, Write) => (
             "genet session model <id> (--model <id> [--effort <level>] | --effort <level> | --tag <tier>... [--media image|video])",
             true,
             object_input(
@@ -1972,13 +1976,13 @@ command_catalog! {
                 &["sessionId"],
             ),
         ),
-        "machine.list" => ("genet machine list [--paired | --reachable]", true, object_input(json!({
+        "machine.list" (LocalOnly, Read) => ("genet machine list [--paired | --reachable]", true, object_input(json!({
             "reachable": {"type":"boolean", "default":false,
                 "description":"Compatibility alias for the default: this machine, direct records and the current identity's Hub directory; no target connection probes"},
             "paired": {"type":"boolean", "default":false,
                 "description":"Only direct pairing records; does not query the Hub. Mutually exclusive with reachable. The thin CLI still requires the local daemon"}
         }), &[])),
-        "machine.show" => (
+        "machine.show" (LocalOnly, Read) => (
             "genet machine show <machineId> [--paired]",
             true,
             object_input(
@@ -1988,7 +1992,7 @@ command_catalog! {
                 &["machineId"],
             ),
         ),
-        "machine.pair" => (
+        "machine.pair" (LocalOnly, Write) => (
             "genet machine pair <code> --endpoint <url> [--name <label>]",
             false,
             object_input(
@@ -2000,7 +2004,7 @@ command_catalog! {
                 &["code", "endpoint"],
             ),
         ),
-        "machine.forget" => (
+        "machine.forget" (LocalOnly, Write) => (
             "genet machine forget <machineId>",
             false,
             object_input(
@@ -2008,9 +2012,9 @@ command_catalog! {
                 &["machineId"],
             ),
         ),
-        "device.list" => ("genet device list", true, object_input(json!({}), &[])),
-        "device.invite" => ("genet device invite", true, object_input(json!({}), &[])),
-        "device.revoke" => (
+        "device.list" (Routable, Read) => ("genet device list", true, object_input(json!({}), &[])),
+        "device.invite" (Routable, Write) => ("genet device invite", true, object_input(json!({}), &[])),
+        "device.revoke" (Routable, Write) => (
             "genet device revoke <deviceId>",
             true,
             object_input(
@@ -2018,37 +2022,37 @@ command_catalog! {
                 &["deviceId"],
             ),
         ),
-        "client.list" => ("genet client list [--machine <coordinator>]", true, object_input(json!({}), &[])),
-        "client.attach" => ("genet client attach <clientId> --label <operator> [--machine <coordinator>]", true, object_input(json!({"clientId":{"type":"string"},"label":{"type":"string"}}), &["clientId","label"])),
-        "client.status" => client_session_input(),
-        "client.result" => (
+        "client.list" (Routable, Read) => ("genet client list [--machine <coordinator>]", true, object_input(json!({}), &[])),
+        "client.attach" (Routable, Write) => ("genet client attach <clientId> --label <operator> [--machine <coordinator>]", true, object_input(json!({"clientId":{"type":"string"},"label":{"type":"string"}}), &["clientId","label"])),
+        "client.status" (Routable, Read) => client_session_input(),
+        "client.result" (Routable, Write) => (
             "genet client result <clientId> --session <capability> --command <commandId> [--machine <coordinator>]",
             true, object_input(json!({"clientId":{"type":"string"},"session":{"type":"string"},"command":{"type":"string"}}), &["clientId","session","command"])
         ),
-        "client.inspect" => client_session_input(),
-        "client.eval" => (
+        "client.inspect" (Routable, Write) => client_session_input(),
+        "client.eval" (Routable, Write) => (
             "genet client eval <clientId> --session <capability> --script <js> [--machine <coordinator>]",
             true, object_input(json!({"clientId":{"type":"string"},"session":{"type":"string"},"script":{"type":"string"}}), &["clientId","session","script"])
         ),
-        "client.act" => (
+        "client.act" (Routable, Write) => (
             "genet client act <clientId> --session <capability> --selector <css> [--value <text>] [--machine <coordinator>]",
             true, object_input(json!({"clientId":{"type":"string"},"session":{"type":"string"},"selector":{"type":"string"},"value":{"type":"string"}}), &["clientId","session","selector"])
         ),
-        "client.events" => client_session_input(),
-        "client.screenshot" => client_session_input(),
-        "client.reload" => client_session_input(),
-        "client.revoke" => client_session_input(),
-        "speech.runtime.status" => (
+        "client.events" (Routable, Write) => client_session_input(),
+        "client.screenshot" (Routable, Write) => client_session_input(),
+        "client.reload" (Routable, Write) => client_session_input(),
+        "client.revoke" (Routable, Write) => client_session_input(),
+        "speech.runtime.status" (LocalOnly, Read) => (
             "genet speech runtime status",
             true,
             object_input(json!({}), &[]),
         ),
-        "speech.runtime.probe" => (
+        "speech.runtime.probe" (LocalOnly, Read) => (
             "genet speech runtime probe",
             true,
             object_input(json!({}), &[]),
         ),
-        "speech.runtime.register" => (
+        "speech.runtime.register" (LocalOnly, Write) => (
             "genet speech runtime register --command <absolute-path> [--arg <value>...]",
             true,
             object_input(
@@ -2067,14 +2071,29 @@ command_catalog! {
                 &["command"],
             ),
         ),
-        "speech.runtime.unregister" => (
+        "speech.runtime.unregister" (LocalOnly, Write) => (
             "genet speech runtime unregister",
             true,
             object_input(json!({}), &[]),
         ),
-        "sync" => ("genet sync <scope> [--query JSON] [--watch]", true, json!({"type": "object"})),
-        "call" => ("genet call <name> [--args JSON] [--op-id ID] [--if-token TOKEN]", true, json!({"type": "object"})),
-        "stream" => ("genet stream <method> [--args JSON]", true, json!({"type": "object"})),
+        "sync" (Routable, ReadStream) => (
+            "genet sync <scope> [--query JSON] [--watch]", true,
+            json!({"type": "object", "required": ["scope"], "properties": {
+                "scope": {"type": "string"}, "query": {}, "watch": {"type": "boolean"},
+            }}),
+        ),
+        "call" (Routable, Write) => (
+            "genet call <name> [--args JSON] [--op-id ID] [--if-token TOKEN]", true,
+            json!({"type": "object", "required": ["name"], "properties": {
+                "name": {"type": "string"}, "args": {}, "opId": {"type": "string"}, "ifToken": {},
+            }}),
+        ),
+        "stream" (Routable, WriteStream) => (
+            "genet stream <method> [--args JSON]", true,
+            json!({"type": "object", "required": ["method"], "properties": {
+                "method": {"enum": ["live", "shell.run", "file.read", "pty"]}, "args": {},
+            }}),
+        ),
 }
 
 fn agent_lifecycle_input(name: &str) -> (&'static str, bool, Value) {
@@ -2105,13 +2124,14 @@ fn client_session_input() -> (&'static str, bool, Value) {
 
 fn command_schema(name: &str) -> Value {
     let (synopsis, requires_daemon, input) = command_input(name);
+    let metadata = command_metadata(name).expect("cataloged command");
     json!({
         "name": name,
         "synopsis": synopsis,
         "requiresDaemon": requires_daemon,
-        "mutation": mutates(name),
-        "routable": matches!(target::routing(name), Routing::Routable),
-        "streaming": streams(name),
+        "mutation": metadata.mutates(),
+        "routable": metadata.routing == Routing::Routable,
+        "streaming": metadata.streams(),
         "inputSchema": with_selectors(name, run_selection_schema(name, input)),
         "outputSchema": match name {
             "sync" | "call" | "stream" => json!({"type": "object"}),
@@ -2173,7 +2193,7 @@ fn command_schema(name: &str) -> Value {
                 schema
             },
             "file.transfer.cancel" => single_output("transfer.cancel"),
-            _ if !streams(name) => single_output(name),
+            _ if !metadata.streams() => single_output(name),
             "shell" => command_output(),
             _ => stream_output(),
         },
@@ -2218,13 +2238,6 @@ fn command_output() -> Value {
                         between. The kept end arrives after this record rather than \
                         in its place in the stream.",
     })
-}
-
-fn streams(name: &str) -> bool {
-    matches!(
-        name,
-        "shell" | "sync" | "stream" | "file.download" | "agent.run" | "session.send"
-    )
 }
 
 fn single_output(name: &str) -> Value {
@@ -2807,12 +2820,13 @@ mod tests {
 
     #[test]
     fn every_routable_command_has_a_schema() {
-        for name in target::ROUTABLE {
-            assert!(
-                command_names().contains(&name),
-                "{name} is routable but has no schema"
-            );
-        }
+        assert_eq!(
+            command_names()
+                .iter()
+                .filter(|name| target::routing(name) == Routing::Routable)
+                .count(),
+            61
+        );
         for &name in command_names() {
             command_schema(name);
         }

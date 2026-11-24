@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defineSpecialty, parseJson, runGenetAsync, type CaseContext } from "../../framework/public.ts";
@@ -239,10 +240,25 @@ check("forwarded-contracts", "Forwarded schema, capabilities and selector failur
   "each schema routable flag matches its machine input; capabilities expose actual remote/isolation facts; unsupported machine/cwd and missing Hub discovery fail explicitly without local fallback",
   ["schema advertises a silently ignored selector", "capabilities claim a parsing sandbox", "remote failure falls back to local data"],
   async t => workspace(t, async opened => {
-    const schema=(await json(opened,["schema"])).data.commands;
-    t.assertions.assert(schema.length>0,"empty command schema");
-    for(const entry of schema)t.assertions.assert(typeof entry.routable==="boolean"&&entry.routable===Object.hasOwn(entry.inputSchema.properties,"machine"),`routing schema differs for ${entry.name}`);
-    const caps=(await json(opened,["capabilities"])).data;
+    const [schemaReply, capabilitiesReply] = await Promise.all([
+      command(opened, ["schema"]), command(opened, ["capabilities"]),
+    ]);
+    t.assertions.assert(schemaReply.code === 0 && capabilitiesReply.code === 0, "CLI discovery failed");
+    const digest = (stdout: string) => createHash("sha256").update(stdout).digest("hex");
+    const schema = (parseJson(schemaReply.stdout) as unknown as Envelope).data.commands;
+    const legacy = schema.filter((entry: { name: string }) => !["sync", "call", "stream"].includes(entry.name));
+    t.note(JSON.stringify({
+      schemaSha256: digest(schemaReply.stdout), capabilitiesSha256: digest(capabilitiesReply.stdout),
+      schemaStderrSha256: digest(schemaReply.stderr), capabilitiesStderrSha256: digest(capabilitiesReply.stderr),
+      legacySchemas: legacy.length, legacySchemaSha256: digest(JSON.stringify(legacy)),
+    }));
+    t.assertions.assert(schema.length > 0, "empty command schema");
+    for (const entry of schema) {
+      t.assertions.assert(typeof entry.routable === "boolean" &&
+        entry.routable === Object.hasOwn(entry.inputSchema.properties ?? {}, "machine"),
+        "routing schema differs for " + entry.name);
+    }
+    const caps = (parseJson(capabilitiesReply.stdout) as unknown as Envelope).data;
     t.assertions.assert(caps.remoteExec===true&&caps.remote.hostedHub===true&&caps.remote.transports.includes("rendezvous")&&caps.remote.selector.flag==="--machine"&&caps.remote.selector.implicitDefault===false,"remote capabilities changed");
     t.assertions.assert(caps.isolation.arbitraryCommands===true&&caps.isolation.commandLineParsing===false&&caps.isolation.engine===null&&caps.isolation.reportedBy==="context.daemon.isolation"&&caps.workingDirectory.inferred===false,"OS capability reporting changed");
     for(const args of [["daemon","stop","--machine","m_other"],["schema","--machine","m_other"]]){
