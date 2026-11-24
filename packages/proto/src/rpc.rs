@@ -4,7 +4,6 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::access::*;
 use crate::domain::*;
 use crate::event::PermissionOutcome;
 use crate::speech::*;
@@ -171,13 +170,6 @@ pub enum Request {
         #[ts(optional)]
         scope: Option<SpeechFeedbackScope>,
         score_kind: SpeechScoreKind,
-    },
-
-    /// Ask for the listed items (or every recommended one when `ids` is absent).
-    #[serde(rename = "access.request", rename_all = "camelCase")]
-    AccessRequest {
-        #[ts(optional)]
-        ids: Option<Vec<String>>,
     },
 
     /// Apply an edit within a registered workspace root or transfer between paths in that root.
@@ -419,7 +411,6 @@ pub enum Reply {
     Blobs(Vec<BlobPayload>),
     SessionArtifactUpload(SessionArtifactUpload),
     SessionArtifact(SessionArtifactBundle),
-    AccessSetup(AccessSetupResult),
     /// Nothing to return, but the call succeeded.
     Ack,
 }

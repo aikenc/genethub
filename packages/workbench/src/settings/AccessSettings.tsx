@@ -3,7 +3,6 @@ import type {
   AccessItem,
   AccessOutcome,
   AccessReport,
-  AccessSetupResult,
   AccessState,
 } from "@genehub/proto";
 import type { Client } from "../protocol/client";
@@ -69,9 +68,7 @@ export function AccessSettings({ client }: { client: Client }) {
     setBusy(label);
     setProblem("");
     try {
-      const reply = await client.call({ type: "access.request", payload: ids ? { ids } : {} });
-      if (reply?.type !== "accessSetup") throw new Error("设备没有确认申请");
-      const result: AccessSetupResult = reply.data;
+      const result = await client.act("access.request", ids ? { ids } : {});
       setReport(result.report);
       setOutcomes(result.outcomes);
     } catch (error) {

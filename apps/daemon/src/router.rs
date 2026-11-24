@@ -13,6 +13,8 @@ pub(crate) mod views;
 use crate::state::Shared;
 use crate::{files, git};
 
+use crate::access::request as request_access;
+
 type ReplyResult = Result<Reply, ProtocolError>;
 
 fn rejected<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, ProtocolError> {
@@ -1091,9 +1093,6 @@ async fn dispatch(
             }
         }).await,
 
-        Request::AccessRequest { ids } => Box::pin(async move {
-            Ok(Reply::AccessSetup(crate::access::request(state, ids).await))
-        }).await,
         Request::FileEdit { workspace_id, edit } => Box::pin(async move {
             use genehub_proto::FileEdit::*;
             let resolve = async |path: &str| state.workspaces.resolve(&workspace_id, path).await;

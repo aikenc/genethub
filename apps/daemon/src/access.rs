@@ -19,8 +19,8 @@ use crate::os_process::Command;
 use crate::state::Shared;
 use anyhow::{anyhow, Result};
 use genehub_proto::{
-    AccessAction, AccessItem, AccessOutcome, AccessOutcomeKind, AccessReport, AccessSetupResult,
-    AccessState,
+    AccessAction, AccessItem, AccessOutcome, AccessOutcomeKind, AccessReport, AccessRequestArgs,
+    AccessSetupResult, AccessState, ProtocolError,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -1195,7 +1195,11 @@ pub async fn report(state: &Shared) -> AccessReport {
 
 /// Ask for `ids` (every recommended item that is not yet fine when absent),
 /// one at a time and in a fixed order, then read the state back.
-pub async fn request(state: &Shared, ids: Option<Vec<String>>) -> AccessSetupResult {
+pub(crate) async fn request(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    AccessRequestArgs { ids }: AccessRequestArgs,
+) -> Result<AccessSetupResult, ProtocolError> {
     let platform = platform().await;
     let before = report(state).await;
     let wanted: Vec<String> = match ids {
@@ -1216,35 +1220,28 @@ pub async fn request(state: &Shared, ids: Option<Vec<String>>) -> AccessSetupRes
     let locked = before.locked.unwrap_or(false);
     let mut outcomes = Vec::new();
     for id in wanted {
-        let current = before.items.iter().find(|item| item.id == id);
-        let outcome = match current {
-            None => AccessOutcome {
-                id: id.clone(),
-                kind: AccessOutcomeKind::Skipped,
-                message: "这台机器上没有这一项。".into(),
-            },
+        let status = match before.items.iter().find(|item| item.id == id) {
+            None => (AccessOutcomeKind::Skipped, "这台机器上没有这一项。"),
             Some(item) if item.state == AccessState::Granted && item.id != "mac.code-identity" => {
-                AccessOutcome {
-                    id: id.clone(),
-                    kind: AccessOutcomeKind::Done,
-                    message: "已经允许，无需再申请。".into(),
-                }
+                (AccessOutcomeKind::Done, "已经允许，无需再申请。")
             }
-            Some(item) if item.action == AccessAction::Command => AccessOutcome {
-                id: id.clone(),
-                kind: AccessOutcomeKind::NeedsUser,
-                message: "需要管理员运行页面上给出的命令。".into(),
-            },
-            Some(_) => match platform {
-                Platform::Mac => mac_request(state, &id, locked).await,
-                Platform::Windows | Platform::Wsl => windows_request(platform, &id).await,
-                Platform::Linux => AccessOutcome {
-                    id: id.clone(),
-                    kind: AccessOutcomeKind::Skipped,
-                    message: "这个系统没有需要配置的项目。".into(),
-                },
-            },
+            Some(item) if item.action == AccessAction::Command => {
+                (AccessOutcomeKind::NeedsUser, "需要管理员运行页面上给出的命令。")
+            }
+            Some(_) if platform == Platform::Linux => {
+                (AccessOutcomeKind::Skipped, "这个系统没有需要配置的项目。")
+            }
+            Some(_) => {
+                outcomes.push(if platform == Platform::Mac {
+                    mac_request(state, &id, locked).await
+                } else {
+                    windows_request(platform, &id).await
+                });
+                continue;
+            }
         };
+        let (kind, message) = status;
+        let outcome = AccessOutcome { id, kind, message: message.into() };
         outcomes.push(outcome);
     }
     // Read it back: "asked" must never be shown as "granted".
@@ -1260,7 +1257,7 @@ pub async fn request(state: &Shared, ids: Option<Vec<String>>) -> AccessSetupRes
             }
         }
     }
-    AccessSetupResult { outcomes, report }
+    Ok(AccessSetupResult { outcomes, report })
 }
 
 #[cfg(test)]

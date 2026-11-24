@@ -53,6 +53,26 @@ check("exact-bytes","Local and paired CLI return identical workspace/session/Age
     if(local.code!==remote.code||local.stdout!==remote.stdout)throw new Error(`different local/remote bytes for ${args.join(" ")}`);
   }
 });
+check("system-permissions", "Local and paired permission requests preserve the CLI receipt", async ({ opened, machine, cli }) => {
+  const id = "permission-that-does-not-exist";
+  const args = ["access", "request", id];
+  const local = await runGenetAsync(opened.daemon.genet, args, opened.daemon.env);
+  const remote = await cli([...args, "--machine", machine]);
+  const receipt = (result: typeof local) => {
+    const reply = parseJson(result.stdout) as unknown as Reply;
+    if (result.code !== 0 || reply.type !== "access.request" ||
+        reply.data.outcomes.length !== 1 || reply.data.outcomes[0].id !== id ||
+        reply.data.outcomes[0].kind !== "skipped" || !Array.isArray(reply.data.report.items)) {
+      throw new Error("permission request did not return its skipped outcome and inspected state");
+    }
+    const { checkedAt, ...report } = reply.data.report;
+    if (!Number.isFinite(Date.parse(checkedAt))) throw new Error("permission report lost its timestamp");
+    return { ...reply, data: { ...reply.data, report } };
+  };
+  if (local.stderr !== remote.stderr || JSON.stringify(receipt(local)) !== JSON.stringify(receipt(remote))) {
+    throw new Error("paired permission request changed the CLI contract");
+  }
+});
 check("shell-io","Remote shell preserves file bytes, stdin, stderr, child exit and timeout",async({opened,machine,cli})=>{
   writeFileSync(path.join(opened.workspaceRoot,"remote.txt"),"on remote");
   const shell=(args:string[],stdin?:string)=>cli(["--machine",machine,"--cwd",opened.workspaceRoot,"shell",...args],stdin);

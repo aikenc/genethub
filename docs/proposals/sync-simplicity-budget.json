@@ -52,14 +52,14 @@
       "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
       "main": 193475,
       "adopted": 195708,
-      "ceiling": 189267,
+      "ceiling": 189260,
       "target": 178475
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
-      "ceiling": 194176,
+      "ceiling": 194169,
       "target": 183384
     },
     "lines.generated": {
@@ -87,35 +87,35 @@
       "description": "daemon 同步入口与动作分派：由注册表驱动",
       "main": 4440,
       "adopted": 4988,
-      "ceiling": 4403,
+      "ceiling": 4402,
       "target": 4300
     },
     "lines.daemon-state": {
       "description": "daemon 各业务族的状态投影、变化发现与恢复",
       "main": 28967,
       "adopted": 29138,
-      "ceiling": 28323,
+      "ceiling": 28320,
       "target": 22000
     },
     "lines.workbench-state": {
       "description": "工作台状态层：通用对象仓库替代逐族缓存、刷新与包装",
       "main": 17662,
       "adopted": 17832,
-      "ceiling": 16623,
+      "ceiling": 16620,
       "target": 12500
     },
     "protocol.requestNames": {
       "description": "Request 枚举的手写命名操作。所有动作在 native_sync_actions! 注册，完成时为 0",
       "main": 132,
       "adopted": 116,
-      "ceiling": 16,
+      "ceiling": 15,
       "target": 0
     },
     "protocol.replyVariants": {
       "description": "Reply 枚举变体。动作结果类型随注册派生，读取直接返回对象，完成时为 0",
       "main": 63,
       "adopted": 63,
-      "ceiling": 11,
+      "ceiling": 10,
       "target": 0
     },
     "protocol.callNames": {
@@ -178,7 +178,7 @@
       "description": "工作台手写旧 Request 字面量 {type: <Request 名>, payload}。动作一律经注册派生的 useAction / act 调用",
       "main": 158,
       "adopted": 81,
-      "ceiling": 21,
+      "ceiling": 20,
       "target": 0
     },
     "daemon.cursorCodecs": {

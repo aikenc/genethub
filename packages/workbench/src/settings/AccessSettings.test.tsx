@@ -42,12 +42,10 @@ function client(reports: AccessReport[], onRequest = vi.fn()): Client {
       if (scope !== "access") throw new Error(`unexpected view ${scope}`);
       return reports[Math.min(read++, reports.length - 1)];
     }),
-    call: vi.fn(async (request: { type: string; payload?: unknown }) => {
-      onRequest(request.payload);
-      return {
-        type: "accessSetup",
-        data: { outcomes: [{ id: "mac.full-disk-access", kind: "needsUser", message: "已打开系统设置" }], report: reports[reports.length - 1] },
-      };
+    act: vi.fn(async (name: string, args: unknown) => {
+      if (name !== "access.request") throw new Error(`unexpected action ${name}`);
+      onRequest(args);
+      return { outcomes: [{ id: "mac.full-disk-access", kind: "needsUser", message: "已打开系统设置" }], report: reports[reports.length - 1] };
     }),
   } as unknown as Client;
 }

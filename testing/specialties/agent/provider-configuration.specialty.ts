@@ -1,4 +1,3 @@
-import { act } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/public.ts";
 import type { ProviderInfo } from "@genehub/proto";
 import { createHash, randomBytes } from "node:crypto";
