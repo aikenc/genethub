@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { checksFromPolicy, evaluateCompletion } from "./sync-kernel-completion.mjs";
+import { auditGuideFiles, checksFromPolicy, evaluateCompletion } from "./sync-kernel-completion.mjs";
 
 const candidate = { open: "a".repeat(40), cloud: "b".repeat(40), clean: true };
 const checks = [
@@ -151,4 +151,28 @@ test("schema and test retention protection cannot be skipped for local completio
   assert.equal(verify("check", safeguards), false);
   assert.equal(verify("complete", { ...safeguards, cliSchema: { ok: null } }), false);
   assert.equal(verify("complete", { ...safeguards, testRetention: { ok: false } }), false);
+});
+
+test("the development guide needs an audited diff and the exact runtime case", () => {
+  const policy = JSON.parse(readFileSync(new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url), "utf8"));
+  const guide = checksFromPolicy(policy).find(item => item.id === "S-guide");
+  for (const replacement of [{ check: "unwired" }, { cases: ["subcase"] }, { auditRevision: undefined }]) {
+    const changed = policy.requirements.map(item => item.id === guide.id ? { ...item, ...replacement } : item);
+    assert.throws(() => checksFromPolicy({ ...policy, requirements: changed }), /S-guide/);
+  }
+  const sources = [
+    "apps/daemon/src/router.rs", "apps/daemon/src/router/views.rs",
+    "packages/proto/src/registry.rs", "packages/proto/src/rpc.rs",
+  ];
+  const guideAudit = auditGuideFiles(sources);
+  assert.equal(guideAudit.ok, true);
+  assert.equal(auditGuideFiles(sources.slice(1)).ok, false);
+  assert.equal(auditGuideFiles([...sources, "apps/daemon/src/dataplane/sync.rs"]).ok, false);
+  const suite = [...checks, guide];
+  const runs = [run("one", "subcase"), run("two", "another")];
+  const evidence = { localCases: ["subcase", "another"], guideAudit };
+  const actual = run("guide", guide.cases[0]);
+  assert.equal(evaluate(runs, evidence, suite).local.ok, false);
+  assert.equal(evaluate([...runs, actual], { ...evidence, guideAudit: undefined }, suite).local.ok, false);
+  assert.equal(evaluate([...runs, actual], evidence, suite).local.ok, true);
 });

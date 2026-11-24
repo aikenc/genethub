@@ -33,6 +33,34 @@ const simplicityItems = {
 
 const protectionItems = { "S-schema": "cliSchema", "S-test-retention": "testRetention" };
 
+const guideCase = "specialty.daemon.state-machine.creation-receipt-after-route-change";
+const guideSourceFiles = [
+  "packages/proto/src/rpc.rs",
+  "packages/proto/src/registry.rs",
+  "apps/daemon/src/router.rs",
+  "apps/daemon/src/router/views.rs",
+];
+const guideSupportingFiles = [
+  "packages/proto/bindings/index.ts",
+  "packages/proto/bindings/sync-registry.json",
+  "docs/proposals/sync-simplicity-budget.json",
+  // The exercise only edits #[cfg(test)] blocks in these Rust modules.
+  "packages/proto/src/call.rs",
+  "packages/proto/src/lib.rs",
+  "packages/workbench/src/workspace/onboarding.test.tsx",
+  "testing/framework/drivers/client.ts",
+  "testing/framework/public.ts",
+  "testing/specialties/authorization/hosted-cross-project.specialty.ts",
+  "testing/specialties/daemon/state-machine-depth.specialty.ts",
+];
+
+export function auditGuideFiles(files) {
+  const missing = guideSourceFiles.filter(path => !files.includes(path));
+  const allowed = new Set([...guideSourceFiles, ...guideSupportingFiles]);
+  const unexpected = files.filter(path => !allowed.has(path));
+  return { ok: missing.length === 0 && unexpected.length === 0, files, missing, unexpected };
+}
+
 function readJson(file) {
   return JSON.parse(readFileSync(file, "utf8"));
 }
@@ -56,7 +84,7 @@ export function checksFromPolicy(policy) {
       if (!ids.has(`${stage}-${name}`)) throw Error(`missing required acceptance item: ${stage}-${name}`);
     }
   }
-  const boundaries = { "P0-retirement": "static", "Delivery-dev3": "delivery",
+  const boundaries = { "P0-retirement": "static", "Delivery-dev3": "delivery", "S-guide": "cases",
     ...Object.fromEntries(Object.keys(simplicityItems).map(id => [id, "simplicity"])),
     ...Object.fromEntries(Object.keys(protectionItems).map(id => [id, "protection"])) };
   for (const item of policy.requirements) {
@@ -65,6 +93,11 @@ export function checksFromPolicy(policy) {
     if (!expected && ["static", "delivery", "simplicity", "protection"].includes(item.check)) {
       throw Error(`acceptance item ${item.id} requires its own evidence`);
     }
+  }
+  const guide = policy.requirements.find(item => item.id === "S-guide");
+  if (!/^[a-f0-9]{40}$/.test(guide.auditRevision ?? "") ||
+      guide.cases.length !== 1 || guide.cases[0] !== guideCase) {
+    throw Error("S-guide requires the audited implementation and creation receipt case");
   }
   return policy.requirements;
 }
@@ -110,7 +143,7 @@ function acceptedEvidence(run, candidate) {
   return { signature, cases: new Set(selected) };
 }
 
-export function evaluateCompletion(checks, { candidate, staticReport, simplicityReport, runs, delivery, localCases }) {
+export function evaluateCompletion(checks, { candidate, staticReport, simplicityReport, runs, delivery, localCases, guideAudit }) {
   const evidence = [];
   const rejectedRuns = [];
   for (const run of runs) {
@@ -142,10 +175,14 @@ export function evaluateCompletion(checks, { candidate, staticReport, simplicity
       return { ...base, state: complete ? "通过" : "未达标", failed, guide: simplicityReport?.guide,
         budgetErrors: simplicityReport?.budgetErrors ?? ["simplicity gate did not run"] };
     }
+    if (id === "S-guide" && !guideAudit?.ok) {
+      return { ...base, state: guideAudit ? "失败" : "缺证据", audit: guideAudit };
+    }
     if (mixed) return { ...base, state: "失败", reason: "提供的测试回执来自不同制品" };
     const missing = item.cases.filter(id => !evidence.some(run => run.cases.has(id)));
     const matched = evidence.filter(run => item.cases.some(id => run.cases.has(id))).map(run => run.run);
-    return { ...base, state: missing.length ? "缺证据" : "通过", missing, runs: matched };
+    return { ...base, state: missing.length ? "缺证据" : "通过", missing, runs: matched,
+      ...(id === "S-guide" ? { audit: guideAudit } : {}) };
   });
   const clean = candidate.clean === true;
   const local = localCases && {
@@ -208,6 +245,16 @@ function simplicityGate(openRoot, sha) {
   catch { return { mode: "complete", budgetErrors: [`simplicity gate failed to run: ${result.stderr?.trim()}`], metrics: [] }; }
 }
 
+function auditGuideRevision(openRoot, sha, auditRevision) {
+  const present = command("git", ["merge-base", "--is-ancestor", auditRevision, sha], openRoot);
+  if (!present.ok) return { ok: false, auditRevision, reason: "候选缺少已审查的开发引导演练提交" };
+  const diff = command("git", [
+    "diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", auditRevision,
+  ], openRoot);
+  if (!diff.ok) return { ok: false, auditRevision, reason: "无法读取演练改动文件" };
+  return { auditRevision, ...auditGuideFiles(diff.stdout.trim().split("\n").filter(Boolean)) };
+}
+
 function loadRun(space, id) {
   if (!/^[0-9]{6}-[0-9]{4}-[a-z0-9-]+$/.test(id)) throw Error(`invalid test run ID: ${id}`);
   const runs = realpathSync(resolve(space, "runs"));
@@ -248,6 +295,7 @@ function main(args) {
     staticReport: checkSyncContract(readSyncContractSources()),
     simplicityReport: simplicityGate(openRoot, open.sha),
     runs: args.slice(2).map(id => loadRun(space, id)),
+    guideAudit: auditGuideRevision(openRoot, open.sha, checks.find(item => item.id === "S-guide").auditRevision),
     localCases,
     delivery: local ? { state: "待验", reason: "本地工程运行不探测共享入口" } : verifyDelivery(space, candidate),
   });
