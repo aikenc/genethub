@@ -231,11 +231,10 @@ export const OpenProject = forwardRef<
         type: "directory.mkdir",
         payload: { parent: picker.path, name },
       });
-      if (reply?.type !== "directory") throw new Error("设备没有返回目录列表");
-      setPicker(reply.data);
-      rememberPickerDirectory(endpoint, reply.data.path);
-      setCreating(false);
+      if (reply?.type !== "ack") throw new Error("设备未确认文件夹创建");
+      if (useWorkbench.getState().client !== client) return;
       setNewFolderName("新建文件夹");
+      await browse(picker.path);
     } catch (failure) {
       setError(warnOp("directory.mkdir", failure));
     } finally {

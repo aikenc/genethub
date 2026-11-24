@@ -25,7 +25,7 @@ vi.mock("../protocol/summary-directory", async (original) => {
  * greyed out and no explanation. These cases exist so that cannot come back.
  */
 
-type PickerReply = Reply | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "agents"; data: AgentInfo[] } | { type: "session.page"; data: import("@genehub/proto").SessionPageResult[] };
+type PickerReply = Reply | { type: "directory"; data: import("@genehub/proto").DirectoryListing } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "agents"; data: AgentInfo[] } | { type: "session.page"; data: import("@genehub/proto").SessionPageResult[] };
 
 type PickerRequest = Request | NativeAction | { type: "hub-status" | "settings" | "agents" | "session.page" | "workspace-list" } | { type: "directory.list"; payload: { path: string | null } };
 
@@ -500,16 +500,7 @@ describe("the first run", () => {
           ...directories,
           { name: payload.name, path: `${payload.parent}/${payload.name}` },
         ];
-        return {
-          type: "directory",
-          data: {
-            path: payload.parent,
-            parent: "/",
-            directories,
-            workspaceFiles: [],
-            roots: false,
-          },
-        };
+        return { type: "ack" };
       },
     });
     await start(client, hostWith());
@@ -530,6 +521,8 @@ describe("the first run", () => {
       });
     });
     expect(await screen.findByRole("button", { name: /fresh/ })).toBeInTheDocument();
+    const create = calls.findIndex(call => call.type === "directory.mkdir");
+    expect(calls.slice(create + 1)).toContainEqual({ type: "directory.list", payload: { path: "/srv" } });
   });
 
   it("says a directory that is not there is not there, instead of doing nothing", async () => {

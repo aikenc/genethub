@@ -1497,9 +1497,9 @@ async fn dispatch(
         }).await,
 
         Request::DirectoryMkdir { parent, name } => {
-            let listing = crate::workspace::mkdir_directory(Path::new(&parent), &name).map_err(protocol_failure)?;
+            crate::workspace::mkdir_directory(Path::new(&parent), &name).map_err(protocol_failure)?;
             tracing::info!(%parent, %name, "directory.mkdir");
-            Ok(Reply::Directory(listing))
+            Ok(Reply::Ack)
         },
 
         Request::FileEdit { workspace_id, edit } => Box::pin(async move {

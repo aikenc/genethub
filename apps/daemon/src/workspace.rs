@@ -232,8 +232,8 @@ pub fn list_directory(requested: Option<&Path>) -> Result<DirectoryListing> {
     })
 }
 
-/// Creates `parent/name` on the daemon machine and returns the refreshed parent listing.
-pub fn mkdir_directory(parent: &Path, name: &str) -> Result<DirectoryListing> {
+/// Creates `parent/name` on the daemon machine.
+pub fn mkdir_directory(parent: &Path, name: &str) -> Result<()> {
     let name = validate_new_entry_name(name)?;
     if parent.as_os_str().is_empty() {
         return Err(anyhow!("cannot create a folder at the machine roots"));
@@ -248,8 +248,7 @@ pub fn mkdir_directory(parent: &Path, name: &str) -> Result<DirectoryListing> {
     if path.exists() {
         return Err(anyhow!("{} already exists", path.display()));
     }
-    std::fs::create_dir(&path).with_context(|| format!("could not create {}", path.display()))?;
-    list_directory(Some(&parent))
+    std::fs::create_dir(&path).with_context(|| format!("could not create {}", path.display()))
 }
 
 fn listing_parent(path: &Path) -> Option<String> {
@@ -2921,8 +2920,9 @@ mod tests {
     #[test]
     fn directory_picker_can_create_a_folder_and_refresh_the_parent() {
         let dir = tempfile::tempdir().unwrap();
-        let listing = mkdir_directory(dir.path(), "fresh-project").unwrap();
+        mkdir_directory(dir.path(), "fresh-project").unwrap();
         assert!(dir.path().join("fresh-project").is_dir());
+        let listing = list_directory(Some(dir.path())).unwrap();
         assert!(listing
             .directories
             .iter()
