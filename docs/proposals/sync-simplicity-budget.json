@@ -94,7 +94,7 @@
       "description": "daemon 各业务族的状态投影、变化发现与恢复",
       "main": 28967,
       "adopted": 29138,
-      "ceiling": 29041,
+      "ceiling": 28994,
       "target": 28841
     },
     "lines.workbench-state": {

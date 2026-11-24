@@ -1377,49 +1377,38 @@ impl PageCatalog {
         self.errors.retain(|path, _| !path.starts_with(sessions));
     }
 
-    /// Takes a path out of every index, reporting the row it held as removed.
-    fn drop_path(&mut self, path: &Path) {
-        if let Some(old) = self.files.remove(path).and_then(|f| f.meta) {
+    /// Removes the old indexes before replacing or forgetting a file.
+    fn unindex(&mut self, path: &Path, replacement: Option<&SessionMeta>) {
+        self.pending.remove(path);
+        self.errors.remove(path);
+        let Some(old) = self.files.remove(path).and_then(|file| file.meta) else {
+            return;
+        };
+        if replacement.is_none_or(|next| next.id != old.id || next.workspace_id != old.workspace_id)
+        {
             let session = genehub_proto::CatalogSessionRef {
                 workspace_id: old.workspace_id.clone(),
                 id: old.id.clone(),
             };
             self.changes.remove(session.clone());
             self.projection.removed.insert(session);
-            self.order
-                .remove(&(old.updated_at_ms, old.id.clone(), old.workspace_id.clone()));
-            if let Some(paths) = self.by_id.get_mut(&old.id) {
-                paths.retain(|p| p != path);
-                if paths.is_empty() {
-                    self.by_id.remove(&old.id);
-                }
+        }
+        self.order
+            .remove(&(old.updated_at_ms, old.id.clone(), old.workspace_id.clone()));
+        if let Some(paths) = self.by_id.get_mut(&old.id) {
+            paths.retain(|known| known != path);
+            if paths.is_empty() {
+                self.by_id.remove(&old.id);
             }
         }
-        self.pending.remove(path);
-        self.errors.remove(path);
+    }
+
+    fn drop_path(&mut self, path: &Path) {
+        self.unindex(path, None);
     }
 
     fn put(&mut self, path: PathBuf, file: CatalogFile) {
-        if let Some(old) = self.files.get(&path).and_then(|f| f.meta.as_ref()) {
-            if file
-                .meta
-                .as_ref()
-                .is_none_or(|next| next.id != old.id || next.workspace_id != old.workspace_id)
-            {
-                let session = genehub_proto::CatalogSessionRef {
-                    workspace_id: old.workspace_id.clone(),
-                    id: old.id.clone(),
-                };
-                self.changes.remove(session.clone());
-                self.projection.removed.insert(session);
-            }
-            self.order
-                .remove(&(old.updated_at_ms, old.id.clone(), old.workspace_id.clone()));
-            if let Some(paths) = self.by_id.get_mut(&old.id) {
-                paths.retain(|p| p != &path);
-            }
-        }
-        self.pending.remove(&path);
+        self.unindex(&path, file.meta.as_deref());
         if let Some(meta) = &file.meta {
             let session = genehub_proto::CatalogSessionRef {
                 workspace_id: meta.workspace_id.clone(),
@@ -1443,7 +1432,6 @@ impl PageCatalog {
                 self.pending.insert(path.clone());
             }
         }
-        self.errors.remove(&path);
         self.files.insert(path, file);
     }
     fn has_obligation(meta: &SessionMeta) -> bool {
@@ -2587,49 +2575,12 @@ impl Store {
         }
         let removed: Vec<_> = cache
             .files
-            .iter()
-            .filter(|(path, _)| !scan.files.contains_key(*path))
-            .filter_map(|(_, file)| file.meta.as_ref())
-            .map(|m| genehub_proto::CatalogSessionRef {
-                workspace_id: m.workspace_id.clone(),
-                id: m.id.clone(),
-            })
+            .keys()
+            .filter(|path| !scan.files.contains_key(*path))
+            .cloned()
             .collect();
-        for session in &removed {
-            cache.changes.remove(session.clone());
-        }
-        cache.projection.removed.extend(removed);
-        let present: Vec<_> = scan
-            .files
-            .values()
-            .filter_map(|file| file.meta.as_ref())
-            .map(|m| genehub_proto::CatalogSessionRef {
-                workspace_id: m.workspace_id.clone(),
-                id: m.id.clone(),
-            })
-            .collect();
-        for session in &present {
-            cache.changes.touch(session.clone());
-        }
-        cache.projection.dirty.extend(present);
-        cache.order.clear();
-        cache.by_id.clear();
-        cache.pending.clear();
-        for (path, file) in &scan.files {
-            if let Some(m) = &file.meta {
-                cache.order.insert(
-                    (m.updated_at_ms, m.id.clone(), m.workspace_id.clone()),
-                    path.clone(),
-                );
-                cache
-                    .by_id
-                    .entry(m.id.clone())
-                    .or_default()
-                    .push(path.clone());
-                if PageCatalog::has_obligation(m) {
-                    cache.pending.insert(path.clone());
-                }
-            }
+        for path in removed {
+            cache.drop_path(&path);
         }
         let now = std::time::Instant::now();
         cache.watches.clear();
@@ -2671,8 +2622,10 @@ impl Store {
         for path in wrote {
             cache.wrote(&path);
         }
+        for (path, file) in scan.files {
+            cache.put(path, file);
+        }
         cache.initialized = true;
-        cache.files = scan.files;
         cache.errors = scan.errors;
         cache.homes_revision = revision;
         cache.checked_at = Some(now);
