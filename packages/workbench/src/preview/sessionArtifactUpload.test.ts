@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { Request, SessionArtifactBundle } from "@genehub/proto";
+import type { SessionArtifactChunk, SessionArtifactBundle } from "@genehub/proto";
 
 import { ConnectionOutcomeUnknownError, type Client } from "../protocol/client";
 import type { RuntimeArtifactSubmission } from "./PreviewRuntimeControls";
@@ -44,25 +44,25 @@ function artifact(): RuntimeArtifactSubmission {
 
 describe("session artifact upload", () => {
   it("streams bounded chunks and finalizes a daemon-selected bundle", async () => {
-    const calls: Request[] = [];
+    const calls: string[] = [];
+    const chunks: Array<{ metadata: SessionArtifactChunk; body: Uint8Array }> = [];
     const client = {
-      async call(request: Request) {
-        calls.push(request);
-        if (request.type === "session.artifact.begin") {
+      async act(name: string) {
+        calls.push(name);
+        if (name === "session.artifact.begin") {
           return {
-            type: "sessionArtifactUpload" as const,
-            data: {
-              uploadId: `u_${"1".repeat(32)}`,
-              relativePath: bundle.relativePath,
-              workspacePath: bundle.workspacePath,
-              maxChunkBytes: 512 * 1024,
-            },
+            uploadId: `u_${"1".repeat(32)}`,
+            relativePath: bundle.relativePath,
+            workspacePath: bundle.workspacePath,
+            maxChunkBytes: 512 * 1024,
           };
         }
-        if (request.type === "session.artifact.finish") {
-          return { type: "sessionArtifact" as const, data: bundle };
+        if (name === "session.artifact.finish") {
+          return bundle;
         }
-        return { type: "ack" as const };
+      },
+      async stream(request: { metadata: SessionArtifactChunk; body: Uint8Array }) {
+        chunks.push(request);
       },
     } as unknown as Client;
     const progress: number[] = [];
@@ -72,64 +72,54 @@ describe("session artifact upload", () => {
     );
 
     expect(saved).toEqual(bundle);
-    const chunks = calls.filter(
-      (request): request is Extract<Request, { type: "session.artifact.chunk" }> =>
-        request.type === "session.artifact.chunk",
-    );
     expect(chunks).toHaveLength(3);
-    expect(chunks.map((request) => request.payload.offset)).toEqual([0, 512 * 1024, 1024 * 1024]);
-    expect(chunks.every((request) => request.payload.dataBase64.length < 710_000)).toBe(true);
+    expect(chunks.map(({metadata}) => metadata.offset)).toEqual([0, 512 * 1024, 1024 * 1024]);
+    expect(chunks.map(({body}) => body.length)).toEqual([512 * 1024, 512 * 1024, 51_424]);
+    expect(chunks.every(({body}) => body.every(byte => byte === 7))).toBe(true);
     expect(progress.at(-1)).toBe(1_100_000);
-    expect(calls.at(-1)?.type).toBe("session.artifact.finish");
+    expect(calls.at(-1)).toBe("session.artifact.finish");
   });
 
   it("best-effort aborts staging when a chunk fails", async () => {
-    const calls: Request[] = [];
+    const calls: string[] = [];
     const client = {
-      async call(request: Request) {
-        calls.push(request);
-        if (request.type === "session.artifact.begin") {
+      async act(name: string) {
+        calls.push(name);
+        if (name === "session.artifact.begin") {
           return {
-            type: "sessionArtifactUpload" as const,
-            data: {
-              uploadId: `u_${"2".repeat(32)}`,
-              relativePath: bundle.relativePath,
-              workspacePath: bundle.workspacePath,
-              maxChunkBytes: 512 * 1024,
-            },
+            uploadId: `u_${"2".repeat(32)}`,
+            relativePath: bundle.relativePath,
+            workspacePath: bundle.workspacePath,
+            maxChunkBytes: 512 * 1024,
           };
         }
-        if (request.type === "session.artifact.chunk") throw new Error("disk full");
-        return { type: "ack" as const };
       },
+      async stream() { throw new Error("disk full"); },
     } as unknown as Client;
 
     await expect(uploadSessionArtifact(client, "s_demo", artifact())).rejects.toThrow("disk full");
-    expect(calls.at(-1)?.type).toBe("session.artifact.abort");
+    expect(calls.at(-1)).toBe("session.artifact.abort");
   });
 
   it("retries an idempotent finish whose acknowledgement was lost", async () => {
     let finishCalls = 0;
     const client = {
-      async call(request: Request) {
-        if (request.type === "session.artifact.begin") {
+      async act(name: string) {
+        if (name === "session.artifact.begin") {
           return {
-            type: "sessionArtifactUpload" as const,
-            data: {
-              uploadId: `u_${"3".repeat(32)}`,
-              relativePath: bundle.relativePath,
-              workspacePath: bundle.workspacePath,
-              maxChunkBytes: 512 * 1024,
-            },
+            uploadId: `u_${"3".repeat(32)}`,
+            relativePath: bundle.relativePath,
+            workspacePath: bundle.workspacePath,
+            maxChunkBytes: 512 * 1024,
           };
         }
-        if (request.type === "session.artifact.finish") {
+        if (name === "session.artifact.finish") {
           finishCalls += 1;
           if (finishCalls === 1) throw new ConnectionOutcomeUnknownError();
-          return { type: "sessionArtifact" as const, data: bundle };
+          return bundle;
         }
-        return { type: "ack" as const };
       },
+      async stream() {},
     } as unknown as Client;
 
     await expect(uploadSessionArtifact(client, "s_demo", artifact())).resolves.toEqual(bundle);

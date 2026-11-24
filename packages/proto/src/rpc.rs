@@ -67,41 +67,6 @@ pub enum ProviderSettingsChange {
 pub enum Request {
     #[serde(rename = "preview.feedback")]
     PreviewFeedback(Box<crate::PreviewFeedbackRequest>),
-    // -- sessions ----------------------------------------------------------
-    /// Starts a daemon-owned runtime artifact bundle inside this session.
-    ///
-    /// File bytes travel separately through bounded chunks. The declared
-    /// lengths let the daemon reject an upload before it reserves unbounded
-    /// disk, and `metadata` is copied into the generated manifest as untrusted
-    /// capture context rather than interpreted by the daemon.
-    #[serde(rename = "session.artifact.begin", rename_all = "camelCase")]
-    SessionArtifactBegin {
-        session_id: String,
-        files: Vec<SessionArtifactFile>,
-        metadata: serde_json::Value,
-    },
-    #[serde(rename = "session.artifact.chunk", rename_all = "camelCase")]
-    SessionArtifactChunk {
-        session_id: String,
-        upload_id: String,
-        file_index: u32,
-        #[ts(type = "number")]
-        offset: u64,
-        data_base64: String,
-    },
-    /// Publishes the bundle atomically after every declared byte is present.
-    #[serde(rename = "session.artifact.finish", rename_all = "camelCase")]
-    SessionArtifactFinish {
-        session_id: String,
-        upload_id: String,
-    },
-    /// Cancels only an unfinished upload. Completed bundles are immutable to
-    /// this protocol and follow the lifecycle of their owning session.
-    #[serde(rename = "session.artifact.abort", rename_all = "camelCase")]
-    SessionArtifactAbort {
-        session_id: String,
-        upload_id: String,
-    },
 
 }
 
@@ -118,6 +83,16 @@ macro_rules! action_arguments {
 }
 
 action_arguments! {
+    /// Stage an artifact with daemon-selected names and declared lengths.
+    SessionArtifactBegin {
+        pub session_id: String,
+        pub files: Vec<SessionArtifactFile>,
+        pub metadata: serde_json::Value,
+    }
+    SessionArtifactKey {
+        pub session_id: String,
+        pub upload_id: String,
+    }
     ForkArgs {
         pub source: ForkSource,
         pub destination: ForkDestination,
@@ -375,12 +350,8 @@ pub enum WorkspaceLifecycle {
 #[serde(tag = "type", content = "data", rename_all = "camelCase")]
 #[ts(export, export_to = "index.ts")]
 pub enum Reply {
-    PreviewFeedback(crate::PreviewFeedbackResponse),
+    PreviewFeedback(Box<crate::PreviewFeedbackResponse>),
     Session(Box<SessionSummary>),
-    SessionArtifactUpload(SessionArtifactUpload),
-    SessionArtifact(SessionArtifactBundle),
-    /// Nothing to return, but the call succeeded.
-    Ack,
 }
 
 #[derive(Debug, Deserialize)]
@@ -657,6 +628,18 @@ pub struct SessionArtifactFile {
     pub mime: String,
     #[ts(type = "number")]
     pub bytes: u64,
+}
+
+/// Identifies an already staged file and the exact range being sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct SessionArtifactChunk {
+    pub session_id: String,
+    pub upload_id: String,
+    pub file_index: u32,
+    #[ts(type = "number")]
+    pub offset: u64,
 }
 
 /// Upload lease returned by `session.artifact.begin`.

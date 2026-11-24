@@ -50,6 +50,9 @@
       "session.delete",
       "session.drafts.replace",
       "session.previewAnnotations.edit",
+      "session.artifact.begin",
+      "session.artifact.finish",
+      "session.artifact.abort",
       "session.configure",
       "session.route",
       "session.switchAgent",
@@ -108,6 +111,9 @@
       "session.delete",
       "session.drafts.replace",
       "session.previewAnnotations.edit",
+      "session.artifact.begin",
+      "session.artifact.finish",
+      "session.artifact.abort",
       "session.configure",
       "session.route",
       "session.switchAgent",
@@ -241,5 +247,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 58
+  "webProtocol": 59
 }

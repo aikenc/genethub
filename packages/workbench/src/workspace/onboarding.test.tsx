@@ -25,7 +25,7 @@ vi.mock("../protocol/summary-directory", async (original) => {
  * greyed out and no explanation. These cases exist so that cannot come back.
  */
 
-type PickerReply = Reply | { type: "workspace"; data: WorkspaceInfo } | { type: "hubStatus"; data: import("@genehub/proto").HubStatus } | { type: "workspace-list"; data: WorkspaceInfo[] } | { type: "directory"; data: import("@genehub/proto").DirectoryListing } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "agents"; data: AgentInfo[] } | { type: "session.page"; data: import("@genehub/proto").SessionPageResult[] };
+type PickerReply = Reply | { type: "ack" } | { type: "workspace"; data: WorkspaceInfo } | { type: "hubStatus"; data: import("@genehub/proto").HubStatus } | { type: "workspace-list"; data: WorkspaceInfo[] } | { type: "directory"; data: import("@genehub/proto").DirectoryListing } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "agents"; data: AgentInfo[] } | { type: "session.page"; data: import("@genehub/proto").SessionPageResult[] };
 
 type PickerRequest = Request | NativeAction | { type: "hub-status" | "settings" | "agents" | "session.page" | "workspace-list" } | { type: "directory.list"; payload: { path: string | null } };
 

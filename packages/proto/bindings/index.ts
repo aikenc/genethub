@@ -1128,7 +1128,7 @@ inputModalities?: Array<string>,
  */
 supportsFast: boolean, };
 
-export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "fileAccess.configure", "payload": FileAccessConfigureArgs } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "access.request", "payload": AccessRequestArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null } | { "type": "hub.pair", "payload": HubEnrollment } | { "type": "hub.trial", "payload": HubEnrollment } | { "type": "hub.claimLink", "payload": null } | { "type": "hub.connect", "payload": HubConnectionTarget } | { "type": "hub.unpair", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs } | { "type": "session.interrupt", "payload": SessionQuery } | { "type": "session.fork", "payload": ForkArgs } | { "type": "session.import", "payload": SessionImportArgs } | { "type": "session.close", "payload": SessionQuery } | { "type": "session.delete", "payload": SessionQuery } | { "type": "session.drafts.replace", "payload": SessionDraftsArgs } | { "type": "session.previewAnnotations.edit", "payload": SessionChange<PreviewAnnotationEdit> } | { "type": "session.configure", "payload": SessionChange<SessionRuntimeChange> } | { "type": "session.route", "payload": SessionRouteArgs } | { "type": "session.switchAgent", "payload": SessionSwitchAgentArgs } | { "type": "session.updateMeta", "payload": SessionMetaUpdateArgs } | { "type": "workspace.open", "payload": WorkspaceOpenArgs } | { "type": "workspace.addRoot", "payload": WorkspaceAddRootArgs } | { "type": "workspace.rename", "payload": WorkspaceRenameArgs } | { "type": "workspace.lifecycle", "payload": WorkspaceLifecycleArgs } | { "type": "agent.refresh", "payload": null } | { "type": "agent.action", "payload": AgentActionArgs } | { "type": "agent.restart", "payload": AgentRestartArgs } | { "type": "agent.test", "payload": AgentTestArgs } | { "type": "agent.requestAnswer", "payload": AgentRequestAnswerArgs } | { "type": "session.ask", "payload": SessionQuestionArgs } | { "type": "session.respondPermission", "payload": PermissionAnswerArgs } | { "type": "session.send", "payload": SessionSendArgs } | { "type": "file.edit", "payload": FileMutationArgs } | { "type": "git.commit", "payload": GitCommitArgs } | { "type": "directory.mkdir", "payload": DirectoryMkdirArgs } | { "type": "speech.settings.setQwen3", "payload": SpeechPreferences } | { "type": "speech.runtime.configure", "payload": SpeechRuntimeChange } | { "type": "speech.feedback.record", "payload": SpeechSelection };
+export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "fileAccess.configure", "payload": FileAccessConfigureArgs } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "access.request", "payload": AccessRequestArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null } | { "type": "hub.pair", "payload": HubEnrollment } | { "type": "hub.trial", "payload": HubEnrollment } | { "type": "hub.claimLink", "payload": null } | { "type": "hub.connect", "payload": HubConnectionTarget } | { "type": "hub.unpair", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs } | { "type": "session.interrupt", "payload": SessionQuery } | { "type": "session.fork", "payload": ForkArgs } | { "type": "session.import", "payload": SessionImportArgs } | { "type": "session.close", "payload": SessionQuery } | { "type": "session.delete", "payload": SessionQuery } | { "type": "session.drafts.replace", "payload": SessionDraftsArgs } | { "type": "session.previewAnnotations.edit", "payload": SessionChange<PreviewAnnotationEdit> } | { "type": "session.artifact.begin", "payload": SessionArtifactBegin } | { "type": "session.artifact.finish", "payload": SessionArtifactKey } | { "type": "session.artifact.abort", "payload": SessionArtifactKey } | { "type": "session.configure", "payload": SessionChange<SessionRuntimeChange> } | { "type": "session.route", "payload": SessionRouteArgs } | { "type": "session.switchAgent", "payload": SessionSwitchAgentArgs } | { "type": "session.updateMeta", "payload": SessionMetaUpdateArgs } | { "type": "workspace.open", "payload": WorkspaceOpenArgs } | { "type": "workspace.addRoot", "payload": WorkspaceAddRootArgs } | { "type": "workspace.rename", "payload": WorkspaceRenameArgs } | { "type": "workspace.lifecycle", "payload": WorkspaceLifecycleArgs } | { "type": "agent.refresh", "payload": null } | { "type": "agent.action", "payload": AgentActionArgs } | { "type": "agent.restart", "payload": AgentRestartArgs } | { "type": "agent.test", "payload": AgentTestArgs } | { "type": "agent.requestAnswer", "payload": AgentRequestAnswerArgs } | { "type": "session.ask", "payload": SessionQuestionArgs } | { "type": "session.respondPermission", "payload": PermissionAnswerArgs } | { "type": "session.send", "payload": SessionSendArgs } | { "type": "file.edit", "payload": FileMutationArgs } | { "type": "git.commit", "payload": GitCommitArgs } | { "type": "directory.mkdir", "payload": DirectoryMkdirArgs } | { "type": "speech.settings.setQwen3", "payload": SpeechPreferences } | { "type": "speech.runtime.configure", "payload": SpeechRuntimeChange } | { "type": "speech.feedback.record", "payload": SpeechSelection };
 
 /**
  * How a peer proves possession of an end-to-end secret during carrier setup.
@@ -1405,9 +1405,9 @@ export type RemoteAccessChannel = { id: number, url: string, online: boolean, };
 /**
  * Successful payloads, one per request that returns something.
  */
-export type Reply = { "type": "previewFeedback", "data": PreviewFeedbackResponse } | { "type": "session", "data": SessionSummary } | { "type": "sessionArtifactUpload", "data": SessionArtifactUpload } | { "type": "sessionArtifact", "data": SessionArtifactBundle } | { "type": "ack" };
+export type Reply = { "type": "previewFeedback", "data": PreviewFeedbackResponse } | { "type": "session", "data": SessionSummary };
 
-export type Request = { "type": "preview.feedback", "payload": PreviewFeedbackRequest } | { "type": "session.artifact.begin", "payload": { sessionId: string, files: Array<SessionArtifactFile>, metadata: JsonValue, } } | { "type": "session.artifact.chunk", "payload": { sessionId: string, uploadId: string, fileIndex: number, offset: number, dataBase64: string, } } | { "type": "session.artifact.finish", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.artifact.abort", "payload": { sessionId: string, uploadId: string, } };
+export type Request = { "type": "preview.feedback", "payload": PreviewFeedbackRequest };
 
 /**
  * Whether text outside the retained GeneHub window can be read again.
@@ -1525,15 +1525,27 @@ export type SequencedEvent = { seq: number, sessionId: string, event: SessionEve
 export type SessionAgentTarget = { agentId: string, modelId?: string, modeId?: string, effortId?: string, fast?: boolean, runtimeValues: { [key in string]?: string }, };
 
 /**
+ * Stage an artifact with daemon-selected names and declared lengths.
+ */
+export type SessionArtifactBegin = { sessionId: string, files: Array<SessionArtifactFile>, metadata: JsonValue, };
+
+/**
  * A complete daemon-owned artifact bundle. Chat needs only these locators and
  * counts; the payload remains on the machine that owns the session.
  */
 export type SessionArtifactBundle = { relativePath: string, workspacePath: string, manifestPath: string, createdAtMs: number, totalBytes: number, files: Array<SessionArtifactStoredFile>, };
 
 /**
+ * Identifies an already staged file and the exact range being sent.
+ */
+export type SessionArtifactChunk = { sessionId: string, uploadId: string, fileIndex: number, offset: number, };
+
+/**
  * One file the browser intends to place in a session artifact bundle.
  */
 export type SessionArtifactFile = { name: string, mime: string, bytes: number, };
+
+export type SessionArtifactKey = { sessionId: string, uploadId: string, };
 
 /**
  * Daemon-computed identity of one finalized file.

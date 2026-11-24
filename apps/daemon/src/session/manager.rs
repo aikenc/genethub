@@ -1671,7 +1671,7 @@ impl SessionManager {
         upload_id: &str,
         file_index: u32,
         offset: u64,
-        data_base64: &str,
+        data: &[u8],
     ) -> Result<()> {
         let live = self.live(session_id).await?;
         let workspace_id = live.meta.lock().await.workspace_id.clone();
@@ -1681,7 +1681,7 @@ impl SessionManager {
             upload_id,
             file_index,
             offset,
-            data_base64,
+            data,
         )
     }
 

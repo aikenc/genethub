@@ -60,7 +60,7 @@ type Listeners = {
 
 type AgentFixture = Request | NativeAction;
 
-function fakeClient(answers: Partial<Record<AgentFixture["type"], (request: AgentFixture) => Reply | undefined>>) {
+function fakeClient(answers: Partial<Record<AgentFixture["type"], (request: AgentFixture) => Reply | { type: "ack" } | undefined>>) {
   let requests: AgentUserRequest[] = [];
   const changes = new Set<NonNullable<Listeners["requests"]>>();
   const listeners: Listeners = {

@@ -1,4 +1,4 @@
-import type { SessionArtifactBundle } from "@genehub/proto";
+import type { SessionArtifactBundle, SessionArtifactChunk } from "@genehub/proto";
 
 import { ConnectionOutcomeUnknownError, type Client } from "../protocol/client";
 import type { RuntimeArtifactSubmission } from "./PreviewRuntimeControls";
@@ -26,18 +26,9 @@ export async function uploadSessionArtifact(
     bytes: file.blob.size,
   }));
   const totalBytes = declared.reduce((total, file) => total + file.bytes, 0);
-  const begin = await client.call({
-    type: "session.artifact.begin",
-    payload: {
-      sessionId,
-      files: declared,
-      metadata: artifact.metadata,
-    },
-  });
-  if (begin?.type !== "sessionArtifactUpload") {
-    throw new Error("daemon 未返回运行产物上传凭据");
-  }
-  const upload = begin.data;
+  const upload = await client.act("session.artifact.begin", { sessionId, files: declared, metadata: artifact.metadata });
+  if (!upload?.uploadId) throw new Error("daemon 未返回运行产物上传凭据");
+  const key = { sessionId, uploadId: upload.uploadId };
   const chunkBytes = Math.max(1, Math.min(upload.maxChunkBytes, 512 * 1024));
   let uploadedBytes = 0;
   try {
@@ -45,38 +36,18 @@ export async function uploadSessionArtifact(
       const file = artifact.files[fileIndex]!;
       for (let offset = 0; offset < file.blob.size; offset += chunkBytes) {
         const chunk = file.blob.slice(offset, Math.min(file.blob.size, offset + chunkBytes));
-        const request = {
-          type: "session.artifact.chunk" as const,
-          payload: {
-            sessionId,
-            uploadId: upload.uploadId,
-            fileIndex,
-            offset,
-            dataBase64: await blobToBase64(chunk),
-          },
-        };
-        await retryUnknownOutcome(() => client.call(request));
+        const bytes = await readChunk(chunk);
+        const metadata: SessionArtifactChunk = { ...key, fileIndex, offset };
+        await retryUnknownOutcome(() => client.stream({ method: "session.artifact.chunk", metadata, body: bytes }));
         uploadedBytes += chunk.size;
         onProgress?.({ uploadedBytes, totalBytes, fileName: file.name });
       }
     }
-    const finished = await retryUnknownOutcome(() =>
-      client.call({
-        type: "session.artifact.finish",
-        payload: { sessionId, uploadId: upload.uploadId },
-      }),
-    );
-    if (finished?.type !== "sessionArtifact") {
-      throw new Error("daemon 未确认运行产物已落盘");
-    }
-    return finished.data;
+    const saved = await retryUnknownOutcome(() => client.act("session.artifact.finish", key));
+    if (!saved?.workspacePath) throw new Error("daemon 未确认运行产物已落盘");
+    return saved;
   } catch (error) {
-    await client
-      .call({
-        type: "session.artifact.abort",
-        payload: { sessionId, uploadId: upload.uploadId },
-      })
-      .catch(() => {});
+    await client.act("session.artifact.abort", key).catch(() => {});
     throw error;
   }
 }
@@ -95,14 +66,11 @@ export function runtimeArtifactDraftLine(workspacePath: string): string {
   return `运行产物Bundle：\`${workspacePath}\``;
 }
 
-function blobToBase64(blob: Blob): Promise<string> {
+function readChunk(blob: Blob): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => {
-      const value = String(reader.result ?? "");
-      resolve(value.slice(value.indexOf(",") + 1));
-    };
+    reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
     reader.onerror = () => reject(reader.error ?? new Error("读取运行产物分块失败"));
-    reader.readAsDataURL(blob);
+    reader.readAsArrayBuffer(blob);
   });
 }

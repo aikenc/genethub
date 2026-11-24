@@ -1,4 +1,4 @@
-import { act } from "../../framework/drivers/client.ts";
+import { act, writeArtifactChunk } from "../../framework/drivers/client.ts";
 import { Buffer } from "node:buffer";
 
 import { defineJourney, hideHostAgentClis, seedScriptAgentRuntime } from "../../framework/public.ts";
@@ -32,33 +32,16 @@ defineJourney(
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
 
       const contents = Buffer.from("hello from the uploaded file");
-      const begin = await opened.client.call({
-        type: "session.artifact.begin",
-        payload: {
-          sessionId,
-          files: [{ name: "file-001.txt", mime: "text/plain", bytes: contents.length }],
-          metadata: { kind: "chat-file-input" },
-        },
+      const begin = await act(opened.client, "session.artifact.begin", {
+        sessionId, files: [{ name: "file-001.txt", mime: "text/plain", bytes: contents.length }],
+        metadata: { kind: "chat-file-input" },
       });
-      t.assertions.assert(begin?.type === "sessionArtifactUpload", "file upload did not start");
-      if (begin?.type !== "sessionArtifactUpload") return;
-      await opened.client.call({
-        type: "session.artifact.chunk",
-        payload: {
-          sessionId,
-          uploadId: begin.data.uploadId,
-          fileIndex: 0,
-          offset: 0,
-          dataBase64: contents.toString("base64"),
-        },
-      });
-      const finished = await opened.client.call({
-        type: "session.artifact.finish",
-        payload: { sessionId, uploadId: begin.data.uploadId },
-      });
-      t.assertions.assert(finished?.type === "sessionArtifact", "file upload was not published");
-      if (finished?.type !== "sessionArtifact") return;
-      const storedPath = `${finished.data.workspacePath}/file-001.txt`;
+      if (!begin?.uploadId) throw new Error("upload did not start");
+      const key = { sessionId, uploadId: begin.uploadId };
+      await writeArtifactChunk(opened.client, { ...key, fileIndex: 0, offset: 0 }, contents);
+      const finished = await act(opened.client, "session.artifact.finish", key);
+      if (!finished?.workspacePath) throw new Error("upload was not published");
+      const storedPath = `${finished.workspacePath}/file-001.txt`;
 
       opened.mock.script(
         { tool: { name: "read", arguments: { path: storedPath } } },

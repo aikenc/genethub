@@ -1223,12 +1223,18 @@ pub(crate) async fn handle(
                     {
                         bail!("preview feedback storage is full");
                     }
+                    use base64::{engine::general_purpose::STANDARD, Engine as _};
+                    let maximum = (crate::session::artifacts::MAX_ARTIFACT_CHUNK_BYTES as usize).div_ceil(3) * 4 + 4;
+                    if data_base64.len() > maximum {
+                        bail!("session artifact chunk exceeds {} bytes", crate::session::artifacts::MAX_ARTIFACT_CHUNK_BYTES);
+                    }
+                    let bytes = STANDARD.decode(&data_base64).context("invalid session artifact base64")?;
                     storage(&dir, &id).write_artifact_chunk(
                         &id,
                         &upload_id,
                         file_index,
                         offset,
-                        &data_base64,
+                        &bytes,
                     )?;
                     return Ok(Out::Ack);
                 }

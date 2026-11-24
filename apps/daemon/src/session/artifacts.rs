@@ -12,7 +12,6 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Local;
 use genehub_proto::{
     SessionArtifactBundle, SessionArtifactFile, SessionArtifactStoredFile, SessionArtifactUpload,
@@ -85,10 +84,10 @@ impl Store {
         upload_id: &str,
         file_index: u32,
         offset: u64,
-        data_base64: &str,
+        data: &[u8],
     ) -> Result<()> {
         self.artifact_storage(workspace_id, session_id)?
-            .write_artifact_chunk(session_id, upload_id, file_index, offset, data_base64)
+            .write_artifact_chunk(session_id, upload_id, file_index, offset, data)
     }
     pub fn finish_artifact(
         &self,
@@ -172,7 +171,7 @@ impl ArtifactStorage {
         upload_id: &str,
         file_index: u32,
         offset: u64,
-        data_base64: &str,
+        data: &[u8],
     ) -> Result<()> {
         let _guard = artifact_guard()?;
         let root = self.root.clone();
@@ -184,13 +183,6 @@ impl ArtifactStorage {
             .files
             .get(file_index as usize)
             .ok_or_else(|| anyhow!("invalid session artifact file index {file_index}"))?;
-        let encoded_limit = (MAX_ARTIFACT_CHUNK_BYTES as usize).div_ceil(3) * 4 + 4;
-        if data_base64.len() > encoded_limit {
-            anyhow::bail!("session artifact chunk exceeds {MAX_ARTIFACT_CHUNK_BYTES} bytes");
-        }
-        let data = STANDARD
-            .decode(data_base64)
-            .context("invalid session artifact base64")?;
         if data.is_empty() || data.len() > MAX_ARTIFACT_CHUNK_BYTES as usize {
             anyhow::bail!("invalid session artifact chunk length");
         }
@@ -225,7 +217,7 @@ impl ArtifactStorage {
         let current = file.metadata()?.len();
         if current == offset {
             file.seek(SeekFrom::End(0))?;
-            file.write_all(&data)?;
+            file.write_all(data)?;
             file.flush()?;
             return Ok(());
         }
@@ -630,7 +622,7 @@ mod tests {
                 &upload.upload_id,
                 0,
                 0,
-                &STANDARD.encode(b"hello"),
+                b"hello",
             )
             .unwrap();
         // Lost acknowledgements are safe to retry.
@@ -641,7 +633,7 @@ mod tests {
                 &upload.upload_id,
                 0,
                 0,
-                &STANDARD.encode(b"hello"),
+                b"hello",
             )
             .unwrap();
         let bundle = store
@@ -709,7 +701,7 @@ mod tests {
                 &upload.upload_id,
                 0,
                 1,
-                &STANDARD.encode(b"x"),
+                b"x",
             )
             .is_err());
         assert!(store
@@ -748,7 +740,7 @@ mod tests {
                 &upload.upload_id,
                 0,
                 0,
-                &STANDARD.encode(b"x"),
+                b"x",
             )
             .is_err());
         store
@@ -758,7 +750,7 @@ mod tests {
                 &upload.upload_id,
                 0,
                 0,
-                &STANDARD.encode(b"x"),
+                b"x",
             )
             .unwrap();
         let bundle = store

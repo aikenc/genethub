@@ -1008,11 +1008,27 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
         StreamMethod::ForkRead => content(stream, services, |args: genehub_proto::ForkRead| async move {
             services.state.sessions.fork_export(&args.session_id, &args.turn_id).await
         }).await,
+        StreamMethod::ArtifactChunk => append_artifact(stream, services).await,
         StreamMethod::GitDiff => super::file_read::git_diff(stream, services).await,
         StreamMethod::RtcNegotiate => crate::dataplane::rtc::handle(stream, services).await,
         StreamMethod::RtcConfig => crate::dataplane::rtc::config_handle(stream, services).await,
         StreamMethod::SpeechTranscribe => crate::speech::handle(stream, services).await,
     }
+}
+
+async fn append_artifact(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
+    let args = match serde_json::from_value::<genehub_proto::SessionArtifactChunk>(stream.head.metadata.clone()) {
+        Ok(args) if stream.head.body_length.is_some() => args,
+        _ => return send_error(stream, 400, ErrorCode::BadRequest, "invalid session artifact chunk target or length").await,
+    };
+    let bytes = stream.read_body(crate::session::artifacts::MAX_ARTIFACT_CHUNK_BYTES as usize).await?;
+    if !services.admission_valid() {
+        return send_error(stream, 401, ErrorCode::Unauthorized, "connection authorization revoked").await;
+    }
+    let reply = services.state.sessions.write_artifact_chunk(
+        &args.session_id, &args.upload_id, args.file_index, args.offset, &bytes,
+    ).await.map(|()| Vec::new()).map_err(router::protocol_failure);
+    send_reply(stream, reply).await
 }
 
 async fn content<Q: serde::de::DeserializeOwned, T: serde::Serialize>(
@@ -1145,14 +1161,12 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
                 return router::views::execute_action(&services.state, &caller, services.access.transport, action).await
             }
         };
-        if let Request::PreviewFeedback(feedback) = request.as_mut() {
-            if caller.is_full()
-                && services.access.workspace_handle.as_deref()
-                    == Some(feedback.workspace_id.as_str())
-            {
-                if let Some(local) = &services.access.workspace_id {
-                    feedback.workspace_id = local.clone();
-                }
+        let Request::PreviewFeedback(feedback) = request.as_mut();
+        if caller.is_full()
+            && services.access.workspace_handle.as_deref() == Some(feedback.workspace_id.as_str())
+        {
+            if let Some(local) = &services.access.workspace_id {
+                feedback.workspace_id = local.clone();
             }
         }
         router::handle_in_workspace(

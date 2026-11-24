@@ -103,12 +103,12 @@ pub(crate) async fn handle_in_workspace(
             "this connection does not permit this operation",
         );
     }
-    let operation = diagnostic_operation(&request);
-    let handled = dispatch(state, caller, peer, request).await;
-    if let Some(operation) = operation {
-        record_operation(state, operation, &handled);
-    }
-    handled
+    let Request::PreviewFeedback(request) = request;
+    crate::preview_feedback::handle(state, caller, peer, *request).await
+        .map(Box::new).map(Reply::PreviewFeedback).map_err(|error| ProtocolError {
+            code: ErrorCode::BadRequest,
+            message: format!("{error:#}"),
+        })
 }
 
 pub(crate) fn record_operation<T>(
@@ -944,64 +944,22 @@ async fn route_session(
 
 use crate::client_debug::debug_client;
 
-async fn dispatch(
-    state: &Shared,
-    caller: &crate::authz::Principal,
-    peer: Option<&crate::dataplane::endpoint::PeerAccess>,
-    request: Request,
-) -> ReplyResult {
-    match request {
-        Request::PreviewFeedback(request) => Box::pin(async move {
-            match crate::preview_feedback::handle(state, caller, peer, *request).await {
-                Ok(reply) => Ok(Reply::PreviewFeedback(reply)),
-                Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
-            }
-        }).await,
-        Request::SessionArtifactBegin {
-            session_id,
-            files,
-            metadata,
-        } => Box::pin(async move {
-            state
-                .sessions
-                .begin_artifact(&session_id, files, metadata)
-                .await
-                .map(Reply::SessionArtifactUpload).map_err(protocol_failure)
-        }).await,
+async fn begin_artifact(
+    state: &Shared, _: &crate::authz::Principal, args: genehub_proto::SessionArtifactBegin,
+) -> Result<genehub_proto::SessionArtifactUpload, ProtocolError> {
+    state.sessions.begin_artifact(&args.session_id, args.files, args.metadata).await.map_err(protocol_failure)
+}
 
-        Request::SessionArtifactChunk {
-            session_id,
-            upload_id,
-            file_index,
-            offset,
-            data_base64,
-        } => Box::pin(async move {
-            state
-                .sessions
-                .write_artifact_chunk(&session_id, &upload_id, file_index, offset, &data_base64)
-                .await
-                .map(|()| Reply::Ack).map_err(protocol_failure)
-        }).await,
+async fn finish_artifact(
+    state: &Shared, _: &crate::authz::Principal, key: genehub_proto::SessionArtifactKey,
+) -> Result<genehub_proto::SessionArtifactBundle, ProtocolError> {
+    state.sessions.finish_artifact(&key.session_id, &key.upload_id).await.map_err(protocol_failure)
+}
 
-        Request::SessionArtifactFinish {
-            session_id,
-            upload_id,
-        } => Box::pin(async move {
-            state
-                .sessions
-                .finish_artifact(&session_id, &upload_id)
-                .await
-                .map(Reply::SessionArtifact).map_err(protocol_failure)
-        }).await,
-
-        Request::SessionArtifactAbort {
-            session_id,
-            upload_id,
-        } => Box::pin(async move {
-            state.sessions.abort_artifact(&session_id, &upload_id).await
-                .map(|()| Reply::Ack).map_err(protocol_failure)
-        }).await,
-    }
+async fn abort_artifact(
+    state: &Shared, _: &crate::authz::Principal, key: genehub_proto::SessionArtifactKey,
+) -> Result<(), ProtocolError> {
+    state.sessions.abort_artifact(&key.session_id, &key.upload_id).await.map_err(protocol_failure)
 }
 
 async fn fork_from_source(
@@ -1237,16 +1195,6 @@ async fn stop_process(
 
 /// Only operations useful during support triage enter the automatic record.
 /// Payload values are deliberately ignored; names are compile-time constants.
-fn diagnostic_operation(request: &Request) -> Option<&'static str> {
-    match request {
-        Request::SessionArtifactBegin { .. } => Some("session.artifact.begin"),
-        Request::SessionArtifactChunk { .. } => Some("session.artifact.chunk"),
-        Request::SessionArtifactFinish { .. } => Some("session.artifact.finish"),
-        Request::SessionArtifactAbort { .. } => Some("session.artifact.abort"),
-        _ => None,
-    }
-}
-
 async fn provider_operation(
     state: &Shared,
     caller: &crate::authz::Principal,

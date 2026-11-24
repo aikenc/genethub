@@ -139,18 +139,13 @@ mod tests {
 
     #[test]
     fn every_request_variant_parses_from_its_wire_name() {
-        let cases = [
-            json!({"type": "session.artifact.begin", "payload": {
-                "sessionId": "s",
-                "files": [{"name": "events.jsonl", "mime": "application/x-ndjson", "bytes": 0}],
-                "metadata": {"schema": "genehub.preview-runtime.v2"}
-            }}),
-        ];
-        for case in cases {
-            let raw = case.to_string();
-            serde_json::from_str::<Request>(&raw)
-                .unwrap_or_else(|error| panic!("{raw} failed to parse: {error:?}"));
-        }
+        let artifact = Call::from_arguments("session.artifact.begin", json!({
+            "sessionId": "s",
+            "files": [{"name": "events.jsonl", "mime": "application/x-ndjson", "bytes": 0}],
+            "metadata": {"schema": "genehub.preview-runtime.v2"}
+        })).unwrap();
+        assert!(matches!(artifact.decode().unwrap(),
+            CallOperation::Native(registry::NativeAction::SessionArtifactBegin(_))));
         for destination in [json!({}), json!({"workspaceId": "w", "tags": ["Max"]})] {
             let call = Call::from_arguments("session.fork", json!({
                 "source": {"kind": "local", "data": {"sessionId": "s", "turnId": "t"}},

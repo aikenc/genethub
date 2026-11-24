@@ -268,7 +268,7 @@ interface Subscription extends Recovery {
 type ClientRequest = Request | NativeAction | { type: "scope.read"; payload: SyncRead } | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } };
 type FiniteTransfer = Omit<ExchangeRequestHead, "version" | "bodyLength"> & { body: Uint8Array; response?: "json" };
 type QueuedRequest = ClientRequest | { type: "action"; envelope: Call } | { type: "transfer"; transfer: FiniteTransfer };
-export type ClientReply = CallReply | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> };
+export type ClientReply = CallReply | { type: "ack" } | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> };
 export type RegisteredAction = keyof RegisteredActionResults;
 export type ActionArgs<Name extends RegisteredAction> = Extract<NativeAction, { type: Name }>["payload"];
 type CallOptions = { timeoutMs?: number };

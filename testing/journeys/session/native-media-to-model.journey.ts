@@ -1,4 +1,4 @@
-import { act } from "../../framework/public.ts";
+import { act, writeArtifactChunk } from "../../framework/public.ts";
 import type { Settings } from "@genehub/proto";
 import { Buffer } from "node:buffer";
 
@@ -63,39 +63,22 @@ defineJourney(
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
       const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7XcAAAAASUVORK5CYII=", "base64");
       const video = Buffer.from("00000018667479706d703432000000006d7034326d703431", "hex");
-      const begin = await opened.client.call({
-        type: "session.artifact.begin",
-        payload: {
-          sessionId,
-          files: [{ name: "clip.mp4", mime: "video/mp4", bytes: video.length }],
-          metadata: { kind: "chat-video-input" },
-        },
+      const begin = await act(opened.client, "session.artifact.begin", {
+        sessionId, files: [{ name: "clip.mp4", mime: "video/mp4", bytes: video.length }],
+        metadata: { kind: "chat-video-input" },
       });
-      t.assertions.assert(begin?.type === "sessionArtifactUpload", "video upload did not start");
-      if (begin?.type !== "sessionArtifactUpload") return;
-      await opened.client.call({
-        type: "session.artifact.chunk",
-        payload: {
-          sessionId,
-          uploadId: begin.data.uploadId,
-          fileIndex: 0,
-          offset: 0,
-          dataBase64: video.toString("base64"),
-        },
-      });
-      const finished = await opened.client.call({
-        type: "session.artifact.finish",
-        payload: { sessionId, uploadId: begin.data.uploadId },
-      });
-      t.assertions.assert(finished?.type === "sessionArtifact", "video upload was not published");
-      if (finished?.type !== "sessionArtifact") return;
+      if (!begin?.uploadId) throw new Error("upload did not start");
+      const key = { sessionId, uploadId: begin.uploadId };
+      await writeArtifactChunk(opened.client, { ...key, fileIndex: 0, offset: 0 }, video);
+      const finished = await act(opened.client, "session.artifact.finish", key);
+      if (!finished?.workspacePath) throw new Error("upload was not published");
       opened.mock.script({ text: "seen both" }, { text: "still seen" }, { text: "switched" }, { text: "recovered" });
       await act(opened.client, "session.send", {
           sessionId,
           text: "Describe both files",
           attachments: [
             { name: "pixel.png", mime: "image/png", dataBase64: image.toString("base64") },
-            { name: "clip.mp4", mime: "video/mp4", path: `${finished.data.workspacePath}/clip.mp4` },
+            { name: "clip.mp4", mime: "video/mp4", path: `${finished.workspacePath}/clip.mp4` },
           ],
         });
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnCompleted"), 45_000);

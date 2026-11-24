@@ -109,7 +109,7 @@ macro_rules! action_response {
     ($result:expr, $output:ty) => { $result.and_then(|value: $output| action_body(value)) };
 }
 
-use genehub_proto::{AccessSetupResult, AgentTestResult, ClientDebugValue, DeviceCredential, DeviceInvite, HubClaimResult, HubTicket, ProviderOperationReceipt, SpeechCapabilities, SpeechFeedbackReceipt, UpdateDownload, UpdateStatus};
+use genehub_proto::{AccessSetupResult, AgentTestResult, ClientDebugValue, DeviceCredential, DeviceInvite, HubClaimResult, HubTicket, ProviderOperationReceipt, SessionArtifactBundle, SessionArtifactUpload, SpeechCapabilities, SpeechFeedbackReceipt, UpdateDownload, UpdateStatus};
 
 macro_rules! action_handlers {
     ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $(=> $output:ty)?);)+) => {

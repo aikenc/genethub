@@ -122,6 +122,7 @@ pub enum StreamMethod {
     FileWrite,
     BlobRead,
     ForkRead,
+    ArtifactChunk,
     /// Moves this same authenticated peer onto a direct carrier.
     RtcNegotiate,
     RtcConfig,
@@ -145,6 +146,7 @@ impl StreamMethod {
             "file.write" => Some(StreamMethod::FileWrite),
             "blob.read" => Some(StreamMethod::BlobRead),
             "session.forkExport" => Some(StreamMethod::ForkRead),
+            "session.artifact.chunk" => Some(StreamMethod::ArtifactChunk),
             "git.diff" => Some(StreamMethod::GitDiff),
             "rtc.negotiate" => Some(StreamMethod::RtcNegotiate),
             "rtc.config" => Some(StreamMethod::RtcConfig),

@@ -97,6 +97,10 @@ export async function readTrunk(client: Client, sessionId: string, roundId: stri
 
 export { exportFork };
 
+export function writeArtifactChunk(client: Client, metadata: import("@genehub/proto").SessionArtifactChunk, body: Uint8Array) {
+  return client.stream({ method: "session.artifact.chunk", metadata, body });
+}
+
 export function forkSession(
   client: Client, sessionId: string, turnId: string, destination: import("@genehub/proto").ForkDestination,
 ) {

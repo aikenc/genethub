@@ -6,7 +6,7 @@ describe("WebProtocol", () => {
   it("encodes and decodes the current protocol", () => {
     expect(new TextDecoder().decode(encodeCall({ type: "agent.refresh", payload: null })))
       .toBe('{"key":"machine","name":"agent.refresh","args":null}');
-    expect(decodeReply(new TextEncoder().encode('{"type":"ack"}'))).toEqual({ type: "ack" });
+    expect(decodeReply(new TextEncoder().encode('{"type":"action","data":null}'))).toEqual({ type: "action", data: null });
   });
 
   it("moves conditional tokens and durable send IDs into the call envelope", () => {

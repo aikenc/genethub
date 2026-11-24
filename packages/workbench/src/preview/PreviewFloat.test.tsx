@@ -15,35 +15,25 @@ const previewMock = vi.hoisted(() => ({
 const storeMock = vi.hoisted(() => {
   const client = {
     identity: { machineId: "m_demo" },
-    call: vi.fn(async (request: { type: string; payload?: { sessionId?: string } }) => {
-      const sessionId = request.payload?.sessionId ?? "s_demo";
-      if (request.type === "session.artifact.begin") {
-        return {
-          type: "sessionArtifactUpload",
-          data: {
-            uploadId: `u_${"1".repeat(32)}`,
-            relativePath: "artifacts/260813-230004-fbe1",
-            workspacePath: `.genethub/sessions/${sessionId}/artifacts/260813-230004-fbe1`,
-            maxChunkBytes: 512 * 1024,
-          },
-        };
-      }
-      if (request.type === "session.artifact.finish") {
-        return {
-          type: "sessionArtifact",
-          data: {
-            relativePath: "artifacts/260813-230004-fbe1",
-            workspacePath: `.genethub/sessions/${sessionId}/artifacts/260813-230004-fbe1`,
-            manifestPath:
-              `.genethub/sessions/${sessionId}/artifacts/260813-230004-fbe1/manifest.json`,
-            createdAtMs: 1,
-            totalBytes: 0,
-            files: [],
-          },
-        };
-      }
-      return { type: "ack" };
+    act: vi.fn(async (name: string, payload?: { sessionId?: string }) => {
+      const sessionId = payload?.sessionId ?? "s_demo";
+      const path = `.genethub/sessions/${sessionId}/artifacts/260813-230004-fbe1`;
+      if (name === "session.artifact.begin") return {
+        uploadId: `u_${"1".repeat(32)}`,
+        relativePath: "artifacts/260813-230004-fbe1",
+        workspacePath: path,
+        maxChunkBytes: 512 * 1024,
+      };
+      if (name === "session.artifact.finish") return {
+        relativePath: "artifacts/260813-230004-fbe1",
+        workspacePath: path,
+        manifestPath: `${path}/manifest.json`,
+        createdAtMs: 1,
+        totalBytes: 0,
+        files: [],
+      };
     }),
+    stream: vi.fn(async () => {}),
   };
   const state = {
     client,
@@ -95,7 +85,7 @@ describe("PreviewFloat", () => {
     storeMock.state.activeSessionId = "s_demo";
     storeMock.state.appendComposerDraftLine.mockClear();
     storeMock.state.send.mockClear();
-    storeMock.state.client.call.mockClear();
+    storeMock.state.client.act.mockClear();
     vi.stubGlobal("BroadcastChannel", undefined);
     vi.useFakeTimers({ shouldAdvanceTime: true });
   });
@@ -279,11 +269,8 @@ describe("PreviewFloat", () => {
       );
     });
 
-    expect(storeMock.state.client.call).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: "session.artifact.begin",
-        payload: expect.objectContaining({ sessionId: "s_origin" }),
-      }),
+    expect(storeMock.state.client.act).toHaveBeenCalledWith(
+      "session.artifact.begin", expect.objectContaining({ sessionId: "s_origin" }),
     );
     expect(storeMock.state.appendComposerDraftLine).toHaveBeenCalledWith(
       "s_origin",

@@ -160,6 +160,9 @@ macro_rules! native_sync_actions {
             "session.delete" => (SessionDelete, SessionQuery, delete_session, "", false => ());
             "session.drafts.replace" => (SessionDraftsReplace, SessionDraftsArgs, replace_session_drafts, "", false => ());
             "session.previewAnnotations.edit" => (SessionPreviewAnnotationsEdit, SessionPreviewEditArgs, edit_preview_annotations, "", true => ());
+            "session.artifact.begin" => (SessionArtifactBegin, SessionArtifactBegin, begin_artifact, "", false => SessionArtifactUpload);
+            "session.artifact.finish" => (SessionArtifactFinish, SessionArtifactKey, finish_artifact, "", false => SessionArtifactBundle);
+            "session.artifact.abort" => (SessionArtifactAbort, SessionArtifactKey, abort_artifact, "", false => ());
             "session.configure" => (SessionConfigure, SessionRuntimeArgs, configure_session_runtime, "", false => Option<SessionSummary>);
             "session.route" => (SessionRoute, SessionRouteArgs, route_session, "", false => SessionSummary);
             "session.switchAgent" => (SessionSwitchAgent, SessionSwitchAgentArgs, switch_session_agent, "", false => SessionSummary);
@@ -218,7 +221,7 @@ use crate::{
     AccessRequestArgs, AgentActionArgs, AgentRequestAnswerArgs, AgentRestartArgs, AgentSelectionPreferences, AgentSpaceConfigureArgs, AgentTestArgs, ClientDebugRequest, DeviceClaimArgs, DeviceRemoteChange,
     DeviceRevokeArgs, DirectoryMkdirArgs, FileAccessConfigureArgs, FileMutationArgs, ForkArgs, GitCommitArgs, HubConnectionTarget, HubEnrollment,
     PermissionAnswerArgs, ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
-    SessionCreateArgs, SessionDraftsArgs, SessionImportArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuestionArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs, SessionSendArgs,
+    SessionArtifactBegin, SessionArtifactKey, SessionCreateArgs, SessionDraftsArgs, SessionImportArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuestionArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs, SessionSendArgs,
     SessionSwitchAgentArgs, SpeechPreferences, SpeechRuntimeChange, SpeechSelection, UpdateComponent, WorkspaceAddRootArgs,
     WorkspaceLifecycleArgs, WorkspaceOpenArgs, WorkspaceRenameArgs,
 };
