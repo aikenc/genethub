@@ -2625,8 +2625,8 @@ return create<WorkbenchState>((set, get) => ({
     // The logs and the directory go in up front (proposal §8.4), so the
     // session starts from the failure instead of asking for it.
     const client = require_(state.client);
-    const logs = await asked(set, () =>
-      client.call({ type: "agent.logs", payload: { agentId, lines: 200 } }),
+    const logs = await asked(set, async () =>
+      (await client.readScope("agent-logs", { agentId })).get("lines") as string[],
     );
     const listed = await asked(set, () => client.call({ type: "agent.list" }));
     const dir =
@@ -2638,7 +2638,7 @@ return create<WorkbenchState>((set, get) => ({
     }
     get().newSession(workspaceId, builtin.id, { addressScope: "workspace" });
     const sent = await get().send(
-      agentRepairPrompt({ agentId, dir, logs: logs?.type === "agentLogs" ? logs.data.lines : [] }),
+      agentRepairPrompt({ agentId, dir, logs: logs ?? [] }),
     );
     if (sent) {
       set((current) => ({

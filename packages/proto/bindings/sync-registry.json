@@ -1,4 +1,18 @@
 {
+  "bulkReads": [
+    "agent-logs",
+    "session.get",
+    "session.drafts",
+    "session.previewAnnotations.get",
+    "session.components",
+    "session.inspect",
+    "session.narrative",
+    "session.rounds",
+    "session.context",
+    "round.trunk.list",
+    "round.trunk.get",
+    "round.trunk.batchGet"
+  ],
   "call": {
     "guards": [
       "agentSpace.configure",
@@ -72,6 +86,7 @@
   },
   "scopes": [
     "access",
+    "agent-logs",
     "agent-requests",
     "agents",
     "devices",
@@ -102,5 +117,6 @@
     "speech-capabilities",
     "update",
     "workspace-list"
-  ]
+  ],
+  "webProtocol": 15
 }

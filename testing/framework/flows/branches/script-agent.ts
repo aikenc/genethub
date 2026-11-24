@@ -97,9 +97,7 @@ export function recordAgentPushes(client: Client): AgentPushes {
 
 /** `agent.logs`: what the script wrote to stderr, plus the daemon's own notes. */
 export async function agentLogs(client: Client, agentId: string, lines = 500): Promise<string[]> {
-  const reply = await client.call({ type: "agent.logs", payload: { agentId, lines } });
-  if (reply?.type !== "agentLogs") throw new Error(`agent.logs returned ${reply?.type}`);
-  return reply.data.lines;
+  return (await client.readScope("agent-logs", { agentId, lines })).get("lines") as string[];
 }
 
 /** Answers an Agent-level request the way a person in the workbench does. */

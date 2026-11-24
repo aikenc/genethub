@@ -8,6 +8,7 @@ pub enum ViewMode {
     Git,
     Directory,
     Agents,
+    AgentLogs,
     AgentRequests,
     Processes,
     Update,
@@ -31,6 +32,7 @@ macro_rules! view {
 use ViewMode::*;
 const VIEWS: &[ViewRegistration] = &[
     view!("agents", Agents, "agent.list"),
+    view!("agent-logs", AgentLogs),
     view!("agent-requests", AgentRequests, "agent.requests"),
     view!("workspace-list", Read, "workspace.list"),
     view!("providers", Read, "provider.list"),
@@ -70,6 +72,12 @@ const VIEWS: &[ViewRegistration] = &[
 
 pub fn view_registration(scope: &str) -> Option<&'static ViewRegistration> {
     VIEWS.iter().find(|view| view.scope == scope)
+}
+
+impl ViewMode {
+    pub fn bulk_read(self) -> bool {
+        matches!(self, History | AgentLogs)
+    }
 }
 
 pub fn is_session_view(scope: &str) -> bool {
@@ -115,9 +123,13 @@ mod tests {
         let mut reads = BTreeMap::new();
         let mut query_reads = BTreeMap::new();
         let mut history = Vec::new();
+        let mut bulk_reads = Vec::new();
         let mut scopes = std::collections::BTreeSet::new();
         for view in VIEWS {
             assert!(scopes.insert(view.scope), "duplicate scope {}", view.scope);
+            if view.mode.bulk_read() {
+                bulk_reads.push(view.scope);
+            }
             if matches!(view.mode, History) {
                 history.push(view.scope);
             }
@@ -133,7 +145,8 @@ mod tests {
         }
         assert!(history.iter().all(|scope| !reads.contains_key(scope)));
         let routes = serde_json::json!({
-            "scopes": scopes, "reads": reads, "queryReads": query_reads, "history": history,
+            "webProtocol": crate::WEB_PROTOCOL_VERSION,
+            "scopes": scopes, "reads": reads, "queryReads": query_reads, "history": history, "bulkReads": bulk_reads,
             "call": {
                 "subjects": CALL_SUBJECTS, "guards": CALL_GUARDS,
                 "receipts": CALL_RECEIPTS.iter().copied().collect::<BTreeMap<_, _>>(),

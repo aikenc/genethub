@@ -41,7 +41,7 @@ import {
 } from "../dataplane";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncPart, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES } from "./sync";
-import { directoryBatchFromSync, isSessionRead, readViewReply, syncReadForRequest, viewData, type ReplyData, type ReplyKind } from "./sync-views";
+import { directoryBatchFromSync, isBulkRead, readViewReply, syncReadForRequest, viewData, type ReplyData, type ReplyKind } from "./sync-views";
 import {
   CALL_METHOD,
   WEB_PROTOCOL_VERSION,
@@ -547,7 +547,7 @@ export class Client {
       stream = active;
       let initial = true;
       const consume = async () => {
-        const maximum = isSessionRead(scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
+        const maximum = isBulkRead(scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
         let staged = cache;
         for await (const { batch, bytes, first } of this.readSync(active, body, maximum)) {
           if (stream !== active) return;
@@ -1637,7 +1637,7 @@ export class Client {
       if (view) {
         const snapshot = new Map<string, unknown>();
         let complete = false;
-        const maximum = isSessionRead(view.scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
+        const maximum = isBulkRead(view.scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
         for await (const { batch } of this.readSync(stream, body, maximum)) {
           if (complete) throw new DataPlaneError("multiple publications in a one-shot state view");
           if (batch.baseVersion != null) throw new DataPlaneError("sync snapshot did not provide a base");

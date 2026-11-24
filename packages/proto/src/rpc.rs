@@ -65,14 +65,6 @@ pub enum Request {
         #[serde(default)]
         live: bool,
     },
-    /// The script process's recent stderr.
-    #[serde(rename = "agent.logs", rename_all = "camelCase")]
-    AgentLogs {
-        agent_id: String,
-        #[serde(default)]
-        #[ts(optional)]
-        lines: Option<u32>,
-    },
     /// Client operation encoded as a one-shot state exchange.
     #[serde(rename = "agent.requests")]
     AgentRequests,
@@ -849,10 +841,6 @@ pub enum Reply {
     AgentTestResult {
         passed: bool,
         output: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    AgentLogs {
-        lines: Vec<String>,
     },
     HubStatus(HubStatus),
     #[serde(rename_all = "camelCase")]

@@ -228,8 +228,16 @@ impl Rpc {
         read_scope(&self.endpoint, read).await
     }
 
-    pub async fn read_result(&self, read: &SyncRead) -> Result<Value, RpcError> {
-        read_result(&self.endpoint, read).await
+    pub async fn read_view(&self, scope: &str, query: Option<Value>) -> Result<Value, RpcError> {
+        read_result(&self.endpoint, &once(scope, query)).await
+    }
+
+    pub async fn read_objects(
+        &self,
+        scope: &str,
+        query: Option<Value>,
+    ) -> Result<HashMap<String, Value>, RpcError> {
+        self.read_scope(&once(scope, query)).await
     }
 
     pub async fn open_exchange(
@@ -534,16 +542,20 @@ fn verify_remote_identity(
     Ok(())
 }
 
+fn once(scope: &str, query: Option<Value>) -> SyncRead {
+    SyncRead {
+        scope: scope.into(),
+        query,
+        watch: false,
+        known: None,
+        known_items: None,
+    }
+}
+
 async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, RpcError> {
     let call = Call::encode(request).map_err(encode_error)?;
     if let Some(scope) = genehub_proto::session_views::view_scope(&call.name) {
-        let read = SyncRead {
-            scope: scope.into(),
-            query: call.args,
-            watch: false,
-            known: None,
-            known_items: None,
-        };
+        let read = once(scope, call.args);
         return serde_json::from_value(read_result(endpoint, &read).await?).map_err(decode_error);
     }
     let body = call_bytes(endpoint, &call).await?;

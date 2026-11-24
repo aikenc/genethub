@@ -89,19 +89,17 @@ export function directoryBatchFromSync(
   return batch;
 }
 
-export function isSessionRead(scope: string): boolean {
-  return routes.history.includes(scope);
-}
+export const isBulkRead = (scope: string): boolean => routes.bulkReads.includes(scope);
 
 export function requestNameForView(scope: string, hasQuery: boolean): string | undefined {
-  if (isSessionRead(scope)) return scope;
+  if (routes.history.includes(scope)) return scope;
   const queryName = hasQuery && (routes.queryReads as Record<string, string>)[scope];
   return queryName || Object.entries(routes.reads).find(([, value]) => value === scope)?.[0];
 }
 
 export function syncReadForRequest(request: Request): SyncRead | undefined {
   const scope = (routes.reads as Record<string, string>)[request.type]
-    ?? (isSessionRead(request.type) ? request.type : undefined);
+    ?? (routes.history.includes(request.type) ? request.type : undefined);
   if (typeof scope === "string") {
     return { scope, watch: false, known: null, query: "payload" in request ? request.payload : undefined };
   }

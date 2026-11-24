@@ -21,7 +21,7 @@ const syncReads = [
 ];
 
 const removedRequests = [
-  "catalog.sync", "update.downloadState", "pty.open", "pty.write", "pty.resize", "pty.close",
+  "agent.logs", "catalog.sync", "update.downloadState", "pty.open", "pty.write", "pty.resize", "pty.close",
   "session.setModel", "session.setMode", "session.setEffort", "session.setFast", "session.setRuntimeAxis",
   "session.rename", "session.label", "session.describe", "session.archive",
   "session.createRouted", "session.forkRouted", "session.forkImportRouted",

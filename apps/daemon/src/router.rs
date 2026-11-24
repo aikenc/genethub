@@ -16,7 +16,7 @@ use crate::{files, git};
 
 type ReplyResult = Result<Reply, ProtocolError>;
 
-fn rejected(code: ErrorCode, message: impl Into<String>) -> ReplyResult {
+fn rejected<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, ProtocolError> {
     Err(ProtocolError {
         code,
         message: message.into(),
@@ -470,11 +470,53 @@ async fn guard_agent_space_mutation(
 
 /// An id the registry has never heard of is `notFound`, so a caller can tell
 /// a typo from an Agent that refused or failed.
-fn agent_failure(state: &Shared, agent_id: &str, error: anyhow::Error) -> ReplyResult {
-    if state.registry.get(agent_id).is_none() && state.registry.host(agent_id).is_none() {
-        return rejected(ErrorCode::NotFound, format!("没有名为 {agent_id} 的 Agent"));
+fn agent_error(state: &Shared, agent_id: &str, error: anyhow::Error) -> ProtocolError {
+    let (code, message) =
+        if state.registry.get(agent_id).is_none() && state.registry.host(agent_id).is_none() {
+            (ErrorCode::NotFound, format!("没有名为 {agent_id} 的 Agent"))
+        } else {
+            (ErrorCode::BadRequest, format!("{error:#}"))
+        };
+    ProtocolError { code, message }
+}
+
+// A restart continues when the client disconnects or its deadline expires.
+async fn restart_agent(state: &Shared, agent_id: String, reset: bool) -> ReplyResult {
+    let registry = state.registry.clone();
+    let id = agent_id.clone();
+    let result = tokio::spawn(async move {
+        if reset {
+            registry.reset(&id).await
+        } else {
+            registry.reload(&id).await
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Ok(Reply::Agents(agent_infos(state, false).await)),
+        Ok(Err(error)) => Err(agent_error(state, &agent_id, error)),
+        Err(error) => rejected(ErrorCode::Internal, format!("{error}")),
     }
-    rejected(ErrorCode::BadRequest, format!("{error:#}"))
+}
+
+pub(crate) fn agent_logs(
+    state: &Shared,
+    query: serde_json::Value,
+) -> Result<Vec<String>, ProtocolError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Query {
+        agent_id: String,
+        lines: Option<u32>,
+    }
+    let Ok(Query { agent_id, lines }) = serde_json::from_value(query) else {
+        return rejected(ErrorCode::BadRequest, "invalid agent log query");
+    };
+    let count = lines.unwrap_or(200).clamp(1, 500) as usize;
+    state
+        .registry
+        .logs(&agent_id, count)
+        .map_err(|error| agent_error(state, &agent_id, error))
 }
 
 /// Every Agent with its routes. Routes depend on the Human-edited tag/cost
@@ -617,58 +659,21 @@ async fn dispatch(
                 isolation: Some(crate::isolation::report()),
             }))
         }).await,
-        Request::AgentList => Box::pin(async move {
+        request @ (Request::AgentList | Request::AgentRefresh) => Box::pin(async move {
+            Ok(Reply::Agents(agent_infos(state, matches!(request, Request::AgentRefresh)).await))
+        }).await,
+        Request::AgentAction { agent_id, action_id } => Box::pin(async move {
+            state.registry.run_action(&agent_id, &action_id).await
+                .map_err(|error| agent_error(state, &agent_id, error))?;
             Ok(Reply::Agents(agent_infos(state, false).await))
         }).await,
-
-        Request::AgentRefresh => Box::pin(async move {
-            Ok(Reply::Agents(agent_infos(state, true).await))
-        }).await,
-
-        Request::AgentAction { agent_id, action_id } => Box::pin(async move {
-            match state.registry.run_action(&agent_id, &action_id).await {
-                Ok(_) => Ok(Reply::Agents(agent_infos(state, false).await)),
-                Err(error) => agent_failure(state, &agent_id, error),
-            }
-        }).await,
-
-        Request::AgentReload { agent_id } => Box::pin(async move {
-            // Detached: a restart outlives a caller whose own deadline
-            // (30 s for a CLI call) is shorter than a restart can take.
-            let registry = state.registry.clone();
-            let id = agent_id.clone();
-            match tokio::spawn(async move { registry.reload(&id).await }).await {
-                Ok(Ok(())) => Ok(Reply::Agents(agent_infos(state, false).await)),
-                Ok(Err(error)) => agent_failure(state, &agent_id, error),
-                Err(error) => rejected(ErrorCode::Internal, format!("{error}")),
-            }
-        }).await,
-
-        Request::AgentReset { agent_id } => Box::pin(async move {
-            // Detached: a restart outlives a caller whose own deadline
-            // (30 s for a CLI call) is shorter than a restart can take.
-            let registry = state.registry.clone();
-            let id = agent_id.clone();
-            match tokio::spawn(async move { registry.reset(&id).await }).await {
-                Ok(Ok(())) => Ok(Reply::Agents(agent_infos(state, false).await)),
-                Ok(Err(error)) => agent_failure(state, &agent_id, error),
-                Err(error) => rejected(ErrorCode::Internal, format!("{error}")),
-            }
-        }).await,
+        Request::AgentReload { agent_id } => restart_agent(state, agent_id, false).await,
+        Request::AgentReset { agent_id } => restart_agent(state, agent_id, true).await,
 
         Request::AgentTest { agent_id, live } => Box::pin(async move {
-            match state.registry.test(&agent_id, live).await {
-                Ok((passed, output)) => Ok(Reply::AgentTestResult { passed, output }),
-                Err(error) => agent_failure(state, &agent_id, error),
-            }
-        }).await,
-
-        Request::AgentLogs { agent_id, lines } => Box::pin(async move {
-            let lines = lines.unwrap_or(200).clamp(1, 500) as usize;
-            match state.registry.logs(&agent_id, lines) {
-                Ok(lines) => Ok(Reply::AgentLogs { lines }),
-                Err(error) => agent_failure(state, &agent_id, error),
-            }
+            state.registry.test(&agent_id, live).await
+                .map(|(passed, output)| Reply::AgentTestResult { passed, output })
+                .map_err(|error| agent_error(state, &agent_id, error))
         }).await,
 
         Request::AgentRequests => rejected(
@@ -684,10 +689,9 @@ async fn dispatch(
             if matches!(caller, crate::authz::Principal::SessionController { .. }) {
                 return rejected(ErrorCode::Forbidden, "Agent 级请求只能由人回答");
             }
-            match state.registry.answer(&agent_id, &request_id, outcome).await {
-                Ok(()) => Ok(Reply::Ack),
-                Err(error) => agent_failure(state, &agent_id, error),
-            }
+            state.registry.answer(&agent_id, &request_id, outcome).await
+                .map(|()| Reply::Ack)
+                .map_err(|error| agent_error(state, &agent_id, error))
         }).await,
 
         Request::SessionCreate { creation_id, workspace_id, route, title, cwd } => Box::pin(async move {

@@ -222,6 +222,11 @@ cliCase(
       t.assertions.assert(all.some((line) => line.includes("fixture-login: step 2 of 2")), `the job's lines are not in the log: ${all.slice(-6).join(" | ")}`);
       const one = lines(["--lines", "1"]);
       t.assertions.assert(one.length === 1 && one[0] === all.at(-1), `--lines 1 gave ${JSON.stringify(one)}; tail is ${JSON.stringify(all.at(-1))}`);
+      const query = { agentId: agent.agentId, lines: 1 };
+      const raw = await opened.client.readScope("agent-logs", query);
+      t.assertions.assert(canonical(raw.get("lines")) === canonical(one), "scope and CLI returned different lines");
+      await t.assertions.expectProtocolCode(() => opened.client.readScope("agent-logs", { ...query, lines: "1" }), "badRequest");
+      refused(t, cli(["call", "agent.logs", "--args", JSON.stringify(query)]), 4, "invalidInput", "retired log call");
       const fallback = lines([]);
       t.assertions.assert(fallback.length >= 1 && fallback.length <= 500 && fallback.at(-1) === all.at(-1), `default logs ${fallback.length} lines`);
       for (const bad of [["--lines", "abc"], ["--lines"], ["--lines", "-3"], ["--lines", "2.5"]]) {

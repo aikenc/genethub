@@ -148,6 +148,11 @@ fn may_publish(services: &PeerServices) -> bool {
     services.admission_valid() && services.principal().permits_stream(StreamMethod::Sync)
 }
 
+async fn send_revoked(stream: &mut ServerStream) -> Result<()> {
+    let message = "sync authorization revoked";
+    send_error(stream, 403, ErrorCode::Forbidden, message).await
+}
+
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     let body = stream
         .read_body(genehub_proto::MAX_SYNC_MESSAGE_BYTES)
@@ -167,13 +172,27 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         ViewMode::FileTree | ViewMode::Git => {
             handle_workspace_view(stream, services, request, view.mode).await
         }
-        ViewMode::History => handle_read_view(stream, services, request).await,
+        ViewMode::History if request.known_items.is_none() => {
+            handle_read_view(stream, services, request).await
+        }
+        ViewMode::AgentLogs if !request.watch && request.known_items.is_none() => {
+            let query = request.query.clone().unwrap_or_default();
+            let lines = match crate::router::agent_logs(&services.state, query) {
+                Ok(lines) => lines,
+                Err(error) => return super::endpoint::send_protocol_error(stream, error).await,
+            };
+            let objects = Objects::from([("lines".into(), json!(lines))]);
+            finish_snapshot(stream, services, &request, objects).await
+        }
         ViewMode::Directory if request.known.is_none() && request.query.is_none() => {
             handle_directory(stream, services, request).await
         }
         source
             if base_view
-                && !matches!(source, ViewMode::Read | ViewMode::Directory)
+                && !matches!(
+                    source,
+                    ViewMode::Read | ViewMode::Directory | ViewMode::AgentLogs
+                )
                 && (source != ViewMode::Processes || request.watch) =>
         {
             handle_machine_view(stream, services, request, source).await
@@ -273,15 +292,6 @@ async fn handle_read_view(
     services: &PeerServices,
     mut request: SyncRead,
 ) -> Result<()> {
-    if request.known_items.is_some() {
-        return send_error(
-            stream,
-            400,
-            ErrorCode::BadRequest,
-            "invalid recovery hints for this scope",
-        )
-        .await;
-    }
     let history = genehub_proto::session_views::is_session_view(&request.scope);
     let query =
         match genehub_proto::session_views::read_request(&request.scope, request.query.take()) {
@@ -325,7 +335,9 @@ async fn finish_snapshot(
 }
 
 fn snapshot_limit(request: &SyncRead) -> usize {
-    if genehub_proto::session_views::is_session_view(&request.scope) {
+    if genehub_proto::registry::view_registration(&request.scope)
+        .is_some_and(|view| view.mode.bulk_read())
+    {
         genehub_proto::MAX_SYNC_READ_BYTES
     } else {
         genehub_proto::MAX_SYNC_MESSAGE_BYTES
@@ -363,13 +375,7 @@ async fn follow_session_view(
         }
     };
     if !caller.permits(&query) || !may_publish(services) {
-        return send_error(
-            stream,
-            403,
-            ErrorCode::Forbidden,
-            "sync authorization revoked",
-        )
-        .await;
+        return send_revoked(stream).await;
     }
     let sessions = &services.state.sessions;
     let source = match sessions.observe_view(session_id, view).await {
@@ -481,13 +487,7 @@ where
     changes.borrow_and_update();
     let mut current = source.snapshot(read()).await?;
     if !may_publish(services) {
-        return send_error(
-            stream,
-            403,
-            ErrorCode::Forbidden,
-            "sync authorization revoked",
-        )
-        .await;
+        return send_revoked(stream).await;
     }
     let maximum = snapshot_limit(&request);
     if !respond_and_write(
@@ -540,13 +540,7 @@ async fn respond_and_write(
             }
         };
     if !may_publish(services) {
-        send_error(
-            stream,
-            403,
-            ErrorCode::Forbidden,
-            "sync authorization revoked",
-        )
-        .await?;
+        send_revoked(stream).await?;
         return Ok(false);
     }
     respond(stream).await?;
@@ -639,13 +633,7 @@ async fn handle_directory(
         Err(error) => return send_error(stream, 503, ErrorCode::Internal, error.to_string()).await,
     };
     if !may_publish(services) {
-        return send_error(
-            stream,
-            403,
-            ErrorCode::Forbidden,
-            "sync authorization revoked",
-        )
-        .await;
+        return send_revoked(stream).await;
     }
     let mut objects = DirectoryObjects::default();
     let initial = directory_batch(&snapshot, &mut objects).await?;

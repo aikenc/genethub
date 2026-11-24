@@ -1109,14 +1109,10 @@ async fn execute(
         Query::History { view, query } => {
             let rpc = connect_selected(selection).await?;
             let session = query["sessionId"].clone();
-            let read = genehub_proto::SyncRead {
-                scope: view.scope.into(),
-                query: Some(query),
-                watch: false,
-                known: None,
-                known_items: None,
-            };
-            let mut reply = rpc.read_result(&read).await.map_err(rpc_error)?;
+            let mut reply = rpc
+                .read_view(view.scope, Some(query))
+                .await
+                .map_err(rpc_error)?;
             let tag = reply["type"].as_str().unwrap_or("unknown reply");
             if tag != view.tag {
                 return Err(unexpected_type(view.label, tag));
@@ -1174,15 +1170,12 @@ pub(super) async fn open_workspace(
 /// The workspace catalogue, shared with the conversation surface so both
 /// resolve `--workspace` and `--cwd` against exactly the same list.
 pub async fn list_workspaces(rpc: &Rpc) -> Result<Vec<WorkspaceInfo>, CliFailure> {
-    let read = genehub_proto::SyncRead {
-        scope: "workspace-list".into(),
-        query: None,
-        watch: false,
-        known: None,
-        known_items: None,
-    };
-    let reply = serde_json::from_value(rpc.read_result(&read).await.map_err(rpc_error)?)
-        .map_err(|error| CliFailure::protocol(error.to_string()))?;
+    let reply = serde_json::from_value(
+        rpc.read_view("workspace-list", None)
+            .await
+            .map_err(rpc_error)?,
+    )
+    .map_err(|error| CliFailure::protocol(error.to_string()))?;
     workspaces(reply)
 }
 

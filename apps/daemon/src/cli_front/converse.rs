@@ -88,15 +88,10 @@ pub enum Command {
     AgentShow {
         agent_id: String,
     },
-    AgentAction {
+    AgentControl {
+        name: &'static str,
         agent_id: String,
-        action_id: String,
-    },
-    AgentReload {
-        agent_id: String,
-    },
-    AgentReset {
-        agent_id: String,
+        action_id: Option<String>,
     },
     AgentTest {
         agent_id: String,
@@ -205,16 +200,12 @@ fn parse_agent(args: &[String], selection: &Selection) -> Result<Command, CliFai
                 .ok_or_else(|| {
                     CliFailure::invalid_args("usage: genet agent action <id> <action>")
                 })?;
-            Ok(Command::AgentAction {
-                agent_id,
-                action_id,
-            })
+            Ok(Command::AgentControl { name: "agent.action", agent_id, action_id: Some(action_id) })
         }
-        Some("reload") => Ok(Command::AgentReload {
-            agent_id: agent_id_arg(args, "reload")?,
-        }),
-        Some("reset") => Ok(Command::AgentReset {
-            agent_id: agent_id_arg(args, "reset")?,
+        Some(verb @ ("reload" | "reset")) => Ok(Command::AgentControl {
+            name: if verb == "reload" { "agent.reload" } else { "agent.reset" },
+            agent_id: agent_id_arg(args, verb)?,
+            action_id: None,
         }),
         Some("test") => Ok(Command::AgentTest {
             agent_id: agent_id_arg(args, "test")?,
@@ -746,94 +737,96 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
                 .as_array()
                 .and_then(|agents| agents.iter().find(|agent| agent["id"] == agent_id.as_str()))
                 .cloned()
-                .ok_or_else(|| CliFailure::business("targetNotFound", format!("没有名为 {agent_id} 的 Agent"), None))?;
+                .ok_or_else(|| {
+                    CliFailure::business(
+                        "targetNotFound",
+                        format!("没有名为 {agent_id} 的 Agent"),
+                        None,
+                    )
+                })?;
             output::succeed("agent.show", json!({ "agent": agent }));
             Ok(EXIT_OK)
         }),
-        Command::AgentAction {
+        Command::AgentControl {
+            name,
             agent_id,
             action_id,
-        } => agents_reply(
-            &rpc,
-            Request::AgentAction {
-                agent_id: agent_id.clone(),
-                action_id: action_id.clone(),
-            },
-            "agent.action",
-            // A request the action opens is answered by a person in the
-            // workbench; its contents are never printed here.
-            json!({ "agentId": agent_id, "actionId": action_id, "note": "如果这个动作需要人确认或输入，请在 GeneHub 工作台里完成" }),
-        )
-        .await,
-        Command::AgentReload { agent_id } => agents_reply(
-            &rpc,
-            Request::AgentReload {
-                agent_id: agent_id.clone(),
-            },
-            "agent.reload",
-            json!({ "agentId": agent_id }),
-        )
-        .await,
-        Command::AgentReset { agent_id } => agents_reply(
-            &rpc,
-            Request::AgentReset {
-                agent_id: agent_id.clone(),
-            },
-            "agent.reset",
-            json!({ "agentId": agent_id }),
-        )
-        .await,
-        Command::AgentTest { agent_id, live } => match rpc
-            .call(Request::AgentTest {
-                agent_id: agent_id.clone(),
-                live,
-            })
-            .await
-            .map_err(query::rpc_error)
-        {
-            Ok(Reply::AgentTestResult { passed, output }) => {
-                output::succeed(
+        } => {
+            let mut args = json!({"agentId": agent_id});
+            if let Some(id) = &action_id {
+                args["actionId"] = json!(id);
+            }
+            call_data::<Vec<genehub_proto::AgentInfo>>(&rpc, name, args.clone(), "agents")
+                .await
+                .map(|agents| {
+                    let agent = agents
+                        .into_iter()
+                        .find(|agent| agent.id == agent_id)
+                        .map(without_icon);
+                    args["agent"] = json!(agent);
+                    if action_id.is_some() {
+                        args["note"] =
+                            json!("如果这个动作需要人确认或输入，请在 GeneHub 工作台里完成");
+                    }
+                    output::succeed(name, args)
+                })
+        }
+        Command::AgentTest { agent_id, live } => {
+            let args = json!({"agentId": agent_id, "live": live});
+            invoke(&rpc, "agent.test", args).await.and_then(|reply| {
+                let result: AgentTestResult = decode_data(reply, "agentTestResult")?;
+                let status = output::succeed(
                     "agent.test",
-                    json!({ "agentId": agent_id, "passed": passed, "output": output }),
+                    json!({"agentId": agent_id,
+                    "passed": result.passed, "output": result.output}),
                 );
-                Ok(if passed { EXIT_OK } else { EXIT_FAILED })
-            }
-            Ok(other) => Err(query::unexpected_reply("agent test result", &other)),
-            Err(error) => Err(error),
-        },
-        Command::AgentLogs { agent_id, lines } => match rpc
-            .call(Request::AgentLogs {
-                agent_id: agent_id.clone(),
-                lines,
+                Ok(if result.passed { status } else { EXIT_FAILED })
             })
+        }
+        Command::AgentLogs { agent_id, lines } => rpc
+            .read_objects(
+                "agent-logs",
+                Some(json!({"agentId": agent_id, "lines": lines})),
+            )
             .await
             .map_err(query::rpc_error)
-        {
-            Ok(Reply::AgentLogs { lines }) => {
-                output::succeed("agent.logs", json!({ "agentId": agent_id, "lines": lines }));
-                Ok(EXIT_OK)
-            }
-            Ok(other) => Err(query::unexpected_reply("agent logs", &other)),
-            Err(error) => Err(error),
-        },
+            .and_then(|mut objects| {
+                let lines = objects
+                    .remove("lines")
+                    .filter(Value::is_array)
+                    .ok_or_else(|| CliFailure::protocol("agent logs result missing"))?;
+                Ok(output::succeed(
+                    "agent.logs",
+                    json!({ "agentId": agent_id, "lines": lines }),
+                ))
+            }),
         Command::Run(run) => run_conversation(&rpc, *run, selection.machine.is_none()).await,
-        Command::Ask { session_id, request_id, title, question, choices, freeform } => {
-            let request = Request::SessionAsk { session_id: session_id.clone(), request_id: request_id.clone(), title,
-                questions: vec![genehub_proto::InteractionQuestion {
-                    id: "question".into(), prompt: question, allow_multiple: false, allow_freeform: freeform,
-                    options: choices.into_iter().enumerate().map(|(i, label)| genehub_proto::InteractionOption {
-                        id: format!("choice-{i}"), label,
-                    }).collect(),
-                }],
-            };
-            match rpc.call(request).await.map_err(query::rpc_error) {
-                Ok(Reply::Ack) => {
-                    output::succeed("session.ask", json!({ "sessionId": session_id, "requestId": request_id, "accepted": true }));
-                    Ok(EXIT_OK)
+        Command::Ask {
+            session_id,
+            request_id,
+            title,
+            question,
+            choices,
+            freeform,
+        } => {
+            let options: Vec<_> = choices
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| json!({"id": format!("choice-{i}"), "label": label}))
+                .collect();
+            let args = json!({"sessionId": session_id, "requestId": request_id, "title": title,
+                "questions": [{"id": "question", "prompt": question, "allowMultiple": false,
+                    "allowFreeform": freeform, "options": options}]});
+            invoke(&rpc, "session.ask", args).await.and_then(|reply| {
+                let tag = reply["type"].as_str().unwrap_or("unknown reply");
+                if tag != "ack" {
+                    return Err(query::unexpected_type("ack", tag));
                 }
-                Ok(other) => Err(query::unexpected_reply("ack", &other)),
-                Err(error) => Err(error),
-            }
+                Ok(output::succeed(
+                    "session.ask",
+                    json!({"sessionId": session_id, "requestId": request_id, "accepted": true}),
+                ))
+            })
         }
         Command::Respond {
             session_id,
@@ -849,20 +842,23 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
             text.as_deref(),
             question.as_deref(),
         )
-            .await
-            .map(|data| {
-                output::succeed("session.respond", data);
-                EXIT_OK
-            }),
-        Command::SessionAction { name, session_id } => {
-            let call = genehub_proto::Call::new(name.into(), Some(json!({"sessionId": session_id})), None, None);
-            rpc.call_envelope(&call).await.map_err(query::rpc_error).map(|_| {
-                output::succeed(name, json!({"sessionId": session_id}))
-            })
-        }
-        Command::SessionMeta { name, session_id, patch } => update_meta(&rpc, &session_id, patch).await.map(|session| {
-            output::succeed(name, json!({"session": session}))
+        .await
+        .map(|data| {
+            output::succeed("session.respond", data);
+            EXIT_OK
         }),
+        Command::SessionAction { name, session_id } => {
+            invoke(&rpc, name, json!({"sessionId": session_id}))
+                .await
+                .map(|_| output::succeed(name, json!({"sessionId": session_id})))
+        }
+        Command::SessionMeta {
+            name,
+            session_id,
+            patch,
+        } => update_meta(&rpc, &session_id, patch)
+            .await
+            .map(|session| output::succeed(name, json!({"session": session}))),
         Command::Model {
             session_id,
             model_id,
@@ -889,11 +885,36 @@ async fn update_meta(
 ) -> Result<SessionSummary, CliFailure> {
     let mut args = json!(patch);
     args["sessionId"] = json!(session_id);
-    let call = genehub_proto::Call::new("session.updateMeta".into(), Some(args), None, None);
-    let mut reply = rpc.call_envelope(&call).await.map_err(query::rpc_error)?;
+    call_data(rpc, "session.updateMeta", args, "session").await
+}
+
+#[derive(serde::Deserialize)]
+struct AgentTestResult {
+    passed: bool,
+    output: String,
+}
+
+async fn call_data<T: serde::de::DeserializeOwned>(
+    rpc: &Rpc,
+    name: &str,
+    args: Value,
+    expected: &str,
+) -> Result<T, CliFailure> {
+    decode_data(invoke(rpc, name, args).await?, expected)
+}
+
+async fn invoke(rpc: &Rpc, name: &str, args: Value) -> Result<Value, CliFailure> {
+    let call = genehub_proto::Call::new(name.into(), Some(args), None, None);
+    rpc.call_envelope(&call).await.map_err(query::rpc_error)
+}
+
+fn decode_data<T: serde::de::DeserializeOwned>(
+    mut reply: Value,
+    expected: &str,
+) -> Result<T, CliFailure> {
     let tag = reply["type"].as_str().unwrap_or("unknown reply");
-    if tag != "session" {
-        return Err(query::unexpected_type("session", tag));
+    if tag != expected {
+        return Err(query::unexpected_type(expected, tag));
     }
     serde_json::from_value(reply["data"].take())
         .map_err(|error| CliFailure::protocol(error.to_string()))
@@ -1017,45 +1038,18 @@ fn model_view(summary: &SessionSummary) -> Value {
     })
 }
 
-async fn agents_reply(
-    rpc: &Rpc,
-    request: Request,
-    kind: &str,
-    mut data: Value,
-) -> Result<i32, CliFailure> {
-    match rpc.call(request).await.map_err(query::rpc_error)? {
-        Reply::Agents(agents) => {
-            let id = data["agentId"].as_str().unwrap_or_default().to_string();
-            data["agent"] = agents
-                .into_iter()
-                .find(|agent| agent.id == id)
-                .map(|mut agent| {
-                    agent.icon = None;
-                    serde_json::to_value(agent).unwrap_or(Value::Null)
-                })
-                .unwrap_or(Value::Null);
-            output::succeed(kind, data);
-            Ok(EXIT_OK)
-        }
-        other => Err(query::unexpected_reply("agents", &other)),
-    }
+fn without_icon(mut agent: genehub_proto::AgentInfo) -> genehub_proto::AgentInfo {
+    agent.icon = None;
+    agent
 }
 
 async fn agent_list(rpc: &Rpc) -> Result<Value, CliFailure> {
-    match rpc
-        .call(Request::AgentList)
+    let result = rpc
+        .read_view("agents", None)
         .await
-        .map_err(query::rpc_error)?
-    {
-        Reply::Agents(mut agents) => {
-            // A terminal has no use for a base64 image.
-            for agent in &mut agents {
-                agent.icon = None;
-            }
-            Ok(json!({"agents": agents}))
-        }
-        other => Err(query::unexpected_reply("agents", &other)),
-    }
+        .map_err(query::rpc_error)?;
+    let agents: Vec<genehub_proto::AgentInfo> = decode_data(result, "agents")?;
+    Ok(json!({"agents": agents.into_iter().map(without_icon).collect::<Vec<_>>()}))
 }
 
 async fn respond(
@@ -1113,13 +1107,8 @@ async fn respond(
             ))
         }
     };
-    rpc.call(Request::SessionRespondPermission {
-        session_id: session_id.to_string(),
-        request_id: request_id.to_string(),
-        outcome,
-    })
-    .await
-    .map_err(query::rpc_error)?;
+    let args = json!({"sessionId": session_id, "requestId": request_id, "outcome": outcome});
+    invoke(rpc, "session.respondPermission", args).await?;
     Ok(json!({
         "sessionId": session_id,
         "requestId": request_id,
