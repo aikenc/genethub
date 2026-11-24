@@ -342,6 +342,7 @@ enum AliasResult {
     WorkspaceStatus(&'static str, bool),
     Agent,
     AgentTest,
+    Accepted,
     Invite,
     DebugValue,
     PreviewReceipt,
@@ -376,6 +377,39 @@ fn call_arguments(
             let reference = args.remove("ref").expect("required blob reference");
             let blob = query::decode_blob_ref(reference.as_str().expect("blob reference text"))?;
             args.insert("blobs".into(), json!([blob]));
+        }
+        ("session.ask", _) => {
+            let choices = args
+                .remove("choices")
+                .and_then(|choices| choices.as_array().cloned())
+                .unwrap_or_default();
+            let freeform = args
+                .remove("freeform")
+                .and_then(|flag| flag.as_bool())
+                .unwrap_or(true);
+            if choices.len() > 8 || (!freeform && choices.is_empty()) {
+                return Err(CliFailure::invalid_args(
+                    "a question needs free text or up to eight choices",
+                ));
+            }
+            let options: Vec<_> = choices
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| json!({"id": format!("choice-{i}"), "label": label}))
+                .collect();
+            let request = args.remove("requestId").unwrap_or_else(|| {
+                json!(format!("cli-question-{}", uuid::Uuid::new_v4().simple()))
+            });
+            let title = args
+                .remove("title")
+                .unwrap_or_else(|| json!("需要你的回答"));
+            return Ok(json!({
+                "sessionId": args["sessionId"], "requestId": request, "title": title,
+                "questions": [{
+                    "id": "question", "prompt": args["question"], "allowMultiple": false,
+                    "allowFreeform": freeform, "options": options,
+                }],
+            }));
         }
         (_, "access.request") => {
             args.remove("all");
@@ -416,6 +450,10 @@ async fn call_alias(
             Err(query::unexpected_type(expected, tag))
         }
         AliasResult::Echo => Ok(args),
+        AliasResult::Accepted if tag == "ack" => Ok(json!({
+            "sessionId": args["sessionId"], "requestId": args["requestId"], "accepted": true,
+        })),
+        AliasResult::Accepted => Err(query::unexpected_type("ack", tag)),
         AliasResult::PreviewReceipt
             if tag == "previewFeedback" && reply["data"]["kind"] == "receipt" =>
         {
@@ -579,6 +617,15 @@ fn nonempty(args: Value) -> Option<Value> {
 
 impl CommandMetadata {
     pub(super) fn parse_alias(&self, name: &str, words: &[String]) -> Result<Value, CliFailure> {
+        if name == "session.ask"
+            && words
+                .first()
+                .is_none_or(|id| id.trim().is_empty() || id.starts_with('-'))
+        {
+            return Err(CliFailure::invalid_args(
+                "genet session ask needs a session id",
+            ));
+        }
         let mut args = alias_args(name, words, self.fields, self.required)?;
         match self.alias {
             Some(Alias::Call(action, _)) => call_arguments(name, action, args, self.required),
@@ -1072,7 +1119,7 @@ commands! {
         requestId: Text = "--request-id" @ ["description" => "stable question identity; reuse only for the identical question"],
         title: Text = "--title" @ ["maxLength" => 200],
         freeform: InvertedFlag = "--no-text" @ ["default" => true],
-    }, [ sessionId, question ];
+    }, [ sessionId, question ] calls "session.ask" => { AliasResult::Accepted };
     "session.respond" (Routable, Write) => "genet session respond <id> --request <rid> (--choose <optionId> | --text \"...\" [--question <qid>])", {
         sessionId: Text,
         requestId: Text = "--request",

@@ -88,14 +88,6 @@ pub enum Command {
         media_tags: Vec<String>,
     },
     Run(Box<Run>),
-    Ask {
-        session_id: String,
-        request_id: String,
-        title: String,
-        question: String,
-        choices: Vec<String>,
-        freeform: bool,
-    },
     Respond {
         session_id: String,
         request_id: String,
@@ -233,40 +225,6 @@ fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliF
             CliFailure::invalid_args(format!("genet session {verb} needs a session id"))
         })?;
     match verb {
-        "ask" => {
-            #[derive(serde::Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Ask {
-                question: String,
-                request_id: Option<String>,
-                title: Option<String>,
-                #[serde(default)]
-                choices: Vec<String>,
-                freeform: Option<bool>,
-            }
-            let Ask {
-                question,
-                request_id,
-                title,
-                choices,
-                freeform,
-            } = command_arguments("session.ask", &args[1..])?;
-            let freeform = freeform.unwrap_or(true);
-            if choices.len() > 8 || (!freeform && choices.is_empty()) {
-                return Err(CliFailure::invalid_args(
-                    "a question needs free text or up to eight choices",
-                ));
-            }
-            Ok(Command::Ask {
-                session_id,
-                request_id: request_id
-                    .unwrap_or_else(|| format!("cli-question-{}", uuid::Uuid::new_v4().simple())),
-                title: title.unwrap_or_else(|| "需要你的回答".into()),
-                question,
-                choices,
-                freeform,
-            })
-        }
         "send" => {
             let mut run = Run::parse(&args[2..], selection)?.validate(None, false)?;
             run.session_id = Some(session_id);
@@ -471,33 +429,6 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
             output::succeed("agent.list", data)
         }),
         Command::Run(run) => run_conversation(&rpc, *run, selection.machine.is_none()).await,
-        Command::Ask {
-            session_id,
-            request_id,
-            title,
-            question,
-            choices,
-            freeform,
-        } => {
-            let options: Vec<_> = choices
-                .into_iter()
-                .enumerate()
-                .map(|(i, label)| json!({"id": format!("choice-{i}"), "label": label}))
-                .collect();
-            let args = json!({"sessionId": session_id, "requestId": request_id, "title": title,
-                "questions": [{"id": "question", "prompt": question, "allowMultiple": false,
-                    "allowFreeform": freeform, "options": options}]});
-            invoke(&rpc, "session.ask", args).await.and_then(|reply| {
-                let tag = reply["type"].as_str().unwrap_or("unknown reply");
-                if tag != "ack" {
-                    return Err(query::unexpected_type("ack", tag));
-                }
-                Ok(output::succeed(
-                    "session.ask",
-                    json!({"sessionId": session_id, "requestId": request_id, "accepted": true}),
-                ))
-            })
-        }
         Command::Respond {
             session_id,
             request_id,
