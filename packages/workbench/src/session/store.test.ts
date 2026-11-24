@@ -1363,9 +1363,9 @@ describe("switching a runtime axis mid-conversation", () => {
   function held() {
     let settle: (() => void) | null = null;
     const client = {
-      call: () =>
+      act: () =>
         new Promise((resolve) => {
-          settle = () => resolve({ type: "ok" });
+          settle = () => resolve(null);
         }),
     } as unknown as Client;
     useWorkbench.setState({ client, sessions: [SESSION], activeSessionId: "s1" });
@@ -1385,7 +1385,7 @@ describe("switching a runtime axis mid-conversation", () => {
 
   it("puts the old one back when the machine refuses", async () => {
     const client = {
-      call: () => Promise.reject(new Error("agent rejected the mode")),
+      act: () => Promise.reject(new Error("agent rejected the mode")),
     } as unknown as Client;
     useWorkbench.setState({
       client,
@@ -1404,7 +1404,7 @@ describe("switching a runtime axis mid-conversation", () => {
     const outcomes: Array<(value: unknown) => void> = [];
     const rejects: Array<(reason: Error) => void> = [];
     const client = {
-      call: () =>
+      act: () =>
         new Promise((resolve, reject) => {
           outcomes.push(resolve);
           rejects.push(reject);
@@ -1416,18 +1416,30 @@ describe("switching a runtime axis mid-conversation", () => {
     const second = useWorkbench.getState().setEffort("high");
     rejects[0]!(new Error("too slow"));
     await first;
-    outcomes[1]!({ type: "ok" });
+    outcomes[1]!(null);
     await second;
 
     expect(useWorkbench.getState().timeline.effortId).toBe("high");
   });
 
+  it("ignores a delayed refusal after switching to another source", async () => {
+    let refuse!: (reason: Error) => void;
+    const source = { act: () => new Promise((_resolve, reject) => { refuse = reject; }) } as unknown as Client;
+    useWorkbench.setState({ client: source, sessions: [SESSION], activeSessionId: "s1" });
+    const changing = useWorkbench.getState().setEffort("high");
+    useWorkbench.setState({ client: {} as Client, notice: null });
+    refuse(new Error("first daemon refused"));
+    await changing;
+    expect(useWorkbench.getState().timeline.effortId).toBe("high");
+    expect(useWorkbench.getState().notice).toBeNull();
+  });
+
   it("switches a generic runtime axis optimistically with opaque ids", async () => {
     const calls: unknown[] = [];
     const client = {
-      call: async (request: unknown) => {
-        calls.push(request);
-        return { type: "ok" };
+      act: async (type: string, payload: unknown) => {
+        calls.push({ type, payload });
+        return null;
       },
     } as unknown as Client;
     useWorkbench.setState({ client, sessions: [SESSION], activeSessionId: "s1" });
@@ -1697,6 +1709,16 @@ describe("machine-global model selection", () => {
     const client = {
       act: async (type: string, payload: Record<string, unknown>) => {
         sent.push({ type, payload });
+        if (type === "session.route") {
+          return {
+            ...SESSION,
+            id: "s-media",
+            agentId: "codex",
+            modelId: "gpt-5.6-sol",
+            routingTags: ["Pro"],
+            mediaTags: ["图片理解"],
+          };
+        }
         return null;
       },
       call: async (request: { type: string; payload?: Record<string, unknown> }) => {
@@ -1709,19 +1731,6 @@ describe("machine-global model selection", () => {
               id: "s-media",
               agentId: "claude",
               modelId: "opus",
-            },
-          };
-        }
-        if (request.type === "session.route") {
-          return {
-            type: "session",
-            data: {
-              ...SESSION,
-              id: "s-media",
-              agentId: "codex",
-              modelId: "gpt-5.6-sol",
-              routingTags: ["Pro"],
-              mediaTags: ["图片理解"],
             },
           };
         }
@@ -1802,21 +1811,14 @@ describe("machine-global model selection", () => {
     const client = {
       act: async (type: string, payload: AgentSelectionPreferences) => {
         calls.push({ type, payload });
-        return null;
-      },
-      call: async (request: { type: string; payload?: unknown }) => {
-        calls.push(request);
-        if (request.type === "session.switchAgent") {
+        if (type === "session.switchAgent") {
           return {
-            type: "session",
-            data: {
-              ...SESSION,
-              agentId: "codex",
-              modelId: "gpt-5.6-sol",
-            },
+            ...SESSION,
+            agentId: "codex",
+            modelId: "gpt-5.6-sol",
           };
         }
-        return undefined;
+        return null;
       },
     } as unknown as Client;
     useWorkbench.setState({
@@ -1863,10 +1865,6 @@ describe("machine-global model selection", () => {
       act: async (type: string, payload: AgentSelectionPreferences) => {
         calls.push({ type, payload });
         return null;
-      },
-      call: async (request: { type: string; payload?: unknown }) => {
-        calls.push(request);
-        return undefined;
       },
     } as unknown as Client;
     useWorkbench.setState({
@@ -1923,20 +1921,21 @@ describe("machine-global model selection", () => {
     const calls: Array<{ type: string; payload?: Record<string, unknown> }> = [];
     const client = {
       identity: { features: ["agent-tag-routing.v1"] },
-      call: async (request: { type: string; payload?: Record<string, unknown> }) => {
-        calls.push(request);
-        if (request.type === "session.route") {
+      act: async (type: string, payload: Record<string, unknown>) => {
+        calls.push({ type, payload });
+        if (type === "session.route") {
           return {
-            type: "session",
-            data: {
-              ...SESSION,
-              agentId: "codex",
-              modelId: "gpt-5.6-sol",
-              routingTags: ["Pro"],
-              mediaTags: ["图片理解"],
-            },
+            ...SESSION,
+            agentId: "codex",
+            modelId: "gpt-5.6-sol",
+            routingTags: ["Pro"],
+            mediaTags: ["图片理解"],
           };
         }
+        return null;
+      },
+      call: async (request: { type: string; payload?: Record<string, unknown> }) => {
+        calls.push(request);
         return { type: "ok" };
       },
     } as unknown as Client;

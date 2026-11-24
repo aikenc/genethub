@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readTrunk } from "../../framework/public.ts";
 import {writeFileSync} from "node:fs";
 import path from "node:path";
@@ -17,7 +18,7 @@ defineJourney({
     const claude=await t.flows.main.requireAgentReady(opened.client,"claude",60000);
     writeFileSync(path.join(opened.workspaceRoot,"hello.txt"),"the answer is 42\n");
     const session=await t.flows.main.createAgentSession(opened.client,{workspaceId:opened.workspaceId,agentId:"claude",modelId:claude.catalog.models[0]?.id??null});
-    await opened.client.call({type:"session.configure",payload:{sessionId:session,modeId:"bypassPermissions"}});
+    await act(opened.client, "session.configure", {sessionId:session,modeId:"bypassPermissions"});
     const events=await t.flows.main.attachEventLog(opened.client,session);
     await t.flows.main.sendPrompt(opened.client,session,"Use your Task tool (Agent tool on newer versions) with the Explore agent to report what hello.txt says. Do not read the file yourself.");
     await t.tools.waitUntil(()=>events.some(e=>e.type==="turnCompleted"||e.type==="turnFailed"),180000);

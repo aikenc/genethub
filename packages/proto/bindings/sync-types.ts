@@ -34,6 +34,9 @@ export interface RegisteredActionResults {
   "session.interrupt": null;
   "session.close": null;
   "session.delete": null;
+  "session.configure": SessionSummary | null;
+  "session.route": SessionSummary;
+  "session.switchAgent": SessionSummary;
   "session.updateMeta": SessionSummary;
   "workspace.open": WorkspaceInfo;
   "workspace.addRoot": WorkspaceInfo;

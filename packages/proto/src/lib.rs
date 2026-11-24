@@ -146,10 +146,6 @@ mod tests {
             json!({"type": "session.fork", "payload": {
                 "sessionId": "s", "turnId": "t", "workspaceId": "w", "tags": ["Max"]
             }}),
-            json!({"type": "session.switchAgent", "payload": {
-                "sessionId": "s",
-                "target": {"agentId": "codex", "modelId": "gpt"}
-            }}),
             json!({"type": "session.artifact.begin", "payload": {
                 "sessionId": "s",
                 "files": [{"name": "events.jsonl", "mime": "application/x-ndjson", "bytes": 0}],
@@ -171,6 +167,22 @@ mod tests {
             rename.decode().unwrap(),
             CallOperation::Native(registry::NativeAction::WorkspaceRename(_))
         ));
+    }
+
+    #[test]
+    fn session_runtime_actions_accept_only_the_registered_arguments() {
+        for (name, args) in [
+            ("session.configure", json!({"sessionId": "s", "modelId": "gpt"})),
+            ("session.configure", json!({"sessionId": "s", "axisId": "verbosity", "valueId": "brief"})),
+            ("session.switchAgent", json!({"sessionId": "s", "target": {"agentId": "codex", "modelId": "gpt"}})),
+            ("session.route", json!({"sessionId": "s", "tags": ["Pro"]})),
+        ] {
+            let call = Call::from_arguments(name, args).unwrap();
+            let decoded = call.decode();
+            assert!(matches!(&decoded, Ok(CallOperation::Native(_))), "{name} {decoded:?}");
+        }
+        let bad = json!({"sessionId": "s", "modelId": "gpt", "effortId": "high"});
+        assert!(Call::from_arguments("session.configure", bad).unwrap().decode().is_err());
     }
 
     #[test]

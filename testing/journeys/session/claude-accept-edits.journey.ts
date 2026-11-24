@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
@@ -29,10 +30,7 @@ defineJourney(
         modelId: claude.catalog.models[0]?.id ?? null,
       });
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
-      await opened.client.call({
-        type: "session.configure",
-        payload: { sessionId, modeId: "acceptEdits" },
-      });
+      await act(opened.client, "session.configure", { sessionId, modeId: "acceptEdits" });
       await t.flows.main.sendPrompt(
         opened.client,
         sessionId,

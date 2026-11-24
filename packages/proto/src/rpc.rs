@@ -206,28 +206,6 @@ pub enum Request {
         workspace_id: String,
         candidate_id: String,
     },
-    #[serde(rename = "session.configure", rename_all = "camelCase")]
-    SessionConfigure {
-        session_id: String,
-        #[serde(flatten)]
-        change: SessionRuntimeChange,
-    },
-    /// Reconstructs the current conversation into a different Agent/model
-    /// while preserving the GeneHub Session id and visible timeline.
-    #[serde(rename = "session.switchAgent", rename_all = "camelCase")]
-    SessionSwitchAgent {
-        session_id: String,
-        target: SessionAgentTarget,
-    },
-    /// Resolves all tags with AND semantics against the latest machine-global
-    /// costs, then migrates this same Session when the winning route changes.
-    #[serde(rename = "session.route", rename_all = "camelCase")]
-    SessionRoute {
-        session_id: String,
-        tags: Vec<String>,
-        #[serde(default)]
-        media_tags: Vec<String>,
-    },
     #[serde(rename = "session.respondPermission", rename_all = "camelCase")]
     SessionRespondPermission {
         session_id: String,
@@ -336,6 +314,16 @@ macro_rules! action_arguments {
 action_arguments! {
     SessionQuery {
         pub session_id: String,
+    }
+    SessionSwitchAgentArgs {
+        pub session_id: String,
+        pub target: SessionAgentTarget,
+    }
+    SessionRouteArgs {
+        pub session_id: String,
+        pub tags: Vec<String>,
+        #[serde(default)]
+        pub media_tags: Vec<String>,
     }
     SessionMetaUpdateArgs {
         pub session_id: String,
@@ -654,29 +642,35 @@ pub enum SessionCreationRoute {
 /// One change to a live Agent's runtime configuration. Individual adapters
 /// acknowledge individual controls, so a single call changes one value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(untagged, deny_unknown_fields)]
-#[ts(export, export_to = "index.ts", untagged)]
+#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
+#[ts(export, export_to = "index.ts", untagged, rename_all_fields = "camelCase")]
 pub enum SessionRuntimeChange {
-    #[serde(rename_all = "camelCase")]
     Model {
         model_id: String,
     },
-    #[serde(rename_all = "camelCase")]
     Mode {
         mode_id: String,
     },
-    #[serde(rename_all = "camelCase")]
     Effort {
         effort_id: String,
     },
     Fast {
         fast: bool,
     },
-    #[serde(rename_all = "camelCase")]
     Axis {
         axis_id: String,
         value_id: String,
     },
+}
+
+/// A single runtime change on an existing session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct SessionRuntimeArgs {
+    pub session_id: String,
+    #[serde(flatten)]
+    pub change: SessionRuntimeChange,
 }
 
 /// Updates session metadata in one durable write. Label removals precede additions.

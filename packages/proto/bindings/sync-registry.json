@@ -43,6 +43,9 @@
       "session.interrupt",
       "session.close",
       "session.delete",
+      "session.configure",
+      "session.route",
+      "session.switchAgent",
       "session.updateMeta",
       "workspace.open",
       "workspace.addRoot",
@@ -78,6 +81,9 @@
       "session.interrupt",
       "session.close",
       "session.delete",
+      "session.configure",
+      "session.route",
+      "session.switchAgent",
       "session.updateMeta",
       "workspace.open",
       "workspace.addRoot",
@@ -195,5 +201,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 45
+  "webProtocol": 46
 }

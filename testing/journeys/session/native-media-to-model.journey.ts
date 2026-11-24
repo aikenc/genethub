@@ -121,11 +121,8 @@ defineJourney(
         "the video was not retained in follow-up model context",
       );
 
-      const switched = await opened.client.call({
-        type: "session.configure",
-        payload: { sessionId, modelId: "deepseek/deepseek-text" },
-      });
-      t.assertions.assert(switched?.type === "ack", "switching to a text-only model failed");
+      const switched = await act(opened.client, "session.configure", { sessionId, modelId: "deepseek/deepseek-text" });
+      t.assertions.assert(switched === null, "same-Agent model switch did not acknowledge the change");
       await t.flows.main.sendPrompt(opened.client, sessionId, "Continue without the video");
       await t.tools.waitUntil(() => events.filter((item) => item.type === "turnCompleted").length >= 3, 45_000);
       const third = opened.mock.requests[2] as { messages?: Array<{ role?: string; content?: unknown }> };

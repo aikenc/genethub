@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { BlockedError, defineJourney, seedScriptAgentRuntime } from "../../framework/public.ts";
 
 defineJourney(
@@ -69,29 +70,17 @@ defineJourney(
         "the first turn must finish before control switches are live",
       );
 
-      await opened.client.call({
-        type: "session.configure",
-        payload: { sessionId, modelId: knownModel.id },
-      });
-      await opened.client.call({ type: "session.configure", payload: { sessionId, modeId: "plan" } });
+      await act(opened.client, "session.configure", { sessionId, modelId: knownModel.id });
+      await act(opened.client, "session.configure", { sessionId, modeId: "plan" });
       await t.assertions.expectProtocolCode(
         () =>
-          opened.client.call({
-            type: "session.configure",
-            payload: { sessionId, modelId: "not-a-model-this-cli-has" },
-          }),
+          act(opened.client, "session.configure", { sessionId, modelId: "not-a-model-this-cli-has" }),
         "badRequest",
       );
-      await opened.client.call({
-        type: "session.configure",
-        payload: { sessionId, effortId: knownEffort },
-      });
+      await act(opened.client, "session.configure", { sessionId, effortId: knownEffort });
       await t.assertions.expectProtocolCode(
         () =>
-          opened.client.call({
-            type: "session.configure",
-            payload: { sessionId, effortId: "as-hard-as-you-can" },
-          }),
+          act(opened.client, "session.configure", { sessionId, effortId: "as-hard-as-you-can" }),
         "badRequest",
       );
     } finally {

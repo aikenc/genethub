@@ -153,6 +153,9 @@ macro_rules! native_sync_actions {
             "session.interrupt" => (SessionInterrupt, SessionQuery, interrupt_session, "", false => ());
             "session.close" => (SessionClose, SessionQuery, close_session, "", false => ());
             "session.delete" => (SessionDelete, SessionQuery, delete_session, "", false => ());
+            "session.configure" => (SessionConfigure, SessionRuntimeArgs, configure_session_runtime, "", false => Option<SessionSummary>);
+            "session.route" => (SessionRoute, SessionRouteArgs, route_session, "", false => SessionSummary);
+            "session.switchAgent" => (SessionSwitchAgent, SessionSwitchAgentArgs, switch_session_agent, "", false => SessionSummary);
             "session.updateMeta" => (SessionUpdateMeta, SessionMetaUpdateArgs, update_session_meta, "", false => SessionSummary);
             "workspace.open" => (WorkspaceOpen, WorkspaceOpenArgs, open_workspace, "", false => WorkspaceInfo);
             "workspace.addRoot" => (WorkspaceAddRoot, WorkspaceAddRootArgs, add_workspace_root, "", false => WorkspaceInfo);
@@ -195,7 +198,8 @@ use crate::{
     AgentSelectionPreferences, AgentSpaceConfigureArgs, DeviceClaimArgs, DeviceRemoteChange,
     DeviceRevokeArgs, DirectoryMkdirArgs, HubConnectionTarget, HubEnrollment,
     ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
-    SessionCreateArgs, SessionMetaUpdateArgs, SessionQuery, UpdateComponent, WorkspaceAddRootArgs,
+    SessionCreateArgs, SessionMetaUpdateArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs,
+    SessionSwitchAgentArgs, UpdateComponent, WorkspaceAddRootArgs,
     WorkspaceLifecycleArgs, WorkspaceOpenArgs, WorkspaceRenameArgs,
 };
 native_sync_actions!(register_actions);

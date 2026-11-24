@@ -16,11 +16,11 @@ defineSpecialty({
       fast: false, runtimeValues: { opaque: "keep-value" }, title: "Keep runtime choices", cwd: null,
     } });
     if (configured?.type !== "session") throw new Error("configured session was not created");
-    await r.client.call({ type: "session.configure", payload: { sessionId: configured.data.id, modelId: "fixture-alt" } });
+    await act(r.client, "session.configure", { sessionId: configured.data.id, modelId: "fixture-alt" });
     const kept = (await r.snapshot(configured.data.id)).summary;
     t.assertions.assert(kept.agentId === "ctl-normal" && kept.modeId === "keep-mode" && kept.fast === false && kept.runtimeValues?.opaque === "keep-value",
       "choosing a shared model discarded the current Agent's runtime choices");
-    await r.client.call({ type: "session.configure", payload: { sessionId: r.front, modelId: "fixture-alt" } });
+    await act(r.client, "session.configure", { sessionId: r.front, modelId: "fixture-alt" });
     let current = (await r.snapshot(r.front)).summary;
     t.assertions.assert(current.agentId === "ctl-normal" && current.modelId === "fixture-alt", "shared model moved away from current owner");
     const profiles = ["ctl-accept-then-silent", "ctl-exit-without-terminal", "ctl-native-question"]
@@ -30,7 +30,7 @@ defineSpecialty({
         { agentId: "ctl-normal", modelId: "fixture-alt", tags: ["Pro"], cost: "low" }], tagGroups: [],
     });
     // The current Agent is disallowed for fixture, but the first valid alternate is allowed.
-    await r.client.call({ type: "session.configure", payload: { sessionId: r.front, modelId: "fixture" } });
+    await act(r.client, "session.configure", { sessionId: r.front, modelId: "fixture" });
     current = (await r.snapshot(r.front)).summary;
     t.assertions.assert(current.modelId === "fixture" && current.agentId !== "ctl-normal", "no legal alternate owner selected");
     const spawned = r.ok(["spawn", "--kind", "research", "--desc", "explicit model", "--model", "fixture-alt", "research"], { TEAM_AGENT: "ctl-normal" });

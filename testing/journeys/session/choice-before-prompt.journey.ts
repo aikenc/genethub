@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
@@ -18,7 +19,7 @@ defineJourney(
       await t.flows.main.configureMockProvider(opened.client, opened.mock);
       const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
-      await opened.client.call({ type: "session.configure", payload: { sessionId, effortId: "high" } });
+      await act(opened.client, "session.configure", { sessionId, effortId: "high" });
       await t.tools.waitUntil(() => events.some((item) => item.type === "effortChanged"), 10_000);
       const got = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       t.assertions.assert(
@@ -27,10 +28,7 @@ defineJourney(
       );
       await t.assertions.expectProtocolCode(
         () =>
-          opened.client.call({
-            type: "session.configure",
-            payload: { sessionId, effortId: "as-hard-as-you-can" },
-          }),
+          act(opened.client, "session.configure", { sessionId, effortId: "as-hard-as-you-can" }),
         "badRequest",
       );
     } finally {

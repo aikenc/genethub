@@ -462,7 +462,7 @@ lifecycleCase(
       const servePid = Number(journalOf(agent, "prompt").at(-1)!.pid);
 
       const timed = await t.flows.branches.timeControlCall(() =>
-        opened.client.call({ type: "session.configure", payload: { sessionId, modelId: "fixture-alt" } }));
+        act(opened.client, "session.configure", { sessionId, modelId: "fixture-alt" }));
       t.note(`setModel ${timed.outcome} in ${timed.ms}ms`);
       t.assertions.assert(journalOf(agent, "set-model-ignored").length === 1, "the script never received setModel");
       t.assertions.assert(timed.outcome === "error" && timed.ms < 25_000, `setModel against a deaf script: ${JSON.stringify(timed)}`);

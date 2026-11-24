@@ -463,7 +463,7 @@ async fn set_model(rpc: &Rpc, args: ModelArgs) -> Result<Value, CliFailure> {
             rpc,
             "session.route",
             json!({"sessionId": session_id, "tags": tags, "mediaTags": media_tags}),
-            "session",
+            "action",
         ).await?;
         return Ok(model_view(&summary));
     }
@@ -493,7 +493,7 @@ async fn set_model(rpc: &Rpc, args: ModelArgs) -> Result<Value, CliFailure> {
 }
 
 async fn session_summary(rpc: &Rpc, session_id: &str) -> Result<SessionSummary, CliFailure> {
-    Ok(session_snapshot(rpc, session_id).await?.summary)
+    rpc.read_data("session.summary", Some(json!({"sessionId": session_id}))).await.map_err(query::rpc_error)
 }
 
 async fn session_snapshot(

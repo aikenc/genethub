@@ -452,7 +452,7 @@ export async function selectRealModel(
   const modelId =
     prefer.map((wanted) => candidates.find((id) => id.includes(wanted))).find(Boolean) ??
     candidates[0]!;
-  await client.call({ type: "session.configure", payload: { sessionId, modelId } });
+  await act(client, "session.configure", { sessionId, modelId });
   // Confirmed from the Session's own snapshot rather than from the call
   // returning: the point of this helper is that the turn afterwards really
   // runs on the real model.

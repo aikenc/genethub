@@ -1930,7 +1930,7 @@ return create<WorkbenchState>((set, get) => ({
     const sessionId = get().activeSessionId;
     if (!sessionId) return void onDraft(get, set, { modelId });
     await switched(get, set, sessionId, "modelId", modelId, () =>
-      require_(get().client).call({ type: "session.configure", payload: { sessionId, modelId } }),
+      require_(get().client).act("session.configure", { sessionId, modelId }),
     );
   },
 
@@ -1996,14 +1996,11 @@ return create<WorkbenchState>((set, get) => ({
       await get().setAgentPreferences(remembered);
       return;
     }
-    const reply = await asked(set, () =>
-      require_(state.client).call({
-        type: "session.switchAgent",
-        payload: { sessionId, target: exact },
-      }),
+    const summary = await asked(set, () =>
+      require_(state.client).act("session.switchAgent", { sessionId, target: exact }),
     );
-    if (reply?.type !== "session") return;
-    adoptRoutedSession(reply.data, set);
+    if (!summary || get().client !== state.client) return;
+    adoptRoutedSession(summary, set);
     await get().setAgentPreferences(remembered);
   },
 
@@ -2055,7 +2052,7 @@ return create<WorkbenchState>((set, get) => ({
   setFast: fast => configureRuntime(get, set, "fast", fast),
 
   async setRuntimeAxis(axisId, valueId) {
-    const sessionId = get().activeSessionId;
+    const { activeSessionId: sessionId, client } = get();
     if (!sessionId) {
       const draft = get().draft;
       if (!draft) return;
@@ -2075,15 +2072,14 @@ return create<WorkbenchState>((set, get) => ({
       },
     }));
     try {
-      await require_(get().client).call({
-        type: "session.configure",
-        payload: { sessionId, axisId, valueId },
-      });
+      await require_(client).act("session.configure", { sessionId, axisId, valueId });
+      if (get().client !== client || get().activeSessionId !== sessionId) return;
       await rememberMachineRuntime(get, {
         runtimeValues: { [axisId]: valueId },
       });
     } catch (error) {
       const state = get();
+      if (state.client !== client) return;
       if (
         state.activeSessionId === sessionId &&
         state.timeline.runtimeValues[axisId] === valueId
@@ -2770,14 +2766,8 @@ async function ensureWorkbenchTagRoute(
   const mediaTags = requiredMedia.map((medium) =>
     medium === "image" ? IMAGE_TAG : VIDEO_TAG,
   );
-  const reply = await client.call({
-    type: "session.route",
-    payload: { sessionId, tags, mediaTags },
-  });
-  if (reply?.type !== "session") {
-    throw new Error("没有可处理当前图片或视频的模型，请检查模型配置");
-  }
-  adoptRoutedSession(reply.data, set);
+  const summary = await client.act("session.route", { sessionId, tags, mediaTags });
+  if (get().client === client) adoptRoutedSession(summary, set);
 }
 
 function adoptRoutedSession(summary: SessionSummary, set: Setter): void {
@@ -2836,9 +2826,9 @@ async function configureRuntime<K extends "modeId" | "effortId" | "fast">(
   const change = { [key]: value };
   if (!sessionId) onDraft(get, set, change);
   else {
-    const payload = {sessionId, ...change} as Extract<Request, {type: "session.configure"}>["payload"];
+    const payload = {sessionId, ...change} as import("@genehub/proto").SessionRuntimeArgs;
     const applied = await switched(get, set, sessionId, key, value, () =>
-      require_(get().client).call({type: "session.configure", payload}));
+      require_(get().client).act("session.configure", payload));
     if (!applied || get().activeSessionId !== sessionId || get().timeline[key] !== value) return;
   }
   await rememberMachineRuntime(get, change);
@@ -2852,13 +2842,15 @@ async function switched<T extends "modelId" | "modeId" | "effortId" | "fast">(
   value: WorkbenchState["timeline"][T],
   run: () => Promise<unknown>,
 ): Promise<boolean> {
-  const before = get().timeline[axis];
+  const { client, timeline } = get();
+  const before = timeline[axis];
   set((state) => ({ timeline: { ...state.timeline, [axis]: value } }));
   try {
     await run();
-    return true;
+    return get().client === client;
   } catch (error) {
     const state = get();
+    if (state.client !== client) return false;
     if (state.activeSessionId === sessionId && state.timeline[axis] === value) {
       set({ timeline: { ...state.timeline, [axis]: before } });
     }

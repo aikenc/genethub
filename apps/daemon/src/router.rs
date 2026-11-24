@@ -678,6 +678,62 @@ pub(crate) async fn peer_identity(
     }
 }
 
+async fn configure_session_runtime(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: genehub_proto::SessionRuntimeArgs,
+) -> Result<Option<genehub_proto::SessionSummary>, ProtocolError> {
+    let genehub_proto::SessionRuntimeArgs { session_id, change } = args;
+    if let genehub_proto::SessionRuntimeChange::Model { model_id } = &change {
+        let summary = state.sessions.summary(&session_id).await.map_err(protocol_failure)?;
+        let owner = crate::agent_routing::agent_offering_model(state, model_id, &summary.agent_id).await;
+        if let Some(agent_id) = owner.filter(|owner| owner != &summary.agent_id) {
+            return switch_agent(state, &session_id, SessionAgentTarget {
+                agent_id,
+                model_id: Some(model_id.clone()),
+                mode_id: None,
+                effort_id: None,
+                fast: None,
+                runtime_values: Default::default(),
+            }).await.map(Some);
+        }
+        crate::agent_routing::ensure_concrete_route_allowed(
+            state, &summary.agent_id, Some(model_id.clone()),
+        ).await.map_err(protocol_failure)?;
+    }
+    state.sessions.configure_runtime(&session_id, change, &state.providers().await)
+        .await.map(|()| None).map_err(protocol_failure)
+}
+
+async fn switch_agent(
+    state: &Shared, session_id: &str, mut target: SessionAgentTarget,
+) -> Result<genehub_proto::SessionSummary, ProtocolError> {
+    target.model_id = crate::agent_routing::ensure_concrete_route_allowed(
+        state, &target.agent_id, target.model_id,
+    ).await.map_err(protocol_failure)?;
+    state.sessions.switch_agent(session_id, target, &state.providers().await)
+        .await.map_err(protocol_failure)
+}
+
+async fn switch_session_agent(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: genehub_proto::SessionSwitchAgentArgs,
+) -> Result<genehub_proto::SessionSummary, ProtocolError> {
+    switch_agent(state, &args.session_id, args.target).await
+}
+
+async fn route_session(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: genehub_proto::SessionRouteArgs,
+) -> Result<genehub_proto::SessionSummary, ProtocolError> {
+    let tags = crate::agent_routing::validate_selected_tags(args.tags).map_err(protocol_failure)?;
+    let media_tags = crate::agent_routing::validate_media_tags(args.media_tags).map_err(protocol_failure)?;
+    crate::agent_routing::route_session(state, &args.session_id, Some(tags), media_tags)
+        .await.map_err(protocol_failure)
+}
+
 async fn dispatch(
     state: &Shared,
     transport: TransportKind,
@@ -952,98 +1008,6 @@ async fn dispatch(
             state
                 .sessions
                 .import(&workspace_id, workspace.root, &candidate_id)
-                .await
-                .map(Box::new).map(Reply::Session).map_err(protocol_failure)
-        }).await,
-
-        Request::SessionConfigure { session_id, change } => Box::pin(async move {
-            if let genehub_proto::SessionRuntimeChange::Model { model_id } = &change {
-                let summary = match state.sessions.summary(&session_id).await {
-                Ok(summary) => summary,
-                Err(error) => return failed(error),
-            };
-            // Naming a model the session's own Agent does not ship is a request
-            // to move the session to whoever does, not a reason to refuse.
-            if let Some(owner) = crate::agent_routing::agent_offering_model(state, model_id, &summary.agent_id).await
-            {
-                if owner != summary.agent_id {
-                    let mut target = SessionAgentTarget {
-                        agent_id: owner,
-                        model_id: Some(model_id.clone()),
-                        mode_id: None,
-                        effort_id: None,
-                        fast: None,
-                        runtime_values: std::collections::BTreeMap::new(),
-                    };
-                    target.model_id = match crate::agent_routing::ensure_concrete_route_allowed(
-                        state,
-                        &target.agent_id,
-                        target.model_id,
-                    )
-                    .await
-                    {
-                        Ok(model_id) => model_id,
-                        Err(error) => return failed(error),
-                    };
-                    let providers = state.providers().await;
-                    return match state.sessions.switch_agent(&session_id, target, &providers).await
-                    {
-                        Ok(summary) => Ok(Reply::Session(Box::new(summary))),
-                        Err(error) => failed(error),
-                    };
-                }
-            }
-            if let Err(error) = crate::agent_routing::ensure_concrete_route_allowed(
-                state,
-                &summary.agent_id,
-                Some(model_id.clone()),
-            )
-            .await
-            {
-                return failed(error);
-            }
-            }
-            let providers = state.providers().await;
-            state
-                .sessions
-                .configure_runtime(&session_id, change, &providers)
-                .await
-                .map(|()| Reply::Ack).map_err(protocol_failure)
-        }).await,
-
-        Request::SessionSwitchAgent { session_id, mut target } => Box::pin(async move {
-            target.model_id = match crate::agent_routing::ensure_concrete_route_allowed(
-                state,
-                &target.agent_id,
-                target.model_id,
-            )
-            .await
-            {
-                Ok(model_id) => model_id,
-                Err(error) => return failed(error),
-            };
-            let providers = state.providers().await;
-            state
-                .sessions
-                .switch_agent(&session_id, target, &providers)
-                .await
-                .map(Box::new).map(Reply::Session).map_err(protocol_failure)
-        }).await,
-
-        Request::SessionRoute {
-            session_id,
-            tags,
-            media_tags,
-        } => Box::pin(async move {
-            let tags = match crate::agent_routing::validate_selected_tags(tags) {
-                Ok(tags) => tags,
-                Err(error) => return failed(error),
-            };
-            let media_tags = match crate::agent_routing::validate_media_tags(media_tags) {
-                Ok(tags) => tags,
-                Err(error) => return failed(error),
-            };
-            crate::agent_routing::route_session(state, &session_id, Some(tags), media_tags)
                 .await
                 .map(Box::new).map(Reply::Session).map_err(protocol_failure)
         }).await,
@@ -1434,8 +1398,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::SessionForkExport { .. } => Some("session.forkExport"),
         Request::SessionForkImport { .. } => Some("session.forkImport"),
         Request::SessionImport { .. } => Some("session.import"),
-        Request::SessionSwitchAgent { .. } => Some("session.switchAgent"),
-        Request::SessionRoute { .. } => Some("session.route"),
         Request::SessionRespondPermission { .. } => Some("session.respondPermission"),
         Request::SessionAsk { .. } => Some("session.ask"),
         Request::FileEdit { .. } => Some("file.edit"),
