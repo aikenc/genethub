@@ -500,21 +500,25 @@ struct AgentTestResult {
     output: String,
 }
 
-async fn agent_row(rpc: &Rpc, id: &Value) -> Result<Value, CliFailure> {
-    let mut agents = rpc
-        .read_object("agents", None)
+pub(super) async fn cli_agent_inventory(
+    rpc: &Rpc,
+) -> Result<Vec<genehub_proto::AgentInfo>, CliFailure> {
+    let mut agents: Vec<genehub_proto::AgentInfo> = rpc
+        .read_data("agents", None)
         .await
         .map_err(query::rpc_error)?;
-    Ok(agents
-        .as_array_mut()
-        .and_then(|agents| agents.iter_mut().find(|agent| agent["id"] == *id))
-        .map_or(Value::Null, |agent| {
-            let mut agent = agent.take();
-            if let Some(fields) = agent.as_object_mut() {
-                fields.remove("icon");
-            }
-            agent
-        }))
+    for agent in &mut agents {
+        agent.icon = None;
+    }
+    Ok(agents)
+}
+
+async fn agent_row(rpc: &Rpc, id: &Value) -> Result<Value, CliFailure> {
+    let agent = cli_agent_inventory(rpc)
+        .await?
+        .into_iter()
+        .find(|agent| Some(agent.id.as_str()) == id.as_str());
+    serde_json::to_value(agent).map_err(invalid_json)
 }
 
 async fn read_alias(

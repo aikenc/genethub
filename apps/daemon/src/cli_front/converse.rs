@@ -386,11 +386,11 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
             routes,
             tags,
             media_tags,
-        } => agent_list(&rpc).await.map(|data| {
+        } => super::generic::cli_agent_inventory(&rpc).await.map(|agents| {
             let data = if routes {
-                routes_of(&data, &tags, &media_tags)
+                routes_of(&agents, &tags, &media_tags)
             } else {
-                data
+                json!({"agents": agents})
             };
             output::succeed("agent.list", data)
         }),
@@ -431,32 +431,23 @@ async fn invoke(rpc: &Rpc, name: &str, args: Value) -> Result<Value, CliFailure>
 /// One line per route, in the shape the router uses, so an Agent can choose
 /// without reading every model of every Agent. `default` marks the model an
 /// Agent starts with when nobody names one.
-fn routes_of(data: &Value, tags: &[String], media_tags: &[String]) -> Value {
+fn routes_of(agents: &[genehub_proto::AgentInfo], tags: &[String], media_tags: &[String]) -> Value {
     let required = crate::agent_routing::normalize_tags(tags.iter().chain(media_tags).cloned());
     let mut routes = Vec::new();
-    for agent in data["agents"].as_array().into_iter().flatten() {
-        let default_model = agent["catalog"]["defaultModel"].as_str();
-        for route in agent["routes"].as_array().into_iter().flatten() {
-            let offered: Vec<&str> = route["tags"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            if !required
+    for agent in agents {
+        for route in agent.routes.as_deref().unwrap_or_default() {
+            if required
                 .iter()
-                .all(|need| offered.iter().any(|tag| tag.eq_ignore_ascii_case(need)))
+                .all(|need| route.tags.iter().any(|tag| tag.eq_ignore_ascii_case(need)))
             {
-                continue;
+                routes.push(json!({
+                    "agentId": agent.id,
+                    "modelId": route.model_id,
+                    "tags": route.tags,
+                    "cost": route.cost,
+                    "default": route.model_id.is_some() && route.model_id == agent.catalog.default_model,
+                }));
             }
-            let model = route["modelId"].as_str();
-            routes.push(json!({
-                "agentId": agent["id"],
-                "modelId": route["modelId"],
-                "tags": route["tags"],
-                "cost": route["cost"],
-                "default": model.is_some() && model == default_model,
-            }));
         }
     }
     json!({ "routes": routes })
@@ -532,19 +523,6 @@ fn model_view(summary: &SessionSummary) -> Value {
         "routingTags": summary.routing_tags,
         "mediaTags": summary.media_tags,
     })
-}
-
-fn without_icon(mut agent: genehub_proto::AgentInfo) -> genehub_proto::AgentInfo {
-    agent.icon = None;
-    agent
-}
-
-async fn agent_list(rpc: &Rpc) -> Result<Value, CliFailure> {
-    let agents: Vec<genehub_proto::AgentInfo> = rpc
-        .read_data("agents", None)
-        .await
-        .map_err(query::rpc_error)?;
-    Ok(json!({"agents": agents.into_iter().map(without_icon).collect::<Vec<_>>()}))
 }
 
 async fn respond(rpc: &Rpc, args: RespondArgs) -> Result<Value, CliFailure> {
