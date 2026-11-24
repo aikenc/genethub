@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -136,7 +137,7 @@ for(const profile of profiles)defineSpecialty({
           const tree = fileTreeFromSync(await client.readScope("file-tree", { workspaceId: entry.id, path: null, depth: 2 }));
           t.assertions.assert(tree.isDir, "file tree failed");
           operations.set("file.tree", (operations.get("file.tree") ?? 0) + 1);
-          const preview=await client.preview(entry.id,`${entry.handle}/notes.md`);
+          const preview=await fetchPreview(client, entry.id,`${entry.handle}/notes.md`);
           t.assertions.assert(Buffer.from(preview.bytes).equals(Buffer.from("preview fixture\n".repeat(4096))),"preview bytes lost");
           operations.set("asset.preview",(operations.get("asset.preview")??0)+1);
           await new Promise(resolve=>setTimeout(resolve,profile.pause));

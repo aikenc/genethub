@@ -1,3 +1,4 @@
+import { fetchPreview } from "../protocol/asset-preview";
 import type { Client } from "../protocol/client";
 
 type SmallImage = { bytes: Uint8Array; mediaType: string } | null;
@@ -30,7 +31,7 @@ export function loadSessionImage(
     entry = {
       controller,
       users: 0,
-      promise: client.preview(workspaceHandle, path, "image-128", controller.signal)
+      promise: fetchPreview(client, workspaceHandle, path, "image-128", controller.signal)
         .then((result) => result.metadata.kind === "image"
           ? { bytes: result.bytes, mediaType: result.metadata.mediaType }
           : null)

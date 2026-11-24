@@ -1,3 +1,4 @@
+import { fetchPreview } from "../protocol/asset-preview";
 // @vitest-environment node
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -205,8 +206,8 @@ describe.skipIf(
 
     const second = await pairedClient("预览浏览器二");
     const [one, two] = await Promise.all([
-      first.preview(workspace, locator),
-      second.preview(workspace, locator),
+      fetchPreview(first, workspace, locator),
+      fetchPreview(second, workspace, locator),
     ]);
     for (const preview of [one, two]) {
       expect(preview.metadata.kind).toBe("markdown");

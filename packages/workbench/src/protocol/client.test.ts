@@ -1,9 +1,9 @@
+import { AssetPreviewError_, fetchPreview } from "./asset-preview";
 import { setTimeout as yieldToIO } from "node:timers/promises";
 import type { SequencedEvent } from "@genehub/proto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  AssetPreviewError_,
   authorizationRenewalDelay,
   Client,
   ClientQueueFullError,
@@ -749,7 +749,7 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
   it("streams exact Preview bytes and preserves typed failures", async () => {
     const { client, socket } = await connected();
     const bytes = new TextEncoder().encode("# hello");
-    const preview = client.preview("workspace-1", "r_project/docs/readme.md");
+    const preview = fetchPreview(client, "workspace-1", "r_project/docs/readme.md");
     await waitFor(() => socket.sent.some((message) => message.type === "asset.preview"));
     const exchange = socket.lastOf("asset.preview");
     expect(exchange.payload).toEqual({
@@ -782,7 +782,7 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
       expect(result.transfer.averageBytesPerSecond).toBeGreaterThan(0);
     }
 
-    const missing = client.preview("workspace-1", "r_project/gone.png");
+    const missing = fetchPreview(client, "workspace-1", "r_project/gone.png");
     await waitFor(() => socket.lastOf("asset.preview").id !== exchange.id);
     socket.respondExchange(socket.lastOf("asset.preview").id, 404, {
       error: "notFound",
@@ -794,13 +794,13 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
 
   it("requires an advertised image capability and rejects a full-size answer to a thumbnail request", async () => {
     const old = await connected();
-    await expect(old.client.preview("workspace-1", "r_root/picture.png", "image-128"))
+    await expect(fetchPreview(old.client, "workspace-1", "r_root/picture.png", "image-128"))
       .rejects.toThrow("不支持图片缩略图");
     expect(old.socket.sent.filter((message) => message.type === "asset.preview")).toHaveLength(0);
     old.client.close();
 
     const { client, socket } = await connected({}, ["asset.preview.image.v1"]);
-    const preview = client.preview("workspace-1", "r_root/picture.png", "image-128");
+    const preview = fetchPreview(client, "workspace-1", "r_root/picture.png", "image-128");
     await waitFor(() => socket.sent.some((message) => message.type === "asset.preview"));
     const exchange = socket.lastOf("asset.preview");
     expect(exchange.payload?.representation).toBe("image-128");
@@ -812,7 +812,7 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
     }, new Uint8Array([1, 2, 3]));
     await expect(preview).rejects.toThrow("requested image representation");
 
-    const valid = client.preview("workspace-1", "r_root/picture.png", "image-128");
+    const valid = fetchPreview(client, "workspace-1", "r_root/picture.png", "image-128");
     await waitFor(() => socket.lastOf("asset.preview").id !== exchange.id);
     socket.respondExchange(socket.lastOf("asset.preview").id, 200, {
       version: "0123456789abcdef0123456789abcdef",
@@ -829,7 +829,7 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
 
   it("reports a failed Preview read without automatically starting another read", async () => {
     const { client, socket } = await connected({}, ["asset.preview.image.v1"]);
-    const pending = client.preview("workspace-1", "r_root/picture.png", "image-128");
+    const pending = fetchPreview(client, "workspace-1", "r_root/picture.png", "image-128");
     await waitFor(() => socket.sent.some(message => message.type === "asset.preview"));
     socket.close(1006, "injected loss after Preview was sent");
     await expect(pending).rejects.toBeInstanceOf(Error);
@@ -840,7 +840,7 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
   it("cancels a thumbnail while waiting for its response", async () => {
     const { client, socket } = await connected({}, ["asset.preview.image.v1"]);
     const abort = new AbortController();
-    const pending = client.preview("workspace-1", "r_root/picture.png", "image-128", abort.signal);
+    const pending = fetchPreview(client, "workspace-1", "r_root/picture.png", "image-128", abort.signal);
     await waitFor(() => socket.sent.some(message => message.type === "asset.preview"));
     abort.abort();
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });

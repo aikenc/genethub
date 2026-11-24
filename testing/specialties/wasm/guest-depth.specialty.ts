@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { openTerminal } from "../../framework/public.ts";
 import { readAllSessions } from "../../framework/public.ts";
 import type { HubStatus } from "@genehub/proto";
@@ -762,7 +763,7 @@ defineSpecialty(
     const payload = Buffer.alloc(8 * 1024 * 1024, 0x61);
     writeFileSync(path.join(t.env.workspace, "blob.bin"), payload);
     await withOpened(t, async (opened) => {
-      const preview = opened.client.preview(opened.workspaceId, `${opened.rootHandle}/blob.bin`);
+      const preview = fetchPreview(opened.client, opened.workspaceId, `${opened.rootHandle}/blob.bin`);
       const other = await t.flows.main.openSecondClient(opened);
       const began = Date.now();
       const listed = await other.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");

@@ -19,7 +19,7 @@ for(const mode of ["rendezvous","hosted"] as const) defineSpecialty({
     t.assertions.assert(owners.every(Boolean)&&owners[0]!==owners[1],"automatic companion was not admitted");
     await stack.rtc();
     await stack.page.waitForFunction(()=>(window as any).mc.body.rtcState==="connected",null,{timeout:30000});
-    const transfer=()=>stack.page.evaluate(async ({workspace,path})=>{const m=(window as any).mc;const r=await m.client.preview(workspace,path);const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",r.bytes))).map(v=>v.toString(16).padStart(2,"0")).join("");return {hash,owners:[m.client.logicalConnectionId,m.body.logicalConnectionId],transport:m.operations.filter((o:any)=>o.operation==="asset.preview").at(-1)?.transport};},{workspace:stack.opened.workspaceId,path:`${stack.opened.rootHandle}/automatic-rtc.png`});
+    const transfer=()=>stack.page.evaluate(async ({workspace,path})=>{const m=(window as any).mc;const r=await m.fetchPreview(m.client, workspace,path);const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",r.bytes))).map(v=>v.toString(16).padStart(2,"0")).join("");return {hash,owners:[m.client.logicalConnectionId,m.body.logicalConnectionId],transport:m.operations.filter((o:any)=>o.operation==="asset.preview").at(-1)?.transport};},{workspace:stack.opened.workspaceId,path:`${stack.opened.rootHandle}/automatic-rtc.png`});
     const rtcOwners=await stack.page.evaluate(()=>{const m=(window as any).mc;return [m.client.logicalConnectionId,m.body.logicalConnectionId];});
     t.assertions.assert(rtcOwners.every((id:string,i:number)=>!!id&&id!==owners[i])&&rtcOwners[0]!==rtcOwners[1],"RTC did not authenticate independent fresh endpoints");
     const direct=await transfer();

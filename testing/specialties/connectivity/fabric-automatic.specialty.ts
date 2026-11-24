@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { randomBytes, createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
@@ -82,7 +83,7 @@ for (const hosted of [false, true]) defineSpecialty({
     const connections = link.connections().filter(c=>!c.closed);
     t.assertions.assert(connections.length === 4,"both physical hops were not established");
     link.setProfile({bandwidthMbps:5,rttMs:200});
-    const preview = client.preview(o.workspaceId,`${o.rootHandle}/automatic.png`);
+    const preview = fetchPreview(client, o.workspaceId,`${o.rootHandle}/automatic.png`);
     const latency:number[]=[];
     await t.stage("control-under-preview", async () => {
       for(let i=0;i<12;i++){const began=performance.now();const r=await client!.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"); t.assertions.assert(Array.isArray(r),"control failed under body traffic");latency.push(performance.now()-began);await new Promise(r=>setTimeout(r,100));}

@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -47,7 +48,7 @@ for (const fastMbps of [100, 20]) defineSpecialty({
     const ids = clients.map(client => client.logicalConnectionId);
     link.resetStats();
     let finished = false;
-    const preview = bulk!.preview(opened.workspaceId, `${opened.rootHandle}/capacity.png`).then(value => { finished = true; return value; });
+    const preview = fetchPreview(bulk!, opened.workspaceId, `${opened.rootHandle}/capacity.png`).then(value => { finished = true; return value; });
     void preview.catch(() => {});
     await t.tools.waitUntil(() => link.stats().clientToTargetBytes >= 4 * 1024 * 1024, 15000);
     t.assertions.assert(!finished, "preview finished before capacity changed");

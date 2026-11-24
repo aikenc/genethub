@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { act } from "../../framework/drivers/client.ts";
 import type { NativeAction, Request } from "@genehub/proto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -19,7 +20,7 @@ defineSpecialty({
     await t.flows.main.configureMockProvider(opened.client,opened.mock);
     writeFileSync(path.join(opened.workspaceRoot,"selected.txt"),"selected workspace");
     routed=await openWorkspacePeer({openRoot:t.openRoot,lease:t.env,client:opened.client,workspaceId:opened.workspaceId});
-    const selected=await routed.client.preview(routed.workspaceId,`${opened.rootHandle}/selected.txt`);
+    const selected=await fetchPreview(routed.client, routed.workspaceId,`${opened.rootHandle}/selected.txt`);
     t.assertions.assert(Buffer.from(selected.bytes).toString()==="selected workspace","opaque placement lost its local workspace");
     const root=path.join(t.env.workspace,"another-project");mkdirSync(root,{recursive:true});
     const other=await act(routed.client, "workspace.open", {root});if(!other)throw new Error("full channel could not open another project");
@@ -37,7 +38,7 @@ defineSpecialty({
     await t.tools.waitUntil(()=>events.some(event=>event.type==="turnCompleted"),30000);
     t.assertions.assert(readFileSync(path.join(root,"channel-result.txt"),"utf8")==="written in second project","Channel Agent did not act in target project");
     const handle=other.folders[0]!.rootHandle;
-    const result=await routed.client.preview(other.id,`${handle}/channel-result.txt`);
+    const result=await fetchPreview(routed.client, other.id,`${handle}/channel-result.txt`);
     t.assertions.assert(Buffer.from(result.bytes).toString()==="written in second project","workspace locator still confines full file reads");
     const completed = (events.find(event => event.type === "turnCompleted")?.raw as {event?:{turnId?:string}})?.event;
     if (!completed?.turnId) throw new Error("source turn identity absent");

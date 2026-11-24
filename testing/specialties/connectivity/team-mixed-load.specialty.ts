@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -80,7 +81,7 @@ for (const [runningPerMachine, watchedPerMachine] of [[5, 5], [8, 8], [20, 8]] a
     for (const file of files) {
       previewsInFlight++;
       const began = performance.now();
-      previews.push(file.node.client.preview(file.node.opened.workspaceId, file.path, "original", previewAbort.signal).then(
+      previews.push(fetchPreview(file.node.client, file.node.opened.workspaceId, file.path, "original", previewAbort.signal).then(
         body => ({ bytes: body.bytes.byteLength, firstByteMs: body.transfer.firstByteMs, headWaitMs: body.transfer.elapsedMs - body.transfer.transferMs, firstBodyWaitMs: body.transfer.firstByteMs === null ? null : body.transfer.firstByteMs - (body.transfer.elapsedMs - body.transfer.transferMs), elapsedMs: Math.round(performance.now() - began), exact: hash(body.bytes) === expectedPreview }),
         error => ({ bytes: 0, firstByteMs: null, elapsedMs: Math.round(performance.now() - began), exact: false, error: error instanceof Error ? error.name : String(error) }),
       ).finally(() => { previewsInFlight--; }));

@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { randomBytes, createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -30,7 +31,7 @@ defineSpecialty(meta("rtc-preview-pacing",
     const before = stack.fabric.bytes();
     const result = await stack.page.evaluate(async ({workspace, path}) => {
       const m = (window as any).mc;
-      const r = await m.client.preview(workspace, path);
+      const r = await m.fetchPreview(m.client, workspace, path);
       const hash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", r.bytes)))
         .map(n => n.toString(16).padStart(2, "0")).join("");
       return { bytes: r.bytes.length, hash, logical: m.client.logicalConnectionId,
@@ -108,7 +109,7 @@ defineSpecialty(meta("inflight-preview-rtc-fallback",
     const logical = await stack.page.evaluate(() => (window as any).mc.client.logicalConnectionId);
     await stack.page.evaluate(({workspace, path}) => {
       const m = (window as any).mc;
-      m.pendingPreview = m.client.preview(workspace, path).then(async (r: any) => {
+      m.pendingPreview = m.fetchPreview(m.client, workspace, path).then(async (r: any) => {
         const hash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", r.bytes)))
           .map(n => n.toString(16).padStart(2, "0")).join("");
         m.previewResult = {hash, bytes: r.bytes.length, logical: m.client.logicalConnectionId};
@@ -134,7 +135,7 @@ defineSpecialty(meta("inflight-preview-rtc-fallback",
     await stack.page.evaluate(() => (window as any).mc.client.setRtcEnabled(false));
     await stack.page.waitForFunction(() => (window as any).mc.client.connectionState === "ready", null, {timeout: 30000});
     const result = await stack.page.evaluate(async ({workspace, path}) => {
-      const m = (window as any).mc, r = await m.client.preview(workspace, path);
+      const m = (window as any).mc, r = await m.fetchPreview(m.client, workspace, path);
       const hash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", r.bytes))).map(n => n.toString(16).padStart(2, "0")).join("");
       return {hash, bytes: r.bytes.length, logical: m.client.logicalConnectionId,
         attempts: m.operations.filter((o: any) => o.operation === "asset.preview").length};
@@ -180,7 +181,7 @@ defineSpecialty({
     link.blackhole("server");
     const oldBytes = link.heldBytes().server;
     const began = performance.now();
-    const preview = client.preview(opened.workspaceId, `${opened.rootHandle}/restart.png`);
+    const preview = fetchPreview(client, opened.workspaceId, `${opened.rootHandle}/restart.png`);
     void preview.catch(() => {});
     await t.tools.waitUntil(() => link.heldBytes().server > oldBytes, 10000);
     const replacement = randomBytes(original.length); Buffer.from([137,80,78,71,13,10,26,10]).copy(replacement);
@@ -193,7 +194,7 @@ defineSpecialty({
     t.assertions.assert(outcome !== "unexpected success" && attempts() === 1, "lost preview must fail without a hidden fresh read");
     await t.tools.waitUntil(() => client.connectionState === "ready" && client.logicalConnectionId !== oldId, 20000);
     // This second call is the business decision; Client.preview never retries it.
-    const fresh = client.preview(opened.workspaceId, `${opened.rootHandle}/restart.png`);
+    const fresh = fetchPreview(client, opened.workspaceId, `${opened.rootHandle}/restart.png`);
     void fresh.catch(() => {});
     if (losses === 2) {
       await t.tools.waitUntil(() => activeLink !== link && activeLink.heldBytes().server > 0 && attempts() === 2, 15000);

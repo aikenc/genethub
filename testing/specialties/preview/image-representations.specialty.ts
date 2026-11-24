@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -92,7 +93,7 @@ defineSpecialty(
         opened.client.identity?.features?.includes("asset.preview.image.v1") === true,
         "real daemon did not advertise image representations",
       );
-      const small = await opened.client.preview(opened.workspaceId, path, "image-128");
+      const small = await fetchPreview(opened.client, opened.workspaceId, path, "image-128");
       t.assertions.assert(small.metadata.representation === "image-128", "128 representation missing");
       t.assertions.assert(small.metadata.sourceBytes === source.length, "source length was lost");
       t.assertions.assert(small.metadata.mediaType === "image/png", "transparent image lost alpha format");
@@ -100,7 +101,7 @@ defineSpecialty(
       t.assertions.assert(small.bytes.length < source.length, "thumbnail was not smaller than source");
 
       phase = "medium thumbnail";
-      const large = opened.client.preview(opened.workspaceId, path, "image-1024");
+      const large = fetchPreview(opened.client, opened.workspaceId, path, "image-1024");
       void large.catch(() => undefined);
       const began = performance.now();
       const workspaces = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
@@ -122,7 +123,7 @@ defineSpecialty(
       t.assertions.assert(largeSource.length < 64 * 1024 * 1024, "8K fixture exceeds source budget");
       writeFileSync(join(t.env.workspace, "large.png"), largeSource);
       const largePath = `${opened.rootHandle}/large.png`;
-      const largePreview = opened.client.preview(opened.workspaceId, largePath, "image-1024");
+      const largePreview = fetchPreview(opened.client, opened.workspaceId, largePath, "image-1024");
       void largePreview.catch(() => undefined);
       await new Promise((resolve) => setTimeout(resolve, 150));
       const largeBegan = performance.now();
@@ -136,7 +137,7 @@ defineSpecialty(
       t.assertions.assert(largeResult.bytes.length < largeSource.length, "8K original bytes leaked into preview");
 
       phase = "original";
-      const original = await opened.client.preview(opened.workspaceId, path);
+      const original = await fetchPreview(opened.client, opened.workspaceId, path);
       t.assertions.assert(original.metadata.representation === undefined, "old original response changed contract");
       t.assertions.assert(
         createHash("sha256").update(original.bytes).digest("hex") === createHash("sha256").update(source).digest("hex"),
@@ -146,13 +147,13 @@ defineSpecialty(
       phase = "source replacement";
       const changed = sourcePng(18);
       writeFileSync(filePath, changed);
-      const fresh = await opened.client.preview(opened.workspaceId, path, "image-128");
+      const fresh = await fetchPreview(opened.client, opened.workspaceId, path, "image-128");
       t.assertions.assert(fresh.metadata.version !== small.metadata.version, "changed file reused an old version");
       t.assertions.assert(!Buffer.from(fresh.bytes).equals(Buffer.from(small.bytes)), "changed file reused old pixels");
 
       phase = "nonimage rejection";
       try {
-        await opened.client.preview(opened.workspaceId, `${opened.rootHandle}/notes.txt`, "image-128");
+        await fetchPreview(opened.client, opened.workspaceId, `${opened.rootHandle}/notes.txt`, "image-128");
         t.assertions.assert(false, "nonimage returned a thumbnail");
       } catch (error) {
         t.assertions.assert(error instanceof AssetPreviewError_ && error.status === 415, `nonimage error: ${String(error)}`);

@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -240,7 +241,7 @@ pressureCase(
     try {
       let completed = 0;
       const pending = Promise.all(files.map(async file => {
-        const response = await opened.client.preview(opened.workspaceId, `${opened.rootHandle}/${file.name}`);
+        const response = await fetchPreview(opened.client, opened.workspaceId, `${opened.rootHandle}/${file.name}`);
         t.assertions.assert(Buffer.from(response.bytes).equals(file.bytes), `preview bytes crossed or truncated: ${file.name}`);
         completed++;
       }));
@@ -277,7 +278,7 @@ pressureCase(
         if(mode==="paused")link.blackhole("server");
         let completed=0;
         const outcome=Promise.all(Array.from({length:128},async()=>{
-          const preview=await peer.preview(opened.workspaceId,`${opened.rootHandle}/paused-preview.md`);
+          const preview=await fetchPreview(peer, opened.workspaceId,`${opened.rootHandle}/paused-preview.md`);
           t.assertions.assert(Buffer.from(preview.bytes).equals(bytes),"flood lost or crossed preview bytes");completed++;
         })).then(()=>null,error=>error as Error);
         const latencies:number[]=[];

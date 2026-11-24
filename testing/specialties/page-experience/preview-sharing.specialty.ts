@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import type { HubStatus } from "@genehub/proto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -158,11 +159,11 @@ defineSpecialty({
     try { await shared.readScope("settings"); } catch { settingsDenied = true; }
     t.assertions.assert(settingsDenied, "share admitted the settings sync source");
     let denied = false;
-    try { await shared.preview(opened.workspaceId, `${opened.rootHandle}/private.txt`); } catch { denied = true; }
+    try { await fetchPreview(shared, opened.workspaceId, `${opened.rootHandle}/private.txt`); } catch { denied = true; }
     t.assertions.assert(denied, "share leaked an unrelated file");
     await page.getByRole("button", { name: "撤销分享", exact: true }).click();
     denied = false;
-    try { await shared.preview(opened.workspaceId, entryPath); } catch { denied = true; }
+    try { await fetchPreview(shared, opened.workspaceId, entryPath); } catch { denied = true; }
     t.assertions.assert(denied, "existing peer retained preview access after revocation");
     await consumer.close(); consumer = undefined;
     await owner.close(); owner = undefined;

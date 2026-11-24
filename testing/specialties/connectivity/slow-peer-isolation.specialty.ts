@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -66,7 +67,7 @@ defineSpecialty({
     const path = (name: string) => `${opened.rootHandle}/${name}`;
     const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
     const baselineStarted = performance.now();
-    const baseline = await b.preview(opened.workspaceId, path("isolated-small.png"));
+    const baseline = await fetchPreview(b, opened.workspaceId, path("isolated-small.png"));
     const baselineMs = performance.now() - baselineStarted;
     t.assertions.assert(digest(baseline.bytes) === smallHash && baselineMs < 1200, "healthy preview baseline failed");
     // Separate the completed baseline from the downstream fault.
@@ -74,7 +75,7 @@ defineSpecialty({
     uplink.resetStats();
     stalledLeg.blackhole("server");
     let aDone = false;
-    const large = a.preview(opened.workspaceId, path("isolated-large.png"))
+    const large = fetchPreview(a, opened.workspaceId, path("isolated-large.png"))
       .finally(() => { aDone = true; });
     void large.catch(() => {});
     // Observe real backpressure without depending on the product's current
@@ -104,7 +105,7 @@ defineSpecialty({
       for (let round = 0; round < 3; round++) {
         const results = await Promise.all(Array.from({ length: client === b ? 1 : 2 }, async () => {
           const began = performance.now();
-          const result = await client.preview(opened.workspaceId, path("isolated-small.png"));
+          const result = await fetchPreview(client, opened.workspaceId, path("isolated-small.png"));
           latencies.push(performance.now() - began);
           return result;
         }));
@@ -114,7 +115,7 @@ defineSpecialty({
     });
     const otherPreviews = Promise.all(otherSmall);
     void otherPreviews.catch(() => {});
-    const smallTask = b.preview(opened.workspaceId, path("isolated-small.png"));
+    const smallTask = fetchPreview(b, opened.workspaceId, path("isolated-small.png"));
     void smallTask.catch(() => {});
     await new Promise(resolve => setTimeout(resolve, 100));
     const followingStarted = performance.now();
@@ -134,7 +135,7 @@ defineSpecialty({
       const cancelled = await large.then(() => false, () => true);
       t.assertions.assert(cancelled, "closed preview did not report cancellation");
       const recoveryStarted = performance.now();
-      const recovered = await b.preview(opened.workspaceId, path("isolated-small.png"));
+      const recovered = await fetchPreview(b, opened.workspaceId, path("isolated-small.png"));
       t.assertions.assert(digest(recovered.bytes) === smallHash && performance.now() - recoveryStarted < 1200, "cancelled peer leaked shared occupancy");
     }
     const big = peers === 1 ? await large : undefined;

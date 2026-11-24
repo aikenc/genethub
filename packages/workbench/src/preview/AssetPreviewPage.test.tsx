@@ -1,3 +1,4 @@
+import { fetchPreview } from "../protocol/asset-preview";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -370,9 +371,15 @@ describe("active single-file HTML Preview", () => {
   });
 });
 
+vi.mock("../protocol/asset-preview", async importOriginal => ({
+  ...await importOriginal<typeof import("../protocol/asset-preview")>(),
+  fetchPreview: vi.fn(),
+}));
+
 describe("image Preview", () => {
   afterEach(() => {
     cleanup();
+    vi.mocked(fetchPreview).mockReset();
     Reflect.deleteProperty(URL, "createObjectURL");
     Reflect.deleteProperty(URL, "revokeObjectURL");
   });
@@ -386,7 +393,8 @@ describe("image Preview", () => {
     Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: () => {} });
     const client = {
       identity: { machineId: "m_device", features: ["asset.preview.image.v1"] },
-      preview: vi.fn(async (_workspace: string, _path: string, representation: string) => ({
+    };
+    vi.mocked(fetchPreview).mockImplementation(async (_client, _workspace, _path, representation) => ({
         metadata: {
           kind: "image" as const,
           mediaType: "image/png",
@@ -407,8 +415,7 @@ describe("image Preview", () => {
           chunkCount: 1,
           largestChunkBytes: png.byteLength,
         },
-      })),
-    };
+    }));
 
     render(
       <AssetPreviewPage
@@ -424,15 +431,17 @@ describe("image Preview", () => {
 
     const image = await screen.findByRole("img", { name: "预览" });
     expect(image).toHaveAttribute("src", "blob:preview-png");
-    expect(client.preview).toHaveBeenCalledWith(
+    expect(fetchPreview).toHaveBeenCalledWith(
+      client,
       "ws_1",
       "r_root/.genethub/sessions/s1/images/abc.png",
       "image-1024",
       expect.any(AbortSignal),
     );
-    expect(client.preview).toHaveBeenCalledTimes(1);
+    expect(fetchPreview).toHaveBeenCalledTimes(1);
     await userEvent.click(screen.getByRole("button", { name: "查看原图" }));
-    await waitFor(() => expect(client.preview).toHaveBeenCalledWith(
+    await waitFor(() => expect(fetchPreview).toHaveBeenCalledWith(
+      client,
       "ws_1",
       "r_root/.genethub/sessions/s1/images/abc.png",
       "original",
@@ -445,18 +454,18 @@ describe("image Preview", () => {
     Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: () => {} });
     const client = {
       identity: { machineId: "m_device", features: [] },
-      preview: vi.fn(async () => ({
+    };
+    vi.mocked(fetchPreview).mockImplementation(async () => ({
         metadata: { kind: "image", mediaType: "image/png", sourceBytes: 1, version: "a".repeat(32) },
         bytes: new Uint8Array([1]),
         transfer: { transport: "fabric", responseBytes: 1, elapsedMs: 1, firstByteMs: 1, transferMs: 1,
           averageBytesPerSecond: 1000, chunkCount: 1, largestChunkBytes: 1 },
-      })),
-    };
+    }));
     render(<AssetPreviewPage source={{ deviceHandle: "m_device", workspaceHandle: "ws_1", path: "r_root/picture.png" }} chrome="embedded" client={client as unknown as Client} />);
     expect(await screen.findByText("当前设备不支持图片缩略图预览。")).toBeInTheDocument();
-    expect(client.preview).not.toHaveBeenCalled();
+    expect(fetchPreview).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole("button", { name: "查看原图" }));
     expect(await screen.findByRole("img", { name: "预览" })).toBeInTheDocument();
-    expect(client.preview).toHaveBeenCalledWith("ws_1", "r_root/picture.png", "original", expect.any(AbortSignal));
+    expect(fetchPreview).toHaveBeenCalledWith(client, "ws_1", "r_root/picture.png", "original", expect.any(AbortSignal));
   });
 });

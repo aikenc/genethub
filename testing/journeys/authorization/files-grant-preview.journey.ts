@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -21,7 +22,7 @@ defineJourney(
     const asset = `${opened.rootHandle}/secret.txt`;
     const allowed = await t.flows.main.pairDevice(opened.client, opened.daemon, "allowed");
     try {
-      const ok = await allowed.client.preview(opened.workspaceId, asset);
+      const ok = await fetchPreview(allowed.client, opened.workspaceId, asset);
       t.assertions.assert(
         new TextDecoder().decode(ok.bytes) === "the bytes",
         "files was granted and still refused the bytes",

@@ -1,3 +1,4 @@
+import { AssetPreviewError_, fetchPreview, type AssetPreviewResult, type AssetPreviewTransferStats } from "../protocol/asset-preview";
 import { PreviewVideo } from "./PreviewVideo";
 import { PreviewReceivedFeedback } from "./PreviewReceivedFeedback";
 import previewReviewBridge from "./previewReviewBridge.js?raw";
@@ -22,9 +23,6 @@ import type { MachineLease } from "../protocol/machine-connections";
 import { detectHost, type Endpoint, type Host } from "../host";
 import {
   Client,
-  AssetPreviewError_,
-  type AssetPreviewResult,
-  type AssetPreviewTransferStats,
   type ProtocolDial,
 } from "../protocol/client";
 import { HighlightedCode, languageForPath, Markdown } from "../session/Markdown";
@@ -228,7 +226,7 @@ export function AssetPreviewPage({
           setState({ kind: "legacy-image", client: active });
           return;
         }
-        const result = await active.preview(
+        const result = await fetchPreview(active,
           source.workspaceHandle,
           source.path,
           imageFile ? "image-1024" : "original",
@@ -387,7 +385,7 @@ export function AssetPreviewPage({
             const abort = new AbortController();
             legacyAbort.current = abort;
             setState({ kind: "loading" });
-            void active.preview(source.workspaceHandle, source.path, "original", abort.signal)
+            void fetchPreview(active, source.workspaceHandle, source.path, "original", abort.signal)
               .then((result) => {
                 if (!abort.signal.aborted) setState({ kind: "ready", result, client: active });
               })
@@ -523,7 +521,7 @@ function PreviewDocument({
     const abort = new AbortController(); followAbort.current = abort;
     setLinkProblem(null);
     try {
-      const loaded = nextPath === shown.path ? shown.result : await client.preview(workspaceHandle, nextPath, "original", abort.signal);
+      const loaded = nextPath === shown.path ? shown.result : await fetchPreview(client, workspaceHandle, nextPath, "original", abort.signal);
       if (generation !== followGeneration.current) return;
       const prior = historyIndex < 0 ? [{path, result, query: docQuery, fragment: docFragment, siteEntryPath}] : history.slice(0, historyIndex + 1);
       // Child documents keep their site's root (storage and /assets alike).
@@ -571,7 +569,7 @@ function PreviewDocument({
   const loadPreview = useCallback(
     async (assetPath: string, signal?: AbortSignal) => {
       try {
-        const loaded = await client.preview(workspaceHandle, assetPath, "original", signal);
+        const loaded = await fetchPreview(client, workspaceHandle, assetPath, "original", signal);
         resourcePaths?.add(assetPath);
         return { bytes: loaded.bytes, mediaType: loaded.metadata.mediaType, status: 200 };
       } catch (error) {
@@ -746,7 +744,7 @@ function BlobDocument({
             originalAbort.current = abort;
             setOriginalLoading(true);
             setOriginalError(null);
-            void client.preview(workspaceHandle, path, "original", abort.signal)
+            void fetchPreview(client, workspaceHandle, path, "original", abort.signal)
               .then((result) => {
                 if (!abort.signal.aborted && result.metadata.kind === "image") setOriginal(result);
               })

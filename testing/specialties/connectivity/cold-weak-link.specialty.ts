@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -50,7 +51,7 @@ for (const relayed of [false, true]) for (const bandwidthMbps of [0.5, 5]) defin
     const physical = links.map(link => link.stats().acceptedConnections);
     for (const link of links) { t.assertions.assert(link.stats().acceptedConnections === 1, "cold fixture opened another physical carrier"); link.resetStats(); }
     let finished = false;
-    const preview = client.preview(o.workspaceId, `${o.rootHandle}/cold-weak.png`).then(r => { finished = true; return r; });
+    const preview = fetchPreview(client, o.workspaceId, `${o.rootHandle}/cold-weak.png`).then(r => { finished = true; return r; });
     void preview.catch(() => {});
     await t.tools.waitUntil(() => links.every(link => (relayed && link === links[0] ? link.stats().clientToTargetBytes : link.stats().targetToClientBytes) >= 64 * 1024), 15000);
     t.assertions.assert(!finished, "cold preview completed before control contention");

@@ -1,3 +1,4 @@
+import { fetchPreview } from "../protocol/asset-preview";
 import { openTerminal } from "../terminal/stream";
 import { readSessionPages } from "../protocol/scopes";
 import { fileTreeFromSync } from "../protocol/sync";
@@ -257,13 +258,13 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       expect(tree.children?.map(child => child.name)).toContain("notes.md");
       expect(tree.children?.find(child => child.name === "docs")?.children).toBeUndefined();
 
-      const preview = await client.preview(
+      const preview = await fetchPreview(client,
         workspaceId,
         `${workspaceRootHandle}/notes.md`,
       );
       expect(preview.metadata.kind).toBe("markdown");
       expect(new TextDecoder().decode(preview.bytes)).toContain("hello");
-      const recursive = await client.preview(
+      const recursive = await fetchPreview(client,
         workspaceId,
         `${workspaceRootHandle}/docs/nested/deep.md`,
       );
@@ -309,14 +310,14 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       expect(root.children?.map(node => node.path)).toEqual([productHandle, docsHandle]);
       expect(root.children?.[0]?.children).toBeUndefined();
 
-      const preview = await client.preview(
+      const preview = await fetchPreview(client,
         opened.id,
         `${docsHandle}/guide.custom-text`,
       );
       expect(preview.metadata.kind).toBe("text");
       expect(new TextDecoder().decode(preview.bytes)).toContain("section: preview");
       await expect(
-        client.preview(workspaceId, `${docsHandle}/guide.custom-text`),
+        fetchPreview(client, workspaceId, `${docsHandle}/guide.custom-text`),
       ).rejects.toMatchObject({ detail: "forbidden", status: 403 });
 
       const write = await client.call({

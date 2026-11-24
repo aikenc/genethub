@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -158,7 +159,7 @@ async function measurePreview(
   },
 ): Promise<ProductSample> {
   const began = performance.now();
-  const body = await input.client.preview(
+  const body = await fetchPreview(input.client,
     input.opened.workspaceId,
     `${input.opened.rootHandle}/${input.file.name}`,
   );

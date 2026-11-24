@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -23,7 +24,7 @@ defineJourney(
     writeFileSync(path.join(t.env.workspace, "guide.txt"), "member bytes");
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
-      const member = await opened.client.preview(
+      const member = await fetchPreview(opened.client,
         opened.workspaceId,
         `${opened.rootHandle}/guide.txt`,
       );
@@ -50,7 +51,7 @@ defineJourney(
 
       for (const locator of ["guide.txt", `${foreignHandle}/guide.txt`]) {
         try {
-          await opened.client.preview(opened.workspaceId, locator);
+          await fetchPreview(opened.client, opened.workspaceId, locator);
           t.assertions.assert(false, `preview accepted non-member locator ${locator}`);
         } catch (error) {
           t.assertions.assert(

@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import type { PreviewAnnotation, PreviewReviewDraft } from "@genehub/proto";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -25,7 +26,7 @@ defineSpecialty({
     await act(opened.client, "workspace.rename", { workspaceId: opened.workspaceId, name: "Preview regression" });
     const session = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     const relativePath = `${opened.rootHandle}/review.md`;
-    const asset = await opened.client.preview(opened.workspaceId, relativePath);
+    const asset = await fetchPreview(opened.client, opened.workspaceId, relativePath);
     const annotation: PreviewAnnotation = {
       id: "session-review-fixture",
       source: { root: { kind: "primary" }, relativePath, contentVersion: asset.metadata.version },

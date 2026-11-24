@@ -1,7 +1,4 @@
 import type {
-  AssetPreviewError,
-  AssetPreviewMetadata,
-  AssetPreviewRepresentation,
   Call,
   ExchangeRequestHead,
   HelloResult,
@@ -27,7 +24,6 @@ import {
   WebSocketRecordCarrier,
   binaryMessage,
   collectBody,
-  collectBodyExact,
   readMessages,
   openRtcDataLink,
   preparePeerHandshake,
@@ -53,9 +49,6 @@ import {
 
 export { WEB_PROTOCOL_VERSION } from "./codec";
 export const MAX_RPC_BODY_BYTES = 2_900_000;
-const MAX_PREVIEW_BYTES = 64 * 1024 * 1024;
-const PREVIEW_HEAD_TIMEOUT_MS = 60_000;
-const PREVIEW_STALL_TIMEOUT_MS = 60_000;
 const MAX_SYNC_READ_BYTES = 64 * 1024 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -188,45 +181,10 @@ export interface CloseReason {
   reason?: string;
 }
 
-export interface AssetPreviewResult {
-  metadata: AssetPreviewMetadata;
-  bytes: Uint8Array;
-  transfer: AssetPreviewTransferStats;
-}
-
-export type AssetPreviewTransport = "websocket" | "fabric" | "rtc";
-
-/** User-facing measurements for the entry file of one Preview request. */
-export interface AssetPreviewTransferStats {
-  transport: AssetPreviewTransport;
-  responseBytes: number;
-  /** Request start through exact body completion: the user's total wait. */
-  elapsedMs: number;
-  /** Request start through the first non-empty DATA chunk; null for an empty body. */
-  firstByteMs: number | null;
-  /** Response-head acceptance through exact body completion. */
-  transferMs: number;
-  /** Body bytes divided by transferMs; null when the clock cannot resolve it. */
-  averageBytesPerSecond: number | null;
-  chunkCount: number;
-  largestChunkBytes: number;
-}
-
 export class ProtocolError_ extends Error {
   constructor(public readonly detail: ProtocolError) {
     super(detail.message);
     this.name = "ProtocolError";
-  }
-}
-
-export class AssetPreviewError_ extends Error {
-  constructor(
-    public readonly detail: AssetPreviewError,
-    public readonly status: number,
-    public readonly sourceBytes?: number,
-  ) {
-    super(previewErrorMessage(detail, sourceBytes));
-    this.name = "AssetPreviewError";
   }
 }
 
@@ -309,6 +267,11 @@ export type ClientReply = CallReply | { type: "scope"; data: ReadonlyMap<string,
 export type RegisteredAction = keyof RegisteredActionResults;
 export type ActionArgs<Name extends RegisteredAction> = Extract<NativeAction, { type: Name }>["payload"];
 type CallOptions = { timeoutMs?: number };
+export type StreamObservation = {
+  transport: "websocket" | "fabric" | "rtc";
+  now(): number;
+  report(detail: ClientDiagnosticDetail): void;
+};
 
 interface PendingCall {
   id: string;
@@ -833,183 +796,11 @@ export class Client {
     });
   }
 
-  async preview(workspaceHandle: string, path: string, representation: AssetPreviewRepresentation = "original", signal?: AbortSignal): Promise<AssetPreviewResult> {
-    if (signal?.aborted) throw new DOMException("Preview cancelled", "AbortError");
-    if (representation !== "original" && !this.identity?.features?.includes("asset.preview.image.v1")) {
-      throw new DataPlaneError("当前设备不支持图片缩略图预览");
-    }
-    const deadline = this.now() + PREVIEW_HEAD_TIMEOUT_MS;
-    return this.previewAttempt(workspaceHandle, path, representation, deadline, signal);
-  }
-
-  private async previewAttempt(workspaceHandle: string, path: string, representation: AssetPreviewRepresentation, deadline: number, signal?: AbortSignal): Promise<AssetPreviewResult> {
-    if (signal?.aborted) throw new DOMException("Preview cancelled", "AbortError");
-    if (representation !== "original" && !this.identity?.features?.includes("asset.preview.image.v1")) {
-      throw new DataPlaneError("当前设备不支持图片缩略图预览");
-    }
-    if (isMachinePath(path) && !this.identity?.features?.includes("asset.preview.machine-file.v1")) {
-      throw new DataPlaneError("当前设备尚不支持机器绝对路径预览，请更新源设备或使用原项目链接");
-    }
-    const remaining = deadline - this.now();
-    if (remaining <= 0) throw new ClientRequestTimeoutError("asset preview response head timed out");
-    const body = await this.prepareDataChannel();
-    const endpoint = body.requireReadyEndpoint();
-    const requestId = diagnosticId("preview");
-    const started = this.now();
-    const transport = this.transportFor(endpoint);
-    this.diagnostic("operation", {
-      operation: "asset.preview",
-      requestId,
-      phase: "start",
-      transport,
-      path,
-    });
-    const stream = endpoint.open({
-      version: DATA_PLANE_VERSION,
-      method: "asset.preview",
-      metadata: {
-        source: isMachinePath(path)
-          ? { kind: "machineFile", absolutePath: path }
-          : { kind: "workspaceFile", workspaceHandle, path },
-        ...(representation !== "original" ? { representation } : {}),
-        diagnosticId: requestId,
-      },
-      bodyLength: 0,
-    });
-    const cancel = () => stream.reset(DataReset.Cancelled);
-    signal?.addEventListener("abort", cancel, { once: true });
-    if (signal?.aborted) cancel();
-    const operation = (async () => {
-      const observed = {
-        firstByteAt: null as number | null,
-        chunkCount: 0,
-        largestChunkBytes: 0,
-      };
-      const head = await withTimeout(
-        (async () => {
-          await stream.finish();
-          return stream.responseHead;
-        })(),
-        remaining,
-        "asset preview response head timed out",
-        () => stream.reset(DataReset.Timeout),
-      );
-      if (head.status !== 200) {
-        const metadata = asRecord(head.metadata);
-        throw new AssetPreviewError_(
-          previewError(metadata.error),
-          head.status,
-          typeof metadata.sourceBytes === "number" ? metadata.sourceBytes : undefined,
-        );
-      }
-      if (
-        typeof head.bodyLength !== "number" ||
-        !Number.isSafeInteger(head.bodyLength) ||
-        head.bodyLength < 0 ||
-        head.bodyLength > MAX_PREVIEW_BYTES
-      ) {
-        stream.reset(DataReset.TooLarge);
-        throw new AssetPreviewError_("tooLarge", 413, head.bodyLength);
-      }
-      const metadata = previewMetadata(head.metadata);
-      if (representation !== "original" &&
-          (metadata.kind !== "image" || metadata.representation !== representation ||
-           !metadata.width || !metadata.height ||
-           Math.max(metadata.width, metadata.height) > (representation === "image-128" ? 128 : 1024) ||
-           head.bodyLength > 12 * 1024 * 1024)) {
-        stream.reset(DataReset.ProtocolViolation);
-        throw new DataPlaneError("the daemon did not return the requested image representation");
-      }
-      const bodyStarted = this.now();
-      const now = () => this.now();
-      const measuredBody = (async function* () {
-        for await (const chunk of stream.body()) {
-          const at = now();
-          if (chunk.byteLength > 0 && observed.firstByteAt === null) {
-            observed.firstByteAt = at;
-          }
-          observed.chunkCount += 1;
-          observed.largestChunkBytes = Math.max(
-            observed.largestChunkBytes,
-            chunk.byteLength,
-          );
-          yield chunk;
-        }
-      })();
-      const bytes = await collectBodyExact(measuredBody, head.bodyLength, MAX_PREVIEW_BYTES, {
-        stallTimeoutMs: PREVIEW_STALL_TIMEOUT_MS,
-        onStall: () => stream.reset(DataReset.Timeout),
-        stallError: () => new ClientRequestTimeoutError("asset preview stalled"),
-      });
-      if (
-        bytes.byteLength !== head.bodyLength ||
-        (representation === "original" && metadata.sourceBytes !== bytes.byteLength)
-      ) {
-        throw new DataPlaneError("the preview body does not match its exact metadata");
-      }
-      const finished = this.now();
-      const elapsedMs = Math.max(0, finished - started);
-      const transferMs = Math.max(0, finished - bodyStarted);
-      return {
-        metadata,
-        bytes,
-        transfer: {
-          transport,
-          responseBytes: bytes.byteLength,
-          elapsedMs,
-          firstByteMs:
-            observed.firstByteAt === null
-              ? null
-              : Math.max(0, observed.firstByteAt - started),
-          transferMs,
-          averageBytesPerSecond:
-            bytes.byteLength > 0 && transferMs > 0
-              ? (bytes.byteLength * 1_000) / transferMs
-              : null,
-          chunkCount: observed.chunkCount,
-          largestChunkBytes: observed.largestChunkBytes,
-        },
-      };
-    })();
-    try {
-      const result = await operation;
-      this.diagnostic("operation", {
-        operation: "asset.preview",
-        requestId,
-        phase: "finish",
-        outcome: "ok",
-        transport,
-        path,
-        durationMs: Math.round(this.now() - started),
-        responseBytes: result.bytes.byteLength,
-        firstByteMs: result.transfer.firstByteMs,
-        transferMs: Math.round(result.transfer.transferMs),
-        averageBytesPerSecond:
-          result.transfer.averageBytesPerSecond === null
-            ? null
-            : Math.round(result.transfer.averageBytesPerSecond),
-        chunks: result.transfer.chunkCount,
-        largestChunkBytes: result.transfer.largestChunkBytes,
-      });
-      return result;
-    } catch (error) {
-      const failure = signal?.aborted ? new DOMException("Preview cancelled", "AbortError") : error;
-      this.diagnostic("operation", {
-        operation: "asset.preview",
-        requestId,
-        phase: "finish",
-        outcome: errorName(failure),
-        transport,
-        path,
-        durationMs: Math.round(this.now() - started),
-      });
-      throw failure;
-    } finally {
-      signal?.removeEventListener("abort", cancel);
-    }
-  }
-
-  stream(request: Omit<ExchangeRequestHead, "version">, route: "control" | "bulk" | "direct" = "control"): DataStream {
+  stream(
+    request: Omit<ExchangeRequestHead, "version">,
+    route: "control" | "bulk" | "direct" = "control",
+    observe?: (observation: StreamObservation) => void,
+  ): DataStream {
     const client = route === "bulk" && this.bulkClient?.state === "ready" ? this.bulkClient : this;
     const endpoint = route === "direct" && this.identity?.transport !== "loopback"
       ? this.rtcLink?.endpoint
@@ -1017,6 +808,11 @@ export class Client {
     if (endpoint?.state !== "open" || (route === "direct" && this.state !== "ready")) {
       throw new DataPlaneError("the service requires an available direct connection");
     }
+    observe?.({
+      transport: this.transportFor(endpoint),
+      now: () => this.now(),
+      report: detail => this.diagnostic("operation", detail),
+    });
     return endpoint.open({ ...request, version: DATA_PLANE_VERSION });
   }
 
@@ -2407,7 +2203,7 @@ export function withTimeout<T>(
   });
 }
 
-function diagnosticId(prefix: string): string {
+export function diagnosticId(prefix: string): string {
   try {
     return `${prefix}_${crypto.randomUUID()}`;
   } catch {
@@ -2432,9 +2228,8 @@ function rtcPhaseOf(error: unknown): RtcFailure["phase"] {
   return "upgrade";
 }
 
-function errorName(error: unknown): string {
+export function errorName(error: unknown): string {
   if (error instanceof ProtocolError_) return `protocol.${error.detail.code}`;
-  if (error instanceof AssetPreviewError_) return `preview.${error.detail}`;
   if (error instanceof Error && error.name) return error.name.slice(0, 80);
   return "Error";
 }
@@ -2531,88 +2326,12 @@ function describeClose(close?: CloseReason): string {
   return detail ? `（${detail}）` : "";
 }
 
-function asRecord(value: unknown): Record<string, unknown> {
+export function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
 }
 
-function previewError(value: unknown): AssetPreviewError {
-  return value === "notFound" ||
-    value === "forbidden" ||
-    value === "unsupported" ||
-    value === "tooLarge" ||
-    value === "sourceChanged" ||
-    value === "busy"
-    ? value
-    : "sourceChanged";
-}
-
-function previewMetadata(value: unknown): AssetPreviewMetadata {
-  const metadata = asRecord(value);
-  if (
-    (metadata.kind !== "image" &&
-      metadata.kind !== "markdown" &&
-      metadata.kind !== "text" &&
-      metadata.kind !== "html" &&
-      metadata.kind !== "video" &&
-      metadata.kind !== "wasm" &&
-      metadata.kind !== "binary") ||
-    typeof metadata.mediaType !== "string" ||
-    typeof metadata.sourceBytes !== "number" ||
-    !Number.isSafeInteger(metadata.sourceBytes) ||
-    metadata.sourceBytes < 0 ||
-    metadata.sourceBytes > MAX_PREVIEW_BYTES ||
-    typeof metadata.version !== "string" ||
-    !/^[0-9a-f]{32}$/.test(metadata.version) ||
-    !previewMediaMatches(metadata.kind, metadata.mediaType)
-  ) {
-    throw new DataPlaneError("the daemon returned invalid preview metadata");
-  }
-  return metadata as unknown as AssetPreviewMetadata;
-}
-
-function previewMediaMatches(kind: unknown, mediaType: unknown): boolean {
-  if (typeof mediaType !== "string") return false;
-  switch (kind) {
-    case "image":
-      return ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(mediaType);
-    case "markdown":
-      return mediaType === "text/markdown";
-    case "text":
-      return mediaType === "text/plain";
-    case "html":
-      return mediaType === "text/html";
-    case "video":
-      return mediaType === "video/mp4" || mediaType === "video/webm";
-    case "wasm":
-      return mediaType === "application/wasm";
-    case "binary":
-      return mediaType === "application/octet-stream";
-    default:
-      return false;
-  }
-}
-
-function previewErrorMessage(error: AssetPreviewError, sourceBytes?: number): string {
-  switch (error) {
-    case "notFound":
-      return "找不到这个文件";
-    case "forbidden":
-      return "当前连接的可访问目录或分享授权不包含这个文件";
-    case "unsupported":
-      return "这种文件暂不支持预览";
-    case "tooLarge":
-      return `文件超过 64 MiB，暂不支持预览${sourceBytes ? `（${sourceBytes} bytes）` : ""}`;
-    case "sourceChanged":
-      return "读取时文件发生了变化，请重试";
-    case "busy":
-      return "图片处理繁忙，请稍后重试";
-  }
-}
-
 function rtcAvailableHere(): boolean {
   return typeof globalThis.RTCPeerConnection === "function";
 }
-
-function isMachinePath(path: string): boolean { return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path); }

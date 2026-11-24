@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { act } from "../../framework/drivers/client.ts";
 import type { AccessReport, FileAccessInfo } from "@genehub/proto";
 import { mkdir, writeFile, symlink, readFile, readdir, unlink } from "node:fs/promises";
@@ -23,7 +24,7 @@ defineJourney({
     const client = opened.client;
     const access = await client.readScope<AccessReport>("access");
     t.assertions.assert(Array.isArray(access.items), "machine permission status did not use the authenticated state view");
-    const read = (file: string) => client.preview("", file);
+    const read = (file: string) => fetchPreview(client, "", file);
     const denied = async (file: string) => {
       let refused = false;
       try { await read(file); } catch (error) { refused = error instanceof AssetPreviewError_ && [403, 404].includes(error.status); }
@@ -35,7 +36,7 @@ defineJourney({
     await writeFile(entry, "exact machine bytes");
     const loaded = await read(entry);
     t.assertions.assert(new TextDecoder().decode(loaded.bytes) === "exact machine bytes" && loaded.metadata.absolutePath === entry, "machine locator returned wrong bytes or identity");
-    const old = await client.preview(opened.workspaceId, `${opened.rootHandle}/entry.txt`);
+    const old = await fetchPreview(client, opened.workspaceId, `${opened.rootHandle}/entry.txt`);
     t.assertions.assert(old.metadata.version === loaded.metadata.version, "v2 adapter changed file identity");
 
     const extra = path.join(t.env.root, "extra");
@@ -141,7 +142,7 @@ defineJourney({
       let rejected = false; try { await action(); } catch { rejected = true; }
       t.assertions.assert(rejected, "file resolver accepted an invalid path after directory revocation or a symlink escape");
     };
-    t.assertions.assert(new TextDecoder().decode((await scoped.preview("", entry)).bytes) === "exact machine bytes", "scoped absolute preview failed");
+    t.assertions.assert(new TextDecoder().decode((await fetchPreview(scoped, "", entry)).bytes) === "exact machine bytes", "scoped absolute preview failed");
     await call({kind: "source", path: entry});
     const scopedDraft = await call({kind: "open", path: entry, version: loaded.metadata.version, draftId: null});
     if (scopedDraft.kind !== "draft") throw new Error("scoped draft absent");
@@ -154,15 +155,15 @@ defineJourney({
     const scopeReceipt = await call({kind: "submit", id: scopeId, description: "Scoped preview feedback", annotationIds: [], bundlePaths: [bundle.data.workspacePath]});
     if (scopeReceipt.kind !== "receipt") throw new Error("scoped receipt absent");
     await call({kind: "read", id: scopeId});
-    t.assertions.assert(new TextDecoder().decode((await scoped.preview("", `${bundle.data.workspacePath}/note.txt`)).bytes) === "note", "scoped evidence link failed");
-    await scoped.preview("", scopeReceipt.data.workspacePath);
+    t.assertions.assert(new TextDecoder().decode((await fetchPreview(scoped, "", `${bundle.data.workspacePath}/note.txt`)).bytes) === "note", "scoped evidence link failed");
+    await fetchPreview(scoped, "", scopeReceipt.data.workspacePath);
     await unlink(`${bundle.data.workspacePath}/note.txt`);
     await symlink(secret, `${bundle.data.workspacePath}/note.txt`);
-    await refuse(() => scoped.preview("", `${bundle.data.workspacePath}/note.txt`));
+    await refuse(() => fetchPreview(scoped, "", `${bundle.data.workspacePath}/note.txt`));
     const share = await call({kind: "share", path: entry, ttlSeconds: 3600, resources: []});
     if (share.kind !== "share") throw new Error("scoped share absent");
     await call({kind: "revoke", shareId: share.data.shareId});
-    t.assertions.assert(new TextDecoder().decode((await scoped.preview("", external)).bytes) === "manual bytes", "workspace locator narrowed a full connection's registered file access");
+    t.assertions.assert(new TextDecoder().decode((await fetchPreview(scoped, "", external)).bytes) === "manual bytes", "workspace locator narrowed a full connection's registered file access");
     t.assertions.assert((await call({kind: "source", path: external})).kind === "source", "full connection could not inspect another project's source");
     const across = await call({kind: "draft", id: foreignId});
     t.assertions.assert(across.kind === "draft" && across.data.id === foreignId, "full connection could not retrieve another project's draft");
@@ -177,7 +178,7 @@ defineJourney({
     await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: opened.workspaceId});
     await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: second.id});
     await denied(submitted.data.data.workspacePath);
-    await refuse(() => scoped.preview("", scopeReceipt.data.workspacePath));
+    await refuse(() => fetchPreview(scoped, "", scopeReceipt.data.workspacePath));
     t.note("Real public Client/CLI with local WASI: v2/v3 file identity, manual roots, live source union/revocation, CAS, prefix/symlink confinement, cross-project full connection feedback and bounded explicit share manifests. Anonymous share rejection and revocation are exercised independently by specialty.page-experience.preview-sharing.");
   } finally { await peer?.close(); opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
 });

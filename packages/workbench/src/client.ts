@@ -5,7 +5,6 @@
  * Workbench code and testctl both consume this same implementation.
  */
 export {
-  AssetPreviewError_,
   Client,
   ClientQueueFullError,
   ClientRequestTimeoutError,
@@ -16,9 +15,6 @@ export {
   ProtocolError_,
 } from "./protocol/client";
 export type {
-  AssetPreviewResult,
-  AssetPreviewTransferStats,
-  AssetPreviewTransport,
   ClientDiagnosticDetail,
   ClientDiagnosticEvent,
   ClientDiagnosticKind,
@@ -51,3 +47,6 @@ export { clearDirectoryCaches } from "./protocol/scope-cache";
 export { fileTreeFromSync, gitStatusFromSync } from "./protocol/sync";
 
 export { openTerminal } from "./terminal/stream";
+
+export { AssetPreviewError_, fetchPreview } from "./protocol/asset-preview";
+export type { AssetPreviewResult, AssetPreviewTransferStats, AssetPreviewTransport } from "./protocol/asset-preview";

@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { access, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { defineSpecialty } from "../../framework/public.ts";
@@ -19,7 +20,7 @@ defineSpecialty({
   try {
     const entry = path.join(opened.workspaceRoot, "entry.txt");
     await writeFile(entry, "machine feedback source");
-    const source = await opened.client.preview("", entry);
+    const source = await fetchPreview(opened.client, "", entry);
     const draft = await opened.client.call({ type: "preview.feedback", payload: {
       workspaceId: "", operation: { kind: "open", path: entry, version: source.metadata.version, draftId: null },
     } });

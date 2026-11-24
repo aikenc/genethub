@@ -178,4 +178,4 @@ export async function connectProductClient(input: ProtocolDial & {
   );
 }
 
-export { openTerminal } from "@genehub/workbench/client";
+export { fetchPreview, openTerminal } from "@genehub/workbench/client";

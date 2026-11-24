@@ -1,3 +1,4 @@
+import { fetchPreview } from "../../framework/public.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -130,7 +131,7 @@ defineSpecialty({ ...meta(mode === "loopback" ? "stream-output-shaped-liveness" 
       const bytes = randomBytes(24 * 1024 * 1024);
       Buffer.from([137,80,78,71,13,10,26,10]).copy(bytes);
       writeFileSync(join(opened.workspaceRoot, "causal-control.png"), bytes);
-      drain = peer.preview(opened.workspaceId, `${opened.rootHandle}/causal-control.png`, "original", abort.signal)
+      drain = fetchPreview(peer, opened.workspaceId, `${opened.rootHandle}/causal-control.png`, "original", abort.signal)
         .then(r => { responseBytes = r.bytes.length; }, e => { streamError = e instanceof Error ? e.name : "unknown"; });
     } else {
       stream = peer.stream({ method: "shell.run", metadata: { workspaceId: opened.workspaceId, cwd: opened.workspaceRoot, timeoutMs: 80000,
