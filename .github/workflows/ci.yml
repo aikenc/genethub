@@ -71,6 +71,12 @@ jobs:
         run: |
           node --test scripts/ci-sync-contract.test.mjs scripts/sync-kernel-completion.test.mjs
           node scripts/ci-sync-contract.mjs
+      # Code and protocol size may only go down: each budgeted metric must stay
+      # at or below its ratcheted ceiling. See docs/sync-framework-guide.md.
+      - name: Sync simplicity budget must not regress
+        run: |
+          python3 scripts/sync-simplicity-gate.test.py
+          python3 scripts/sync-simplicity-gate.py check --verify-adopted
       - id: filter
         shell: bash
         run: |

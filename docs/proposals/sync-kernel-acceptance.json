@@ -87,6 +87,10 @@
     {"id":"E1-team-baseline","reference":"落地 §5.4、§6","description":"未改模板的真实团队至少 24 小时、派单及回传指标和质量卡","check":"unwired"},
     {"id":"E0-boundary","reference":"落地 §2、§5–7","description":"dev-3 观察与边界校验、红线/警告与独立巡查回执","check":"unwired"},
     {"id":"E0-physical","reference":"落地 §2、§3.2 / v9 §11–12","description":"同制品真机接入、重连及跨机 shell/file download，绑定目标身份及回执","check":"unwired"},
+    {"id":"S-simplicity","reference":"v9 §3、§9 / 落地 §8.3 / 简化预算","description":"手写生产代码相对主干净减至少 12,000 行，五个状态族达到预算，状态层无周期刷新定时器","check":"simplicity"},
+    {"id":"S-single-definition","reference":"v9 §4.1 / 落地 §9.4","description":"每类线上对象只在 Rust 注册表定义一次；范围分派、回复包装、手写路由表与逐范围前端包装为零","check":"simplicity"},
+    {"id":"S-generic-cli","reference":"CLI 通用客户端提案","description":"CLI 前端不构造 Request、不匹配 Reply；命令由注册表派生，协议名收敛到预算","check":"simplicity"},
+    {"id":"S-guide","reference":"同步框架开发引导","description":"在新框架上实际新增一个状态视图和一个持久动作，按引导只改注册表、数据源和处理器，并有回执","check":"unwired"},
     {"id":"Delivery-dev3","reference":"落地 §2–4 / dev-experience 合同","description":"同一双仓提交和制品正在运行，共享入口 liveness 通过，已有完整交付回执","check":"delivery"}
   ]
 }

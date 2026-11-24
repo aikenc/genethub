@@ -1,0 +1,116 @@
+import copy
+import importlib.util
+import json
+import unittest
+from pathlib import Path
+
+_path = Path(__file__).with_name("sync-simplicity-gate.py")
+_spec = importlib.util.spec_from_file_location("sync_simplicity_gate", _path)
+gate = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(gate)
+
+BUDGET = json.loads(gate.BUDGET.read_text())
+
+
+def mutated(change):
+    budget = copy.deepcopy(BUDGET)
+    change(budget)
+    return gate.validate_budget(budget)
+
+
+class BudgetCannotBeLoosened(unittest.TestCase):
+    def test_committed_budget_is_valid(self):
+        self.assertEqual(gate.validate_budget(BUDGET), [])
+
+    def test_ceiling_cannot_rise_above_adopted(self):
+        def change(b):
+            b["metrics"]["lines.cli-front"]["ceiling"] += 1
+        self.assertTrue(any("may not exceed adopted" in e for e in mutated(change)))
+
+    def test_metric_cannot_be_dropped(self):
+        self.assertTrue(mutated(lambda b: b["metrics"].pop("cli.replyMatches")))
+
+    def test_structural_targets_stay_zero(self):
+        def change(b):
+            b["metrics"]["workbench.scopeWrappers"]["target"] = 1
+        self.assertTrue(any("must be 0" in e for e in mutated(change)))
+
+    def test_whole_repo_target_keeps_minimum_reduction(self):
+        def change(b):
+            b["metrics"]["lines.product"]["target"] = b["metrics"]["lines.product"]["main"] - 2000
+        self.assertTrue(any("12000 below main" in e for e in mutated(change)))
+
+    def test_exceptions_are_refused(self):
+        self.assertTrue(mutated(lambda b: b["exceptions"].append({"metric": "lines.product"})))
+
+    def test_generated_growth_is_capped(self):
+        def change(b):
+            row = b["metrics"]["lines.generated"]
+            row["ceiling"] = row["target"] = gate.GROWTH_ALLOWED["lines.generated"] + 1
+        self.assertTrue(mutated(change))
+
+    def test_baseline_is_pinned(self):
+        self.assertTrue(mutated(lambda b: b["baseline"].update(adopted="0" * 40)))
+
+    def test_budget_file_cannot_move_its_starting_point(self):
+        def change(b):
+            b["metrics"]["lines.product"]["adopted"] += 500
+            b["metrics"]["lines.product"]["ceiling"] += 500
+        self.assertTrue(any("measured" in e for e in mutated(change)))
+
+    def test_recorded_adopted_must_match_measurement(self):
+        measured = {name: BUDGET["metrics"][name]["adopted"] for name in gate.METRICS}
+        measured["lines.protocol"] += 1
+        errors = gate.validate_budget(BUDGET, measured)
+        self.assertTrue(any("measured" in e for e in errors))
+
+
+class StructureIsCounted(unittest.TestCase):
+    def metrics(self, path, text, family):
+        metrics = dict.fromkeys(gate.METRICS, 0)
+        gate.count_structure(path, text, family, metrics)
+        return metrics
+
+    def test_cli_mirrors(self):
+        m = self.metrics("apps/daemon/src/cli_front/x.rs",
+                         "let r = Request::AgentList;\nmatch x { Reply::Agents(a) => a }", "cli-front")
+        self.assertEqual((m["cli.requestConstructions"], m["cli.replyMatches"]), (1, 1))
+
+    def test_workbench_scope_wrapper_and_timer(self):
+        m = self.metrics("packages/workbench/src/protocol/client.ts",
+                         'this.followSync("devices", f);\nsetInterval(refresh, 30_000);', "workbench-state")
+        self.assertEqual((m["workbench.scopeWrappers"], m["workbench.stateTimers"]), (1, 1))
+
+    def test_ui_clock_is_not_a_state_timer(self):
+        m = self.metrics("packages/workbench/src/session/TimelineView.tsx", "setInterval(tick, 1000);", None)
+        self.assertEqual(m["workbench.stateTimers"], 0)
+
+    def test_scope_dispatch_arm(self):
+        text = 'match s {\n        "agents" if known.is_none() => a(),\n        "file-tree" | "git-status" => b(),\n'
+        m = self.metrics("apps/daemon/src/dataplane/sync.rs", text, "daemon-sync")
+        self.assertEqual(m["registry.scopeDispatchArms"], 2)
+
+    def test_protocol_names(self):
+        rpc = ('pub enum Request {\n    #[serde(rename = "a.list")]\n    AList,\n'
+               '    #[serde(rename = "b.set", skip_deserializing)]\n    BSet,\n'
+               '    #[serde(rename = "c.do")]\n    CDo,\n}\npub enum Reply {\n    Agents(X),\n    Ack,\n}\n')
+        views = '{"reads": {"a.list": "a"}, "history": []}'
+        call = "if crate::session_views::view_scope(&self.name).is_some() { return Err(e); }"
+        self.assertEqual(gate.protocol_names(rpc, views, call), (3, 1, 2))
+
+
+class Evaluation(unittest.TestCase):
+    def test_check_uses_ceiling_and_complete_uses_target(self):
+        measured = {name: BUDGET["metrics"][name]["ceiling"] for name in gate.METRICS}
+        self.assertTrue(all(row["ok"] for row in gate.evaluate(BUDGET, measured, "check")))
+        measured["lines.cli-front"] += 1
+        failed = [r["metric"] for r in gate.evaluate(BUDGET, measured, "check") if not r["ok"]]
+        self.assertEqual(failed, ["lines.cli-front"])
+        done = {name: BUDGET["metrics"][name]["target"] for name in gate.METRICS}
+        self.assertTrue(all(row["ok"] for row in gate.evaluate(BUDGET, done, "complete")))
+        done["registry.handwrittenTables"] = 1
+        self.assertFalse(all(row["ok"] for row in gate.evaluate(BUDGET, done, "complete")))
+
+
+if __name__ == "__main__":
+    unittest.main()

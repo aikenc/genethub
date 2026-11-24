@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Simplicity gate for the sync kernel: measured budgets that only ratchet down.
+
+check     fail when any metric at the target revision exceeds its ceiling (CI)
+complete  fail unless every metric reached its completion target (closeout)
+measure   print the metrics of one revision
+ratchet   lower ceilings in the budget file to what the revision achieved
+
+How to reduce a metric is described in docs/sync-framework-guide.md.
+"""
+import argparse
+import fnmatch
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BUDGET = ROOT / "docs/proposals/sync-simplicity-budget.json"
+GUIDE = "docs/sync-framework-guide.md"
+
+_spec = importlib.util.spec_from_file_location("sync_kernel_ledger", Path(__file__).with_name("sync-kernel-ledger.py"))
+ledger = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ledger)
+
+# The scope of this gate is fixed here, not in the editable budget file:
+# removing a metric, raising a ceiling above the adopted commit or softening
+# a completion target below these floors fails the gate itself.
+ADOPTED = "00e1c613847caf52b69e7fb059682d2f8688a6bd"
+# Measured at ADOPTED with `measure`. Kept in code so the budget file cannot
+# raise its own starting point; `--verify-adopted` re-measures the commit.
+ADOPTED_VALUES = {
+    "lines.product": 195708, "lines.all": 200617, "lines.generated": 2429,
+    "lines.cli-front": 10890, "lines.protocol": 7222, "lines.daemon-sync": 4988,
+    "lines.daemon-state": 29138, "lines.workbench-state": 17832,
+    "protocol.requestNames": 116, "protocol.replyVariants": 63, "protocol.callNames": 84,
+    "cli.replyMatches": 133, "cli.requestConstructions": 92, "registry.handwrittenTables": 2,
+    "registry.scopeDispatchArms": 9, "workbench.scopeWrappers": 9, "workbench.stateTimers": 1,
+}
+MAIN = ledger.MAIN
+# Generated output may grow while handwritten mirrors are replaced by it, but
+# only up to a fixed cap; it counts against nothing else.
+GROWTH_ALLOWED = {"lines.generated": 8000}
+MIN_REDUCTION_VS_MAIN = {"lines.product": 12000, "lines.all": 12000}
+ZERO_TARGETS = {
+    "registry.handwrittenTables", "registry.scopeDispatchArms", "cli.requestConstructions",
+    "cli.replyMatches", "workbench.scopeWrappers", "workbench.stateTimers",
+}
+METRICS = [
+    "lines.product", "lines.all", "lines.generated", "lines.cli-front", "lines.protocol",
+    "lines.daemon-sync", "lines.daemon-state", "lines.workbench-state",
+    "protocol.requestNames", "protocol.replyVariants", "protocol.callNames",
+    *sorted(ZERO_TARGETS),
+]
+FAMILY_METRICS = ["cli-front", "protocol", "daemon-sync", "daemon-state", "workbench-state"]
+
+REQUEST_ATTR = re.compile(r'#\[serde\(\s*rename\s*=\s*"([^"]+)"([^\]]*)\)\]')
+VARIANT = re.compile(r"^    [A-Z][A-Za-z0-9]*\b", re.M)
+SCOPE_ARM = re.compile(r'^\s+"[a-z][\w.-]*"(?:\s*\|\s*"[\w.-]+")*(?:\s+if\b.*)?\s*=>', re.M)
+VIEWS_GUARD = re.compile(r"if\s+crate::session_views::view_scope\(&self\.name\)\.is_some\(\)\s*\{\s*return Err\(")
+# Acceptance tooling measures the product; it is not product logic and would
+# otherwise make this gate fail on itself.
+GATE_TOOLING = {
+    "scripts/sync-simplicity-gate.py", "scripts/sync-kernel-ledger.py",
+    "scripts/ci-sync-contract.mjs", "scripts/sync-kernel-completion.mjs",
+}
+SYNC_ENTRIES = {
+    "apps/daemon/src/dataplane/sync.rs", "apps/daemon/src/dataplane/sync_publication.rs",
+    "apps/daemon/src/dataplane/workspace_views.rs",
+}
+HANDWRITTEN_TABLES = {
+    "packages/proto/src/view-routes.json": None,
+    "apps/daemon/src/cli_front/query.rs": re.compile(r"\bconst COMMAND_NAMES\b"),
+}
+
+
+def enum_body(source, name):
+    start = source.find(f"pub enum {name} {{")
+    if start < 0:
+        return ""
+    end = source.find("\n}", start)
+    return source[start:end]
+
+
+def protocol_names(rpc, views, call):
+    body = enum_body(rpc, "Request")
+    requests = {name: attrs for name, attrs in REQUEST_ATTR.findall(body)}
+    routed = set()
+    if views:
+        table = json.loads(views)
+        routed = set(table.get("reads", {})) | set(table.get("history", []))
+    guarded = bool(VIEWS_GUARD.search(call or ""))
+    calls = [name for name, attrs in requests.items()
+             if "skip_deserializing" not in attrs and not (guarded and name in routed)]
+    return len(requests), len(calls), len(VARIANT.findall(enum_body(rpc, "Reply")))
+
+
+def count_structure(path, text, family, metrics):
+    """Add the structural mirrors one production file contributes."""
+    if family:
+        metrics[f"lines.{family}"] += text.count("\n") + 1
+    if family == "cli-front":
+        metrics["cli.requestConstructions"] += text.count("Request::")
+        metrics["cli.replyMatches"] += text.count("Reply::")
+    if path.startswith("packages/workbench/src/"):
+        metrics["workbench.scopeWrappers"] += len(re.findall(r'followSync\(\s*"', text))
+        if family == "workbench-state":
+            metrics["workbench.stateTimers"] += text.count("setInterval(")
+    if path in SYNC_ENTRIES:
+        metrics["registry.scopeDispatchArms"] += len(SCOPE_ARM.findall(text))
+
+
+def measure(revision, families):
+    metrics = dict.fromkeys(METRICS, 0)
+    files = {}
+    for path, content in ledger.blobs(revision):
+        if b"\0" in content:
+            continue
+        root = path.split("/", 1)[0]
+        group = ledger.source_group(path, content)
+        if group == "generated" and root in ledger.PRODUCT_ROOTS:
+            metrics["lines.generated"] += len(content.splitlines())
+        if path in HANDWRITTEN_TABLES:
+            marker = HANDWRITTEN_TABLES[path]
+            if group != "generated" and (marker is None or marker.search(content.decode("utf-8", "replace"))):
+                metrics["registry.handwrittenTables"] += 1
+        lines = ledger.production_lines(path, content)
+        if lines is None or path in GATE_TOOLING:
+            continue
+        metrics["lines.all"] += len(lines)
+        if root not in ledger.PRODUCT_ROOTS:
+            continue
+        metrics["lines.product"] += len(lines)
+        text = b"\n".join(lines).decode("utf-8", "replace")
+        files[path] = text
+        family = next((name for name in FAMILY_METRICS
+                       if any(fnmatch.fnmatch(path, glob) for glob in families[name])), None)
+        count_structure(path, text, family, metrics)
+    requests, calls, replies = protocol_names(
+        files.get("packages/proto/src/rpc.rs", ""),
+        read_blob(revision, "packages/proto/src/view-routes.json"),
+        files.get("packages/proto/src/call.rs", ""),
+    )
+    metrics["protocol.requestNames"] = requests
+    metrics["protocol.callNames"] = calls
+    metrics["protocol.replyVariants"] = replies
+    return metrics
+
+
+def read_blob(revision, path):
+    result = subprocess.run(["git", "show", f"{revision}:{path}"], capture_output=True, cwd=ROOT)
+    return result.stdout.decode() if result.returncode == 0 else None
+
+
+def validate_budget(budget, adopted_measured=ADOPTED_VALUES):
+    errors = []
+    if budget.get("schema") != "genehub.sync-simplicity-budget.v1":
+        errors.append("budget schema mismatch")
+    if budget.get("baseline", {}).get("adopted") != ADOPTED or budget.get("baseline", {}).get("main") != MAIN:
+        errors.append("budget baselines must stay pinned to the adopted and main commits")
+    if set(budget.get("families", {})) != set(FAMILY_METRICS):
+        errors.append(f"budget families must be exactly {FAMILY_METRICS}")
+    if budget.get("exceptions"):
+        errors.append("exceptions are not allowed; fix the code or lower the scope in the proposal")
+    metrics = budget.get("metrics", {})
+    if set(metrics) != set(METRICS):
+        errors.append(f"budget metrics must be exactly {METRICS}")
+        return errors
+    for name in METRICS:
+        row = metrics[name]
+        if not all(isinstance(row.get(key), int) for key in ("main", "adopted", "ceiling", "target")):
+            errors.append(f"{name}: main/adopted/ceiling/target must be integers")
+            continue
+        if name in GROWTH_ALLOWED:
+            if row["ceiling"] != row["target"] or row["target"] > GROWTH_ALLOWED[name]:
+                errors.append(f"{name}: ceiling must equal target and stay <= {GROWTH_ALLOWED[name]}")
+        elif row["ceiling"] > row["adopted"]:
+            errors.append(f"{name}: ceiling {row['ceiling']} may not exceed adopted {row['adopted']}")
+        elif row["target"] > row["ceiling"]:
+            errors.append(f"{name}: target {row['target']} may not exceed ceiling {row['ceiling']}")
+        if name in ZERO_TARGETS and row["target"] != 0:
+            errors.append(f"{name}: completion target must be 0")
+        if name in MIN_REDUCTION_VS_MAIN and row["target"] > row["main"] - MIN_REDUCTION_VS_MAIN[name]:
+            errors.append(f"{name}: target must be at least {MIN_REDUCTION_VS_MAIN[name]} below main")
+        if adopted_measured and adopted_measured[name] != row["adopted"]:
+            errors.append(f"{name}: recorded adopted {row['adopted']} != measured {adopted_measured[name]}")
+    return errors
+
+
+def evaluate(budget, measured, mode):
+    rows = []
+    for name in METRICS:
+        row = budget["metrics"][name]
+        limit = row["ceiling"] if mode == "check" else row["target"]
+        rows.append({
+            "metric": name, "value": measured[name], "limit": limit,
+            "main": row["main"], "ceiling": row["ceiling"], "target": row["target"],
+            "ok": measured[name] <= limit,
+            "ratchetable": mode == "check" and name not in GROWTH_ALLOWED and measured[name] < row["ceiling"],
+            "description": row.get("description", ""),
+        })
+    return rows
+
+
+def resolve(revision):
+    """A commit, or INDEX for the staged tree so a candidate can be checked before commit."""
+    if revision == "INDEX":
+        return ledger.git("write-tree").decode().strip()
+    return ledger.git("rev-parse", "--verify", revision + "^{commit}").decode().strip()
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("mode", choices=["check", "complete", "measure", "ratchet"])
+    parser.add_argument("--rev", default="HEAD", help="commit to measure, or INDEX for the staged tree")
+    parser.add_argument("--verify-adopted", action="store_true",
+                        help="also re-measure the adopted commit and compare with ADOPTED_VALUES")
+    args = parser.parse_args(argv)
+    os.chdir(ROOT)
+    budget = json.loads(BUDGET.read_text())
+    revision = resolve(args.rev)
+    measured = measure(revision, budget["families"])
+    if args.mode == "measure":
+        print(json.dumps({"revision": revision, "metrics": measured}, indent=2))
+        return 0
+    errors = validate_budget(budget)
+    notes = []
+    has_adopted = subprocess.run(["git", "cat-file", "-e", ADOPTED + "^{commit}"], cwd=ROOT).returncode == 0
+    if args.verify_adopted and not has_adopted:
+        notes.append("adopted commit not in this clone; ADOPTED_VALUES not re-measured")
+    elif args.verify_adopted:
+        actual = measure(ADOPTED, budget["families"])
+        errors += [f"{name}: ADOPTED_VALUES {ADOPTED_VALUES[name]} != measured {actual[name]}"
+                   for name in METRICS if actual[name] != ADOPTED_VALUES[name]]
+    if args.mode == "ratchet":
+        if errors:
+            print(json.dumps({"ok": False, "budgetErrors": errors}, indent=2, ensure_ascii=False))
+            return 2
+        for name in METRICS:
+            row = budget["metrics"][name]
+            if name not in GROWTH_ALLOWED:
+                row["ceiling"] = min(row["ceiling"], measured[name])
+        BUDGET.write_text(json.dumps(budget, indent=2, ensure_ascii=False) + "\n")
+        print(json.dumps({name: budget["metrics"][name]["ceiling"] for name in METRICS}, indent=2))
+        return 0
+    rows = evaluate(budget, measured, args.mode)
+    failed = [row for row in rows if not row["ok"]]
+    report = {
+        "mode": args.mode, "revision": revision, "ok": not errors and not failed,
+        "budgetErrors": errors, "failed": [row["metric"] for row in failed],
+        "ratchetable": [row["metric"] for row in rows if row["ratchetable"]],
+        "guide": GUIDE, "notes": notes, "metrics": rows,
+    }
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    if failed:
+        for row in failed:
+            print(f"{row['metric']}: {row['value']} > {row['limit']} ({row['description']}); see {GUIDE}",
+                  file=sys.stderr)
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

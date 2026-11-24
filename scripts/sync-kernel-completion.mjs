@@ -19,7 +19,16 @@ const requiredChecksByStage = {
   R2: ["decision"],
   E0: ["boundary", "physical"],
   E1: ["team-baseline"],
+  S: ["simplicity", "single-definition", "generic-cli", "guide"],
   Delivery: ["dev3"],
+};
+// Items judged by the simplicity gate rather than by test runs.
+const simplicityItems = {
+  "S-simplicity": ["lines.product", "lines.all", "lines.generated", "lines.cli-front", "lines.protocol",
+    "lines.daemon-sync", "lines.daemon-state", "lines.workbench-state", "workbench.stateTimers"],
+  "S-single-definition": ["protocol.replyVariants", "registry.handwrittenTables",
+    "registry.scopeDispatchArms", "workbench.scopeWrappers"],
+  "S-generic-cli": ["cli.requestConstructions", "cli.replyMatches", "protocol.requestNames", "protocol.callNames"],
 };
 
 function readJson(file) {
@@ -33,7 +42,7 @@ export function checksFromPolicy(policy) {
   const ids = new Set();
   for (const item of policy.requirements) {
     if (!item.id || ids.has(item.id) || !item.reference || !item.description ||
-        !["static", "cases", "delivery", "unwired"].includes(item.check) ||
+        !["static", "cases", "delivery", "simplicity", "unwired"].includes(item.check) ||
         (item.check === "cases" && (!Array.isArray(item.cases) || !item.cases.length ||
           item.cases.some(id => typeof id !== "string" || !id)))) {
       throw Error(`invalid or duplicate acceptance item: ${item.id}`);
@@ -45,11 +54,12 @@ export function checksFromPolicy(policy) {
       if (!ids.has(`${stage}-${name}`)) throw Error(`missing required acceptance item: ${stage}-${name}`);
     }
   }
-  const boundaries = { "P0-retirement": "static", "Delivery-dev3": "delivery" };
+  const boundaries = { "P0-retirement": "static", "Delivery-dev3": "delivery",
+    ...Object.fromEntries(Object.keys(simplicityItems).map(id => [id, "simplicity"])) };
   for (const item of policy.requirements) {
     const expected = boundaries[item.id];
     if (expected && item.check !== expected) throw Error(`acceptance boundary ${item.id} must use ${expected}`);
-    if (!expected && (item.check === "static" || item.check === "delivery")) {
+    if (!expected && ["static", "delivery", "simplicity"].includes(item.check)) {
       throw Error(`acceptance item ${item.id} requires its own evidence`);
     }
   }
@@ -97,7 +107,7 @@ function acceptedEvidence(run, candidate) {
   return { signature, cases: new Set(selected) };
 }
 
-export function evaluateCompletion(checks, { candidate, staticReport, runs, delivery, localCases }) {
+export function evaluateCompletion(checks, { candidate, staticReport, simplicityReport, runs, delivery, localCases }) {
   const evidence = [];
   const rejectedRuns = [];
   for (const run of runs) {
@@ -115,6 +125,14 @@ export function evaluateCompletion(checks, { candidate, staticReport, runs, deli
       return { ...base, state: staticReport.ok ? "通过" : "失败", findings: staticReport.findings, inventory: staticReport.inventory };
     }
     if (item.check === "delivery") return { ...base, ...delivery };
+    if (item.check === "simplicity") {
+      const rows = (simplicityReport?.metrics ?? []).filter(row => simplicityItems[id].includes(row.metric));
+      const failed = rows.filter(row => !row.ok).map(row => `${row.metric} ${row.value}>${row.limit}`);
+      const complete = simplicityReport?.mode === "complete" && !simplicityReport.budgetErrors?.length &&
+        rows.length === simplicityItems[id].length && !failed.length;
+      return { ...base, state: complete ? "通过" : "未达标", failed, guide: simplicityReport?.guide,
+        budgetErrors: simplicityReport?.budgetErrors ?? ["simplicity gate did not run"] };
+    }
     if (mixed) return { ...base, state: "失败", reason: "提供的测试回执来自不同制品" };
     const missing = item.cases.filter(id => !evidence.some(run => run.cases.has(id)));
     const matched = evidence.filter(run => item.cases.some(id => run.cases.has(id))).map(run => run.run);
@@ -128,7 +146,7 @@ export function evaluateCompletion(checks, { candidate, staticReport, runs, deli
   };
   if (local) {
     local.ok = clean && staticReport.ok && local.sameArtifacts && local.missing.length === 0
-      && checks.every((check, index) => check.check !== "cases" || results[index].state === "通过");
+      && checks.every((check, index) => !["cases", "simplicity"].includes(check.check) || results[index].state === "通过");
   }
   return { ok: clean && results.every(row => row.state === "通过"), candidate, results, rejectedRuns, local };
 }
@@ -174,6 +192,13 @@ function verifyDelivery(space, candidate) {
   return { state: "通过", receipt };
 }
 
+function simplicityGate(openRoot, sha) {
+  const result = spawnSync("python3", ["scripts/sync-simplicity-gate.py", "complete", "--rev", sha],
+    { cwd: openRoot, encoding: "utf8", timeout: 120_000 });
+  try { return JSON.parse(result.stdout); }
+  catch { return { mode: "complete", budgetErrors: [`simplicity gate failed to run: ${result.stderr?.trim()}`], metrics: [] }; }
+}
+
 function loadRun(space, id) {
   if (!/^[0-9]{6}-[0-9]{4}-[a-z0-9-]+$/.test(id)) throw Error(`invalid test run ID: ${id}`);
   const runs = realpathSync(resolve(space, "runs"));
@@ -212,6 +237,7 @@ function main(args) {
   const report = evaluateCompletion(checks, {
     candidate,
     staticReport: checkSyncContract(readSyncContractSources()),
+    simplicityReport: simplicityGate(openRoot, open.sha),
     runs: args.slice(2).map(id => loadRun(space, id)),
     localCases,
     delivery: local ? { state: "待验", reason: "本地工程运行不探测共享入口" } : verifyDelivery(space, candidate),

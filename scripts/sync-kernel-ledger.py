@@ -39,9 +39,9 @@ def source_group(path, content):
     return "other_text"
 
 
-def rust_test_lines(lines):
-    """Count conventional rustfmt top-level cfg(test) modules separately."""
-    start = end = 0
+def rust_test_ranges(lines):
+    """Yield [start, end) of conventional rustfmt top-level cfg(test) modules."""
+    start = 0
     while start < len(lines):
         if lines[start] == b"#[cfg(test)]":
             header = start + 1
@@ -51,14 +51,29 @@ def rust_test_lines(lines):
                 close = next((pos for pos in range(header + 1, len(lines)) if lines[pos] == b"}"), None)
                 if close is None:
                     raise ValueError("Unclosed top-level cfg(test) module")
-                end += close - start + 1
+                yield start, close + 1
                 start = close
         start += 1
-    return end
 
 
-def inventory(revision):
-    counts = defaultdict(Counter)
+def rust_test_lines(lines):
+    """Count conventional rustfmt top-level cfg(test) modules separately."""
+    return sum(end - start for start, end in rust_test_ranges(lines))
+
+
+def production_lines(path, content):
+    """Handwritten production lines of one tracked text file, or None."""
+    if b"\0" in content or source_group(path, content) != "production":
+        return None
+    lines = content.splitlines()
+    if path.endswith(".rs"):
+        skipped = {line for start, end in rust_test_ranges(lines) for line in range(start, end)}
+        lines = [line for index, line in enumerate(lines) if index not in skipped]
+    return lines
+
+
+def blobs(revision):
+    """Yield (path, content) for every tracked regular file at a revision."""
     entries = []
     for record in git("ls-tree", "-rz", revision).split(b"\0"):
         if record:
@@ -73,8 +88,13 @@ def inventory(revision):
         header_end = output.index(b"\n", offset)
         size = int(output[offset:header_end].rsplit(b" ", 1)[1])
         offset = header_end + 1
-        content = output[offset:offset + size]
+        yield path, output[offset:offset + size]
         offset += size + 1
+
+
+def inventory(revision):
+    counts = defaultdict(Counter)
+    for path, content in blobs(revision):
         if b"\0" in content:
             continue
         lines = content.splitlines()

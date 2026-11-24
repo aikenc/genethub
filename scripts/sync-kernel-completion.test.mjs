@@ -112,3 +112,26 @@ test("local engineering requires its own exact cases while delivery remains pend
   assert.equal(evaluate(runs, { ...overrides, localCases: ["extra"] }).local.ok, false);
   assert.equal(evaluate([runs[0], run("two", "another", "4".repeat(64))], overrides).local.ok, false);
 });
+
+test("simplicity items pass only on a complete-mode report that met every bound metric", () => {
+  const policy = JSON.parse(readFileSync(new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url), "utf8"));
+  const rows = checksFromPolicy(policy).filter(item => item.check === "simplicity");
+  assert.deepEqual(rows.map(row => row.id), ["S-simplicity", "S-single-definition", "S-generic-cli"]);
+  const changed = policy.requirements.map(item => item.id === "S-generic-cli" ? { ...item, check: "unwired" } : item);
+  assert.throws(() => checksFromPolicy({ ...policy, requirements: changed }), /must use simplicity/);
+
+  const names = ["cli.requestConstructions", "cli.replyMatches", "protocol.requestNames", "protocol.callNames"];
+  const item = [{ id: "S-generic-cli", reference: "r", description: "d", check: "simplicity" }];
+  const report = (mode, value, budgetErrors = []) => ({
+    mode, budgetErrors, guide: "docs/sync-framework-guide.md",
+    metrics: names.map(metric => ({ metric, value, limit: 0, ok: value <= 0 })),
+  });
+  const runs = [];
+  const judge = simplicityReport => evaluate(runs, { simplicityReport }, item).results[0];
+  assert.equal(judge(report("complete", 0)).state, "通过");
+  assert.equal(judge(report("complete", 3)).state, "未达标");
+  assert.equal(judge(report("check", 0)).state, "未达标");
+  assert.equal(judge(report("complete", 0, ["budget loosened"])).state, "未达标");
+  assert.equal(judge(undefined).state, "未达标");
+  assert.equal(judge({ ...report("complete", 0), metrics: report("complete", 0).metrics.slice(1) }).state, "未达标");
+});

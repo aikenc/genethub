@@ -1,0 +1,171 @@
+{
+  "schema": "genehub.sync-simplicity-budget.v1",
+  "baseline": {
+    "main": "1fc916f7f3b2d311099a903a2fc0b9db20cdee0c",
+    "adopted": "00e1c613847caf52b69e7fb059682d2f8688a6bd"
+  },
+  "families": {
+    "cli-front": [
+      "apps/daemon/src/cli_front/**"
+    ],
+    "protocol": [
+      "packages/proto/src/**"
+    ],
+    "daemon-sync": [
+      "apps/daemon/src/dataplane/sync.rs",
+      "apps/daemon/src/dataplane/sync_publication.rs",
+      "apps/daemon/src/dataplane/workspace_views.rs",
+      "apps/daemon/src/dataplane/endpoint.rs",
+      "apps/daemon/src/router.rs",
+      "apps/daemon/src/router/**"
+    ],
+    "daemon-state": [
+      "apps/daemon/src/session/**",
+      "apps/daemon/src/workspace.rs",
+      "apps/daemon/src/state.rs",
+      "apps/daemon/src/hub.rs",
+      "apps/daemon/src/devices.rs",
+      "apps/daemon/src/processes.rs",
+      "apps/daemon/src/config.rs",
+      "apps/daemon/src/access.rs",
+      "apps/daemon/src/updates.rs",
+      "apps/daemon/src/provider_control.rs",
+      "apps/daemon/src/agent_routing.rs",
+      "apps/daemon/src/hooks/**"
+    ],
+    "workbench-state": [
+      "packages/workbench/src/protocol/**",
+      "packages/workbench/src/session/store.ts",
+      "packages/workbench/src/app/**",
+      "packages/workbench/src/settings/**",
+      "packages/workbench/src/devices/**",
+      "packages/workbench/src/processes/**",
+      "packages/workbench/src/hub/**",
+      "packages/workbench/src/files/**",
+      "packages/workbench/src/agents/**",
+      "packages/workbench/src/workspace/**"
+    ]
+  },
+  "metrics": {
+    "lines.product": {
+      "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
+      "main": 193475,
+      "adopted": 195708,
+      "ceiling": 195708,
+      "target": 181475
+    },
+    "lines.all": {
+      "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
+      "main": 198384,
+      "adopted": 200617,
+      "ceiling": 200617,
+      "target": 186384
+    },
+    "lines.generated": {
+      "description": "生成代码。只允许由仓内生成器复现的产物增长",
+      "main": 2392,
+      "adopted": 2429,
+      "ceiling": 8000,
+      "target": 8000
+    },
+    "lines.cli-front": {
+      "description": "daemon 内 CLI 前端：只剩 argv→sync/call/流 的通用转发与别名表",
+      "main": 10790,
+      "adopted": 10890,
+      "ceiling": 10890,
+      "target": 4000
+    },
+    "lines.protocol": {
+      "description": "协议包手写源：对象只定义一次，读取不再有逐族 Request/Reply",
+      "main": 6817,
+      "adopted": 7222,
+      "ceiling": 7222,
+      "target": 6000
+    },
+    "lines.daemon-sync": {
+      "description": "daemon 同步入口与动作分派：由注册表驱动",
+      "main": 4440,
+      "adopted": 4988,
+      "ceiling": 4988,
+      "target": 4000
+    },
+    "lines.daemon-state": {
+      "description": "daemon 各业务族的状态投影、变化发现与恢复",
+      "main": 28967,
+      "adopted": 29138,
+      "ceiling": 29138,
+      "target": 26000
+    },
+    "lines.workbench-state": {
+      "description": "工作台状态层：通用对象仓库替代逐族缓存、刷新与包装",
+      "main": 17662,
+      "adopted": 17832,
+      "ceiling": 17832,
+      "target": 14500
+    },
+    "protocol.requestNames": {
+      "description": "Request 枚举的命名操作（含仅本机与受限解码的名字）",
+      "main": 132,
+      "adopted": 116,
+      "ceiling": 116,
+      "target": 70
+    },
+    "protocol.replyVariants": {
+      "description": "Reply 枚举变体。状态读取直接返回已注册对象，不再逐族包回复",
+      "main": 63,
+      "adopted": 63,
+      "ceiling": 63,
+      "target": 24
+    },
+    "protocol.callNames": {
+      "description": "线上可解码的 call 名称（主干时所有命名请求都可经 rpc 调用）",
+      "main": 132,
+      "adopted": 84,
+      "ceiling": 84,
+      "target": 64
+    },
+    "registry.handwrittenTables": {
+      "description": "手写的路由/命令名表：view-routes.json、COMMAND_NAMES。应由对象注册表生成",
+      "main": 1,
+      "adopted": 2,
+      "ceiling": 2,
+      "target": 0
+    },
+    "registry.scopeDispatchArms": {
+      "description": "daemon sync 入口里按范围字面值手写的 match 分支",
+      "main": 0,
+      "adopted": 9,
+      "ceiling": 9,
+      "target": 0
+    },
+    "cli.requestConstructions": {
+      "description": "CLI 前端手工构造 Request:: 的位置",
+      "main": 91,
+      "adopted": 92,
+      "ceiling": 92,
+      "target": 0
+    },
+    "cli.replyMatches": {
+      "description": "CLI 前端手工匹配 Reply:: 的位置",
+      "main": 131,
+      "adopted": 133,
+      "ceiling": 133,
+      "target": 0
+    },
+    "workbench.scopeWrappers": {
+      "description": "工作台按范围字面值手写的 followSync 包装",
+      "main": 0,
+      "adopted": 9,
+      "ceiling": 9,
+      "target": 0
+    },
+    "workbench.stateTimers": {
+      "description": "工作台状态层的周期刷新定时器（界面时钟与传输保活不计）",
+      "main": 2,
+      "adopted": 1,
+      "ceiling": 1,
+      "target": 0
+    }
+  },
+  "exceptions": []
+}

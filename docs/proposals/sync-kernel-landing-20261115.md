@@ -1,6 +1,10 @@
 # 同步内核落地与迭代打磨方案
 
-状态：dev-3 实施中。初稿日期 2026-11-15，本次修订 2026-11-20。
+状态：dev-3 实施中。初稿日期 2026-11-15，修订 2026-11-20，2026-11-24 增补收尾目标（第 9.4–9.6 节）。
+
+> **2026-11-24 收尾口径。** 本案以简化为首要目标，按[简化预算](sync-simplicity-budget.json)和整案门禁收尾：
+> 手写生产代码相对主干 `1fc916f7` 净减至少 **12,000 行**；对象只在 Rust 定义一次（第 9.4 节）；CLI 改为协议的通用客户端（[CLI 提案](cli-generic-client-20261124.md)）。
+> 开发按[同步框架开发引导](../sync-framework-guide.md)进行；CI 用 `scripts/sync-simplicity-gate.py check` 保证各项指标只降不升，整案门禁的 `S-*` 项在全部达标前不通过。
 
 本轮按 GeneHub 现有连接、存储和 Wasm 运行边界调整范围。P1 验证多个前端、多个目标和同机多个实例。初步实验和限制见[实验记录](sync-kernel-prototypes/README.md)。P2 迁移本机状态投影，P3 验收多来源工作台。团队 CLI 继续向目标发请求。迁移仍由 dev-3 开发、自测并接受独立巡查，按族切换和删除旧路径。
 
@@ -340,7 +344,7 @@ call    一种信封：{key, name, args, ifToken, opId} → 结果或错误
 | 业务入口 | `rpc` 131 种变体，加 `events` 11 种帧 | 状态订阅走 `sync`，动作走 `call`。P0 定保留的一次性读取、诊断和内容接口。写操作合并同义名后约 59 个 |
 | 能力协商 | 2 个版本号、2 次身份确认、21 个特性字符串 | 分别保留数据面和业务版本。新同步能力按目标启用，版本不匹配按现有入口报升级或不可用 |
 | 推送 | 共用一条事件流 | 状态和小的不可变内容走 `sync`；逐字输出只在有人观看时走 `live`；每个终端一条 `pty` 流 |
-| 类型来源 | Rust 枚举生成 TS，CLI schema 手写 | 一份 schema 同时生成 Rust、TS 和 CLI 的输入输出 |
+| 类型来源 | Rust 枚举生成 TS，CLI schema 手写 | 对象与动作在 Rust 注册表定义一次，TS 类型、范围表、CLI 命令与 schema 全部由它派生（第 9.4 节） |
 | 逻辑连接续传 | 约 60 秒内接回流表和订阅 | 在线推对象差异，跨断线按范围版本或有界快照恢复。近期重放按源端成本和实测决定。写入靠处理器持久 id 和原回执核对。`live` 按快照/流交接合同恢复。保留载体逻辑流续传合同 |
 
 ### 9.3 每个阶段的协议增删
@@ -355,6 +359,59 @@ call    一种信封：{key, name, args, ifToken, opId} → 结果或错误
 | P5 | `pty` 流；轮次节点与 `live` 流 | 旧会话事件与失步帧、网络 `subscribe/unsubscribe`；终端切换后删除整条 `events` 流；正文和轮次切换后删除常规动作通道中的同类读请求 |
 
 团队模板依赖的两个名字 `session.create-id.v1`、`session.prepare.v1`，daemon 的特性表删除后，由 CLI 从意图名单推导，继续出现在 `genet context` 的 `daemon.features` 里（v9 第 4.4 节）。
+
+### 9.4 对象只定义一次
+
+**现状（`00e1c613`）。** TS 类型已由 ts-rs 从 Rust 生成，工作台没有手写镜像类型。但一个状态从定义到可用仍要改六处：`domain.rs` 结构体、`rpc.rs` 的 `Reply` 变体（63 个）、`session_views.rs` 里按 `Reply` 分支声明对象键、`dataplane/sync.rs` 按范围名写 `match` 分支（9 个）、手写的 `view-routes.json`、工作台按范围写 `followSync` 包装（9 个），CLI 再按命令手工构造 `Request` 和拆 `Reply`（92 / 133 处）。同一个对象的“它是什么、键是什么、谁提供、怎么取”分散在三个包里，每次新增都要同步修改。
+
+**目标。** 每类线上对象在 `packages/proto` 定义一次并注册一次：
+
+```rust
+#[derive(Serialize, Deserialize, TS, SyncObject)]
+#[sync(key = "id")]
+pub struct Device { pub id: String, /* ... */ }
+
+views! {
+    "devices"  => Device,  query: (),            auth: Full,  source: devices::read;
+    "processes"=> Process, query: ProcessQuery,  auth: Any,   source: processes::read, demand: observe;
+}
+actions! {
+    "device.revoke" => DeviceRevoke, target: device, receipt: none;
+    "session.send"  => SessionSend,  target: session, receipt: messageId;
+}
+```
+
+由注册派生：daemon `sync` 通用分派与授权、对象键提取、TS 类型与范围名常量、工作台 `useScope` 的类型推断、CLI 的 `sync/call` 参数和 `genet schema`。业务只提供对象结构、`source` 读取函数和动作处理器。
+
+**删除项。** 状态读取的 `Request`/`Reply` 变体（读取直接返回注册对象集合，`Reply` 只保留动作结果与流控制，目标 ≤ 24）；`session_views.rs` 的 `project_reply`/`restore_reply` 分支；`sync.rs` 的范围 `match`；`view-routes.json`；`client.ts` 的逐范围包装和 `sync-views.ts` 的逐范围解码；CLI 的手写请求与回复处理。
+
+**验收。** `registry.*`、`workbench.scopeWrappers`、`protocol.replyVariants` 达到预算目标；按引导实际新增一个视图和一个动作（`S-guide`），diff 只触及对象、注册、数据源/处理器和测试。
+
+### 9.5 整仓简化目标
+
+主干手写生产代码 193,475 行（口径同 `scripts/sync-kernel-ledger.py`）。同步与状态相关的五层合计约 8.3 万行：daemon 状态投影 2.9 万、工作台状态层 1.8 万、daemon 内 CLI 前端 1.1 万、协议包 0.7 万、daemon 同步入口与分派 0.5 万（此外 daemon 会话执行、适配器、预览、语音、Agent、录屏、Relay 等与同步无关）。
+
+| 层 | 主干 | `00e1c613` | 完成目标 | 主要来源 |
+| --- | ---: | ---: | ---: | --- |
+| CLI 前端 | 10,790 | 10,890 | 4,000 | 通用客户端与别名表 |
+| 协议包 | 6,817 | 7,222 | 6,000 | 读取不再逐族包回复，对象单一注册 |
+| daemon 同步入口与分派 | 4,440 | 4,988 | 4,000 | 注册表驱动分派 |
+| daemon 状态投影 | 28,967 | 29,138 | 26,000 | 各族改为 `source` + `invalidate`，删除自写快照、指纹广播和分页 |
+| 工作台状态层 | 17,662 | 17,832 | 14,500 | 通用对象仓库与 `useScope`，删除逐族缓存、刷新和包装 |
+| **产品手写合计** | **193,475** | **195,708** | **≤ 181,475** | 相对主干净减 ≥ 12,000（约 6.2%），挑战 20,000 |
+
+各层目标相对主干合计减约 1.42 万行，留有余量覆盖新增的注册与生成机制。全仓口径（含 scripts，验收脚本除外）同样要求净减 12,000 行，防止把逻辑挪进生成器或工具。生成代码可以增长，但上限 8,000 行。
+
+### 9.6 门禁与引导
+
+| 类型 | 入口 | 作用 |
+| --- | --- | --- |
+| 堵：CI 回退门 | `python3 scripts/sync-simplicity-gate.py check --verify-adopted` | 17 项指标任何一项高于当前上限即失败。上限只能用 `ratchet` 下调，预算文件不能上调、删项或加例外（脚本自带负例测试） |
+| 堵：收尾门 | `scripts/sync-kernel-completion.mjs` 的 `S-simplicity`、`S-single-definition`、`S-generic-cli` | 以 `complete` 模式判定，全部指标达到目标才通过；未达标时报告列出差额与引导链接 |
+| 疏：开发引导 | [同步框架开发引导](../sync-framework-guide.md) | 新增视图、动作、CLI 命令各只有一条做法；每个门禁指标对应具体修法；评审四问 |
+| 疏：演练 | `S-guide` | 在新框架上按引导真实新增一个视图和一个持久动作，以回执证明框架覆盖完整 |
+
+落地会话按门禁收尾：每完成一族迁移，同一提交删除旧实现、运行 `ratchet` 下调上限，并在任务记录里附 `check` 报告。整案以 `sync-kernel-completion.mjs` 退出码 0 为完成条件，不以测试全绿或阶段描述代替。
 
 ## 10. 需要更正的文档（P0）
 
