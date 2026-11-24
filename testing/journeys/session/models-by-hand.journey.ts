@@ -1,3 +1,4 @@
+import type { Settings } from "@genehub/proto";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
@@ -26,8 +27,8 @@ defineJourney(
           models: ["qwen3-32b"],
         },
       });
-      t.assertions.assert(saved?.type === "settings", `setProvider returned ${saved?.type}`);
-      const local = saved?.type === "settings" ? saved.data.providers.find((item) => item.id === "local") : undefined;
+      t.assertions.assert(saved?.type === "ack", `setProvider returned ${saved?.type}`);
+      const local = saved?.type === "ack" ? (await opened.client.readObject<Settings>("settings")).providers.find((item) => item.id === "local") : undefined;
       t.assertions.assert(JSON.stringify(local?.models) === JSON.stringify(["qwen3-32b"]), `models ${local?.models?.join(",")}`);
       t.assertions.assert(local?.problem == null, "nothing was asked, so there is nothing to complain about");
     } finally {

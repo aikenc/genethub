@@ -960,7 +960,7 @@ return create<WorkbenchState>((set, get) => ({
 
   async terminateWorkspace(workspaceId, resume = false) {
     const client = require_(get().client);
-    const reply = await client.call({ type: resume ? "workspace.resume" : "workspace.terminate", payload: { workspaceId } });
+    const reply = await client.call({ type: "workspace.lifecycle", payload: { workspaceId, operation: resume ? "resume" : "terminate" } });
     if (reply?.type !== "workspaces") throw new Error(resume ? "未收到恢复结果" : "未收到终止结果");
     if (get().client !== client) throw new Error("设备已切换");
     // Merge rather than replace: a concurrent removal's reply may be older.
@@ -976,7 +976,7 @@ return create<WorkbenchState>((set, get) => ({
     // and partial removals while background clients query the same team.
     const catalog = { data: get().workspaces };
     const summary = { data: get().sessions };
-    const reply = await client.call({ type: "workspace.remove", payload: { workspaceId, terminate: true } });
+    const reply = await client.call({ type: "workspace.lifecycle", payload: { workspaceId, operation: "remove", stop: true } });
     if (reply?.type !== "workspaces") throw new Error("未收到移除结果");
     if (get().client !== client) throw new Error("设备已切换");
     const remaining = reply.data;
@@ -1024,18 +1024,18 @@ return create<WorkbenchState>((set, get) => ({
 
   async configureAgentSpace(workspaceId, expectedRevision, operation) {
     const client = require_(get().client);
+    const actionId = crypto.randomUUID();
     const request = {
       type: "agentSpace.configure",
-      payload: { workspaceId, expectedRevision, operation, actionId: crypto.randomUUID() },
+      payload: { workspaceId, expectedRevision, operation, actionId },
     } as const;
-    const reply = await client.call(request).catch((error: unknown) => {
-      if (get().client === client &&
-          (error instanceof ConnectionOutcomeUnknownError || error instanceof ClientRequestTimeoutError)) {
-        return client.call(request);
-      }
-      throw error;
+    const result = await client.call(request).catch(async (error: unknown) => {
+      if (get().client !== client ||
+          !(error instanceof ConnectionOutcomeUnknownError || error instanceof ClientRequestTimeoutError)) throw error;
+      const receipt = await client.readObject<WorkspaceInfo | null>("agentSpace.receipt", { workspaceId, actionId });
+      return receipt ? { type: "workspace" as const, data: receipt } : client.call(request);
     });
-    if (reply?.type !== "workspace") throw new Error("未收到项目配置更新结果");
+    if (result?.type !== "workspace") throw new Error("未收到项目配置更新结果");
     if (get().client === client) await get().refreshWorkspaces();
   },
 
@@ -2152,70 +2152,13 @@ return create<WorkbenchState>((set, get) => ({
     // later. Object identity is intentional: the optimistic value above is
     // retained verbatim until another write replaces it.
     const stillCurrent = !before || get().settings?.agentPreferences === preferences;
-    if (reply?.type === "settings" && stillCurrent) {
-      set({ settings: reply.data });
-    } else if (before && stillCurrent) {
-      set({ settings: before });
-    }
-    return reply?.type === "settings";
+    if (reply?.type !== "ack" && before && stillCurrent) set({ settings: before });
+    return reply?.type === "ack";
   },
 
-  async setMode(modeId) {
-    const sessionId = get().activeSessionId;
-    if (!sessionId) {
-      onDraft(get, set, { modeId });
-      await rememberMachineRuntime(get, { modeId });
-      return;
-    }
-    const applied = await switched(get, set, sessionId, "modeId", modeId, () =>
-      require_(get().client).call({ type: "session.configure", payload: { sessionId, modeId } }),
-    );
-    if (
-      applied &&
-      get().activeSessionId === sessionId &&
-      get().timeline.modeId === modeId
-    ) {
-      await rememberMachineRuntime(get, { modeId });
-    }
-  },
-
-  async setEffort(effortId) {
-    const sessionId = get().activeSessionId;
-    if (!sessionId) {
-      onDraft(get, set, { effortId });
-      await rememberMachineRuntime(get, { effortId });
-      return;
-    }
-    const applied = await switched(get, set, sessionId, "effortId", effortId, () =>
-      require_(get().client).call({ type: "session.configure", payload: { sessionId, effortId } }),
-    );
-    if (
-      applied &&
-      get().activeSessionId === sessionId &&
-      get().timeline.effortId === effortId
-    ) {
-      await rememberMachineRuntime(get, { effortId });
-    }
-  },
-
-  async setFast(fast) {
-    const sessionId = get().activeSessionId;
-    if (!sessionId) {
-      onDraft(get, set, { fast });
-      await rememberMachineRuntime(get, { fast });
-      return;
-    }
-    const applied = await switched(get, set, sessionId, "fast", fast, () =>
-      require_(get().client).call({ type: "session.configure", payload: { sessionId, fast } }),
-    );
-    if (
-      applied &&
-      get().activeSessionId === sessionId &&
-      get().timeline.fast === fast
-    ) {
-      await rememberMachineRuntime(get, { fast });
-    }
-  },
+  setMode: modeId => configureRuntime(get, set, "modeId", modeId),
+  setEffort: effortId => configureRuntime(get, set, "effortId", effortId),
+  setFast: fast => configureRuntime(get, set, "fast", fast),
 
   async setRuntimeAxis(axisId, valueId) {
     const sessionId = get().activeSessionId;
@@ -2380,24 +2323,19 @@ return create<WorkbenchState>((set, get) => ({
 
   async setProvider(input) {
     const { apiKey = null, baseUrl = null, label = null, dialect = null, models = null } = input;
-    await applySettings(get, set, {type: "settings.setProvider", payload: {
+    await saveSettings(get, set, {type: "settings.setProvider", payload: {
       ...input, apiKey, baseUrl, label, dialect, models,
-    }}, true);
+    }});
   },
 
-  async setSpeechQwen3(payload) {
-    await applySettings(get, set, {type: "speech.settings.setQwen3", payload});
-  },
+  setSpeechQwen3: payload => saveSettings(get, set, {type: "speech.settings.setQwen3", payload}),
 
   async probeSpeechRuntime() {
     set({ notice: null });
-    const reply = await asked(set, () => require_(get().client).call({ type: "speech.runtime.probe" }));
-    return reply?.type === "speechRuntimeStatus" ? reply.data : null;
+    return await asked(set, () => require_(get().client).readObject<SpeechRuntimeStatus>("speech.runtime.probe")) ?? null;
   },
 
-  async forgetProvider(providerId) {
-    await applySettings(get, set, {type: "settings.forgetProvider", payload: {providerId}}, true);
-  },
+  forgetProvider: providerId => saveSettings(get, set, {type: "settings.forgetProvider", payload: {providerId}}),
 
   async refreshAgents() {
     const client = get().client;
@@ -2407,14 +2345,8 @@ return create<WorkbenchState>((set, get) => ({
     if (agents?.type === "agents") adoptAgents(set, epoch, agents.data);
   },
 
-  async runAgentAction(agentId, actionId) {
-    set({ notice: null });
-    const epoch = agentsEpoch;
-    const reply = await asked(set, () =>
-      require_(get().client).call({ type: "agent.action", payload: { agentId, actionId } }),
-    );
-    if (reply?.type === "agents") adoptAgents(set, epoch, reply.data);
-  },
+  runAgentAction: (agentId, actionId) => applyAgentChange(get, set,
+    {type: "agent.action", payload: {agentId, actionId}}),
 
   async answerAgentRequest(agentId, requestId, outcome) {
     const answered = await asked(set, async () => {
@@ -2455,23 +2387,8 @@ return create<WorkbenchState>((set, get) => ({
     set((state) => (state.agentConfig?.open ? { agentConfig: { open: false, target: null } } : {}));
   },
 
-  async reloadAgent(agentId) {
-    set({ notice: null });
-    const epoch = agentsEpoch;
-    const reply = await asked(set, () =>
-      require_(get().client).call({ type: "agent.reload", payload: { agentId } }),
-    );
-    if (reply?.type === "agents") adoptAgents(set, epoch, reply.data);
-  },
-
-  async resetAgent(agentId) {
-    set({ notice: null });
-    const epoch = agentsEpoch;
-    const reply = await asked(set, () =>
-      require_(get().client).call({ type: "agent.reset", payload: { agentId } }),
-    );
-    if (reply?.type === "agents") adoptAgents(set, epoch, reply.data);
-  },
+  reloadAgent: agentId => applyAgentChange(get, set, {type: "agent.reload", payload: {agentId}}),
+  resetAgent: agentId => applyAgentChange(get, set, {type: "agent.reset", payload: {agentId}}),
 
   async repairAgent(agentId) {
     const state = get();
@@ -3137,6 +3054,21 @@ function onDraft(get: () => WorkbenchState, set: Setter, change: Partial<Draft>)
  * still the one on screen and still showing the value we put there — a later
  * pick, or an event, has already answered the question this one asked.
  */
+async function configureRuntime<K extends "modeId" | "effortId" | "fast">(
+  get: () => WorkbenchState, set: Setter, key: K, value: TimelineState[K],
+): Promise<void> {
+  const { activeSessionId: sessionId } = get();
+  const change = { [key]: value };
+  if (!sessionId) onDraft(get, set, change);
+  else {
+    const payload = {sessionId, ...change} as Extract<Request, {type: "session.configure"}>["payload"];
+    const applied = await switched(get, set, sessionId, key, value, () =>
+      require_(get().client).call({type: "session.configure", payload}));
+    if (!applied || get().activeSessionId !== sessionId || get().timeline[key] !== value) return;
+  }
+  await rememberMachineRuntime(get, change);
+}
+
 async function switched<T extends "modelId" | "modeId" | "effortId" | "fast">(
   get: () => WorkbenchState,
   set: Setter,
@@ -3421,15 +3353,9 @@ function unattended(client: Client, get: () => WorkbenchState, set: Setter) {
  * happened" is the least debuggable report a person can give, and it was ours to
  * prevent: the daemon had already said what was wrong.
  */
-async function applySettings(
-  get: () => WorkbenchState, set: Setter, request: Request, refreshAgents = false,
-): Promise<void> {
+async function saveSettings(get: () => WorkbenchState, set: Setter, request: Request): Promise<void> {
   set({ notice: null });
-  const client = get().client;
-  const reply = await asked(set, () => require_(client).call(request));
-  if (get().client !== client || reply?.type !== "settings") return;
-  set({ settings: reply.data });
-  if (refreshAgents) await get().refreshAgents();
+  await asked(set, () => require_(get().client).call(request));
 }
 
 async function asked<T>(set: Setter, run: () => Promise<T>): Promise<T | undefined> {
@@ -3447,6 +3373,14 @@ export function agentRequestKey(agentId: string, requestId: string): string {
 
 /** A newer `agents` push wins over a reply to a call made before it. */
 let agentsEpoch = 0;
+
+async function applyAgentChange(get: () => WorkbenchState, set: Setter, request: Request): Promise<void> {
+  set({ notice: null });
+  const client = get().client;
+  const epoch = agentsEpoch;
+  const reply = await asked(set, () => require_(client).call(request));
+  if (get().client === client && reply?.type === "agents") adoptAgents(set, epoch, reply.data);
+}
 
 function adoptAgents(set: Setter, epoch: number, agents: AgentInfo[]): void {
   if (epoch === agentsEpoch) set({ agents });

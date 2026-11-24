@@ -1,3 +1,4 @@
+import type { Settings } from "@genehub/proto";
 import { Buffer } from "node:buffer";
 
 import { defineJourney, hideHostAgentClis, seedScriptAgentRuntime } from "../../framework/public.ts";
@@ -35,7 +36,7 @@ defineJourney(
           modelInputs: { "deepseek-v4-flash": ["image", "video"] },
         },
       });
-      t.assertions.assert(saved?.type === "settings", "model input settings were not saved");
+      t.assertions.assert(saved?.type === "ack", "model input settings were not saved");
       // Both the media model and the later text-only choice are explicitly allowed.
       await opened.client.call({ type: "settings.setAgentPreferences", payload: { preferences: {
         runtimes: {}, selectedTags: ["Flash"], modelProfiles: [
@@ -43,8 +44,8 @@ defineJourney(
           { agentId: "genet", modelId: "deepseek/deepseek-text", tags: ["Pro"], cost: "medium" },
         ],
       } } });
-      const provider = saved?.type === "settings"
-        ? saved.data.providers.find((item) => item.id === "deepseek")
+      const provider = saved?.type === "ack"
+        ? (await opened.client.readObject<Settings>("settings")).providers.find((item) => item.id === "deepseek")
         : undefined;
       t.assertions.assert(
         JSON.stringify(provider?.modelInputs?.["deepseek-v4-flash"]) === JSON.stringify(["image", "video"]),

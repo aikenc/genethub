@@ -122,7 +122,6 @@ fn format_before_versions() -> u32 {
 struct MetaHeader {
     #[serde(default = "format_before_versions")]
     format: u32,
-    #[serde(default)]
     title: Option<String>,
     #[serde(default)]
     created_at_ms: i64,
@@ -168,7 +167,6 @@ pub struct SessionInbox {
     pub paused: bool,
     #[serde(default)]
     pub has_delivered: bool,
-    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -256,7 +254,6 @@ pub struct SessionMeta {
     pub media_tags: Vec<String>,
     /// `None` until it has been named. Metas written before this was optional
     /// read back as `Some`, which is the right answer for them.
-    #[serde(default)]
     pub title: Option<String>,
     /// A name the user typed. First-prompt and Agent titles stay unlocked so
     /// a later Agent extraction can replace the provisional sidebar label.
@@ -275,9 +272,7 @@ pub struct SessionMeta {
     pub mode_id: Option<String>,
     /// Metas written before this existed read back as `None`, which is the right
     /// answer for them: no level was ever chosen.
-    #[serde(default)]
     pub effort_id: Option<String>,
-    #[serde(default)]
     pub fast: Option<bool>,
     /// Agent-declared runtime axes. Unknown keys survive storage for history,
     /// but are filtered against the live catalog before an Agent starts.
@@ -287,7 +282,6 @@ pub struct SessionMeta {
     pub updated_at_ms: i64,
     #[serde(default)]
     pub archived: bool,
-    #[serde(default)]
     pub persist: Option<PersistHandle>,
     /// Last observed agent process. Used after a daemon restart to refuse
     /// continuing a Worker whose previous process is still writing.
@@ -295,7 +289,6 @@ pub struct SessionMeta {
     pub agent_pid: Option<u32>,
     /// A stopped interaction waiting for a user who may return much later.
     /// Stored in meta so no live socket or Agent process is required.
-    #[serde(default)]
     pub pending_permission: Option<PermissionRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_continuation: Option<HumanContinuation>,

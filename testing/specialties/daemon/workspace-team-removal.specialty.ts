@@ -45,15 +45,15 @@ for (const busy of [false, true]) defineSpecialty({
         return x?.type === "snapshot" && x.data.summary.status === "waiting";
       }, 30000);
       let refused = false;
-      try { await opened.client.call({type:"workspace.remove",payload:{workspaceId:root.id}}); } catch { refused = true; }
+      try { await opened.client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId:root.id}}); } catch { refused = true; }
       t.assertions.assert(refused, "busy subtree was removed");
       const listed = await opened.client.call({type:"workspace.list"});
       t.assertions.assert(listed?.type === "workspaces" && ids.every(id => listed.data.some(w=>w.id===id)), "busy rejection partially removed members");
       return;
     }
-    const removed = await opened.client.call({type:"workspace.remove",payload:{workspaceId:root.id}});
+    const removed = await opened.client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId:root.id}});
     t.assertions.assert(removed?.type === "workspaces" && ids.every(id => !removed.data.some(w=>w.id===id)), "single RPC left descendants registered");
-    await opened.client.call({type:"workspace.remove",payload:{workspaceId:root.id}});
+    await opened.client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId:root.id}});
     const env = {...opened.daemon.env, GENEHUB_CLI:opened.daemon.genet};
     for (const args of [["directory"],["directory","--team","removed-team"]]) {
       await promisify(execFile)(process.env.GENEHUB_PYTHON!,[path.join(root.root,"tools/run.py"),...args],{cwd:root.root,env,timeout:30000,maxBuffer:128*1024});

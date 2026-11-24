@@ -1,14 +1,15 @@
-import type { Call, Reply, Request } from "@genehub/proto";
+import type { Call, NativeAction, Reply, Request } from "@genehub/proto";
 import routes from "@genehub/proto/sync-registry" with { type: "json" };
 
 export const WEB_PROTOCOL_VERSION = routes.webProtocol;
 export const CALL_METHOD = "call";
+export type CallRequest = Request | NativeAction;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 export interface ProtocolCodec {
   readonly version: number;
-  encodeRequest(request: Request): Uint8Array;
+  encodeRequest(request: CallRequest): Uint8Array;
   decodeReply(bytes: Uint8Array): Reply;
 }
 
@@ -41,7 +42,7 @@ function objectArgs(args: unknown): args is Record<string, unknown> {
   return typeof args === "object" && args !== null && !Array.isArray(args);
 }
 
-function requestCall(request: Request): Call {
+function requestCall(request: CallRequest): Call {
   const input: unknown = "payload" in request ? request.payload : undefined;
   const subject = objectArgs(input) ? subjects.find(([field]) => field !== undefined && typeof input[field] === "string") : undefined;
   const call: Call = {
@@ -68,12 +69,12 @@ function requestCall(request: Request): Call {
 }
 
 /** Decodes the same bounded operation fields in the in-memory test endpoint. */
-export function callRequest(call: Call): Request {
+export function callRequest(call: Call): CallRequest {
   const args = call.args;
   if (objectArgs(args)) {
     const guard = conditional.has(call.name) && call.ifToken !== undefined ? { expectedRevision: call.ifToken } : {};
     const id = idField(call.name);
-    return { type: call.name, payload: { ...args, ...guard, ...(id && call.opId !== undefined ? { [id]: call.opId } : {}) } } as Request;
+    return { type: call.name, payload: { ...args, ...guard, ...(id && call.opId !== undefined ? { [id]: call.opId } : {}) } } as CallRequest;
   }
-  return { type: call.name, ...(args !== undefined ? { payload: args } : {}) } as Request;
+  return { type: call.name, ...(args !== undefined ? { payload: args } : {}) } as CallRequest;
 }

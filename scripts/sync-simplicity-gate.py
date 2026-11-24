@@ -89,13 +89,15 @@ def protocol_names(rpc, views, call):
     body = enum_body(rpc, "Request")
     requests = {name: attrs for name, attrs in REQUEST_ATTR.findall(body)}
     routed = set()
+    native = set()
     if views:
         table = json.loads(views)
         routed = set(table.get("reads", {})) | set(table.get("history", []))
+        native = set(table.get("call", {}).get("nativeActions", []))
     guarded = bool(VIEWS_GUARD.search(call or ""))
     calls = [name for name, attrs in requests.items()
              if "skip_deserializing" not in attrs and not (guarded and name in routed)]
-    return len(requests), len(calls), len(VARIANT.findall(enum_body(rpc, "Reply")))
+    return len(requests), len(set(calls) | native), len(VARIANT.findall(enum_body(rpc, "Reply")))
 
 
 def count_structure(path, text, family, metrics):

@@ -263,6 +263,7 @@ impl CommandMetadata {
 enum FieldKind {
     Any,
     Text,
+    RawText,
     Description,
     WorkspaceHandle,
     MaybeText,
@@ -284,7 +285,9 @@ impl FieldKind {
     fn schema(self) -> Value {
         match self {
             Self::Any => json!({}),
-            Self::Text | Self::Description | Self::WorkspaceHandle => json!({"type": "string"}),
+            Self::Text | Self::RawText | Self::Description | Self::WorkspaceHandle => {
+                json!({"type": "string"})
+            }
             Self::MaybeText => json!({"type": ["string", "null"]}),
             Self::Number | Self::Count => json!({"type": "integer"}),
             Self::MaybeNumber => json!({"type": ["integer", "null"]}),
@@ -320,6 +323,7 @@ enum AliasResult {
     WorkspaceStatus(&'static str, bool),
     Agent,
     Invite,
+    DebugValue,
     Revoked,
 }
 
@@ -328,6 +332,20 @@ impl CallAlias {
         let mut args = alias_args(self.command, words, self.fields, self.required)?;
         if self.command == "session.label" && args.len() == self.required.len() {
             return Err(CliFailure::invalid_args(command_input(self.command).0));
+        }
+        if self.name == "client.debug" {
+            let verb = self.command.strip_prefix("client.").expect("client alias");
+            return Ok(client_debug_args(verb, args));
+        }
+        if self.name == "provider.operation" {
+            return super::provider::operation_args(self.command, args);
+        }
+        if self.name == "workspace.lifecycle" {
+            let operation = self
+                .command
+                .strip_prefix("workspace.")
+                .expect("workspace alias");
+            args.insert("operation".into(), json!(operation));
         }
         if self.command == "access.request" {
             args.remove("all");
@@ -347,11 +365,7 @@ impl CallAlias {
     }
 
     pub(super) async fn call(&self, rpc: &Rpc, args: Value) -> Result<Value, CliFailure> {
-        let call = if self.name == "speech.runtime.probe" {
-            Call::new(self.name.into(), None, None, None)
-        } else {
-            Call::from_arguments(self.name, args.clone()).map_err(invalid_json)?
-        };
+        let call = Call::from_arguments(self.name, args.clone()).map_err(invalid_json)?;
         let mut reply = rpc.call_envelope(&call).await.map_err(query::rpc_error)?;
         let tag = reply["type"].as_str().unwrap_or("unknown reply");
         match self.result {
@@ -360,6 +374,8 @@ impl CallAlias {
             }
             AliasResult::Data(expected, _) => Err(query::unexpected_type(expected, tag)),
             AliasResult::Echo => Ok(args),
+            AliasResult::DebugValue if tag == "client.debug" => Ok(reply["data"]["value"].take()),
+            AliasResult::DebugValue => Err(query::unexpected_type("client.debug", tag)),
             AliasResult::Revoked => Ok(json!({"deviceId": args["deviceId"], "revoked": true})),
             AliasResult::WorkspaceStatus(field, value) => {
                 Ok(json!({"workspaceId": args["workspaceId"], field: value}))
@@ -461,6 +477,29 @@ impl ReadAlias {
     }
 }
 
+fn client_debug_args(verb: &str, mut args: Map<String, Value>) -> Value {
+    let op = match verb {
+        "list" | "attach" | "status" | "result" => verb,
+        "revoke" => {
+            let key = args.remove("session").expect("required session");
+            args.insert("key".into(), key);
+            verb
+        }
+        _ => {
+            let mut action = Map::from_iter([("kind".into(), json!(verb))]);
+            for field in ["script", "selector", "value"] {
+                if let Some(value) = args.remove(field) {
+                    action.insert(field.into(), value);
+                }
+            }
+            args.insert("action".into(), action.into());
+            "execute"
+        }
+    };
+    args.insert("op".into(), json!(op));
+    args.into()
+}
+
 fn project_data(field: &str, data: Value) -> Value {
     if field.is_empty() {
         data
@@ -492,7 +531,9 @@ pub(super) async fn run_alias(name: &str, words: &[String], selection: &Selectio
             Err(error) => Err(error),
         }
     };
-    let kind = if name == "process.killAll" {
+    let kind = if name.starts_with("client.") {
+        "client.debug"
+    } else if name == "process.killAll" {
         "process.kill-all"
     } else {
         name
@@ -576,6 +617,9 @@ fn alias_args(
                     crate::session::store::normalize_session_description(text)
                         .map_err(CliFailure::invalid_args)?;
                     text
+                } else if kind == FieldKind::RawText {
+                    raw.filter(|text| !required.contains(&field) || !text.is_empty())
+                        .ok_or_else(usage)?
                 } else {
                     alias_value(raw, field)?
                 };
@@ -755,9 +799,10 @@ commands! {
     "update.check" (LocalOnly, Read) => "genet update check", {}, [];
     "update.live" (LocalOnly, Write) | "update.app" (LocalOnly, Write) => "genet update live|app [--request-id <id>] [--resume-session <id>] [--wait]", { requestId: Text, resumeSession: Text, wait: Flag }, [];
     "update.status" (LocalOnly, Read, offline) => "genet update status --request-id <id> [--wait]", { requestId: Text, wait: Flag }, [ requestId ];
-    "provider.list" (Routable, Read) => "genet provider list", {}, [];
-    "provider.configure" (Routable, Write) => "genet provider configure <id> --session <id> --action <stable-id> --base-url <url> --dialect <openai|anthropic> --label <name> [--model <id>]", { providerId: Text, sessionId: Text, actionId: Text, baseUrl: Text, dialect: Choices(&["openai", "anthropic"]), label: Text, models: Texts }, [ providerId, sessionId, actionId, baseUrl, dialect, label ];
-    "provider.get" (Routable, Read) | "provider.verify" (Routable, Write) => "genet provider <get|verify> <action-id> --session <session-id>", { actionId: Text, sessionId: Text }, [ actionId, sessionId ];
+    "provider.list" (Routable, Read) => "genet provider list", {}, [] reads "providers" => ("", "providers");
+    "provider.configure" (Routable, Write) => "genet provider configure <id> --session <id> --action <stable-id> --base-url <url> --dialect <openai|anthropic> --label <name> [--model <id>]", { providerId: Text, sessionId: Text = "--session", actionId: Text = "--action", baseUrl: Text = "--base-url", dialect: Choices(&["openai", "anthropic"]) = "--dialect", label: Text = "--label", models: Texts = "--model", capabilities: Texts = "--capability" }, [ providerId, sessionId, actionId, baseUrl, dialect, label ] calls "provider.operation" => { AliasResult::Data("providerOperation", "operation") };
+    "provider.get" (Routable, Read) => "genet provider get <action-id> --session <session-id>", { actionId: Text, sessionId: Text = "--session" }, [ actionId, sessionId ] calls "provider.operation" => { AliasResult::Data("providerOperation", "operation") };
+    "provider.verify" (Routable, Write) => "genet provider verify <action-id> --session <session-id>", { actionId: Text, sessionId: Text = "--session" }, [ actionId, sessionId ] calls "provider.operation" => { AliasResult::Data("providerOperation", "operation") };
     "shell" (Routable, WriteStream, cwd) => "genet shell [--workspace <id> | --cwd <dir>] [--machine <id>] [--env NAME=VALUE]... \
              [--timeout <s>] [--max-output <bytes>] -- <command> [args...]", { argv: Texts, workspaceId: MaybeText, env: Object, timeout: MaybeNumber, maxOutput: Number, stdin: Text }, [ argv ];
     "file.download" (LocalOnly, WriteStream) => "genet file download --from <machineId> <source> <destination> [--overwrite] \
@@ -776,9 +821,9 @@ commands! {
     "workspace.add-root" (Routable, Read) => "genet workspace add-root <id> <path>", { workspaceId: Text, root: Text }, [ workspaceId, root ] calls "workspace.addRoot" => { AliasResult::Data("workspace", "workspace") };
     "workspace.list" (Routable, Read) => "genet workspace list", {}, [] reads "workspace-list" => ("workspaces", "workspaces");
     "workspace.show" (Routable, Read) => "genet workspace show <id>", { workspaceId: Text }, [ workspaceId ];
-    "workspace.remove" (LocalOnly, Write) => "genet workspace remove <id> [--terminate]", { workspaceId: WorkspaceHandle, terminate: Flag = "--terminate" }, [ workspaceId ] calls "workspace.remove" => { AliasResult::WorkspaceStatus("removed", true) };
-    "workspace.terminate" (LocalOnly, Write) => "genet workspace terminate <id>", { workspaceId: WorkspaceHandle }, [ workspaceId ] calls "workspace.terminate" => { AliasResult::WorkspaceStatus("terminated", true) };
-    "workspace.resume" (LocalOnly, Write) => "genet workspace resume <id>", { workspaceId: WorkspaceHandle }, [ workspaceId ] calls "workspace.resume" => { AliasResult::WorkspaceStatus("terminated", false) };
+    "workspace.remove" (LocalOnly, Write) => "genet workspace remove <id> [--terminate]", { workspaceId: WorkspaceHandle, stop: Flag = "--terminate" }, [ workspaceId ] calls "workspace.lifecycle" => { AliasResult::WorkspaceStatus("removed", true) };
+    "workspace.terminate" (LocalOnly, Write) => "genet workspace terminate <id>", { workspaceId: WorkspaceHandle }, [ workspaceId ] calls "workspace.lifecycle" => { AliasResult::WorkspaceStatus("terminated", true) };
+    "workspace.resume" (LocalOnly, Write) => "genet workspace resume <id>", { workspaceId: WorkspaceHandle }, [ workspaceId ] calls "workspace.lifecycle" => { AliasResult::WorkspaceStatus("terminated", false) };
     "space.open" (LocalOnly, Write) => "genet space open <root>", { root: Text }, [ root ];
     "preview.feedback" (Routable, Read) => "genet preview feedback show <id> [--workspace <workspace-id>]", { id: Text, workspaceId: Text }, [ id ];
     "session.list" (Routable, Read) => "genet session list [--limit <1..100>] [--cursor <nextCursor>] [--active] [--workspace <id>] [--include-archived] [--lean] | --since <start|cursor> --workspace <id>... [--include-archived] [--lean]", { workspaceIds: Texts = "--workspace", limit: MaybeNumber = "--limit", cursor: MaybeText = "--cursor", since: MaybeText = "--since", labels: Texts = "--label", sourceKind: Choices(&["human", "system"]) = "--source-kind", includeArchived: Flag = "--include-archived", lean: LegacyLean = "--lean", active: Flag = "--active" }, [];
@@ -818,19 +863,19 @@ commands! {
     "device.list" (Routable, Read) => "genet device list", {}, [] reads "devices" => ("devices", "");
     "device.invite" (Routable, Write) => "genet device invite", {}, [] calls "device.invite" => { AliasResult::Invite };
     "device.revoke" (Routable, Write) => "genet device revoke <deviceId>", { deviceId: Text }, [ deviceId ] calls "device.revoke" => { AliasResult::Revoked };
-    "client.list" (Routable, Read) => "genet client list [--machine <coordinator>]", {}, [];
-    "client.attach" (Routable, Write) => "genet client attach <clientId> --label <operator> [--machine <coordinator>]", { clientId: Text, label: Text }, [ clientId, label ];
-    "client.status" (Routable, Read) => "genet client status <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
-    "client.result" (Routable, Write) => "genet client result <clientId> --session <capability> --command <commandId> [--machine <coordinator>]", { clientId: Text, session: Text, command: Text }, [ clientId, session, command ];
-    "client.inspect" (Routable, Write) => "genet client inspect <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
-    "client.eval" (Routable, Write) => "genet client eval <clientId> --session <capability> --script <js> [--machine <coordinator>]", { clientId: Text, session: Text, script: Text }, [ clientId, session, script ];
-    "client.act" (Routable, Write) => "genet client act <clientId> --session <capability> --selector <css> [--value <text>] [--machine <coordinator>]", { clientId: Text, session: Text, selector: Text, value: Text }, [ clientId, session, selector ];
-    "client.events" (Routable, Write) => "genet client events <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
-    "client.screenshot" (Routable, Write) => "genet client screenshot <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
-    "client.reload" (Routable, Write) => "genet client reload <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
-    "client.revoke" (Routable, Write) => "genet client revoke <clientId> --session <capability>", { clientId: Text, session: Text }, [ clientId, session ];
+    "client.list" (Routable, Read) => "genet client list [--machine <coordinator>]", {}, [] calls "client.debug" => { AliasResult::DebugValue };
+    "client.attach" (Routable, Write) => "genet client attach <clientId> --label <operator> [--machine <coordinator>]", { clientId: Text, label: Text = "--label" }, [ clientId, label ] calls "client.debug" => { AliasResult::DebugValue };
+    "client.status" (Routable, Read) => "genet client status <clientId> --session <capability>", { clientId: Text, session: Text = "--session" }, [ clientId, session ] calls "client.debug" => { AliasResult::DebugValue };
+    "client.result" (Routable, Write) => "genet client result <clientId> --session <capability> --command <commandId> [--machine <coordinator>]", { clientId: Text, session: Text = "--session", commandId: Text = "--command" }, [ clientId, session, commandId ] calls "client.debug" => { AliasResult::DebugValue };
+    "client.inspect" (Routable, Write) => "genet client inspect <clientId> --session <capability>", { clientId: Text, session: Text = "--session" }, [ clientId, session ] calls "client.debug" => { AliasResult::DebugValue };
+    "client.eval" (Routable, Write) => "genet client eval <clientId> --session <capability> --script <js> [--machine <coordinator>]", { clientId: Text, session: Text = "--session", script: RawText = "--script" }, [ clientId, session, script ] calls "client.debug" => { AliasResult::DebugValue };
+    "client.act" (Routable, Write) => "genet client act <clientId> --session <capability> --selector <css> [--value <text>] [--machine <coordinator>]", { clientId: Text, session: Text = "--session", selector: Text = "--selector", value: RawText = "--value" }, [ clientId, session, selector ] calls "client.debug" => { AliasResult::DebugValue };
+    "client.events" (Routable, Write) => "genet client events <clientId> --session <capability>", { clientId: Text, session: Text = "--session" }, [ clientId, session ] calls "client.debug" => { AliasResult::DebugValue };
+    "client.screenshot" (Routable, Write) => "genet client screenshot <clientId> --session <capability>", { clientId: Text, session: Text = "--session" }, [ clientId, session ] calls "client.debug" => { AliasResult::DebugValue };
+    "client.reload" (Routable, Write) => "genet client reload <clientId> --session <capability>", { clientId: Text, session: Text = "--session" }, [ clientId, session ] calls "client.debug" => { AliasResult::DebugValue };
+    "client.revoke" (Routable, Write) => "genet client revoke <clientId> --session <capability>", { clientId: Text, session: Text = "--session" }, [ clientId, session ] calls "client.debug" => { AliasResult::DebugValue };
     "speech.runtime.status" (LocalOnly, Read) => "genet speech runtime status", {}, [] reads "speech-capabilities" => ("", "");
-    "speech.runtime.probe" (LocalOnly, Read) => "genet speech runtime probe", {}, [] calls "speech.runtime.probe" => { AliasResult::Data("speechRuntimeStatus", "") };
+    "speech.runtime.probe" (LocalOnly, Read) => "genet speech runtime probe", {}, [] reads "speech.runtime.probe" => ("", "");
     "speech.runtime.register" (LocalOnly, Write) => "genet speech runtime register --command <absolute-path> [--arg <value>...]", { command: Text = "--command", args: RawTexts = "--arg" }, [ command ] calls "speech.runtime.configure" => { AliasResult::Data("speechCapabilities", "") };
     "speech.runtime.unregister" (LocalOnly, Write) => "genet speech runtime unregister", {}, [] calls "speech.runtime.configure" => { AliasResult::Data("speechCapabilities", "") };
     "sync" (Routable, ReadStream) => "genet sync <scope> [--query JSON] [--watch]", { scope: Text, query: Any, watch: Flag }, [ scope ];

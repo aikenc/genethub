@@ -133,8 +133,8 @@ defineSpecialty(
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       await opened.client.call({
-        type: "file.write",
-        payload: {
+        type: "file.edit",
+        payload: { kind: "file",
           workspaceId: opened.workspaceId,
           path: `${opened.rootHandle}/src/from-guest.txt`,
           content: "wasm-disk-marker",
@@ -163,7 +163,7 @@ defineSpecialty(
     try {
       const device = await t.flows.main.pairDevice(opened.client, opened.daemon);
       try {
-        await device.client.call({type:"file.write",payload:{workspaceId:opened.workspaceId,path:`${opened.rootHandle}/owned.txt`,content:"paired\n"}});
+        await device.client.call({type: "file.edit",payload:{ kind: "file",workspaceId:opened.workspaceId,path:`${opened.rootHandle}/owned.txt`,content:"paired\n"}});
         t.assertions.fileEquals(opened.workspaceRoot,"owned.txt","paired\n");
       } finally {
         device.client.close();

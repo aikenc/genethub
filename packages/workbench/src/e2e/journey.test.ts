@@ -347,8 +347,8 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       ).rejects.toMatchObject({ detail: "forbidden", status: 403 });
 
       const write = await client.call({
-        type: "file.write",
-        payload: {
+        type: "file.edit",
+        payload: { kind: "file",
           workspaceId: opened.data.id,
           path: `${docsHandle}/generated.json`,
           content: '{"multiRoot":true}\n',
@@ -368,8 +368,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       expect(sessionsBefore.data.length).toBeGreaterThan(0);
 
       const removed = await client.call({
-        type: "workspace.remove",
-        payload: { workspaceId },
+        type: "workspace.lifecycle", payload: { operation: "remove", workspaceId },
       });
       expect(removed?.type).toBe("workspaces");
       if (removed?.type !== "workspaces") return;

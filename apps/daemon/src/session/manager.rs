@@ -2122,7 +2122,6 @@ impl SessionManager {
             archived: bool,
             #[serde(default)]
             active_only: bool,
-            #[serde(default)]
             activity_revision: Option<String>,
             at: i64,
             id: String,

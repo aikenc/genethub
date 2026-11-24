@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use ts_rs::TS;
 
-use crate::Request;
+use crate::{
+    registry::{native_action_receipt, NativeAction},
+    Request,
+};
 
 pub const CALL_METHOD: &str = "call";
 
@@ -28,6 +31,13 @@ pub struct Call {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub op_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum CallOperation {
+    Native(NativeAction),
+    Legacy(Box<Request>),
 }
 
 impl Call {
@@ -72,7 +82,7 @@ impl Call {
         Ok(Self::new(name.into(), args, if_token, op_id))
     }
 
-    pub fn decode(self) -> serde_json::Result<Request> {
+    pub fn decode(self) -> serde_json::Result<CallOperation> {
         if crate::session_views::view_scope(&self.name).is_some() {
             return Err(invalid("state views use sync"));
         }
@@ -86,16 +96,26 @@ impl Call {
             id_field(&self.name),
             self.op_id.map(Value::String),
         )?;
-        decode_request(self.name, args)
+        let native = native_action_receipt(&self.name).is_some();
+        let body = named_payload(self.name, args);
+        if native {
+            serde_json::from_value(body).map(CallOperation::Native)
+        } else {
+            serde_json::from_value(body).map(CallOperation::Legacy)
+        }
     }
 }
 
 pub(crate) fn decode_request(name: String, args: Option<Value>) -> serde_json::Result<Request> {
+    serde_json::from_value(named_payload(name, args))
+}
+
+fn named_payload(name: String, args: Option<Value>) -> Value {
     let mut request = Map::from_iter([("type".into(), Value::String(name))]);
     if let Some(args) = args {
         request.insert("payload".into(), args);
     }
-    serde_json::from_value(Value::Object(request))
+    Value::Object(request)
 }
 
 fn subject(args: Option<&Value>) -> String {
@@ -111,15 +131,17 @@ fn subject(args: Option<&Value>) -> String {
 }
 
 fn guard_field(operation: &str) -> Option<&'static str> {
-    crate::registry::CALL_GUARDS
-        .contains(&operation)
-        .then_some("expectedRevision")
+    (crate::registry::CALL_GUARDS.contains(&operation)
+        || native_action_receipt(operation).is_some())
+    .then_some("expectedRevision")
 }
 
 fn id_field(operation: &str) -> Option<&'static str> {
-    crate::registry::CALL_RECEIPTS
-        .iter()
-        .find_map(|&(name, field)| (name == operation).then_some(field))
+    native_action_receipt(operation).or_else(|| {
+        crate::registry::CALL_RECEIPTS
+            .iter()
+            .find_map(|&(name, field)| (name == operation).then_some(field))
+    })
 }
 
 fn restore(
@@ -152,6 +174,24 @@ fn invalid(message: &str) -> serde_json::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_registered_action_uses_the_envelope_guard_and_durable_id() {
+        let args = json!({"workspaceId":"w_1","expectedRevision":7,"actionId":"save-7",
+            "operation":{"kind":"setLifecycle","lifecycle":"persistent"}});
+        let call = Call::from_arguments("agentSpace.configure", args.clone()).unwrap();
+        assert_eq!(call.key, r#"["workspace","w_1"]"#);
+        assert_eq!(call.if_token, Some(json!(7)));
+        assert_eq!(call.op_id.as_deref(), Some("save-7"));
+        assert!(matches!(call.decode().unwrap(), CallOperation::Native(_)));
+        let duplicate = Call::new(
+            "agentSpace.configure".into(),
+            Some(args),
+            Some(json!(7)),
+            None,
+        );
+        assert!(duplicate.decode().is_err());
+    }
 
     #[test]
     fn envelopes_preserve_bootstrap_null_guards_and_durable_send_ids() {

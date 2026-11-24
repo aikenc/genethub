@@ -25,6 +25,8 @@ const removedRequests = [
   "speech.context.preview", "catalog.sync", "update.downloadState", "pty.open", "pty.write", "pty.resize", "pty.close",
   "session.setModel", "session.setMode", "session.setEffort", "session.setFast", "session.setRuntimeAxis",
   "session.rename", "session.label", "session.describe", "session.archive",
+  "process.kill", "process.killAll", "speech.runtime.probe", "workspace.remove", "workspace.terminate", "workspace.resume",
+  "file.write", "file.mkdir", "file.move", "file.copy", "file.delete",
   "session.createRouted", "session.forkRouted", "session.forkImportRouted",
 ];
 
@@ -50,6 +52,10 @@ export function checkSyncContract(input) {
     requests.set(name, args);
   }
   const routes = JSON.parse(input.viewRoutes);
+  const nativeActions = routes.call?.nativeActions ?? [];
+  for (const name of nativeActions) {
+    if (requests.has(name)) findings.push(`native action ${name} also has a handwritten Request`);
+  }
   const routedReads = new Set([...Object.keys(routes.reads), ...routes.history]);
   const callChecksViews = /if\s+crate::session_views::view_scope\(&self\.name\)\.is_some\(\)\s*\{\s*return Err\(/.test(input.calls);
   for (const name of syncReads) {
@@ -95,8 +101,8 @@ export function checkSyncContract(input) {
     findings,
     inventory: {
       namedRequests: requests.size,
-      callNames: [...requests].filter(([name, attrs]) => !attrs.includes("skip_deserializing")
-        && !(callChecksViews && routedReads.has(name))).map(([name]) => name).sort(),
+      callNames: [...nativeActions, ...[...requests].filter(([name, attrs]) => !attrs.includes("skip_deserializing")
+        && !(callChecksViews && routedReads.has(name))).map(([name]) => name)].sort(),
       syncScopes: [...routes.scopes].sort(),
       advertisedLiteralFeatures: advertised,
       guardedReadOperations: syncReads.length,

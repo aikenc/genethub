@@ -1,130 +1,37 @@
-//! The public configuration entry. Credentials are never CLI arguments.
-use super::{
-    output::{self, CliFailure},
-    target::Selection,
-};
-use genehub_proto::{ProviderDraft, ProviderOperationCommand, Reply, Request};
-use serde_json::json;
+//! Provider configuration metadata is kept separate from human-entered keys.
+use super::output::CliFailure;
+use serde_json::{json, Map, Value};
 
-pub async fn run(args: &[String], selection: &Selection) -> i32 {
-    match execute(args, selection).await {
-        Ok((kind, data)) => output::succeed(kind, data),
-        Err(error) => output::fail(error),
-    }
+pub(super) fn operation_args(
+    command: &str,
+    mut fields: Map<String, Value>,
+) -> Result<Value, CliFailure> {
+    let session = fields.remove("sessionId").expect("required sessionId");
+    let action_id = fields.remove("actionId").expect("required actionId");
+    let operation = match command {
+        "provider.configure" => {
+            let mut capabilities =
+                std::collections::BTreeMap::<String, genehub_proto::ModelCapabilities>::new();
+            if let Some(Value::Array(values)) = fields.remove("capabilities") {
+                for value in values {
+                    let (model, spec) = parse_capability(value.as_str().expect("text option"))?;
+                    capabilities.entry(model).or_default().overlay(&spec);
+                }
+            }
+            fields
+                .entry("models".to_owned())
+                .or_insert_with(|| json!([]));
+            if !capabilities.is_empty() {
+                fields.insert("modelCapabilities".into(), json!(capabilities));
+            }
+            json!({"type":"prepare", "actionId": action_id, "draft": fields})
+        }
+        "provider.verify" => json!({"type":"verify", "actionId": action_id}),
+        _ => json!({"type":"get", "actionId": action_id}),
+    };
+    Ok(json!({"sessionId": session, "operation": operation}))
 }
 
-async fn execute(
-    args: &[String],
-    selection: &Selection,
-) -> Result<(&'static str, serde_json::Value), CliFailure> {
-    if matches!(args, [verb] if verb == "list") {
-        let rpc = super::query::connect_selected(selection).await?;
-        let providers = rpc
-            .read_object("providers", None)
-            .await
-            .map_err(super::query::rpc_error)?;
-        return Ok(("provider.list", json!({"providers": providers})));
-    }
-    let request = parse(args)?;
-    let rpc = super::query::connect_selected(selection).await?;
-    let reply = rpc.call(request).await.map_err(super::query::rpc_error)?;
-    match reply {
-        Reply::ProviderOperation(receipt) => Ok((
-            match args.first().map(String::as_str) {
-                Some("configure") => "provider.configure",
-                Some("verify") => "provider.verify",
-                _ => "provider.get",
-            },
-            json!({"operation":receipt}),
-        )),
-        other => Err(super::query::unexpected_reply(
-            "provider operation receipt",
-            &other,
-        )),
-    }
-}
-
-fn parse(args: &[String]) -> Result<Request, CliFailure> {
-    let [verb, id, rest @ ..] = args else {
-        return Err(usage());
-    };
-    if !matches!(verb.as_str(), "configure" | "get" | "verify") {
-        return Err(usage());
-    }
-    let mut flags = std::collections::BTreeMap::new();
-    let mut models = Vec::new();
-    let mut capabilities =
-        std::collections::BTreeMap::<String, genehub_proto::ModelCapabilities>::new();
-    let allowed: &[&str] = if verb == "configure" {
-        &[
-            "--session",
-            "--action",
-            "--base-url",
-            "--dialect",
-            "--label",
-            "--model",
-            "--capability",
-        ]
-    } else {
-        &["--session"]
-    };
-    let mut i = 0;
-    while i < rest.len() {
-        let name = &rest[i];
-        if !allowed.contains(&name.as_str()) {
-            return Err(CliFailure::invalid_args(format!(
-                "unsupported provider option {name}; enter credentials through the workbench"
-            )));
-        }
-        let value = rest
-            .get(i + 1)
-            .filter(|v| !v.is_empty() && !v.starts_with("--"))
-            .ok_or_else(|| CliFailure::invalid_args(format!("{name} needs a value")))?
-            .clone();
-        if name == "--model" {
-            models.push(value);
-        } else if name == "--capability" {
-            let (model, caps) = parse_capability(&value)?;
-            capabilities.entry(model).or_default().overlay(&caps);
-        } else if flags.insert(name.as_str(), value).is_some() {
-            return Err(CliFailure::invalid_args(format!(
-                "{name} may appear only once"
-            )));
-        }
-        i += 2;
-    }
-    let mut required = |name| {
-        flags
-            .remove(name)
-            .ok_or_else(|| CliFailure::invalid_args(format!("missing {name}")))
-    };
-    let session_id = required("--session")?;
-    let operation = if verb == "configure" {
-        ProviderOperationCommand::Prepare {
-            action_id: required("--action")?,
-            draft: ProviderDraft {
-                provider_id: id.clone(),
-                base_url: required("--base-url")?,
-                dialect: required("--dialect")?,
-                label: required("--label")?,
-                models,
-                model_capabilities: (!capabilities.is_empty()).then_some(capabilities),
-            },
-        }
-    } else if verb == "verify" {
-        ProviderOperationCommand::Verify {
-            action_id: id.clone(),
-        }
-    } else {
-        ProviderOperationCommand::Get {
-            action_id: id.clone(),
-        }
-    };
-    Ok(Request::ProviderOperation {
-        session_id,
-        operation,
-    })
-}
 /// `<model>:<field>=<value>`, e.g. `claude-opus-5-5:thinking=adaptive`. The
 /// model id may itself contain `:` (OpenRouter's `:free`), so the field is
 /// whatever follows the last `:` before the `=`.
@@ -163,10 +70,6 @@ fn parse_capability(spec: &str) -> Result<(String, genehub_proto::ModelCapabilit
     Ok((model.to_string(), caps))
 }
 
-fn usage() -> CliFailure {
-    CliFailure::invalid_args("provider list | configure <id> --session <id> --action <stable-id> --base-url <url> --dialect <openai|anthropic> --label <name> [--model <id>] [--capability <model>:<field>=<value>] | get <action-id> --session <id> | verify <action-id> --session <id>")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,35 +80,31 @@ mod tests {
 
     #[test]
     fn capability_flags_become_one_entry_per_model() {
-        let request = parse(&args(&[
-            "configure",
-            "aiclick",
-            "--session",
-            "s",
-            "--action",
-            "a",
-            "--base-url",
-            "https://gateway.example",
-            "--dialect",
-            "anthropic",
-            "--label",
-            "AI",
-            "--capability",
-            "claude-opus-5-5:thinking=adaptive",
-            "--capability",
-            "claude-opus-5-5:context-window=200000",
-            "--capability",
-            "vendor/model:free:inputs=text,image",
-        ]))
-        .unwrap();
-        let Request::ProviderOperation {
-            operation: ProviderOperationCommand::Prepare { draft, .. },
-            ..
-        } = request
-        else {
-            panic!("not a prepare");
-        };
-        let caps = draft.model_capabilities.unwrap();
+        let alias = super::super::generic::call_alias("provider.configure").unwrap();
+        let request = alias
+            .parse(&args(&[
+                "aiclick",
+                "--session",
+                "s",
+                "--action",
+                "a",
+                "--base-url",
+                "https://gateway.example",
+                "--dialect",
+                "anthropic",
+                "--label",
+                "AI",
+                "--capability",
+                "claude-opus-5-5:thinking=adaptive",
+                "--capability",
+                "claude-opus-5-5:context-window=200000",
+                "--capability",
+                "vendor/model:free:inputs=text,image",
+            ]))
+            .unwrap();
+        let caps: std::collections::BTreeMap<String, genehub_proto::ModelCapabilities> =
+            serde_json::from_value(request["operation"]["draft"]["modelCapabilities"].clone())
+                .unwrap();
         assert_eq!(
             caps["claude-opus-5-5"].thinking.as_deref(),
             Some("adaptive")

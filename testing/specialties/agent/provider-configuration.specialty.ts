@@ -122,7 +122,7 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.endpoint
     await s.client.call({ type: "settings.setProvider", payload: { providerId: "fixture-provider", apiKey: oldKey, baseUrl: old.origin, label: "Old", dialect: "openai", models: ["mock-llm"] } });
     reader = await t.flows.main.pairDevice(s.client, s.daemon, "provider-settings-observer");
     const settings: Settings[] = [];
-    stopSettings = reader.client.observeView("settings", "settings", value => settings.push(value));
+    stopSettings = reader.client.observeObject<Settings>("settings", value => settings.push(value));
     const providerAt = (origin: string) => settings.some(value => value.providers.some(provider =>
       provider.id === "fixture-provider" && provider.baseUrl === origin && provider.hasApiKey));
     await t.tools.waitUntil(() => providerAt(old.origin), 10_000);
@@ -205,6 +205,6 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.stop",
     await s.client.call({ type: "settings.setProvider", payload: { providerId: "legacy", apiKey: "old-legacy", baseUrl: s.mock.origin, label: "Legacy", dialect: "openai", models: ["mock-llm"] } });
     const nextUrl = s.mock.origin + "/another-endpoint";
     const changed = await s.client.call({ type: "settings.setProvider", payload: { providerId: "legacy", apiKey: null, baseUrl: nextUrl, label: null, dialect: null, models: null } });
-    t.assertions.assert(changed?.type === "settings" && changed.data.providers.find(p => p.id === "legacy")?.hasApiKey === false && s.mock.calls.length === 0, "legacy endpoint update retained or sent the old key");
+    t.assertions.assert(changed?.type === "ack" && (await s.client.readObject<Settings>("settings")).providers.find(p => p.id === "legacy")?.hasApiKey === false && s.mock.calls.length === 0, "legacy endpoint update retained or sent the old key");
   } finally { await s.dispose(); }
 });

@@ -4,7 +4,7 @@ import path from "node:path";
 import type { WebSocketLike } from "@genehub/workbench/client";
 import { WebSocket } from "ws";
 
-import { defineSpecialty, type CaseContext } from "../../framework/public.ts";
+import { defineSpecialty, parseJson, runGenetAsync, type CaseContext } from "../../framework/public.ts";
 
 type Opened = Awaited<ReturnType<CaseContext["flows"]["main"]["openWorkspace"]>>;
 
@@ -106,26 +106,26 @@ stateCase("ten-session-identities-unique", "A burst of session creation produces
 });
 
 stateCase("empty-file-roundtrip", "An empty file is a real persisted file", "file.write creates a zero-byte path distinguishable from absence", ["empty write treated as delete", "ack before file creation"], async (t, opened) => {
-  await opened.client.call({ type: "file.write", payload: { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/empty.txt`, content: "" } });
+  await opened.client.call({ type: "file.edit", payload: { kind: "file", workspaceId: opened.workspaceId, path: `${opened.rootHandle}/empty.txt`, content: "" } });
   const disk = path.join(opened.workspaceRoot, "empty.txt");
   t.assertions.assert(existsSync(disk) && readFileSync(disk).byteLength === 0, "empty file absent or nonempty");
 });
 
 stateCase("overwrite-truncates", "Overwriting with shorter content truncates old bytes", "a long file overwritten by x contains exactly one byte", ["stale suffix retained", "append used instead of replace"], async (t, opened) => {
   const target = `${opened.rootHandle}/truncate.txt`;
-  await opened.client.call({ type: "file.write", payload: { workspaceId: opened.workspaceId, path: target, content: "long-content-that-must-go" } });
-  await opened.client.call({ type: "file.write", payload: { workspaceId: opened.workspaceId, path: target, content: "x" } });
+  await opened.client.call({ type: "file.edit", payload: { kind: "file", workspaceId: opened.workspaceId, path: target, content: "long-content-that-must-go" } });
+  await opened.client.call({ type: "file.edit", payload: { kind: "file", workspaceId: opened.workspaceId, path: target, content: "x" } });
   t.assertions.fileEquals(opened.workspaceRoot, "truncate.txt", "x");
 });
 
 stateCase("mkdir-existing-preserved", "Creating an existing directory fails without damaging it", "the second mkdir is refused while the directory and its sentinel remain intact", ["second mkdir deletes contents", "existing directory replaced", "duplicate create silently acknowledged"], async (t, opened) => {
   const disk = path.join(opened.workspaceRoot, "stable-dir");
   const remote = `${opened.rootHandle}/stable-dir`;
-  await opened.client.call({ type: "file.mkdir", payload: { workspaceId: opened.workspaceId, path: remote } });
+  await opened.client.call({ type: "file.edit", payload: { kind: "folder", workspaceId: opened.workspaceId, path: remote } });
   writeFileSync(path.join(disk, "sentinel"), "keep");
   let refused = false;
   try {
-    await opened.client.call({ type: "file.mkdir", payload: { workspaceId: opened.workspaceId, path: remote } });
+    await opened.client.call({ type: "file.edit", payload: { kind: "folder", workspaceId: opened.workspaceId, path: remote } });
   } catch {
     refused = true;
   }
@@ -135,7 +135,7 @@ stateCase("mkdir-existing-preserved", "Creating an existing directory fails with
 
 stateCase("copy-preserves-source", "Copy duplicates bytes without changing the source", "source and destination both contain the exact multiline payload", ["copy implemented as move", "source truncated", "destination differs"], async (t, opened) => {
   writeFileSync(path.join(opened.workspaceRoot, "source.txt"), "one\ntwo\n");
-  await opened.client.call({ type: "file.copy", payload: { workspaceId: opened.workspaceId, from: `${opened.rootHandle}/source.txt`, to: `${opened.rootHandle}/copy.txt` } });
+  await opened.client.call({ type: "file.edit", payload: { kind: "transfer", workspaceId: opened.workspaceId, from: `${opened.rootHandle}/source.txt`, to: `${opened.rootHandle}/copy.txt` } });
   t.assertions.fileEquals(opened.workspaceRoot, "source.txt", "one\ntwo\n");
   t.assertions.fileEquals(opened.workspaceRoot, "copy.txt", "one\ntwo\n");
 });
@@ -143,7 +143,7 @@ stateCase("copy-preserves-source", "Copy duplicates bytes without changing the s
 stateCase("move-preserves-bytes", "Move transfers exact bytes and removes only the source", "destination matches a binary-safe text payload and source is absent", ["move becomes copy", "move rewrites content"], async (t, opened) => {
   const payload = "α\nβ\n🧬\n";
   writeFileSync(path.join(opened.workspaceRoot, "before.txt"), payload);
-  await opened.client.call({ type: "file.move", payload: { workspaceId: opened.workspaceId, from: `${opened.rootHandle}/before.txt`, to: `${opened.rootHandle}/after.txt` } });
+  await opened.client.call({ type: "file.edit", payload: { kind: "transfer", moveSource: true, workspaceId: opened.workspaceId, from: `${opened.rootHandle}/before.txt`, to: `${opened.rootHandle}/after.txt` } });
   t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, "before.txt")), "move kept source");
   t.assertions.fileEquals(opened.workspaceRoot, "after.txt", payload);
 });
@@ -153,7 +153,7 @@ stateCase("bulk-delete-mixed-tree", "Bulk delete removes files and a populated d
   writeFileSync(path.join(opened.workspaceRoot, "tree", "nested", "a.txt"), "a");
   writeFileSync(path.join(opened.workspaceRoot, "single.txt"), "single");
   writeFileSync(path.join(opened.workspaceRoot, "keep.txt"), "keep");
-  await opened.client.call({ type: "file.delete", payload: { workspaceId: opened.workspaceId, paths: [`${opened.rootHandle}/tree`, `${opened.rootHandle}/single.txt`] } });
+  await opened.client.call({ type: "file.edit", payload: { kind: "remove", workspaceId: opened.workspaceId, paths: [`${opened.rootHandle}/tree`, `${opened.rootHandle}/single.txt`] } });
   t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, "tree")) && !existsSync(path.join(opened.workspaceRoot, "single.txt")), "requested paths survived");
   t.assertions.fileEquals(opened.workspaceRoot, "keep.txt", "keep");
 });
@@ -217,7 +217,7 @@ defineSpecialty({
           disabledAgentIds: [...(before.agentPreferences?.disabledAgentIds ?? []), "genet"],
         } },
       });
-      t.assertions.assert(settings?.type === "settings", "could not disable the original route");
+      t.assertions.assert(settings?.type === "ack", "could not disable the original route");
       const retried = await opened.client.call(request);
       t.assertions.assert(retried?.type === "session" && retried.data.id === committedId,
         "a confirmed commit could not be retrieved after its route was disabled");
@@ -251,7 +251,7 @@ defineSpecialty({
   resources: { environments: 1, cpu: 1, memoryMb: 1024, io: 1, browser: 0 },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   surfaces: ["daemon", "workbench-client", "tcp"],
-  productInterfaces: ["agentSpace.configure", "workspace.list", "genet daemon"],
+  productInterfaces: ["agentSpace.configure", "agentSpace.receipt", "workspace.list", "genet daemon"],
 }, async t => {
   let opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   const stop = async () => {
@@ -313,9 +313,25 @@ defineSpecialty({
     t.assertions.assert(latest?.revision === 2, "competing writes did not leave exactly one newer revision");
     await stop();
     opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
-    const replay = await opened.client.call(request);
-    t.assertions.assert(replay?.type === "workspace" && replay.data.agentSpace?.revision === 1
-      && replay.data.agentSpace.lifecycle === "persistent", "replay did not return the original registration");
+    const receipt = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo | null>("agentSpace.receipt", {
+      workspaceId: opened.workspaceId, actionId: request.payload.actionId,
+    });
+    t.assertions.assert(receipt?.agentSpace?.revision === 1 && receipt.agentSpace.lifecycle === "persistent",
+      "reading the saved receipt after restart did not return the original registration");
+    t.assertions.assert(await opened.client.readObject("agentSpace.receipt", {
+      workspaceId: opened.workspaceId, actionId: "not-a-committed-action",
+    }) === null, "an unknown receipt looked committed");
+    const { workspaceId, actionId, operation, expectedRevision } = request.payload;
+    const cli = (args: string[]) => runGenetAsync(opened.daemon.genet, args, opened.daemon.env);
+    const synced = await cli(["sync", "agentSpace.receipt", "--query", JSON.stringify({workspaceId, actionId})]);
+    const fromSync = parseJson(synced.stdout) as { type?: string; data?: {receipt?: {agentSpace?: {revision?: number}}} };
+    t.assertions.assert(synced.code === 0 && fromSync.type === "sync" && fromSync.data?.receipt?.agentSpace?.revision === 1,
+      "generic sync could not retrieve the committed AgentSpace receipt");
+    const replay = await cli(["call", "agentSpace.configure", "--args", JSON.stringify({workspaceId, operation}),
+      "--if-token", String(expectedRevision), "--op-id", actionId]);
+    const fromCall = parseJson(replay.stdout) as {type?: string; data?: {agentSpace?: {revision?: number; lifecycle?: string}}};
+    t.assertions.assert(replay.code === 0 && fromCall.type === "workspace" && fromCall.data?.agentSpace?.revision === 1
+      && fromCall.data.agentSpace.lifecycle === "persistent", "generic call did not return the original registration");
     const [conflict] = await Promise.allSettled([opened.client.call({
       ...request, payload: { ...request.payload, operation: { kind: "setLifecycle", lifecycle: "pooled" } },
     })]);

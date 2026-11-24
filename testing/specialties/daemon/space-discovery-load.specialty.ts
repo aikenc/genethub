@@ -94,7 +94,7 @@ defineSpecialty({
     t.note(`spaces=192 declaredDirectories=576 history=${expected.size} lists=${completedLists} smallSamples=${samples.length} smallP95Ms=${Math.round(p95)} smallMaxMs=${Math.round(samples.at(-1)!)} timerTicks=${count}`);
     t.assertions.assert(samples.length >= 10 && p95 < 1000 && samples.at(-1)! < 3000, "small requests stalled under catalog load");
 
-    await opened.client.call({ type: "workspace.remove", payload: { workspaceId: removed.id } });
+    await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: removed.id } });
     lay(roots[0]!, "load-0-edited", ["assets", "src", "new"]);
     await t.tools.waitUntil(() => saved().some(w => w.id === first.id && w.name === "load-0-edited"), 30_000);
     // Force another observable scan by changing a different descriptor, then

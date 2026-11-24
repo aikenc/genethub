@@ -299,9 +299,7 @@ pub struct AgentComponentEntry {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LegacyPipeSpaceEntry {
     workspace_id: String,
-    #[serde(default)]
     parent_workspace_id: Option<String>,
-    #[serde(default)]
     worker_role: Option<String>,
     lifecycle: String,
 }
@@ -366,6 +364,16 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
+    }
+
+    pub(crate) fn agent_space_receipt(
+        &self,
+        workspace_id: &str,
+        action_id: &str,
+    ) -> Option<&AgentSpaceReceipt> {
+        self.agent_space_receipts
+            .iter()
+            .find(|receipt| receipt.id == action_id && receipt.workspace.id == workspace_id)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -635,11 +643,9 @@ pub struct MachineState {
     pub machine_id: String,
     pub secret: String,
     /// Set once the machine is enrolled with a Hub.
-    #[serde(default)]
     pub enrollment: Option<Enrollment>,
     /// Set once the owner points this machine at a relay to be reachable from
     /// outside. Independent of `enrollment`: self-hosting needs no Hub.
-    #[serde(default)]
     pub rendezvous: Option<Rendezvous>,
 }
 
@@ -648,7 +654,6 @@ pub struct MachineState {
 #[serde(rename_all = "camelCase")]
 pub struct Rendezvous {
     pub relay_url: String,
-    #[serde(default)]
     pub join_token: Option<String>,
     #[serde(default = "default_remote_channel_count")]
     pub channel_count: u8,
@@ -675,7 +680,6 @@ pub struct Enrollment {
     /// local workspace registry is recreated, the daemon must still be able to
     /// name the generation it is replacing. Without that compare-and-swap an
     /// old process could overwrite a newer registry snapshot.
-    #[serde(default)]
     pub workspace_catalog_generation: Option<String>,
 }
 

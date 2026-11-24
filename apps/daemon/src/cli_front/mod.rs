@@ -3,7 +3,6 @@
 //! The native CLI now forwards argv here through loopback `POST /cli`.
 //! See `docs/cli-thin-forwarder.md`.
 
-mod client;
 mod converse;
 mod desktop;
 mod file;
@@ -260,11 +259,15 @@ async fn dispatch(args: Vec<String>) -> i32 {
             | None => Box::pin(query::run(&args, &selection)).await,
             Some(_) => Box::pin(converse::session(&args[1..], &selection)).await,
         },
-        Some("provider") => Box::pin(provider::run(&args[1..], &selection)).await,
+        Some("provider") => output::fail(output::CliFailure::invalid_args(
+            "genet provider <list|configure|get|verify>",
+        )),
         Some("agent") => Box::pin(converse::agent(&args[1..], &selection)).await,
         Some("shell") => Box::pin(shell::shell(&args[1..], &selection)).await,
         Some("file") => Box::pin(file::file(&args[1..], &selection)).await,
-        Some("client") => Box::pin(client::run(&args[1..], &selection)).await,
+        Some("client") => {
+            output::fail(output::CliFailure::invalid_args("genet schema client.list"))
+        }
         Some("speech") => output::fail(output::CliFailure::invalid_args(
             "genet speech runtime <status|probe|register|unregister>",
         )),

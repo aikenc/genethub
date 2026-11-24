@@ -26,7 +26,7 @@ vi.mock("../protocol/summary-directory", async (original) => {
 
 type PickerRequest = Request | { type: "hub-status" | "settings" } | { type: "directory.list"; payload: { path: string | null } };
 
-function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: never) => Reply>>) {
+function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: never) => Reply | {type: "settings"; data: import("@genehub/proto").Settings}>>) {
   const calls: PickerRequest[] = [];
   let onState: ((state: string) => void) | undefined;
   let connectionState = "connecting";

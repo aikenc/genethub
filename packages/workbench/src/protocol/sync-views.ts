@@ -1,9 +1,10 @@
 import type {
   FileNode, GitStatus, CatalogSessionRef,
-  CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncRead, Request, Reply,
+  CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SyncBatch, SyncRead, Reply,
 } from "@genehub/proto";
 import routes from "@genehub/proto/sync-registry" with { type: "json" };
 import { DataPlaneError } from "../dataplane";
+import type { CallRequest } from "./codec";
 import { applySyncUpdate } from "./sync";
 
 export function fileTreeFromSync(objects: ReadonlyMap<string, unknown>): FileNode {
@@ -113,7 +114,7 @@ export function requestNameForView(scope: string, hasQuery: boolean): string | u
   return queryName || Object.entries(routes.reads).find(([, value]) => value === scope)?.[0];
 }
 
-export function syncReadForRequest(request: Request): SyncRead | undefined {
+export function syncReadForRequest(request: CallRequest): SyncRead | undefined {
   const scope = (routes.reads as Record<string, string>)[request.type]
     ?? (routes.history.includes(request.type) ? request.type : undefined);
   if (typeof scope === "string") {

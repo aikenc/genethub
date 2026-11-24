@@ -95,8 +95,8 @@ pressureCase(
     }));
     const replies = await Promise.all(
       entries.map((entry) => opened.client.call({
-        type: "file.write",
-        payload: { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/${entry.path}`, content: entry.content },
+        type: "file.edit",
+        payload: { kind: "file", workspaceId: opened.workspaceId, path: `${opened.rootHandle}/${entry.path}`, content: entry.content },
       })),
     );
     t.assertions.assert(replies.every((reply) => reply?.type === "ack"), "parallel file.write did not fully acknowledge");
@@ -114,8 +114,8 @@ pressureCase(
       `BEGIN-${index}\n${String(index).repeat(2_000 + index * 31)}\nEND-${index}\n`);
     const replies = await Promise.all(
       payloads.map((content) => opened.client.call({
-        type: "file.write",
-        payload: { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/contended.txt`, content },
+        type: "file.edit",
+        payload: { kind: "file", workspaceId: opened.workspaceId, path: `${opened.rootHandle}/contended.txt`, content },
       })),
     );
     t.assertions.assert(replies.every((reply) => reply?.type === "ack"), "contended write was not acknowledged");

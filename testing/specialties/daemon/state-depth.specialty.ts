@@ -79,8 +79,7 @@ daemonCase(
     writeFileSync(sentinel, "user data must survive\n");
     await withWorkspace(t, async (opened) => {
       await opened.client.call({
-        type: "workspace.remove",
-        payload: { workspaceId: opened.workspaceId },
+        type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: opened.workspaceId },
       });
       const listed = await opened.client.call({ type: "workspace.list" });
       t.assertions.assert(
@@ -103,25 +102,25 @@ daemonCase(
       const original = `${directory}/original.txt`;
       const copied = `${directory}/copied.txt`;
       const moved = `${directory}/moved.txt`;
-      await opened.client.call({ type: "file.mkdir", payload: { workspaceId: opened.workspaceId, path: directory } });
+      await opened.client.call({ type: "file.edit", payload: { kind: "folder", workspaceId: opened.workspaceId, path: directory } });
       await opened.client.call({
-        type: "file.write",
-        payload: { workspaceId: opened.workspaceId, path: original, content: "exact bytes\nsecond line\n" },
+        type: "file.edit",
+        payload: { kind: "file", workspaceId: opened.workspaceId, path: original, content: "exact bytes\nsecond line\n" },
       });
       await opened.client.call({
-        type: "file.copy",
-        payload: { workspaceId: opened.workspaceId, from: original, to: copied },
+        type: "file.edit",
+        payload: { kind: "transfer", workspaceId: opened.workspaceId, from: original, to: copied },
       });
       t.assertions.fileEquals(opened.workspaceRoot, "nested/copied.txt", "exact bytes\nsecond line\n");
       await opened.client.call({
-        type: "file.move",
-        payload: { workspaceId: opened.workspaceId, from: copied, to: moved },
+        type: "file.edit",
+        payload: { kind: "transfer", moveSource: true, workspaceId: opened.workspaceId, from: copied, to: moved },
       });
       t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, "nested/copied.txt")), "move kept source");
       t.assertions.fileEquals(opened.workspaceRoot, "nested/moved.txt", "exact bytes\nsecond line\n");
       await opened.client.call({
-        type: "file.delete",
-        payload: { workspaceId: opened.workspaceId, paths: [original, moved] },
+        type: "file.edit",
+        payload: { kind: "remove", workspaceId: opened.workspaceId, paths: [original, moved] },
       });
       t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, "nested/original.txt")), "delete kept original");
       t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, "nested/moved.txt")), "delete kept moved file");
@@ -145,8 +144,8 @@ daemonCase(
       for (const candidate of hostile) {
         try {
           await opened.client.call({
-            type: "file.write",
-            payload: { workspaceId: opened.workspaceId, path: candidate, content: "escaped" },
+            type: "file.edit",
+            payload: { kind: "file", workspaceId: opened.workspaceId, path: candidate, content: "escaped" },
           });
         } catch {
           // Refusal may be a protocol error or a closed request; disk is the oracle.
@@ -263,8 +262,8 @@ daemonCase(
       await Promise.all(
         writes.map((item) =>
           opened.client.call({
-            type: "file.write",
-            payload: {
+            type: "file.edit",
+            payload: { kind: "file",
               workspaceId: opened.workspaceId,
               path: `${opened.rootHandle}/${item.relative}`,
               content: item.content,
@@ -284,11 +283,11 @@ daemonCase(
   ["authorization trusts stale workspace handles", "removed workspace remains a mutation capability"],
   async (t) => {
     await withWorkspace(t, async (opened) => {
-      await opened.client.call({ type: "workspace.remove", payload: { workspaceId: opened.workspaceId } });
+      await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: opened.workspaceId } });
       try {
         await opened.client.call({
-          type: "file.write",
-          payload: {
+          type: "file.edit",
+          payload: { kind: "file",
             workspaceId: opened.workspaceId,
             path: `${opened.rootHandle}/after-remove.txt`,
             content: "must not exist",

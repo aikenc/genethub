@@ -80,38 +80,14 @@ pub enum Request {
     #[serde(rename = "session.create", rename_all = "camelCase")]
     SessionCreate {
         /// Stable creation operation, scoped to the durable workspace.
-        #[serde(default)]
         #[ts(optional)]
         creation_id: Option<String>,
         workspace_id: String,
         #[serde(flatten)]
         route: SessionCreationRoute,
-        #[serde(default)]
         title: Option<String>,
         /// Relative to the workspace root or an absolute path within its folders.
-        #[serde(default)]
         cwd: Option<String>,
-    },
-    /// Mounts, configures or removes one responsibility on an already-open,
-    /// PipeBuilder-verified AgentSpace, or moves it in the ownership tree.
-    ///
-    /// This never creates files and never provisions a Space. Exactly one
-    /// operation is applied per call, under `expectedRevision`; a Space that
-    /// was never registered starts at revision `0`.
-    #[serde(rename = "agentSpace.configure", rename_all = "camelCase")]
-    AgentSpaceConfigure {
-        workspace_id: String,
-        #[ts(type = "number")]
-        expected_revision: u64,
-        operation: AgentSpaceOperation,
-        /// Required when the caller is a SessionController; omitted for a
-        /// direct authenticated Human UI action.
-        #[serde(default)]
-        #[ts(optional)]
-        plan_digest: Option<String>,
-        #[serde(default)]
-        #[ts(optional)]
-        action_id: Option<String>,
     },
     /// Creates the immutable challenge used before an Agent-driven
     /// Component/Parent/lifecycle mutation.
@@ -124,7 +100,6 @@ pub enum Request {
     },
     #[serde(rename = "session.list", rename_all = "camelCase")]
     SessionList {
-        #[serde(default)]
         workspace_id: Option<String>,
         #[serde(default)]
         include_archived: bool,
@@ -143,7 +118,6 @@ pub enum Request {
     #[serde(rename = "session.changes", rename_all = "camelCase")]
     SessionChanges {
         workspace_ids: Vec<String>,
-        #[serde(default)]
         since: Option<String>,
         #[serde(default)]
         include_archived: bool,
@@ -156,13 +130,10 @@ pub enum Request {
     SessionGet {
         session_id: String,
         /// Metadata and current state only; replies with Session, not Snapshot.
-        #[serde(default)]
         #[ts(optional)]
         summary_only: Option<bool>,
-        #[serde(default)]
         #[ts(optional)]
         recent_rounds: Option<u32>,
-        #[serde(default)]
         #[ts(optional)]
         before_item_id: Option<String>,
     },
@@ -200,38 +171,28 @@ pub enum Request {
     #[serde(rename = "session.inspect", rename_all = "camelCase")]
     SessionInspect {
         session_id: String,
-        #[serde(default)]
         through_round_id: Option<String>,
     },
     #[serde(rename = "session.narrative", rename_all = "camelCase")]
     SessionNarrative {
         session_id: String,
-        #[serde(default)]
         through_round_id: Option<String>,
         /// Exact item lookup. Mutually exclusive with `cursor` on the CLI.
-        #[serde(default)]
         item_id: Option<String>,
-        #[serde(default)]
         cursor: Option<String>,
-        #[serde(default)]
         limit: Option<u32>,
     },
     #[serde(rename = "session.rounds", rename_all = "camelCase")]
     SessionRounds {
         session_id: String,
-        #[serde(default)]
         through_round_id: Option<String>,
-        #[serde(default)]
         cursor: Option<String>,
-        #[serde(default)]
         limit: Option<u32>,
     },
     #[serde(rename = "session.context", rename_all = "camelCase")]
     SessionContext {
         session_id: String,
-        #[serde(default)]
         through_round_id: Option<String>,
-        #[serde(default)]
         #[ts(type = "number")]
         token_budget: Option<u64>,
     },
@@ -239,9 +200,7 @@ pub enum Request {
     RoundTrunkList {
         session_id: String,
         round_id: String,
-        #[serde(default)]
         cursor: Option<String>,
-        #[serde(default)]
         limit: Option<u32>,
     },
     #[serde(rename = "round.trunk.get", rename_all = "camelCase")]
@@ -288,7 +247,6 @@ pub enum Request {
         /// Deprecated wire field. Current clients always send `null`; Preview
         /// locators are rebound in the workbench from relative/absolute paths.
         /// Kept so older clients remain deserializable.
-        #[serde(default)]
         artifact_preview_base_url: Option<String>,
         /// Claims this message as a continuation of a round left open by an
         /// interrupt, rather than a new one. Only interrupts need this: the
@@ -297,7 +255,6 @@ pub enum Request {
         /// analysis substrate proposal §3.2). Absent, unknown, or naming a
         /// round that already ended, this is treated as a new round — a
         /// wrong stitch is a worse failure than an extra round.
-        #[serde(default)]
         continues_round: Option<String>,
         /// The Agent Session that wrote this message, declared by its daemon
         /// when it forwards the send to another machine. A local Agent caller's
@@ -360,7 +317,6 @@ pub enum Request {
     #[serde(rename = "session.importList", rename_all = "camelCase")]
     SessionImportList {
         workspace_id: String,
-        #[serde(default)]
         limit: Option<u32>,
     },
     /// Imports one candidate from the most recent discovery pass. The opaque
@@ -442,27 +398,20 @@ pub enum Request {
         provider_id: String,
         /// `None` preserves the key only at the same endpoint/protocol; changing
         /// either without a supplied key clears it. An empty string clears it.
-        #[serde(default)]
         api_key: Option<String>,
-        #[serde(default)]
         base_url: Option<String>,
         /// What to call it on screen, for a provider the user is adding.
-        #[serde(default)]
         label: Option<String>,
         /// `openai` | `anthropic`, when the address does not belong to a
         /// provider we already know the shape of.
-        #[serde(default)]
         dialect: Option<String>,
         /// Models by hand, for an endpoint that cannot list its own.
-        #[serde(default)]
         models: Option<Vec<String>>,
         /// Explicit input support by model id. Entries override discovery.
-        #[serde(default)]
         #[ts(optional)]
         model_inputs: Option<std::collections::BTreeMap<String, Vec<String>>>,
         /// Replaces the user's entry for each named model; an empty object
         /// removes it, returning that model to discovery and endpoint rules.
-        #[serde(default)]
         #[ts(optional)]
         model_capabilities: Option<std::collections::BTreeMap<String, crate::ModelCapabilities>>,
     },
@@ -485,7 +434,6 @@ pub enum Request {
     SpeechSettingsSetQwen3 {
         /// Selects the deterministic no-model protocol Stub. Optional so an
         /// older client changing prompt terms does not change runtime mode.
-        #[serde(default)]
         #[ts(optional)]
         stub_enabled: Option<bool>,
         context_enabled: bool,
@@ -494,18 +442,13 @@ pub enum Request {
         collect_corrections: bool,
         /// Required when changing project-local correction consent. Optional
         /// for wire compatibility with clients that only change prompt terms.
-        #[serde(default)]
         #[ts(optional)]
         workspace_id: Option<String>,
     },
-    /// User-triggered check of the active Qwen3 runtime adapter.
-    #[serde(rename = "speech.runtime.probe")]
-    SpeechRuntimeProbe,
     /// Registers or removes the one trusted machine-local community adapter.
     /// The daemon accepts this mutation only over its loopback transport.
     #[serde(rename = "speech.runtime.configure", rename_all = "camelCase")]
     SpeechRuntimeConfigure {
-        #[serde(default)]
         command: Option<String>,
         #[serde(default)]
         args: Vec<String>,
@@ -520,10 +463,8 @@ pub enum Request {
         context_snapshot_id: String,
         candidates: Vec<SpeechCandidate>,
         selected_candidate_id: String,
-        #[serde(default)]
         #[ts(optional)]
         rejected_candidate_id: Option<String>,
-        #[serde(default)]
         #[ts(optional)]
         scope: Option<SpeechFeedbackScope>,
         score_kind: SpeechScoreKind,
@@ -559,7 +500,6 @@ pub enum Request {
     #[serde(rename = "hub.pair", rename_all = "camelCase")]
     HubPair {
         hub_url: String,
-        #[serde(default)]
         display_name: Option<String>,
     },
     /// Pairs with a temporary identity the Hub creates on the spot, so trying
@@ -567,7 +507,6 @@ pub enum Request {
     #[serde(rename = "hub.trial", rename_all = "camelCase")]
     HubTrial {
         hub_url: String,
-        #[serde(default)]
         display_name: Option<String>,
     },
     /// A fresh one-time link into this machine's identity, to open elsewhere.
@@ -617,10 +556,8 @@ pub enum Request {
     #[serde(rename = "device.remoteAttach", rename_all = "camelCase")]
     DeviceRemoteAttach {
         relay_url: String,
-        #[serde(default)]
         join_token: Option<String>,
         /// Independent node uplinks, 1..4. Omission preserves one-channel access.
-        #[serde(default)]
         #[ts(optional)]
         channel_count: Option<u8>,
     },
@@ -640,27 +577,14 @@ pub enum Request {
     WorkspaceCreate { root: String, name: String },
     #[serde(rename = "workspace.rename", rename_all = "camelCase")]
     WorkspaceRename { workspace_id: String, name: String },
-    /// Hides a workspace registration while retaining its identity and history.
-    ///
-    /// Without `terminate` a project whose sessions are still running or
-    /// waiting is refused. With it the daemon first terminates the project
-    /// exactly as `workspace.terminate` does, then removes it.
-    #[serde(rename = "workspace.remove", rename_all = "camelCase")]
-    WorkspaceRemove {
+    /// Change the project's runnable registration. Removing preserves files and history.
+    #[serde(rename = "workspace.lifecycle", rename_all = "camelCase")]
+    WorkspaceLifecycle {
         workspace_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation: WorkspaceLifecycle,
         #[ts(optional)]
-        terminate: Option<bool>,
+        stop: Option<bool>,
     },
-    /// Stops every session of a project and its members and keeps them
-    /// stopped: until `workspace.resume`, the daemon starts no Agent turn,
-    /// session or timer hook there, whoever asks.
-    #[serde(rename = "workspace.terminate", rename_all = "camelCase")]
-    WorkspaceTerminate { workspace_id: String },
-    /// Lifts `workspace.terminate`. Nothing restarts by itself: a session
-    /// runs again only when it is next sent a message.
-    #[serde(rename = "workspace.resume", rename_all = "camelCase")]
-    WorkspaceResume { workspace_id: String },
     /// Creates a folder on the daemon machine (project picker, outside a workspace).
     #[serde(rename = "directory.mkdir", rename_all = "camelCase")]
     DirectoryMkdir { parent: String, name: String },
@@ -675,47 +599,21 @@ pub enum Request {
     /// Ask for the listed items (or every recommended one when `ids` is absent).
     #[serde(rename = "access.request", rename_all = "camelCase")]
     AccessRequest {
-        #[serde(default)]
         #[ts(optional)]
         ids: Option<Vec<String>>,
     },
 
-    // -- files -------------------------------------------------------------
-    #[serde(rename = "file.write", rename_all = "camelCase")]
-    FileWrite {
+    /// Apply an edit within a registered workspace root or transfer between paths in that root.
+    #[serde(rename = "file.edit", rename_all = "camelCase")]
+    FileEdit {
         workspace_id: String,
-        path: String,
-        content: String,
+        #[serde(flatten)]
+        edit: FileEdit,
     },
-    /// Creates a directory inside a registered workspace.
-    #[serde(rename = "file.mkdir", rename_all = "camelCase")]
-    FileMkdir { workspace_id: String, path: String },
-    /// Copies a file or directory tree within a workspace (`to` is the full destination path).
-    #[serde(rename = "file.copy", rename_all = "camelCase")]
-    FileCopy {
-        workspace_id: String,
-        from: String,
-        to: String,
-    },
-    /// Moves or renames a file or directory within a workspace.
-    #[serde(rename = "file.move", rename_all = "camelCase")]
-    FileMove {
-        workspace_id: String,
-        from: String,
-        to: String,
-    },
-    /// Deletes files and/or directories (recursive) inside a workspace.
-    #[serde(rename = "file.delete", rename_all = "camelCase")]
-    FileDelete {
-        workspace_id: String,
-        paths: Vec<String>,
-    },
-
     // -- git ---------------------------------------------------------------
     #[serde(rename = "git.diff", rename_all = "camelCase")]
     GitDiff {
         workspace_id: String,
-        #[serde(default)]
         path: Option<String>,
     },
     #[serde(rename = "git.commit", rename_all = "camelCase")]
@@ -754,6 +652,52 @@ pub enum Request {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "index.ts", tag = "kind", rename_all = "camelCase")]
+pub enum FileEdit {
+    File {
+        path: String,
+        content: String,
+    },
+    Folder {
+        path: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Transfer {
+        from: String,
+        to: String,
+        #[ts(optional)]
+        move_source: Option<bool>,
+    },
+    Remove {
+        paths: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub enum WorkspaceLifecycle {
+    Remove,
+    Terminate,
+    Resume,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "index.ts")]
+pub struct AgentSpaceConfigureArgs {
+    pub workspace_id: String,
+    #[ts(type = "number")]
+    pub expected_revision: u64,
+    pub operation: AgentSpaceOperation,
+    #[ts(optional)]
+    pub plan_digest: Option<String>,
+    #[ts(optional)]
+    pub action_id: Option<String>,
+}
+
 /// Successful payloads, one per request that returns something.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", content = "data", rename_all = "camelCase")]
@@ -785,10 +729,8 @@ pub enum Reply {
     Invite(DeviceInvite),
     Claimed(DeviceCredential),
     RemoteAccess(RemoteAccess),
-    Settings(Settings),
     ProviderOperation(crate::ProviderOperationReceipt),
     SpeechCapabilities(SpeechCapabilities),
-    SpeechRuntimeStatus(SpeechRuntimeStatus),
     SpeechFeedbackReceipt(SpeechFeedbackReceipt),
     Update(UpdateStatus),
     Session(SessionSummary),
@@ -922,7 +864,6 @@ pub struct CatalogScopeError {
 #[ts(export, export_to = "index.ts", untagged)]
 pub enum ForkDestination {
     Explicit {
-        #[serde(default)]
         #[ts(optional)]
         target: Option<ForkTarget>,
     },
@@ -941,17 +882,12 @@ pub enum SessionCreationRoute {
     #[serde(rename_all = "camelCase")]
     Concrete {
         agent_id: String,
-        #[serde(default)]
         model_id: Option<String>,
-        #[serde(default)]
         #[ts(optional)]
         effort_id: Option<String>,
-        #[serde(default)]
         #[ts(optional)]
         fast: Option<bool>,
-        #[serde(default)]
         mode_id: Option<String>,
-        #[serde(default)]
         #[ts(optional)]
         runtime_values: Option<std::collections::BTreeMap<String, String>>,
     },
@@ -1029,7 +965,6 @@ pub enum AgentSpaceOperation {
     SetComponent {
         component_id: String,
         enabled: bool,
-        #[serde(default)]
         role: Option<String>,
     },
     /// Unmounts a component. Its session-scope history stays on disk; only
@@ -1039,10 +974,7 @@ pub enum AgentSpaceOperation {
     /// Moves the Space in the ownership tree, or detaches it into a project
     /// root when the parent is absent.
     #[serde(rename_all = "camelCase")]
-    SetParent {
-        #[serde(default)]
-        parent_workspace_id: Option<String>,
-    },
+    SetParent { parent_workspace_id: Option<String> },
     #[serde(rename_all = "camelCase")]
     SetLifecycle { lifecycle: String },
 }

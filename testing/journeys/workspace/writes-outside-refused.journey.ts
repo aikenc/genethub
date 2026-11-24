@@ -24,8 +24,8 @@ defineJourney(
         await t.assertions.expectProtocolCode(
           () =>
             opened.client.call({
-              type: "file.write",
-              payload: { workspaceId: opened.workspaceId, path: filePath, content: "owned" },
+              type: "file.edit",
+              payload: { kind: "file", workspaceId: opened.workspaceId, path: filePath, content: "owned" },
             }),
           "forbidden",
         );

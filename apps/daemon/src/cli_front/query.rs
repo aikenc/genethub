@@ -1129,18 +1129,18 @@ mod tests {
         for (argv, action, args) in [
             (
                 &["workspace", "remove", "w_1", "--terminate"][..],
-                "workspace.remove",
-                json!({"workspaceId":"w_1","terminate":true}),
+                "workspace.lifecycle",
+                json!({"workspaceId":"w_1","operation":"remove", "stop":true}),
             ),
             (
                 &["workspace", "terminate", "w_1"],
-                "workspace.terminate",
-                json!({"workspaceId":"w_1"}),
+                "workspace.lifecycle",
+                json!({"workspaceId":"w_1","operation":"terminate"}),
             ),
             (
                 &["workspace", "resume", "w_1"],
-                "workspace.resume",
-                json!({"workspaceId":"w_1"}),
+                "workspace.lifecycle",
+                json!({"workspaceId":"w_1","operation":"resume"}),
             ),
         ] {
             let words = words(argv);

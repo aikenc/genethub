@@ -1111,7 +1111,8 @@ async fn handle_protocol_identity(
 
 async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     let body = stream.read_body(MAX_RPC_BODY_BYTES).await?;
-    let mut request = match serde_json::from_slice::<genehub_proto::Call>(&body)
+    use genehub_proto::CallOperation;
+    let call = match serde_json::from_slice::<genehub_proto::Call>(&body)
         .and_then(genehub_proto::Call::decode)
     {
         Ok(request) => request,
@@ -1133,13 +1134,25 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
         request_bytes = body.len(),
         "call request decoded"
     );
-    if let (
-        Some(invite_id),
-        Request::DeviceClaim {
-            code, device_name, ..
-        },
-    ) = (services.access.bootstrap_invite.as_deref(), &request)
-    {
+    if let Some(invite_id) = services.access.bootstrap_invite.as_deref() {
+        let claim = match &call {
+            CallOperation::Legacy(request) => match request.as_ref() {
+                Request::DeviceClaim {
+                    code, device_name, ..
+                } => Some((code, device_name)),
+                _ => None,
+            },
+            CallOperation::Native(_) => None,
+        };
+        let Some((code, device_name)) = claim else {
+            return send_error(
+                stream,
+                401,
+                ErrorCode::Unauthorized,
+                "pairing sessions may only redeem their invitation",
+            )
+            .await;
+        };
         if code != invite_id {
             return send_error(
                 stream,
@@ -1166,16 +1179,6 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
         };
         return send_reply(stream, reply).await;
     }
-    if services.access.bootstrap_invite.is_some() {
-        return send_error(
-            stream,
-            401,
-            ErrorCode::Unauthorized,
-            "pairing sessions may only redeem their invitation",
-        )
-        .await;
-    }
-
     // Each endpoint owns one admission. Check its live registry entry on
     // every RPC; authorization renewal admits a fresh endpoint.
     if !services.admission_valid() {
@@ -1197,15 +1200,6 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
     // to enforce on a spawned process must be looking at the same caller the
     // gate just admitted, not at a second lookup that could disagree with it.
     let caller = services.principal();
-    if caller.is_full() {
-        if let Request::PreviewFeedback(feedback) = &mut request {
-            if services.access.workspace_handle.as_deref() == Some(feedback.workspace_id.as_str()) {
-                if let Some(local) = &services.access.workspace_id {
-                    feedback.workspace_id = local.clone();
-                }
-            }
-        }
-    }
     let span = tracing::warn_span!(
         "rpc_read_context",
         request_id = diagnostic_id(&stream.head.metadata),
@@ -1213,13 +1207,32 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
         transport = services.carrier_kind.as_str(),
         stream_id = stream.id,
     );
-    let handled = router::handle_in_workspace(
-        &services.state,
-        services.access.transport,
-        &caller,
-        Some(&services.access),
-        request,
-    )
+    let handled = async {
+        let mut request = match call {
+            CallOperation::Legacy(request) => request,
+            CallOperation::Native(action) => {
+                return router::views::execute_action(&services.state, &caller, action).await
+            }
+        };
+        if let Request::PreviewFeedback(feedback) = request.as_mut() {
+            if caller.is_full()
+                && services.access.workspace_handle.as_deref()
+                    == Some(feedback.workspace_id.as_str())
+            {
+                if let Some(local) = &services.access.workspace_id {
+                    feedback.workspace_id = local.clone();
+                }
+            }
+        }
+        router::handle_in_workspace(
+            &services.state,
+            services.access.transport,
+            &caller,
+            Some(&services.access),
+            *request,
+        )
+        .await
+    }
     .instrument(span)
     .await;
     match handled {

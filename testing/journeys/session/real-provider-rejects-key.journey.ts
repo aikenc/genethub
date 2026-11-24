@@ -1,3 +1,4 @@
+import type { Settings } from "@genehub/proto";
 import { BlockedError, defineJourney, hideHostAgentClis, seedScriptAgentRuntime } from "../../framework/public.ts";
 
 defineJourney(
@@ -37,9 +38,9 @@ defineJourney(
           `real DeepSeek could not be reached: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
-      t.assertions.assert(saved?.type === "settings", `setProvider returned ${saved?.type}`);
+      t.assertions.assert(saved?.type === "ack", `setProvider returned ${saved?.type}`);
       const provider =
-        saved?.type === "settings" ? saved.data.providers.find((item) => item.id === "deepseek") : undefined;
+        saved?.type === "ack" ? (await opened.client.readObject<Settings>("settings")).providers.find((item) => item.id === "deepseek") : undefined;
       t.assertions.assert(
         provider?.baseUrl === "https://api.deepseek.com/v1",
         `a key saved for DeepSeek must be pointed at DeepSeek, got ${provider?.baseUrl}`,

@@ -124,7 +124,7 @@ defineSpecialty(meta("session-locks-release-in-wasm", "Deleting sessions and det
     const second = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     const secondWriter = path.join(opened.workspaceRoot, ".genethub", "sessions", second, "writer.lock");
     t.assertions.assert(await externalLock(t, owner) === 1 && await externalLock(t, secondWriter) === 1, "live workspace locks did not exclude another process");
-    await opened.client.call({ type: "workspace.remove", payload: { workspaceId: opened.workspaceId } });
+    await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: opened.workspaceId } });
     await t.tools.waitUntil(() => openLockDescriptors(pid, owner) === 0 && openLockDescriptors(pid, secondWriter) === 0, 5000);
     t.assertions.assert(await externalLock(t, owner) === 0 && await externalLock(t, secondWriter) === 0, "detached workspace still excludes another lock owner");
     t.assertions.assert((await opened.client.call({ type: "workspace.list" }))?.type === "workspaces", "daemon died to release its locks");

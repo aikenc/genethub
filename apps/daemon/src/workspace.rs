@@ -48,11 +48,7 @@ impl AgentSpaceAction {
     }
 
     fn receipt(&self, config: &Config, workspace_id: &str) -> Result<Option<WorkspaceInfo>> {
-        let receipt = config
-            .agent_space_receipts
-            .iter()
-            .find(|record| record.id == self.id && record.workspace.id == workspace_id);
-        match receipt {
+        match config.agent_space_receipt(workspace_id, &self.id) {
             Some(record) if record.request_digest != self.digest => Err(AgentSpaceConflict(
                 "AgentSpace action id is bound to a different request".into(),
             )
@@ -1587,12 +1583,6 @@ impl Workspaces {
         removal_ids(&entries, &config, id)
     }
 
-    /// Removes registration only, preserving files and conversations.
-    pub async fn remove(&self, id: &str) -> Result<Vec<WorkspaceInfo>> {
-        let planned = self.removal_plan(id).await?;
-        self.remove_planned(id, &planned).await
-    }
-
     /// Commit an activity-checked subtree in one durable config write. A changed
     /// tree must be checked again; never silently remove a newly added member.
     pub async fn remove_planned(&self, id: &str, checked: &[String]) -> Result<Vec<WorkspaceInfo>> {
@@ -1601,37 +1591,31 @@ impl Workspaces {
         let planned = removal_ids(&entries, &config, id)?;
         if planned
             .iter()
-            .all(|id| entries.get(id).is_some_and(|entry| entry.removed))
+            .any(|id| entries.get(id).is_some_and(|entry| !entry.removed))
         {
-            return Ok(active_descriptions(
-                entries.values(),
-                &config,
-                &self.config_path,
-                &self.terminations.lock().expect("never poisoned"),
-            ));
-        }
-        if planned != checked {
-            anyhow::bail!("project membership changed; refresh and retry removal");
-        }
-        let mut next = config.clone();
-        for id in &planned {
-            let saved = next
-                .workspaces
-                .iter_mut()
-                .find(|entry| entry.id == *id)
-                .ok_or_else(|| anyhow!("workspace {id} is missing from config"))?;
-            saved.removed = true;
-        }
-        next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
-        next.save(&self.config_path)?;
-        *config = next;
-        for id in &planned {
-            if let Some(entry) = entries.get_mut(id) {
-                entry.removed = true;
+            if planned != checked {
+                anyhow::bail!("project membership changed; refresh and retry removal");
             }
-            self.homes.detach(id);
+            let mut next = config.clone();
+            for id in &planned {
+                let saved = next
+                    .workspaces
+                    .iter_mut()
+                    .find(|entry| entry.id == *id)
+                    .ok_or_else(|| anyhow!("workspace {id} is missing from config"))?;
+                saved.removed = true;
+            }
+            next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
+            next.save(&self.config_path)?;
+            *config = next;
+            for id in &planned {
+                if let Some(entry) = entries.get_mut(id) {
+                    entry.removed = true;
+                }
+                self.homes.detach(id);
+            }
+            self.changed.notify_one();
         }
-        self.changed.notify_one();
         Ok(active_descriptions(
             entries.values(),
             &config,
@@ -1680,18 +1664,10 @@ impl Workspaces {
             }
         }
         let marked = read_termination(root);
-        let at = if terminated {
-            let at = marked.unwrap_or_else(crate::session::store::now_ms);
-            if marked.is_none() {
-                write_termination(root, Some(at))?;
-            }
-            Some(at)
-        } else {
-            if marked.is_some() {
-                write_termination(root, None)?;
-            }
-            None
-        };
+        let at = terminated.then(|| marked.unwrap_or_else(crate::session::store::now_ms));
+        if marked != at {
+            write_termination(root, at)?;
+        }
         let mut terminations = self.terminations.lock().expect("never poisoned");
         match at {
             Some(at) => terminations.insert(root.clone(), at),
@@ -2867,7 +2843,8 @@ mod tests {
         let opened = spaces.open(&project, None).await.unwrap();
         crate::config::fail_next_private_save(&config_path);
 
-        assert!(spaces.remove(&opened.id).await.is_err());
+        let planned = spaces.removal_plan(&opened.id).await.unwrap();
+        assert!(spaces.remove_planned(&opened.id, &planned).await.is_err());
         assert_eq!(spaces.get(&opened.id).await.unwrap().id, opened.id);
         assert!(!config.read().await.workspaces[0].removed);
         assert_eq!(spaces.catalog().await.revision, 1);
@@ -3421,7 +3398,11 @@ mod tests {
         );
         let opened = spaces.open(&project, None).await.unwrap();
 
-        assert!(spaces.remove(&opened.id).await.unwrap().is_empty());
+        assert!(spaces
+            .remove_planned(&opened.id, &spaces.removal_plan(&opened.id).await.unwrap())
+            .await
+            .unwrap()
+            .is_empty());
         assert!(spaces.list().await.is_empty());
         assert!(spaces.catalog().await.workspaces.is_empty());
         assert!(spaces.get(&opened.id).await.is_err());
@@ -3444,7 +3425,10 @@ mod tests {
         std::fs::create_dir(&project).unwrap();
         let spaces = workspaces(dir.path()).await;
         let opened = spaces.open(&project, None).await.unwrap();
-        spaces.remove(&opened.id).await.unwrap();
+        spaces
+            .remove_planned(&opened.id, &spaces.removal_plan(&opened.id).await.unwrap())
+            .await
+            .unwrap();
 
         let default = dir.path().join("GeneHub");
         let retained = spaces.ensure_default(&default).await.unwrap();
@@ -3816,12 +3800,18 @@ mod tests {
         assert_eq!(reloaded.terminated_by(&bystander).await, None);
 
         let member_root = dir.path().join("project").join("spaces").join("member");
-        spaces.remove(&member).await.unwrap();
+        spaces
+            .remove_planned(&member, &spaces.removal_plan(&member).await.unwrap())
+            .await
+            .unwrap();
         let reopened = spaces.open(&member_root, None).await.unwrap();
         assert_eq!(reopened.id, member);
         assert!(reopened.terminated_at_ms.is_some());
 
-        spaces.remove(&project).await.unwrap();
+        spaces
+            .remove_planned(&project, &spaces.removal_plan(&project).await.unwrap())
+            .await
+            .unwrap();
         let reopened = spaces.open(&project_root, None).await.unwrap();
         assert_eq!(reopened.id, project);
         assert!(reopened.terminated_at_ms.is_some());

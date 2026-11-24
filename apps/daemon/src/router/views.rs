@@ -49,6 +49,25 @@ macro_rules! handlers {
 }
 genehub_proto::native_sync_views!(handlers);
 
+macro_rules! action_handlers {
+    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal);)+) => {
+        pub(crate) async fn execute_action(
+            state: &Shared, caller: &Principal, action: genehub_proto::registry::NativeAction,
+        ) -> super::ReplyResult {
+            if !caller.is_full() {
+                return super::rejected(ErrorCode::Forbidden, "this connection does not permit this operation");
+            }
+            let name = action.name();
+            let result = match action {
+                $(genehub_proto::registry::NativeAction::$variant(args) => super::$handler(state, args).await,)+
+            };
+            super::record_operation(state, name, &result);
+            result
+        }
+    };
+}
+genehub_proto::native_sync_actions!(action_handlers);
+
 async fn hub_status_view(
     state: &Shared,
     _: &Principal,
@@ -133,6 +152,34 @@ async fn space_children(
             .map(|error| error_code_name(error.code)),
     );
     result
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AgentSpaceReceiptQuery {
+    workspace_id: String,
+    action_id: String,
+}
+
+async fn agent_space_receipt(
+    state: &Shared,
+    _: &Principal,
+    query: AgentSpaceReceiptQuery,
+) -> Result<Option<WorkspaceInfo>, ProtocolError> {
+    Ok(state
+        .config
+        .read()
+        .await
+        .agent_space_receipt(&query.workspace_id, &query.action_id)
+        .map(|entry| entry.workspace.clone()))
+}
+
+async fn speech_runtime_probe(
+    state: &Shared,
+    _: &Principal,
+    (): (),
+) -> Result<genehub_proto::SpeechRuntimeStatus, ProtocolError> {
+    Ok(state.probe_speech_runtime().await)
 }
 
 async fn speech_capabilities(

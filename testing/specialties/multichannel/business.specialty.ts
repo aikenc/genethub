@@ -263,7 +263,7 @@ defineSpecialty(meta("file-write-under-loss", "An interrupted file request is no
     try {
       peer = await connect(t, o, link);
       const content = "0123456789abcdef".repeat(65536), oldId = peer.logicalConnectionId;
-      const request = { type: "file.write" as const, payload: { workspaceId: o.workspaceId, path: `${o.rootHandle}/network-file.txt`, content } };
+      const request = { type: "file.edit" as const, payload: { kind: "file" as const, workspaceId: o.workspaceId, path: `${o.rootHandle}/network-file.txt`, content } };
       link.cutAfterClientBytes(256 * 1024);
       const error = await peer.call(request).then(() => null, e => e as Error);
       t.assertions.assert(link.injectedCuts() === 1 && error?.name === "ConnectionOutcomeUnknownError", "the partial write was replayed or not reported unknown");
@@ -422,7 +422,7 @@ defineSpecialty(meta("concurrent-writes-under-loss", "Concurrent saves keep payl
       const entries = Array.from({ length: 24 }, (_, n) => ({ name: "save-" + n + ".txt", text: (n + ":中文🙂\n").repeat(4096) }));
       link.blackhole("client");
       let settled = false;
-      const writes = Promise.allSettled(entries.map(e => peer!.call({ type: "file.write", payload: { workspaceId: o.workspaceId, path: o.rootHandle + "/" + e.name, content: e.text } })));
+      const writes = Promise.allSettled(entries.map(e => peer!.call({ type: "file.edit", payload: { kind: "file", workspaceId: o.workspaceId, path: o.rootHandle + "/" + e.name, content: e.text } })));
       void writes.then(() => { settled = true; });
       await t.tools.waitUntil(() => link.heldBytes().client > 0, 5000);
       for (let n = 0; n < 5; n++) {

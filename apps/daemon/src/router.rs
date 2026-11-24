@@ -25,35 +25,6 @@ fn rejected(code: ErrorCode, message: impl Into<String>) -> ReplyResult {
     })
 }
 
-/// Records the termination first, so nothing can start while the sessions
-/// and hooks that were running are being stopped. Returns the terminated
-/// subtree.
-async fn terminate_project(
-    state: &Shared,
-    caller: &crate::authz::Principal,
-    workspace_id: &str,
-) -> Result<Vec<String>, ProtocolError> {
-    let planned = state
-        .workspaces
-        .set_terminated(workspace_id, true)
-        .await
-        .map_err(|error| ProtocolError {
-            code: ErrorCode::BadRequest,
-            message: format!("{error:#}"),
-        })?;
-    state.hooks.stop(&planned);
-    let closed = state
-        .sessions
-        .stop_workspaces(&planned)
-        .await
-        .map_err(|error| ProtocolError {
-            code: ErrorCode::Conflict,
-            message: format!("项目已终止，但有会话未能完全停下（{error:#}）；可再次终止以重试。"),
-        })?;
-    tracing::info!(workspace = %workspace_id, ?caller, members = planned.len(), closed, "workspace.terminate");
-    Ok(planned)
-}
-
 /// Maps an internal failure onto a client-visible error.
 ///
 /// Everything that reaches a user goes through here, so the wording is worth
@@ -110,6 +81,7 @@ pub(crate) fn protocol_failure(error: anyhow::Error) -> ProtocolError {
     } else if message.contains("workspace file")
         || message.contains("directed fork requires workspaceId")
         || message.contains("workspace folder")
+        || message.contains("must stay inside the same workspace root")
         || message.contains(".code-workspace")
         || message.contains("not a directory")
         || message.contains("是内置的")
@@ -164,16 +136,22 @@ pub(crate) async fn handle_in_workspace(
     let operation = diagnostic_operation(&request);
     let handled = dispatch(state, transport, caller, peer, request).await;
     if let Some(operation) = operation {
-        let (outcome, code) = match &handled {
-            Ok(_) => ("ok", None),
-            Err(error) => {
-                tracing::warn!(operation, code = ?error.code, "RPC operation failed");
-                ("error", Some(error_code_name(error.code)))
-            }
-        };
-        state.diagnostics.record("rpc", operation, outcome, code);
+        record_operation(state, operation, &handled);
     }
     handled
+}
+
+pub(crate) fn record_operation(state: &Shared, operation: &'static str, result: &ReplyResult) {
+    let code = result.as_ref().err().map(|error| {
+        tracing::warn!(operation, code = ?error.code, "RPC operation failed");
+        error_code_name(error.code)
+    });
+    state.diagnostics.record(
+        "rpc",
+        operation,
+        if code.is_some() { "error" } else { "ok" },
+        code,
+    );
 }
 
 async fn authorize_session_request(
@@ -379,6 +357,42 @@ async fn session_components(
             session_dir: instance.session_dir.display().to_string(),
         })
         .collect())
+}
+
+pub(crate) async fn configure_agent_space(
+    state: &Shared,
+    genehub_proto::AgentSpaceConfigureArgs {
+        workspace_id,
+        expected_revision,
+        operation,
+        plan_digest,
+        action_id,
+    }: genehub_proto::AgentSpaceConfigureArgs,
+) -> ReplyResult {
+    use crate::workspace::{AgentSpaceAction, AgentSpaceConflict};
+    let action = match action_id
+        .map(|id| AgentSpaceAction::new(id, expected_revision, &operation, plan_digest.as_deref()))
+        .transpose()
+    {
+        Ok(action) => action,
+        Err(error) => return rejected(ErrorCode::BadRequest, error.to_string()),
+    };
+    let guard = async {
+        guard_agent_space_mutation(state, &workspace_id, &operation)
+            .await
+            .map_err(|error| AgentSpaceConflict(format!("{error:#}")).into())
+    };
+    match state
+        .workspaces
+        .configure_agent_space(&workspace_id, expected_revision, &operation, action, guard)
+        .await
+    {
+        Ok(workspace) => Ok(Reply::Workspace(workspace)),
+        Err(error) if error.is::<AgentSpaceConflict>() => {
+            rejected(ErrorCode::Conflict, error.to_string())
+        }
+        Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
+    }
 }
 
 async fn guard_agent_space_mutation(
@@ -1379,7 +1393,7 @@ async fn dispatch(
 
         Request::SettingsSetAgentPreferences { preferences } => Box::pin(async move {
             state.set_agent_preferences(preferences).await
-                .map(Reply::Settings).map_err(protocol_failure)
+                .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::SpeechSettingsSetQwen3 {
@@ -1400,13 +1414,7 @@ async fn dispatch(
                     workspace_id,
                 )
                 .await
-                .map(Reply::Settings).map_err(protocol_failure)
-        }).await,
-
-        Request::SpeechRuntimeProbe => Box::pin(async move {
-            Ok(Reply::SpeechRuntimeStatus(
-                state.probe_speech_runtime().await,
-            ))
+                .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::SpeechRuntimeConfigure { command, args } => Box::pin(async move {
@@ -1470,7 +1478,7 @@ async fn dispatch(
                     model_capabilities,
                 )
                 .await
-                .map(Reply::Settings).map_err(protocol_failure)
+                .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::UpdateCheck => Box::pin(async move {
@@ -1505,7 +1513,7 @@ async fn dispatch(
 
         Request::SettingsForgetProvider { provider_id } => Box::pin(async move {
             state.forget_provider(&provider_id).await
-                .map(Reply::Settings).map_err(protocol_failure)
+                .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::HubPair {
@@ -1711,35 +1719,6 @@ async fn dispatch(
             ))
         }).await,
 
-        Request::AgentSpaceConfigure {
-            workspace_id,
-            expected_revision,
-            operation,
-            plan_digest,
-            action_id,
-        } => Box::pin(async move {
-            use crate::workspace::{AgentSpaceAction, AgentSpaceConflict};
-            let action = match action_id.map(|id| AgentSpaceAction::new(
-                id, expected_revision, &operation, plan_digest.as_deref()
-            )).transpose() {
-                Ok(action) => action,
-                Err(error) => return rejected(ErrorCode::BadRequest, error.to_string()),
-            };
-            let guard = async {
-                guard_agent_space_mutation(state, &workspace_id, &operation).await
-                    .map_err(|error| AgentSpaceConflict(format!("{error:#}")).into())
-            };
-            match state.workspaces.configure_agent_space(
-                &workspace_id, expected_revision, &operation, action, guard,
-            ).await {
-                Ok(workspace) => Ok(Reply::Workspace(workspace)),
-                Err(error) if error.is::<AgentSpaceConflict>() => {
-                    rejected(ErrorCode::Conflict, error.to_string())
-                }
-                Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
-            }
-        }).await,
-
         Request::WorkspaceRename { workspace_id, name } => Box::pin(async move {
             match state.workspaces.rename(&workspace_id, &name).await {
                 Ok(workspace) => Ok(Reply::Workspace(workspace)),
@@ -1747,66 +1726,40 @@ async fn dispatch(
             }
         }).await,
 
-        Request::WorkspaceRemove {
-            workspace_id,
-            terminate,
-        } => Box::pin(async move {
-            let planned = match state.workspaces.removal_plan(&workspace_id).await {
-                Ok(planned) => planned,
-                Err(error) => return rejected(ErrorCode::BadRequest, format!("{error:#}")),
-            };
-            // Removing stops the project without terminating it: nothing is
-            // written into it, and anything restarted meanwhile is caught by
-            // the check below.
-            let stop = terminate == Some(true);
+        Request::WorkspaceLifecycle { workspace_id, operation, stop } => Box::pin(async move {
+            use genehub_proto::WorkspaceLifecycle::*;
+            let bad_request = |error| ProtocolError { code: ErrorCode::BadRequest, message: format!("{error:#}") };
+            let planned = match operation {
+                Remove => state.workspaces.removal_plan(&workspace_id).await,
+                Terminate | Resume => state.workspaces.set_terminated(&workspace_id, operation == Terminate).await,
+            }.map_err(bad_request)?;
+            let stop = operation == Terminate || operation == Remove && stop == Some(true);
             if stop {
                 state.hooks.stop(&planned);
                 if let Err(error) = state.sessions.stop_workspaces(&planned).await {
-                    return rejected(
-                        ErrorCode::Conflict,
-                        format!("有会话未能停下（{error:#}），暂未移除；请稍后重试移除。"),
-                    );
-                }
-            }
-            let blocked = match state.sessions.has_blocking_workspace_sessions(&planned).await {
-                Ok(blocked) => blocked,
-                Err(error) => return failed(error),
-            };
-            if blocked {
-                return rejected(
-                    ErrorCode::Conflict,
-                    if stop {
-                        "项目里仍有会话在运行或等待交互（可能由另一个版本的 GeneHub 打开着），暂未移除；请在那边处理后再重试移除。"
+                    let message = if operation == Terminate {
+                        format!("项目已终止，但有会话未能完全停下（{error:#}）；可再次终止以重试。")
                     } else {
-                        "项目或成员仍有运行中、等待交互的会话，请先处理后再移除。"
-                    },
-                );
-            }
-            match state.workspaces.remove_planned(&workspace_id, &planned).await {
-                Ok(workspaces) => {
-                    if stop {
-                        state.hooks.stop(&planned);
-                    }
-                    tracing::info!(workspace = %workspace_id, ?caller, members = planned.len(), stop, "workspace.remove");
-                    Ok(Reply::Workspaces(workspaces))
+                        format!("有会话未能停下（{error:#}），暂未移除；请稍后重试移除。")
+                    };
+                    return rejected(ErrorCode::Conflict, message);
                 }
-                Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
             }
-        }).await,
-
-        Request::WorkspaceTerminate { workspace_id } => Box::pin(async move {
-            terminate_project(state, caller, &workspace_id).await?;
-            Ok(Reply::Workspaces(state.workspaces.list().await))
-        }).await,
-
-        Request::WorkspaceResume { workspace_id } => Box::pin(async move {
-            match state.workspaces.set_terminated(&workspace_id, false).await {
-                Ok(planned) => {
-                    tracing::info!(workspace = %workspace_id, ?caller, members = planned.len(), "workspace.resume");
-                    Ok(Reply::Workspaces(state.workspaces.list().await))
-                }
-                Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
+            tracing::info!(workspace = %workspace_id, ?caller, ?operation, members = planned.len(), stop, "workspace.lifecycle");
+            if operation != Remove {
+                return Ok(Reply::Workspaces(state.workspaces.list().await));
             }
+            if state.sessions.has_blocking_workspace_sessions(&planned).await.map_err(protocol_failure)? {
+                let message = if stop {
+                    "项目里仍有会话在运行或等待交互（可能由另一个版本的 GeneHub 打开着），暂未移除；请在那边处理后再重试移除。"
+                } else {
+                    "项目或成员仍有运行中、等待交互的会话，请先处理后再移除。"
+                };
+                return rejected(ErrorCode::Conflict, message);
+            }
+            let workspaces = state.workspaces.remove_planned(&workspace_id, &planned).await.map_err(bad_request)?;
+            if stop { state.hooks.stop(&planned); }
+            Ok(Reply::Workspaces(workspaces))
         }).await,
 
         Request::DirectoryMkdir { parent, name } => {
@@ -1815,41 +1768,38 @@ async fn dispatch(
             Ok(Reply::Directory(listing))
         },
 
-        Request::FileWrite { workspace_id, path, content } => Box::pin(async move {
-            let target = state.workspaces.resolve(&workspace_id, &path).await.map_err(protocol_failure)?;
-            files::write(&target.root, &target.absolute, &content).map_err(protocol_failure)?;
-            state.workspace_views.changed(&workspace_id);
-            Ok(Reply::Ack)
-        }).await,
-
-        Request::FileMkdir { workspace_id, path } => Box::pin(async move {
-            let target = state.workspaces.resolve(&workspace_id, &path).await.map_err(protocol_failure)?;
-            files::mkdir(&target.root, &target.absolute).map_err(protocol_failure)?;
-            tracing::info!(%workspace_id, %path, "file.mkdir");
-            state.workspace_views.changed(&workspace_id);
-            Ok(Reply::Ack)
-        }).await,
-
-        Request::FileCopy { workspace_id, from, to } => {
-            transfer_file(state, &workspace_id, &from, &to, "copy", files::copy_path).await
-        },
-        Request::FileMove { workspace_id, from, to } => {
-            transfer_file(state, &workspace_id, &from, &to, "move", files::move_path).await
-        },
-
-        Request::FileDelete { workspace_id, paths } => Box::pin(async move {
-            let deletion: anyhow::Result<()> = async {
-                for path in &paths {
-                    let target = state.workspaces.resolve(&workspace_id, path).await?;
-                    files::delete_path(&target.root, &target.absolute)?;
+        Request::FileEdit { workspace_id, edit } => Box::pin(async move {
+            use genehub_proto::FileEdit::*;
+            let resolve = async |path: &str| state.workspaces.resolve(&workspace_id, path).await;
+            let result: anyhow::Result<()> = async {
+                match edit {
+                    File { path, content } => {
+                        let target = resolve(&path).await?;
+                        files::write(&target.root, &target.absolute, &content)?;
+                    }
+                    Folder { path } => {
+                        let target = resolve(&path).await?;
+                        files::mkdir(&target.root, &target.absolute)?;
+                    }
+                    Transfer { from, to, move_source } => {
+                        let source = resolve(&from).await?;
+                        let destination = resolve(&to).await?;
+                        anyhow::ensure!(source.root_handle == destination.root_handle, "transfer must stay inside the same workspace root");
+                        let transfer = if move_source == Some(true) { files::move_path } else { files::copy_path };
+                        transfer(&source.root, &source.absolute, &destination.absolute)?;
+                    }
+                    Remove { paths } => {
+                        for path in &paths {
+                            let target = resolve(path).await?;
+                            files::delete_path(&target.root, &target.absolute)?;
+                        }
+                    }
                 }
                 Ok(())
             }.await;
-            // Earlier entries in the batch may have been deleted before an error.
+            // Deletion or a failed transfer can have changed part of the tree.
             state.workspace_views.changed(&workspace_id);
-            deletion.map_err(protocol_failure)?;
-            tracing::info!(%workspace_id, count = paths.len(), "file.delete");
-            Ok(Reply::Ack)
+            result.map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::GitDiff { workspace_id, path } => Box::pin(async move {
@@ -1900,37 +1850,6 @@ async fn dispatch(
         }).await,
 
     }
-}
-
-async fn transfer_file(
-    state: &Shared,
-    workspace_id: &str,
-    from: &str,
-    to: &str,
-    verb: &str,
-    transfer: fn(&Path, &Path, &Path) -> anyhow::Result<()>,
-) -> ReplyResult {
-    let source = state
-        .workspaces
-        .resolve(workspace_id, from)
-        .await
-        .map_err(protocol_failure)?;
-    let destination = state
-        .workspaces
-        .resolve(workspace_id, to)
-        .await
-        .map_err(protocol_failure)?;
-    if source.root_handle != destination.root_handle {
-        tracing::warn!(%workspace_id, %from, %to, "file.{verb} refused: must stay inside the same workspace root");
-        return rejected(
-            ErrorCode::BadRequest,
-            format!("{verb} must stay inside the same workspace root"),
-        );
-    }
-    transfer(&source.root, &source.absolute, &destination.absolute).map_err(protocol_failure)?;
-    tracing::info!(%workspace_id, %from, %to, "file.{verb}");
-    state.workspace_views.changed(workspace_id);
-    Ok(Reply::Ack)
 }
 
 async fn process_snapshot(
@@ -1991,17 +1910,10 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::WorkspaceOpen { .. } => Some("workspace.open"),
         Request::WorkspaceAddRoot { .. } => Some("workspace.addRoot"),
         Request::WorkspaceCreate { .. } => Some("workspace.create"),
-        Request::AgentSpaceConfigure { .. } => Some("agentSpace.configure"),
         Request::WorkspaceRename { .. } => Some("workspace.rename"),
-        Request::WorkspaceRemove { .. } => Some("workspace.remove"),
-        Request::WorkspaceTerminate { .. } => Some("workspace.terminate"),
-        Request::WorkspaceResume { .. } => Some("workspace.resume"),
+        Request::WorkspaceLifecycle { .. } => Some("workspace.lifecycle"),
         Request::DirectoryMkdir { .. } => Some("directory.mkdir"),
-        Request::FileWrite { .. } => Some("file.write"),
-        Request::FileMkdir { .. } => Some("file.mkdir"),
-        Request::FileCopy { .. } => Some("file.copy"),
-        Request::FileMove { .. } => Some("file.move"),
-        Request::FileDelete { .. } => Some("file.delete"),
+        Request::FileEdit { .. } => Some("file.edit"),
         Request::GitDiff { .. } => Some("git.diff"),
         Request::GitCommit { .. } => Some("git.commit"),
         _ => None,

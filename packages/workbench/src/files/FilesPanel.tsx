@@ -153,8 +153,8 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     const path = joinPath(directory, name);
     await run("file.mkdir", async () => {
       const reply = await client!.call({
-        type: "file.mkdir",
-        payload: { workspaceId: activeWorkspaceId!, path },
+        type: "file.edit",
+        payload: { kind: "folder", workspaceId: activeWorkspaceId!, path },
       });
       if (reply && reply.type !== "ack") throw new Error("创建文件夹失败");
       setCreating(false);
@@ -177,32 +177,16 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
         return;
       }
     }
-    const op = clipboard.mode === "copy" ? "file.copy" : "file.move";
-    await run(op, async () => {
+    const moveSource = clipboard.mode === "cut";
+    await run("file.edit", async () => {
       let lastPath: string | null = null;
       for (const item of clipboard.items) {
         const to = uniqueChildPath(directory, item.name, tree);
-        if (clipboard.mode === "copy") {
-          const reply = await client!.call({
-            type: "file.copy",
-            payload: {
-              workspaceId: activeWorkspaceId!,
-              from: item.path,
-              to,
-            },
-          });
-          if (reply && reply.type !== "ack") throw new Error("复制失败");
-        } else {
-          const reply = await client!.call({
-            type: "file.move",
-            payload: {
-              workspaceId: activeWorkspaceId!,
-              from: item.path,
-              to,
-            },
-          });
-          if (reply && reply.type !== "ack") throw new Error("移动失败");
-        }
+        const reply = await client!.call({
+          type: "file.edit",
+          payload: {kind: "transfer", workspaceId: activeWorkspaceId!, from: item.path, to, moveSource},
+        });
+        if (reply && reply.type !== "ack") throw new Error(moveSource ? "移动失败" : "复制失败");
         lastPath = to;
       }
       if (clipboard.mode === "cut") {
@@ -236,8 +220,8 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     if (!window.confirm(`确定删除${label}？此操作不可撤销。`)) return;
     await run("file.delete", async () => {
       const reply = await client!.call({
-        type: "file.delete",
-        payload: { workspaceId: activeWorkspaceId!, paths },
+        type: "file.edit",
+        payload: { kind: "remove", workspaceId: activeWorkspaceId!, paths },
       });
       if (reply && reply.type !== "ack") throw new Error("删除失败");
       if (clipboard?.items.some((item) => paths.includes(item.path))) {

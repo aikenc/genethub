@@ -263,28 +263,26 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
           if (!fresh(row)) throw new Error("状态未确认，请先刷新");
           await connections.use(row.target, async target => {
             const state = workbenchForClient(target);
-            const terminable = Boolean(target.identity);
-            if (section === "projects" && action !== "apply") {
-              if (!terminable) throw new Error("请先更新这台机器，再终止或恢复项目");
-              const resume = action === "resume";
-              const workspaces = state ? await state.terminateWorkspace(item.id, resume) : await (async () => {
-                const reply = await target.call({ type: resume ? "workspace.resume" : "workspace.terminate", payload: { workspaceId: item.id } });
+            if (section === "projects") {
+              const operation = action === "apply" ? "remove" : action;
+              if (state && operation === "remove") { await state.removeWorkspace(item.id); return; }
+              const workspaces = state ? await state.terminateWorkspace(item.id, operation === "resume") : await (async () => {
+                const reply = await target.call({type: "workspace.lifecycle", payload: {workspaceId: item.id, operation, stop: true}});
                 if (reply?.type !== "workspaces") throw new Error("未收到确认，请核对后再操作");
                 return reply.data;
               })();
-              source.current?.acceptWorkspaces(row.target, workspaces);
+              if (operation === "remove") {
+                source.current?.acceptWorkspaceRemoval(row.target, row.workspaces.filter(w => !workspaces.some(next => next.id === w.id)).map(w => w.id));
+              } else source.current?.acceptWorkspaces(row.target, workspaces);
               return;
             }
-            if (section === "projects" && state) { await state.removeWorkspace(item.id); return; }
-            if (section === "sessions" && state) {
-              if (!await state.archiveSession(item.id,!includeArchived)) throw new Error("未收到归档结果，请核对后再操作");
+            if (state) {
+              if (!await state.archiveSession(item.id, !includeArchived)) throw new Error("未收到归档结果，请核对后再操作");
               return;
             }
-            const reply = section === "projects" ? await target.call({ type: "workspace.remove", payload: { workspaceId: item.id, ...(terminable ? { terminate: true } : {}) } })
-              : await target.call({ type: "session.updateMeta", payload: { sessionId: item.id, archived: !includeArchived } });
-            if (section === "projects" ? reply?.type !== "workspaces" : reply?.type !== "session" || reply.data.archived === includeArchived) throw new Error("未收到确认，请核对后再操作");
-            if (reply?.type === "workspaces") source.current?.acceptWorkspaceRemoval(row.target,row.workspaces.filter(w => !reply.data.some(next => next.id === w.id)).map(w => w.id));
-            else if (reply?.type === "session") source.current?.acceptSessionSummary(row.target,reply.data);
+            const reply = await target.call({ type: "session.updateMeta", payload: { sessionId: item.id, archived: !includeArchived } });
+            if (reply?.type !== "session" || reply.data.archived === includeArchived) throw new Error("未收到确认，请核对后再操作");
+            source.current?.acceptSessionSummary(row.target, reply.data);
           });
           succeeded++;
         } catch (e) { failures.push(`${"name" in item ? item.name : item.title}: ${e instanceof Error ? e.message : String(e)}`); }

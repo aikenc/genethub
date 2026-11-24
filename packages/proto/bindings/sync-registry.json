@@ -15,11 +15,14 @@
   ],
   "call": {
     "guards": [
-      "agentSpace.configure",
       "agentSpace.changePlan",
       "fileAccess.configure",
       "session.previewAnnotations.upsert",
-      "session.previewAnnotations.remove"
+      "session.previewAnnotations.remove",
+      "agentSpace.configure"
+    ],
+    "nativeActions": [
+      "agentSpace.configure"
     ],
     "receipts": {
       "agentSpace.configure": "actionId",
@@ -65,6 +68,7 @@
   "nativeKeys": {
     "access": "access",
     "agent-logs": "lines",
+    "agentSpace.receipt": "receipt",
     "caller.authority": "authority",
     "diagnostics.snapshot": "diagnostics",
     "directory.list": "directory",
@@ -77,6 +81,7 @@
     "space-children": "children",
     "speech-capabilities": "capabilities",
     "speech.context.preview": "context",
+    "speech.runtime.probe": "status",
     "update": "download"
   },
   "queryReads": {
@@ -97,6 +102,7 @@
     "access",
     "agent-logs",
     "agent-requests",
+    "agentSpace.receipt",
     "agents",
     "caller.authority",
     "devices",
@@ -129,8 +135,9 @@
     "space-children",
     "speech-capabilities",
     "speech.context.preview",
+    "speech.runtime.probe",
     "update",
     "workspace-list"
   ],
-  "webProtocol": 18
+  "webProtocol": 19
 }

@@ -153,7 +153,7 @@ adminCase(
       // Children go first: a Space with members cannot be removed.
       const spaces = await list(opened);
       for (const space of [...spaces.filter((s) => s.agentSpace?.parentWorkspaceId === root!.id), root!]) {
-        await opened.client.call({ type: "workspace.remove", payload: { workspaceId: space.id } });
+        await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: space.id } });
       }
       writeFileSync(script, "# left alone because the user removed it\n");
     } finally {

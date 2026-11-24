@@ -216,7 +216,7 @@ for (const rtc of [false, true]) {
     const stack = await openMultichannelBrowser(t, "hosted");
     try {
       if (rtc) await stack.rtc();
-      const request = { type: "file.write", payload: { workspaceId: stack.opened.workspaceId, path: stack.opened.rootHandle + "/before-revoke.txt", content: "allowed" } };
+      const request = { type: "file.edit", payload: { kind: "file", workspaceId: stack.opened.workspaceId, path: stack.opened.rootHandle + "/before-revoke.txt", content: "allowed" } };
       await stack.page.evaluate(async r => { await (window as any).mc.client.call(r); }, request);
       t.assertions.assert(readFileSync(join(stack.opened.workspaceRoot, "before-revoke.txt"), "utf8") === "allowed", "authorized control mutation failed");
       const transport = await stack.page.evaluate(() => (window as any).mc.operations.findLast((o: any) => o.operation === "file.write")?.transport);

@@ -9,6 +9,7 @@ import type {
   ProtocolError,
   Reply,
   Request,
+  NativeAction,
   SequencedEvent,
   PtyAttach,
   PtyInput,
@@ -304,7 +305,7 @@ type TerminalRequest =
   | { type: "pty.resize"; payload: { ptyId: string; cols: number; rows: number } }
   | { type: "pty.close"; payload: { ptyId: string } };
 
-type ClientRequest = Request | { type: "scope.read"; payload: SyncRead } | TerminalRequest | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } };
+type ClientRequest = Request | NativeAction | { type: "scope.read"; payload: SyncRead } | TerminalRequest | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } };
 export type ClientReply = Reply | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> } | { type: "pty"; data: { ptyId: string } };
 type CallOptions = { timeoutMs?: number };
 
@@ -775,7 +776,9 @@ export class Client {
     if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) throw new Error("request deadline must be positive");
     // Decide before opening an operation. A failed operation is never retried
     // on another owner: it may already have executed on the daemon.
-    if (this.dataChannelEnabled && this.bulkDial && /^(file\.(read|write)|session\.(get|export|import))$/.test(request.type)) {
+    const bulk = request.type === "file.edit" && "content" in request.payload
+      || /^(file\.read|session\.(get|export|import))$/.test(request.type);
+    if (this.dataChannelEnabled && this.bulkDial && bulk) {
       const body = await this.prepareDataChannel();
       if (body !== this) return body.call(request, options);
     }
@@ -2724,16 +2727,13 @@ function diagnosticContext(request: ClientRequest): ClientDiagnosticDetail {
     case "subscribe":
     case "unsubscribe":
       return { sessionId: request.payload.sessionId };
-    case "file.write":
+    case "file.edit":
     case "git.diff":
-      return {
-        workspaceId: request.payload.workspaceId,
-        path: request.payload.path ?? null,
-      };
+      return {workspaceId: request.payload.workspaceId, path: "path" in request.payload ? request.payload.path ?? null : null};
     case "git.commit":
     case "pty.open":
     case "workspace.rename":
-    case "workspace.remove":
+    case "workspace.lifecycle":
     case "session.create":
       return { workspaceId: request.payload.workspaceId };
     default:

@@ -87,7 +87,7 @@ for (const v of variants) defineSpecialty({
     setProfile({ bandwidthMbps: v.scenario === "hot-drop" ? 100 : narrow ? .25 : 2, rttMs: v.scenario === "hot-drop" ? 0 : 200 });
     const start = performance.now(); writeFileSync(join(o.workspaceRoot, "pool-go"), "go");
     const uploadText = "upload-pattern-".repeat(70000);
-    if (v.scenario === "duplex") upload = clients.at(-1)!.call({ type: "file.write", payload: { workspaceId: o.workspaceId, path: `${o.rootHandle}/pool-upload.txt`, content: uploadText } }).then(r => ({ ack: r?.type === "ack", error: false, elapsedMs: Math.round(performance.now()-start) }), (error: unknown) => ({ ack: false, error: true, errorType: error instanceof Error ? error.name : typeof error, elapsedMs: Math.round(performance.now()-start) }));
+    if (v.scenario === "duplex") upload = clients.at(-1)!.call({ type: "file.edit", payload: { kind: "file", workspaceId: o.workspaceId, path: `${o.rootHandle}/pool-upload.txt`, content: uploadText } }).then(r => ({ ack: r?.type === "ack", error: false, elapsedMs: Math.round(performance.now()-start) }), (error: unknown) => ({ ack: false, error: true, errorType: error instanceof Error ? error.name : typeof error, elapsedMs: Math.round(performance.now()-start) }));
     const ackDelay = v.ackDelay;
     if (ackDelay) timer = setTimeout(() => {
       faultApplied = true; ackHeldAt = performance.now();
@@ -180,7 +180,7 @@ for (const v of variants) defineSpecialty({
       // uncertain outcome and must never be silently reissued or called ACKed.
       if(v.ackDelay){
         const recoverStart=performance.now(),probeText="distinct post-restoration write";
-        const probe=await clients.at(-1)!.call({type:"file.write",payload:{workspaceId:o.workspaceId,path:`${o.rootHandle}/pool-recovery-probe.txt`,content:probeText}});
+        const probe=await clients.at(-1)!.call({type: "file.edit",payload:{ kind: "file",workspaceId:o.workspaceId,path:`${o.rootHandle}/pool-recovery-probe.txt`,content:probeText}});
         const recoverMs=Math.round(performance.now()-recoverStart);
         if(v.ackDelay>=8000)t.assertions.assert(explicitTimeout,"a hold extending beyond the unchanged request deadline did not report the expected explicit timeout");
         uploadRecoverySafe=(uploadOk||explicitTimeout)&&noPartial&&probe?.type==="ack"&&recoverMs<=1500&&readFileSync(join(o.workspaceRoot,"pool-recovery-probe.txt"),"utf8")===probeText;

@@ -715,8 +715,8 @@ defineSpecialty(
     await withOpened(t, async (opened) => {
       try {
         await opened.client.call({
-          type: "file.write",
-          payload: {
+          type: "file.edit",
+          payload: { kind: "file",
             workspaceId: opened.workspaceId,
             path: `${opened.rootHandle}/escape`,
             content: "escaped\n",

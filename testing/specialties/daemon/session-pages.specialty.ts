@@ -147,7 +147,7 @@ defineSpecialty({ ...shared,
     if (opened?.type !== "workspace") throw Error("other project missing");
     const other = await t.flows.main.createBuiltinSession(o.client, opened.data.id);
     await request([{ workspaceId: null, limit: 100, cursor: null }]);
-    await o.client.call({ type: "workspace.remove", payload: { workspaceId: opened.data.id } });
+    await o.client.call({ type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: opened.data.id } });
     const [removed] = await request([{ workspaceId: opened.data.id, limit: 10, cursor: null }]);
     const [global] = await request([{ workspaceId: null, limit: 100, cursor: null }]);
     t.assertions.assert(Boolean(removed?.error) && !global?.sessions.some(s => s.id === other), "registry removal did not invalidate warm pages");

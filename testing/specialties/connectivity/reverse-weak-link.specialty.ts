@@ -42,7 +42,7 @@ for (const { warm, ackDelay, ackStart } of [{ warm: false, ackDelay: 0, ackStart
   let faultAt: number | undefined, heldMs: number | undefined, heldBytes = 0;
   try {
     if (warm) {
-      const r = await clients[1]!.call({ type: "file.write", payload: { workspaceId: o.workspaceId, path: `${o.rootHandle}/warm-upload.txt`, content: "warm-upload-".repeat(87500) } });
+      const r = await clients[1]!.call({ type: "file.edit", payload: { kind: "file", workspaceId: o.workspaceId, path: `${o.rootHandle}/warm-upload.txt`, content: "warm-upload-".repeat(87500) } });
       t.assertions.assert(r?.type === "ack", "fast upload did not prime the same sender");
     } else await new Promise(resolve => setTimeout(resolve, 150));
     const primedAt = performance.now();
@@ -50,7 +50,7 @@ for (const { warm, ackDelay, ackStart } of [{ warm: false, ackDelay: 0, ackStart
     link.setProfile({ bandwidthMbps: .5, rttMs: 200 });
     const before = link.stats(), browserBefore = pool.browserFaults.map(fault => fault.bytes()), began = performance.now();
     let finished = false, uploadElapsedMs: number | undefined;
-    upload = clients[1]!.call({ type: "file.write", payload: { workspaceId: o.workspaceId, path: `${o.rootHandle}/weak-upload.txt`, content } }).finally(() => { uploadElapsedMs = Math.round(performance.now() - began); finished = true; });
+    upload = clients[1]!.call({ type: "file.edit", payload: { kind: "file", workspaceId: o.workspaceId, path: `${o.rootHandle}/weak-upload.txt`, content } }).finally(() => { uploadElapsedMs = Math.round(performance.now() - began); finished = true; });
     void upload.catch(() => {});
     if (ackDelay) faultTimer = setTimeout(() => {
       faultAt = performance.now();

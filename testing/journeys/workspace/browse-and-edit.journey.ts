@@ -42,8 +42,8 @@ defineJourney(
         "src directory missing from file.tree",
       );
       await opened.client.call({
-        type: "file.write",
-        payload: {
+        type: "file.edit",
+        payload: { kind: "file",
           workspaceId: opened.workspaceId,
           path: `${opened.rootHandle}/src/main.rs`,
           content: 'fn main() { println!("edited"); }',

@@ -111,7 +111,7 @@ authStateCase("read-cannot-rename", "Paired credentials rename workspaces", "pai
 });
 
 authStateCase("read-cannot-write-file", "Paired credentials write files", "paired file.write produces exact disk bytes", ["paired file write remains unnecessarily restricted", "write targets the wrong file"], async (t, opened) => {
-  const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "read-no-files"); try { await paired.client.call({ type: "file.write", payload: { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/paired.txt`, content: "paired" } }); t.assertions.fileEquals(opened.workspaceRoot,"paired.txt","paired"); } finally { paired.client.close(); }
+  const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "read-no-files"); try { await paired.client.call({ type: "file.edit", payload: { kind: "file", workspaceId: opened.workspaceId, path: `${opened.rootHandle}/paired.txt`, content: "paired" } }); t.assertions.fileEquals(opened.workspaceRoot,"paired.txt","paired"); } finally { paired.client.close(); }
 });
 
 authStateCase("device-list-stable", "Repeated device listings are structurally stable", "twenty reads retain one exact authenticated id and name", ["list duplicates entries", "authorization changes on read"], async (t, opened) => {
@@ -128,7 +128,7 @@ authStateCase("read-grants-survive-recovery", "A recovered full device retains i
     const endpoint = () => ({ url: link.urlFor(daemonEndpoint(opened.daemon).url), credential: paired.credential });
     const client = await connectProductClient({ ...endpoint(), redial: async () => endpoint() });
     try {
-      const pairedWrite = () => client.call({ type: "file.write", payload: {
+      const pairedWrite = () => client.call({ type: "file.edit", payload: { kind: "file",
         workspaceId: opened.workspaceId, path: opened.rootHandle + "/recovery-forbidden.txt", content: "bad",
       } });
       await pairedWrite();

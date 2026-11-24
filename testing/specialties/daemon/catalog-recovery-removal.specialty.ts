@@ -69,7 +69,7 @@ defineSpecialty({...base,id:"specialty.workspace-removal.unrelated-history-untou
    for(let n=0;n<1000;n++){const id=`s_unrelated_${n}`,root=join(home,id);mkdirSync(root);const raw=JSON.stringify({...model,id,title:"Skill Selection Guidance",titleLocked:false});writeFileSync(join(root,"meta.json"),raw);writeFileSync(join(root,"chat.jsonl"),JSON.stringify({t:"item",item:{type:"userMessage",id:`u_${n}`,text:"Preserve my historical title during unrelated project removal",attachments:[]}})+"\n");records.push([join(root,"meta.json"),raw]);}
    const root=join(t.env.root,"remove-target");mkdirSync(root);writeFileSync(join(root,"keep.txt"),"preserved");
    const w=await o.client.call({type:"workspace.open",payload:{root}});if(w?.type!=="workspace")throw Error("target missing");
-   const start=performance.now();const result=await o.client.call({type:"workspace.remove",payload:{workspaceId:w.data.id}});
+   const start=performance.now();const result=await o.client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId:w.data.id}});
    t.assertions.assert(result?.type==="workspaces"&&!result.data.some(x=>x.id===w.data.id),"target remained registered");
    t.assertions.assert(records.every(([p,raw])=>readFileSync(p,"utf8")===raw)&&readFileSync(join(root,"keep.txt"),"utf8")==="preserved","removal projected and rewrote unrelated history or changed user files");
    t.note(JSON.stringify({unrelatedRecords:1000,elapsedMs:Math.round(performance.now()-start)}));

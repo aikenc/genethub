@@ -371,23 +371,33 @@ impl AppState {
         }
     }
 
-    /// Replaces tag/cost routing as one machine-level value. Keeping this
-    /// beside provider and speech settings means every workspace and client on
-    /// the machine sees the same profiles and last runtime choices.
+    async fn write_settings(
+        &self,
+        agents_changed: bool,
+        update: impl FnOnce(&mut Config) -> Result<()>,
+    ) -> Result<()> {
+        let mut current = self.config.write().await;
+        let mut next = current.clone();
+        update(&mut next)?;
+        next.save(&self.paths.config_file())?;
+        *current = next;
+        self.settings_sync.invalidate();
+        if agents_changed {
+            self.agent_sync.invalidate();
+        }
+        Ok(())
+    }
+
     pub async fn set_agent_preferences(
         &self,
         preferences: AgentSelectionPreferences,
-    ) -> Result<Settings> {
+    ) -> Result<()> {
         validate_agent_preferences(&preferences)?;
-        {
-            let mut config = self.config.write().await;
+        self.write_settings(true, |config| {
             config.agent_preferences = Some(preferences);
-            config.save(&self.paths.config_file())?;
-        }
-        crate::config::restrict_to_owner(&self.paths.config_file())?;
-        self.agent_sync.invalidate();
-        self.settings_sync.invalidate();
-        Ok(self.settings().await)
+            Ok(())
+        })
+        .await
     }
 
     pub async fn speech_capabilities(&self) -> SpeechCapabilities {
@@ -410,18 +420,14 @@ impl AppState {
             None if args.is_empty() => None,
             None => anyhow::bail!("移除 runtime 时不能提供参数"),
         };
-        {
-            let mut config = self.config.write().await;
+        self.write_settings(false, |config| {
             if runtime.is_some() {
-                // A successfully probed real adapter becomes active
-                // immediately; the user can still re-enable the Stub later.
                 config.speech.stub_enabled = false;
             }
             config.speech.runtime = runtime;
-            config.save(&self.paths.config_file())?;
-        }
-        crate::config::restrict_to_owner(&self.paths.config_file())?;
-        self.settings_sync.invalidate();
+            Ok(())
+        })
+        .await?;
         Ok(self.speech_capabilities().await)
     }
 
@@ -433,7 +439,7 @@ impl AppState {
         language_hints: Vec<String>,
         collect_corrections: bool,
         workspace_id: Option<String>,
-    ) -> Result<Settings> {
+    ) -> Result<()> {
         let (pinned_terms, language_hints) =
             crate::speech::validate_settings(pinned_terms, language_hints)?;
         if collect_corrections && workspace_id.is_none() {
@@ -442,8 +448,7 @@ impl AppState {
         if let Some(workspace_id) = workspace_id.as_deref() {
             self.workspaces.get(workspace_id).await?;
         }
-        {
-            let mut config = self.config.write().await;
+        self.write_settings(false, |config| {
             if let Some(stub_enabled) = stub_enabled {
                 config.speech.stub_enabled = stub_enabled;
             }
@@ -465,11 +470,9 @@ impl AppState {
                     config.speech.correction_workspaces.dedup();
                 }
             }
-            config.save(&self.paths.config_file())?;
-        }
-        crate::config::restrict_to_owner(&self.paths.config_file())?;
-        self.settings_sync.invalidate();
-        Ok(self.settings().await)
+            Ok(())
+        })
+        .await
     }
 
     /// Asks every configured provider for its models, once per set of details.
@@ -552,9 +555,8 @@ impl AppState {
         model_capabilities: Option<
             std::collections::BTreeMap<String, genehub_proto::ModelCapabilities>,
         >,
-    ) -> Result<Settings> {
-        {
-            let mut config = self.config.write().await;
+    ) -> Result<()> {
+        self.write_settings(true, |config| {
             let mut entry = config
                 .agents
                 .providers
@@ -615,35 +617,29 @@ impl AppState {
                 .agents
                 .providers
                 .insert(provider_id.to_string(), entry);
-            config.save(&self.paths.config_file())?;
-        }
-        crate::config::restrict_to_owner(&self.paths.config_file())?;
-        // The settings that come back are asked again with the new details,
-        // which is what puts the models on screen right after saving a key.
-        self.agent_sync.invalidate();
-        self.settings_sync.invalidate();
-        Ok(self.settings().await)
+            Ok(())
+        })
+        .await
     }
 
     /// Drops a provider entirely. Only ones the user added: removing `deepseek`
     /// would leave a row that comes back on the next start, which reads as a bug.
-    pub async fn forget_provider(&self, provider_id: &str) -> Result<Settings> {
-        {
-            let mut config = self.config.write().await;
-            let Some(entry) = config.agents.providers.get(provider_id) else {
-                drop(config);
-                return Ok(self.settings().await);
-            };
-            if !crate::provider::resolve(provider_id, entry).custom {
-                return Err(anyhow::anyhow!("{provider_id} 是内置的，只能清空它的 Key"));
+    pub async fn forget_provider(&self, provider_id: &str) -> Result<()> {
+        self.write_settings(true, |config| {
+            if config
+                .agents
+                .providers
+                .get(provider_id)
+                .is_some_and(|entry| !crate::provider::resolve(provider_id, entry).custom)
+            {
+                anyhow::bail!("{provider_id} 是内置的，只能清空它的 Key");
             }
             config.agents.providers.remove(provider_id);
-            config.save(&self.paths.config_file())?;
-        }
+            Ok(())
+        })
+        .await?;
         self.models.write().await.remove(provider_id);
-        self.agent_sync.invalidate();
-        self.settings_sync.invalidate();
-        Ok(self.settings().await)
+        Ok(())
     }
 
     /// Publishes the loopback address and token for same-machine clients.

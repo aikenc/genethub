@@ -19,8 +19,8 @@ import { browserHost } from "../host";
 type ScopeFixture =
   | { type: "file.tree"; payload: { workspaceId: string; path?: string | null; depth?: number } }
   | { type: "git.status"; payload: { workspaceId: string } };
-type PanelFixture = Request | {type: "settings" | "hub-status"} | ScopeFixture | { type: "log.tail"; payload: { name: string | null } };
-type PanelReply = Reply | { type: "log"; data: import("@genehub/proto").LogTail } | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus };
+type PanelFixture = Request | {type: "settings" | "hub-status"} | ScopeFixture | {type: "speech.runtime.probe"} | { type: "log.tail"; payload: { name: string | null } };
+type PanelReply = Reply | { type: "speechRuntimeStatus"; data: import("@genehub/proto").SpeechRuntimeStatus } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "log"; data: import("@genehub/proto").LogTail } | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus };
 type ScopeObjects = ReadonlyMap<string, unknown>;
 
 function scopeRows(reply: PanelReply | undefined): ScopeObjects {
@@ -39,6 +39,7 @@ function scopeRows(reply: PanelReply | undefined): ScopeObjects {
 function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: never) => PanelReply>>) {
   const calls: PanelFixture[] = [];
   const observed = new Set<() => void>();
+  const settingsListeners = new Set<(data: unknown) => void>();
   const answer = (request: PanelFixture): PanelReply | undefined => {
     const handler = answers[request.type];
     if (handler) return handler((request as { payload?: never }).payload as never);
@@ -62,6 +63,10 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       if (request.type === "git.commit" && result?.type === "gitCommit") {
         for (const publish of observed) publish();
       }
+      if (result?.type === "settings") {
+        for (const listener of settingsListeners) listener(result.data);
+        return { type: "ack" };
+      }
       return result;
     },
     readScope: async (scope: string, query: ScopeFixture["payload"]) => {
@@ -69,12 +74,12 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       calls.push(request);
       return scopeRows(answer(request));
     },
-    readObject: async (scope: "log.tail" | "access" | "settings" | "hub-status", payload: { name: string | null }) => {
+    readObject: async (scope: "log.tail" | "access" | "settings" | "hub-status" | "speech.runtime.probe", payload: { name: string | null }) => {
       if (scope === "access") return { platform: "linux", items: [], checkedAt: "2026-11-20T00:00:00Z" };
       const request = scope === "log.tail" ? {type: scope, payload} as const : {type: scope} as const;
       calls.push(request);
       const reply = answer(request);
-      if (reply?.type !== "log" && reply?.type !== "settings" && reply?.type !== "hubStatus") throw new Error("state fixture missing");
+      if (reply?.type !== "log" && reply?.type !== "settings" && reply?.type !== "hubStatus" && reply?.type !== "speechRuntimeStatus") throw new Error("state fixture missing");
       return reply.data;
     },
     observeScope: (scope: string, project: (rows: ScopeObjects) => unknown, listener: (data: unknown) => void, options?: { query: ScopeFixture["payload"] }) => {
@@ -87,8 +92,9 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       if (scope === "settings") {
         const reply = answer({ type: "settings" });
         if (reply?.type === "settings") listener(reply.data);
+        settingsListeners.add(listener);
       }
-      return () => {};
+      return () => { settingsListeners.delete(listener); };
     },
     onPty: () => () => {},
     onNotice: () => () => {},
@@ -122,7 +128,7 @@ function install(client: Client) {
     settings: null,
     agents: [],
   });
-  client.observeObject<import("@genehub/proto").Settings>("settings", settings => useWorkbench.setState({ settings }))();
+  client.observeObject<import("@genehub/proto").Settings>("settings", settings => useWorkbench.setState({ settings }));
 }
 
 beforeEach(() => {
@@ -239,7 +245,7 @@ describe("the files panel", () => {
       sessionId: null,
     });
     expect(calls.some((call) => call.type === "file.tree")).toBe(true);
-    expect(calls.some((call) => call.type === "file.write")).toBe(false);
+    expect(calls.some((call) => call.type === "file.edit")).toBe(false);
   });
 
   it("creates copies and deletes paths through the light file manager", async () => {
@@ -257,9 +263,7 @@ describe("the files panel", () => {
           ],
         },
       }),
-      "file.mkdir": () => ({ type: "ack" }),
-      "file.copy": () => ({ type: "ack" }),
-      "file.delete": () => ({ type: "ack" }),
+      "file.edit": () => ({ type: "ack" }),
     });
     install(client);
 
@@ -272,7 +276,8 @@ describe("the files panel", () => {
     await userEvent.type(input, "assets");
     await userEvent.click(screen.getByRole("button", { name: "创建" }));
     await waitFor(() => {
-      expect(calls.find((call) => call.type === "file.mkdir")?.payload).toEqual({
+      expect(calls.filter((call) => call.type === "file.edit").find((call) => call.payload.kind === "folder")?.payload).toEqual({
+        kind: "folder",
         workspaceId: "w1",
         path: "r_demo/assets",
       });
@@ -287,10 +292,12 @@ describe("the files panel", () => {
     await userEvent.click(screen.getByText("docs"));
     await userEvent.click(screen.getByRole("button", { name: "粘贴" }));
     await waitFor(() => {
-      expect(calls.find((call) => call.type === "file.copy")?.payload).toEqual({
+      expect(calls.filter((call) => call.type === "file.edit").find((call) => call.payload.kind === "transfer")?.payload).toEqual({
+        kind: "transfer",
         workspaceId: "w1",
         from: "r_demo/notes.md",
         to: "r_demo/docs/notes.md",
+        moveSource: false,
       });
     });
 
@@ -298,7 +305,8 @@ describe("the files panel", () => {
     await userEvent.click(screen.getByText("notes.md"));
     await userEvent.click(screen.getByRole("button", { name: "确认删除" }));
     await waitFor(() => {
-      expect(calls.find((call) => call.type === "file.delete")?.payload).toEqual({
+      expect(calls.filter((call) => call.type === "file.edit").find((call) => call.payload.kind === "remove")?.payload).toEqual({
+        kind: "remove",
         workspaceId: "w1",
         paths: ["r_demo/notes.md"],
       });
@@ -707,7 +715,7 @@ describe("the settings panel", () => {
     expect(screen.getByTestId("rtc-status")).toHaveTextContent("1840ms");
   });
 
-  it("re-probes the agents after a key lands, so the list stops lying", async () => {
+  it("shows saved providers through the settings subscription", async () => {
     const { client, calls } = stubDaemon({
       "settings": () => ({
         type: "settings",
@@ -725,12 +733,11 @@ describe("the settings panel", () => {
     renderKeys();
     await userEvent.click(await screen.findByRole("radio", { name: "OpenAI" }));
     await userEvent.type(screen.getByLabelText("provider API Key"), "sk-1");
-    // Opening the dialog already probed once; the save must probe again.
     const before = calls.filter((call) => call.type === "agent.refresh").length;
     await userEvent.click(screen.getByTestId("add-provider"));
-
     await waitFor(() => {
-      expect(calls.filter((call) => call.type === "agent.refresh").length).toBeGreaterThan(before);
+      expect(useWorkbench.getState().settings?.providers.some(provider => provider.id === "openai" && provider.hasApiKey)).toBe(true);
+      expect(calls.filter((call) => call.type === "agent.refresh")).toHaveLength(before);
     });
   });
 });

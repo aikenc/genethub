@@ -51,14 +51,14 @@
       "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
       "main": 193475,
       "adopted": 195708,
-      "ceiling": 192438,
+      "ceiling": 192137,
       "target": 181475
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
-      "ceiling": 197347,
+      "ceiling": 197046,
       "target": 186384
     },
     "lines.generated": {
@@ -72,56 +72,56 @@
       "description": "daemon 内 CLI 前端：只剩 argv→sync/call/流 的通用转发与别名表",
       "main": 10790,
       "adopted": 10890,
-      "ceiling": 8706,
+      "ceiling": 8556,
       "target": 4000
     },
     "lines.protocol": {
       "description": "协议包手写源：对象只定义一次，读取不再有逐族 Request/Reply",
       "main": 6817,
       "adopted": 7222,
-      "ceiling": 7126,
+      "ceiling": 7117,
       "target": 6000
     },
     "lines.daemon-sync": {
       "description": "daemon 同步入口与动作分派：由注册表驱动",
       "main": 4440,
       "adopted": 4988,
-      "ceiling": 4806,
+      "ceiling": 4778,
       "target": 4000
     },
     "lines.daemon-state": {
       "description": "daemon 各业务族的状态投影、变化发现与恢复",
       "main": 28967,
       "adopted": 29138,
-      "ceiling": 29073,
+      "ceiling": 29041,
       "target": 26000
     },
     "lines.workbench-state": {
       "description": "工作台状态层：通用对象仓库替代逐族缓存、刷新与包装",
       "main": 17662,
       "adopted": 17832,
-      "ceiling": 17383,
+      "ceiling": 17301,
       "target": 14500
     },
     "protocol.requestNames": {
       "description": "Request 枚举的命名操作（含仅本机与受限解码的名字）",
       "main": 132,
       "adopted": 116,
-      "ceiling": 97,
+      "ceiling": 89,
       "target": 70
     },
     "protocol.replyVariants": {
       "description": "Reply 枚举变体。状态读取直接返回已注册对象，不再逐族包回复",
       "main": 63,
       "adopted": 63,
-      "ceiling": 50,
+      "ceiling": 48,
       "target": 24
     },
     "protocol.callNames": {
       "description": "线上可解码的 call 名称（主干时所有命名请求都可经 rpc 调用）",
       "main": 132,
       "adopted": 84,
-      "ceiling": 77,
+      "ceiling": 70,
       "target": 64
     },
     "registry.handwrittenTables": {
@@ -142,14 +142,14 @@
       "description": "CLI 前端手工构造 Request:: 的位置",
       "main": 91,
       "adopted": 92,
-      "ceiling": 24,
+      "ceiling": 22,
       "target": 0
     },
     "cli.replyMatches": {
       "description": "CLI 前端手工匹配 Reply:: 的位置",
       "main": 131,
       "adopted": 133,
-      "ceiling": 19,
+      "ceiling": 17,
       "target": 0
     },
     "workbench.scopeWrappers": {

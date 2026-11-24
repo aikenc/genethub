@@ -86,12 +86,23 @@ beforeEach(() => {
 });
 
 describe("AgentSpace configuration receipts", () => {
+  it("recovers a committed reply without sending the mutation twice", async () => {
+    const call = vi.fn().mockRejectedValueOnce(new ConnectionOutcomeUnknownError());
+    const readObject = vi.fn().mockResolvedValue({ id: "w1", agentSpace: { revision: 4 } });
+    useWorkbench.setState({client: {call, readObject} as unknown as Client});
+    await useWorkbench.getState().configureAgentSpace("w1", 3, {kind: "setLifecycle", lifecycle: "persistent"});
+    const mutations = call.mock.calls.filter(([args]) => args.type === "agentSpace.configure");
+    expect(mutations).toHaveLength(1);
+    const { workspaceId, actionId } = mutations[0]?.[0].payload;
+    expect(readObject).toHaveBeenCalledWith("agentSpace.receipt", {workspaceId, actionId});
+  });
+
   it("repeats an interrupted call with the same revision and action id", async () => {
     const call = vi.fn()
       .mockRejectedValueOnce(new ConnectionOutcomeUnknownError())
       .mockResolvedValueOnce({ type: "workspace", data: { id: "w1" } })
       .mockResolvedValue(undefined);
-    useWorkbench.setState({ client: { call } as unknown as Client });
+    useWorkbench.setState({ client: { call, readObject: vi.fn().mockResolvedValue(null) } as unknown as Client });
     const operation = { kind: "setLifecycle", lifecycle: "persistent" } as const;
 
     await useWorkbench.getState().configureAgentSpace("w1", 3, operation);
@@ -1474,7 +1485,7 @@ describe("machine-global model selection", () => {
   });
 
   it("says whether the machine stored the preferences, and puts the old ones back when it did not", async () => {
-    const stored = { type: "settings", data: { presets: [], providers: [], lanEnabled: false, agentPreferences: preferences } };
+    const stored = { type: "ack" };
     let reply: unknown = stored;
     const client = {
       call: async (request: { type: string }) => {
@@ -1505,10 +1516,7 @@ describe("machine-global model selection", () => {
         call: async (request: Request) => {
           calls.push(request);
           if (request.type !== "settings.setAgentPreferences") return undefined;
-          return { type: "settings", data: {
-            presets: [], providers: [], lanEnabled: false,
-            agentPreferences: request.payload.preferences,
-          } };
+          return { type: "ack" };
         },
       } as unknown as Client;
       const hiddenAgent = hiddenBy === "unavailable"
@@ -1535,7 +1543,7 @@ describe("machine-global model selection", () => {
       call: async (request: Request) => {
         calls.push(request);
         return request.type === "settings.setAgentPreferences"
-          ? { type: "settings", data: { presets: [], providers: [], lanEnabled: false, agentPreferences: request.payload.preferences } }
+          ? { type: "ack" }
           : undefined;
       },
     } as unknown as Client });
@@ -1562,15 +1570,7 @@ describe("machine-global model selection", () => {
       call: async (request: { type: string; payload?: unknown }) => {
         calls.push(request);
         if (request.type === "settings.setAgentPreferences") {
-          return {
-            type: "settings",
-            data: {
-              presets: [], providers: [],
-              lanEnabled: false,
-              agentPreferences: (request.payload as { preferences: AgentSelectionPreferences })
-                .preferences,
-            },
-          };
+          return { type: "ack" };
         }
         return undefined;
       },
@@ -1598,14 +1598,7 @@ describe("machine-global model selection", () => {
       call: async (request: { type: string; payload?: Record<string, unknown> }) => {
         sent.push(request);
         if (request.type === "settings.setAgentPreferences") {
-          return {
-            type: "settings",
-            data: {
-              presets: [], providers: [],
-              lanEnabled: false,
-              agentPreferences: request.payload?.preferences,
-            },
-          };
+          return { type: "ack" };
         }
         if (request.type === "session.create") {
           return {
@@ -1779,15 +1772,7 @@ describe("machine-global model selection", () => {
           };
         }
         if (request.type === "settings.setAgentPreferences") {
-          return {
-            type: "settings",
-            data: {
-              presets: [], providers: [],
-              lanEnabled: false,
-              agentPreferences: (request.payload as { preferences: AgentSelectionPreferences })
-                .preferences,
-            },
-          };
+          return { type: "ack" };
         }
         return undefined;
       },
@@ -1836,15 +1821,7 @@ describe("machine-global model selection", () => {
       call: async (request: { type: string; payload?: unknown }) => {
         calls.push(request);
         if (request.type === "settings.setAgentPreferences") {
-          return {
-            type: "settings",
-            data: {
-              presets: [], providers: [],
-              lanEnabled: false,
-              agentPreferences: (request.payload as { preferences: AgentSelectionPreferences })
-                .preferences,
-            },
-          };
+          return { type: "ack" };
         }
         return undefined;
       },
@@ -2527,11 +2504,11 @@ describe("removing a workspace registration", () => {
     const unsubscribe = vi.fn(async () => {});
     const client = {
       unsubscribe,
-      call: async (request: { type: string }) => {
+      call: async (request: Request) => {
         if (request.type === "workspace.list") {
           return { type: "workspaces", data: [first, second] };
         }
-        if (request.type === "workspace.remove") {
+        if (request.type === "workspace.lifecycle" && request.payload.operation === "remove") {
           return { type: "workspaces", data: [second] };
         }
         if (request.type === "session.list") {

@@ -62,7 +62,7 @@ const SHIPPED = [
 
 function stub(providers: ProviderInfo[] = []) {
   const calls: Request[] = [];
-  const settings = { lanEnabled: false, presets: SHIPPED, providers } as Extract<Reply, { type: "settings" }>["data"];
+  const settings = { lanEnabled: false, presets: SHIPPED, providers } as import("@genehub/proto").Settings;
   const client = {
     identity: { machineId: "m_test" },
     onStateChange: () => () => {},

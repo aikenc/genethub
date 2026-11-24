@@ -145,13 +145,13 @@ protocolCase(
   async (t, opened) => {
     const relative = "must-not-exist.txt";
     await expectProtocolClose(opened, {
-      type: "file.write",
-      payload: { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/${relative}`, content: null },
+      type: "file.edit",
+      payload: { kind: "file", workspaceId: opened.workspaceId, path: `${opened.rootHandle}/${relative}`, content: null },
     });
     t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, relative)), "rejected null write created a file");
     const written = await opened.client.call({
-      type: "file.write",
-      payload: { workspaceId: opened.workspaceId, path: `${opened.rootHandle}/valid-after-error.txt`, content: "ok" },
+      type: "file.edit",
+      payload: { kind: "file", workspaceId: opened.workspaceId, path: `${opened.rootHandle}/valid-after-error.txt`, content: "ok" },
     });
     t.assertions.assert(written?.type === "ack", "valid write failed after null write rejection");
     t.assertions.fileEquals(opened.workspaceRoot, "valid-after-error.txt", "ok");

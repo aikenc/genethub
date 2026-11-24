@@ -66,11 +66,11 @@ defineJourney({
     if (second?.type !== "workspace") throw new Error("second registration not opened");
     const origins = (await directories()).directories.find(row => row.absolutePath === extra);
     t.assertions.assert(origins?.additional && origins.workspaceIds.length === 2, "root sources were flattened or lost");
-    await client.call({type: "workspace.remove", payload: {workspaceId: project.data.id}});
+    await client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId: project.data.id}});
     const current = await directories();
     await client.call({type: "fileAccess.configure", payload: {expectedRevision: current.revision, additionalDirectories: []}});
     t.assertions.assert(new TextDecoder().decode((await read(external)).bytes) === "manual bytes", "removing two sources revoked the remaining project source");
-    await client.call({type: "workspace.remove", payload: {workspaceId: second.data.id}});
+    await client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId: second.data.id}});
     await denied(external);
 
     const info = await client.call({type: "preview.feedback", payload: {workspaceId: "", operation: {kind: "source", path: entry}}});
@@ -165,8 +165,8 @@ defineJourney({
     if (otherShare?.type !== "previewFeedback" || otherShare.data.kind !== "share") throw new Error("foreign share absent");
     const otherShareId = otherShare.data.data.shareId;
     t.assertions.assert((await call({kind: "revoke", shareId: otherShareId})).kind === "ack", "full connection could not revoke another project’s share");
-    await client.call({type: "workspace.remove", payload: {workspaceId: opened.workspaceId}});
-    await client.call({type: "workspace.remove", payload: {workspaceId: second.data.id}});
+    await client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId: opened.workspaceId}});
+    await client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId: second.data.id}});
     await denied(submitted.data.data.workspacePath);
     await refuse(() => scoped.preview("", scopeReceipt.data.workspacePath));
     t.note("Real public Client/CLI with local WASI: v2/v3 file identity, manual roots, live source union/revocation, CAS, prefix/symlink confinement, cross-project full connection feedback and bounded explicit share manifests. Anonymous share rejection and revocation are exercised independently by specialty.page-experience.preview-sharing.");

@@ -72,6 +72,8 @@ macro_rules! native_sync_views {
             "hub-machines" => ((), hub_machines, "machines", false);
             "providers" => ((), providers, "providers", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);
+            "agentSpace.receipt" => (AgentSpaceReceiptQuery, agent_space_receipt, "receipt", false);
+            "speech.runtime.probe" => ((), speech_runtime_probe, "status", false);
             "speech-capabilities" => ((), speech_capabilities, "capabilities", false);
             "agent-logs" => (AgentLogQuery, agent_logs, "lines", true);
             "caller.authority" => ((), caller_authority, "authority", false);
@@ -127,6 +129,43 @@ pub fn view_scope(name: &str) -> Option<&'static str> {
         .map(|view| view.scope)
 }
 
+/// Registration owns the wire name, typed arguments, handler and durable id.
+#[macro_export]
+macro_rules! native_sync_actions {
+    ($register:ident) => {
+        $register! {
+            "agentSpace.configure" => (AgentSpaceConfigure, AgentSpaceConfigureArgs, configure_agent_space, "actionId");
+        }
+    };
+}
+
+macro_rules! register_actions {
+    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal);)+) => {
+        #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+        #[serde(tag = "type", content = "payload")]
+        #[ts(export, export_to = "index.ts")]
+        pub enum NativeAction {
+            $(#[serde(rename = $name)] $variant($args),)+
+        }
+
+        impl NativeAction {
+            pub fn name(&self) -> &'static str {
+                match self { $(Self::$variant(..) => $name,)+ }
+            }
+        }
+
+        const NATIVE_ACTIONS: &[(&str, &str)] = &[$(($name, $receipt),)+];
+    }
+}
+use crate::AgentSpaceConfigureArgs;
+native_sync_actions!(register_actions);
+
+pub(crate) fn native_action_receipt(name: &str) -> Option<&'static str> {
+    NATIVE_ACTIONS
+        .iter()
+        .find_map(|(action, receipt)| (*action == name).then_some(*receipt))
+}
+
 pub(crate) const CALL_SUBJECTS: &[(&str, &str)] = &[
     ("sessionId", "session"),
     ("workspaceId", "workspace"),
@@ -135,7 +174,6 @@ pub(crate) const CALL_SUBJECTS: &[(&str, &str)] = &[
     ("ptyId", "pty"),
 ];
 pub(crate) const CALL_GUARDS: &[&str] = &[
-    "agentSpace.configure",
     "agentSpace.changePlan",
     "fileAccess.configure",
     "session.previewAnnotations.upsert",
@@ -144,7 +182,6 @@ pub(crate) const CALL_GUARDS: &[&str] = &[
 pub(crate) const CALL_RECEIPTS: &[(&str, &str)] = &[
     ("session.create", "creationId"),
     ("session.send", "messageId"),
-    ("agentSpace.configure", "actionId"),
 ];
 
 #[cfg(test)]
@@ -186,8 +223,10 @@ mod tests {
             "webProtocol": crate::WEB_PROTOCOL_VERSION,
             "scopes": scopes, "reads": reads, "queryReads": query_reads, "history": history, "bulkReads": bulk_reads, "nativeKeys": native_keys,
             "call": {
-                "subjects": CALL_SUBJECTS, "guards": CALL_GUARDS,
-                "receipts": CALL_RECEIPTS.iter().copied().collect::<BTreeMap<_, _>>(),
+                "subjects": CALL_SUBJECTS,
+                "guards": CALL_GUARDS.iter().copied().chain(NATIVE_ACTIONS.iter().map(|(name, _)| *name)).collect::<Vec<_>>(),
+                "receipts": CALL_RECEIPTS.iter().chain(NATIVE_ACTIONS).copied().collect::<BTreeMap<_, _>>(),
+                "nativeActions": NATIVE_ACTIONS.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
             },
         });
         let dir = std::env::var_os("TS_RS_EXPORT_DIR")
