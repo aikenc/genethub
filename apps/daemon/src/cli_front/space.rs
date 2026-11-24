@@ -59,15 +59,9 @@ pub async fn space(args: &[String], selection: &Selection) -> i32 {
 async fn execute(rpc: &Rpc, command: Command) -> Result<i32, CliFailure> {
     match command {
         Command::Open { root } => {
-            let Reply::Workspace(workspace) = rpc
-                .call(Request::WorkspaceOpen { root })
-                .await
-                .map_err(query::rpc_error)?
-            else {
-                return Err(CliFailure::protocol(
-                    "workspace.open returned the wrong reply",
-                ));
-            };
+            let workspace =
+                query::open_workspace(rpc, &root, "workspace.open returned the wrong reply")
+                    .await?;
             output::succeed("space.open", json!({"workspace": workspace}));
             Ok(EXIT_OK)
         }
@@ -134,48 +128,40 @@ async fn execute(rpc: &Rpc, command: Command) -> Result<i32, CliFailure> {
                 // `--revision` explicitly.
                 None => current_revision(rpc, &workspace_id).await?,
             };
-            if plan {
-                let Reply::AgentSpaceChangePlan(report) = rpc
-                    .call(Request::AgentSpaceChangePlan {
-                        workspace_id,
-                        expected_revision,
-                        operation,
-                    })
-                    .await
-                    .map_err(query::rpc_error)?
-                else {
-                    return Err(CliFailure::protocol(
-                        "the daemon answered agentSpace.changePlan with the wrong reply",
-                    ));
-                };
-                output::succeed(
+            let (action, kind, tag, args, receipt) = if plan {
+                (
+                    "agentSpace.changePlan",
                     "space.change-plan",
-                    serde_json::to_value(report).expect("AgentSpace plans serialize"),
-                );
+                    "agentSpaceChangePlan",
+                    json!({"workspaceId": workspace_id, "operation": operation}),
+                    None,
+                )
             } else {
-                let Reply::Workspace(space) = rpc
-                    .call(Request::AgentSpaceConfigure {
-                        workspace_id,
-                        expected_revision,
-                        operation,
-                        plan_digest,
-                        action_id,
-                    })
-                    .await
-                    .map_err(query::rpc_error)?
-                else {
-                    return Err(CliFailure::protocol(
-                        "the daemon answered agentSpace.configure with the wrong reply",
-                    ));
-                };
-                output::succeed(
+                (
+                    "agentSpace.configure",
                     "space.configured",
-                    json!({
-                        "workspaceId": space.id,
-                        "agentSpace": space.agent_space,
-                    }),
-                );
+                    "workspace",
+                    json!({"workspaceId": workspace_id, "operation": operation, "planDigest": plan_digest}),
+                    action_id,
+                )
+            };
+            let call = genehub_proto::Call::new(
+                action.into(),
+                Some(args),
+                Some(json!(expected_revision)),
+                receipt,
+            );
+            let mut reply = rpc.call_envelope(&call).await.map_err(query::rpc_error)?;
+            if reply["type"] != tag {
+                return Err(CliFailure::protocol(format!(
+                    "the daemon answered {action} with the wrong reply"
+                )));
             }
+            let mut data = reply["data"].take();
+            if !plan {
+                data = json!({"workspaceId": data["id"].take(), "agentSpace": data["agentSpace"].take()});
+            }
+            output::succeed(kind, data);
             Ok(EXIT_OK)
         }
     }

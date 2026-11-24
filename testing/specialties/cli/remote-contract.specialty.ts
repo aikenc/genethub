@@ -176,3 +176,57 @@ check("generic-protocol", "Generic CLI exchanges preserve source, guarded receip
     await watcher;
   }
 });
+
+check("workspace-aliases", "Workspace aliases preserve positional arguments, output kinds and durable Space guards", async ({ opened, cli, machine }) => {
+  const local = (argv: string[]) => runGenetAsync(opened.daemon.genet, argv, opened.daemon.env);
+  const checked = async (argv: string[], type: string, remote = false) => {
+    const result = await (remote ? cli([...argv, "--machine", machine]) : local(argv));
+    const reply = parseJson(result.stdout) as unknown as Reply;
+    if (result.code !== 0 || reply.type !== type) {
+      throw new Error(`unexpected ${argv.slice(0, 2).join(" ")} outcome (${result.code}): ${result.stderr}`);
+    }
+    return reply.data;
+  };
+  const id = opened.workspaceId;
+  const root = opened.workspaceRoot;
+  const here = await checked(["workspace", "open", root], "workspace.open");
+  const paired = await checked(["workspace", "open", root], "workspace.open", true);
+  if (here.workspace.id !== id || JSON.stringify(here) !== JSON.stringify(paired)) {
+    throw new Error("workspace registration alias changed source or output");
+  }
+
+  const extra = path.join(root, "extra-root");
+  const primary = path.join(root, "primary");
+  mkdirSync(extra);
+  mkdirSync(primary);
+  const refused = await cli(["workspace", "add-root", id, extra, "--machine", machine]);
+  if (refused.code !== 4 || !refused.stderr.includes("adding roots requires a .code-workspace")) {
+    throw new Error("plain directory unexpectedly accepted an additional root");
+  }
+  const saved = path.join(root, "alias.code-workspace");
+  writeFileSync(saved, JSON.stringify({ folders: [{ path: "primary" }] }));
+  const registered = await checked(["workspace", "open", saved], "workspace.open");
+  if (registered.workspace.id !== id) throw new Error("saved file changed the owning workspace id");
+  const changed = await checked(["workspace", "add-root", id, extra], "workspace.add-root", true);
+  if (!changed.workspace.folders.some((folder: { root: string }) => folder.root === extra)) {
+    throw new Error("add-root alias lost the supplied folder");
+  }
+
+  const settings = ["space", "lifecycle", "set", "--workspace", id, "--revision", "0", "--lifecycle", "persistent"];
+  const plan = await checked([...settings, "--plan"], "space.change-plan");
+  const apply = [...settings, "--plan-digest", plan.planDigest, "--action-id", "stable-workspace-alias"];
+  const committed = await checked(apply, "space.configured");
+  const replayed = await checked(apply, "space.configured");
+  if (committed.agentSpace?.revision !== 1 || JSON.stringify(committed) !== JSON.stringify(replayed)) {
+    throw new Error("space aliases did not keep the same guarded receipt");
+  }
+
+  const terminated = await checked(["workspace", "terminate", id], "workspace.terminate");
+  const resumed = await checked(["workspace", "resume", id], "workspace.resume");
+  const removed = await checked(["workspace", "remove", id, "--terminate"], "workspace.remove");
+  if (terminated.workspaceId !== id || terminated.terminated !== true ||
+      resumed.workspaceId !== id || resumed.terminated !== false ||
+      removed.workspaceId !== id || removed.removed !== true) {
+    throw new Error("workspace action aliases changed stable result fields");
+  }
+});

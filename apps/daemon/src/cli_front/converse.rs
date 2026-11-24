@@ -1510,17 +1510,12 @@ async fn resolve_workspace(
             Some(json!({"cwd": uncovered.to_string_lossy()})),
         ));
     }
-    let Reply::Workspace(workspace) = rpc
-        .call(Request::WorkspaceOpen {
-            root: uncovered.to_string_lossy().into_owned(),
-        })
-        .await
-        .map_err(query::rpc_error)?
-    else {
-        return Err(CliFailure::protocol(
-            "the daemon answered workspace.open with something other than a workspace",
-        ));
-    };
+    let workspace = query::open_workspace(
+        rpc,
+        &uncovered.to_string_lossy(),
+        "the daemon answered workspace.open with something other than a workspace",
+    )
+    .await?;
     Ok((workspace.id, None))
 }
 

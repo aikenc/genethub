@@ -83,26 +83,13 @@ enum Query {
     AccessRequest {
         ids: Vec<String>,
     },
-    WorkspaceOpen {
-        root: String,
-    },
-    WorkspaceAddRoot {
-        workspace_id: String,
-        root: String,
-    },
     WorkspaceList,
     WorkspaceShow {
         workspace_id: String,
     },
-    WorkspaceRemove {
-        workspace_id: String,
-        terminate: bool,
-    },
-    WorkspaceTerminate {
-        workspace_id: String,
-    },
-    WorkspaceResume {
-        workspace_id: String,
+    WorkspaceWrite {
+        alias: &'static WorkspaceAlias,
+        args: Value,
     },
     SessionList {
         workspace_id: Option<String>,
@@ -338,56 +325,93 @@ fn parse_schema(args: &[String]) -> Result<Query, CliFailure> {
     Ok(Query::Schema { command })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct WorkspaceAlias {
+    command: &'static str,
+    action: &'static str,
+    fields: &'static [&'static str],
+    status: Option<(&'static str, bool)>,
+}
+
+const WORKSPACE_WRITES: &[WorkspaceAlias] = &[
+    WorkspaceAlias {
+        command: "workspace.open",
+        action: "workspace.open",
+        fields: &["root"],
+        status: None,
+    },
+    WorkspaceAlias {
+        command: "workspace.add-root",
+        action: "workspace.addRoot",
+        fields: &["workspaceId", "root"],
+        status: None,
+    },
+    WorkspaceAlias {
+        command: "workspace.remove",
+        action: "workspace.remove",
+        fields: &["workspaceId"],
+        status: Some(("removed", true)),
+    },
+    WorkspaceAlias {
+        command: "workspace.terminate",
+        action: "workspace.terminate",
+        fields: &["workspaceId"],
+        status: Some(("terminated", true)),
+    },
+    WorkspaceAlias {
+        command: "workspace.resume",
+        action: "workspace.resume",
+        fields: &["workspaceId"],
+        status: Some(("terminated", false)),
+    },
+];
+
 fn parse_workspace(args: &[String]) -> Result<Query, CliFailure> {
     match args {
-        [verb] if verb == "list" => Ok(Query::WorkspaceList),
-        [verb, root] if verb == "open" => Ok(Query::WorkspaceOpen { root: root.clone() }),
-        [verb, workspace_id, root] if verb == "add-root" => Ok(Query::WorkspaceAddRoot {
-            workspace_id: workspace_id.clone(),
-            root: root.clone(),
-        }),
-        [verb, workspace_id] if verb == "show" && !workspace_id.trim().is_empty() => {
-            Ok(Query::WorkspaceShow {
-                workspace_id: workspace_id.clone(),
-            })
+        [verb] if verb == "list" => return Ok(Query::WorkspaceList),
+        [verb, id] if verb == "show" && !id.trim().is_empty() => {
+            return Ok(Query::WorkspaceShow {
+                workspace_id: id.clone(),
+            });
         }
-        [verb] if verb == "show" => Err(CliFailure::invalid_args(
-            "workspace show needs a workspace id",
-        )),
-        [verb, workspace_id] if verb == "remove" && workspace_id.starts_with("w_") => {
-            Ok(Query::WorkspaceRemove {
-                workspace_id: workspace_id.clone(),
-                terminate: false,
-            })
+        [verb] if matches!(verb.as_str(), "show" | "remove" | "terminate" | "resume") => {
+            return Err(CliFailure::invalid_args(format!(
+                "workspace {verb} needs a workspace id"
+            )));
         }
-        [verb, workspace_id, flag]
-            if verb == "remove" && workspace_id.starts_with("w_") && flag == "--terminate" =>
-        {
-            Ok(Query::WorkspaceRemove {
-                workspace_id: workspace_id.clone(),
-                terminate: true,
-            })
+        [verb, arguments @ ..] => {
+            if let Some(alias) = WORKSPACE_WRITES
+                .iter()
+                .find(|alias| alias.command.strip_prefix("workspace.") == Some(verb.as_str()))
+            {
+                let terminate =
+                    verb == "remove" && arguments.len() == 2 && arguments[1] == "--terminate";
+                let values = &arguments[..arguments.len() - usize::from(terminate)];
+                if values.len() == alias.fields.len()
+                    && (alias.status.is_none() || values[0].starts_with("w_"))
+                {
+                    let mut fields = serde_json::Map::from_iter(
+                        alias
+                            .fields
+                            .iter()
+                            .zip(values)
+                            .map(|(&field, value)| (field.into(), json!(value))),
+                    );
+                    if terminate {
+                        fields.insert("terminate".into(), Value::Bool(true));
+                    }
+                    return Ok(Query::WorkspaceWrite {
+                        alias,
+                        args: fields.into(),
+                    });
+                }
+            }
         }
-        [verb] if verb == "remove" => Err(CliFailure::invalid_args(
-            "workspace remove needs a workspace id",
-        )),
-        [verb, workspace_id] if verb == "terminate" && workspace_id.starts_with("w_") => {
-            Ok(Query::WorkspaceTerminate {
-                workspace_id: workspace_id.clone(),
-            })
-        }
-        [verb, workspace_id] if verb == "resume" && workspace_id.starts_with("w_") => {
-            Ok(Query::WorkspaceResume {
-                workspace_id: workspace_id.clone(),
-            })
-        }
-        [verb] if verb == "terminate" || verb == "resume" => Err(CliFailure::invalid_args(
-            format!("workspace {verb} needs a workspace id"),
-        )),
-        _ => Err(CliFailure::invalid_args(
-            "usage: genet workspace list | genet workspace show <id> | genet workspace remove <id> [--terminate] | genet workspace terminate <id> | genet workspace resume <id>",
-        )),
+        [] => {}
     }
+    Err(CliFailure::invalid_args(
+        "usage: genet workspace list | genet workspace show <id> | genet workspace remove <id> [--terminate] | genet workspace terminate <id> | genet workspace resume <id>",
+    ))
 }
 
 fn parse_session(args: &[String]) -> Result<Query, CliFailure> {
@@ -837,21 +861,20 @@ async fn execute(
                 _ => unreachable!(),
             }
         }
-        Query::WorkspaceOpen { .. } | Query::WorkspaceAddRoot { .. } => {
+        Query::WorkspaceWrite { alias, args } => {
             let rpc = connect_selected(selection).await?;
-            let (kind, request) = match command {
-                Query::WorkspaceOpen { root } => {
-                    ("workspace.open", Request::WorkspaceOpen { root })
-                }
-                Query::WorkspaceAddRoot { workspace_id, root } => (
-                    "workspace.add-root",
-                    Request::WorkspaceAddRoot { workspace_id, root },
-                ),
-                _ => unreachable!(),
-            };
-            match rpc.call(request).await.map_err(rpc_error)? {
-                Reply::Workspace(workspace) => Ok((kind, json!({"workspace":workspace}))),
-                reply => Err(unexpected_reply("workspace registration", &reply)),
+            let call = genehub_proto::Call::new(alias.action.into(), Some(args), None, None);
+            let mut reply = rpc.call_envelope(&call).await.map_err(rpc_error)?;
+            if let Some((status, value)) = alias.status {
+                let id = &call.args.as_ref().unwrap()["workspaceId"];
+                Ok((alias.command, json!({"workspaceId": id, status: value})))
+            } else if reply["type"] == "workspace" {
+                Ok((alias.command, json!({"workspace": reply["data"].take()})))
+            } else {
+                Err(unexpected_type(
+                    "workspace registration",
+                    reply["type"].as_str().unwrap_or("unknown reply"),
+                ))
             }
         }
         Query::WorkspaceList => {
@@ -869,46 +892,6 @@ async fn execute(
                 .find(|workspace| workspace.id == workspace_id)
                 .ok_or_else(|| CliFailure::target_not_found("workspace", &workspace_id))?;
             Ok(("workspace.show", json!({"workspace": workspace})))
-        }
-        Query::WorkspaceRemove {
-            workspace_id,
-            terminate,
-        } => {
-            let rpc = connect_selected(selection).await?;
-            rpc.call(Request::WorkspaceRemove {
-                workspace_id: workspace_id.clone(),
-                terminate: terminate.then_some(true),
-            })
-            .await
-            .map_err(rpc_error)?;
-            Ok((
-                "workspace.remove",
-                json!({"workspaceId": workspace_id, "removed": true}),
-            ))
-        }
-        Query::WorkspaceTerminate { workspace_id } => {
-            let rpc = connect_selected(selection).await?;
-            rpc.call(Request::WorkspaceTerminate {
-                workspace_id: workspace_id.clone(),
-            })
-            .await
-            .map_err(rpc_error)?;
-            Ok((
-                "workspace.terminate",
-                json!({"workspaceId": workspace_id, "terminated": true}),
-            ))
-        }
-        Query::WorkspaceResume { workspace_id } => {
-            let rpc = connect_selected(selection).await?;
-            rpc.call(Request::WorkspaceResume {
-                workspace_id: workspace_id.clone(),
-            })
-            .await
-            .map_err(rpc_error)?;
-            Ok((
-                "workspace.resume",
-                json!({"workspaceId": workspace_id, "terminated": false}),
-            ))
         }
         Query::SessionChanges {
             workspace_ids,
@@ -1255,6 +1238,25 @@ async fn execute(
             Ok(("session.context", json!({"context": context})))
         }
     }
+}
+
+pub(super) async fn open_workspace(
+    rpc: &Rpc,
+    root: &str,
+    mismatch: &str,
+) -> Result<WorkspaceInfo, CliFailure> {
+    let call = genehub_proto::Call::new(
+        "workspace.open".into(),
+        Some(json!({"root": root})),
+        None,
+        None,
+    );
+    let mut reply = rpc.call_envelope(&call).await.map_err(rpc_error)?;
+    if reply["type"] != "workspace" {
+        return Err(CliFailure::protocol(mismatch));
+    }
+    serde_json::from_value(reply["data"].take())
+        .map_err(|error| CliFailure::protocol(error.to_string()))
 }
 
 /// The workspace catalogue, shared with the conversation surface so both
@@ -2561,15 +2563,26 @@ fn session_context(reply: Reply) -> Result<SessionContext, CliFailure> {
 }
 
 pub fn unexpected_reply(expected: &str, actual: &Reply) -> CliFailure {
+    let encoded = serde_json::to_value(actual).unwrap_or(Value::Null);
+    unexpected_type(
+        expected,
+        encoded["type"].as_str().unwrap_or("unknown reply"),
+    )
+}
+
+fn unexpected_type(expected: &str, name: &str) -> CliFailure {
     CliFailure::protocol(format!(
         "the local daemon returned {}, expected {expected}",
-        reply_kind(actual)
+        describe_reply(name)
     ))
 }
 
 pub fn reply_kind(reply: &Reply) -> String {
     let encoded = serde_json::to_value(reply).unwrap_or(Value::Null);
-    let name = encoded["type"].as_str().unwrap_or("unknown reply");
+    describe_reply(encoded["type"].as_str().unwrap_or("unknown reply"))
+}
+
+fn describe_reply(name: &str) -> String {
     match name {
         "claimed" => "claimed device".into(),
         "snapshot" => "session snapshot".into(),
@@ -2658,25 +2671,33 @@ mod tests {
                 workspace_id: "w_1".into()
             }
         );
-        assert_eq!(
-            parse(&words(&["workspace", "remove", "w_1", "--terminate"])).unwrap(),
-            Query::WorkspaceRemove {
-                workspace_id: "w_1".into(),
-                terminate: true,
-            }
-        );
-        assert_eq!(
-            parse(&words(&["workspace", "terminate", "w_1"])).unwrap(),
-            Query::WorkspaceTerminate {
-                workspace_id: "w_1".into()
-            }
-        );
-        assert_eq!(
-            parse(&words(&["workspace", "resume", "w_1"])).unwrap(),
-            Query::WorkspaceResume {
-                workspace_id: "w_1".into()
-            }
-        );
+        for (argv, action, args) in [
+            (
+                &["workspace", "remove", "w_1", "--terminate"][..],
+                "workspace.remove",
+                json!({"workspaceId":"w_1","terminate":true}),
+            ),
+            (
+                &["workspace", "terminate", "w_1"],
+                "workspace.terminate",
+                json!({"workspaceId":"w_1"}),
+            ),
+            (
+                &["workspace", "resume", "w_1"],
+                "workspace.resume",
+                json!({"workspaceId":"w_1"}),
+            ),
+        ] {
+            let Query::WorkspaceWrite {
+                alias,
+                args: mapped,
+            } = parse(&words(argv)).unwrap()
+            else {
+                panic!("workspace command does not use the action alias");
+            };
+            assert_eq!(alias.action, action);
+            assert_eq!(mapped, args);
+        }
         assert_eq!(
             parse(&words(&["session", "get", "s_1"])).unwrap(),
             Query::SessionGet {
