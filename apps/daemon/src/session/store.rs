@@ -1207,6 +1207,22 @@ struct CatalogFile {
     changed: u64,
 }
 impl PageCatalog {
+    fn metadata(&self, path: &Path) -> Option<&Arc<SessionMeta>> {
+        self.files.get(path)?.meta.as_ref()
+    }
+
+    fn records(&self, id: &str) -> impl Iterator<Item = &Arc<SessionMeta>> + '_ {
+        self.by_id
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|path| self.metadata(path))
+    }
+
+    fn session(&self, id: &str, workspace: &str) -> Option<&Arc<SessionMeta>> {
+        self.records(id).find(|meta| meta.workspace_id == workspace)
+    }
+
     /// This daemon just wrote `meta.json` at `path`: the index already holds
     /// it, so a sweep need not discover it, but it stays hot for a while.
     fn wrote(&mut self, path: &Path) {
@@ -2160,7 +2176,7 @@ impl Store {
             .order
             .range((std::ops::Bound::Unbounded, end))
             .rev()
-            .filter_map(|(_, path)| cache.files.get(path)?.meta.as_deref())
+            .filter_map(|(_, path)| cache.metadata(path).map(Arc::as_ref))
             .filter(|m| {
                 workspace.is_none_or(|id| id == m.workspace_id) && (include_archived || !m.archived)
             })
@@ -2210,11 +2226,7 @@ impl Store {
                                 found
                                     .iter()
                                     .filter(|p| {
-                                        cache
-                                            .files
-                                            .get(*p)
-                                            .and_then(|f| f.meta.as_ref())
-                                            .is_some_and(|m| owners.contains(&m.workspace_id))
+                                        cache.metadata(p).is_some_and(|m| owners.contains(&m.workspace_id))
                                     })
                                     .cloned(),
                             );
@@ -2228,11 +2240,7 @@ impl Store {
                         .order
                         .values()
                         .filter(|p| {
-                            cache
-                                .files
-                                .get(*p)
-                                .and_then(|f| f.meta.as_ref())
-                                .is_some_and(|m| owners.contains(&m.workspace_id))
+                            cache.metadata(p).is_some_and(|m| owners.contains(&m.workspace_id))
                         })
                         .cloned(),
                 ),
@@ -2240,7 +2248,7 @@ impl Store {
         }
         let mut rows: Vec<_> = paths
             .iter()
-            .filter_map(|p| cache.files.get(p)?.meta.as_deref())
+            .filter_map(|p| cache.metadata(p).map(Arc::as_ref))
             .filter(|m| workspace.is_none_or(|id| id == m.workspace_id))
             .cloned()
             .collect();
@@ -2368,16 +2376,7 @@ impl Store {
         let mut changed = Vec::with_capacity(due.len());
         let mut listed = HashSet::new();
         for (_, session) in &due {
-            let meta = cache.by_id.get(&session.id).and_then(|paths| {
-                paths.iter().find_map(|path| {
-                    cache
-                        .files
-                        .get(path)
-                        .and_then(|file| file.meta.as_ref())
-                        .filter(|meta| meta.workspace_id == session.workspace_id)
-                })
-            });
-            if let Some(meta) = meta {
+            if let Some(meta) = cache.session(&session.id, &session.workspace_id) {
                 listed.insert(*session);
                 changed.push((**meta).clone());
             }
@@ -2429,15 +2428,7 @@ impl Store {
     ) -> Vec<Arc<SessionMeta>> {
         let cache = self.page_catalog.lock().unwrap_or_else(|e| e.into_inner());
         keys.iter()
-            .filter_map(|key| {
-                cache
-                    .by_id
-                    .get(&key.id)?
-                    .iter()
-                    .filter_map(|path| cache.files.get(path)?.meta.as_ref())
-                    .find(|meta| meta.workspace_id == key.workspace_id)
-                    .cloned()
-            })
+            .filter_map(|key| cache.session(&key.id, &key.workspace_id).cloned())
             .collect()
     }
 
@@ -2445,10 +2436,8 @@ impl Store {
     /// invalidate or publish over the newer value.
     pub(super) fn is_current_metadata(&self, meta: &Arc<SessionMeta>) -> bool {
         let cache = self.page_catalog.lock().unwrap_or_else(|e| e.into_inner());
-        cache.by_id.get(&meta.id).is_some_and(|paths| paths.iter().any(|path| {
-            cache.files.get(path).and_then(|file| file.meta.as_ref())
-                .is_some_and(|current| Arc::ptr_eq(meta, current))
-        }))
+        let mut records = cache.records(&meta.id);
+        records.any(|current| Arc::ptr_eq(meta, current))
     }
 
     pub(super) async fn ensure_catalog(&self) -> Result<()> {
@@ -4521,14 +4510,10 @@ mod project_home_tests {
     async fn title_of(store: &Store, workspace: Option<&str>, id: &str) -> Option<String> {
         store.check_catalog_scope(workspace).await.unwrap();
         let cached = store.page_catalog.lock().unwrap();
-        cached
-            .by_id
-            .get(id)?
-            .iter()
-            .filter_map(|path| cached.files.get(path)?.meta.as_deref())
-            .find(|meta| workspace.is_none_or(|workspace| workspace == meta.workspace_id))?
-            .title
-            .clone()
+        let meta = cached
+            .records(id)
+            .find(|meta| workspace.is_none_or(|workspace| workspace == meta.workspace_id))?;
+        meta.title.clone()
     }
 
     impl Store {

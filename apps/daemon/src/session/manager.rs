@@ -2151,13 +2151,6 @@ impl SessionManager {
         let mut activity_revision = None;
         if active_only {
             metadata.retain(|meta| include_archived || !meta.archived);
-            metadata.sort_by(|a, b| {
-                (b.updated_at_ms, &b.id, &b.workspace_id).cmp(&(
-                    a.updated_at_ms,
-                    &a.id,
-                    &a.workspace_id,
-                ))
-            });
             let mut selected = Vec::new();
             let mut budget = crate::blocking::WorkBudget::new();
             for meta in metadata {
