@@ -18,7 +18,9 @@ use crate::state::Shared;
 
 use super::machines::PairedMachine;
 use super::rpc_wire;
+pub use super::rpc_wire::Pairing;
 use super::{fail, EXIT_UNREACHABLE};
+pub use crate::transport::fabric::Refusal;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RpcError {
@@ -41,16 +43,6 @@ impl std::fmt::Display for RpcError {
 }
 
 impl std::error::Error for RpcError {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Refusal {
-    Offline,
-    Credential,
-    Revoked,
-    Expired,
-    Busy,
-    Other,
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConnectError {
@@ -165,7 +157,7 @@ impl Rpc {
                 inner: Inner::Remote(Arc::new(remote)),
                 shared: false,
             }),
-            Ok(Err(error)) => Err(error.into()),
+            Ok(Err(error)) => Err(error),
             Err(join) => Err(ConnectError::Unavailable(format!(
                 "remote connect task failed: {join}"
             ))),
@@ -185,7 +177,7 @@ impl Rpc {
         let ticket = ticket.clone();
         match tokio::spawn(async move { rpc_wire::Rpc::connect_hosted(&ticket).await }).await {
             Ok(Ok(remote)) => Ok(Arc::new(remote)),
-            Ok(Err(error)) => Err(error.into()),
+            Ok(Err(error)) => Err(error),
             Err(join) => Err(ConnectError::Unavailable(format!(
                 "remote connect task failed: {join}"
             ))),
@@ -244,7 +236,7 @@ impl Rpc {
                 }
                 handled.reply.map_err(RpcError::Remote)
             }
-            Inner::Remote(remote) => Ok(remote.call(request).await?),
+            Inner::Remote(remote) => remote.call(request).await,
         }
     }
 
@@ -261,7 +253,7 @@ impl Rpc {
     pub async fn next_event(&self) -> Option<Payload> {
         match &self.inner {
             Inner::Local(local) => local.events.lock().await.recv().await,
-            Inner::Remote(remote) => remote.next_event().await.map(wire_payload),
+            Inner::Remote(remote) => remote.next_event().await,
         }
     }
 
@@ -282,10 +274,7 @@ impl Rpc {
             Inner::Local(_) => Err(RpcError::Transport(format!(
                 "{method} needs another machine; this one is local"
             ))),
-            Inner::Remote(remote) => remote
-                .open_data_stream(method, metadata)
-                .await
-                .map_err(RpcError::from),
+            Inner::Remote(remote) => remote.open_data_stream(method, metadata).await,
         }
     }
 
@@ -357,63 +346,6 @@ impl Running {
     }
 }
 
-pub struct Pairing {
-    inner: rpc_wire::Pairing,
-}
-
-impl Pairing {
-    pub async fn open(endpoint: &str, invite_id: &str, secret: &str) -> Result<Self, ConnectError> {
-        Ok(Self {
-            inner: rpc_wire::Pairing::open(endpoint, invite_id, secret).await?,
-        })
-    }
-
-    pub async fn claim(
-        &self,
-        invite_id: &str,
-        device_name: &str,
-    ) -> Result<genehub_proto::DeviceCredential, RpcError> {
-        Ok(self.inner.claim(invite_id, device_name).await?)
-    }
-}
-
-fn wire_payload(payload: rpc_wire::Payload) -> Payload {
-    match payload {
-        rpc_wire::Payload::Event(event) => Payload::Event(event),
-        rpc_wire::Payload::Desync { session_id, missed } => Payload::Desync { session_id, missed },
-    }
-}
-
-impl From<rpc_wire::ConnectError> for ConnectError {
-    fn from(error: rpc_wire::ConnectError) -> Self {
-        match error {
-            rpc_wire::ConnectError::Unavailable(message) => Self::Unavailable(message),
-            rpc_wire::ConnectError::Refused { reason, message } => Self::Refused {
-                reason: match reason {
-                    rpc_wire::Refusal::Offline => Refusal::Offline,
-                    rpc_wire::Refusal::Credential => Refusal::Credential,
-                    rpc_wire::Refusal::Revoked => Refusal::Revoked,
-                    rpc_wire::Refusal::Expired => Refusal::Expired,
-                    rpc_wire::Refusal::Busy => Refusal::Busy,
-                    rpc_wire::Refusal::Other => Refusal::Other,
-                },
-                message,
-            },
-            rpc_wire::ConnectError::Rejected(error) => Self::Rejected(error),
-            rpc_wire::ConnectError::Protocol(message) => Self::Protocol(message),
-        }
-    }
-}
-
-impl From<rpc_wire::RpcError> for RpcError {
-    fn from(error: rpc_wire::RpcError) -> Self {
-        match error {
-            rpc_wire::RpcError::Remote(error) => Self::Remote(error),
-            rpc_wire::RpcError::Transport(message) => Self::Transport(message),
-        }
-    }
-}
-
 fn error_code_name(code: genehub_proto::ErrorCode) -> &'static str {
     use genehub_proto::ErrorCode::*;
     match code {
@@ -425,51 +357,5 @@ fn error_code_name(code: genehub_proto::ErrorCode) -> &'static str {
         Forbidden => "forbidden",
         Internal => "internal",
         WebProtocol => "protocol_mismatch",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `--machine` used to be answered by a build-shaped excuse on wasm. The
-    /// guest dials for itself now, so a refusal has to come back carrying the
-    /// dialer's own distinction between "not now" and "not you" — a caller
-    /// deciding whether waiting is worth anything reads exactly that.
-    #[test]
-    fn a_refusal_keeps_its_reason_across_the_wire_boundary() {
-        for (wire, expected) in [
-            (rpc_wire::Refusal::Offline, Refusal::Offline),
-            (rpc_wire::Refusal::Credential, Refusal::Credential),
-            (rpc_wire::Refusal::Revoked, Refusal::Revoked),
-            (rpc_wire::Refusal::Expired, Refusal::Expired),
-            (rpc_wire::Refusal::Busy, Refusal::Busy),
-            (rpc_wire::Refusal::Other, Refusal::Other),
-        ] {
-            let converted: ConnectError = rpc_wire::ConnectError::Refused {
-                reason: wire,
-                message: "that machine is not answering".into(),
-            }
-            .into();
-            let ConnectError::Refused { reason, message } = converted else {
-                panic!("a refusal must stay a refusal, not become {converted:?}");
-            };
-            assert_eq!(reason, expected);
-            assert_eq!(message, "that machine is not answering");
-        }
-    }
-
-    /// The one thing this layer must never do is answer a request meant for
-    /// another machine by running it here.
-    #[test]
-    fn remote_failures_are_never_silently_local() {
-        let unavailable: ConnectError =
-            rpc_wire::ConnectError::Unavailable("the relay did not answer in time".into()).into();
-        assert!(matches!(unavailable, ConnectError::Unavailable(_)));
-        assert_eq!(
-            unavailable.to_string(),
-            "the relay did not answer in time",
-            "the reason a remote call failed is the caller's, not this layer's to rewrite"
-        );
     }
 }

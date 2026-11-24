@@ -1,91 +1,25 @@
-//! Protocol-v3 RPC client for the local daemon.
-//!
-//! Discovery mints a one-use loopback admission.  The only plaintext
-//! application records are `PeerHello` and `PeerWelcome`; identity and every
-//! command then use independent E2EE logical streams.
+//! The authenticated Fabric client for remote CLI invocations.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::config::Paths;
 use crate::dataplane::client::ClientEndpoint;
-use futures_util::{SinkExt, StreamExt};
 use genehub_proto::{
-    HelloResult, HubTicket, LiveFrame, LiveOpen, PeerAuth, PeerHello, PeerWelcome, ProtocolError,
-    Reply, Request, SequencedEvent, ShellFrame, ShellRunRequest, SyncBatch, SyncOp, SyncRead,
-    LIVE_METHOD,
+    HelloResult, HubTicket, LiveFrame, LiveOpen, PeerAuth, PeerHello, Reply, Request, ShellFrame,
+    ShellRunRequest, SyncBatch, SyncOp, SyncRead, LIVE_METHOD,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, Mutex};
-use tokio_tungstenite::tungstenite::Message;
-
-pub use crate::transport::fabric::Refusal;
 
 use super::machines::PairedMachine;
+use super::rpc::{ConnectError, Payload, RpcError};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// One event frame. Generous next to any single session event and bounded so a
 /// malformed length cannot make the client allocate on request.
 const MAX_EVENT_FRAME_BYTES: usize = 1024 * 1024;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum RpcError {
-    Remote(ProtocolError),
-    Transport(String),
-}
-
-impl std::fmt::Display for RpcError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RpcError::Remote(error) => write!(
-                formatter,
-                "{}: {}",
-                error_code_name(error.code),
-                error.message
-            ),
-            RpcError::Transport(message) => formatter.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for RpcError {}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ConnectError {
-    Unavailable(String),
-    /// The relay or the machine answered, and said no. Which kind of no is
-    /// kept, because "that machine is asleep" and "that credential is no
-    /// longer honoured" differ in whether waiting is worth anything.
-    Refused {
-        reason: Refusal,
-        message: String,
-    },
-    Rejected(ProtocolError),
-    Protocol(String),
-}
-
-impl std::fmt::Display for ConnectError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ConnectError::Unavailable(message)
-            | ConnectError::Protocol(message)
-            | ConnectError::Refused { message, .. } => formatter.write_str(message),
-            ConnectError::Rejected(error) => write!(
-                formatter,
-                "{}: {}",
-                error_code_name(error.code),
-                error.message
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ConnectError {}
-
 pub struct Rpc {
     endpoint: ClientEndpoint,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
     // This monitor owns the Fabric pump until the endpoint has sent CLOSE.
     // Dropping its handle detaches it; aborting it on normal RPC drop would
     // tear down the carrier before the local stream cancellation is observed.
@@ -107,139 +41,6 @@ impl Drop for LiveSubscription {
 }
 
 impl Rpc {
-    pub async fn connect() -> Result<Self, ConnectError> {
-        let paths = Paths::discover().map_err(|error| {
-            ConnectError::Unavailable(format!("locate the data directory: {error:#}"))
-        })?;
-        let raw = std::fs::read_to_string(paths.endpoint_file()).map_err(|error| {
-            ConnectError::Unavailable(format!(
-                "read {}; is the daemon running? {error}",
-                paths.endpoint_file().display()
-            ))
-        })?;
-        let endpoint_file: EndpointFile = serde_json::from_str(&raw)
-            .map_err(|error| ConnectError::Unavailable(format!("parse endpoint.json: {error}")))?;
-        let admission = genet_frontdoor::proof::websocket_admission(
-            endpoint_file.port,
-            &endpoint_file.token,
-            endpoint_file.pid,
-            &endpoint_file.machine_id,
-            &endpoint_file.fingerprint,
-        );
-
-        let mut socket = crate::transport::ws::connect(
-            &admission.url,
-            tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default(),
-        )
-        .await
-        .map_err(|_| ConnectError::Unavailable(dial_failure(endpoint_file.port)))?;
-        let nonce = crate::devices::random_token();
-        let context = "loopback";
-        let hello = PeerHello {
-            version: genehub_proto::DATA_PLANE_VERSION,
-            client_name: format!("{}-cli", crate::channel::CLI_BINARY),
-            auth: PeerAuth::Loopback {
-                context: context.into(),
-                nonce: nonce.clone(),
-                proof: crate::channel_auth::client_proof(&admission.server_proof, context, &nonce),
-            },
-            rtc_supported: false,
-        };
-        timeout_send(
-            &mut socket,
-            Message::Binary(serde_json::to_vec(&hello).unwrap()),
-        )
-        .await?;
-        let welcome_wire = tokio::time::timeout(HANDSHAKE_TIMEOUT, socket.next())
-            .await
-            .map_err(|_| ConnectError::Unavailable("data-plane handshake timed out".into()))?
-            .ok_or_else(|| {
-                ConnectError::Unavailable("daemon closed during data-plane handshake".into())
-            })?
-            .map_err(|_| {
-                ConnectError::Unavailable("daemon rejected the data-plane handshake".into())
-            })?;
-        let Message::Binary(welcome_wire) = welcome_wire else {
-            return Err(ConnectError::Protocol(
-                "daemon returned a non-binary data-plane welcome".into(),
-            ));
-        };
-        let welcome: PeerWelcome = serde_json::from_slice(&welcome_wire).map_err(|_| {
-            ConnectError::Protocol("daemon returned an invalid data-plane welcome".into())
-        })?;
-        if welcome.version != genehub_proto::DATA_PLANE_VERSION {
-            return Err(ConnectError::Protocol(
-                "daemon uses a different data-plane version".into(),
-            ));
-        }
-        let expected = crate::channel_auth::server_proof(
-            &admission.server_proof,
-            context,
-            &nonce,
-            &welcome.server_nonce,
-        );
-        crate::channel_auth::verify_proof(&expected, &welcome.proof).map_err(|_| {
-            ConnectError::Protocol("daemon did not prove the expected loopback identity".into())
-        })?;
-        let key = crate::channel_auth::derive_key(
-            &admission.server_proof,
-            context,
-            &nonce,
-            &welcome.server_nonce,
-        );
-
-        let (mut sink, mut stream) = socket.split();
-        let (inbound, mut outbound, carrier) = crate::dataplane::endpoint::carrier_channels();
-        let writer = tokio::spawn(async move {
-            while let Some(record) = outbound.recv().await {
-                if sink.send(Message::Binary(record)).await.is_err() {
-                    break;
-                }
-            }
-        });
-        let reader = tokio::spawn(async move {
-            while let Some(Ok(message)) = stream.next().await {
-                match message {
-                    Message::Binary(record)
-                        if record.len() <= genehub_proto::MAX_DATA_FRAME_BYTES =>
-                    {
-                        if inbound.send(record.to_vec()).await.is_err() {
-                            break;
-                        }
-                    }
-                    Message::Ping(_) | Message::Pong(_) => continue,
-                    _ => break,
-                }
-            }
-        });
-        let (data, endpoint_task) = ClientEndpoint::start(key, carrier);
-        let endpoint_monitor = tokio::spawn(async move {
-            let _ = endpoint_task.await;
-        });
-        let identity = rpc_call(&data, Request::ConnectionIdentity)
-            .await
-            .map_err(|error| match error {
-                RpcError::Remote(error) => ConnectError::Rejected(error),
-                RpcError::Transport(message) => ConnectError::Unavailable(message),
-            })?;
-        let hello = match identity {
-            Reply::Hello(hello) => hello,
-            other => {
-                return Err(ConnectError::Protocol(format!(
-                    "unexpected identity reply: {other:?}"
-                )))
-            }
-        };
-        verify_local_identity(&hello, &admission)?;
-        Ok(Self {
-            endpoint: data,
-            tasks: vec![writer, reader],
-            transport_monitor: endpoint_monitor,
-            hello,
-            events: Mutex::new(None),
-        })
-    }
-
     /// Connects to a machine this installation has already paired with.
     ///
     /// The relay in the middle is asked for a route and nothing else. It never
@@ -321,7 +122,6 @@ impl Rpc {
         }
         Ok(Self {
             endpoint: data,
-            tasks: Vec::new(),
             transport_monitor: monitor,
             hello,
             events: Mutex::new(None),
@@ -541,21 +341,6 @@ impl Running {
             }
         }
     }
-}
-
-/// What arrives on the event stream that a conversation cares about.
-#[derive(Debug, Clone, PartialEq)]
-// Event 携完整 SequencedEvent,Desync 仅几十字节;Box 收益不抵构造/匹配点
-// churn,放行 clippy。
-#[allow(clippy::large_enum_variant)]
-pub enum Payload {
-    Event(SequencedEvent),
-    /// The daemon dropped frames for this session; what follows is not
-    /// continuous with what came before.
-    Desync {
-        session_id: String,
-        missed: u64,
-    },
 }
 
 /// The route a rendezvous URL is asking for.
@@ -928,42 +713,6 @@ fn decode_sync_view(scope: &str, mut body: &[u8]) -> anyhow::Result<Reply> {
     Ok(Reply::FileTree(tree(&root, &mut objects, 0)?))
 }
 
-async fn timeout_send<S>(socket: &mut S, message: Message) -> Result<(), ConnectError>
-where
-    S: futures_util::Sink<Message> + Unpin,
-{
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, socket.send(message))
-        .await
-        .map_err(|_| ConnectError::Unavailable("data-plane handshake timed out".into()))?
-        .map_err(|_| ConnectError::Unavailable("daemon closed during data-plane handshake".into()))
-}
-
-fn verify_local_identity(
-    hello: &HelloResult,
-    admission: &genet_frontdoor::proof::LocalWebSocketAdmission,
-) -> Result<(), ConnectError> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    if admission.expires_at <= now
-        || hello.transport != genehub_proto::TransportKind::Loopback
-        || hello.machine_id != admission.machine_id
-        || hello.fingerprint != admission.fingerprint
-    {
-        return Err(ConnectError::Protocol(
-            "the loopback listener returned an inconsistent daemon identity".into(),
-        ));
-    }
-    if !web_protocol_supported(hello.web_protocol) {
-        return Err(web_protocol_mismatch(
-            "the loopback daemon",
-            hello.web_protocol,
-        ));
-    }
-    Ok(())
-}
-
 fn web_protocol_supported(version: u32) -> bool {
     version == genehub_proto::WEB_PROTOCOL_VERSION
 }
@@ -981,115 +730,63 @@ fn web_protocol_mismatch(peer: &str, advertised: u32) -> ConnectError {
     }
 }
 
-fn dial_failure(port: u16) -> String {
-    format!("dial local daemon at loopback port {port} failed")
-}
-
-impl Drop for Rpc {
-    fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct EndpointFile {
-    port: u16,
-    token: String,
-    machine_id: String,
-    fingerprint: String,
-    pid: u32,
-}
-
-fn error_code_name(code: genehub_proto::ErrorCode) -> &'static str {
-    use genehub_proto::ErrorCode::*;
-    match code {
-        BadRequest => "bad_request",
-        Unauthorized => "unauthorized",
-        NotFound => "not_found",
-        Conflict => "conflict",
-        Unsupported => "unsupported",
-        Forbidden => "forbidden",
-        Internal => "internal",
-        WebProtocol => "protocol_mismatch",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use genehub_proto::{ErrorCode, TransportKind};
+    use crate::transport::fabric::{DialError, Refusal};
+    use genehub_proto::{ErrorCode, ProtocolError, TransportKind};
 
-    fn local_contract() -> (genet_frontdoor::proof::LocalWebSocketAdmission, HelloResult) {
-        let expires_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 10;
-        let admission = genet_frontdoor::proof::LocalWebSocketAdmission {
-            url: "ws://127.0.0.1:1/ws".into(),
-            server_proof: "a".repeat(64),
-            challenge: "b".repeat(64),
-            pid: 42,
-            machine_id: "m_local".into(),
-            fingerprint: "fp-local".into(),
-            expires_at,
+    fn paired_contract() -> (PairedMachine, HelloResult) {
+        let machine = PairedMachine {
+            machine_id: "m_remote".into(),
+            name: "remote".into(),
+            fingerprint: "key-remote".into(),
+            endpoint: String::new(),
+            device_id: "d".into(),
+            secret: String::new(),
+            paired_at: String::new(),
         };
         let hello = HelloResult {
             data_channel_url: None,
             daemon_version: "test".into(),
             daemon_instance_id: "test-daemon-instance".into(),
             web_protocol: genehub_proto::WEB_PROTOCOL_VERSION,
-            machine_id: admission.machine_id.clone(),
-            fingerprint: admission.fingerprint.clone(),
-            transport: TransportKind::Loopback,
-            machine_name: "local".into(),
+            machine_id: machine.machine_id.clone(),
+            fingerprint: machine.fingerprint.clone(),
+            transport: TransportKind::Forwarded,
+            machine_name: machine.name.clone(),
             rtc_supported: true,
             features: None,
             isolation: None,
         };
-        (admission, hello)
+        (machine, hello)
     }
 
     #[test]
-    fn local_identity_must_match_the_out_of_band_admission() {
-        let (admission, hello) = local_contract();
-        verify_local_identity(&hello, &admission).unwrap();
-        let mut wrong = hello;
-        wrong.machine_id = "m_attacker".into();
-        assert!(verify_local_identity(&wrong, &admission).is_err());
+    fn advertised_peer_identity_must_match_pairing() {
+        let (machine, mut hello) = paired_contract();
+        verify_remote_identity(&hello, &machine).unwrap();
+        hello.machine_id = "m_unexpected".into();
+        assert!(verify_remote_identity(&hello, &machine).is_err());
+        hello.machine_id = machine.machine_id.clone();
+        hello.fingerprint = "key-changed".into();
+        assert!(verify_remote_identity(&hello, &machine).is_err());
     }
 
     #[test]
     fn advertised_web_protocol_must_match() {
-        let (admission, hello) = local_contract();
-        verify_local_identity(&hello, &admission).unwrap();
-        let mut unsupported = hello.clone();
-        unsupported.web_protocol = genehub_proto::WEB_PROTOCOL_VERSION + 1;
-        let error = verify_local_identity(&unsupported, &admission).unwrap_err();
-        assert!(error.to_string().contains("WebProtocol"), "{error}");
-        assert!(!error.to_string().contains("speaks data plane"), "{error}");
-        unsupported.web_protocol = genehub_proto::WEB_PROTOCOL_VERSION - 1;
-        assert!(verify_local_identity(&unsupported, &admission).is_err());
-
-        let machine = PairedMachine {
-            machine_id: hello.machine_id.clone(),
-            name: "remote".into(),
-            fingerprint: hello.fingerprint.clone(),
-            endpoint: String::new(),
-            device_id: "d".into(),
-            secret: String::new(),
-            paired_at: String::new(),
-        };
-        verify_remote_identity(&hello, &machine).unwrap();
-        let remote = verify_remote_identity(&unsupported, &machine).unwrap_err();
-        assert!(remote.to_string().contains("WebProtocol"), "{remote}");
-        assert!(
-            !remote.to_string().contains("speaks data plane"),
-            "{remote}"
-        );
+        let (machine, mut hello) = paired_contract();
+        for advertised in [
+            genehub_proto::WEB_PROTOCOL_VERSION - 1,
+            genehub_proto::WEB_PROTOCOL_VERSION + 1,
+        ] {
+            hello.web_protocol = advertised;
+            let problem = verify_remote_identity(&hello, &machine)
+                .unwrap_err()
+                .to_string();
+            assert!(problem.contains("WebProtocol"), "{problem}");
+            assert!(!problem.contains("speaks data plane"), "{problem}");
+        }
     }
 
     #[test]
@@ -1104,9 +801,31 @@ mod tests {
     }
 
     #[test]
-    fn dial_errors_do_not_echo_the_loopback_bearer() {
-        let message = dial_failure(43123);
-        assert!(!message.contains("token="));
-        assert_eq!(message, "dial local daemon at loopback port 43123 failed");
+    fn fabric_dial_failures_keep_their_status_and_message_for_the_cli() {
+        for reason in [
+            Refusal::Offline,
+            Refusal::Credential,
+            Refusal::Revoked,
+            Refusal::Expired,
+            Refusal::Busy,
+            Refusal::Other,
+        ] {
+            let problem = dial_refusal(DialError::Refused {
+                reason,
+                message: "peer refused".into(),
+            });
+            assert_eq!(
+                problem,
+                ConnectError::Refused {
+                    reason,
+                    message: "peer refused".into()
+                }
+            );
+        }
+        let unavailable = dial_refusal(DialError::Unavailable(
+            "the relay did not answer in time".into(),
+        ));
+        assert!(matches!(unavailable, ConnectError::Unavailable(_)));
+        assert_eq!(unavailable.to_string(), "the relay did not answer in time");
     }
 }

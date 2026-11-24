@@ -16,92 +16,6 @@ use super::output::{self, CliFailure, CLI_SCHEMA};
 use super::rpc::{ConnectError, Refusal, Rpc, RpcError};
 use super::target::{self, Routing, Selection};
 
-const COMMAND_NAMES: [&str; 83] = [
-    "schema",
-    "status",
-    "daemon.status",
-    "context",
-    "capabilities",
-    "update.check",
-    "update.live",
-    "update.app",
-    "update.status",
-    "provider.list",
-    "provider.configure",
-    "provider.get",
-    "provider.verify",
-    "shell",
-    "file.download",
-    "file.transfer.status",
-    "file.transfer.cancel",
-    "process.list",
-    "hook.list",
-    "process.kill",
-    "process.killAll",
-    "file-access.list",
-    "file-access.configure",
-    "access.status",
-    "access.request",
-    "workspace.open",
-    "workspace.add-root",
-    "workspace.list",
-    "workspace.show",
-    "workspace.remove",
-    "workspace.terminate",
-    "workspace.resume",
-    "space.open",
-    "preview.feedback",
-    "session.list",
-    "session.get",
-    "session.components",
-    "session.inspect",
-    "session.narrative",
-    "session.rounds",
-    "session.trunks",
-    "session.trunk",
-    "session.blob",
-    "session.context",
-    "agent.list",
-    "agent.run",
-    "agent.show",
-    "agent.action",
-    "agent.reload",
-    "agent.reset",
-    "agent.test",
-    "agent.logs",
-    "session.send",
-    "session.ask",
-    "session.respond",
-    "session.interrupt",
-    "session.close",
-    "session.archive",
-    "session.label",
-    "session.describe",
-    "session.model",
-    "machine.list",
-    "machine.show",
-    "machine.pair",
-    "machine.forget",
-    "device.list",
-    "device.invite",
-    "device.revoke",
-    "client.list",
-    "client.attach",
-    "client.status",
-    "client.result",
-    "client.inspect",
-    "client.eval",
-    "client.act",
-    "client.events",
-    "client.screenshot",
-    "client.reload",
-    "client.revoke",
-    "speech.runtime.status",
-    "speech.runtime.probe",
-    "speech.runtime.register",
-    "speech.runtime.unregister",
-];
-
 /// Commands that change something on the target machine. Read by agents that
 /// need to know what is safe to retry, so it is a property of the command
 /// rather than a judgement made at each call site.
@@ -312,14 +226,14 @@ pub(super) fn help(args: &[String]) -> Option<i32> {
         return None;
     }
     let name = path.join(".");
-    if COMMAND_NAMES.contains(&name.as_str()) {
+    if command_names().contains(&name.as_str()) {
         return Some(output::succeed(
             "help",
             json!({"command": command_schema(&name)}),
         ));
     }
     let prefix = format!("{name}.");
-    let commands: Vec<_> = COMMAND_NAMES
+    let commands: Vec<_> = command_names()
         .iter()
         .filter(|command| command.starts_with(&prefix))
         .map(|command| {
@@ -413,7 +327,7 @@ fn parse_schema(args: &[String]) -> Result<Query, CliFailure> {
         _ => return Err(CliFailure::invalid_args("usage: genet schema [command]")),
     };
     if let Some(name) = command.as_deref() {
-        if !COMMAND_NAMES.contains(&name) {
+        if !command_names().contains(&name) {
             return Err(CliFailure::invalid_args(format!(
                 "unknown schema command '{name}'; use `genet schema` to list commands"
             )));
@@ -1621,11 +1535,11 @@ fn capabilities_data() -> Value {
         },
         "workingDirectory": {
             "flag": "--cwd",
-            "supportedBy": COMMAND_NAMES.iter().filter(|name| target::accepts_cwd(name))
+            "supportedBy": command_names().iter().filter(|name| target::accepts_cwd(name))
                 .collect::<Vec<_>>(),
             "inferred": false,
         },
-        "commands": COMMAND_NAMES.iter().map(|name| json!({
+        "commands": command_names().iter().map(|name| json!({
             "name": name,
             "requiresDaemon": command_schema(name)["requiresDaemon"],
             "mutation": mutates(name),
@@ -1639,35 +1553,28 @@ fn schema_data(command: Option<&str>) -> Value {
     match command {
         Some(command) => json!({"command": command_schema(command)}),
         None => json!({
-            "commands": COMMAND_NAMES.iter().map(|name| command_schema(name)).collect::<Vec<_>>()
+            "commands": command_names().iter().map(|name| command_schema(name)).collect::<Vec<_>>()
         }),
     }
 }
 
-fn command_schema(name: &str) -> Value {
-    let (synopsis, requires_daemon, input) = match name {
-        "update.check" => ("genet update check",true,object_input(json!({}),&[])),
-        "update.live" | "update.app" => ("genet update live|app [--request-id <id>] [--resume-session <id>] [--wait]",true,object_input(json!({"requestId":{"type":"string"},"resumeSession":{"type":"string"},"wait":{"type":"boolean"}}),&[])),
-        "update.status" => ("genet update status --request-id <id> [--wait]",false,object_input(json!({"requestId":{"type":"string"},"wait":{"type":"boolean"}}),&["requestId"])),
-        "preview.feedback" => ("genet preview feedback show <id> [--workspace <workspace-id>]",true,object_input(json!({"id":{"type":"string"},"workspaceId":{"type":"string"}}), &["id"])) ,
-        "client.list" => ("genet client list [--machine <coordinator>]", true, object_input(json!({}), &[])),
-        "client.attach" => ("genet client attach <clientId> --label <operator> [--machine <coordinator>]", true, object_input(json!({"clientId":{"type":"string"},"label":{"type":"string"}}), &["clientId","label"])),
-        "client.eval" => (
-            "genet client eval <clientId> --session <capability> --script <js> [--machine <coordinator>]",
-            true, object_input(json!({"clientId":{"type":"string"},"session":{"type":"string"},"script":{"type":"string"}}), &["clientId","session","script"])
-        ),
-        "client.act" => (
-            "genet client act <clientId> --session <capability> --selector <css> [--value <text>] [--machine <coordinator>]",
-            true, object_input(json!({"clientId":{"type":"string"},"session":{"type":"string"},"selector":{"type":"string"},"value":{"type":"string"}}), &["clientId","session","selector"])
-        ),
-        "client.result" => (
-            "genet client result <clientId> --session <capability> --command <commandId> [--machine <coordinator>]",
-            true, object_input(json!({"clientId":{"type":"string"},"session":{"type":"string"},"command":{"type":"string"}}), &["clientId","session","command"])
-        ),
-        "client.status" | "client.inspect" | "client.events" | "client.screenshot" | "client.reload" | "client.revoke" => (
-            "genet client <verb> <clientId> --session <capability> [--machine <coordinator>]",
-            true, object_input(json!({"clientId":{"type":"string"},"session":{"type":"string"}}), &["clientId","session"])
-        ),
+macro_rules! command_catalog {
+    ($name:ident; $($( $command:literal )|+ => $input:expr),+ $(,)?) => {
+        fn command_names() -> &'static [&'static str] {
+            &[$($($command,)+)+]
+        }
+        fn command_input($name: &str) -> (&'static str, bool, Value) {
+            match $name {
+                $($($command)|+ => $input,)+
+                _ => unreachable!("schema names are validated before lookup"),
+            }
+        }
+    };
+}
+
+// CLI discovery and schema share one catalogue in the published command order.
+command_catalog! {
+    name;
         "schema" => (
             "genet schema [command]",
             false,
@@ -1678,128 +1585,16 @@ fn command_schema(name: &str) -> Value {
             false,
             object_input(json!({}), &[]),
         ),
+        "context" => ("genet context", true, object_input(json!({}), &[])),
+        "capabilities" => ("genet capabilities", false, object_input(json!({}), &[])),
+        "update.check" => ("genet update check",true,object_input(json!({}),&[])),
+        "update.live" | "update.app" => ("genet update live|app [--request-id <id>] [--resume-session <id>] [--wait]",true,object_input(json!({"requestId":{"type":"string"},"resumeSession":{"type":"string"},"wait":{"type":"boolean"}}),&[])),
+        "update.status" => ("genet update status --request-id <id> [--wait]",false,object_input(json!({"requestId":{"type":"string"},"wait":{"type":"boolean"}}),&["requestId"])),
         "provider.list" => ("genet provider list", true, object_input(json!({}), &[])),
         "provider.configure" => ("genet provider configure <id> --session <id> --action <stable-id> --base-url <url> --dialect <openai|anthropic> --label <name> [--model <id>]", true,
             object_input(json!({"providerId":{"type":"string"},"sessionId":{"type":"string"},"actionId":{"type":"string"},"baseUrl":{"type":"string"},"dialect":{"enum":["openai","anthropic"]},"label":{"type":"string"},"models":{"type":"array","items":{"type":"string"}}}), &["providerId","sessionId","actionId","baseUrl","dialect","label"])),
         "provider.get" | "provider.verify" => ("genet provider <get|verify> <action-id> --session <session-id>", true,
             object_input(json!({"actionId":{"type":"string"},"sessionId":{"type":"string"}}), &["actionId","sessionId"])),
-        "context" => ("genet context", true, object_input(json!({}), &[])),
-        "capabilities" => ("genet capabilities", false, object_input(json!({}), &[])),
-        "speech.runtime.status" => (
-            "genet speech runtime status",
-            true,
-            object_input(json!({}), &[]),
-        ),
-        "speech.runtime.probe" => (
-            "genet speech runtime probe",
-            true,
-            object_input(json!({}), &[]),
-        ),
-        "speech.runtime.register" => (
-            "genet speech runtime register --command <absolute-path> [--arg <value>...]",
-            true,
-            object_input(
-                json!({
-                    "command": {
-                        "type": "string",
-                        "minLength": 1,
-                        "$comment": "an absolute executable path; never resolved through PATH or a shell",
-                    },
-                    "args": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "maxItems": 32,
-                    },
-                }),
-                &["command"],
-            ),
-        ),
-        "speech.runtime.unregister" => (
-            "genet speech runtime unregister",
-            true,
-            object_input(json!({}), &[]),
-        ),
-        "file-access.list" => ("genet file-access list", true, object_input(json!({}), &[])),
-        "file-access.configure" => ("genet file-access configure --expected-revision <revision> [--directory <path>]...", true, object_input(json!({"expectedRevision":{"type":"string"},"directories":{"type":"array","items":{"type":"string"}}}), &["expectedRevision"])),
-        "access.status" => ("genet access status", true, object_input(json!({}), &[])),
-        "access.request" => ("genet access request [--all | <id>...]", true, object_input(json!({"ids":{"type":"array","items":{"type":"string"}}}), &[])),
-        "workspace.open" => ("genet workspace open <path>", true, object_input(json!({"root":{"type":"string"}}), &["root"])),
-        "workspace.add-root" => ("genet workspace add-root <id> <path>", true, object_input(json!({"workspaceId":{"type":"string"},"root":{"type":"string"}}), &["workspaceId","root"])),
-        "workspace.list" => ("genet workspace list", true, object_input(json!({}), &[])),
-        "space.open" => (
-            "genet space open <root>",
-            true,
-            object_input(json!({"root": {"type":"string", "minLength":1,
-                "description":"Space directory or agent-space.genet.json on this machine"}}), &["root"]),
-        ),
-        "workspace.show" => (
-            "genet workspace show <id>",
-            true,
-            object_input(
-                json!({"workspaceId": {"type": "string", "minLength": 1}}),
-                &["workspaceId"],
-            ),
-        ),
-        "workspace.remove" => (
-            "genet workspace remove <id> [--terminate]",
-            true,
-            object_input(
-                json!({"workspaceId": {"type": "string", "minLength": 1},
-                    "terminate": {"type": "boolean",
-                        "description": "--terminate; first terminate running or waiting sessions, as workspace.terminate does"}}),
-                &["workspaceId"],
-            ),
-        ),
-        "workspace.terminate" => (
-            "genet workspace terminate <id>",
-            true,
-            object_input(
-                json!({"workspaceId": {"type": "string", "minLength": 1,
-                    "description": "stops every session of the project and its members; nothing starts there again until workspace.resume"}}),
-                &["workspaceId"],
-            ),
-        ),
-        "workspace.resume" => (
-            "genet workspace resume <id>",
-            true,
-            object_input(
-                json!({"workspaceId": {"type": "string", "minLength": 1,
-                    "description": "lifts workspace.terminate; restarts nothing by itself"}}),
-                &["workspaceId"],
-            ),
-        ),
-        "session.list" => (
-            "genet session list [--limit <1..100>] [--cursor <nextCursor>] [--active] [--workspace <id>] [--include-archived] [--lean] | --since <start|cursor> --workspace <id>... [--include-archived] [--lean]",
-            true,
-            object_input(
-                json!({
-                    "workspaceId": {"type": ["string", "null"], "minLength": 1,
-                        "description": "--workspace; scope to a project; ordinary discovery defaults to one page of 50; repeat only with --since to sync several projects"},
-                    "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 100,
-                        "description": "--limit; one summary page, default 50; does not auto-follow nextCursor; excludes label/source filters"},
-                    "cursor": {"type": ["string", "null"], "description": "--cursor; opaque nextCursor from the same machine and query; page size defaults to 50"},
-                    "since": {"type": ["string", "null"], "description": "--since start|<cursor>; with one or more --workspace, returns sessions changed since the cursor plus removed, cursor, complete and reset; repeat with the returned cursor until complete; reset means the reply restarts the whole scope"},
-                    "labels": {"type": "array", "items": {"type": "string", "minLength": 1},
-                        "description": "--label, repeatable; AND filter on complete --active queries only, without --limit/--cursor; for history filter each page locally"},
-                    "sourceKind": {"enum": ["human", "system", null],
-                        "description": "--source-kind; human/system filter on complete --active queries only, without --limit/--cursor; for history filter each page locally"},
-                    "includeArchived": {"type": "boolean", "description": "--include-archived; include archived sessions"},
-                    "lean": {"type": "boolean", "description": "--lean; legacy field projection, not a query scope; use with explicit --limit, --active or --since; bare --lean is refused to prevent old scripts mistaking one page for all history"},
-                    "active": {"type": "boolean", "description": "--active; complete current work; combine --include-archived for archived obligations"},
-                }),
-                &[],
-            ),
-        ),
-        "session.get" => (
-            "genet session get <id> [--summary]",
-            true,
-            object_input(
-                json!({"sessionId": {"type": "string", "minLength": 1},
-                    "summaryOnly": {"type": "boolean", "description": "Compatibility alias; session get always returns data.summary from metadata/current state, without history"}}),
-                &["sessionId"],
-            ),
-        ),
-        "session.components" => session_schema("genet session components <id>", json!({})),
         "shell" => (
             "genet shell [--workspace <id> | --cwd <dir>] [--machine <id>] [--env NAME=VALUE]... \
              [--timeout <s>] [--max-output <bytes>] -- <command> [args...]",
@@ -1889,6 +1684,11 @@ fn command_schema(name: &str) -> Value {
             true,
             object_input(json!({"transferId": {"type": "string", "minLength": 1}}), &["transferId"]),
         ),
+        "process.list" => (
+            "genet process list [--machine <id>]",
+            true,
+            object_input(json!({}), &[]),
+        ),
         "hook.list" => (
             "genet hook list [--workspace <id>]",
             true,
@@ -1899,11 +1699,6 @@ fn command_schema(name: &str) -> Value {
                 }),
                 &[],
             ),
-        ),
-        "process.list" => (
-            "genet process list [--machine <id>]",
-            true,
-            object_input(json!({}), &[]),
         ),
         "process.kill" => (
             "genet process kill <pid> [--session <id>] [--machine <id>]",
@@ -1929,260 +1724,88 @@ fn command_schema(name: &str) -> Value {
                 &["sessionId"],
             ),
         ),
-        "agent.list" => (
-            "genet agent list [--routes] [--tag <tier>]... [--media image|video]",
+        "file-access.list" => ("genet file-access list", true, object_input(json!({}), &[])),
+        "file-access.configure" => ("genet file-access configure --expected-revision <revision> [--directory <path>]...", true, object_input(json!({"expectedRevision":{"type":"string"},"directories":{"type":"array","items":{"type":"string"}}}), &["expectedRevision"])),
+        "access.status" => ("genet access status", true, object_input(json!({}), &[])),
+        "access.request" => ("genet access request [--all | <id>...]", true, object_input(json!({"ids":{"type":"array","items":{"type":"string"}}}), &[])),
+        "workspace.open" => ("genet workspace open <path>", true, object_input(json!({"root":{"type":"string"}}), &["root"])),
+        "workspace.add-root" => ("genet workspace add-root <id> <path>", true, object_input(json!({"workspaceId":{"type":"string"},"root":{"type":"string"}}), &["workspaceId","root"])),
+        "workspace.list" => ("genet workspace list", true, object_input(json!({}), &[])),
+        "workspace.show" => (
+            "genet workspace show <id>",
+            true,
+            object_input(
+                json!({"workspaceId": {"type": "string", "minLength": 1}}),
+                &["workspaceId"],
+            ),
+        ),
+        "workspace.remove" => (
+            "genet workspace remove <id> [--terminate]",
+            true,
+            object_input(
+                json!({"workspaceId": {"type": "string", "minLength": 1},
+                    "terminate": {"type": "boolean",
+                        "description": "--terminate; first terminate running or waiting sessions, as workspace.terminate does"}}),
+                &["workspaceId"],
+            ),
+        ),
+        "workspace.terminate" => (
+            "genet workspace terminate <id>",
+            true,
+            object_input(
+                json!({"workspaceId": {"type": "string", "minLength": 1,
+                    "description": "stops every session of the project and its members; nothing starts there again until workspace.resume"}}),
+                &["workspaceId"],
+            ),
+        ),
+        "workspace.resume" => (
+            "genet workspace resume <id>",
+            true,
+            object_input(
+                json!({"workspaceId": {"type": "string", "minLength": 1,
+                    "description": "lifts workspace.terminate; restarts nothing by itself"}}),
+                &["workspaceId"],
+            ),
+        ),
+        "space.open" => (
+            "genet space open <root>",
+            true,
+            object_input(json!({"root": {"type":"string", "minLength":1,
+                "description":"Space directory or agent-space.genet.json on this machine"}}), &["root"]),
+        ),
+        "preview.feedback" => ("genet preview feedback show <id> [--workspace <workspace-id>]",true,object_input(json!({"id":{"type":"string"},"workspaceId":{"type":"string"}}), &["id"])),
+        "session.list" => (
+            "genet session list [--limit <1..100>] [--cursor <nextCursor>] [--active] [--workspace <id>] [--include-archived] [--lean] | --since <start|cursor> --workspace <id>... [--include-archived] [--lean]",
             true,
             object_input(
                 json!({
-                    "routes": {"type": "boolean", "default": false,
-                        "description": "--routes; print only the routable Agent/model pairs, one per line: agentId, modelId, tags, cost, default. This is what `agent run --tag` chooses from"},
-                    "tags": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 40}, "maxItems": 4,
-                        "description": "--tag, repeatable; implies --routes; keep routes whose tags contain every one (Ultra, Max, Pro, Flash, Mini, 图片理解, 视频理解, or a Human-defined tag)"},
-                    "media": {"type": "array", "items": {"enum": ["image", "video"]}, "maxItems": 2,
-                        "description": "--media; implies --routes; keep routes that understand the medium"},
+                    "workspaceId": {"type": ["string", "null"], "minLength": 1,
+                        "description": "--workspace; scope to a project; ordinary discovery defaults to one page of 50; repeat only with --since to sync several projects"},
+                    "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 100,
+                        "description": "--limit; one summary page, default 50; does not auto-follow nextCursor; excludes label/source filters"},
+                    "cursor": {"type": ["string", "null"], "description": "--cursor; opaque nextCursor from the same machine and query; page size defaults to 50"},
+                    "since": {"type": ["string", "null"], "description": "--since start|<cursor>; with one or more --workspace, returns sessions changed since the cursor plus removed, cursor, complete and reset; repeat with the returned cursor until complete; reset means the reply restarts the whole scope"},
+                    "labels": {"type": "array", "items": {"type": "string", "minLength": 1},
+                        "description": "--label, repeatable; AND filter on complete --active queries only, without --limit/--cursor; for history filter each page locally"},
+                    "sourceKind": {"enum": ["human", "system", null],
+                        "description": "--source-kind; human/system filter on complete --active queries only, without --limit/--cursor; for history filter each page locally"},
+                    "includeArchived": {"type": "boolean", "description": "--include-archived; include archived sessions"},
+                    "lean": {"type": "boolean", "description": "--lean; legacy field projection, not a query scope; use with explicit --limit, --active or --since; bare --lean is refused to prevent old scripts mistaking one page for all history"},
+                    "active": {"type": "boolean", "description": "--active; complete current work; combine --include-archived for archived obligations"},
                 }),
                 &[],
             ),
         ),
-        "agent.show" | "agent.reload" | "agent.reset" => (
-            match name {
-                "agent.show" => "genet agent show <id>",
-                "agent.reload" => "genet agent reload <id>",
-                _ => "genet agent reset <id>",
-            },
-            true,
-            object_input(json!({"agentId": {"type": "string", "minLength": 1}}), &["agentId"]),
-        ),
-        "agent.action" => (
-            "genet agent action <id> <action>",
+        "session.get" => (
+            "genet session get <id> [--summary]",
             true,
             object_input(
-                json!({
-                    "agentId": {"type": "string", "minLength": 1},
-                    "actionId": {"type": "string", "minLength": 1,
-                        "$comment": "one of the ids in the Agent's `actions`; needs the settings grant"},
-                }),
-                &["agentId", "actionId"],
-            ),
-        ),
-        "agent.test" => (
-            "genet agent test <id> [--live]",
-            true,
-            object_input(
-                json!({
-                    "agentId": {"type": "string", "minLength": 1},
-                    "live": {"type": "boolean", "default": false},
-                }),
-                &["agentId"],
-            ),
-        ),
-        "agent.logs" => (
-            "genet agent logs <id> [--lines <1-500>]",
-            true,
-            object_input(
-                json!({
-                    "agentId": {"type": "string", "minLength": 1},
-                    "lines": {"type": ["integer", "null"], "minimum": 1, "maximum": 500},
-                }),
-                &["agentId"],
-            ),
-        ),
-        "agent.run" => (
-            "genet agent run (--agent <id> | --tag <tier>... [--media image|video]) \"<prompt>\" [--cwd <dir> | --workspace <id>] \
-             [--session <id>] [--model <id>] [--mode <id>] [--effort <id>] [--title <t>] \
-             [--label <label>]... [--description <text>] [--system] [--creation-id <id>] [--prepare-only] [--message-id <id>] [--wait|--no-wait] [--since-seq <n>] \
-             [--auto-approve] [--timeout <s>] [--open-workspace]",
-            true,
-            object_input(
-                json!({
-                    "agentId": {"type": "string", "minLength": 1,
-                        "description": "required unless --tag is given; with --tag routing chooses the Agent and model"},
-                    "tags": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 40}, "minItems": 0, "maxItems": 4,
-                        "description": "--tag, repeatable; resolve the Agent and model from machine routing at creation (cheapest live route whose tags contain every one: Ultra, Max, Pro, Flash, Mini, 图片理解, 视频理解). Exclusive with --agent, --model, --mode, --session. Fails with agentTagRouteUnavailable and creates nothing when no route matches"},
-                    "media": {"type": "array", "items": {"enum": ["image", "video"]}, "maxItems": 2,
-                        "description": "--media, only with --tag; the task contains images or video, so the route must understand them"},
-                    "prompt": {"type": "string", "minLength": 1},
-                    "system": {"type": "boolean", "description": "--system; script-created input, never a Human decision"},
-                    "messageId": {"type": "string", "minLength": 1, "maxLength": 128, "description": "--message-id; durable acceptance with stable input identity"},
-                    "creationId": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$", "description": "--creation-id; opt-in durable creation identity; same intent returns original SID; conflicts/deletion refuse; requires session.create-id.v1"},
-                    "prepareOnly": {"type": "boolean", "description": "--prepare-only; requires creationId and session.prepare.v1; return SID without sending the prompt; persist relationships before explicit session send"},
-                    "sessionId": {"type": ["string", "null"], "minLength": 1},
-                    "workspaceId": {"type": ["string", "null"], "minLength": 1},
-                    "modelId": {"type": ["string", "null"], "minLength": 1},
-                    "modeId": {"type": ["string", "null"], "minLength": 1},
-                    "effortId": {"type": ["string", "null"], "minLength": 1},
-                    "title": {"type": ["string", "null"], "minLength": 1},
-                    "labels": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 10},
-                        "description": "--label, repeatable; added to the session before the prompt is sent"},
-                    "description": {"type": ["string", "null"], "minLength": 1, "maxLength": 300,
-                        "description": "--description; one line, like a Skill description: what this session does and when to ask it. Set before the prompt is sent, at most 300 bytes"},
-                    "wait": {"type": "boolean", "description": "defaults to false with messageId, true otherwise; --wait is incompatible with messageId"},
-                    "sinceSeq": {"type": ["integer", "null"], "minimum": 0},
-                    "autoApprove": {"type": "boolean", "default": false},
-                    "timeout": {"type": ["integer", "null"], "minimum": 1},
-                    "openWorkspace": {"type": "boolean", "default": false},
-                }),
-                &["prompt"],
-            ),
-        ),
-        "session.ask" => (
-            "genet session ask <id> --question <text> [--choice <label>]... [--request-id <id>] [--title <text>] [--no-text]",
-            false,
-            object_input(json!({
-                "sessionId": {"type": "string", "minLength": 1},
-                "question": {"type": "string", "minLength": 1, "maxLength": 2048},
-                "choices": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 200}},
-                "requestId": {"type": "string", "description": "stable question identity; reuse only for the identical question"},
-                "title": {"type": "string", "maxLength": 200},
-                "freeform": {"type": "boolean", "default": true},
-            }), &["sessionId", "question"]),
-        ),
-        "session.send" => (
-            "genet session send <id> \"<text>\" [--system] [--message-id <id> [--task-run <run>]] [--wait|--no-wait] [--timeout <s>]",
-            true,
-            object_input(
-                json!({
-                    "sessionId": {"type": "string", "minLength": 1},
-                    "prompt": {"type": "string", "minLength": 1},
-                    "system": {"type": "boolean", "description": "--system; explicitly attributed script notice; requires stable messageId and never lifts a pause"},
-                    "messageId": {"type": "string", "minLength": 1, "maxLength": 128,
-                        "description": "--message-id; stable receipt ID, requires session.input.v1; returns acceptance"},
-                    "taskRunId": {"type": "string", "minLength": 1,
-                        "description": "--task-run; optional related Run owned by this PM; requires messageId"},
-                    "wait": {"type": "boolean",
-                        "description": "defaults to false with messageId, true otherwise; --wait is incompatible with messageId"},
-                    "timeout": {"type": ["integer", "null"], "minimum": 1},
-                }),
-                &["sessionId", "prompt"],
-            ),
-        ),
-        "session.respond" => (
-            "genet session respond <id> --request <rid> (--choose <optionId> | --text \"...\" [--question <qid>])",
-            true,
-            object_input(
-                json!({
-                    "sessionId": {"type": "string", "minLength": 1},
-                    "requestId": {"type": "string", "minLength": 1},
-                    "optionId": {"type": "string", "minLength": 1, "description": "--choose: one of the offered options"},
-                    "text": {"type": "string", "minLength": 1, "description": "--text: your own answer, with no option picked; mutually exclusive with optionId"},
-                    "questionId": {"type": "string", "minLength": 1, "description": "--question: which question --text answers, when the request asks more than one"},
-                }),
-                &["sessionId", "requestId"],
-            ),
-        ),
-        "session.label" => (
-            "genet session label <id> [--add <label>]... [--remove <label>]...",
-            true,
-            object_input(
-                json!({
-                    "sessionId": {"type": "string", "minLength": 1},
-                    "add": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 10},
-                        "description": "--add, repeatable; trimmed, at most 10 characters, at most 16 labels per session"},
-                    "remove": {"type": "array", "items": {"type": "string", "minLength": 1},
-                        "description": "--remove, repeatable; applied before --add, so --remove old --add new renames atomically"},
-                }),
+                json!({"sessionId": {"type": "string", "minLength": 1},
+                    "summaryOnly": {"type": "boolean", "description": "Compatibility alias; session get always returns data.summary from metadata/current state, without history"}}),
                 &["sessionId"],
             ),
         ),
-        "session.describe" => (
-            "genet session describe <id> \"<text>\"",
-            true,
-            object_input(
-                json!({
-                    "sessionId": {"type": "string", "minLength": 1},
-                    "text": {"type": "string", "maxLength": 300,
-                        "description": "one line, like a Skill description: what this session does and when to ask it; at most 300 bytes; an empty string clears it"},
-                }),
-                &["sessionId", "text"],
-            ),
-        ),
-        "session.model" => (
-            "genet session model <id> (--model <id> [--effort <level>] | --effort <level> | --tag <tier>... [--media image|video])",
-            true,
-            object_input(
-                json!({
-                    "sessionId": {"type": "string", "minLength": 1},
-                    "modelId": {"type": ["string", "null"], "minLength": 1,
-                        "description": "--model; pin a model the session's own Agent offers. Refused with sessionRouted when the session follows tag routing"},
-                    "effortId": {"type": ["string", "null"], "minLength": 1,
-                        "description": "--effort; the thinking level, a level the current model offers"},
-                    "tags": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 40}, "maxItems": 4,
-                        "description": "--tag, repeatable; move the session to the cheapest live route with every tier. The session then follows routing at each send; an Agent change keeps the visible history and starts a new native thread. Exclusive with --model and --effort"},
-                    "media": {"type": "array", "items": {"enum": ["image", "video"]}, "maxItems": 2,
-                        "description": "--media, only with --tag"},
-                }),
-                &["sessionId"],
-            ),
-        ),
-        "session.archive" => (
-            "genet session archive <id> [--unarchive]",
-            true,
-            object_input(
-                json!({
-                    "sessionId": {"type": "string", "minLength": 1},
-                    "archived": {"type": "boolean", "default": true, "description": "--unarchive sets archived=false"},
-                }),
-                &["sessionId"],
-            ),
-        ),
-        "session.interrupt" | "session.close" => (
-            if name == "session.close" {
-                "genet session close <id>"
-            } else {
-                "genet session interrupt <id>"
-            },
-            true,
-            object_input(
-                json!({"sessionId": {"type": "string", "minLength": 1}}),
-                &["sessionId"],
-            ),
-        ),
-        "machine.list" => ("genet machine list [--paired | --reachable]", true, object_input(json!({
-            "reachable": {"type":"boolean", "default":false,
-                "description":"Compatibility alias for the default: this machine, direct records and the current identity's Hub directory; no target connection probes"},
-            "paired": {"type":"boolean", "default":false,
-                "description":"Only direct pairing records; does not query the Hub. Mutually exclusive with reachable. The thin CLI still requires the local daemon"}
-        }), &[])),
-        "machine.show" => (
-            "genet machine show <machineId> [--paired]",
-            true,
-            object_input(
-                json!({"machineId": {"type": "string", "minLength": 1},
-                    "paired": {"type": "boolean", "default": false,
-                        "description": "Only inspect a direct pairing record; default resolves through the same directory as machine list"}}),
-                &["machineId"],
-            ),
-        ),
-        "machine.pair" => (
-            "genet machine pair <code> --endpoint <url> [--name <label>]",
-            false,
-            object_input(
-                json!({
-                    "code": {"type": "string", "minLength": 1},
-                    "endpoint": {"type": "string", "minLength": 1},
-                    "name": {"type": ["string", "null"], "minLength": 1},
-                }),
-                &["code", "endpoint"],
-            ),
-        ),
-        "machine.forget" => (
-            "genet machine forget <machineId>",
-            false,
-            object_input(
-                json!({"machineId": {"type": "string", "minLength": 1}}),
-                &["machineId"],
-            ),
-        ),
-        "device.list" => ("genet device list", true, object_input(json!({}), &[])),
-        "device.invite" => ("genet device invite", true, object_input(json!({}), &[])),
-        "device.revoke" => (
-            "genet device revoke <deviceId>",
-            true,
-            object_input(
-                json!({"deviceId": {"type": "string", "minLength": 1}}),
-                &["deviceId"],
-            ),
-        ),
+        "session.components" => session_schema("genet session components <id>", json!({})),
         "session.inspect" => session_schema(
             "genet session inspect <id> [--through-round <round-id>]",
             json!({"throughRoundId": nullable_string()}),
@@ -2233,8 +1856,338 @@ fn command_schema(name: &str) -> Value {
                 "tokenBudget": nullable_integer(),
             }),
         ),
-        _ => unreachable!("schema names are validated before lookup"),
-    };
+        "agent.list" => (
+            "genet agent list [--routes] [--tag <tier>]... [--media image|video]",
+            true,
+            object_input(
+                json!({
+                    "routes": {"type": "boolean", "default": false,
+                        "description": "--routes; print only the routable Agent/model pairs, one per line: agentId, modelId, tags, cost, default. This is what `agent run --tag` chooses from"},
+                    "tags": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 40}, "maxItems": 4,
+                        "description": "--tag, repeatable; implies --routes; keep routes whose tags contain every one (Ultra, Max, Pro, Flash, Mini, 图片理解, 视频理解, or a Human-defined tag)"},
+                    "media": {"type": "array", "items": {"enum": ["image", "video"]}, "maxItems": 2,
+                        "description": "--media; implies --routes; keep routes that understand the medium"},
+                }),
+                &[],
+            ),
+        ),
+        "agent.run" => (
+            "genet agent run (--agent <id> | --tag <tier>... [--media image|video]) \"<prompt>\" [--cwd <dir> | --workspace <id>] \
+             [--session <id>] [--model <id>] [--mode <id>] [--effort <id>] [--title <t>] \
+             [--label <label>]... [--description <text>] [--system] [--creation-id <id>] [--prepare-only] [--message-id <id>] [--wait|--no-wait] [--since-seq <n>] \
+             [--auto-approve] [--timeout <s>] [--open-workspace]",
+            true,
+            object_input(
+                json!({
+                    "agentId": {"type": "string", "minLength": 1,
+                        "description": "required unless --tag is given; with --tag routing chooses the Agent and model"},
+                    "tags": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 40}, "minItems": 0, "maxItems": 4,
+                        "description": "--tag, repeatable; resolve the Agent and model from machine routing at creation (cheapest live route whose tags contain every one: Ultra, Max, Pro, Flash, Mini, 图片理解, 视频理解). Exclusive with --agent, --model, --mode, --session. Fails with agentTagRouteUnavailable and creates nothing when no route matches"},
+                    "media": {"type": "array", "items": {"enum": ["image", "video"]}, "maxItems": 2,
+                        "description": "--media, only with --tag; the task contains images or video, so the route must understand them"},
+                    "prompt": {"type": "string", "minLength": 1},
+                    "system": {"type": "boolean", "description": "--system; script-created input, never a Human decision"},
+                    "messageId": {"type": "string", "minLength": 1, "maxLength": 128, "description": "--message-id; durable acceptance with stable input identity"},
+                    "creationId": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$", "description": "--creation-id; opt-in durable creation identity; same intent returns original SID; conflicts/deletion refuse; requires session.create-id.v1"},
+                    "prepareOnly": {"type": "boolean", "description": "--prepare-only; requires creationId and session.prepare.v1; return SID without sending the prompt; persist relationships before explicit session send"},
+                    "sessionId": {"type": ["string", "null"], "minLength": 1},
+                    "workspaceId": {"type": ["string", "null"], "minLength": 1},
+                    "modelId": {"type": ["string", "null"], "minLength": 1},
+                    "modeId": {"type": ["string", "null"], "minLength": 1},
+                    "effortId": {"type": ["string", "null"], "minLength": 1},
+                    "title": {"type": ["string", "null"], "minLength": 1},
+                    "labels": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 10},
+                        "description": "--label, repeatable; added to the session before the prompt is sent"},
+                    "description": {"type": ["string", "null"], "minLength": 1, "maxLength": 300,
+                        "description": "--description; one line, like a Skill description: what this session does and when to ask it. Set before the prompt is sent, at most 300 bytes"},
+                    "wait": {"type": "boolean", "description": "defaults to false with messageId, true otherwise; --wait is incompatible with messageId"},
+                    "sinceSeq": {"type": ["integer", "null"], "minimum": 0},
+                    "autoApprove": {"type": "boolean", "default": false},
+                    "timeout": {"type": ["integer", "null"], "minimum": 1},
+                    "openWorkspace": {"type": "boolean", "default": false},
+                }),
+                &["prompt"],
+            ),
+        ),
+        "agent.show" => agent_lifecycle_input(name),
+        "agent.action" => (
+            "genet agent action <id> <action>",
+            true,
+            object_input(
+                json!({
+                    "agentId": {"type": "string", "minLength": 1},
+                    "actionId": {"type": "string", "minLength": 1,
+                        "$comment": "one of the ids in the Agent's `actions`; needs the settings grant"},
+                }),
+                &["agentId", "actionId"],
+            ),
+        ),
+        "agent.reload" => agent_lifecycle_input(name),
+        "agent.reset" => agent_lifecycle_input(name),
+        "agent.test" => (
+            "genet agent test <id> [--live]",
+            true,
+            object_input(
+                json!({
+                    "agentId": {"type": "string", "minLength": 1},
+                    "live": {"type": "boolean", "default": false},
+                }),
+                &["agentId"],
+            ),
+        ),
+        "agent.logs" => (
+            "genet agent logs <id> [--lines <1-500>]",
+            true,
+            object_input(
+                json!({
+                    "agentId": {"type": "string", "minLength": 1},
+                    "lines": {"type": ["integer", "null"], "minimum": 1, "maximum": 500},
+                }),
+                &["agentId"],
+            ),
+        ),
+        "session.send" => (
+            "genet session send <id> \"<text>\" [--system] [--message-id <id> [--task-run <run>]] [--wait|--no-wait] [--timeout <s>]",
+            true,
+            object_input(
+                json!({
+                    "sessionId": {"type": "string", "minLength": 1},
+                    "prompt": {"type": "string", "minLength": 1},
+                    "system": {"type": "boolean", "description": "--system; explicitly attributed script notice; requires stable messageId and never lifts a pause"},
+                    "messageId": {"type": "string", "minLength": 1, "maxLength": 128,
+                        "description": "--message-id; stable receipt ID, requires session.input.v1; returns acceptance"},
+                    "taskRunId": {"type": "string", "minLength": 1,
+                        "description": "--task-run; optional related Run owned by this PM; requires messageId"},
+                    "wait": {"type": "boolean",
+                        "description": "defaults to false with messageId, true otherwise; --wait is incompatible with messageId"},
+                    "timeout": {"type": ["integer", "null"], "minimum": 1},
+                }),
+                &["sessionId", "prompt"],
+            ),
+        ),
+        "session.ask" => (
+            "genet session ask <id> --question <text> [--choice <label>]... [--request-id <id>] [--title <text>] [--no-text]",
+            false,
+            object_input(json!({
+                "sessionId": {"type": "string", "minLength": 1},
+                "question": {"type": "string", "minLength": 1, "maxLength": 2048},
+                "choices": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 200}},
+                "requestId": {"type": "string", "description": "stable question identity; reuse only for the identical question"},
+                "title": {"type": "string", "maxLength": 200},
+                "freeform": {"type": "boolean", "default": true},
+            }), &["sessionId", "question"]),
+        ),
+        "session.respond" => (
+            "genet session respond <id> --request <rid> (--choose <optionId> | --text \"...\" [--question <qid>])",
+            true,
+            object_input(
+                json!({
+                    "sessionId": {"type": "string", "minLength": 1},
+                    "requestId": {"type": "string", "minLength": 1},
+                    "optionId": {"type": "string", "minLength": 1, "description": "--choose: one of the offered options"},
+                    "text": {"type": "string", "minLength": 1, "description": "--text: your own answer, with no option picked; mutually exclusive with optionId"},
+                    "questionId": {"type": "string", "minLength": 1, "description": "--question: which question --text answers, when the request asks more than one"},
+                }),
+                &["sessionId", "requestId"],
+            ),
+        ),
+        "session.interrupt" | "session.close" => (
+            if name == "session.close" {
+                "genet session close <id>"
+            } else {
+                "genet session interrupt <id>"
+            },
+            true,
+            object_input(
+                json!({"sessionId": {"type": "string", "minLength": 1}}),
+                &["sessionId"],
+            ),
+        ),
+        "session.archive" => (
+            "genet session archive <id> [--unarchive]",
+            true,
+            object_input(
+                json!({
+                    "sessionId": {"type": "string", "minLength": 1},
+                    "archived": {"type": "boolean", "default": true, "description": "--unarchive sets archived=false"},
+                }),
+                &["sessionId"],
+            ),
+        ),
+        "session.label" => (
+            "genet session label <id> [--add <label>]... [--remove <label>]...",
+            true,
+            object_input(
+                json!({
+                    "sessionId": {"type": "string", "minLength": 1},
+                    "add": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 10},
+                        "description": "--add, repeatable; trimmed, at most 10 characters, at most 16 labels per session"},
+                    "remove": {"type": "array", "items": {"type": "string", "minLength": 1},
+                        "description": "--remove, repeatable; applied before --add, so --remove old --add new renames atomically"},
+                }),
+                &["sessionId"],
+            ),
+        ),
+        "session.describe" => (
+            "genet session describe <id> \"<text>\"",
+            true,
+            object_input(
+                json!({
+                    "sessionId": {"type": "string", "minLength": 1},
+                    "text": {"type": "string", "maxLength": 300,
+                        "description": "one line, like a Skill description: what this session does and when to ask it; at most 300 bytes; an empty string clears it"},
+                }),
+                &["sessionId", "text"],
+            ),
+        ),
+        "session.model" => (
+            "genet session model <id> (--model <id> [--effort <level>] | --effort <level> | --tag <tier>... [--media image|video])",
+            true,
+            object_input(
+                json!({
+                    "sessionId": {"type": "string", "minLength": 1},
+                    "modelId": {"type": ["string", "null"], "minLength": 1,
+                        "description": "--model; pin a model the session's own Agent offers. Refused with sessionRouted when the session follows tag routing"},
+                    "effortId": {"type": ["string", "null"], "minLength": 1,
+                        "description": "--effort; the thinking level, a level the current model offers"},
+                    "tags": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 40}, "maxItems": 4,
+                        "description": "--tag, repeatable; move the session to the cheapest live route with every tier. The session then follows routing at each send; an Agent change keeps the visible history and starts a new native thread. Exclusive with --model and --effort"},
+                    "media": {"type": "array", "items": {"enum": ["image", "video"]}, "maxItems": 2,
+                        "description": "--media, only with --tag"},
+                }),
+                &["sessionId"],
+            ),
+        ),
+        "machine.list" => ("genet machine list [--paired | --reachable]", true, object_input(json!({
+            "reachable": {"type":"boolean", "default":false,
+                "description":"Compatibility alias for the default: this machine, direct records and the current identity's Hub directory; no target connection probes"},
+            "paired": {"type":"boolean", "default":false,
+                "description":"Only direct pairing records; does not query the Hub. Mutually exclusive with reachable. The thin CLI still requires the local daemon"}
+        }), &[])),
+        "machine.show" => (
+            "genet machine show <machineId> [--paired]",
+            true,
+            object_input(
+                json!({"machineId": {"type": "string", "minLength": 1},
+                    "paired": {"type": "boolean", "default": false,
+                        "description": "Only inspect a direct pairing record; default resolves through the same directory as machine list"}}),
+                &["machineId"],
+            ),
+        ),
+        "machine.pair" => (
+            "genet machine pair <code> --endpoint <url> [--name <label>]",
+            false,
+            object_input(
+                json!({
+                    "code": {"type": "string", "minLength": 1},
+                    "endpoint": {"type": "string", "minLength": 1},
+                    "name": {"type": ["string", "null"], "minLength": 1},
+                }),
+                &["code", "endpoint"],
+            ),
+        ),
+        "machine.forget" => (
+            "genet machine forget <machineId>",
+            false,
+            object_input(
+                json!({"machineId": {"type": "string", "minLength": 1}}),
+                &["machineId"],
+            ),
+        ),
+        "device.list" => ("genet device list", true, object_input(json!({}), &[])),
+        "device.invite" => ("genet device invite", true, object_input(json!({}), &[])),
+        "device.revoke" => (
+            "genet device revoke <deviceId>",
+            true,
+            object_input(
+                json!({"deviceId": {"type": "string", "minLength": 1}}),
+                &["deviceId"],
+            ),
+        ),
+        "client.list" => ("genet client list [--machine <coordinator>]", true, object_input(json!({}), &[])),
+        "client.attach" => ("genet client attach <clientId> --label <operator> [--machine <coordinator>]", true, object_input(json!({"clientId":{"type":"string"},"label":{"type":"string"}}), &["clientId","label"])),
+        "client.status" => client_session_input(),
+        "client.result" => (
+            "genet client result <clientId> --session <capability> --command <commandId> [--machine <coordinator>]",
+            true, object_input(json!({"clientId":{"type":"string"},"session":{"type":"string"},"command":{"type":"string"}}), &["clientId","session","command"])
+        ),
+        "client.inspect" => client_session_input(),
+        "client.eval" => (
+            "genet client eval <clientId> --session <capability> --script <js> [--machine <coordinator>]",
+            true, object_input(json!({"clientId":{"type":"string"},"session":{"type":"string"},"script":{"type":"string"}}), &["clientId","session","script"])
+        ),
+        "client.act" => (
+            "genet client act <clientId> --session <capability> --selector <css> [--value <text>] [--machine <coordinator>]",
+            true, object_input(json!({"clientId":{"type":"string"},"session":{"type":"string"},"selector":{"type":"string"},"value":{"type":"string"}}), &["clientId","session","selector"])
+        ),
+        "client.events" => client_session_input(),
+        "client.screenshot" => client_session_input(),
+        "client.reload" => client_session_input(),
+        "client.revoke" => client_session_input(),
+        "speech.runtime.status" => (
+            "genet speech runtime status",
+            true,
+            object_input(json!({}), &[]),
+        ),
+        "speech.runtime.probe" => (
+            "genet speech runtime probe",
+            true,
+            object_input(json!({}), &[]),
+        ),
+        "speech.runtime.register" => (
+            "genet speech runtime register --command <absolute-path> [--arg <value>...]",
+            true,
+            object_input(
+                json!({
+                    "command": {
+                        "type": "string",
+                        "minLength": 1,
+                        "$comment": "an absolute executable path; never resolved through PATH or a shell",
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "maxItems": 32,
+                    },
+                }),
+                &["command"],
+            ),
+        ),
+        "speech.runtime.unregister" => (
+            "genet speech runtime unregister",
+            true,
+            object_input(json!({}), &[]),
+        ),
+}
+
+fn agent_lifecycle_input(name: &str) -> (&'static str, bool, Value) {
+    (
+        match name {
+            "agent.show" => "genet agent show <id>",
+            "agent.reload" => "genet agent reload <id>",
+            _ => "genet agent reset <id>",
+        },
+        true,
+        object_input(
+            json!({"agentId": {"type": "string", "minLength": 1}}),
+            &["agentId"],
+        ),
+    )
+}
+
+fn client_session_input() -> (&'static str, bool, Value) {
+    (
+        "genet client <verb> <clientId> --session <capability> [--machine <coordinator>]",
+        true,
+        object_input(
+            json!({"clientId":{"type":"string"},"session":{"type":"string"}}),
+            &["clientId", "session"],
+        ),
+    )
+}
+
+fn command_schema(name: &str) -> Value {
+    let (synopsis, requires_daemon, input) = command_input(name);
     json!({
         "name": name,
         "synopsis": synopsis,
@@ -3032,11 +2985,11 @@ mod tests {
     fn every_routable_command_has_a_schema() {
         for name in target::ROUTABLE {
             assert!(
-                COMMAND_NAMES.contains(&name),
+                command_names().contains(&name),
                 "{name} is routable but has no schema"
             );
         }
-        for name in COMMAND_NAMES {
+        for &name in command_names() {
             command_schema(name);
         }
     }
@@ -3046,7 +2999,7 @@ mod tests {
         let schema = schema_data(None);
         assert_eq!(
             schema["commands"].as_array().unwrap().len(),
-            COMMAND_NAMES.len()
+            command_names().len()
         );
         assert_eq!(
             schema["commands"][0]["outputSchema"]["properties"]["schema"]["const"],

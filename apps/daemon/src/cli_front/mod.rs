@@ -3,6 +3,7 @@
 //! The native CLI now forwards argv here through loopback `POST /cli`.
 //! See `docs/cli-thin-forwarder.md`.
 
+mod client;
 mod converse;
 mod desktop;
 mod file;
@@ -18,11 +19,6 @@ mod process;
 mod provider;
 mod query;
 mod rpc;
-// The local CLI now calls the router in-process. Keep the loopback dialer in
-// the shared wire client for native compatibility without treating that
-// intentionally dormant entry point as a release-blocking lint.
-mod client;
-#[allow(dead_code)]
 mod rpc_wire;
 mod shell;
 mod space;
