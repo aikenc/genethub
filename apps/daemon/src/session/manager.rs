@@ -753,41 +753,16 @@ impl SessionManager {
         };
         let now = now_ms();
         let meta = SessionMeta {
-            inbox: Default::default(),
-            execution_retired: false,
-            execution_cleanup: None,
-            activity: Default::default(),
-            message_preview: None,
-            latest_reply: None,
-            open_turn: None,
-            drafts: vec![],
             effort_id,
             fast,
             runtime_values,
-            id,
-            workspace_id: workspace_id.to_string(),
-            format: SESSION_FORMAT,
-            agent_id: agent_id.to_string(),
             tag_routing,
             routing_tags,
             media_tags,
             title,
-            title_locked: false,
-            labels: Vec::new(),
-            description: None,
-            cwd,
             model_id,
             mode_id,
-            created_at_ms: now,
-            updated_at_ms: now,
-            archived: false,
-            persist: None,
-            agent_pid: None,
-            pending_permission: None,
-            human_continuation: None,
-            lineage: None,
-            history_only: false,
-            imported: None,
+            ..SessionMeta::initial(id, workspace_id.to_string(), agent_id.to_string(), cwd, now)
         };
         self.store.save_meta(&meta)?;
         // On a Windows host the guest spelling of the cwd is what every
@@ -1020,38 +995,17 @@ impl SessionManager {
             ),
         };
         let meta = SessionMeta {
-            inbox: Default::default(),
-            execution_retired: false,
-            execution_cleanup: None,
-            activity: Default::default(),
-            message_preview: None,
-            latest_reply: None,
-            open_turn: None,
-            drafts: vec![],
             runtime_values: target.runtime_values,
-            id: format!("s_{}", uuid::Uuid::new_v4().simple()),
-            workspace_id: target.workspace_id.unwrap_or(source_meta.workspace_id),
-            format: SESSION_FORMAT,
-            agent_id: target.agent_id,
             tag_routing,
             routing_tags,
             media_tags,
             title,
             title_locked: source_meta.title_locked,
-            labels: Vec::new(),
-            description: None,
-            cwd: source_meta.cwd,
             model_id,
             mode_id,
             effort_id,
             fast: target.fast.or(source_meta.fast),
-            created_at_ms: now,
-            updated_at_ms: now,
-            archived: false,
             persist,
-            agent_pid: None,
-            pending_permission: None,
-            human_continuation: None,
             lineage: Some(SessionLineage {
                 source_session_id: session_id.to_string(),
                 source_turn_id: turn_id.to_string(),
@@ -1059,33 +1013,16 @@ impl SessionManager {
                 method,
                 context,
             }),
-            history_only: false,
-            imported: None,
+            ..SessionMeta::initial(
+                format!("s_{}", uuid::Uuid::new_v4().simple()),
+                target.workspace_id.unwrap_or(source_meta.workspace_id),
+                target.agent_id,
+                source_meta.cwd,
+                now,
+            )
         };
-        let write = || -> Result<()> {
-            self.store.save_meta(&meta)?;
-            // The fork inherits the conversation, not the source's round
-            // layer: its rounds happened in another session and stay
-            // addressable through lineage.
-            self.store
-                .append_chat_items(&meta.workspace_id, &meta.id, &items)?;
-            if let Some(seed) = &context_seed {
-                self.store.save_seed(&meta.workspace_id, &meta.id, seed)?;
-            }
-            Ok(())
-        };
-        if let Err(error) = write() {
-            let _ = self.store.delete(&meta.workspace_id, &meta.id);
-            return Err(error);
-        }
-        let summary = meta.summary(SessionStatus::Idle);
-        let forked = Arc::new(Live::new(meta, self.store.clone()));
-        *forked.items.lock().await = items;
-        self.sessions
-            .write()
+        self.commit_restored_session(meta, items, context_seed.as_ref(), &[])
             .await
-            .insert(summary.id.clone(), forked);
-        Ok(summary)
     }
 
     pub async fn fork_export(&self, session_id: &str, turn_id: &str) -> Result<ForkTransfer> {
@@ -1235,19 +1172,7 @@ impl SessionManager {
         let tag_routing = routing.is_some();
         let (routing_tags, media_tags) = routing.unwrap_or_default();
         let meta = SessionMeta {
-            inbox: Default::default(),
-            execution_retired: false,
-            execution_cleanup: None,
-            activity: Default::default(),
-            message_preview: None,
-            latest_reply: None,
-            open_turn: None,
-            drafts: vec![],
             runtime_values: target.runtime_values,
-            id: format!("s_{}", uuid::Uuid::new_v4().simple()),
-            workspace_id: workspace_id.to_string(),
-            format: SESSION_FORMAT,
-            agent_id: target.agent_id,
             tag_routing,
             routing_tags,
             media_tags,
@@ -1255,21 +1180,10 @@ impl SessionManager {
                 .title
                 .as_deref()
                 .and_then(|title| title_from(&format!("{title} · 分支"))),
-            title_locked: false,
-            labels: Vec::new(),
-            description: None,
-            cwd,
             model_id,
             mode_id: target.mode_id,
             effort_id: target.effort_id,
             fast: target.fast,
-            created_at_ms: now,
-            updated_at_ms: now,
-            archived: false,
-            persist: None,
-            agent_pid: None,
-            pending_permission: None,
-            human_continuation: None,
             lineage: Some(SessionLineage {
                 source_session_id: transfer.source_session_id,
                 source_turn_id: transfer.source_turn_id,
@@ -1277,29 +1191,16 @@ impl SessionManager {
                 method: ForkMethod::ReconstructedContext,
                 context: Some(built.stats),
             }),
-            history_only: false,
-            imported: None,
+            ..SessionMeta::initial(
+                format!("s_{}", uuid::Uuid::new_v4().simple()),
+                workspace_id.to_string(),
+                target.agent_id,
+                cwd,
+                now,
+            )
         };
-        let write = || -> Result<()> {
-            self.store.save_meta(&meta)?;
-            self.store
-                .append_chat_items(workspace_id, &meta.id, &items)?;
-            self.store.save_seed(workspace_id, &meta.id, &built.seed)?;
-            if !blob_appendix.is_empty() {
-                self.store
-                    .save_fork_appendix(workspace_id, &meta.id, &blob_appendix)?;
-            }
-            Ok(())
-        };
-        if let Err(error) = write() {
-            let _ = self.store.delete(workspace_id, &meta.id);
-            return Err(error);
-        }
-        let summary = meta.summary(SessionStatus::Idle);
-        let live = Arc::new(Live::new(meta, self.store.clone()));
-        *live.items.lock().await = items;
-        self.sessions.write().await.insert(summary.id.clone(), live);
-        Ok(summary)
+        self.commit_restored_session(meta, items, Some(&built.seed), &blob_appendix)
+            .await
     }
 
     /// Lightweight discovery pass. Every provider is asked in parallel and
@@ -1458,41 +1359,12 @@ impl SessionManager {
         } else {
             now
         };
+        let agent_id = candidate.agent_id.clone();
         let meta = SessionMeta {
-            inbox: Default::default(),
-            execution_retired: false,
-            execution_cleanup: None,
-            activity: Default::default(),
-            message_preview: None,
-            latest_reply: None,
-            open_turn: None,
-            drafts: vec![],
-            id: format!("s_{}", uuid::Uuid::new_v4().simple()),
-            workspace_id: workspace_id.to_string(),
-            format: SESSION_FORMAT,
-            agent_id: candidate.agent_id.clone(),
-            tag_routing: false,
-            routing_tags: Vec::new(),
-            media_tags: Vec::new(),
             title: history.title.or(Some(candidate.title)),
-            title_locked: false,
-            labels: Vec::new(),
-            description: None,
-            cwd,
-            model_id: None,
-            mode_id: None,
-            effort_id: None,
-            fast: None,
-            runtime_values: Default::default(),
             created_at_ms,
             updated_at_ms,
-            archived: false,
             persist: history.persist,
-            agent_pid: None,
-            pending_permission: None,
-            human_continuation: None,
-            lineage: None,
-            history_only: false,
             imported: Some(ImportedSessionMeta {
                 source_key: candidate.source_key,
                 agent_id: candidate.agent_id,
@@ -1517,24 +1389,48 @@ impl SessionManager {
                     }),
                 }),
             }),
+            ..SessionMeta::initial(
+                format!("s_{}", uuid::Uuid::new_v4().simple()),
+                workspace_id.to_string(),
+                agent_id,
+                cwd,
+                now,
+            )
         };
+        self.commit_restored_session(meta, history.items, None, &[])
+            .await
+    }
+
+    async fn commit_restored_session(
+        &self,
+        meta: SessionMeta,
+        items: Vec<TimelineItem>,
+        seed: Option<&ContextSeed>,
+        blob_appendix: &[BlobOverview],
+    ) -> Result<SessionSummary> {
+        let workspace = &meta.workspace_id;
+        let id = &meta.id;
         let write = || -> Result<()> {
             self.store.save_meta(&meta)?;
-            self.store
-                .append_chat_items(workspace_id, &meta.id, &history.items)?;
+            // Inherited conversation items are local. Source rounds remain
+            // addressable through lineage.
+            self.store.append_chat_items(workspace, id, &items)?;
+            if let Some(seed) = seed {
+                self.store.save_seed(workspace, id, seed)?;
+            }
+            if !blob_appendix.is_empty() {
+                self.store.save_fork_appendix(workspace, id, blob_appendix)?;
+            }
             Ok(())
         };
         if let Err(error) = write() {
-            let _ = self.store.delete(workspace_id, &meta.id);
+            let _ = self.store.delete(workspace, id);
             return Err(error);
         }
         let summary = meta.summary(SessionStatus::Idle);
-        let imported = Arc::new(Live::new(meta, self.store.clone()));
-        *imported.items.lock().await = history.items;
-        self.sessions
-            .write()
-            .await
-            .insert(summary.id.clone(), imported);
+        let live = Arc::new(Live::new(meta, self.store.clone()));
+        *live.items.lock().await = items;
+        self.sessions.write().await.insert(summary.id.clone(), live);
         Ok(summary)
     }
 

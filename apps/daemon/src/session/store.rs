@@ -364,12 +364,13 @@ pub(super) fn interaction_summary<'a>(
 }
 
 impl SessionMeta {
-    /// A session written by a build from the future, described from its
-    /// location and its file's frozen header alone.
-    ///
-    /// Nothing else in the file is trusted, because by definition this build
-    /// does not know what the rest of it means.
-    fn unopenable(id: String, workspace_id: String, cwd: PathBuf, header: MetaHeader) -> Self {
+    pub(super) fn initial(
+        id: String,
+        workspace_id: String,
+        agent_id: String,
+        cwd: PathBuf,
+        now: i64,
+    ) -> Self {
         SessionMeta {
             inbox: Default::default(),
             execution_retired: false,
@@ -381,12 +382,12 @@ impl SessionMeta {
             drafts: vec![],
             id,
             workspace_id,
-            format: header.format,
-            agent_id: String::new(),
+            format: SESSION_FORMAT,
+            agent_id,
             tag_routing: false,
             routing_tags: Vec::new(),
             media_tags: Vec::new(),
-            title: header.title,
+            title: None,
             title_locked: false,
             labels: Vec::new(),
             description: None,
@@ -396,8 +397,8 @@ impl SessionMeta {
             effort_id: None,
             fast: None,
             runtime_values: Default::default(),
-            created_at_ms: header.created_at_ms,
-            updated_at_ms: header.updated_at_ms,
+            created_at_ms: now,
+            updated_at_ms: now,
             archived: false,
             persist: None,
             agent_pid: None,
@@ -406,6 +407,20 @@ impl SessionMeta {
             lineage: None,
             history_only: false,
             imported: None,
+        }
+    }
+
+    /// A session written by a build from the future, described from its
+    /// location and its file's frozen header alone.
+    ///
+    /// Nothing else in the file is trusted, because by definition this build
+    /// does not know what the rest of it means.
+    fn unopenable(id: String, workspace_id: String, cwd: PathBuf, header: MetaHeader) -> Self {
+        Self {
+            format: header.format,
+            title: header.title,
+            updated_at_ms: header.updated_at_ms,
+            ..Self::initial(id, workspace_id, String::new(), cwd, header.created_at_ms)
         }
     }
 
