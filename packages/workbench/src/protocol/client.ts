@@ -599,8 +599,18 @@ export class Client {
       let reject!: (error: unknown) => void;
       const pending = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
       void pending.catch(() => {});
+      let started = false;
+      const finish = (outcome: "ok" | "error" | "cancelled") => {
+        if (!started) return;
+        started = false;
+        this.diagnostic("operation", { operation, requestId, phase: "finish", outcome });
+      };
       const attempt = {
-        stop(error: Error) { reject(error); controller.abort(error); },
+        stop(error: Error) {
+          finish("cancelled");
+          reject(error);
+          controller.abort(error);
+        },
         pending: pending as Promise<void> | null,
       };
       active = attempt;
@@ -629,6 +639,7 @@ export class Client {
           idle = setTimeout(() => expire("sync snapshot stopped making progress"), 45_000);
         };
         progress();
+        started = true;
         this.diagnostic("operation", { operation, requestId, phase: "start", requestBytes: body.byteLength });
         try {
           for await (const part of this.readSync(stream, body, maximum)) {
@@ -647,7 +658,7 @@ export class Client {
               clearTimeout(total);
               delay = 250;
               attempt.pending = null;
-              this.diagnostic("operation", { operation, requestId, phase: "finish", outcome: "ok" });
+              finish("ok");
               resolve();
               resolveReady();
             }
@@ -665,7 +676,7 @@ export class Client {
         const error = controller.signal.reason ?? failure;
         active = undefined;
         reject(error);
-        if (attempt.pending) this.diagnostic("operation", { operation, requestId, phase: "finish", outcome: "error" });
+        finish("error");
         const retryable = !(error instanceof ProtocolError_ &&
           (!directory || ["unauthenticated", "unauthorized", "forbidden", "badRequest", "notFound"].includes(error.detail.code))) &&
           !(error instanceof ClientRequestTooLargeError) && !String(error).includes("directory capacity");
