@@ -1983,9 +1983,9 @@ describe("renaming and deleting a conversation", () => {
     return {
       asked,
       client: {
-        call: async (request: { type: string }) => {
-          asked.push(request.type);
-          return reply(request.type);
+        act: async (name: string) => {
+          asked.push(name);
+          return reply(name);
         },
         subscribe: async () => ({
           snapshot: { seq: 0, items: [], summary: SESSION },
@@ -1999,7 +1999,7 @@ describe("renaming and deleting a conversation", () => {
 
   it("shows the name the machine stored, in the list and on the tab", async () => {
     const { client } = answering((type) =>
-      type === "session.updateMeta" ? { type: "session", data: { ...SESSION, title: "发布收尾" } } : undefined,
+      type === "session.updateMeta" ? { ...SESSION, title: "发布收尾" } : undefined,
     );
     useWorkbench.setState({
       client,
@@ -2018,11 +2018,10 @@ describe("renaming and deleting a conversation", () => {
       readObject: async () => [],
       call: async (request: { type: string; payload?: { drafts?: unknown; title?: string } }) => {
         if (request.type === "session.drafts.replace") return { type: "ack" };
-        if (request.type === "session.updateMeta") {
-          return { type: "session", data: { ...untitled, title: request.payload?.title } };
-        }
         return undefined;
       },
+      act: async (name: string, args: { title: string }) =>
+        name === "session.updateMeta" ? { ...untitled, title: args.title } : undefined,
       subscribe: async () => ({
         snapshot: { seq: 0, items: [], summary: untitled },
         replayed: [],
@@ -2094,7 +2093,7 @@ describe("renaming and deleting a conversation", () => {
   });
 
   it("takes the row, its tab and the open conversation with it", async () => {
-    const { client, asked } = answering(type => type === "session.delete" ? {type: "ack"} : undefined);
+    const { client, asked } = answering(type => type === "session.delete" ? null : undefined);
     useWorkbench.setState({
       client,
       activeSessionId: "s1",
@@ -2109,6 +2108,22 @@ describe("renaming and deleting a conversation", () => {
     expect(useWorkbench.getState().tabs).toEqual([]);
     expect(useWorkbench.getState().activeSessionId).toBeNull();
   });
+  it("leaves the newly selected machine untouched when a deletion reply arrives late", async () => {
+    let complete!: () => void;
+    const { client } = answering(() => new Promise<null>(resolve => {
+      complete = () => resolve(null);
+    }));
+    const replacement = answering(() => undefined).client;
+    useWorkbench.setState({ client, sessions: [SESSION], activeSessionId: SESSION.id });
+    const pending = useWorkbench.getState().deleteSession(SESSION.id);
+    useWorkbench.setState({ client: replacement });
+    complete();
+
+    expect(await pending).toBe(false);
+    expect(useWorkbench.getState().sessions).toEqual([SESSION]);
+    expect(useWorkbench.getState().activeSessionId).toBe(SESSION.id);
+  });
+
   it("keeps the row and active tab when deletion was not acknowledged", async () => {
     const {client} = answering(() => undefined);
     useWorkbench.setState({client, activeSessionId:"s1",tabs:[{id:"chat:s1",kind:"chat",title:"新会话",sessionId:"s1"}],activeTabId:"chat:s1"});

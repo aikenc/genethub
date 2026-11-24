@@ -274,8 +274,8 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
               if (!await state.archiveSession(item.id, !includeArchived)) throw new Error("未收到归档结果，请核对后再操作");
               return;
             }
-            const reply = await target.call({ type: "session.updateMeta", payload: { sessionId: item.id, archived: !includeArchived } });
-            if (reply?.type !== "session" || reply.data.archived === includeArchived) throw new Error("未收到确认，请核对后再操作");
+            const reply = await target.act("session.updateMeta", { sessionId: item.id, archived: !includeArchived });
+            if (reply.archived === includeArchived) throw new Error("未收到确认，请核对后再操作");
           });
           succeeded++;
         } catch (e) { failures.push(`${"name" in item ? item.name : item.title}: ${e instanceof Error ? e.message : String(e)}`); }

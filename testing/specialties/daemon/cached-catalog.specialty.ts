@@ -19,7 +19,7 @@ defineSpecialty({
 }, async t => {
   const o = await openTeam(t, "catalog-load-team");
   try {
-    await o.client.call({ type: "session.delete", payload: { sessionId: o.front } });
+    await act(o.client, "session.delete", { sessionId: o.front });
     mkdirSync(o.state(), { recursive: true });
     writeFileSync(join(o.root, ".genethub/open.env"), "TEAM_AGENT=genet\nTEAM_BOARD_PORT=0\nTEAM_WAKE_ROUNDS=100000\nTEAM_WAKE_GAP=0\nTEAM_WAKE_CHECK=60\n");
     writeFileSync(o.state("platform-check.json"), JSON.stringify({ atMs: Date.now() }));

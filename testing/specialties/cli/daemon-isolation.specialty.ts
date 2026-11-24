@@ -120,7 +120,7 @@ defineSpecialty(meta("session-locks-release-in-wasm", "Deleting sessions and det
     const writer = path.join(opened.workspaceRoot, ".genethub", "sessions", id, "writer.lock");
     const owner = path.join(opened.workspaceRoot, ".genethub", "owner.lock");
     t.assertions.assert(openLockDescriptors(pid, writer) > 0 && await externalLock(t, writer) === 1, "writer lock positive control failed");
-    await opened.client.call({ type: "session.delete", payload: { sessionId: id } });
+    await act(opened.client, "session.delete", { sessionId: id });
     await t.tools.waitUntil(() => openLockDescriptors(pid, writer) === 0, 5000);
     const second = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     const secondWriter = path.join(opened.workspaceRoot, ".genethub", "sessions", second, "writer.lock");

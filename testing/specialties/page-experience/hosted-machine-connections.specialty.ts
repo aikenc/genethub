@@ -44,7 +44,7 @@ defineSpecialty({
     }, 45_000);
     const first = await t.flows.main.createBuiltinSession(a.client, a.workspaceId), second = await t.flows.main.createBuiltinSession(b.client, b.workspaceId);
     for (const [opened, id, title] of [[a, first, "Hosted A"], [b, second, "Hosted B"]] as const) {
-      await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title: `${title} session` } });
+      await act(opened.client, "session.updateMeta", { sessionId: id, title: `${title} session` });
       await act(opened.client, "workspace.rename", { workspaceId: opened.workspaceId, name: `${title} project` });
     }
     // A project explicitly composes an identically named local/remote Space.
@@ -56,7 +56,7 @@ defineSpecialty({
     await act(a.client, "agentSpace.configure", {workspaceId:a.workspaceId,expectedRevision:0,operation:{kind:"setLifecycle",lifecycle:"persistent"}});
     await act(a.client, "agentSpace.configure", {workspaceId:child.id,expectedRevision:0,operation:{kind:"setParent",parentWorkspaceId:a.workspaceId}});
     const local=await t.flows.main.createBuiltinSession(a.client,child.id);
-    await a.client.call({type:"session.updateMeta",payload:{sessionId:local,title:"Local same-name Space"}});
+    await act(a.client, "session.updateMeta", {sessionId:local,title:"Local same-name Space"});
     await act(b.client, "workspace.rename", {workspaceId:b.workspaceId,name:"共享验证"});
     writeFileSync(join(a.workspaceRoot,"agent-space.genet.json"),JSON.stringify({name:"Hosted A project",folders:[{path:"."}],members:[
       {machineId:b.client.identity!.machineId,workspaceId:b.workspaceId,name:"共享验证"},

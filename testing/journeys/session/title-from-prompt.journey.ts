@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
@@ -25,7 +26,7 @@ defineJourney(
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
       await t.flows.main.sendPrompt(opened.client, sessionId, "Fix the login redirect");
       await t.tools.waitUntil(() => events.some((item) => item.type === "titleChanged"), 20_000);
-      await opened.client.call({ type: "session.interrupt", payload: { sessionId } });
+      await act(opened.client, "session.interrupt", { sessionId });
       const after = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       const title = after.summary.title;
       t.assertions.assert(title === "Fix the login redirect", `got ${title}`);

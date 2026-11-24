@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readTrunk } from "../../framework/public.ts";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync } from "node:fs";
 import path from "node:path";
@@ -123,7 +124,7 @@ contractCase(
       renameSync(chat, saved);
       mkdirSync(chat); // A real filesystem error, including when tests run as root.
       obstructed = true;
-      await session.client.call({ type: "session.interrupt", payload: { sessionId: session.sessionId } });
+      await act(session.client, "session.interrupt", { sessionId: session.sessionId });
       await t.tools.waitUntil(async () => (await session.daemonStatus()) === "failed", 15_000);
       t.assertions.assert(existsSync(checkpoint), "a failed append deleted the recovery copy");
       rmdirSync(chat); renameSync(saved, chat); obstructed = false;
@@ -177,7 +178,7 @@ contractCase(
     await t.tools.waitUntil(() => Boolean(starting()), 45_000);
     const pid = Number(starting()!.cliPid);
     t.assertions.assert(t.flows.branches.processAlive(pid), "the startup process was never alive");
-    await session.client.call({ type: "session.interrupt", payload: { sessionId: session.sessionId } });
+    await act(session.client, "session.interrupt", { sessionId: session.sessionId });
     await t.tools.waitUntil(() => sendFinished && !t.flows.branches.processAlive(pid), 12_000)
       .catch(() => { throw new Error(`startup stop: sendFinished=${sendFinished}, processAlive=${t.flows.branches.processAlive(pid)}`); });
     await pending;
@@ -195,7 +196,7 @@ contractCase(
     await t.tools.waitUntil(() => session.journal().some((entry) => entry.event === "went-silent"), 10_000);
     const roundId = (await rounds(session)).find((round) => round.outcome === "running")?.roundId;
     t.assertions.assert(Boolean(roundId), "the first execution has no public running round");
-    await session.client.call({ type: "session.interrupt", payload: { sessionId: session.sessionId } });
+    await act(session.client, "session.interrupt", { sessionId: session.sessionId });
     await t.tools.waitUntil(async () => (await session.daemonStatus()) !== "running", 15_000);
     const journalBefore = session.journal().length;
     await t.flows.main.sendPrompt(session.client, session.sessionId, "Continue the same round.", roundId);
@@ -319,7 +320,7 @@ contractCase(
     await t.tools.waitUntil(async () => (await snapshot(session)).items.some((item) => item.type === "reasoning"), 15_000);
     const roundId = (await rounds(session)).find((round) => round.outcome === "running")?.roundId;
     if (!roundId) throw new Error("the source item has no public round");
-    await session.client.call({ type: "session.interrupt", payload: { sessionId: session.sessionId } });
+    await act(session.client, "session.interrupt", { sessionId: session.sessionId });
     await t.tools.waitUntil(async () => (await session.daemonStatus()) === "idle", 15_000);
     const checkSource = async (client: typeof session.client) => {
       const trunk = await readTrunk(client, session.sessionId, roundId, 0);

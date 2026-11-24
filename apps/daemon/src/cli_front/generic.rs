@@ -1129,16 +1129,16 @@ commands! {
     "session.archive" (Routable, Write) => "genet session archive <id> [--unarchive]", {
         sessionId: Text,
         archived: InvertedFlag = "--unarchive" @ ["default" => true, "description" => "--unarchive sets archived=false"],
-    }, [ sessionId ] calls "session.updateMeta" => { AliasResult::Data("session", "session") };
+    }, [ sessionId ] calls "session.updateMeta" => { AliasResult::Data("action", "session") };
     "session.label" (Routable, Write) => "genet session label <id> [--add <label>]... [--remove <label>]...", {
         sessionId: Text,
         add: Texts = "--add" @ ["description" => "--add, repeatable; trimmed, at most 10 characters, at most 16 labels per session", "items" => json!({"maxLength": 10, "minLength": 1, "type": "string"})],
         remove: Texts = "--remove" @ ["description" => "--remove, repeatable; applied before --add, so --remove old --add new renames atomically", "items" => json!({"minLength": 1, "type": "string"})],
-    }, [ sessionId ] calls "session.updateMeta" => { AliasResult::Data("session", "session") };
+    }, [ sessionId ] calls "session.updateMeta" => { AliasResult::Data("action", "session") };
     "session.describe" (Routable, Write) => "genet session describe <id> \"<text>\"", {
         sessionId: Text,
         text: Description @ ["description" => "one line, like a Skill description: what this session does and when to ask it; at most 300 bytes; an empty string clears it", "maxLength" => 300],
-    }, [ sessionId, text ] calls "session.updateMeta" => { AliasResult::Data("session", "session") };
+    }, [ sessionId, text ] calls "session.updateMeta" => { AliasResult::Data("action", "session") };
     "session.model" (Routable, Write) => "genet session model <id> (--model <id> [--effort <level>] | --effort <level> | --tag <tier>... [--media image|video])", {
         sessionId: Text,
         modelId: MaybeText = "--model" @ ["description" => "--model; pin a model the session's own Agent offers. Refused with sessionRouted when the session follows tag routing"],

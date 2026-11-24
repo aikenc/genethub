@@ -218,7 +218,7 @@ for(const profile of profiles)defineSpecialty({
       for(const operation of ["session.page","session.rounds","subscribe","unsubscribe","file.tree","asset.preview","round.trunk.list","round.trunk.read","blob.read"]){
         t.assertions.assert((operations.get(operation)??0)>0,`missing active interaction ${operation}`);
       }
-      for(const entry of entries)await opened.client.call({type:"session.close",payload:{sessionId:entry.session}});
+      for(const entry of entries)await act(opened.client, "session.close", {sessionId:entry.session});
       t.note(`${profile.name} polling pause=${profile.pause}ms, observers=${profile.observers}, operations=${JSON.stringify(Object.fromEntries(operations))}`);
       t.note(`${profile.name} subscription repairs=${repairs.length}, replayedEvents=${repairs.reduce((n,r)=>n+r.events,0)}, resets=${repairs.filter(r=>r.reset).length}`);
   }finally{for(const observer of allObservers)observer.close();for(const collector of collectors)collector.close();opened.client.close();opened.daemon.stop();await opened.mock.stop();}

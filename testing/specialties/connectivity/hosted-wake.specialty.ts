@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { BlockedError, defineSpecialty, openMultichannelBrowser } from "../../framework/public.ts";
 
 // fb_AD9RqRCbH1u5 / fb_STvjY076r2nl: use real transport loss and the
@@ -21,7 +22,7 @@ defineSpecialty({
   let suspended: number[] = [];
   try {
     const witness=await t.flows.main.createBuiltinSession(stack.opened.client,stack.opened.workspaceId);
-    await stack.opened.client.call({type:"session.updateMeta",payload:{sessionId:witness,title:"Hosted wake historical witness"}});
+    await act(stack.opened.client, "session.updateMeta", {sessionId:witness,title:"Hosted wake historical witness"});
     await stack.page.evaluate(async () => {
       const mc = (window as any).mc, api=await mc.loadClient();
       const target={id:mc.client.identity.machineId,deviceHandle:mc.client.identity.machineId,

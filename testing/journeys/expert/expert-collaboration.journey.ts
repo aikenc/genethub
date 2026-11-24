@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions } from "../../framework/public.ts";
 // An expert is a Space tree plus one script. This journey builds `alice` from the shipped template with
 // the shipped SpaceBuilder, starts the shipped daemon, uses `team.py init` to create a second expert `bob`
@@ -289,7 +290,7 @@ sys.stdout.write(r.stdout);sys.stderr.write(r.stderr);sys.exit(r.returncode)
       t.assertions.assert(allowedResearch.code === 0 && researchSid, `research alongside writer lock failed: ${allowedResearch.err}`);
       // The silent writer holds the lock until it is interrupted; it never replies, so the batch it shares
       // with the research session is only settled once it is stopped.
-      await opened.client.call({ type: "session.interrupt", payload: { sessionId: holderSid } });
+      await act(opened.client, "session.interrupt", { sessionId: holderSid });
 
       // 5. `note` is a file. It records the session, creates no session, and a note for another expert lands there.
       phase = "local and peer notes";

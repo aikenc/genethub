@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions } from "../../framework/public.ts";
 // A script that coordinates Sessions needs two things the platform did not
 // give it: a way to tell a Session something that is NOT a request (so it does
@@ -174,7 +175,7 @@ noticeCase(
   async (t, session, cli) => {
     await t.flows.main.sendPrompt(session.client, session.sessionId, "Start the long task.");
     await t.tools.waitUntil(() => session.journal().some((entry) => entry.event === "went-silent"), 15_000);
-    await session.client.call({ type: "session.interrupt", payload: { sessionId: session.sessionId } });
+    await act(session.client, "session.interrupt", { sessionId: session.sessionId });
     await t.tools.waitUntil(async () => (await session.daemonStatus()) === "idle", 15_000);
     const before = prompts(session);
 
@@ -301,7 +302,7 @@ noticeCase(
     // The daemon refuses it too: the CLI is not the only caller.
     let daemonRefused = false;
     try {
-      await session.client.call({ type: "session.updateMeta", payload: { sessionId: id, text: "two\nlines" } });
+      await act(session.client, "session.updateMeta", { sessionId: id, text: "two\nlines" });
     } catch {
       daemonRefused = true;
     }

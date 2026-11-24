@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { existsSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client, type WebSocketLike } from "@genehub/workbench/client";
@@ -492,12 +493,12 @@ defineSpecialty(meta("subscriptions-isolated-under-loss", "Business resubscripti
       });
       // Establish a real positive business cursor; cursor0 means an explicit
       // initial snapshot in this API, not retained event history.
-      for (const id of ids) await o.client.call({type: "session.updateMeta", payload: {sessionId: id, title: "before-outage"}});
+      for (const id of ids) await act(o.client, "session.updateMeta", {sessionId: id, title: "before-outage"});
       await t.tools.waitUntil(() => observed.every(events => events.includes("before-outage")), 5000);
       observed.forEach(events => { events.length = 0; });
       const connections = link.connections(); link.block();
       for (let n = 0; n < 6; n++) for (let s = 0; s < 2; s++) {
-        await o.client.call({ type: "session.updateMeta", payload: { sessionId: ids[s]!, title: s + ":" + n } });
+        await act(o.client, "session.updateMeta", { sessionId: ids[s]!, title: s + ":" + n });
       }
       t.assertions.assert(observed.every(a => a.length === 0), "events bypassed blocked path");
       link.unblock();
@@ -505,8 +506,8 @@ defineSpecialty(meta("subscriptions-isolated-under-loss", "Business resubscripti
       for (let s = 0; s < 2; s++) t.assertions.assert(JSON.stringify(observed[s]) === JSON.stringify(Array.from({ length: 6 }, (_, n) => s + ":" + n)), "subscription contents crossed, duplicated or reordered");
       t.assertions.assert(repairs > 0 && link.connections() > connections, "business did not rebuild on a new physical connection");
       await peer.unsubscribe(ids[0]!);
-      await o.client.call({ type: "session.updateMeta", payload: { sessionId: ids[0]!, title: "forbidden-after-unsubscribe" } });
-      await o.client.call({ type: "session.updateMeta", payload: { sessionId: ids[1]!, title: "survivor" } });
+      await act(o.client, "session.updateMeta", { sessionId: ids[0]!, title: "forbidden-after-unsubscribe" });
+      await act(o.client, "session.updateMeta", { sessionId: ids[1]!, title: "survivor" });
       await t.tools.waitUntil(() => observed[1]!.includes("survivor"), 5000);
       await new Promise(r => setTimeout(r, 1000));
       t.assertions.assert(observed[0]!.length === 6 && observed[1]!.length === 7, "unsubscribe affected another subscription or leaked events");
@@ -520,7 +521,7 @@ defineSpecialty(meta("distinct-replies-under-loss", "Concurrent reads preserve r
     const ids: string[] = [];
     for (let n = 0; n < 12; n++) {
       const id = await t.flows.main.createBuiltinSession(o.client, o.workspaceId);
-      await o.client.call({ type: "session.updateMeta", payload: { sessionId: id, title: "owner-" + n } }); ids.push(id);
+      await act(o.client, "session.updateMeta", { sessionId: id, title: "owner-" + n }); ids.push(id);
     }
     const link = await startFaultLink(daemonEndpoint(o.daemon).url);
     let peer: Client | undefined;

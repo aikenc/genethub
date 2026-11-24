@@ -37,7 +37,7 @@ defineSpecialty({
     await hub.approvePairing(account, pairing.userCode);
     await t.tools.waitUntil(async () => (await account.json<{ machines: Array<{ online: boolean }> }>("/app/me")).machines.some(row => row.online), 45_000);
     const session = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-    await opened.client.call({ type: "session.updateMeta", payload: { sessionId: session, title: "Feedback recovery conversation" } });
+    await act(opened.client, "session.updateMeta", { sessionId: session, title: "Feedback recovery conversation" });
     const machine = opened.client.identity!.machineId;
     browser = await openBrowser({ viewport: { width: 1280, height: 900 } }, { trace: false });
     await browser.context.addCookies((account.cookie() ?? "").split(";").flatMap(part => {

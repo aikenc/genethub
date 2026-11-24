@@ -150,6 +150,10 @@ macro_rules! native_sync_actions {
             "hub.unpair" => (HubUnpair, (), unpair_hub, "", false => HubStatus);
             "process.serviceStop" => (ProcessServiceStop, ProcessServiceStopArgs, stop_service, "", false => ());
             "process.stop" => (ProcessStop, ProcessStopArgs, stop_process, "", false => ());
+            "session.interrupt" => (SessionInterrupt, SessionQuery, interrupt_session, "", false => ());
+            "session.close" => (SessionClose, SessionQuery, close_session, "", false => ());
+            "session.delete" => (SessionDelete, SessionQuery, delete_session, "", false => ());
+            "session.updateMeta" => (SessionUpdateMeta, SessionMetaUpdateArgs, update_session_meta, "", false => SessionSummary);
             "workspace.open" => (WorkspaceOpen, WorkspaceOpenArgs, open_workspace, "", false => WorkspaceInfo);
             "workspace.addRoot" => (WorkspaceAddRoot, WorkspaceAddRootArgs, add_workspace_root, "", false => WorkspaceInfo);
             "workspace.rename" => (WorkspaceRename, WorkspaceRenameArgs, rename_workspace, "", false => WorkspaceInfo);
@@ -191,8 +195,8 @@ use crate::{
     AgentSelectionPreferences, AgentSpaceConfigureArgs, DeviceClaimArgs, DeviceRemoteChange,
     DeviceRevokeArgs, DirectoryMkdirArgs, HubConnectionTarget, HubEnrollment,
     ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
-    SessionCreateArgs, UpdateComponent, WorkspaceAddRootArgs, WorkspaceLifecycleArgs,
-    WorkspaceOpenArgs, WorkspaceRenameArgs,
+    SessionCreateArgs, SessionMetaUpdateArgs, SessionQuery, UpdateComponent, WorkspaceAddRootArgs,
+    WorkspaceLifecycleArgs, WorkspaceOpenArgs, WorkspaceRenameArgs,
 };
 native_sync_actions!(register_actions);
 

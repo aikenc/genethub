@@ -74,13 +74,13 @@ defineSpecialty({ ...shared,
     t.assertions.assert(Boolean((await page())[0]?.error), "a project count suppressed the strict page error");
     unlinkSync(corruptFile);
     await t.tools.waitUntil(async () => !(await page())[0]?.error, 12_000);
-    await o.client.call({ type: "session.updateMeta", payload: { sessionId: target, title: "committed rename" } });
+    await act(o.client, "session.updateMeta", { sessionId: target, title: "committed rename" });
     t.assertions.assert((await listed()).some(s => s.id === target && s.title === "committed rename"),
       "warm catalog hid a committed rename");
-    await o.client.call({ type: "session.updateMeta", payload: { sessionId: target, archived: true } });
+    await act(o.client, "session.updateMeta", { sessionId: target, archived: true });
     const archived = await counts();
     t.assertions.assert(archived.unarchived === 1500 && archived.archived === 1, "archiving did not move the same session between counts");
-    await o.client.call({ type: "session.delete", payload: { sessionId: target } });
+    await act(o.client, "session.delete", { sessionId: target });
     t.assertions.assert(!(await listed()).some(s => s.id === target) && (await counts()).archived === 0, "a deleted session reappeared in a warm catalog");
     t.note(`1500 external records: cold=${Math.round(coldMs)}ms warm=${Math.round(warmMs)}ms; external reconciliation and immediate mutations verified`);
   } finally { o.client.close(); o.daemon.stop(); await o.mock.stop(); }
@@ -125,14 +125,14 @@ defineSpecialty({ ...shared,
     t.assertions.assert(listed.length === 25 && pages.length === 25 && new Set(pages).size === 25 && pages.every(id => ids.includes(id) && listed.some(row => row.id === id)), "pagination lost or duplicated native history");
     t.assertions.assert(pages.join(",") === [...ids].sort().reverse().join(","), "equal-time cursor did not preserve deterministic ID order");
     const target = ids[0]!;
-    await o.client.call({ type: "session.updateMeta", payload: { sessionId: target, title: "warm catalog changed" } });
+    await act(o.client, "session.updateMeta", { sessionId: target, title: "warm catalog changed" });
     const [renamed] = await request([{ workspaceId: o.workspaceId, limit: 10, cursor: null }]);
     t.assertions.assert(renamed?.sessions.some(s => s.id === target && s.title === "warm catalog changed"), "warm catalog missed a committed rename");
-    await o.client.call({ type: "session.updateMeta", payload: { sessionId: target, archived: true } });
+    await act(o.client, "session.updateMeta", { sessionId: target, archived: true });
     const [current] = await request([{ workspaceId: o.workspaceId, limit: 100, cursor: null }], false);
     t.assertions.assert(current && !current.sessions.some(s => s.id === target), "warm page ignored archive mutation");
     const raw = readFileSync(join(t.env.workspace, ".genethub", "sessions", target, "meta.json"), "utf8");
-    await o.client.call({ type: "session.delete", payload: { sessionId: target } });
+    await act(o.client, "session.delete", { sessionId: target });
     mkdirSync(join(t.env.workspace, ".genethub", "sessions", target), { recursive: true });
     writeFileSync(join(t.env.workspace, ".genethub", "sessions", target, "meta.json"), raw);
     t.assertions.assert(!(await all()).includes(target), "deleted disk leftover resurrected in page cache");
@@ -184,14 +184,14 @@ defineSpecialty({ ...shared,
     let old="";
     for(let i=0;i<15;i++){
       const id=await t.flows.main.createBuiltinSession(o.client,child.id);
-      if(i===0){old=id;await o.client.call({type:"session.updateMeta",payload:{sessionId:id,title:"隐藏旧会话"}});}
+      if(i===0){old=id;await act(o.client, "session.updateMeta", {sessionId:id,title:"隐藏旧会话"});}
     }
     const rootIds:string[]=[];
     // More than the actual100-row machine head is required to exercise paging.
     // Child history is older and independently bounded by its own page UI.
     for(let i=0;i<120;i++){
       const id=await t.flows.main.createBuiltinSession(o.client,o.workspaceId);rootIds.push(id);
-      await o.client.call({type:"session.updateMeta",payload:{sessionId:id,title:`分页根会话${i}`}});
+      await act(o.client, "session.updateMeta", {sessionId:id,title:`分页根会话${i}`});
     }
     const before=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:old });
     if(!Boolean(before?.summary?.id)) throw Error("old child snapshot missing");

@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
@@ -29,7 +30,7 @@ defineJourney(
         "Count from 1 to 500, one number per line, with a short comment on each.",
       );
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnStarted"), 20_000);
-      await opened.client.call({ type: "session.interrupt", payload: { sessionId } });
+      await act(opened.client, "session.interrupt", { sessionId });
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnCanceled"), 30_000);
       await t.flows.main.sendPrompt(
         opened.client,

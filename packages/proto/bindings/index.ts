@@ -1090,7 +1090,7 @@ inputModalities?: Array<string>,
  */
 supportsFast: boolean, };
 
-export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null } | { "type": "hub.pair", "payload": HubEnrollment } | { "type": "hub.trial", "payload": HubEnrollment } | { "type": "hub.claimLink", "payload": null } | { "type": "hub.connect", "payload": HubConnectionTarget } | { "type": "hub.unpair", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs } | { "type": "workspace.open", "payload": WorkspaceOpenArgs } | { "type": "workspace.addRoot", "payload": WorkspaceAddRootArgs } | { "type": "workspace.rename", "payload": WorkspaceRenameArgs } | { "type": "workspace.lifecycle", "payload": WorkspaceLifecycleArgs } | { "type": "directory.mkdir", "payload": DirectoryMkdirArgs };
+export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null } | { "type": "hub.pair", "payload": HubEnrollment } | { "type": "hub.trial", "payload": HubEnrollment } | { "type": "hub.claimLink", "payload": null } | { "type": "hub.connect", "payload": HubConnectionTarget } | { "type": "hub.unpair", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs } | { "type": "session.interrupt", "payload": SessionQuery } | { "type": "session.close", "payload": SessionQuery } | { "type": "session.delete", "payload": SessionQuery } | { "type": "session.updateMeta", "payload": SessionMetaUpdateArgs } | { "type": "workspace.open", "payload": WorkspaceOpenArgs } | { "type": "workspace.addRoot", "payload": WorkspaceAddRootArgs } | { "type": "workspace.rename", "payload": WorkspaceRenameArgs } | { "type": "workspace.lifecycle", "payload": WorkspaceLifecycleArgs } | { "type": "directory.mkdir", "payload": DirectoryMkdirArgs };
 
 /**
  * How a peer proves possession of an end-to-end secret during carrier setup.
@@ -1394,11 +1394,7 @@ continuesRound: string | null,
  * when it forwards the send to another machine. A local Agent caller's
  * own identity replaces whatever it declares here.
  */
-origin?: InputOrigin, } } | { "type": "session.artifact.begin", "payload": { sessionId: string, files: Array<SessionArtifactFile>, metadata: JsonValue, } } | { "type": "session.artifact.chunk", "payload": { sessionId: string, uploadId: string, fileIndex: number, offset: number, dataBase64: string, } } | { "type": "session.artifact.finish", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.artifact.abort", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.fork", "payload": { sessionId: string, turnId: string, } & ({ target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, }) } | { "type": "session.forkExport", "payload": { sessionId: string, turnId: string, } } | { "type": "session.forkImport", "payload": { transfer: ForkTransfer, } & ({ target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, }) } | { "type": "session.import", "payload": { workspaceId: string, candidateId: string, } } | { "type": "session.interrupt", "payload": { sessionId: string, } } | { "type": "session.close", "payload": { sessionId: string, } } | { "type": "session.updateMeta", "payload": { sessionId: string, title?: string, archived?: boolean, 
-/**
- * Empty text clears the description.
- */
-text?: string, add?: Array<string>, remove?: Array<string>, } } | { "type": "session.delete", "payload": { sessionId: string, } } | { "type": "session.configure", "payload": { sessionId: string, } & ({ modelId: string, } | { modeId: string, } | { effortId: string, } | { fast: boolean, } | { axisId: string, valueId: string, }) } | { "type": "session.switchAgent", "payload": { sessionId: string, target: SessionAgentTarget, } } | { "type": "session.route", "payload": { sessionId: string, tags: Array<string>, mediaTags: Array<string>, } } | { "type": "session.respondPermission", "payload": { sessionId: string, requestId: string, outcome: PermissionOutcome, } } | { "type": "session.ask", "payload": { sessionId: string, requestId: string, title: string, questions: Array<InteractionQuestion>, } } | { "type": "speech.settings.setQwen3", "payload": { 
+origin?: InputOrigin, } } | { "type": "session.artifact.begin", "payload": { sessionId: string, files: Array<SessionArtifactFile>, metadata: JsonValue, } } | { "type": "session.artifact.chunk", "payload": { sessionId: string, uploadId: string, fileIndex: number, offset: number, dataBase64: string, } } | { "type": "session.artifact.finish", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.artifact.abort", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.fork", "payload": { sessionId: string, turnId: string, } & ({ target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, }) } | { "type": "session.forkExport", "payload": { sessionId: string, turnId: string, } } | { "type": "session.forkImport", "payload": { transfer: ForkTransfer, } & ({ target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, }) } | { "type": "session.import", "payload": { workspaceId: string, candidateId: string, } } | { "type": "session.configure", "payload": { sessionId: string, } & ({ modelId: string, } | { modeId: string, } | { effortId: string, } | { fast: boolean, } | { axisId: string, valueId: string, }) } | { "type": "session.switchAgent", "payload": { sessionId: string, target: SessionAgentTarget, } } | { "type": "session.route", "payload": { sessionId: string, tags: Array<string>, mediaTags: Array<string>, } } | { "type": "session.respondPermission", "payload": { sessionId: string, requestId: string, outcome: PermissionOutcome, } } | { "type": "session.ask", "payload": { sessionId: string, requestId: string, title: string, questions: Array<InteractionQuestion>, } } | { "type": "speech.settings.setQwen3", "payload": { 
 /**
  * Selects the deterministic no-model protocol Stub. Optional so an
  * older client changing prompt terms does not change runtime mode.
@@ -1699,6 +1695,12 @@ export type SessionMetaPatch = { title?: string, archived?: boolean,
  */
 text?: string, add?: Array<string>, remove?: Array<string>, };
 
+export type SessionMetaUpdateArgs = { sessionId: string, title?: string, archived?: boolean, 
+/**
+ * Empty text clears the description.
+ */
+text?: string, add?: Array<string>, remove?: Array<string>, };
+
 /**
  * A recent-first page of narrative items, returned in chronological order.
  */
@@ -1711,6 +1713,8 @@ export type SessionPageRequest = { ifNoneMatch?: string,
 activeOnly?: boolean, workspaceId: string | null, limit: number, cursor: string | null, };
 
 export type SessionPageResult = { etag?: string, notModified?: boolean, catalogEtags?: { [key in string]?: string }, catalogRevision?: number, workspaceId: string | null, sessions: Array<SessionSummary>, nextCursor: string | null, error: string | null, };
+
+export type SessionQuery = { sessionId: string, };
 
 /**
  * Stable identity and waterline shared by every read-only session page.

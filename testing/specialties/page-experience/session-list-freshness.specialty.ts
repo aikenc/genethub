@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { defineSpecialty, daemonEndpoint, openWorkbenchPage, startSharedBottleneck } from "../../framework/public.ts";
 
 type ReadObservation = {at:number; operation?:string; phase?:string; outcome?:string; snapshot?:boolean; complete?:boolean};
@@ -21,7 +22,7 @@ defineSpecialty({
     await t.flows.main.configureMockProvider(o.client, o.mock);
     o.mock.script({ tool: { name: "request_user_input", arguments: { questions: [{ id: "accept", header: "范围", question: "确认本次验收", options: [{ label: "继续", description: "继续本次工作" }, { label: "结束", description: "保留结果" }] }] } } }, { text: "ACTUAL_RECOVERY_COMPLETE", repeat: 4 });
     const target = await t.flows.main.createBuiltinSession(o.client, o.workspaceId);
-    await o.client.call({ type: "session.updateMeta", payload: { sessionId: target, title: "真实待办必须保留" } });
+    await act(o.client, "session.updateMeta", { sessionId: target, title: "真实待办必须保留" });
     const background:string[]=[];
     for (let n = 0; n < 50; n++) background.push(...await Promise.all(Array.from({ length: 20 }, () => t.flows.main.createBuiltinSession(o.client, o.workspaceId))));
     await t.flows.main.sendPrompt(o.client, target, "请确认本次工作范围");
@@ -55,7 +56,7 @@ defineSpecialty({
     const failedAfter=Date.now();
     link.setProfile({ bandwidthMbps: 0.02, rttMs: 0 });
     for(let offset=0;offset<background.length;offset+=20) await Promise.all(background.slice(offset,offset+20).map((id,i)=>
-      o.client.call({type:"session.updateMeta",payload:{sessionId:id,title:`Background ${offset+i} ${"catalog-change-".repeat(8)}`}})));
+      act(o.client, "session.updateMeta", {sessionId:id,title:`Background ${offset+i} ${"catalog-change-".repeat(8)}`})));
     t.note(JSON.stringify({phase:"real-background-metadata-change",changedSessions:background.length,bandwidthMbps:0.02}));
     const pane=page.getByRole("complementary",{name:"会话列表",exact:true});
     await pane.getByRole("button",{name:"列表选项",exact:true}).click();

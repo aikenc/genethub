@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { BlockedError, defineJourney, seedScriptAgentRuntime } from "../../framework/public.ts";
 
 defineJourney(
@@ -51,7 +52,7 @@ defineJourney(
       if (events.some((item) => item.type === "turnCompleted" || item.type === "turnCanceled")) {
         throw new BlockedError("the model finished during the 3s interrupt arming window");
       }
-      await opened.client.call({ type: "session.interrupt", payload: { sessionId } });
+      await act(opened.client, "session.interrupt", { sessionId });
       try {
         await t.tools.waitUntil(
           () =>

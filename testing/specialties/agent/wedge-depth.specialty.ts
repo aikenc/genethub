@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 // A round that never ends is the freeze users report, and every way it
 // happens starts outside the product: an Agent script that exits without a
 // terminal event, dies behind a grandchild that inherited its descriptors,
@@ -162,7 +163,7 @@ wedgeCase(
       const status = await session.daemonStatus();
       t.assertions.assert(status !== "running", `session still running: ${status}`);
 
-      await session.client.call({ type: "session.close", payload: { sessionId: session.sessionId } });
+      await act(session.client, "session.close", { sessionId: session.sessionId });
       await t.tools
         .waitUntil(() => !t.flows.branches.processAlive(orphanPid), 10_000)
         .catch(() => {

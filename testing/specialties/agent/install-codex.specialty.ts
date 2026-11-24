@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 // Installing the built-in Codex Agent the way a user does, end to end, with
 // the real CLI: the built-in codex script finds (or does not find) Node.js,
 // asks before it runs `npm install` from the real registry into its own
@@ -451,8 +452,8 @@ installCase(
         // ran in a terminal in this folder. A terminal run before the daemon
         // started would also have to log Codex in, taking away the login path
         // this case drives, so it runs here with the installed CLI.
-        const closed = await opened.client.call({ type: "session.close", payload: { sessionId: first!.id } });
-        t.assertions.assert(closed?.type === "ack", `session.close returned ${closed?.type}`);
+        const closed = await act(opened.client, "session.close", { sessionId: first!.id });
+        t.assertions.assert(closed === null, "session.close was not acknowledged");
         const nonce = randomBytes(6).toString("hex");
         const terminal = { prompt: `terminal history ${nonce}`, reply: `codex-mock-terminal-${nonce}` };
         opened.mock.script({ text: terminal.reply });

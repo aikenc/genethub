@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { defineSpecialty, daemonEndpoint, openWorkbenchPage } from "../../framework/public.ts";
 
 defineSpecialty({
@@ -25,8 +26,8 @@ defineSpecialty({
     );
     const target = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     const other = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-    await opened.client.call({ type: "session.updateMeta", payload: { sessionId: target, title: "过程记录目标" } });
-    await opened.client.call({ type: "session.updateMeta", payload: { sessionId: other, title: "旁观会话" } });
+    await act(opened.client, "session.updateMeta", { sessionId: target, title: "过程记录目标" });
+    await act(opened.client, "session.updateMeta", { sessionId: other, title: "旁观会话" });
     browser = await openWorkbenchPage(t.openRoot, () => daemonEndpoint(opened.daemon), opened.workspaceId, target);
     const page = browser.page;
     await page.getByRole("heading", { name: "过程记录目标", exact: true }).waitFor();

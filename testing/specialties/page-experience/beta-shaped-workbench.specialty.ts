@@ -54,7 +54,7 @@ async function seed<Label extends string>(t: CaseContext, fixtures: FleetFixture
   daemons.push(daemon);
   const foreground = await t.flows.main.createBuiltinSession(daemon.client, daemon.workspaceId);
   const title = `Beta ${label} foreground`;
-  await daemon.client.call({ type: "session.updateMeta", payload: { sessionId: foreground, title } });
+  await act(daemon.client, "session.updateMeta", { sessionId: foreground, title });
   const example = JSON.parse(await readFile(join(lease.workspace, ".genethub/sessions", foreground, "meta.json"), "utf8"));
   const nameOf = (index: number) => `Beta-${label}-${String(index).padStart(3, "0")}`;
   const roots = new Map<number, string>();
@@ -261,9 +261,9 @@ defineSpecialty({
     const key = "Beta D history updated while closed";
     const first = pages[0]!;
     await first.browser.restart(async () => {
-      const changed = await d.daemon.client.call({ type: "session.updateMeta", payload: { sessionId: changedRow.id, title: key } });
-      t.assertions.assert(changed?.type === "session", "editing Beta D did not update the source");
-      await d.daemon.client.call({ type: "session.delete", payload: { sessionId: d.seeded[1]!.id } });
+      const changed = await act(d.daemon.client, "session.updateMeta", { sessionId: changedRow.id, title: key });
+      t.assertions.assert(Boolean(changed), "editing Beta D did not update the source");
+      await act(d.daemon.client, "session.delete", { sessionId: d.seeded[1]!.id });
     });
     await Promise.all(pages.map(page => member(page, key).waitFor({ state: "attached", timeout: 60000 })));
     await Promise.all(pages.map(page => member(page, d.seeded[1]!.heading).waitFor({ state: "detached", timeout: 60000 })));
@@ -277,8 +277,8 @@ defineSpecialty({
     await first.browser.restart();
     await first.ready();
     const freshTitle = "Beta B still writable during D outage";
-    const result = await b.daemon.client.call({ type: "session.updateMeta", payload: { sessionId: b.foreground, title: freshTitle } });
-    t.assertions.assert(result?.type === "session", "healthy source could not commit");
+    const result = await act(b.daemon.client, "session.updateMeta", { sessionId: b.foreground, title: freshTitle });
+    t.assertions.assert(Boolean(result), "healthy source could not commit");
     await first.browser.page.getByRole("heading", { name: freshTitle, exact: true }).waitFor({ timeout: 30000 });
     t.note(JSON.stringify({ layouts: sources.map(({label, seeded}) => ({ label, workspaces: layouts[label].workspaces.length, history: seeded.length, active: seeded.filter(row => row.active).length })),
       rttMs: 200, bandwidthMbps: 5, cold, quiet, sparse, healthySourceDuringOutage: true }));
@@ -380,8 +380,8 @@ defineSpecialty({
       const coldSourceWire = source.link.stats().forwardedBytes;
       const duplicate = source.seeded[0]!;
       const changedTitle = "Focused source history repaired after eviction";
-      const changed = await source.daemon.client.call({ type: "session.updateMeta", payload: { sessionId: duplicate.id, title: changedTitle } });
-      t.assertions.assert(changed?.type === "session", "failed to edit retired source");
+      const changed = await act(source.daemon.client, "session.updateMeta", { sessionId: duplicate.id, title: changedTitle });
+      t.assertions.assert(Boolean(changed), "failed to edit retired source");
       for (const item of sources) item.link.resetTrafficStats();
       received = 0;
       objects = 0;

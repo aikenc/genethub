@@ -67,12 +67,12 @@ defineSpecialty({
     await t.tools.waitUntil(() => logs[0]!.filter(e => e.type === "turnCompleted").length === 2, 10000);
     for (const pid of residentPids) process.kill(pid, 0);
     const fresh = await t.flows.main.createBuiltinSession(o.client, o.workspaceId);
-    await o.client.call({ type: "session.updateMeta", payload: { sessionId: fresh, title: "New after shared reads" } });
-    await o.client.call({ type: "session.updateMeta", payload: { sessionId: fresh, archived: true } });
+    await act(o.client, "session.updateMeta", { sessionId: fresh, title: "New after shared reads" });
+    await act(o.client, "session.updateMeta", { sessionId: fresh, archived: true });
     const visible = await readAllSessions(o.client, o.workspaceId, false);
     const archived = await readAllSessions(o.client, o.workspaceId, true);
     t.assertions.assert(Array.isArray(visible) && !visible.some(s => s.id === fresh) && Array.isArray(archived) && archived.some(s => s.id === fresh && s.title === "New after shared reads" && s.archived), "post-batch creation/rename/archive was hidden by a retained snapshot");
-    await o.client.call({ type: "session.delete", payload: { sessionId: fresh } });
+    await act(o.client, "session.delete", { sessionId: fresh });
     const deleted = await readAllSessions(o.client, null, true);
     t.assertions.assert(Array.isArray(deleted) && deleted.length === 400 && !deleted.some(s => s.id === fresh), "post-batch deletion reused a stale catalog");
     t.note(JSON.stringify({ sessions: 400, projects: 100, realResidentAgents: residents.length, globalReaders: 50, rounds: samples.length, batchMs: samples, quietMetadataRewrites: 0, laterTurnCompleted: true }));

@@ -26,7 +26,7 @@ for (const width of [390,744,768,820,1280]) defineSpecialty({
     t.assertions.assert(Boolean(registered),"root registration failed");
     const create = async (workspaceId:string,title:string) => {
       const id = await t.flows.main.createBuiltinSession(o.client,workspaceId);
-      await o.client.call({type:"session.updateMeta",payload:{sessionId:id,title}}); return id;
+      await act(o.client, "session.updateMeta", {sessionId:id,title}); return id;
     };
     for(let i=1;i<=8;i++) await create(o.workspaceId,`前台会话${i}`);
     const spaces: WorkspaceInfo[]=[];

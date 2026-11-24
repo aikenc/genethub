@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions } from "../../framework/public.ts";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -124,7 +125,7 @@ persistenceCase(
       const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       const events = await t.flows.main.attachEventLog(opened.client, id);
       const title = `持久会话 ${index} 🧬`;
-      await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title } });
+      await act(opened.client, "session.updateMeta", { sessionId: id, title });
       await completeTurn(t, opened, id, `Complete durable session ${index}.`, `durable-${index}`, events);
       sessions.push({ id, title });
     }
@@ -201,15 +202,15 @@ persistenceCase(
     const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     await completeTurn(t, opened, sessionId, "Persist before archive.", "before archive");
     const title = "归档后继续 🗃️";
-    await opened.client.call({ type: "session.updateMeta", payload: { sessionId, title } });
-    await opened.client.call({ type: "session.updateMeta", payload: { sessionId, archived: true } });
+    await act(opened.client, "session.updateMeta", { sessionId, title });
+    await act(opened.client, "session.updateMeta", { sessionId, archived: true });
     opened = await harness.restart(opened);
     const live = await readAllSessions(opened.client, opened.workspaceId, false);
     const all = await readAllSessions(opened.client, opened.workspaceId, true);
     t.assertions.assert(Array.isArray(live) && !live.some((entry) => entry.id === sessionId), "archive state was lost");
     const archived = Array.isArray(all) ? all.find((entry) => entry.id === sessionId) : undefined;
     t.assertions.assert(archived?.title === title, `archived title changed: ${JSON.stringify(archived)}`);
-    await opened.client.call({ type: "session.updateMeta", payload: { sessionId, archived: false } });
+    await act(opened.client, "session.updateMeta", { sessionId, archived: false });
     await completeTurn(t, opened, sessionId, "Continue after restore.", "continued after restore");
     const restored = await snapshot(opened, sessionId);
     t.assertions.assert(restored.summary.id === sessionId && restored.summary.title === title, "restored identity changed");

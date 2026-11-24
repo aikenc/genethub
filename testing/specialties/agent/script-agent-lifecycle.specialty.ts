@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 // Third-party Agents are script directories the daemon does not understand:
 // it scans `<data>/agents/{builtin,user}`, keeps one `serve` process per Agent
 // alive and relays state, jobs, Agent-level requests and session events
@@ -414,7 +415,7 @@ lifecycleCase(
       const deafPid = Number(journalOf(agent, "went-silent")[0]!.pid);
 
       const timed = await t.flows.branches.timeControlCall(() =>
-        opened.client.call({ type: "session.interrupt", payload: { sessionId } }));
+        act(opened.client, "session.interrupt", { sessionId }));
       t.assertions.assert(timed.ms < 15_000, `session.interrupt took ${timed.ms}ms`);
       await t.tools.waitUntil(() => journalOf(agent, "cancel-ignored").length > 0, 10_000);
 

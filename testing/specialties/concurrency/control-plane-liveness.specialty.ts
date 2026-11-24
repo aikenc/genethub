@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 // Whatever an agent does to a turn, the controls around that turn have to
 // keep working. Interrupt and close are the user's only way out of a stuck
 // round, so a wedged agent must not be able to take them away — not by
@@ -100,9 +101,7 @@ async function wedgeControlPlane(t: CaseContext, session: ControlledAgent): Prom
   t.assertions.assert(first.pid === second.pid && first.bytesRead === second.bytesRead,
     "the live CLI did not stop consuming stdin");
   const started = Date.now();
-  const presses = Array.from({ length: STOP_PRESSES }, () => session.client.call({
-    type: "session.interrupt", payload: { sessionId: session.sessionId },
-  }));
+  const presses = Array.from({ length: STOP_PRESSES }, () => act(session.client, "session.interrupt", { sessionId: session.sessionId }));
   const answers = await Promise.allSettled(presses);
   t.assertions.assert(Date.now() - started < CONTROL_BUDGET_MS, "repeated stop requests blocked the control plane");
   t.assertions.assert(answers.every((answer) => answer.status === "fulfilled"), "a stop request failed");
@@ -122,7 +121,7 @@ livenessCase(
   async (t, session) => {
     const wedge = await wedgeControlPlane(t, session);
     const timed = await t.flows.branches.timeControlCall(() =>
-      session.client.call({ type: "session.close", payload: { sessionId: session.sessionId } }),
+      act(session.client, "session.close", { sessionId: session.sessionId }),
     );
     t.note(`close ${timed.outcome} in ${timed.ms}ms; ${wedge}`);
     t.assertions.assert(
@@ -176,7 +175,7 @@ livenessCase(
     );
 
     const timed = await t.flows.branches.timeControlCall(() =>
-      session.client.call({ type: "session.interrupt", payload: { sessionId: session.sessionId } }),
+      act(session.client, "session.interrupt", { sessionId: session.sessionId }),
     );
     t.note(`interrupt ${timed.outcome} in ${timed.ms}ms`);
     t.assertions.assert(
@@ -211,10 +210,7 @@ livenessCase(
       () => session.journal().some((entry) => entry.event === "went-silent"),
       10_000,
     );
-    await session.client.call({
-      type: "session.interrupt",
-      payload: { sessionId: session.sessionId },
-    });
+    await act(session.client, "session.interrupt", { sessionId: session.sessionId });
     await t.tools.waitUntil(async () => (await session.daemonStatus()) !== "running", 15_000);
 
     // The impatient retype, well inside the window the stop armed.

@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
@@ -227,7 +228,7 @@ lifecycleCase(
     await t.flows.main.sendPrompt(opened.client, sessionId, "Start a cancellable turn.");
     await t.tools.waitUntil(() => events.some((event) => event.type === "turnStarted"), 30_000);
     const interrupts = await Promise.allSettled(
-      Array.from({ length: 8 }, () => opened.client.call({ type: "session.interrupt", payload: { sessionId } })),
+      Array.from({ length: 8 }, () => act(opened.client, "session.interrupt", { sessionId })),
     );
     t.assertions.assert(interrupts.some((result) => result.status === "fulfilled"), "no interrupt request succeeded");
     await t.tools.waitUntil(() => terminalCount(events) === 1, 45_000);

@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -29,7 +30,7 @@ defineJourney(
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
       await t.flows.main.sendPrompt(opened.client, sessionId, "count to 500");
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnStarted"), 20_000);
-      await opened.client.call({ type: "session.interrupt", payload: { sessionId } });
+      await act(opened.client, "session.interrupt", { sessionId });
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnCanceled"), 30_000);
       await t.flows.main.sendPrompt(opened.client, sessionId, "something else entirely");
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnCompleted"), 45_000);

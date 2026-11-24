@@ -51,7 +51,7 @@ defineSpecialty({
       if (teams.length === 0) {
         const pending = await t.flows.main.createBuiltinSession(o.client, qa!.id);
         declareActivity(join(root, "spaces", "qa"), pending);
-        await o.client.call({type: "session.updateMeta", payload: {sessionId: pending, archived: true}});
+        await act(o.client, "session.updateMeta", {sessionId: pending, archived: true});
         await t.flows.main.createBuiltinSession(o.client, qa!.id); // idle history must not inflate activity
       }
       teams.push({ root, name, session });

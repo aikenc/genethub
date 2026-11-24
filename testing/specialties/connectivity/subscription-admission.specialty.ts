@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { ProtocolError_ } from "@genehub/workbench/client";
 import { defineSpecialty, registerControlledAgent } from "../../framework/public.ts";
 
@@ -60,13 +61,13 @@ defineSpecialty({
     t.assertions.assert(refused.length > 0, "the workload did not reach the subscription boundary");
     for (let offset = 0; offset < accepted.length; offset += 32) {
       await Promise.all(accepted.slice(offset, offset + 32).map(id =>
-        client.call({ type: "session.updateMeta", payload: { sessionId: id, title: marker } })));
+        act(client, "session.updateMeta", { sessionId: id, title: marker })));
     }
     await t.tools.waitUntil(() => accepted.every(id => seen.has(id)), 15_000);
     await client.unsubscribe(accepted[0]!);
     const recovered = refused[0]!;
     await subscribe(recovered);
-    await client.call({ type: "session.updateMeta", payload: { sessionId: recovered, title: marker } });
+    await act(client, "session.updateMeta", { sessionId: recovered, title: marker });
     await t.tools.waitUntil(() => seen.has(recovered), 5_000);
     t.assertions.assert(client.logicalConnectionId === owner, "capacity recovery replaced a healthy connection");
     t.note(JSON.stringify({ accepted: accepted.length, refused: refused.length, delivered: seen.size, slotReused: true }));

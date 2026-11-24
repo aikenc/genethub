@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions } from "../../framework/public.ts";
 import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -150,8 +151,8 @@ recoveryCase(
     let second: Awaited<ReturnType<typeof t.flows.main.openWorkspace>> | undefined;
     try {
       const sessionId = await t.flows.main.createBuiltinSession(first.client, first.workspaceId);
-      await first.client.call({ type: "session.updateMeta", payload: { sessionId, title: "survives hard crash" } });
-      await first.client.call({ type: "session.updateMeta", payload: { sessionId, archived: true } });
+      await act(first.client, "session.updateMeta", { sessionId, title: "survives hard crash" });
+      await act(first.client, "session.updateMeta", { sessionId, archived: true });
       const cli = cliFor(t);
       first.client.close();
       await hardKill(t, cli, pidOf(cli.json(["daemon", "status"])));

@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { SessionSnapshot } from "@genehub/proto";
 import { isDeepStrictEqual } from "node:util";
 import { defineSpecialty } from "../../framework/public.ts";
@@ -40,7 +41,7 @@ for (const count of [13, 1003]) defineSpecialty({
       const full = await reader.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       t.assertions.assert(Boolean(full?.summary?.id) && full.items.filter(i => i.type === "userMessage").length === count, "legacy full snapshot was changed");
       const preview = window.summary.messagePreview;
-      await reader.call({type:"session.updateMeta",payload:{sessionId,title:"Renamed without new content"}});
+      await act(reader, "session.updateMeta", {sessionId,title:"Renamed without new content"});
       const renamed = await reader.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId, recentRounds:10 });
       t.assertions.assert(Boolean(renamed?.summary?.id)
         && renamed.summary.title === "Renamed without new content"

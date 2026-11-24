@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions, defineJourney } from "../../framework/public.ts";
 
 defineJourney(
@@ -23,7 +24,7 @@ defineJourney(
       await t.flows.main.sendPrompt(opened.client, sessionId, "Remember the number 7.");
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnCompleted"), 45_000);
       await opened.client.unsubscribe(sessionId);
-      await opened.client.call({ type: "session.close", payload: { sessionId } });
+      await act(opened.client, "session.close", { sessionId });
       const listed = await readAllSessions(opened.client, opened.workspaceId, false);
       t.assertions.assert(Array.isArray(listed), "session.list failed");
       const found = Array.isArray(listed) ? listed.find((item) => item.id === sessionId) : undefined;

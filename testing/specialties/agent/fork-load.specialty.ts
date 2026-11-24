@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readFileSync } from "node:fs";
 import { readTrunk, daemonEndpoint, defineSpecialty, registerScriptedCodex } from "../../framework/public.ts";
 
@@ -53,7 +54,7 @@ defineSpecialty({
       const roundId = rounds.rounds[n % count]!.roundId;
       const [detail] = await Promise.all([
         readTrunk(reader, sessionId, roundId, 0),
-        opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: `responsive-${n}` } }),
+        act(opened.client, "session.updateMeta", { sessionId, title: `responsive-${n}` }),
       ]);
       t.assertions.assert(Array.isArray(detail?.batches), "detail read failed under load");
     }

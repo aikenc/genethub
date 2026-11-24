@@ -52,14 +52,14 @@
       "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
       "main": 193475,
       "adopted": 195708,
-      "ceiling": 189765,
+      "ceiling": 189754,
       "target": 178475
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
-      "ceiling": 194674,
+      "ceiling": 194663,
       "target": 183384
     },
     "lines.generated": {
@@ -80,14 +80,14 @@
       "description": "协议包手写源：对象只定义一次，读取不再有逐族 Request/Reply",
       "main": 6817,
       "adopted": 7222,
-      "ceiling": 6908,
+      "ceiling": 6902,
       "target": 6000
     },
     "lines.daemon-sync": {
       "description": "daemon 同步入口与动作分派：由注册表驱动",
       "main": 4440,
       "adopted": 4988,
-      "ceiling": 4592,
+      "ceiling": 4590,
       "target": 4300
     },
     "lines.daemon-state": {
@@ -101,14 +101,14 @@
       "description": "工作台状态层：通用对象仓库替代逐族缓存、刷新与包装",
       "main": 17662,
       "adopted": 17832,
-      "ceiling": 16851,
+      "ceiling": 16848,
       "target": 12500
     },
     "protocol.requestNames": {
       "description": "Request 枚举的手写命名操作。所有动作在 native_sync_actions! 注册，完成时为 0",
       "main": 132,
       "adopted": 116,
-      "ceiling": 37,
+      "ceiling": 33,
       "target": 0
     },
     "protocol.replyVariants": {
@@ -178,7 +178,7 @@
       "description": "工作台手写旧 Request 字面量 {type: <Request 名>, payload}。动作一律经注册派生的 useAction / act 调用",
       "main": 158,
       "adopted": 81,
-      "ceiling": 54,
+      "ceiling": 48,
       "target": 0
     },
     "daemon.cursorCodecs": {

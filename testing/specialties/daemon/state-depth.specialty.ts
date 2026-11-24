@@ -163,10 +163,7 @@ daemonCase(
       const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       const observer = await t.flows.main.openSecondClient(opened, "session-rename-observer");
       try {
-        await opened.client.call({
-          type: "session.updateMeta",
-          payload: { sessionId, title: "durable title" },
-        });
+        await act(opened.client, "session.updateMeta", { sessionId, title: "durable title" });
         const fetched = await observer.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
         t.assertions.assert(Boolean(fetched?.summary?.id), `session.get returned ${typeof fetched}`);
         t.assertions.assert(Boolean(fetched?.summary?.id) && fetched.summary.id === sessionId, "session id changed");
@@ -189,13 +186,13 @@ daemonCase(
   async (t) => {
     await withWorkspace(t, async (opened) => {
       const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-      await opened.client.call({ type: "session.updateMeta", payload: { sessionId, archived: true } });
+      await act(opened.client, "session.updateMeta", { sessionId, archived: true });
       const hidden = await readAllSessions(opened.client, opened.workspaceId, false);
       t.assertions.assert(
         Array.isArray(hidden) && !hidden.some((item) => item.id === sessionId),
         "archived session remained live",
       );
-      await opened.client.call({ type: "session.updateMeta", payload: { sessionId, archived: false } });
+      await act(opened.client, "session.updateMeta", { sessionId, archived: false });
       const restored = await readAllSessions(opened.client, opened.workspaceId, false);
       t.assertions.assert(
         Array.isArray(restored) && restored.filter((item) => item.id === sessionId).length === 1,
@@ -215,7 +212,7 @@ daemonCase(
       const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       const observer = await t.flows.main.openSecondClient(opened, "session-delete-observer");
       try {
-        await opened.client.call({ type: "session.delete", payload: { sessionId } });
+        await act(opened.client, "session.delete", { sessionId });
         const listed = await readAllSessions(observer, opened.workspaceId, true);
         t.assertions.assert(
           Array.isArray(listed) && !listed.some((item) => item.id === sessionId),

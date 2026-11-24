@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defineSpecialty, openTeam } from "../../framework/public.ts";
@@ -43,7 +44,7 @@ defineSpecialty({
     const donePath = r.state("done", `${child}.json`), pendingPath = r.state("pending", `${child}.json`);
     t.assertions.assert(existsSync(donePath) && !existsSync(pendingPath), "first result did not finish its Team subscription");
     const original = JSON.parse(readFileSync(donePath, "utf8"));
-    await r.client.call({ type: "session.interrupt", payload: { sessionId: child } });
+    await act(r.client, "session.interrupt", { sessionId: child });
     const paused = () => r.snapshot(child).then(s => Boolean(s.summary.inputSummary?.paused));
     await t.tools.waitUntil(paused, 10000);
     await ok(["send", "--to", child, "--kind", "note", "Internal note only; do not repeat completed business"]);
@@ -70,7 +71,7 @@ defineSpecialty({
     const receipts = readdirSync(r.state("resumes")).filter(n => n.endsWith(".json")).map(n => JSON.parse(readFileSync(r.state("resumes", n), "utf8")));
     const receipt = receipts.find(entry => entry.id === operation);
     t.assertions.assert(receipt?.state === "accepted" && receipt.previousDone.done.ref === original.done.ref && receipt.previousDone.done.text === original.done.text, "explicit continuation lost its original result receipt");
-    await r.client.call({ type: "session.interrupt", payload: { sessionId: front } });
+    await act(r.client, "session.interrupt", { sessionId: front });
     r.ok(["hook"]);
     t.assertions.assert((await r.snapshot(front)).summary.inputSummary?.paused && !existsSync(pendingPath), "completed child result undid requester pause or failed to retire");
     const done = JSON.parse(readFileSync(donePath, "utf8"));

@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { readAllSessions, defineSpecialty, openTeam, openWorkbenchPage, daemonEndpoint, runGenetAsync, parseJson, openBrowser, openPreviewBrowser } from "../../framework/public.ts";
@@ -41,7 +42,7 @@ defineSpecialty({
     let conflict = false;
     try { await o.client.call({ type: "session.create", payload: { ...payload, title: "different goal" } }); } catch { conflict = true; }
     t.assertions.assert(conflict, "same creation operation accepted conflicting parameters");
-    await o.client.call({ type: "session.updateMeta", payload: { sessionId: id, add: ["retained"], remove: [] } });
+    await act(o.client, "session.updateMeta", { sessionId: id, add: ["retained"], remove: [] });
     o.client.close(); o.daemon.stop(); await o.mock.stop();
     o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     const again = await create();
@@ -59,7 +60,7 @@ defineSpecialty({
     o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     const recovered = await o.client.call({ type: "session.create", payload: { ...payload, creationId: "task.create.before-meta" } });
     t.assertions.assert(recovered?.type === "session" && recovered.data.id === halfId, "interrupted pre-input creation lost its original identity");
-    await o.client.call({ type: "session.delete", payload: { sessionId: id } });
+    await act(o.client, "session.delete", { sessionId: id });
     let deleted = false; try { await create(); } catch { deleted = true; }
     t.assertions.assert(deleted, "old creation operation resurrected a deleted conversation");
     t.note("public native creation, twelve concurrent requests, exact stored intent, real process restart; no model inference");
@@ -164,7 +165,7 @@ defineSpecialty({
     t.assertions.assert(existsSync(directory), "mtime cleanup removed an active waiting Owner's material");
     const premature = await cli(owner, ["task", "finish", a.taskId, "--outcome", "success", "No support results yet"]);
     t.assertions.assert(premature.code !== 0, "unsettled support was accepted as successful task completion");
-    await r.client.call({ type: "session.interrupt", payload: { sessionId: owner } });
+    await act(r.client, "session.interrupt", { sessionId: owner });
     for (const sid of supports) {
       await ok(sid, ["task", "finish", a.taskId, "--outcome", "success", "Independent supporting evidence recorded"]);
     }

@@ -28,7 +28,7 @@ defineSpecialty({
     const ids:string[]=[];
     for(let n=0;n<30;n++) {
       const id=await t.flows.main.createBuiltinSession(o.client,o.workspaceId);ids.push(id);
-      await o.client.call({type:"session.updateMeta",payload:{sessionId:id,title:`缓存会话${n}`}});
+      await act(o.client, "session.updateMeta", {sessionId:id,title:`缓存会话${n}`});
     }
     const machine=o.client.identity!;
     const paired=await t.flows.main.pairDevice(o.client,o.daemon,"cached-browser");
@@ -66,8 +66,8 @@ defineSpecialty({
     t.assertions.assert(quiet.catalog===0&&quiet.pages===0&&quiet.unchanged>=1,"browser relaunch retransmitted unchanged summary rows/pages");
     phase="changed";
     await browser.restart(async()=>{
-      await o.client.call({type:"session.updateMeta",payload:{sessionId:ids[0]!,title:"关闭期间改名"}});
-      await o.client.call({type:"session.delete",payload:{sessionId:ids[1]!}});
+      await act(o.client, "session.updateMeta", {sessionId:ids[0]!,title:"关闭期间改名"});
+      await act(o.client, "session.delete", {sessionId:ids[1]!});
     });await ready();
     await browser.page.getByRole("complementary",{name:"会话列表",exact:true}).getByRole("button",{name:/关闭期间改名/}).waitFor();
     const changed=totals(phase);

@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions, defineJourney, localGenetCli } from "../../framework/public.ts";
 
 defineJourney(
@@ -19,10 +20,7 @@ defineJourney(
       await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       const listed = await readAllSessions(opened.client, opened.workspaceId, false);
       t.assertions.assert(Array.isArray(listed) && listed.length === 2, "expected two live sessions");
-      await opened.client.call({
-        type: "session.updateMeta",
-        payload: { sessionId: first, archived: true },
-      });
+      await act(opened.client, "session.updateMeta", { sessionId: first, archived: true });
       const live = await readAllSessions(opened.client, opened.workspaceId, false);
       t.assertions.assert(Array.isArray(live) && live.length === 1, "archived session still listed");
       t.assertions.assert(

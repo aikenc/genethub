@@ -46,7 +46,7 @@ defineSpecialty({...base,id:"specialty.catalog.cold-scope-error-preserves-cache"
       JSON.stringify(["session", s.workspaceId, s.id]), `${page[0]!.catalogEtags![s.id]}:0`,
     ]));
     const badPath=join(o.workspaceRoot,".genethub/sessions",bad,"meta.json"),original=readFileSync(badPath,"utf8");
-    await o.client.call({type:"session.delete",payload:{sessionId:removed}});
+    await act(o.client, "session.delete", {sessionId:removed});
     o.client.close();o.daemon.stop();await o.mock.stop();writeFileSync(badPath,"{broken metadata");
     o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
     const scopes: CatalogScopeError[][] = [];

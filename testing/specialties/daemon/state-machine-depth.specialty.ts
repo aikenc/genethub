@@ -60,14 +60,14 @@ stateCase("workspace-rename-idempotent", "Repeating the same workspace rename is
 stateCase("session-unicode-rename", "Session titles preserve full Unicode", "session.get returns the exact title and unchanged id", ["title normalization", "emoji truncation", "rename remaps id"], async (t, opened) => {
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
   const title = "会话 Ελληνικά 🧬 e\u0301";
-  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title } });
+  await act(opened.client, "session.updateMeta", { sessionId: id, title });
   const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
   t.assertions.assert(Boolean(reply?.summary?.id) && reply.summary.id === id && reply.summary.title === title, `title changed: ${JSON.stringify(reply)}`);
 });
 
 stateCase("session-last-rename-wins", "Sequential session renames converge to the final value", "both clients observe only the third title for the same id", ["stale rename wins", "client cache diverges"], async (t, opened) => {
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-  for (const title of ["first", "second", "third"]) await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title } });
+  for (const title of ["first", "second", "third"]) await act(opened.client, "session.updateMeta", { sessionId: id, title });
   const observer = await t.flows.main.openSecondClient(opened, "last-rename-observer");
   try {
     const reply = await observer.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id });
@@ -77,23 +77,23 @@ stateCase("session-last-rename-wins", "Sequential session renames converge to th
 
 stateCase("archive-idempotent", "Archiving an already archived session is idempotent", "two archive=true calls leave one hidden session that appears once with includeArchived", ["duplicate archived entries", "second archive toggles state"], async (t, opened) => {
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, archived: true } });
-  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, archived: true } });
+  await act(opened.client, "session.updateMeta", { sessionId: id, archived: true });
+  await act(opened.client, "session.updateMeta", { sessionId: id, archived: true });
   t.assertions.assert(!(await sessions(opened, false)).some((item) => item.id === id), "archived session remained live");
   t.assertions.assert((await sessions(opened, true)).filter((item) => item.id === id).length === 1, "archive duplicated session");
 });
 
 stateCase("unarchive-idempotent", "Restoring an already live session is idempotent", "two archive=false calls leave exactly one live session", ["duplicate live entries", "false toggles to archived"], async (t, opened) => {
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, archived: false } });
-  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, archived: false } });
+  await act(opened.client, "session.updateMeta", { sessionId: id, archived: false });
+  await act(opened.client, "session.updateMeta", { sessionId: id, archived: false });
   t.assertions.assert((await sessions(opened, false)).filter((item) => item.id === id).length === 1, "unarchive duplicated or hid session");
 });
 
 stateCase("delete-archived-session", "An archived session can be permanently deleted", "the id disappears from both filtered and inclusive lists", ["delete ignores archived records", "tombstone remains listable"], async (t, opened) => {
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, archived: true } });
-  await opened.client.call({ type: "session.delete", payload: { sessionId: id } });
+  await act(opened.client, "session.updateMeta", { sessionId: id, archived: true });
+  await act(opened.client, "session.delete", { sessionId: id });
   t.assertions.assert(!(await sessions(opened, false)).some((item) => item.id === id), "deleted archive appeared live");
   t.assertions.assert(!(await sessions(opened, true)).some((item) => item.id === id), "deleted archive remained inclusive");
 });
@@ -160,7 +160,7 @@ stateCase("bulk-delete-mixed-tree", "Bulk delete removes files and a populated d
 
 stateCase("parallel-read-snapshot-consistent", "Parallel clients read one converged session snapshot", "eight simultaneous gets return the same id and title", ["per-client stale cache", "concurrent read mutates snapshot"], async (t, opened) => {
   const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-  await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title: "converged" } });
+  await act(opened.client, "session.updateMeta", { sessionId: id, title: "converged" });
   const replies = await Promise.all(Array.from({ length: 8 }, () => opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id })));
   t.assertions.assert(replies.every((reply) => reply?.summary.id === id && reply.summary.title === "converged"), `snapshots diverged: ${JSON.stringify(replies)}`);
 });

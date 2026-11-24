@@ -73,7 +73,7 @@ defineSpecialty({
     const deleted = await t.flows.main.createBuiltinSession(o.client, o.workspaceId);
     const metaPath = (root: string, id: string) => join(root, ".genethub", "sessions", id, "meta.json");
     const removed = readFileSync(metaPath(t.env.workspace, deleted), "utf8");
-    await o.client.call({ type: "session.delete", payload: { sessionId: deleted } });
+    await act(o.client, "session.delete", { sessionId: deleted });
     const otherRoot = join(t.env.root, "copied-project"); mkdirSync(otherRoot);
     const opened = await act(o.client, "workspace.open", { root: otherRoot });
     if (!opened) throw new Error("second project missing");

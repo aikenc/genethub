@@ -351,7 +351,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             Some(Source::Fixed(state.sessions.summary_source()))
         }
         (_, ViewMode::SessionWatch(view), true) => {
-            let Ok(query) = serde_json::from_value::<crate::router::views::SessionQuery>(
+            let Ok(query) = serde_json::from_value::<genehub_proto::SessionQuery>(
                 request.query.clone().unwrap_or_default(),
             ) else {
                 return invalid_view(stream, "invalid view query").await;

@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, watch, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -20,7 +21,7 @@ check("source-and-authority", "ordinary Human text beginning 用途 stays conver
   await r.send(r.front, "用途: 普通人的一句话"); await idle(t, r, r.front);
   const item = (await r.snapshot(r.front)).items.find(item => item.type === "userMessage" && item.text === "用途: 普通人的一句话");
   t.assertions.assert(item?.type === "userMessage" && item.origin?.sessionId !== "system", "body prefix changed Human attribution");
-  await r.client.call({ type: "session.updateMeta", payload: { sessionId: r.front, add: ["反思", "组长"], remove: [] } });
+  await act(r.client, "session.updateMeta", { sessionId: r.front, add: ["反思", "组长"], remove: [] });
   const listing = localGenetCli(t.openRoot, t.env)(["session", "list", "--workspace", r.project.id, "--limit", "100"]);
   const rows = listing.envelope?.data?.sessions as Array<{id:string}> | undefined;
   t.assertions.assert(rows?.some(row=>row.id === r.front), `display labels still classify business roles: ${listing.stderr}`);
@@ -38,7 +39,7 @@ check("inbox-recovery", "an interrupted .read claim keeps complete text, origina
   const target = await r.create();
   await r.send(target, "begin");
   await idle(t, r, target);
-  await r.client.call({ type: "session.interrupt", payload: { sessionId: target } });
+  await act(r.client, "session.interrupt", { sessionId: target });
   const text = "早先要求。".repeat(1800) + "最新要求：取消旧方案，保留设置。";
   r.ok(["send", "--to", target, "--kind", "report", text]);
   const inbox = r.state("inbox", `${target}.jsonl`), claim = `${inbox}.999.read`;
@@ -97,7 +98,7 @@ check("failed-and-stuck-terminals", "a failed paused turn closes as failed; sile
   const lock = record().lock;
   t.assertions.assert(typeof lock === "string" && existsSync(lock), "live worker has no physical writer reservation");
   const queuedBeforeStop = (await r.snapshot(stuck)).items.filter(item => item.type === "userMessage").map(item => item.id);
-  await r.client.call({ type: "session.interrupt", payload: { sessionId: stuck } });
+  await act(r.client, "session.interrupt", { sessionId: stuck });
   await t.tools.waitUntil(async () => Boolean((await r.snapshot(stuck)).summary.inputSummary?.paused), 10000);
   hook();
   const paused = await r.snapshot(stuck);
@@ -150,7 +151,7 @@ defineSpecialty({
 
 check("inbox-collision-retains-original", "a platform conflict retains the complete original local claim and one internal diagnostic without waking the front or changing the accepted message", async (t, r) => {
   const target = await r.create(); await r.send(target, "work"); await idle(t,r,target);
-  await r.client.call({type:"session.interrupt",payload:{sessionId:target}});
+  await act(r.client, "session.interrupt", {sessionId:target});
   r.ok(["send","--to",target,"--kind","report","ORIGINAL_USER_CORRECTION"]);
   const inbox = r.state("inbox",`${target}.jsonl`), claim = `${inbox}.read`;
   const original = readFileSync(inbox,"utf8"), entry = JSON.parse(original.trim()); renameSync(inbox,claim);

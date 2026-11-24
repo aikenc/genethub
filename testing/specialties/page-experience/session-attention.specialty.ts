@@ -29,7 +29,7 @@ for (const scenario of ["pending-entry", "reply-read"] as const) {
       opened.mock.script(...Array.from({ length: 12 }, () => ({ respond })));
       const create = async (title: string) => {
         const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-        await opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title } });
+        await act(opened.client, "session.updateMeta", { sessionId: id, title });
         return id;
       };
       const target = await create("需要关注的会话");
@@ -43,7 +43,7 @@ for (const scenario of ["pending-entry", "reply-read"] as const) {
       await t.tools.waitUntil(async () => scenario === "pending-entry"
         ? (await snapshot()).summary.interactionSummary?.count === 1
         : (await snapshot()).summary.status === "idle" && !!(await snapshot()).summary.latestReply, 30_000);
-      if (scenario === "pending-entry") await opened.client.call({ type: "session.updateMeta", payload: { sessionId: target, archived: true } });
+      if (scenario === "pending-entry") await act(opened.client, "session.updateMeta", { sessionId: target, archived: true });
       let landing = "";
       for (let index = 0; index < (scenario === "pending-entry" ? 12 : 1); index++) landing = await create(`普通会话 ${index}`);
       browser = await openWorkbenchPage(t.openRoot, () => daemonEndpoint(opened.daemon), opened.workspaceId, landing);
@@ -114,7 +114,7 @@ for (const scenario of ["pending-entry", "reply-read"] as const) {
         await t.tools.waitUntil(async () => (await snapshot()).summary.status === "running", 30_000);
         await row.getByRole("img", { name: "Agent 处理中", exact: true }).waitFor();
         t.assertions.assert((await snapshot()).summary.latestReply?.itemId === cursor?.itemId && await row.getByLabel("有未读新回复").count() === 0, "own input or running status produced unread content");
-        await opened.client.call({ type: "session.interrupt", payload: { sessionId: target } });
+        await act(opened.client, "session.interrupt", { sessionId: target });
       }
       t.assertions.assert(await nav.locator(".bg-danger, [aria-label='有未读新回复']").count() === 0, "session attention bubbled into the navigation");
       t.note(`${scenario}: real summary RPC and browser actions verified; no UI store or product client was replaced`);

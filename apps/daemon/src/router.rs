@@ -952,26 +952,6 @@ async fn dispatch(
                 .map(Box::new).map(Reply::Session).map_err(protocol_failure)
         }).await,
 
-        Request::SessionInterrupt { session_id } => Box::pin(async move {
-            state.sessions.interrupt(&session_id).await
-                .map(|()| Reply::Ack).map_err(protocol_failure)
-        }).await,
-
-        Request::SessionClose { session_id } => Box::pin(async move {
-            state.sessions.close(&session_id).await
-                .map(|()| Reply::Ack).map_err(protocol_failure)
-        }).await,
-
-        Request::SessionUpdateMeta { session_id, patch } => Box::pin(async move {
-            state.sessions.update_meta(&session_id, patch).await
-                .map(Box::new).map(Reply::Session).map_err(protocol_failure)
-        }).await,
-
-        Request::SessionDelete { session_id } => Box::pin(async move {
-            state.sessions.delete(&session_id).await
-                .map(|()| Reply::Ack).map_err(protocol_failure)
-        }).await,
-
         Request::SessionConfigure { session_id, change } => Box::pin(async move {
             if let genehub_proto::SessionRuntimeChange::Model { model_id } = &change {
                 let summary = match state.sessions.summary(&session_id).await {
@@ -1252,6 +1232,31 @@ async fn dispatch(
     }
 }
 
+macro_rules! session_control {
+    ($($handler:ident => $method:ident),+ $(,)?) => {$(
+        async fn $handler(
+            state: &Shared,
+            _: &crate::authz::Principal,
+            query: genehub_proto::SessionQuery,
+        ) -> Result<(), ProtocolError> {
+            state.sessions.$method(&query.session_id).await.map_err(protocol_failure)
+        }
+    )+};
+}
+session_control! {
+    interrupt_session => interrupt,
+    close_session => close,
+    delete_session => delete,
+}
+
+async fn update_session_meta(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: genehub_proto::SessionMetaUpdateArgs,
+) -> Result<genehub_proto::SessionSummary, ProtocolError> {
+    state.sessions.update_meta(&args.session_id, args.patch).await.map_err(protocol_failure)
+}
+
 async fn open_workspace(
     state: &Shared, _: &crate::authz::Principal, args: genehub_proto::WorkspaceOpenArgs,
 ) -> Result<genehub_proto::WorkspaceInfo, ProtocolError> {
@@ -1425,8 +1430,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::SessionForkExport { .. } => Some("session.forkExport"),
         Request::SessionForkImport { .. } => Some("session.forkImport"),
         Request::SessionImport { .. } => Some("session.import"),
-        Request::SessionInterrupt { .. } => Some("session.interrupt"),
-        Request::SessionDelete { .. } => Some("session.delete"),
         Request::SessionSwitchAgent { .. } => Some("session.switchAgent"),
         Request::SessionRoute { .. } => Some("session.route"),
         Request::SessionRespondPermission { .. } => Some("session.respondPermission"),

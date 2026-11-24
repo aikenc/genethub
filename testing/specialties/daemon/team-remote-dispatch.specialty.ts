@@ -158,7 +158,7 @@ sys.exit(r.returncode)
       return snapshot.summary.status === "idle" && !!snapshot.summary.latestReply;
     }, 30000));
     const initialReply = (await cliJson(["session", "get", record.sessionId], true)).summary.latestReply.itemId;
-    await o.client.call({ type: "session.interrupt", payload: { sessionId: record.sessionId } });
+    await act(o.client, "session.interrupt", { sessionId: record.sessionId });
     const beforeConflict = (await cliJson(["session", "get", record.sessionId], true)).summary.inputSummary.pendingMessageIds;
     const mismatchedSend = await script(["send", "--machine", machine, "--workspace", otherQa.id, "--to", record.sessionId, "Must not reach a different workspace."]);
     t.assertions.assert(mismatchedSend.code !== 0 && mismatchedSend.stderr.includes("workspace"), "exact session ID silently ignored a conflicting workspace selector");

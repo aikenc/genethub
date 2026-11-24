@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { observeScope, type ScopePublication } from "../../framework/drivers/client.ts";
 import type { CatalogSessionRow, SessionPageResult } from "@genehub/proto";
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
@@ -59,7 +60,7 @@ defineSpecialty({...base,
       JSON.stringify(["session", r.summary.workspaceId, r.summary.id]), `${r.etag}:${Number(r.active)}`,
     ]));
     const target=ids[0]!,deleted=ids[1]!;
-    await o.client.call({type:"session.updateMeta",payload:{sessionId:target,title:"one online change"}});
+    await act(o.client, "session.updateMeta", {sessionId:target,title:"one online change"});
     await t.tools.waitUntil(()=>frames.some(b=>!b.initial&&publishedSessions(b).some(r=>r.summary.id===target&&r.summary.title==="one online change")),10000);
     const online=frames.filter(b=>!b.initial).flatMap(publishedSessions);
     t.assertions.assert(online.length===1,"one rename retransmitted unrelated summary rows");
@@ -68,8 +69,8 @@ defineSpecialty({...base,
     const unchanged=await follow(known(cache));
     t.assertions.assert(unchanged.length===0,"quiet reconnect retransmitted cached summaries");
     stop();
-    await o.client.call({type:"session.updateMeta",payload:{sessionId:target,title:"changed while browser closed"}});
-    await o.client.call({type:"session.delete",payload:{sessionId:deleted}});
+    await act(o.client, "session.updateMeta", {sessionId:target,title:"changed while browser closed"});
+    await act(o.client, "session.delete", {sessionId:deleted});
     const changed=await follow(known(cache));
     const removed=frames.filter(b=>b.initial).flatMap(b=>b.batch.ops.flatMap(op=>op.op==="remove" && op.key.startsWith('["session",') ? [JSON.parse(op.key)[2]] : []));
     t.assertions.assert(changed.length===1&&changed[0]?.summary.id===target&&changed[0].summary.title==="changed while browser closed"

@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { createSocket } from "node:dgram";
@@ -53,7 +54,7 @@ defineSpecialty(meta("hosted-lease-renewal", "A legal Hosted client retains its 
     while (Date.now() < expiry + 5000) {
       const title = "lease-" + expected.length;
       expected.push(title);
-      await stack.opened.client.call({ type: "session.updateMeta", payload: { sessionId, title } });
+      await act(stack.opened.client, "session.updateMeta", { sessionId, title });
       await stack.page.waitForFunction(value => (window as any).mc.events.some((e: any) => e.event.type === "titleChanged" && e.event.title === value), title, { timeout: 12000 });
       await new Promise(r => setTimeout(r, 1000));
     }
@@ -177,13 +178,13 @@ defineSpecialty(meta("both-paths-subscription", "An original subscription catche
     await stack.rtc();
     await stack.page.evaluate(() => (window as any).mc.client.readObject("workspace-list"));
     t.assertions.assert(await stack.page.evaluate(() => (window as any).mc.operations.some((o: any) => o.transport === "rtc" && o.outcome === "ok")), "ordinary business never used native RTC");
-    await stack.opened.client.call({ type: "session.updateMeta", payload: {sessionId, title: "cursor-before-outage"} });
+    await act(stack.opened.client, "session.updateMeta", {sessionId, title: "cursor-before-outage"});
     await stack.page.waitForFunction(() => (window as any).mc.events.some((e: any) => e.event.title === "cursor-before-outage"), null, {timeout: 10000});
     await stack.page.evaluate(() => { const m = (window as any).mc; m.id = m.client.logicalConnectionId; m.initialRepairs = m.repairs; m.events = []; });
     const before = stack.fabric.connections();
     stack.fabric.block(); await stack.cutRtc();
     await stack.page.waitForFunction(() => (window as any).mc.client.connectionState !== "ready", null, { timeout: 10000 });
-    for (let n = 0; n < 10; n++) await stack.opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: "outage-" + n } });
+    for (let n = 0; n < 10; n++) await act(stack.opened.client, "session.updateMeta", { sessionId, title: "outage-" + n });
     t.assertions.assert(await stack.page.evaluate(() => !(window as any).mc.events.some((e: any) => e.event.title?.startsWith("outage-"))), "fault did not isolate both paths");
     stack.fabric.unblock();
     await stack.page.waitForFunction(() => (window as any).mc.events.filter((e: any) => e.event.type === "titleChanged" && e.event.title.startsWith("outage-")).length >= 10, null, { timeout: 25000 }).catch(async () => {
@@ -203,7 +204,7 @@ defineSpecialty(meta("both-paths-subscription", "An original subscription catche
     t.assertions.assert(!result.retained && result.repairs > result.initialRepairs, "replacement endpoint did not repair the retained business subscription");
     t.assertions.assert(JSON.stringify(result.titles) === JSON.stringify(Array.from({ length: 10 }, (_, n) => "outage-" + n)), "events lost, duplicated or reordered");
     await stack.page.evaluate(async id => { const m = (window as any).mc; await m.client.unsubscribe(id); m.events.length = 0; }, sessionId);
-    await stack.opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: "after-unsubscribe" } });
+    await act(stack.opened.client, "session.updateMeta", { sessionId, title: "after-unsubscribe" });
     await stack.page.evaluate(() => (window as any).mc.client.readObject("workspace-list"));
     await new Promise(r => setTimeout(r, 500));
     t.assertions.assert(await stack.page.evaluate(() => (window as any).mc.events.length === 0), "recovered subscription ignored unsubscribe");
@@ -265,7 +266,7 @@ for (const rtc of [false, true]) {
         if (title !== null) m.observedTitles.push(title);
       }, id);
       if (rtc) await stack.rtc();
-      await stack.opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title: "authorized-event" } });
+      await act(stack.opened.client, "session.updateMeta", { sessionId: id, title: "authorized-event" });
       await stack.page.waitForFunction(() => (window as any).mc.observedTitles.includes("authorized-event"), null, { timeout: 5000 }).catch(async error => {
         const state = await stack.page.evaluate(() => {
           const m = (window as any).mc;
@@ -292,7 +293,7 @@ for (const rtc of [false, true]) {
         });
         throw new Error("revoked subscription or command remained open: " + JSON.stringify(state) + "; " + error);
       });
-      for (let n = 0; n < 3; n++) await stack.opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title: "denied-event-" + n } });
+      for (let n = 0; n < 3; n++) await act(stack.opened.client, "session.updateMeta", { sessionId: id, title: "denied-event-" + n });
       await new Promise(r => setTimeout(r, Math.max(1000, revokedAt + 19000 - Date.now())));
       t.assertions.assert(!existsSync(join(stack.opened.workspaceRoot, "revoked-effect")), "revoked running command still mutated disk");
       t.assertions.assert(await stack.page.evaluate(() => !(window as any).mc.observedTitles.some((title: string) => title.startsWith("denied-event-"))), "revoked subscription delivered a new title through an event or snapshot");
@@ -331,7 +332,7 @@ for (const useRtc of [false, true]) defineSpecialty({
       t.assertions.assert(probe.catalog && probe.ms < 1000, "healthy renewal delayed business RPC: " + probe.ms + "ms");
       t.assertions.assert(probe.states.every((s: string) => s === "ready"), "healthy renewal advertised connection loss: " + probe.states);
       const title = "continuous-" + expected.length; expected.push(title);
-      await stack.opened.client.call({ type: "session.updateMeta", payload: { sessionId: id, title } });
+      await act(stack.opened.client, "session.updateMeta", { sessionId: id, title });
       await stack.page.waitForFunction(title => (window as any).mc.events.some((e: any) => e.event.title === title), title, { timeout: 3000 });
       await new Promise(r => setTimeout(r, 200));
     }

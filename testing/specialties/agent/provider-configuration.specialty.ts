@@ -193,7 +193,7 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.stop",
   try {
     await prepare(t, s);
     const pending = await operation(s, { type: "get", actionId: s.actionId });
-    await s.client.call({ type: "session.interrupt", payload: { sessionId: s.sessionId } });
+    await act(s.client, "session.interrupt", { sessionId: s.sessionId });
     await t.assertions.expectProtocolCode(() => operation(s, { type: "submit", actionId: s.actionId, approved: true, apiKey: "late-input" }), "badRequest");
     const retired = await operation(s, { type: "prepare", actionId: s.actionId, draft: pending.draft });
     t.assertions.assert(retired.state === "rejected" && s.mock.calls.length === 0, "stopped operation resurrected or sent a request");

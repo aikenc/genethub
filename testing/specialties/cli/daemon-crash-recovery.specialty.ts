@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -29,7 +30,7 @@ defineSpecialty({
   const first = await status(), oldPid = Number(first.pid);
   const initialEndpoint = daemonEndpoint(opened.daemon);
   const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-  await opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: "Saved before real Host crash" } });
+  await act(opened.client, "session.updateMeta", { sessionId, title: "Saved before real Host crash" });
   const pidFile = path.join(t.env.workspace, "detached.pid");
   const sentinel = spawn("/bin/sleep", ["120"], { env: opened.daemon.env, stdio: "ignore" });
   let detachedPid = 0;

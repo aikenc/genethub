@@ -410,7 +410,7 @@ async fn update_meta(
 ) -> Result<SessionSummary, CliFailure> {
     let mut args = json!(patch);
     args["sessionId"] = json!(session_id);
-    call_data(rpc, "session.updateMeta", args, "session").await
+    call_data(rpc, "session.updateMeta", args, "action").await
 }
 
 async fn call_data<T: serde::de::DeserializeOwned>(

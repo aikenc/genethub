@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defineSpecialty, openTeam } from "../../framework/public.ts";
@@ -25,7 +26,7 @@ defineSpecialty({
     };
     const slow = start("ctl-slow", "quiet computation"), fast = start("ctl-normal", "fast result");
     await idle(fast);
-    await r.client.call({ type: "session.interrupt", payload: { sessionId: r.front } });
+    await act(r.client, "session.interrupt", { sessionId: r.front });
     const hook = () => r.ok(["hook"], { TEAM_STUCK_AFTER: "300", TEAM_BATCH_STUCK_AFTER: "2" });
     const record = (id: string) => JSON.parse(readFileSync(r.state("pending", `${id}.json`), "utf8"));
     hook(); // Observe the fast sibling's real completion before the batch diagnostic.

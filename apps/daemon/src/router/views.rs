@@ -3,7 +3,7 @@ use std::path::Path;
 use genehub_proto::{
     AccessReport, AgentSpaceChangePlan, AgentSpacePlanQuery, AgentSpaceReceiptQuery, BackgroundProcess, CallerAuthority, DeviceInventory,
     DirectoryListing, ErrorCode, FileAccessInfo, HubMachine, HubStatus, LogEntry, LogTail, ProtocolError,
-    SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery,
+    SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery, SessionQuery, SessionSummary,
     SpeechContextPack, SupportDiagnostics, WorkspaceInfo, WorkspaceQuery,
 };
 use serde::Deserialize;
@@ -316,11 +316,6 @@ async fn session_counts(
         .map_err(protocol_failure)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct SessionQuery {
-    pub(crate) session_id: String,
-}
 
 async fn session_drafts(
     state: &Shared,

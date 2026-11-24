@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 // What the expert's timer hook does when a background session does not simply finish. Each branch of
 // `tools/team.py hook` is driven by a real session that misbehaves in one named way (the script Agent
 // fixture), through the shipped daemon, template and SpaceBuilder. Business
@@ -138,7 +139,7 @@ defineJourney(
         const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: paused });
         return Boolean(reply?.summary?.id) && (reply as unknown as { summary: { status: string } }).summary.status === "running";
       }, 30_000);
-      await opened.client.call({ type: "session.interrupt", payload: { sessionId: paused } });
+      await act(opened.client, "session.interrupt", { sessionId: paused });
       await exactlyOnce(paused, /被暂停/, "paused");
 
       // failed: the Agent process dies mid-turn -> reported once to front AND recorded as an anomaly note for reflect.
@@ -207,10 +208,10 @@ defineJourney(
         const reply = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: gone });
         return Boolean(reply?.summary?.id) && (reply as unknown as { summary: { status: string } }).summary.status === "running";
       }, 30_000);
-      await opened.client.call({ type: "session.interrupt", payload: { sessionId: gone } });
+      await act(opened.client, "session.interrupt", { sessionId: gone });
       await exactlyOnce(gone, /被暂停/, "paused before deletion");
-      const deleted = await opened.client.call({ type: "session.delete", payload: { sessionId: gone } });
-      t.assertions.assert(deleted?.type === "ack", `session.delete: ${JSON.stringify(deleted)}`);
+      const deleted = await act(opened.client, "session.delete", { sessionId: gone });
+      t.assertions.assert(deleted === null, `session.delete: ${JSON.stringify(deleted)}`);
       const afterDelete = spawnSync(genet, ["session", "get", gone], { env, encoding: "utf8" });
       t.assertions.assert(afterDelete.status !== 0, `session get of a deleted session exits ${afterDelete.status}: ${afterDelete.stdout.slice(0, 300)}`);
       await exactlyOnce(gone, /已不存在/, "gone");

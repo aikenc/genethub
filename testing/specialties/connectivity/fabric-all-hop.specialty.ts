@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions } from "../../framework/public.ts";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
@@ -120,7 +121,7 @@ for (const v of variants) defineSpecialty({
       if (v.scenario === "tail-close") clients.at(-1)!.close();
       if (v.scenario === "interrupt") {
         const began = performance.now();
-        interrupt = control.call({ type: "session.interrupt", payload: { sessionId: controlSession! } }).then(r => { interruptMs = Math.round(performance.now()-began); interruptOk = r?.type === "ack"; }, error => { interruptMs = Math.round(performance.now()-began); interruptError = error instanceof Error ? error.name : String(error); });
+        interrupt = act(control, "session.interrupt", { sessionId: controlSession! }).then(r => { interruptMs = Math.round(performance.now()-began); interruptOk = r === null; }, error => { interruptMs = Math.round(performance.now()-began); interruptError = error instanceof Error ? error.name : String(error); });
       }
     }, faultAt);
     const rpc: number[] = []; const wire: number[][] = []; let errors=0;

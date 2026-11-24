@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defineSpecialty, openTeam, type CaseContext } from "../../framework/public.ts";
@@ -72,7 +73,7 @@ reflectCase("expert-three-law-team-relay", "real parallel children share a Human
   }
   for (const id of children) await t.tools.waitUntil(async () => (await r.snapshot(id)).summary.status === "idle", 20000);
   const rows = pending(r); t.assertions.assert(rows.length === 2 && rows[0].batch === rows[1].batch, "children did not inherit a real round batch");
-  await r.client.call({ type: "session.interrupt", payload: { sessionId: r.front } });
+  await act(r.client, "session.interrupt", { sessionId: r.front });
   r.ok(["hook"]);
   t.assertions.assert((await r.snapshot(r.front)).summary.inputSummary?.paused, "child results undid Human pause");
   await r.send(r.front, "Please continue");

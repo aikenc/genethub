@@ -1919,7 +1919,7 @@ return create<WorkbenchState>((set, get) => ({
     const sessionId = get().activeSessionId;
     if (!sessionId) return;
     await asked(set, () =>
-      require_(get().client).call({ type: "session.interrupt", payload: { sessionId } }),
+      require_(get().client).act("session.interrupt", { sessionId }),
     );
   },
 
@@ -2101,22 +2101,20 @@ return create<WorkbenchState>((set, get) => ({
   async renameSession(sessionId, title) {
     const wanted = title.trim();
     if (!wanted) return false;
-    const reply = await asked(set, () =>
-      require_(get().client).call({ type: "session.updateMeta", payload: { sessionId, title: wanted } }),
-    );
-    if (reply?.type !== "session") return false;
+    const client = require_(get().client);
+    const reply = await asked(set, () => client.act("session.updateMeta", { sessionId, title: wanted }));
+    if (!reply || reply.id !== sessionId || get().client !== client) return false;
     // From the reply rather than from what was typed: the daemon trims and
     // caps, and the sidebar should show the name that was actually stored.
-    applyTitle(sessionId, reply.data.title ?? wanted, set);
+    applyTitle(sessionId, reply.title ?? wanted, set);
     return true;
   },
 
   async labelSession(sessionId, { add = [], remove = [] }) {
-    const reply = await asked(set, () =>
-      require_(get().client).call({ type: "session.updateMeta", payload: { sessionId, add, remove } }),
-    );
-    if (reply?.type !== "session") return false;
-    const labels = reply.data.labels ?? [];
+    const client = require_(get().client);
+    const reply = await asked(set, () => client.act("session.updateMeta", { sessionId, add, remove }));
+    if (!reply || reply.id !== sessionId || get().client !== client) return false;
+    const labels = reply.labels ?? [];
     set((state) => ({
       sessions: state.sessions.map((session) => (session.id === sessionId ? { ...session, labels } : session)),
     }));
@@ -2125,17 +2123,16 @@ return create<WorkbenchState>((set, get) => ({
 
   async archiveSession(sessionId, archived) {
     const client = require_(get().client);
-    const reply = await asked(set, () => client.call({type: "session.updateMeta", payload: {sessionId, archived}}));
-    if (!reply || reply.type !== "session" || reply.data.id !== sessionId || reply.data.archived !== archived) return false;
-    set(state => ({sessions: upsertBy(state.sessions,reply.data,s => s.id), sessionObservations: {...state.sessionObservations,[sessionId]:Date.now()}}));
+    const reply = await asked(set, () => client.act("session.updateMeta", {sessionId, archived}));
+    if (!reply || reply.id !== sessionId || reply.archived !== archived || get().client !== client) return false;
+    set(state => ({sessions: upsertBy(state.sessions,reply,s => s.id), sessionObservations: {...state.sessionObservations,[sessionId]:Date.now()}}));
     return true;
   },
 
   async deleteSession(sessionId) {
-    const reply = await asked(set, () =>
-      require_(get().client).call({ type: "session.delete", payload: { sessionId } }),
-    );
-    if (!reply || reply.type !== "ack") return false;
+    const client = require_(get().client);
+    const reply = await asked(set, () => client.act("session.delete", { sessionId }));
+    if (reply !== null || get().client !== client) return false;
     const wasOpen = get().activeSessionId === sessionId;
     const tabId = `chat:${sessionId}`;
     set((state) => ({
@@ -2146,7 +2143,7 @@ return create<WorkbenchState>((set, get) => ({
       activeTabId: state.activeTabId === tabId ? null : state.activeTabId,
       ...(wasOpen ? { activeSessionId: null, sessionDrafts: [], previewReview: null, timeline: emptyTimeline() } : {}),
     }));
-    void get().client?.unsubscribe(sessionId);
+    void client.unsubscribe(sessionId);
     // Deleting what you were reading leaves a blank pane otherwise. `land`
     // picks the next conversation, or opens an empty one.
     if (wasOpen) await land(get);

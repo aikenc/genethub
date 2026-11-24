@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { defineSpecialty, daemonEndpoint, openWorkbenchPage, startSharedBottleneck } from "../../framework/public.ts";
 
 defineSpecialty({
@@ -16,7 +17,7 @@ defineSpecialty({
   let link: Awaited<ReturnType<typeof startSharedBottleneck>> | undefined;
   try {
     const target = await t.flows.main.createBuiltinSession(o.client, o.workspaceId);
-    await o.client.call({ type: "session.updateMeta", payload: { sessionId: target, title: "实际首次列表记录" } });
+    await act(o.client, "session.updateMeta", { sessionId: target, title: "实际首次列表记录" });
     // Constrain the real opaque carrier after Host discovery, so the
     // actual workbench mounts while its native handshake remains pending.
     link = await startSharedBottleneck(daemonEndpoint(o.daemon).url, { bandwidthMbps: 100, rttMs: 5000 });
@@ -29,16 +30,16 @@ defineSpecialty({
     t.assertions.assert(await pane.getByText(/刷新失败|从一个项目开始会话|没有匹配的会话/).count() === 0, "pending native connection was presented as a failed or empty native catalog");
     link.setProfile({ bandwidthMbps: 100, rttMs: 0 });
     await pane.locator(".conversation-row").filter({ hasText: "实际首次列表记录" }).waitFor();
-    await o.client.call({ type: "session.delete", payload: { sessionId: target } });
+    await act(o.client, "session.delete", { sessionId: target });
     await pane.getByText("从一个项目开始会话", { exact: true }).waitFor({ timeout: 20000 });
     t.assertions.assert(await pane.getByText(/刷新失败|正在连接|正在加载/).count() === 0, "confirmed native empty catalog still looked pending or failed");
     await browser.close(); browser = undefined;
     await link.stop(); link = undefined;
     const next = await t.flows.main.createBuiltinSession(o.client, o.workspaceId);
-    await o.client.call({ type: "session.updateMeta", payload: { sessionId: next, title: "真实首读故障后恢复" } });
+    await act(o.client, "session.updateMeta", { sessionId: next, title: "真实首读故障后恢复" });
     for (let i = 0; i < 50; i++) await Promise.all(Array.from({ length: 20 }, () => t.flows.main.createBuiltinSession(o.client, o.workspaceId)));
     // Keep the recovery witness in the bounded first page, after seeding.
-    await o.client.call({ type: "session.updateMeta", payload: { sessionId: next, title: "真实首读故障后恢复" } });
+    await act(o.client, "session.updateMeta", { sessionId: next, title: "真实首读故障后恢复" });
     // The current directory loads a bounded 100-row head rather than the
     // former whole catalog; constrain that real smaller response sufficiently
     // to exceed its existing read deadline, without extending any timeout.

@@ -208,24 +208,6 @@ pub enum Request {
         workspace_id: String,
         candidate_id: String,
     },
-    #[serde(rename = "session.interrupt", rename_all = "camelCase")]
-    SessionInterrupt { session_id: String },
-    #[serde(rename = "session.close", rename_all = "camelCase")]
-    SessionClose { session_id: String },
-    #[serde(rename = "session.updateMeta", rename_all = "camelCase")]
-    SessionUpdateMeta {
-        session_id: String,
-        #[serde(flatten)]
-        patch: SessionMetaPatch,
-    },
-    /// Erases a session: its timeline, its metadata and its scratch space.
-    ///
-    /// Not `archive`, which only hides. There is no undo and no bin — a
-    /// conversation people want gone is usually one with something in it they
-    /// would rather not keep, and a "deleted" that quietly keeps the file is a
-    /// lie about that.
-    #[serde(rename = "session.delete", rename_all = "camelCase")]
-    SessionDelete { session_id: String },
     #[serde(rename = "session.configure", rename_all = "camelCase")]
     SessionConfigure {
         session_id: String,
@@ -354,6 +336,14 @@ macro_rules! action_arguments {
 }
 
 action_arguments! {
+    SessionQuery {
+        pub session_id: String,
+    }
+    SessionMetaUpdateArgs {
+        pub session_id: String,
+        #[serde(flatten)]
+        pub patch: SessionMetaPatch,
+    }
     WorkspaceQuery {
         pub workspace_id: String,
     }
