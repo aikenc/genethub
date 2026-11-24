@@ -1,4 +1,4 @@
-import { BlockedError, defineSpecialty, daemonEndpoint, openWorkbenchPage, registerControlledAgent, readControlledAgentJournal, startSharedBottleneck } from "../../framework/public.ts";
+import { act, BlockedError, defineSpecialty, daemonEndpoint, openWorkbenchPage, registerControlledAgent, readControlledAgentJournal, startSharedBottleneck } from "../../framework/public.ts";
 
 type LifecycleEvent = { at: number; operation?: string; phase?: string; outcome?: string; sessionId?: string; lane?: string; visibility?: string };
 declare global { interface Window { sessionLifecycleEvidence: LifecycleEvent[] } }
@@ -54,10 +54,10 @@ defineSpecialty({
     await t.tools.waitUntil(async () => await consumers() === 1, 15000);
 
     const replaceDraft = async (text: string | null) => {
-      const result = await opened.client.call({ type: "session.drafts.replace", payload: {
+      const result = await act(opened.client, "session.drafts.replace", {
         sessionId: ids[0]!, drafts: text ? [{ id: "other-device-draft", text, attachments: [] }] : [],
-      } });
-      t.assertions.assert(result?.type === "ack", "second connection could not write the durable draft");
+      });
+      t.assertions.assert(result === null, "second connection could not write the durable draft");
     };
     const draftButton = (text: string) => page.getByRole("checkbox", { name: `选择草稿 ${text}`, exact: true });
     await replaceDraft("远程写入草稿");

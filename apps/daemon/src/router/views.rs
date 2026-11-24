@@ -3,7 +3,7 @@ use std::path::Path;
 use genehub_proto::{
     AccessReport, AgentSpaceChangePlan, AgentSpacePlanQuery, AgentSpaceReceiptQuery, BackgroundProcess, CallerAuthority, DeviceInventory,
     DirectoryListing, ErrorCode, FileAccessInfo, HubMachine, HubStatus, LogEntry, LogTail, PreviewReviewDraft, ProtocolError,
-    SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery, SessionQuery, SessionSummary,
+    SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt, SessionDraft, SessionPagesQuery, SessionQuery, SessionSummary,
     SpeechContextPack, SupportDiagnostics, WorkspaceInfo, WorkspaceQuery,
 };
 use serde::Deserialize;
@@ -40,6 +40,9 @@ const PROCESS_ROWS: &[(&str, &[&str])] = &[(
 )];
 
 macro_rules! view_value {
+    ((session $method:ident), $state:ident, $caller:ident, $query:expr) => {
+        $state.sessions.$method(&$query.session_id).await.map_err(protocol_failure)?
+    };
     ((await $($method:ident).+), $state:ident, $caller:ident, $query:expr) => {{ let () = $query; $state.$($method).+().await }};
     (($($method:ident).+), $state:ident, $caller:ident, $query:expr) => {{ let () = $query; $state.$($method).+() }};
     ($handler:ident, $state:ident, $caller:ident, $query:expr) => { $handler($state, $caller, $query).await? };
@@ -317,30 +320,6 @@ async fn session_counts(
 }
 
 
-async fn session_drafts(
-    state: &Shared,
-    _: &Principal,
-    query: SessionQuery,
-) -> Result<Vec<genehub_proto::SessionDraft>, ProtocolError> {
-    state
-        .sessions
-        .drafts(&query.session_id)
-        .await
-        .map_err(protocol_failure)
-}
-
-async fn preview_annotations(
-    state: &Shared,
-    _: &Principal,
-    query: SessionQuery,
-) -> Result<genehub_proto::PreviewReviewDraft, ProtocolError> {
-    state
-        .sessions
-        .preview_annotations(&query.session_id)
-        .await
-        .map_err(protocol_failure)
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RoundLayerQuery {
@@ -356,18 +335,6 @@ struct SnapshotQuery {
     session_id: String,
     recent_rounds: Option<u32>,
     before_item_id: Option<String>,
-}
-
-async fn session_summary(
-    state: &Shared,
-    _: &Principal,
-    query: SessionQuery,
-) -> Result<genehub_proto::SessionSummary, ProtocolError> {
-    state
-        .sessions
-        .metadata_summary(&query.session_id)
-        .await
-        .map_err(protocol_failure)
 }
 
 async fn session_snapshot(
@@ -400,18 +367,6 @@ async fn round_layer(
             query.cursor.as_deref(),
             query.limit,
         )
-        .await
-        .map_err(protocol_failure)
-}
-
-async fn latest_round(
-    state: &Shared,
-    _: &Principal,
-    query: SessionQuery,
-) -> Result<Option<genehub_proto::RoundLayer>, ProtocolError> {
-    state
-        .sessions
-        .observed_latest_round(&query.session_id)
         .await
         .map_err(protocol_failure)
 }

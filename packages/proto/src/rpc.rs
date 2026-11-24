@@ -98,11 +98,6 @@ pub enum Request {
     },
 
     // -- sessions ----------------------------------------------------------
-    #[serde(rename = "session.drafts.replace", rename_all = "camelCase")]
-    SessionDraftsReplace {
-        session_id: String,
-        drafts: Vec<crate::SessionDraft>,
-    },
     /// Reads the full payloads in locator order, or fails the whole request.
     #[serde(rename = "blob.read", rename_all = "camelCase")]
     BlobRead {
@@ -306,6 +301,10 @@ macro_rules! action_arguments {
 action_arguments! {
     SessionQuery {
         pub session_id: String,
+    }
+    SessionDraftsArgs {
+        pub session_id: String,
+        pub drafts: Vec<crate::SessionDraft>,
     }
     SessionSwitchAgentArgs {
         pub session_id: String,

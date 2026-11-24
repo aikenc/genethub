@@ -257,9 +257,12 @@ export function App({
   useEffect(() => host.onTargetRequested?.(pickTarget), [host, pickTarget]);
   const workbench = useWorkbench();
   const visiblePage = usePageVisible();
-  const reviewSession = workbench.activeSessionId;
-  const previewReview = useScope(reviewSession && visiblePage && section === "sessions" && workbench.activeTabId === `chat:${reviewSession}` ? workbench.client : null,
-    "session.previewAnnotations.get", reviewSession ? { sessionId: reviewSession } : undefined);
+  const sessionId = workbench.activeSessionId;
+  const chatSource = sessionId && visiblePage && section === "sessions" && workbench.activeTabId === `chat:${sessionId}`
+    ? workbench.client : null;
+  const sessionQuery = sessionId ? { sessionId } : undefined;
+  const previewReview = useScope(chatSource, "session.previewAnnotations.get", sessionQuery);
+  const drafts = useScope(chatSource, "session.drafts", sessionQuery);
   useEffect(() => connections.onInvalidated(machine => {
     const state = useWorkbench.getState();
     const client = state.client;
@@ -1211,7 +1214,7 @@ export function App({
                             ? workbench.forwardDraft
                             : null
                         }
-                        drafts={workbench.sessionDrafts}
+                        drafts={drafts}
                         previewReview={previewReview}
                         onClearForwardDraft={() => void workbench.setForwardDraft(null)}
                         onSaveDraft={workbench.saveComposerDraft}

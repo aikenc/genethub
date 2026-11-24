@@ -43,6 +43,7 @@
       "session.interrupt",
       "session.close",
       "session.delete",
+      "session.drafts.replace",
       "session.previewAnnotations.edit",
       "session.configure",
       "session.route",
@@ -82,6 +83,7 @@
       "session.interrupt",
       "session.close",
       "session.delete",
+      "session.drafts.replace",
       "session.previewAnnotations.edit",
       "session.configure",
       "session.route",
@@ -203,5 +205,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 47
+  "webProtocol": 48
 }

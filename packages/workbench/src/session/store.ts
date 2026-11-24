@@ -316,8 +316,6 @@ interface WorkbenchState {
   composerDraftInserts: ComposerDraftInsert[];
   /** The forward capsule parked on a composer, if any. One at a time. */
   forwardDraft: ForwardDraft | null;
-  /** Persisted unsent messages for the open session. */
-  sessionDrafts: SessionDraft[];
   /** A completed cross-machine outcome offering a follow-up action. */
   completionNotice: CompletionNotice | null;
   /**
@@ -728,7 +726,7 @@ return create<WorkbenchState>((set, get) => ({
   restoreDraft: null,
   composerDraftInserts: [],
   forwardDraft: null,
-  sessionDrafts: [],
+
   completionNotice: null,
   claim: null,
   settings: null,
@@ -759,7 +757,7 @@ return create<WorkbenchState>((set, get) => ({
       rightPanel: null, previewFloat: null, forwardDraft: null,
       settings: null, claim: null,
       update: null, appUpdate: null, updating: false, appUpdating: false,
-      sessionDrafts: [], completionNotice: null, subscribedSessionIds: [], subscriptionOwner: null,
+      completionNotice: null, subscribedSessionIds: [], subscriptionOwner: null,
       sessions: [], sessionsLoaded: false, sessionsError: false,
       activitySessions: [], activityComplete: false,
       sessionsCheckedAtMs: 0, sessionsFailedAtMs: 0, sessionObservations: {},
@@ -894,7 +892,7 @@ return create<WorkbenchState>((set, get) => ({
       workspaces: upsertBy(state.workspaces, opened, (w) => w.id),
       activeWorkspaceId: opened.id,
       activeSessionId: null,
-      sessionDrafts: [],
+
       timeline: emptyTimeline(),
     }));
     get().newSession(opened.id, null, { addressScope: "workspace" });
@@ -1068,7 +1066,7 @@ return create<WorkbenchState>((set, get) => ({
       },
       activeWorkspaceId: target,
       activeSessionId: null,
-      sessionDrafts: [],
+
       forwardDraft: recalledForward(forwardKey(state, localId)),
       addressScope:
         options?.addressScope ?? (state.addressScope === "machine" ? "machine" : "workspace"),
@@ -1125,7 +1123,6 @@ return create<WorkbenchState>((set, get) => ({
       evicted = limited.evicted;
       return {
         activeSessionId: sessionId,
-        ...(warm ? {} : { sessionDrafts: [] }),
         forwardDraft: recalledForward(forwardKey(state, sessionId)),
         draft: null,
         // The project follows the conversation. Every workspace's sessions are
@@ -1159,13 +1156,10 @@ return create<WorkbenchState>((set, get) => ({
           const options = { query: { sessionId }, onError: (problem: string) => {
             if (ownsSelection()) reportError(set, problem);
           } };
-          const stopDrafts = source.observeObject<SessionDraft[]>("session.drafts", drafts => {
-            if (ownsSelection()) set(state => draftState(state, sessionId, drafts));
-          }, options);
           const stopRound = source.observeObject<RoundLayer | null>("round.latest", layer => {
             if (ownsSelection() && layer) applyRoundLayer(sessionId, set, layer);
           }, options);
-          return () => { stopDrafts(); stopRound(); };
+          return stopRound;
         },
         onEvent: (event) => {
         if (!ownsSelection()) return;
@@ -1727,11 +1721,10 @@ return create<WorkbenchState>((set, get) => ({
           estimatedTokens: draft.estimatedTokens,
         },
       }];
-      const reply = await client.call({ type: "session.drafts.replace", payload: { sessionId, drafts: next } });
-      if (reply?.type !== "ack") throw new Error("保存转发草稿失败");
+      await client.act("session.drafts.replace", { sessionId, drafts: next });
       forwardMemory.delete(key);
       if (get().client !== client) return;
-      set(state => ({ ...draftState(state, sessionId, next), forwardDraft: null }));
+      set({ forwardDraft: null });
       const sourceName = (item: SessionDraft) =>
         item.forward ? [item.forward.sourceTitle || item.forward.sourceSessionId] : [];
       const previousTitle = forwardedFromNames(
@@ -1752,7 +1745,7 @@ return create<WorkbenchState>((set, get) => ({
       let sessionId = get().activeSessionId;
       if (!sessionId) sessionId = await start(get, set, null);
       if (!sessionId) throw new Error("无法创建用于保存草稿的会话");
-      const forward = get().forwardDraft;
+      const { forwardDraft: forward, client } = get();
       const payload = forward
         ? text.trim() ? `${forward.capsule}\n\n${text.trim()}` : forward.capsule
         : text.trim();
@@ -1760,8 +1753,10 @@ return create<WorkbenchState>((set, get) => ({
       if (videoFiles.length > 0) savedAttachments = [...savedAttachments, ...await uploadChatVideos(get, sessionId, videoFiles)];
       if (files.length > 0) savedAttachments = [...savedAttachments, ...await uploadChatFiles(get, sessionId, files)];
       if (!payload && savedAttachments.length === 0) return false;
-      if (get().sessionDrafts.length >= 5) throw new Error("每个会话最多保存 5 条草稿");
-      const next = [...get().sessionDrafts, {
+      const source = require_(client);
+      const drafts = await source.readScope("session.drafts", { sessionId });
+      if (drafts.length >= 5) throw new Error("每个会话最多保存 5 条草稿");
+      const next = [...drafts, {
         id: `draft-${crypto.randomUUID()}`,
         text: payload,
         attachments: savedAttachments,
@@ -1772,9 +1767,9 @@ return create<WorkbenchState>((set, get) => ({
           estimatedTokens: forward.estimatedTokens,
         } } : {}),
       } satisfies SessionDraft];
-      const saved = await get().replaceSessionDrafts(next);
-      if (saved && forward) await get().setForwardDraft(null);
-      return saved;
+      await source.act("session.drafts.replace", { sessionId, drafts: next });
+      if (forward && get().client === client && get().forwardDraft === forward) await get().setForwardDraft(null);
+      return true;
     } catch (error) {
       reportError(set, error);
       return false;
@@ -1785,10 +1780,7 @@ return create<WorkbenchState>((set, get) => ({
     const sessionId = get().activeSessionId;
     if (!sessionId) return false;
     try {
-      const client = require_(get().client);
-      const reply = await client.call({ type: "session.drafts.replace", payload: { sessionId, drafts } });
-      if (reply?.type !== "ack") throw new Error("保存会话草稿失败");
-      if (get().client === client) set(state => draftState(state, sessionId, drafts));
+      await require_(get().client).act("session.drafts.replace", { sessionId, drafts });
       return true;
     } catch (error) {
       reportError(set, error);
@@ -1809,14 +1801,19 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   async updateSessionDraft(draft, videoFiles = [], files = []) {
-    const sessionId = get().activeSessionId;
+    const { activeSessionId: sessionId, client } = get();
     if (!sessionId) return false;
     try {
       const uploadedVideos = videoFiles.length > 0 ? await uploadChatVideos(get, sessionId, videoFiles) : [];
       const uploadedFiles = files.length > 0 ? await uploadChatFiles(get, sessionId, files) : [];
       const uploaded = [...uploadedVideos, ...uploadedFiles];
       const nextDraft = uploaded.length > 0 ? { ...draft, attachments: [...draft.attachments, ...uploaded] } : draft;
-      return await get().replaceSessionDrafts(get().sessionDrafts.map((item) => item.id === draft.id ? nextDraft : item));
+      const source = require_(client);
+      const drafts = await source.readScope("session.drafts", { sessionId });
+      await source.act("session.drafts.replace", {
+        sessionId, drafts: drafts.map(item => item.id === draft.id ? nextDraft : item),
+      });
+      return true;
     } catch (error) {
       reportError(set, error);
       return false;
@@ -2123,7 +2120,7 @@ return create<WorkbenchState>((set, get) => ({
       sessionTimelines: omit(state.sessionTimelines, sessionId),
       subscribedSessionIds: state.subscribedSessionIds.filter((id) => id !== sessionId),
       activeTabId: state.activeTabId === tabId ? null : state.activeTabId,
-      ...(wasOpen ? { activeSessionId: null, sessionDrafts: [], timeline: emptyTimeline() } : {}),
+      ...(wasOpen ? { activeSessionId: null, timeline: emptyTimeline() } : {}),
     }));
     void client.unsubscribe(sessionId);
     // Deleting what you were reading leaves a blank pane otherwise. `land`
@@ -2371,14 +2368,6 @@ type Setter = (
     | ((state: WorkbenchState) => Partial<WorkbenchState>),
 ) => void;
 
-function draftState(state: WorkbenchState, sessionId: string, drafts: SessionDraft[]): Partial<WorkbenchState> {
-  return {
-    ...(state.activeSessionId === sessionId ? { sessionDrafts: drafts } : {}),
-    sessions: state.sessions.map(entry => entry.id === sessionId && entry.draftCount !== drafts.length
-      ? { ...entry, draftCount: drafts.length } : entry),
-  };
-}
-
 export async function changeWorkspaceLifecycle(
   client: Client, workspaceId: string, operation: import("@genehub/proto").WorkspaceLifecycle,
 ): Promise<void> {
@@ -2391,7 +2380,7 @@ function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchS
     get().pauseSessionBody();
     set({sessions:[],workspaces:[],activitySessions:[],activityComplete:false,sessionsLoaded:false,
       activeSessionId:null,activeWorkspaceId:null,timeline:emptyTimeline(),sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
-      draft:null,sessionDrafts:[],forwardDraft:null,settings:null,agents:[],agentRequests:[]});
+      draft:null,forwardDraft:null,settings:null,agents:[],agentRequests:[]});
     return;
   }
   set(state => {

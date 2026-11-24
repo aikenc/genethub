@@ -678,6 +678,14 @@ pub(crate) async fn peer_identity(
     }
 }
 
+async fn replace_session_drafts(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: genehub_proto::SessionDraftsArgs,
+) -> Result<(), ProtocolError> {
+    state.sessions.replace_drafts(&args.session_id, args.drafts).await.map_err(protocol_failure)
+}
+
 async fn edit_preview_annotations(
     state: &Shared,
     _: &crate::authz::Principal,
@@ -790,11 +798,6 @@ async fn dispatch(
             state.registry.answer(&agent_id, &request_id, outcome).await
                 .map(|()| Reply::Ack)
                 .map_err(|error| agent_error(state, &agent_id, error))
-        }).await,
-
-        Request::SessionDraftsReplace { session_id, drafts } => Box::pin(async move {
-            state.sessions.replace_drafts(&session_id, drafts).await
-                .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::BlobRead { session_id, blobs } => Box::pin(async move {
@@ -1384,7 +1387,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::AgentTest { .. } => Some("agent.test"),
         Request::AgentRequestAnswer { .. } => Some("agent.requestAnswer"),
         Request::SessionSend { .. } => Some("session.send"),
-        Request::SessionDraftsReplace { .. } => Some("session.drafts.replace"),
         Request::SessionArtifactBegin { .. } => Some("session.artifact.begin"),
         Request::SessionArtifactChunk { .. } => Some("session.artifact.chunk"),
         Request::SessionArtifactFinish { .. } => Some("session.artifact.finish"),

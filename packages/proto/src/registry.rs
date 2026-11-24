@@ -61,7 +61,7 @@ macro_rules! native_sync_views {
             "providers" => ((), (await configured_providers), "providers", false);
             "session.creationReceipt" => (SessionCreateArgs, session_creation_receipt, "receipt", false);
             "workspace-list" => ((), (await workspaces.list), "workspaces", false; &[("", &["/id"])]);
-            "session.summary" => (SessionQuery, session_summary, "summary", false);
+            "session.summary" => (SessionQuery, (session metadata_summary), "summary", false);
             "session.history" => (SnapshotQuery, session_snapshot, "snapshot", true; &[("items", &["/id"]), ("rounds", &["/roundId"])]);
             "session.components" => (HistoryQuery, history_components, "components", true);
             "session.inspect" => (HistoryQuery, history_inspect, "inspection", true);
@@ -71,10 +71,10 @@ macro_rules! native_sync_views {
             "round.trunk.read" => (TrunksQuery, round_trunks, "trunks", true; &[("", &["/summary/index"])]);
             "session.importList" => (ImportQuery, session_import_candidates, "listing", true; &[("sources", &["/agentId"])]);
             "workspace.sessionCounts" => (WorkspaceQuery, session_counts, "counts", false);
-            "session.drafts" => (SessionQuery, session_drafts, "drafts", true, SessionWatch: Drafts; &[("", &["/id"])]);
-            "session.previewAnnotations.get" => (SessionQuery, preview_annotations => PreviewReviewDraft, "review", true, SessionWatch: Annotations; &[("annotations", &["/id"])]);
+            "session.drafts" => (SessionQuery, (session drafts) => Vec<SessionDraft>, "drafts", true, SessionWatch: Drafts; &[("", &["/id"])]);
+            "session.previewAnnotations.get" => (SessionQuery, (session preview_annotations) => PreviewReviewDraft, "review", true, SessionWatch: Annotations; &[("annotations", &["/id"])]);
             "round.trunk.list" => (RoundLayerQuery, round_layer, "layer", true; &[("trunks", &["/index"])]);
-            "round.latest" => (SessionQuery, latest_round, "layer", true, SessionWatch: LatestRound; &[("trunks", &["/index"])]);
+            "round.latest" => (SessionQuery, (session observed_latest_round), "layer", true, SessionWatch: LatestRound; &[("trunks", &["/index"])]);
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);
@@ -153,6 +153,7 @@ macro_rules! native_sync_actions {
             "session.interrupt" => (SessionInterrupt, SessionQuery, interrupt_session, "", false => ());
             "session.close" => (SessionClose, SessionQuery, close_session, "", false => ());
             "session.delete" => (SessionDelete, SessionQuery, delete_session, "", false => ());
+            "session.drafts.replace" => (SessionDraftsReplace, SessionDraftsArgs, replace_session_drafts, "", false => ());
             "session.previewAnnotations.edit" => (SessionPreviewAnnotationsEdit, SessionPreviewEditArgs, edit_preview_annotations, "", true => ());
             "session.configure" => (SessionConfigure, SessionRuntimeArgs, configure_session_runtime, "", false => Option<SessionSummary>);
             "session.route" => (SessionRoute, SessionRouteArgs, route_session, "", false => SessionSummary);
@@ -199,7 +200,7 @@ use crate::{
     AgentSelectionPreferences, AgentSpaceConfigureArgs, DeviceClaimArgs, DeviceRemoteChange,
     DeviceRevokeArgs, DirectoryMkdirArgs, HubConnectionTarget, HubEnrollment,
     ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
-    SessionCreateArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs,
+    SessionCreateArgs, SessionDraftsArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs,
     SessionSwitchAgentArgs, UpdateComponent, WorkspaceAddRootArgs,
     WorkspaceLifecycleArgs, WorkspaceOpenArgs, WorkspaceRenameArgs,
 };

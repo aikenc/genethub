@@ -22,7 +22,7 @@ defineJourney(
     ];
     try {
       const saved = await act(first.client, "session.drafts.replace", { sessionId, drafts });
-      t.assertions.assert(saved?.type === "ack", "draft replacement was not acknowledged");
+      t.assertions.assert(saved === null, "draft replacement was not acknowledged");
       const rows = await first.client.readScope<SessionDraft[]>("session.drafts", { sessionId });
       t.assertions.assert(rows.length === 2, "draft view did not expose two drafts");
       const listed = await readAllSessions(first.client, first.workspaceId, false);
@@ -45,12 +45,9 @@ defineJourney(
       );
       let refused = false;
       try {
-        await second.client.call({
-          type: "session.drafts.replace",
-          payload: {
-            sessionId,
-            drafts: Array.from({ length: 6 }, (_, index) => ({ id: `draft-${index}`, text: `${index}`, attachments: [] })),
-          },
+        await act(second.client, "session.drafts.replace", {
+          sessionId,
+          drafts: Array.from({ length: 6 }, (_, index) => ({ id: `draft-${index}`, text: `${index}`, attachments: [] })),
         });
       } catch {
         refused = true;
