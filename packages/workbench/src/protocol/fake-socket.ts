@@ -7,7 +7,6 @@ import type {
   SyncOp,
   PeerHello,
   ProtocolError,
-  Reply,
   SequencedEvent,
   SyncRead,
 } from "@genehub/proto";
@@ -26,7 +25,7 @@ import {
   type RecordCarrier,
 } from "../dataplane";
 import { CALL_METHOD, WEB_PROTOCOL_VERSION, callRequest } from "./codec";
-import type { Client, WebSocketLike } from "./client";
+import type { Client, ClientReply, WebSocketLike } from "./client";
 import type { MachineSummary } from "./summary-directory";
 
 interface Sent {
@@ -158,7 +157,7 @@ export class FakeSocket implements WebSocketLike {
   }
 
   /** Answers an RPC captured by `lastOf`. */
-  reply(id: string, payload: Reply | undefined): void {
+  reply(id: string, payload: ClientReply | undefined): void {
     const stream = this.streams.get(id);
     if (stream?.requestHead.method === "live" && payload?.type === "subscribed") {
       const source = [...this.live.values()].find(open => open.stream === stream);

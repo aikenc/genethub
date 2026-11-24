@@ -7,6 +7,7 @@ mod client;
 mod converse;
 mod desktop;
 mod file;
+mod generic;
 mod hook;
 mod hosted;
 mod hub;
@@ -61,12 +62,21 @@ pub struct Invocation {
     pub stdin: Vec<u8>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[derive(Debug)]
 pub enum CliRecord {
-    Stdout { line: String },
-    Stderr { text: String },
-    Exit { code: i32 },
+    Stdout {
+        line: String,
+    },
+    Frame {
+        line: String,
+        accepted: tokio::sync::oneshot::Sender<()>,
+    },
+    Stderr {
+        text: String,
+    },
+    Exit {
+        code: i32,
+    },
 }
 
 /// Runs one CLI invocation against this daemon. Never calls `process::exit`.
@@ -143,6 +153,17 @@ pub(crate) fn caller_principal() -> Principal {
         .unwrap_or(Principal::LocalUser)
 }
 
+fn flow_output() -> Result<mpsc::UnboundedSender<CliRecord>, output::CliFailure> {
+    CLI_IO
+        .try_with(|io| io.sink.clone())
+        .map_err(|_| output::CliFailure::daemon_unavailable("CLI output is closed"))
+}
+
+async fn write_flow(sink: &mpsc::UnboundedSender<CliRecord>, line: String) -> bool {
+    let (accepted, read) = tokio::sync::oneshot::channel();
+    sink.send(CliRecord::Frame { line, accepted }).is_ok() && read.await.is_ok()
+}
+
 pub fn emit_stdout(line: impl AsRef<str>) {
     let line = line.as_ref().to_string();
     if CLI_IO
@@ -207,6 +228,9 @@ async fn dispatch(args: Vec<String>) -> i32 {
         return output::fail(error);
     }
     match args.first().map(String::as_str) {
+        Some(verb @ ("sync" | "call" | "stream")) => {
+            Box::pin(generic::run(verb, &args[1..], &selection)).await
+        }
         Some("schema" | "context" | "capabilities" | "workspace" | "file-access" | "access") => {
             Box::pin(query::run(&args, &selection)).await
         }

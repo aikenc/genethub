@@ -227,7 +227,7 @@ async fn run(rpc: &Rpc, ask: Ask, selection: &Selection) -> Result<i32, CliFailu
     );
 
     let mut output = Budget::of(ask.max_output_bytes);
-    while let Some(frame) = running.next().await {
+    while let Ok(Some(frame)) = running.next().await {
         match frame {
             ShellFrame::Stdout { data } => output.take("stdout", data),
             ShellFrame::Stderr { data } => output.take("stderr", data),

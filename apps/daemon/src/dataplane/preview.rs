@@ -86,7 +86,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         .await?;
     // Shares deliberately keep their narrow, path-free public v2 metadata.
     if !matches!(
-        crate::authz::Principal::of(&services.state, &services.access),
+        services.principal(),
         crate::authz::Principal::PreviewShare { .. }
     ) {
         file.metadata.absolute_path = Some(crate::file_access::display(&resolved.absolute));

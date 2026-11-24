@@ -1,11 +1,10 @@
 use anyhow::Result;
-use genehub_proto::{ErrorCode, ExchangeResponseHead, LiveFrame, LiveOpen, Reply, Request};
+use genehub_proto::{ErrorCode, ExchangeResponseHead, LiveFrame, LiveOpen};
 use serde_json::json;
 use tokio::sync::broadcast;
 
 use super::endpoint::{send_error, send_protocol_error, PeerServices, ServerStream};
-use crate::authz::{Principal, StreamMethod};
-use crate::router::SideEffect;
+use crate::authz::StreamMethod;
 
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     let body = stream.read_body(8192).await?;
@@ -15,35 +14,24 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             return send_error(stream, 400, ErrorCode::BadRequest, "invalid live scope").await
         }
     };
-    let principal = Principal::of(&services.state, &services.access);
-    let handled = crate::router::handle(
-        &services.state,
-        services.access.transport,
-        &principal,
-        Request::Subscribe {
-            session_id: open.session_id,
-            since_seq: open.since_seq,
-            expand_last_round: open.expand_last_round,
-            recent_rounds: open.recent_rounds,
-        },
-    )
-    .await;
-    let (snapshot, replayed, reset) = match handled.reply {
-        Ok(Reply::Subscribed {
-            snapshot,
-            replayed,
-            reset,
-        }) => (snapshot, replayed, reset),
-        Ok(_) => anyhow::bail!("live source returned an unexpected checkpoint"),
-        Err(error) => return send_protocol_error(stream, error).await,
+    let (snapshot, replayed, reset, mut receiver) = match services
+        .state
+        .sessions
+        .subscribe_window(
+            &open.session_id,
+            open.since_seq,
+            open.expand_last_round,
+            open.recent_rounds,
+        )
+        .await
+    {
+        Ok(window) => window,
+        Err(error) => {
+            return send_protocol_error(stream, crate::router::protocol_failure(error)).await
+        }
     };
-    let SideEffect::Subscribe { mut receiver, .. } = handled.effect else {
-        anyhow::bail!("live source did not open its observer");
-    };
-    let allowed = || {
-        services.admission_valid()
-            && Principal::of(&services.state, &services.access).permits_stream(StreamMethod::Live)
-    };
+    let allowed =
+        || services.admission_valid() && services.principal().permits_stream(StreamMethod::Live);
     if !allowed() {
         return send_error(
             stream,

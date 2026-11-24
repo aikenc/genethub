@@ -31,6 +31,21 @@ pub struct Call {
 }
 
 impl Call {
+    pub fn new(
+        name: String,
+        args: Option<Value>,
+        if_token: Option<Value>,
+        op_id: Option<String>,
+    ) -> Self {
+        Self {
+            key: subject(args.as_ref()),
+            name,
+            args,
+            if_token,
+            op_id,
+        }
+    }
+
     pub fn encode(request: Request) -> serde_json::Result<Self> {
         let Value::Object(mut encoded) = serde_json::to_value(request)? else {
             return Err(invalid("expected a typed operation"));
@@ -39,7 +54,6 @@ impl Call {
             return Err(invalid("typed operation has no name"));
         };
         let mut args = encoded.remove("payload");
-        let key = subject(args.as_ref());
         let if_token = guard_field(&name)
             .and_then(|field| args.as_mut()?.as_object_mut()?.remove(field))
             .filter(|token| !token.is_null());
@@ -48,13 +62,7 @@ impl Call {
             .filter(|id| !id.is_null())
             .map(serde_json::from_value)
             .transpose()?;
-        Ok(Self {
-            key,
-            name,
-            args,
-            if_token,
-            op_id,
-        })
+        Ok(Self::new(name, args, if_token, op_id))
     }
 
     pub fn decode(self) -> serde_json::Result<Request> {

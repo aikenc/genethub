@@ -6,7 +6,7 @@ use ts_rs::TS;
 
 use crate::access::*;
 use crate::domain::*;
-use crate::event::{PermissionOutcome, SequencedEvent};
+use crate::event::PermissionOutcome;
 use crate::speech::*;
 use crate::timeline::Attachment;
 
@@ -39,23 +39,6 @@ pub enum Request {
     /// forwarding service cannot read a user's alias or fingerprint.
     #[serde(rename = "connection.identity")]
     ConnectionIdentity,
-    /// Opens a live session observation. Explicit CLI replay uses `sinceSeq`.
-    #[serde(rename = "subscribe", rename_all = "camelCase", skip_deserializing)]
-    #[ts(rename = "subscribe", rename_all = "camelCase")]
-    Subscribe {
-        session_id: String,
-        #[serde(default)]
-        #[ts(type = "number", optional)]
-        since_seq: Option<u64>,
-        /// Prefetches the last round's trunk index and final trunk details in
-        /// the subscription response.
-        #[serde(default)]
-        expand_last_round: bool,
-        /// Optional UI history window. Does not alter Agent context or replay semantics.
-        #[serde(default)]
-        #[ts(optional)]
-        recent_rounds: Option<u32>,
-    },
     // -- agents ------------------------------------------------------------
     /// Client operation encoded as a one-shot state exchange.
     #[serde(rename = "agent.list")]
@@ -870,16 +853,6 @@ pub enum Reply {
     #[serde(rename = "client.debug")]
     ClientDebug(crate::ClientDebugResponse),
     Hello(HelloResult),
-    /// A subscribe always answers with a snapshot plus any replayed events, so
-    /// the client has exactly one code path for "catch up".
-    #[serde(rename_all = "camelCase")]
-    Subscribed {
-        snapshot: SessionSnapshot,
-        replayed: Vec<SequencedEvent>,
-        /// True when the requested `sinceSeq` fell outside the retained window
-        /// and the snapshot is a full reset rather than a continuation.
-        reset: bool,
-    },
     Agents(Vec<AgentInfo>),
     AgentRequests(Vec<AgentUserRequest>),
     #[serde(rename_all = "camelCase")]

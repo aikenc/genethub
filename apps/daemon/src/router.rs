@@ -10,42 +10,17 @@ use genehub_proto::{
     ErrorCode, HelloResult, ProtocolError, Reply, Request, SessionAgentTarget, TransportKind,
     WEB_PROTOCOL_VERSION,
 };
-use tokio::sync::broadcast;
 
 use crate::state::Shared;
 use crate::{files, git};
 
-/// What a handled request may ask the connection to do beyond replying.
-pub enum SideEffect {
-    None,
-    Subscribe {
-        session_id: String,
-        receiver: broadcast::Receiver<genehub_proto::SequencedEvent>,
-    },
-}
+type ReplyResult = Result<Reply, ProtocolError>;
 
-pub struct Handled {
-    pub reply: Result<Reply, ProtocolError>,
-    pub effect: SideEffect,
-}
-
-impl Handled {
-    fn ok(reply: Reply) -> Self {
-        Handled {
-            reply: Ok(reply),
-            effect: SideEffect::None,
-        }
-    }
-
-    fn err(code: ErrorCode, message: impl Into<String>) -> Self {
-        Handled {
-            reply: Err(ProtocolError {
-                code,
-                message: message.into(),
-            }),
-            effect: SideEffect::None,
-        }
-    }
+fn rejected(code: ErrorCode, message: impl Into<String>) -> ReplyResult {
+    Err(ProtocolError {
+        code,
+        message: message.into(),
+    })
 }
 
 /// Records the termination first, so nothing can start while the sessions
@@ -82,7 +57,11 @@ async fn terminate_project(
 /// Everything that reaches a user goes through here, so the wording is worth
 /// keeping honest: `docs/testing.md` §4.4 requires every failure to say
 /// something actionable rather than render blank.
-fn failed(error: anyhow::Error) -> Handled {
+fn failed(error: anyhow::Error) -> ReplyResult {
+    Err(protocol_failure(error))
+}
+
+pub(crate) fn protocol_failure(error: anyhow::Error) -> ProtocolError {
     let message = format!("{error:#}");
     // Typed errors classify by type so a user-facing message (any language)
     // can change without breaking the wire code; string matching below is the
@@ -145,10 +124,7 @@ fn failed(error: anyhow::Error) -> Handled {
     // Default filter is info; warn keeps the sentence the client already saw in
     // daemon.log so a feedback pull of log.tail can explain the same failure.
     tracing::warn!(?code, error = %message, "rpc failed");
-    Handled {
-        reply: Err(ProtocolError { code, message }),
-        effect: SideEffect::None,
-    }
+    ProtocolError { code, message }
 }
 
 /// Handles one request on behalf of `caller`.
@@ -163,7 +139,7 @@ pub async fn handle(
     transport: TransportKind,
     caller: &crate::authz::Principal,
     request: Request,
-) -> Handled {
+) -> ReplyResult {
     handle_in_workspace(state, transport, caller, None, request).await
 }
 
@@ -173,20 +149,20 @@ pub(crate) async fn handle_in_workspace(
     caller: &crate::authz::Principal,
     peer: Option<&crate::dataplane::endpoint::PeerAccess>,
     request: Request,
-) -> Handled {
+) -> ReplyResult {
     if !caller.permits(&request) {
-        return Handled::err(
+        return rejected(
             ErrorCode::Forbidden,
             "this connection does not permit this operation",
         );
     }
     if let Err(message) = authorize_session_request(state, caller, &request).await {
-        return Handled::err(ErrorCode::Forbidden, message);
+        return rejected(ErrorCode::Forbidden, message);
     }
     let operation = diagnostic_operation(&request);
     let handled = dispatch(state, transport, caller, peer, request).await;
     if let Some(operation) = operation {
-        let (outcome, code) = match &handled.reply {
+        let (outcome, code) = match &handled {
             Ok(_) => ("ok", None),
             Err(error) => {
                 tracing::warn!(operation, code = ?error.code, "RPC operation failed");
@@ -494,11 +470,11 @@ async fn guard_agent_space_mutation(
 
 /// An id the registry has never heard of is `notFound`, so a caller can tell
 /// a typo from an Agent that refused or failed.
-fn agent_failure(state: &Shared, agent_id: &str, error: anyhow::Error) -> Handled {
+fn agent_failure(state: &Shared, agent_id: &str, error: anyhow::Error) -> ReplyResult {
     if state.registry.get(agent_id).is_none() && state.registry.host(agent_id).is_none() {
-        return Handled::err(ErrorCode::NotFound, format!("没有名为 {agent_id} 的 Agent"));
+        return rejected(ErrorCode::NotFound, format!("没有名为 {agent_id} 的 Agent"));
     }
-    Handled::err(ErrorCode::BadRequest, format!("{error:#}"))
+    rejected(ErrorCode::BadRequest, format!("{error:#}"))
 }
 
 /// Every Agent with its routes. Routes depend on the Human-edited tag/cost
@@ -577,14 +553,14 @@ async fn dispatch(
     caller: &crate::authz::Principal,
     peer: Option<&crate::dataplane::endpoint::PeerAccess>,
     request: Request,
-) -> Handled {
+) -> ReplyResult {
     if matches!(caller, crate::authz::Principal::PreviewShare { .. })
         && !matches!(
             &request,
             Request::ConnectionIdentity | Request::PreviewFeedback(_)
         )
     {
-        return Handled::err(
+        return rejected(
             ErrorCode::Forbidden,
             "preview share permits only its file preview and feedback",
         );
@@ -592,21 +568,18 @@ async fn dispatch(
     match request {
         Request::PreviewFeedback(request) => Box::pin(async move {
             match crate::preview_feedback::handle(state, caller, peer, request).await {
-                Ok(reply) => Handled::ok(Reply::PreviewFeedback(reply)),
-                Err(error) => Handled::err(ErrorCode::BadRequest, format!("{error:#}")),
+                Ok(reply) => Ok(Reply::PreviewFeedback(reply)),
+                Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
             }
         }).await,
         Request::ClientDebug(request) => Box::pin(async move {
             match state.client_debug.handle(request).await {
-                Ok(reply) => Handled::ok(Reply::ClientDebug(reply)),
-                Err(error) => Handled {
-                    reply: Err(error),
-                    effect: SideEffect::None,
-                },
+                Ok(reply) => Ok(Reply::ClientDebug(reply)),
+                Err(error) => Err(error),
             }
         }).await,
         Request::ConnectionIdentity => Box::pin(async move {
-            Handled::ok(Reply::Hello(HelloResult {
+            Ok(Reply::Hello(HelloResult {
                 data_channel_url: match state.remote.get() {
                     Some(remote) => remote.status().await.channels
                         .and_then(|lanes| lanes.into_iter().find(|lane| lane.id == 1))
@@ -644,45 +617,17 @@ async fn dispatch(
                 isolation: Some(crate::isolation::report()),
             }))
         }).await,
-        Request::Subscribe {
-            session_id,
-            since_seq,
-            expand_last_round,
-            recent_rounds,
-        } => Box::pin(async move {
-            match state
-                .sessions
-                .subscribe_window(&session_id, since_seq, expand_last_round, recent_rounds)
-                .await
-            {
-                Ok((snapshot, replayed, reset, receiver)) => {
-                    Handled {
-                        reply: Ok(Reply::Subscribed {
-                            snapshot,
-                            replayed,
-                            reset,
-                        }),
-                        effect: SideEffect::Subscribe {
-                            session_id,
-                            receiver,
-                        },
-                    }
-                }
-                Err(error) => failed(error),
-            }
-        }).await,
-
         Request::AgentList => Box::pin(async move {
-            Handled::ok(Reply::Agents(agent_infos(state, false).await))
+            Ok(Reply::Agents(agent_infos(state, false).await))
         }).await,
 
         Request::AgentRefresh => Box::pin(async move {
-            Handled::ok(Reply::Agents(agent_infos(state, true).await))
+            Ok(Reply::Agents(agent_infos(state, true).await))
         }).await,
 
         Request::AgentAction { agent_id, action_id } => Box::pin(async move {
             match state.registry.run_action(&agent_id, &action_id).await {
-                Ok(_) => Handled::ok(Reply::Agents(agent_infos(state, false).await)),
+                Ok(_) => Ok(Reply::Agents(agent_infos(state, false).await)),
                 Err(error) => agent_failure(state, &agent_id, error),
             }
         }).await,
@@ -693,9 +638,9 @@ async fn dispatch(
             let registry = state.registry.clone();
             let id = agent_id.clone();
             match tokio::spawn(async move { registry.reload(&id).await }).await {
-                Ok(Ok(())) => Handled::ok(Reply::Agents(agent_infos(state, false).await)),
+                Ok(Ok(())) => Ok(Reply::Agents(agent_infos(state, false).await)),
                 Ok(Err(error)) => agent_failure(state, &agent_id, error),
-                Err(error) => Handled::err(ErrorCode::Internal, format!("{error}")),
+                Err(error) => rejected(ErrorCode::Internal, format!("{error}")),
             }
         }).await,
 
@@ -705,15 +650,15 @@ async fn dispatch(
             let registry = state.registry.clone();
             let id = agent_id.clone();
             match tokio::spawn(async move { registry.reset(&id).await }).await {
-                Ok(Ok(())) => Handled::ok(Reply::Agents(agent_infos(state, false).await)),
+                Ok(Ok(())) => Ok(Reply::Agents(agent_infos(state, false).await)),
                 Ok(Err(error)) => agent_failure(state, &agent_id, error),
-                Err(error) => Handled::err(ErrorCode::Internal, format!("{error}")),
+                Err(error) => rejected(ErrorCode::Internal, format!("{error}")),
             }
         }).await,
 
         Request::AgentTest { agent_id, live } => Box::pin(async move {
             match state.registry.test(&agent_id, live).await {
-                Ok((passed, output)) => Handled::ok(Reply::AgentTestResult { passed, output }),
+                Ok((passed, output)) => Ok(Reply::AgentTestResult { passed, output }),
                 Err(error) => agent_failure(state, &agent_id, error),
             }
         }).await,
@@ -721,12 +666,12 @@ async fn dispatch(
         Request::AgentLogs { agent_id, lines } => Box::pin(async move {
             let lines = lines.unwrap_or(200).clamp(1, 500) as usize;
             match state.registry.logs(&agent_id, lines) {
-                Ok(lines) => Handled::ok(Reply::AgentLogs { lines }),
+                Ok(lines) => Ok(Reply::AgentLogs { lines }),
                 Err(error) => agent_failure(state, &agent_id, error),
             }
         }).await,
 
-        Request::AgentRequests => Handled::err(
+        Request::AgentRequests => rejected(
             ErrorCode::Forbidden,
             "Agent 级请求通过工作台的待答视图读取",
         ),
@@ -737,10 +682,10 @@ async fn dispatch(
             outcome,
         } => Box::pin(async move {
             if matches!(caller, crate::authz::Principal::SessionController { .. }) {
-                return Handled::err(ErrorCode::Forbidden, "Agent 级请求只能由人回答");
+                return rejected(ErrorCode::Forbidden, "Agent 级请求只能由人回答");
             }
             match state.registry.answer(&agent_id, &request_id, outcome).await {
-                Ok(()) => Handled::ok(Reply::Ack),
+                Ok(()) => Ok(Reply::Ack),
                 Err(error) => agent_failure(state, &agent_id, error),
             }
         }).await,
@@ -760,7 +705,7 @@ async fn dispatch(
             };
             if let Some(operation) = creation_id.as_deref() {
                 match state.sessions.creation_receipt(&workspace_id, operation, &parameters).await {
-                    Ok(Some(summary)) => return Handled::ok(Reply::Session(
+                    Ok(Some(summary)) => return Ok(Reply::Session(
                         mark_if_started_by_a_session(state, caller, summary).await,
                     )),
                     Ok(None) => {}
@@ -808,7 +753,7 @@ async fn dispatch(
                 target.effort_id, target.fast, target.mode_id, target.runtime_values,
                 title, creation_id, tags, parameters,
             ).await {
-                Ok(summary) => Handled::ok(Reply::Session(
+                Ok(summary) => Ok(Reply::Session(
                     mark_if_started_by_a_session(state, caller, summary).await,
                 )),
                 Err(error) => failed(error),
@@ -826,7 +771,7 @@ async fn dispatch(
                 .await
             {
                 Ok(sessions) => {
-                    Handled::ok(Reply::Sessions(sessions))
+                    Ok(Reply::Sessions(sessions))
                 }
                 Err(error) => failed(error),
             }
@@ -834,18 +779,18 @@ async fn dispatch(
 
         Request::SessionPage { requests, include_archived } => Box::pin(async move {
             match session_pages(state, requests, include_archived).await {
-                Ok(pages) => Handled::ok(Reply::SessionPages(pages)),
-                Err(error) => Handled::err(error.code, error.message),
+                Ok(pages) => Ok(Reply::SessionPages(pages)),
+                Err(error) => rejected(error.code, error.message),
             }
         }).await,
         Request::SessionChanges { workspace_ids, since, include_archived, lean, limit } => Box::pin(async move {
             let unique: std::collections::HashSet<_> = workspace_ids.iter().collect();
             if workspace_ids.is_empty() || workspace_ids.len() > 100 || unique.len() != workspace_ids.len()
                 || limit == 0 || limit > 500 {
-                return Handled::err(ErrorCode::BadRequest, "session changes need 1..100 distinct projects and a limit of 1..500");
+                return rejected(ErrorCode::BadRequest, "session changes need 1..100 distinct projects and a limit of 1..500");
             }
             match state.sessions.changes(&workspace_ids, since.as_deref(), include_archived, lean, limit).await {
-                Ok(changes) => Handled::ok(Reply::SessionChanges(changes)),
+                Ok(changes) => Ok(Reply::SessionChanges(changes)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -861,7 +806,7 @@ async fn dispatch(
                     return failed(anyhow::anyhow!("summaryOnly cannot include a history window"));
                 }
                 return match state.sessions.metadata_summary(&session_id).await {
-                    Ok(summary) => Handled::ok(Reply::Session(summary)),
+                    Ok(summary) => Ok(Reply::Session(summary)),
                     Err(error) => failed(error),
                 };
             }
@@ -875,7 +820,7 @@ async fn dispatch(
                 None => state.sessions.snapshot(&session_id).await,
             } {
                 Ok(snapshot) => {
-                    Handled::ok(Reply::Snapshot(snapshot))
+                    Ok(Reply::Snapshot(snapshot))
                 }
                 Err(error) => failed(error),
             }
@@ -883,21 +828,21 @@ async fn dispatch(
 
         Request::SessionDrafts { session_id } => Box::pin(async move {
             match state.sessions.drafts(&session_id).await {
-                Ok(drafts) => Handled::ok(Reply::SessionDrafts(drafts)),
+                Ok(drafts) => Ok(Reply::SessionDrafts(drafts)),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::SessionDraftsReplace { session_id, drafts } => Box::pin(async move {
             match state.sessions.replace_drafts(&session_id, drafts).await {
-                Ok(drafts) => Handled::ok(Reply::SessionDrafts(drafts)),
+                Ok(drafts) => Ok(Reply::SessionDrafts(drafts)),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::SessionPreviewAnnotationsGet { session_id } => Box::pin(async move {
             match state.sessions.preview_annotations(&session_id).await {
-                Ok(draft) => Handled::ok(Reply::PreviewAnnotations(draft)),
+                Ok(draft) => Ok(Reply::PreviewAnnotations(draft)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -917,7 +862,7 @@ async fn dispatch(
                 )
                 .await
             {
-                Ok(draft) => Handled::ok(Reply::PreviewAnnotations(draft)),
+                Ok(draft) => Ok(Reply::PreviewAnnotations(draft)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -932,14 +877,14 @@ async fn dispatch(
                 .remove_preview_annotations(&session_id, ids, expected_revision)
                 .await
             {
-                Ok(draft) => Handled::ok(Reply::PreviewAnnotations(draft)),
+                Ok(draft) => Ok(Reply::PreviewAnnotations(draft)),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::SessionComponents { session_id } => Box::pin(async move {
             match session_components(state, &session_id).await {
-                Ok(instances) => Handled::ok(Reply::SessionComponents(instances)),
+                Ok(instances) => Ok(Reply::SessionComponents(instances)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -953,7 +898,7 @@ async fn dispatch(
                 .inspect(&session_id, through_round_id.as_deref())
                 .await
             {
-                Ok(inspection) => Handled::ok(Reply::SessionInspection(inspection)),
+                Ok(inspection) => Ok(Reply::SessionInspection(inspection)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -976,7 +921,7 @@ async fn dispatch(
                 )
                 .await
             {
-                Ok(page) => Handled::ok(Reply::SessionNarrative(page)),
+                Ok(page) => Ok(Reply::SessionNarrative(page)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -997,7 +942,7 @@ async fn dispatch(
                 )
                 .await
             {
-                Ok(page) => Handled::ok(Reply::SessionRounds(page)),
+                Ok(page) => Ok(Reply::SessionRounds(page)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1012,7 +957,7 @@ async fn dispatch(
                 .session_context(&session_id, through_round_id.as_deref(), token_budget)
                 .await
             {
-                Ok(context) => Handled::ok(Reply::SessionContext(context)),
+                Ok(context) => Ok(Reply::SessionContext(context)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1028,7 +973,7 @@ async fn dispatch(
                 .round_layer(&session_id, &round_id, cursor.as_deref(), limit)
                 .await
             {
-                Ok(layer) => Handled::ok(Reply::RoundLayer(layer)),
+                Ok(layer) => Ok(Reply::RoundLayer(layer)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1043,28 +988,28 @@ async fn dispatch(
                 .round_trunk(&session_id, &round_id, trunk_index)
                 .await
             {
-                Ok(trunk) => Handled::ok(Reply::RoundTrunk(trunk)),
+                Ok(trunk) => Ok(Reply::RoundTrunk(trunk)),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::BlobGet { session_id, blob } => Box::pin(async move {
             match state.sessions.blob(&session_id, &blob).await {
-                Ok(blob) => Handled::ok(Reply::Blob(blob)),
+                Ok(blob) => Ok(Reply::Blob(blob)),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::RoundTrunkBatchGet { session_id, refs } => Box::pin(async move {
             match state.sessions.round_trunks(&session_id, &refs).await {
-                Ok(trunks) => Handled::ok(Reply::RoundTrunks(trunks)),
+                Ok(trunks) => Ok(Reply::RoundTrunks(trunks)),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::BlobBatchGet { session_id, blobs } => Box::pin(async move {
             match state.sessions.blobs(&session_id, &blobs).await {
-                Ok(blobs) => Handled::ok(Reply::Blobs(blobs)),
+                Ok(blobs) => Ok(Reply::Blobs(blobs)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1080,10 +1025,10 @@ async fn dispatch(
             origin,
         } => Box::pin(async move {
             if text.trim().is_empty() && attachments.is_empty() {
-                return Handled::err(ErrorCode::BadRequest, "there is nothing to send");
+                return rejected(ErrorCode::BadRequest, "there is nothing to send");
             }
             if matches!(state.sessions.summary(&session_id).await, Ok(summary) if summary.history_only == Some(true)) {
-                return Handled::err(ErrorCode::BadRequest, "this is retired execution history; fork to continue");
+                return rejected(ErrorCode::BadRequest, "this is retired execution history; fork to continue");
             }
             // A stored file may only name this session's own upload. This also
             // fills `bytes` from the filesystem before the message is logged.
@@ -1101,13 +1046,13 @@ async fn dispatch(
             // it, and only a stable messageId makes a retry safe. It is not a
             // Run's notice either, so it carries no task.
             if system && message_id.is_none() {
-                return Handled::err(
+                return rejected(
                     ErrorCode::BadRequest,
                     "a system notice requires a stable messageId",
                 );
             }
             if system && task_run_id.is_some() {
-                return Handled::err(
+                return rejected(
                     ErrorCode::BadRequest,
                     "a system notice cannot carry a taskRunId",
                 );
@@ -1158,12 +1103,12 @@ async fn dispatch(
                     )
                     .await
                 {
-                    Ok(()) => Handled::ok(Reply::Ack),
+                    Ok(()) => Ok(Reply::Ack),
                     Err(error) => failed(error),
                 };
             }
             if task_run_id.is_some() {
-                return Handled::err(
+                return rejected(
                     ErrorCode::BadRequest,
                     "taskRunId requires a stable messageId",
                 );
@@ -1192,7 +1137,7 @@ async fn dispatch(
                 )
                 .await
             {
-                Ok(_) => Handled::ok(Reply::Ack),
+                Ok(_) => Ok(Reply::Ack),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1207,7 +1152,7 @@ async fn dispatch(
                 .begin_artifact(&session_id, files, metadata)
                 .await
             {
-                Ok(upload) => Handled::ok(Reply::SessionArtifactUpload(upload)),
+                Ok(upload) => Ok(Reply::SessionArtifactUpload(upload)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1224,7 +1169,7 @@ async fn dispatch(
                 .write_artifact_chunk(&session_id, &upload_id, file_index, offset, &data_base64)
                 .await
             {
-                Ok(()) => Handled::ok(Reply::Ack),
+                Ok(()) => Ok(Reply::Ack),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1238,7 +1183,7 @@ async fn dispatch(
                 .finish_artifact(&session_id, &upload_id)
                 .await
             {
-                Ok(bundle) => Handled::ok(Reply::SessionArtifact(bundle)),
+                Ok(bundle) => Ok(Reply::SessionArtifact(bundle)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1248,14 +1193,14 @@ async fn dispatch(
             upload_id,
         } => Box::pin(async move {
             match state.sessions.abort_artifact(&session_id, &upload_id).await {
-                Ok(()) => Handled::ok(Reply::Ack),
+                Ok(()) => Ok(Reply::Ack),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::SessionFork { session_id, turn_id, destination } => Box::pin(async move {
             match fork_session(state, ForkOrigin::Local(&session_id, &turn_id), destination).await {
-                Ok(summary) => Handled::ok(Reply::Session(summary)),
+                Ok(summary) => Ok(Reply::Session(summary)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1265,14 +1210,14 @@ async fn dispatch(
             turn_id,
         } => Box::pin(async move {
             match state.sessions.fork_export(&session_id, &turn_id).await {
-                Ok(transfer) => Handled::ok(Reply::ForkTransfer(transfer)),
+                Ok(transfer) => Ok(Reply::ForkTransfer(transfer)),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::SessionForkImport { transfer, destination } => Box::pin(async move {
             match fork_session(state, ForkOrigin::Transfer(transfer), destination).await {
-                Ok(summary) => Handled::ok(Reply::Session(summary)),
+                Ok(summary) => Ok(Reply::Session(summary)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1290,7 +1235,7 @@ async fn dispatch(
                 .list_imports(&workspace_id, workspace.root, limit)
                 .await
             {
-                Ok(listing) => Handled::ok(Reply::SessionImports(listing)),
+                Ok(listing) => Ok(Reply::SessionImports(listing)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1308,35 +1253,35 @@ async fn dispatch(
                 .import(&workspace_id, workspace.root, &candidate_id)
                 .await
             {
-                Ok(summary) => Handled::ok(Reply::Session(summary)),
+                Ok(summary) => Ok(Reply::Session(summary)),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::SessionInterrupt { session_id } => Box::pin(async move {
             match state.sessions.interrupt(&session_id).await {
-                Ok(()) => Handled::ok(Reply::Ack),
+                Ok(()) => Ok(Reply::Ack),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::SessionClose { session_id } => Box::pin(async move {
             match state.sessions.close(&session_id).await {
-                Ok(()) => Handled::ok(Reply::Ack),
+                Ok(()) => Ok(Reply::Ack),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::SessionUpdateMeta { session_id, patch } => Box::pin(async move {
             match state.sessions.update_meta(&session_id, patch).await {
-                Ok(summary) => Handled::ok(Reply::Session(summary)),
+                Ok(summary) => Ok(Reply::Session(summary)),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::SessionDelete { session_id } => Box::pin(async move {
             match state.sessions.delete(&session_id).await {
-                Ok(()) => Handled::ok(Reply::Ack),
+                Ok(()) => Ok(Reply::Ack),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1373,7 +1318,7 @@ async fn dispatch(
                     let providers = state.providers().await;
                     return match state.sessions.switch_agent(&session_id, target, &providers).await
                     {
-                        Ok(summary) => Handled::ok(Reply::Session(summary)),
+                        Ok(summary) => Ok(Reply::Session(summary)),
                         Err(error) => failed(error),
                     };
                 }
@@ -1394,7 +1339,7 @@ async fn dispatch(
                 .configure_runtime(&session_id, change, &providers)
                 .await
             {
-                Ok(()) => Handled::ok(Reply::Ack),
+                Ok(()) => Ok(Reply::Ack),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1416,7 +1361,7 @@ async fn dispatch(
                 .switch_agent(&session_id, target, &providers)
                 .await
             {
-                Ok(summary) => Handled::ok(Reply::Session(summary)),
+                Ok(summary) => Ok(Reply::Session(summary)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1437,14 +1382,14 @@ async fn dispatch(
             match crate::agent_routing::route_session(state, &session_id, Some(tags), media_tags)
                 .await
             {
-                Ok(summary) => Handled::ok(Reply::Session(summary)),
+                Ok(summary) => Ok(Reply::Session(summary)),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::SessionAsk { session_id, request_id, title, questions } => Box::pin(async move {
             if caller.session_controller_id().is_some_and(|id| id != session_id) {
-                return Handled::err(ErrorCode::Forbidden, "会话里的 Agent 只能为自己的会话提问");
+                return rejected(ErrorCode::Forbidden, "会话里的 Agent 只能为自己的会话提问");
             }
             let request = genehub_proto::PermissionRequest {
                 id: request_id, title, kind: genehub_proto::PermissionRequestKind::Question,
@@ -1454,9 +1399,9 @@ async fn dispatch(
             // Stopping the caller's CLI may disconnect its RPC. The saved
             // obligation and cleanup must outlive that connection.
             match tokio::spawn(async move { owned.sessions.request_conversation_question(&session_id, request).await }).await {
-                Ok(Ok(())) => Handled::ok(Reply::Ack),
+                Ok(Ok(())) => Ok(Reply::Ack),
                 Ok(Err(error)) => failed(error),
-                Err(_) => Handled::err(ErrorCode::Internal, "提问操作意外中止"),
+                Err(_) => rejected(ErrorCode::Internal, "提问操作意外中止"),
             }
         }).await,
 
@@ -1477,7 +1422,7 @@ async fn dispatch(
                 && (caller.session_controller_id().is_some()
                     || !matches!(outcome, genehub_proto::PermissionOutcome::Canceled))
             {
-                return Handled::err(ErrorCode::Forbidden, "provider 配置须由 Human 通过专用提交入口确认；普通会话答案不能保存密钥或授予配置权限");
+                return rejected(ErrorCode::Forbidden, "provider 配置须由 Human 通过专用提交入口确认；普通会话答案不能保存密钥或授予配置权限");
             }
             // A tool permission is addressed to the Human. A Session
             // Controller (the Agent's own CLI or another Agent) must not be
@@ -1485,7 +1430,7 @@ async fn dispatch(
             if kind == Some(genehub_proto::PermissionRequestKind::Permission)
                 && caller.session_controller_id().is_some()
             {
-                return Handled::err(
+                return rejected(
                     ErrorCode::Forbidden,
                     "Agent/CLI 不能替用户批准工具权限",
                 );
@@ -1498,7 +1443,7 @@ async fn dispatch(
                     && (caller.session_controller_id() == Some(session_id.as_str()))))
                 && matches!(caller, crate::authz::Principal::SessionController { .. })
             {
-                return Handled::err(
+                return rejected(
                     ErrorCode::Forbidden,
                     "Agent/CLI 不能替用户回答问题或确认计划",
                 );
@@ -1509,12 +1454,12 @@ async fn dispatch(
                 .respond_permission(&session_id, &request_id, outcome, &providers)
                 .await
             {
-                Ok(()) => Handled::ok(Reply::Ack),
+                Ok(()) => Ok(Reply::Ack),
                 Err(error) => failed(error),
             }
         }).await,
 
-        Request::CallerAuthority => Handled::ok(Reply::CallerAuthority(caller.authority())),
+        Request::CallerAuthority => Ok(Reply::CallerAuthority(caller.authority())),
         Request::ProviderList => {
             let config = state.config.read().await;
             let providers = config.agents.providers.iter().map(|(id, provider)| {
@@ -1529,36 +1474,36 @@ async fn dispatch(
                     problem: None,
                 }
             }).collect();
-            Handled::ok(Reply::Providers(providers))
+            Ok(Reply::Providers(providers))
         },
         Request::ProviderOperation { session_id, operation } => Box::pin(async move {
             // Preparation stops its calling execution; do not tie it to the old CLI future.
             let state = state.clone();
             match tokio::spawn(async move { crate::provider_control::execute(&state, &session_id, operation).await }).await {
-                Ok(Ok(receipt)) => Handled::ok(Reply::ProviderOperation(receipt)),
+                Ok(Ok(receipt)) => Ok(Reply::ProviderOperation(receipt)),
                 Ok(Err(error)) => {
                     if error.is::<crate::session::manager::SessionMissing>() { failed(error) }
                     else if error.root_cause().is::<std::io::Error>() || error.root_cause().is::<serde_json::Error>() {
-                        Handled::err(ErrorCode::Internal, "配置操作存储不可用；请检查原操作回执后重试，不会盲目重复保存")
-                    } else { Handled::err(ErrorCode::BadRequest, error.to_string()) }
+                        rejected(ErrorCode::Internal, "配置操作存储不可用；请检查原操作回执后重试，不会盲目重复保存")
+                    } else { rejected(ErrorCode::BadRequest, error.to_string()) }
                 },
-                Err(_) => Handled::err(ErrorCode::Internal, "配置请求处理意外中止；请读取原操作回执"),
+                Err(_) => rejected(ErrorCode::Internal, "配置请求处理意外中止；请读取原操作回执"),
             }
         }).await,
 
         Request::SettingsGet => Box::pin(async move {
-            Handled::ok(Reply::Settings(state.settings().await))
+            Ok(Reply::Settings(state.settings().await))
         }).await,
 
         Request::SettingsSetAgentPreferences { preferences } => Box::pin(async move {
             match state.set_agent_preferences(preferences).await {
-                Ok(settings) => Handled::ok(Reply::Settings(settings)),
+                Ok(settings) => Ok(Reply::Settings(settings)),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::SpeechCapabilities => Box::pin(async move {
-            Handled::ok(Reply::SpeechCapabilities(state.speech_capabilities().await))
+            Ok(Reply::SpeechCapabilities(state.speech_capabilities().await))
         }).await,
 
         Request::SpeechSettingsSetQwen3 {
@@ -1580,26 +1525,26 @@ async fn dispatch(
                 )
                 .await
             {
-                Ok(settings) => Handled::ok(Reply::Settings(settings)),
+                Ok(settings) => Ok(Reply::Settings(settings)),
                 Err(error) => failed(error),
             }
         }).await,
 
         Request::SpeechRuntimeProbe => Box::pin(async move {
-            Handled::ok(Reply::SpeechRuntimeStatus(
+            Ok(Reply::SpeechRuntimeStatus(
                 state.probe_speech_runtime().await,
             ))
         }).await,
 
         Request::SpeechRuntimeConfigure { command, args } => Box::pin(async move {
             if transport != TransportKind::Loopback {
-                Handled::err(
+                rejected(
                     ErrorCode::Forbidden,
                     "语音 runtime 只能由这台电脑上的本地用户注册或移除",
                 )
             } else {
                 match state.configure_speech_runtime(command, args).await {
-                    Ok(capabilities) => Handled::ok(Reply::SpeechCapabilities(capabilities)),
+                    Ok(capabilities) => Ok(Reply::SpeechCapabilities(capabilities)),
                     Err(error) => failed(error),
                 }
             }
@@ -1618,7 +1563,7 @@ async fn dispatch(
             )
             .await
             {
-                Ok(context) => Handled::ok(Reply::SpeechContext(context)),
+                Ok(context) => Ok(Reply::SpeechContext(context)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1645,7 +1590,7 @@ async fn dispatch(
             )
             .await
             {
-                Ok(receipt) => Handled::ok(Reply::SpeechFeedbackReceipt(receipt)),
+                Ok(receipt) => Ok(Reply::SpeechFeedbackReceipt(receipt)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1673,7 +1618,7 @@ async fn dispatch(
                 )
                 .await
             {
-                Ok(settings) => Handled::ok(Reply::Settings(settings)),
+                Ok(settings) => Ok(Reply::Settings(settings)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1684,7 +1629,7 @@ async fn dispatch(
             // this for is the daemon's or an agent's, and both land there.
             let name = name.unwrap_or_else(|| "daemon.log".to_string());
             match crate::logs::tail(&dir, &name, crate::logs::DEFAULT_TAIL_BYTES) {
-                Ok(text) => Handled::ok(Reply::Log(genehub_proto::LogTail {
+                Ok(text) => Ok(Reply::Log(genehub_proto::LogTail {
                     path: dir.join(&name).display().to_string(),
                     name,
                     text,
@@ -1700,7 +1645,7 @@ async fn dispatch(
         Request::DiagnosticsSnapshot => Box::pin(async move {
             let hub = hub_status(state).await;
             let remote = remote_status(state).await;
-            Handled::ok(Reply::Diagnostics(state.diagnostics.snapshot(
+            Ok(Reply::Diagnostics(state.diagnostics.snapshot(
                 &state.version,
                 &hub,
                 &remote,
@@ -1709,8 +1654,8 @@ async fn dispatch(
 
         Request::UpdateCheck => Box::pin(async move {
             match crate::host_update::check() {
-                Ok(status) => Handled::ok(Reply::Update(status)),
-                Err(message) => Handled::err(ErrorCode::Unsupported, message),
+                Ok(status) => Ok(Reply::Update(status)),
+                Err(message) => rejected(ErrorCode::Unsupported, message),
             }
         }).await,
 
@@ -1721,7 +1666,7 @@ async fn dispatch(
             // line, and the question here is whether the machine's
             // binaries need replacing.
             let app_version = crate::version::app_version();
-            Handled::ok(Reply::Update(
+            Ok(Reply::Update(
                 crate::updates::check(&manifest_url, &app_version).await,
             ))
         }).await,
@@ -1730,34 +1675,34 @@ async fn dispatch(
             match crate::host_update::apply("web") {
                 Ok(()) => {
                     state.reload.notify_waiters();
-                    Handled::ok(Reply::UpdateDownload(state.updates.state()))
+                    Ok(Reply::UpdateDownload(state.updates.state()))
                 }
-                Err(message) => Handled::err(ErrorCode::Unsupported, message),
+                Err(message) => rejected(ErrorCode::Unsupported, message),
             }
         }).await,
 
         Request::UpdateDismiss => Box::pin(async move {
-            Handled::ok(Reply::UpdateDownload(state.updates.dismiss()))
+            Ok(Reply::UpdateDownload(state.updates.dismiss()))
         }).await,
 
         Request::SettingsForgetProvider { provider_id } => Box::pin(async move {
             match state.forget_provider(&provider_id).await {
-                Ok(settings) => Handled::ok(Reply::Settings(settings)),
+                Ok(settings) => Ok(Reply::Settings(settings)),
                 Err(error) => failed(error),
             }
         }).await,
 
-        Request::HubStatus => Box::pin(async move { Handled::ok(Reply::HubStatus(hub_status(state).await)) }).await,
+        Request::HubStatus => Box::pin(async move { Ok(Reply::HubStatus(hub_status(state).await)) }).await,
 
         Request::HubPair {
             hub_url,
             display_name,
         } => Box::pin(async move {
             let Some(link) = state.link.get() else {
-                return Handled::err(ErrorCode::Internal, "the daemon is still starting up");
+                return rejected(ErrorCode::Internal, "the daemon is still starting up");
             };
             match link.pair(&hub_url, display_name).await {
-                Ok(status) => Handled::ok(Reply::HubStatus(status)),
+                Ok(status) => Ok(Reply::HubStatus(status)),
                 Err(error) => {
                     // Being already paired is the user's situation to fix, not
                     // a fault, so it comes back as a conflict rather than a 500.
@@ -1767,7 +1712,7 @@ async fn dispatch(
                     } else {
                         ErrorCode::Internal
                     };
-                    Handled::err(code, message)
+                    rejected(code, message)
                 }
             }
         }).await,
@@ -1777,10 +1722,10 @@ async fn dispatch(
             display_name,
         } => Box::pin(async move {
             let Some(link) = state.link.get() else {
-                return Handled::err(ErrorCode::Internal, "the daemon is still starting up");
+                return rejected(ErrorCode::Internal, "the daemon is still starting up");
             };
             match link.trial(&hub_url, display_name).await {
-                Ok((status, trial)) => Handled::ok(Reply::HubClaim {
+                Ok((status, trial)) => Ok(Reply::HubClaim {
                     status,
                     claim: trial,
                 }),
@@ -1791,17 +1736,17 @@ async fn dispatch(
                     } else {
                         ErrorCode::Internal
                     };
-                    Handled::err(code, message)
+                    rejected(code, message)
                 }
             }
         }).await,
 
         Request::HubClaimLink => Box::pin(async move {
             let Some(link) = state.link.get() else {
-                return Handled::err(ErrorCode::Internal, "the daemon is still starting up");
+                return rejected(ErrorCode::Internal, "the daemon is still starting up");
             };
             match link.claim_link().await {
-                Ok(trial) => Handled::ok(Reply::HubClaim {
+                Ok(trial) => Ok(Reply::HubClaim {
                     status: link.status().await,
                     claim: trial,
                 }),
@@ -1812,22 +1757,22 @@ async fn dispatch(
         Request::HubMachines => Box::pin(async move {
             match state.link.get() {
                 Some(link) => match link.machines().await {
-                    Ok(machines) => Handled::ok(Reply::HubMachines(machines)),
+                    Ok(machines) => Ok(Reply::HubMachines(machines)),
                     Err(error) => failed(error),
                 },
                 // Still starting up is not "you have no machines", but a switcher
                 // showing an error for the second it takes would be worse than one
                 // that fills in a moment later.
-                None => Handled::ok(Reply::HubMachines(Vec::new())),
+                None => Ok(Reply::HubMachines(Vec::new())),
             }
         }).await,
 
         Request::HubConnect { machine_id } => Box::pin(async move {
             let Some(link) = state.link.get() else {
-                return Handled::err(ErrorCode::Internal, "the daemon is still starting up");
+                return rejected(ErrorCode::Internal, "the daemon is still starting up");
             };
             match link.connect(&machine_id).await {
-                Ok(ticket) => Handled::ok(Reply::HubTicket(ticket)),
+                Ok(ticket) => Ok(Reply::HubTicket(ticket)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1835,32 +1780,32 @@ async fn dispatch(
         Request::HubUnpair => Box::pin(async move {
             match state.link.get() {
                 Some(link) => match link.unpair().await {
-                    Ok(()) => Handled::ok(Reply::HubStatus(genehub_proto::HubStatus::Unpaired)),
+                    Ok(()) => Ok(Reply::HubStatus(genehub_proto::HubStatus::Unpaired)),
                     Err(error) => failed(error),
                 },
-                None => Handled::ok(Reply::HubStatus(genehub_proto::HubStatus::Unpaired)),
+                None => Ok(Reply::HubStatus(genehub_proto::HubStatus::Unpaired)),
             }
         }).await,
 
         Request::DeviceList => Box::pin(async move {
             let (devices, remote) = device_view(state).await;
-            Handled::ok(Reply::Devices { devices, remote })
+            Ok(Reply::Devices { devices, remote })
         }).await,
 
         Request::DeviceInvite(scope) => Box::pin(async move {
             if scope.is_some() {
-                return Handled::err(ErrorCode::BadRequest, "restricted invitations are no longer supported; pair for full machine access or use a preview share");
+                return rejected(ErrorCode::BadRequest, "restricted invitations are no longer supported; pair for full machine access or use a preview share");
             }
             let mut invite = state.devices.invite();
             invite.rendezvous_url = remote_status(state).await.rendezvous_url;
-            Handled::ok(Reply::Invite(invite))
+            Ok(Reply::Invite(invite))
         }).await,
 
         // The protocol-v3 peer handshake authenticates an invitation before
         // this call exists. `handle_call` consumes the invitation on that narrow
         // bootstrap endpoint; an ordinary authenticated peer cannot claim one.
         Request::DeviceClaim { .. } => Box::pin(async move {
-            Handled::err(
+            rejected(
                 ErrorCode::Unauthorized,
                 "配对邀请只能在对应的加密引导连接中兑换",
             )
@@ -1868,7 +1813,7 @@ async fn dispatch(
 
         Request::DeviceRevoke { device_id } => Box::pin(async move {
             match state.devices.revoke(&device_id) {
-                Ok(_) => Handled::ok(Reply::Devices {
+                Ok(_) => Ok(Reply::Devices {
                     devices: state.devices.list(),
                     remote: remote_status(state).await,
                 }),
@@ -1882,21 +1827,21 @@ async fn dispatch(
             channel_count,
         } => Box::pin(async move {
             let Some(remote) = state.remote.get() else {
-                return Handled::err(ErrorCode::Internal, "the daemon is still starting up");
+                return rejected(ErrorCode::Internal, "the daemon is still starting up");
             };
             match remote.set_channels(&relay_url, join_token, channel_count.unwrap_or(1)).await {
-                Ok(status) => Handled::ok(Reply::RemoteAccess(status)),
-                Err(error) => Handled::err(ErrorCode::BadRequest, format!("{error:#}")),
+                Ok(status) => Ok(Reply::RemoteAccess(status)),
+                Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
             }
         }).await,
 
         Request::DeviceRemoteDetach => Box::pin(async move {
             match state.remote.get() {
                 Some(remote) => match remote.clear().await {
-                    Ok(status) => Handled::ok(Reply::RemoteAccess(status)),
+                    Ok(status) => Ok(Reply::RemoteAccess(status)),
                     Err(error) => failed(error),
                 },
-                None => Handled::ok(Reply::RemoteAccess(genehub_proto::RemoteAccess {
+                None => Ok(Reply::RemoteAccess(genehub_proto::RemoteAccess {
                     relay_url: None,
                     rendezvous_url: None,
                     channels: None,
@@ -1906,30 +1851,30 @@ async fn dispatch(
         }).await,
 
         Request::AccessList => Box::pin(async move {
-            Handled::ok(Reply::Access(crate::access::report(state).await))
+            Ok(Reply::Access(crate::access::report(state).await))
         }).await,
         Request::AccessRequest { ids } => Box::pin(async move {
-            Handled::ok(Reply::AccessSetup(crate::access::request(state, ids).await))
+            Ok(Reply::AccessSetup(crate::access::request(state, ids).await))
         }).await,
         Request::FileAccessList => Box::pin(async move {
-            Handled::ok(Reply::FileAccess(crate::file_access::info(&*state.config.read().await)))
+            Ok(Reply::FileAccess(crate::file_access::info(&*state.config.read().await)))
         }).await,
         Request::FileAccessConfigure { expected_revision, additional_directories } => Box::pin(async move {
             match crate::file_access::configure(state, &expected_revision, additional_directories).await {
-                Ok(info) => Handled::ok(Reply::FileAccess(info)),
-                Err(error) if error.to_string().contains("revision conflict") => Handled::err(ErrorCode::Conflict, error.to_string()),
-                Err(error) => Handled::err(ErrorCode::BadRequest, error.to_string()),
+                Ok(info) => Ok(Reply::FileAccess(info)),
+                Err(error) if error.to_string().contains("revision conflict") => rejected(ErrorCode::Conflict, error.to_string()),
+                Err(error) => rejected(ErrorCode::BadRequest, error.to_string()),
             }
         }).await,
         Request::WorkspaceList => Box::pin(async move {
             // Discovery is maintained independently. A sidebar/Team query must
             // never pay for recursively resolving every Space on disk.
-            Handled::ok(Reply::Workspaces(state.workspaces.list().await))
+            Ok(Reply::Workspaces(state.workspaces.list().await))
         }).await,
 
         Request::WorkspaceOpen { root } => Box::pin(async move {
             match state.workspaces.open_with_children(Path::new(&root)).await {
-                Ok(workspace) => Handled::ok(Reply::Workspace(workspace)),
+                Ok(workspace) => Ok(Reply::Workspace(workspace)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1940,7 +1885,7 @@ async fn dispatch(
                 .add_root(&workspace_id, Path::new(&root))
                 .await
             {
-                Ok(workspace) => Handled::ok(Reply::Workspace(workspace)),
+                Ok(workspace) => Ok(Reply::Workspace(workspace)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1948,13 +1893,13 @@ async fn dispatch(
         Request::WorkspaceCreate { root, name } => Box::pin(async move {
             let path = crate::guest_paths::guest_path(Path::new(&root));
             if let Err(error) = std::fs::create_dir_all(&path) {
-                return Handled::err(
+                return rejected(
                     ErrorCode::BadRequest,
                     format!("could not create {root}: {error}"),
                 );
             }
             match state.workspaces.open(&path, Some(name)).await {
-                Ok(workspace) => Handled::ok(Reply::Workspace(workspace)),
+                Ok(workspace) => Ok(Reply::Workspace(workspace)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -1967,9 +1912,9 @@ async fn dispatch(
             let (_current, _canonical_root, plan_digest) =
                 match agent_space_change_facts(state, &workspace_id, expected_revision, &operation).await {
                     Ok(facts) => facts,
-                    Err(error) => return Handled::err(ErrorCode::Conflict, format!("{error:#}")),
+                    Err(error) => return rejected(ErrorCode::Conflict, format!("{error:#}")),
                 };
-            Handled::ok(Reply::AgentSpaceChangePlan(
+            Ok(Reply::AgentSpaceChangePlan(
                 genehub_proto::AgentSpaceChangePlan {
                     schema: "genehub.agent-space-change-plan.v1".into(),
                     workspace_id,
@@ -1992,7 +1937,7 @@ async fn dispatch(
                 id, expected_revision, &operation, plan_digest.as_deref()
             )).transpose() {
                 Ok(action) => action,
-                Err(error) => return Handled::err(ErrorCode::BadRequest, error.to_string()),
+                Err(error) => return rejected(ErrorCode::BadRequest, error.to_string()),
             };
             let guard = async {
                 guard_agent_space_mutation(state, &workspace_id, &operation).await
@@ -2001,25 +1946,25 @@ async fn dispatch(
             match state.workspaces.configure_agent_space(
                 &workspace_id, expected_revision, &operation, action, guard,
             ).await {
-                Ok(workspace) => Handled::ok(Reply::Workspace(workspace)),
+                Ok(workspace) => Ok(Reply::Workspace(workspace)),
                 Err(error) if error.is::<AgentSpaceConflict>() => {
-                    Handled::err(ErrorCode::Conflict, error.to_string())
+                    rejected(ErrorCode::Conflict, error.to_string())
                 }
-                Err(error) => Handled::err(ErrorCode::BadRequest, format!("{error:#}")),
+                Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
             }
         }).await,
 
         Request::AgentSpaceChildren { workspace_id } => Box::pin(async move {
             match state.workspaces.schedulable_children(&workspace_id).await {
-                Ok(children) => Handled::ok(Reply::Workspaces(children)),
-                Err(error) => Handled::err(ErrorCode::BadRequest, format!("{error:#}")),
+                Ok(children) => Ok(Reply::Workspaces(children)),
+                Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
             }
         }).await,
 
         Request::WorkspaceRename { workspace_id, name } => Box::pin(async move {
             match state.workspaces.rename(&workspace_id, &name).await {
-                Ok(workspace) => Handled::ok(Reply::Workspace(workspace)),
-                Err(error) => Handled::err(ErrorCode::BadRequest, format!("{error:#}")),
+                Ok(workspace) => Ok(Reply::Workspace(workspace)),
+                Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
             }
         }).await,
 
@@ -2029,7 +1974,7 @@ async fn dispatch(
         } => Box::pin(async move {
             let planned = match state.workspaces.removal_plan(&workspace_id).await {
                 Ok(planned) => planned,
-                Err(error) => return Handled::err(ErrorCode::BadRequest, format!("{error:#}")),
+                Err(error) => return rejected(ErrorCode::BadRequest, format!("{error:#}")),
             };
             // Removing stops the project without terminating it: nothing is
             // written into it, and anything restarted meanwhile is caught by
@@ -2038,7 +1983,7 @@ async fn dispatch(
             if stop {
                 state.hooks.stop(&planned);
                 if let Err(error) = state.sessions.stop_workspaces(&planned).await {
-                    return Handled::err(
+                    return rejected(
                         ErrorCode::Conflict,
                         format!("有会话未能停下（{error:#}），暂未移除；请稍后重试移除。"),
                     );
@@ -2049,7 +1994,7 @@ async fn dispatch(
                 Err(error) => return failed(error),
             };
             if blocked {
-                return Handled::err(
+                return rejected(
                     ErrorCode::Conflict,
                     if stop {
                         "项目里仍有会话在运行或等待交互（可能由另一个版本的 GeneHub 打开着），暂未移除；请在那边处理后再重试移除。"
@@ -2064,32 +2009,30 @@ async fn dispatch(
                         state.hooks.stop(&planned);
                     }
                     tracing::info!(workspace = %workspace_id, ?caller, members = planned.len(), stop, "workspace.remove");
-                    Handled::ok(Reply::Workspaces(workspaces))
+                    Ok(Reply::Workspaces(workspaces))
                 }
-                Err(error) => Handled::err(ErrorCode::BadRequest, format!("{error:#}")),
+                Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
             }
         }).await,
 
         Request::WorkspaceTerminate { workspace_id } => Box::pin(async move {
-            if let Err(error) = terminate_project(state, caller, &workspace_id).await {
-                return Handled { reply: Err(error), effect: SideEffect::None };
-            }
-            Handled::ok(Reply::Workspaces(state.workspaces.list().await))
+            terminate_project(state, caller, &workspace_id).await?;
+            Ok(Reply::Workspaces(state.workspaces.list().await))
         }).await,
 
         Request::WorkspaceResume { workspace_id } => Box::pin(async move {
             match state.workspaces.set_terminated(&workspace_id, false).await {
                 Ok(planned) => {
                     tracing::info!(workspace = %workspace_id, ?caller, members = planned.len(), "workspace.resume");
-                    Handled::ok(Reply::Workspaces(state.workspaces.list().await))
+                    Ok(Reply::Workspaces(state.workspaces.list().await))
                 }
-                Err(error) => Handled::err(ErrorCode::BadRequest, format!("{error:#}")),
+                Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
             }
         }).await,
 
         Request::DirectoryList { path } => Box::pin(async move {
             match crate::workspace::list_directory(path.as_deref().map(Path::new)) {
-                Ok(listing) => Handled::ok(Reply::Directory(listing)),
+                Ok(listing) => Ok(Reply::Directory(listing)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -2098,7 +2041,7 @@ async fn dispatch(
             match crate::workspace::mkdir_directory(Path::new(&parent), &name) {
                 Ok(listing) => {
                     tracing::info!(%parent, %name, "directory.mkdir");
-                    Handled::ok(Reply::Directory(listing))
+                    Ok(Reply::Directory(listing))
                 }
                 Err(error) => failed(error),
             }
@@ -2114,7 +2057,7 @@ async fn dispatch(
                 .tree(&workspace_id, path.as_deref(), depth.unwrap_or(2).min(8))
                 .await
             {
-                Ok(tree) => Handled::ok(Reply::FileTree(tree)),
+                Ok(tree) => Ok(Reply::FileTree(tree)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -2131,7 +2074,7 @@ async fn dispatch(
             match files::write(&target.root, &target.absolute, &content) {
                 Ok(()) => {
                     state.workspace_views.changed(&workspace_id);
-                    Handled::ok(Reply::Ack)
+                    Ok(Reply::Ack)
                 }
                 Err(error) => failed(error),
             }
@@ -2146,7 +2089,7 @@ async fn dispatch(
                 Ok(()) => {
                     tracing::info!(%workspace_id, %path, "file.mkdir");
                     state.workspace_views.changed(&workspace_id);
-                    Handled::ok(Reply::Ack)
+                    Ok(Reply::Ack)
                 }
                 Err(error) => failed(error),
             }
@@ -2172,7 +2115,7 @@ async fn dispatch(
                     %to,
                     "file.copy refused: must stay inside the same workspace root"
                 );
-                return Handled::err(
+                return rejected(
                     ErrorCode::BadRequest,
                     "copy must stay inside the same workspace root",
                 );
@@ -2181,7 +2124,7 @@ async fn dispatch(
                 Ok(()) => {
                     tracing::info!(%workspace_id, %from, %to, "file.copy");
                     state.workspace_views.changed(&workspace_id);
-                    Handled::ok(Reply::Ack)
+                    Ok(Reply::Ack)
                 }
                 Err(error) => failed(error),
             }
@@ -2207,7 +2150,7 @@ async fn dispatch(
                     %to,
                     "file.move refused: must stay inside the same workspace root"
                 );
-                return Handled::err(
+                return rejected(
                     ErrorCode::BadRequest,
                     "move must stay inside the same workspace root",
                 );
@@ -2216,7 +2159,7 @@ async fn dispatch(
                 Ok(()) => {
                     tracing::info!(%workspace_id, %from, %to, "file.move");
                     state.workspace_views.changed(&workspace_id);
-                    Handled::ok(Reply::Ack)
+                    Ok(Reply::Ack)
                 }
                 Err(error) => failed(error),
             }
@@ -2237,7 +2180,7 @@ async fn dispatch(
             match deletion {
                 Ok(()) => {
                     tracing::info!(%workspace_id, count = paths.len(), "file.delete");
-                    Handled::ok(Reply::Ack)
+                    Ok(Reply::Ack)
                 }
                 Err(error) => failed(error),
             }
@@ -2249,7 +2192,7 @@ async fn dispatch(
                 Err(error) => return failed(error),
             };
             match git::status(&workspace.root).await {
-                Ok(status) => Handled::ok(Reply::GitStatus(status)),
+                Ok(status) => Ok(Reply::GitStatus(status)),
                 Err(error) => failed(error),
             }
         }).await,
@@ -2260,7 +2203,7 @@ async fn dispatch(
                 Err(error) => return failed(error),
             };
             match git::diff(&workspace.root, path.as_deref()).await {
-                Ok(diff) => Handled::ok(Reply::GitDiff { diff }),
+                Ok(diff) => Ok(Reply::GitDiff { diff }),
                 Err(error) => failed(error),
             }
         }).await,
@@ -2277,7 +2220,7 @@ async fn dispatch(
             match git::commit(&workspace.root, &message, &paths).await {
                 Ok(commit) => {
                     state.workspace_views.changed(&workspace_id);
-                    Handled::ok(Reply::GitCommit { commit })
+                    Ok(Reply::GitCommit { commit })
                 }
                 Err(error) => failed(error),
             }
@@ -2285,7 +2228,7 @@ async fn dispatch(
 
         Request::ProcessList => Box::pin(async move {
             match crate::dataplane::service_preview::process_snapshot(state, caller, None).await {
-                Ok(rows) => Handled::ok(Reply::Processes(rows)),
+                Ok(rows) => Ok(Reply::Processes(rows)),
                 Err(e) => failed(e),
             }
         }).await,
@@ -2297,7 +2240,7 @@ async fn dispatch(
             )
             .await
             {
-                Ok(rows) => Handled::ok(Reply::Processes(rows)),
+                Ok(rows) => Ok(Reply::Processes(rows)),
                 Err(e) => failed(e),
             }
         }).await,
@@ -2314,21 +2257,21 @@ async fn dispatch(
             )
             .await
             {
-                Ok(()) => Handled::ok(Reply::Ack),
+                Ok(()) => Ok(Reply::Ack),
                 Err(e) => failed(e),
             }
         }).await,
         Request::ProcessKill { session_id, pid } => Box::pin(async move {
             match state.processes.stop(&session_id, pid).await {
-                crate::processes::Stopped::Yes => Handled::ok(Reply::Ack),
+                crate::processes::Stopped::Yes => Ok(Reply::Ack),
                 // One answer for "no such session" and for "not that
                 // session's", so that a caller who guessed a pid learns only
                 // that the guess was refused.
-                crate::processes::Stopped::NotThisSession => Handled::err(
+                crate::processes::Stopped::NotThisSession => rejected(
                     ErrorCode::NotFound,
                     format!("no process {pid} belongs to {session_id}"),
                 ),
-                crate::processes::Stopped::Unknown => Handled::err(
+                crate::processes::Stopped::Unknown => rejected(
                     ErrorCode::Internal,
                     "this machine could not be asked what is running",
                 ),
@@ -2336,7 +2279,7 @@ async fn dispatch(
         }).await,
         Request::ProcessKillAll { session_id } => Box::pin(async move {
             state.processes.stop_all(&session_id).await;
-            Handled::ok(Reply::Ack)
+            Ok(Reply::Ack)
         }).await,
 
     }
@@ -2484,7 +2427,7 @@ mod tests {
             "a workspace resource path must name its root handle",
         ] {
             let handled = failed(anyhow::anyhow!(message));
-            match handled.reply {
+            match handled {
                 Err(error) => assert_eq!(error.code, ErrorCode::Forbidden),
                 Ok(_) => panic!("expected an error"),
             }
@@ -2494,7 +2437,7 @@ mod tests {
     #[test]
     fn a_missing_entity_is_reported_as_not_found() {
         let handled = failed(anyhow::anyhow!("no such session: s1"));
-        match handled.reply {
+        match handled {
             Err(error) => assert_eq!(error.code, ErrorCode::NotFound),
             Ok(_) => panic!("expected an error"),
         }
@@ -2503,7 +2446,7 @@ mod tests {
     #[test]
     fn a_missing_session_classifies_by_type_not_by_wording() {
         let handled = failed(crate::session::manager::SessionMissing("s1".to_string()).into());
-        match handled.reply {
+        match handled {
             Err(error) => {
                 assert_eq!(error.code, ErrorCode::NotFound);
                 assert_eq!(error.message, "会话不存在：s1");
@@ -2531,7 +2474,7 @@ mod tests {
             ),
         ] {
             let handled = failed(anyhow::anyhow!(message));
-            match handled.reply {
+            match handled {
                 Err(error) => assert_eq!(error.code, expected, "{message}"),
                 Ok(_) => panic!("expected an error for {message}"),
             }

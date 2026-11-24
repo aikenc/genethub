@@ -1259,25 +1259,15 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
     // starts and finishes between the two calls would otherwise be invisible.
     let mut seq = 0;
     if run.wait {
-        rpc.watch_events().await.map_err(query::rpc_error)?;
-        let Reply::Subscribed {
-            snapshot,
-            replayed,
-            reset,
-        } = rpc
-            .call(Request::Subscribe {
+        let (snapshot, replayed, reset) = rpc
+            .follow_live(genehub_proto::LiveOpen {
                 recent_rounds: None,
                 session_id: session.id.clone(),
                 since_seq: run.since_seq,
                 expand_last_round: false,
             })
             .await
-            .map_err(query::rpc_error)?
-        else {
-            return Err(CliFailure::protocol(
-                "the daemon answered subscribe with something other than a subscription",
-            ));
-        };
+            .map_err(query::rpc_error)?;
         seq = snapshot.seq;
         opened(&session, &snapshot, run.session_id.is_some());
         // Only meaningful to a caller that asked to resume from a point: on a

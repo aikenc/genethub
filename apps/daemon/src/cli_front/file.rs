@@ -358,15 +358,9 @@ async fn open(from: &str, request: &FileReadRequest) -> Result<Opened, Stop> {
 async fn open_on(rpc: Rpc, request: &FileReadRequest) -> Result<Opened, Stop> {
     let metadata = serde_json::to_value(request).map_err(|error| Stop::Fatal(error.to_string()))?;
     let (head, stream) = rpc
-        .open_data_stream("file.read", metadata)
+        .open_exchange("file.read", metadata, Vec::new())
         .await
         .map_err(classify)?;
-    if head.status != 200 {
-        return Err(Stop::Retry(format!(
-            "the source answered file.read with status {}",
-            head.status
-        )));
-    }
     let parsed = serde_json::from_value(head.metadata)
         .map_err(|error| Stop::Fatal(format!("unreadable file.read answer: {error}")))?;
     Ok(Opened {

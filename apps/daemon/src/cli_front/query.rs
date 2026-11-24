@@ -26,6 +26,8 @@ fn mutates(name: &str) -> bool {
     matches!(
         name,
         "shell"
+            | "call"
+            | "stream"
             | "update.live"
             | "update.app"
             | "space.open"
@@ -854,13 +856,14 @@ async fn execute(
         }
         Query::WorkspaceList => {
             let rpc = connect_selected(selection).await?;
-            let workspaces =
-                workspaces(rpc.call(Request::WorkspaceList).await.map_err(rpc_error)?)?;
-            Ok(("workspace.list", json!({"workspaces": workspaces})))
+            Ok((
+                "workspace.list",
+                json!({"workspaces": list_workspaces(&rpc).await?}),
+            ))
         }
         Query::WorkspaceShow { workspace_id } => {
             let rpc = connect_selected(selection).await?;
-            let listed = workspaces(rpc.call(Request::WorkspaceList).await.map_err(rpc_error)?)?;
+            let listed = list_workspaces(&rpc).await?;
             let workspace = listed
                 .into_iter()
                 .find(|workspace| workspace.id == workspace_id)
@@ -1257,7 +1260,18 @@ async fn execute(
 /// The workspace catalogue, shared with the conversation surface so both
 /// resolve `--workspace` and `--cwd` against exactly the same list.
 pub async fn list_workspaces(rpc: &Rpc) -> Result<Vec<WorkspaceInfo>, CliFailure> {
-    workspaces(rpc.call(Request::WorkspaceList).await.map_err(rpc_error)?)
+    let read = genehub_proto::SyncRead {
+        scope: "workspace-list".into(),
+        query: None,
+        watch: false,
+        known: None,
+        known_items: None,
+    };
+    let reply = genehub_proto::session_views::restore_reply(
+        rpc.read_scope(&read).await.map_err(rpc_error)?,
+    )
+    .map_err(|error| CliFailure::protocol(error.to_string()))?;
+    workspaces(reply)
 }
 
 fn encode_blob_ref(blob: &BlobRef) -> String {
@@ -2158,6 +2172,9 @@ command_catalog! {
             true,
             object_input(json!({}), &[]),
         ),
+        "sync" => ("genet sync <scope> [--query JSON] [--watch]", true, json!({"type": "object"})),
+        "call" => ("genet call <name> [--args JSON] [--op-id ID] [--if-token TOKEN]", true, json!({"type": "object"})),
+        "stream" => ("genet stream <method> [--args JSON]", true, json!({"type": "object"})),
 }
 
 fn agent_lifecycle_input(name: &str) -> (&'static str, bool, Value) {
@@ -2197,6 +2214,7 @@ fn command_schema(name: &str) -> Value {
         "streaming": streams(name),
         "inputSchema": with_selectors(name, run_selection_schema(name, input)),
         "outputSchema": match name {
+            "sync" | "call" | "stream" => json!({"type": "object"}),
             "session.get" => {
                 let mut schema = single_output(name);
                 schema["properties"]["data"] = object_input(
@@ -2305,7 +2323,7 @@ fn command_output() -> Value {
 fn streams(name: &str) -> bool {
     matches!(
         name,
-        "shell" | "file.download" | "agent.run" | "session.send"
+        "shell" | "sync" | "stream" | "file.download" | "agent.run" | "session.send"
     )
 }
 
@@ -2549,70 +2567,28 @@ pub fn unexpected_reply(expected: &str, actual: &Reply) -> CliFailure {
     ))
 }
 
-pub fn reply_kind(reply: &Reply) -> &'static str {
-    match reply {
-        Reply::ClientDebug(_) => "client debug",
-        Reply::Hello(_) => "hello",
-        Reply::Subscribed { .. } => "subscribed",
-        Reply::Agents(_) => "agents",
-        Reply::AgentRequests(_) => "agent requests",
-        Reply::AgentTestResult { .. } => "agent test result",
-        Reply::AgentLogs { .. } => "agent logs",
-        Reply::HubStatus(_) => "hub status",
-        Reply::HubClaim { .. } => "hub claim",
-        Reply::HubMachines(_) => "hub machines",
-        Reply::HubTicket(_) => "hub ticket",
-        Reply::Devices { .. } => "devices",
-        Reply::Invite(_) => "invite",
-        Reply::Claimed(_) => "claimed device",
-        Reply::RemoteAccess(_) => "remote access",
-        Reply::Settings(_) => "settings",
-        Reply::CallerAuthority(_) => "caller authority",
-        Reply::Providers(_) => "providers",
-        Reply::ProviderOperation(_) => "provider operation",
-        Reply::SpeechCapabilities(_) => "speech capabilities",
-        Reply::SpeechRuntimeStatus(_) => "speech runtime status",
-        Reply::SpeechContext(_) => "speech context",
-        Reply::SpeechFeedbackReceipt(_) => "speech feedback receipt",
-        Reply::Log(_) => "log",
-        Reply::Diagnostics(_) => "diagnostics",
-        Reply::Update(_) => "update",
-        Reply::UpdateDownload(_) => "update download",
-        Reply::Session(_) => "session",
-        Reply::ForkTransfer(_) => "forkTransfer",
-        Reply::Sessions(_) => "sessions",
-        Reply::SessionPages(_) => "sessionPages",
-        Reply::SessionChanges(_) => "sessionChanges",
-        Reply::SessionDrafts(_) => "session drafts",
-        Reply::PreviewAnnotations(_) => "preview annotations",
-        Reply::SessionComponents(_) => "session components",
-        Reply::SessionImports(_) => "session imports",
-        Reply::Snapshot(_) => "session snapshot",
-        Reply::SessionInspection(_) => "session inspection",
-        Reply::SessionNarrative(_) => "session narrative",
-        Reply::SessionRounds(_) => "session rounds",
-        Reply::SessionContext(_) => "session context",
-        Reply::RoundLayer(_) => "round layer",
-        Reply::RoundTrunk(_) => "round trunk",
-        Reply::RoundTrunks(_) => "round trunks",
-        Reply::Blob(_) => "blob",
-        Reply::Blobs(_) => "blobs",
-        Reply::SessionArtifactUpload(_) => "session artifact upload",
-        Reply::SessionArtifact(_) => "session artifact",
-        Reply::AgentSpaceChangePlan(_) => "agent space change plan",
-        Reply::Workspace(_) => "workspace",
-        Reply::Workspaces(_) => "workspaces",
-        Reply::Directory(_) => "directory",
-        Reply::FileTree(_) => "file tree",
-        Reply::GitStatus(_) => "git status",
-        Reply::GitDiff { .. } => "git diff",
-        Reply::GitCommit { .. } => "git commit",
-        Reply::Processes(_) => "background processes",
-        Reply::PreviewFeedback(_) => "preview feedback",
-        Reply::FileAccess(_) => "fileAccess",
-        Reply::Access(_) => "access",
-        Reply::AccessSetup(_) => "accessSetup",
-        Reply::Ack => "ack",
+pub fn reply_kind(reply: &Reply) -> String {
+    let encoded = serde_json::to_value(reply).unwrap_or(Value::Null);
+    let name = encoded["type"].as_str().unwrap_or("unknown reply");
+    match name {
+        "claimed" => "claimed device".into(),
+        "snapshot" => "session snapshot".into(),
+        "processes" => "background processes".into(),
+        "forkTransfer" | "sessionPages" | "sessionChanges" | "fileAccess" | "accessSetup" => {
+            name.into()
+        }
+        _ => {
+            let mut description = String::new();
+            for character in name.chars() {
+                if character.is_ascii_uppercase() || character == '.' {
+                    description.push(' ');
+                }
+                if character != '.' {
+                    description.push(character.to_ascii_lowercase());
+                }
+            }
+            description
+        }
     }
 }
 

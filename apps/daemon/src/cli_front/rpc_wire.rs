@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use crate::dataplane::client::ClientEndpoint;
 use genehub_proto::{
-    HelloResult, HubTicket, LiveFrame, LiveOpen, PeerAuth, PeerHello, Reply, Request, ShellFrame,
-    ShellRunRequest, SyncBatch, SyncOp, SyncRead, LIVE_METHOD,
+    Call, HelloResult, HubTicket, LiveFrame, LiveOpen, PeerAuth, PeerHello, Reply, Request,
+    SequencedEvent, SessionSnapshot, ShellRunRequest, SyncBatch, SyncOp, SyncRead, LIVE_METHOD,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, Mutex};
@@ -15,9 +15,6 @@ use super::machines::PairedMachine;
 use super::rpc::{ConnectError, Payload, RpcError};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// One event frame. Generous next to any single session event and bounded so a
-/// malformed length cannot make the client allocate on request.
-const MAX_EVENT_FRAME_BYTES: usize = 1024 * 1024;
 pub struct Rpc {
     endpoint: ClientEndpoint,
     // This monitor owns the Fabric pump until the endpoint has sent CLOSE.
@@ -94,6 +91,14 @@ impl Rpc {
         Ok(rpc)
     }
 
+    pub async fn connect_local(
+        state: crate::state::Shared,
+        caller: crate::authz::Principal,
+    ) -> Result<Self, ConnectError> {
+        let (data, monitor) = crate::dataplane::endpoint::cli_endpoint(state, caller);
+        Self::connected(data, monitor).await
+    }
+
     async fn over_fabric(
         endpoint: &str,
         route_ticket: &str,
@@ -103,6 +108,13 @@ impl Rpc {
         nonce: &str,
     ) -> Result<Self, ConnectError> {
         let (data, monitor) = link_up(endpoint, route_ticket, auth, secret, context, nonce).await?;
+        Self::connected(data, monitor).await
+    }
+
+    async fn connected(
+        data: ClientEndpoint,
+        monitor: tokio::task::JoinHandle<()>,
+    ) -> Result<Self, ConnectError> {
         let hello = match rpc_call(&data, Request::ConnectionIdentity).await {
             Ok(Reply::Hello(hello)) => hello,
             Ok(other) => {
@@ -138,53 +150,27 @@ impl Rpc {
     }
 
     pub async fn call(&self, request: Request) -> Result<Reply, RpcError> {
-        match request {
-            Request::Subscribe {
-                session_id,
-                since_seq,
-                expand_last_round,
-                recent_rounds,
-            } => {
-                self.follow_live(LiveOpen {
-                    session_id,
-                    since_seq,
-                    expand_last_round,
-                    recent_rounds,
-                })
-                .await
-            }
-            request => rpc_call(&self.endpoint, request).await,
-        }
+        rpc_call(&self.endpoint, request).await
     }
 
-    async fn follow_live(&self, open: LiveOpen) -> Result<Reply, RpcError> {
+    pub(super) async fn follow_live(
+        &self,
+        open: LiveOpen,
+    ) -> Result<(SessionSnapshot, Vec<SequencedEvent>, bool), RpcError> {
         let body = serde_json::to_vec(&open)
             .map_err(|error| RpcError::Transport(format!("encode live scope: {error}")))?;
         let session_id = open.session_id;
-        let (mut stream, mut buffered, first) = tokio::time::timeout(CALL_TIMEOUT, async {
-            let mut stream = self
-                .endpoint
-                .open_stream(LIVE_METHOD, Value::Null, body, None)
-                .await
-                .map_err(|error| RpcError::Transport(format!("open live stream: {error:#}")))?;
-            let head = stream
-                .response_head()
-                .await
-                .map_err(|error| RpcError::Transport(format!("live stream head: {error:#}")))?;
-            if let Some(error) = head.error {
-                return Err(RpcError::Remote(error));
+        let (mut frames, first) = tokio::time::timeout(CALL_TIMEOUT, async {
+            let (head, stream) = self.open_exchange(LIVE_METHOD, Value::Null, body).await?;
+            if head.metadata["codec"] != "json-u32be" {
+                return Err(RpcError::Transport("invalid live response codec".into()));
             }
-            if head.status != 200 || head.metadata["codec"] != "json-u32be" {
-                return Err(RpcError::Transport(format!(
-                    "invalid live head ({})",
-                    head.status
-                )));
-            }
-            let mut buffered = Vec::new();
-            let first = live_frame(&mut stream, &mut buffered)
+            let mut frames = JsonFrames::new(stream);
+            let first = frames
+                .next()
                 .await
-                .map_err(|error| RpcError::Transport(format!("read live checkpoint: {error:#}")))?;
-            Ok((stream, buffered, first))
+                .map_err(|error| RpcError::Transport(error.to_string()))?;
+            Ok((frames, first))
         })
         .await
         .map_err(|_| RpcError::Transport("timed out waiting for the live checkpoint".into()))??;
@@ -206,7 +192,7 @@ impl Rpc {
         let (sender, receiver) = mpsc::channel(256);
         let source = session_id.clone();
         let reader = tokio::spawn(async move {
-            while let Ok(Some(frame)) = live_frame(&mut stream, &mut buffered).await {
+            while let Ok(Some(frame)) = frames.next().await {
                 let payload = match frame {
                     LiveFrame::Event { event } if event.session_id == source => {
                         Payload::Event(*event)
@@ -226,11 +212,7 @@ impl Rpc {
             events: receiver,
             reader,
         });
-        Ok(Reply::Subscribed {
-            snapshot: *snapshot,
-            replayed,
-            reset,
-        })
+        Ok((*snapshot, replayed, reset))
     }
 
     /// The next session frame, or `None` once the stream is over.
@@ -238,20 +220,19 @@ impl Rpc {
         self.events.lock().await.as_mut()?.events.recv().await
     }
 
-    /// Starts a command on the machine at the other end.
-    ///
-    /// Its own stream rather than a request: output has to arrive while the
-    /// command is still running, and an RPC that answered once at the end
-    /// would turn a build into a long silence followed by a wall of text.
-    /// The body is the command's standard input, sent with the request rather
-    /// than after it: the command must not start before its input is known, or
-    /// a reader would reach end-of-file on input that was on its way.
-    /// Opens one data stream on the machine and returns once its head has
-    /// arrived, so a refusal comes back as the machine's typed error.
-    pub async fn open_data_stream(
+    pub async fn call_envelope(&self, call: &Call) -> Result<Value, RpcError> {
+        serde_json::from_slice(&call_bytes(&self.endpoint, call).await?).map_err(decode_error)
+    }
+
+    pub async fn read_scope(&self, read: &SyncRead) -> Result<HashMap<String, Value>, RpcError> {
+        read_scope(&self.endpoint, read).await
+    }
+
+    pub async fn open_exchange(
         &self,
         method: &str,
         metadata: Value,
+        body: Vec<u8>,
     ) -> Result<
         (
             genehub_proto::ExchangeResponseHead,
@@ -259,74 +240,79 @@ impl Rpc {
         ),
         RpcError,
     > {
-        let mut stream = self
-            .endpoint
-            .open_stream(method, metadata, Vec::new(), None)
-            .await
+        let exchange = async {
+            let mut stream = if method == genehub_proto::PTY_METHOD {
+                self.endpoint
+                    .open_unfinished_stream(method, metadata, body)
+                    .await
+            } else {
+                self.endpoint
+                    .open_stream(method, metadata, body, None)
+                    .await
+            }
             .map_err(|error| RpcError::Transport(format!("open {method}: {error:#}")))?;
-        let head = stream
-            .response_head()
+            let head = stream
+                .response_head()
+                .await
+                .map_err(|error| RpcError::Transport(format!("{method} head: {error:#}")))?;
+            check_status(&head)?;
+            Ok((head, stream))
+        };
+        tokio::time::timeout(CALL_TIMEOUT, exchange)
             .await
-            .map_err(|error| RpcError::Transport(format!("{method} head: {error:#}")))?;
-        if let Some(error) = head.error.clone() {
-            return Err(RpcError::Remote(error));
-        }
-        Ok((head, stream))
+            .map_err(|_| RpcError::Transport(format!("timed out waiting for {method}")))?
     }
 
     pub async fn run_command(
         &self,
         request: &ShellRunRequest,
         stdin: Vec<u8>,
-    ) -> Result<Running, RpcError> {
+    ) -> Result<JsonFrames, RpcError> {
         let metadata = serde_json::to_value(request)
             .map_err(|error| RpcError::Transport(format!("encode shell.run: {error}")))?;
-        let mut stream = self
-            .endpoint
-            .open_stream("shell.run", metadata, stdin, None)
-            .await
-            .map_err(|error| RpcError::Transport(format!("open the command stream: {error:#}")))?;
-        let head = stream
-            .response_head()
-            .await
-            .map_err(|error| RpcError::Transport(format!("command stream head: {error:#}")))?;
-        if let Some(error) = head.error {
-            return Err(RpcError::Remote(error));
-        }
-        if head.status != 200 {
-            return Err(RpcError::Transport(format!(
-                "the machine answered shell.run with status {}",
-                head.status
-            )));
-        }
-        Ok(Running {
-            stream,
-            buffered: Vec::new(),
-        })
+        let (_, stream) = self.open_exchange("shell.run", metadata, stdin).await?;
+        Ok(JsonFrames::new(stream))
     }
 }
 
-/// A command that has started, and the frames it has yet to produce.
-pub struct Running {
+pub(super) struct JsonFrames {
     stream: crate::dataplane::client::ClientStream,
-    buffered: Vec<u8>,
+    buffer: Vec<u8>,
 }
 
-impl Running {
-    /// The next frame, or `None` when the machine has nothing more to send.
-    ///
-    /// `None` before an `Exit` frame means the connection ended mid-command,
-    /// which is a different outcome from the command finishing and has to stay
-    /// distinguishable by the caller.
-    pub async fn next(&mut self) -> Option<ShellFrame> {
+impl JsonFrames {
+    pub(super) fn new(stream: crate::dataplane::client::ClientStream) -> Self {
+        Self {
+            stream,
+            buffer: Vec::new(),
+        }
+    }
+
+    pub(super) async fn chunk(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
+        self.stream.next_chunk().await.transpose()
+    }
+
+    pub(super) async fn next<T: serde::de::DeserializeOwned>(
+        &mut self,
+    ) -> anyhow::Result<Option<T>> {
         loop {
-            if let Some(frame) = take_json_frame(&mut self.buffered) {
-                return Some(frame);
+            if let Some(prefix) = self.buffer.get(..4) {
+                let size = u32::from_be_bytes(prefix.try_into()?) as usize;
+                anyhow::ensure!(
+                    (1..=3 * 1024 * 1024).contains(&size),
+                    "invalid JSON frame length"
+                );
+                if let Some(bytes) = self.buffer.get(4..4 + size) {
+                    let frame = serde_json::from_slice(bytes)?;
+                    self.buffer.drain(..4 + size);
+                    return Ok(Some(frame));
+                }
             }
-            match self.stream.next_chunk().await {
-                Some(Ok(chunk)) => self.buffered.extend_from_slice(&chunk),
-                Some(Err(_)) | None => return None,
-            }
+            let Some(chunk) = self.chunk().await? else {
+                anyhow::ensure!(self.buffer.is_empty(), "incomplete JSON frame");
+                return Ok(None);
+            };
+            self.buffer.extend_from_slice(&chunk);
         }
     }
 }
@@ -544,67 +530,59 @@ fn verify_remote_identity(
     Ok(())
 }
 
-async fn live_frame(
-    stream: &mut crate::dataplane::client::ClientStream,
-    buffered: &mut Vec<u8>,
-) -> anyhow::Result<Option<LiveFrame>> {
-    loop {
-        if let Some(prefix) = buffered.get(..4) {
-            let size = u32::from_be_bytes(prefix.try_into()?) as usize;
-            anyhow::ensure!(
-                size > 0 && size <= 3 * 1024 * 1024,
-                "invalid live frame length"
-            );
-            if let Some(bytes) = buffered.get(4..4 + size) {
-                let frame = serde_json::from_slice(bytes)?;
-                buffered.drain(..4 + size);
-                return Ok(Some(frame));
-            }
-        }
-        let Some(chunk) = stream.next_chunk().await else {
-            anyhow::ensure!(buffered.is_empty(), "incomplete live frame");
-            return Ok(None);
-        };
-        buffered.extend_from_slice(&chunk?);
-    }
-}
-
-fn take_json_frame<T: serde::de::DeserializeOwned>(buffered: &mut Vec<u8>) -> Option<T> {
-    if buffered.len() < 4 {
-        return None;
-    }
-    let length = u32::from_be_bytes(buffered[..4].try_into().ok()?) as usize;
-    if length == 0 || length > MAX_EVENT_FRAME_BYTES {
-        buffered.clear();
-        return None;
-    }
-    if buffered.len() < 4 + length {
-        return None;
-    }
-    let frame = serde_json::from_slice::<T>(&buffered[4..4 + length]).ok();
-    buffered.drain(..4 + length);
-    frame
-}
-
 async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, RpcError> {
-    let call = genehub_proto::Call::encode(request)
-        .map_err(|error| RpcError::Transport(format!("encode request: {error}")))?;
-    let view = genehub_proto::session_views::view_scope(&call.name);
-    let session_view = view.is_some_and(genehub_proto::session_views::is_session_view);
-    let (method, body) = match view {
-        Some(scope) => (
-            genehub_proto::SYNC_METHOD,
-            serde_json::to_vec(&SyncRead {
-                scope: scope.into(),
-                query: call.args.clone(),
-                watch: false,
-                known: None,
-                known_items: None,
-            }),
-        ),
-        None => (genehub_proto::CALL_METHOD, serde_json::to_vec(&call)),
-    };
-    let body = body.map_err(|error| RpcError::Transport(format!("encode request: {error}")))?;
+    let call = Call::encode(request).map_err(encode_error)?;
+    if let Some(scope) = genehub_proto::session_views::view_scope(&call.name) {
+        let read = SyncRead {
+            scope: scope.into(),
+            query: call.args,
+            watch: false,
+            known: None,
+            known_items: None,
+        };
+        return genehub_proto::session_views::restore_reply(read_scope(endpoint, &read).await?)
+            .map_err(decode_error);
+    }
+    let body = call_bytes(endpoint, &call).await?;
+    serde_json::from_slice(&body).map_err(decode_error)
+}
+
+fn encode_error(error: serde_json::Error) -> RpcError {
+    RpcError::Transport(format!("encode request: {error}"))
+}
+
+fn decode_error(error: serde_json::Error) -> RpcError {
+    RpcError::Transport(format!("decode reply: {error}"))
+}
+
+async fn call_bytes(endpoint: &ClientEndpoint, call: &Call) -> Result<Vec<u8>, RpcError> {
+    exchange(
+        endpoint,
+        genehub_proto::CALL_METHOD,
+        serde_json::to_vec(call).map_err(encode_error)?,
+    )
+    .await
+}
+
+async fn read_scope(
+    endpoint: &ClientEndpoint,
+    read: &SyncRead,
+) -> Result<HashMap<String, Value>, RpcError> {
+    let body = exchange(
+        endpoint,
+        genehub_proto::SYNC_METHOD,
+        serde_json::to_vec(read).map_err(encode_error)?,
+    )
+    .await?;
+    decode_sync_snapshot(&body)
+        .map_err(|error| RpcError::Transport(format!("decode sync view {}: {error:#}", read.scope)))
+}
+
+async fn exchange(
+    endpoint: &ClientEndpoint,
+    method: &str,
+    body: Vec<u8>,
+) -> Result<Vec<u8>, RpcError> {
     let response = tokio::time::timeout(
         CALL_TIMEOUT,
         endpoint.exchange_bounded(
@@ -612,36 +590,30 @@ async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, 
             Value::Null,
             body,
             Some(CALL_TIMEOUT.as_millis() as u32),
-            if session_view {
-                genehub_proto::MAX_SYNC_READ_BYTES + 4
-            } else if view.is_some() {
-                genehub_proto::MAX_SYNC_MESSAGE_BYTES + 4
-            } else {
-                64 * 1024 * 1024
-            },
+            genehub_proto::MAX_SYNC_READ_BYTES + 4,
         ),
     )
     .await
     .map_err(|_| RpcError::Transport("timed out waiting for a reply".into()))?
     .map_err(|error| RpcError::Transport(format!("data-plane RPC failed: {error:#}")))?;
-    if let Some(error) = response.head.error {
-        return Err(RpcError::Remote(error));
-    }
-    if response.head.status != 200 {
-        return Err(RpcError::Transport(format!(
-            "daemon returned HTTP-like status {} without a protocol error",
-            response.head.status
-        )));
-    }
-    if let Some(scope) = view {
-        return decode_sync_view(scope, &response.body)
-            .map_err(|error| RpcError::Transport(format!("decode sync view {scope}: {error:#}")));
-    }
-    serde_json::from_slice(&response.body)
-        .map_err(|error| RpcError::Transport(format!("decode reply: {error}")))
+    check_status(&response.head)?;
+    Ok(response.body)
 }
 
-fn decode_sync_view(scope: &str, mut body: &[u8]) -> anyhow::Result<Reply> {
+fn check_status(head: &genehub_proto::ExchangeResponseHead) -> Result<(), RpcError> {
+    if let Some(error) = &head.error {
+        return Err(RpcError::Remote(error.clone()));
+    }
+    if head.status != 200 {
+        return Err(RpcError::Transport(format!(
+            "daemon returned HTTP-like status {} without a protocol error",
+            head.status
+        )));
+    }
+    Ok(())
+}
+
+fn decode_sync_snapshot(mut body: &[u8]) -> anyhow::Result<HashMap<String, Value>> {
     let mut version = None;
     let mut objects = HashMap::new();
     loop {
@@ -654,9 +626,7 @@ fn decode_sync_view(scope: &str, mut body: &[u8]) -> anyhow::Result<Reply> {
             .ok_or_else(|| anyhow::anyhow!("truncated sync snapshot"))?;
         let batch: SyncBatch = serde_json::from_slice(payload)?;
         anyhow::ensure!(
-            batch.reset
-                && batch.base_version.is_none()
-                && version.as_ref().is_none_or(|v| v == &batch.version),
+            batch.base_version.is_none() && version.as_ref().is_none_or(|v| v == &batch.version),
             "invalid sync snapshot"
         );
         version = Some(batch.version);
@@ -672,33 +642,7 @@ fn decode_sync_view(scope: &str, mut body: &[u8]) -> anyhow::Result<Reply> {
             break;
         }
     }
-    if scope != "file-tree" {
-        return Ok(genehub_proto::session_views::restore_reply(objects)?);
-    }
-    fn tree(
-        path: &str,
-        objects: &mut HashMap<String, Value>,
-        depth: usize,
-    ) -> anyhow::Result<genehub_proto::FileNode> {
-        anyhow::ensure!(depth <= 8, "invalid tree depth");
-        let node = objects
-            .remove(&format!("node/{path}"))
-            .ok_or_else(|| anyhow::anyhow!("missing tree node"))?;
-        let mut node: genehub_proto::FileNode = serde_json::from_value(node)?;
-        anyhow::ensure!(node.path == path, "invalid tree node");
-        if let Some(children) = objects.remove(&format!("children/{path}")) {
-            let paths: Vec<String> = serde_json::from_value(children)?;
-            node.children = Some(
-                paths
-                    .iter()
-                    .map(|path| tree(path, objects, depth + 1))
-                    .collect::<anyhow::Result<_>>()?,
-            );
-        }
-        Ok(node)
-    }
-    let root: String = serde_json::from_value(objects.remove("root").unwrap_or(Value::Null))?;
-    Ok(Reply::FileTree(tree(&root, &mut objects, 0)?))
+    Ok(objects)
 }
 
 fn web_protocol_supported(version: u32) -> bool {

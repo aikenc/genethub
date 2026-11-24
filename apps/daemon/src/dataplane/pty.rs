@@ -7,7 +7,7 @@ use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::endpoint::{send_error, PeerServices, ServerStream, StreamInput};
-use crate::authz::{Principal, StreamMethod};
+use crate::authz::StreamMethod;
 use crate::pty::PtyMessage;
 
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
@@ -62,10 +62,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         })
         .await?;
 
-    let allowed = || {
-        services.admission_valid()
-            && Principal::of(&services.state, &services.access).permits_stream(StreamMethod::Pty)
-    };
+    let allowed =
+        || services.admission_valid() && services.principal().permits_stream(StreamMethod::Pty);
     let mut pending = Vec::new();
     loop {
         let frame = tokio::select! {

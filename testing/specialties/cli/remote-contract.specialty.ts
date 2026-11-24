@@ -113,3 +113,66 @@ check("background-replay","Remote Agent works after CLI exits and replays only m
   const zero=await cli(["session","send",session,"Fourth answer","--machine",machine,"--since-seq","0"]);const zeroRows=records(zero.stdout);
   if(zero.code!==0||zeroRows[0]?.type!=="session.attached"||zeroRows[1]?.type!=="session.desync"||zero.stdout.includes("second unwatched answer")||!zero.stdout.includes("fourth reset answer")||opened.mock.requests.length!==4)throw new Error("reset replay or model request count differs");
 },true);
+
+check("generic-protocol", "Generic CLI exchanges preserve source, guarded receipts and stream frames", async ({ opened, caller, machine, cli }) => {
+  const local = (args: string[], stdin?: string) => runGenetAsync(opened.daemon.genet, args, opened.daemon.env, { stdin });
+  const remote = (args: string[], stdin?: string) => cli([...args, "--machine", machine], stdin);
+  const args = (value: unknown) => ["--args", JSON.stringify(value)];
+  const compare = async (argv: string[], stdin?: string) => {
+    const here = await local(argv, stdin);
+    const paired = await remote(argv, stdin);
+    if (here.code !== 0 || paired.code !== 0 || here.stdout !== paired.stdout) {
+      throw new Error(`local and paired ${argv.slice(0, 2).join(" ")} diverged (${here.code}/${paired.code}): ${here.stderr} ${paired.stderr}`);
+    }
+    return records(here.stdout);
+  };
+
+  const snapshot = (await compare(["sync", "workspace-list"]))[0];
+  if (snapshot?.type !== "sync" || !snapshot.data?.result?.data.some((item: { id: string }) => item.id === opened.workspaceId)) {
+    throw new Error("sync snapshot did not identify the requested source workspace");
+  }
+  const receipt = ["call", "agentSpace.configure", "--if-token", "0", "--op-id", "generic-action"];
+  const action = { workspaceId: opened.workspaceId, operation: { kind: "setLifecycle", lifecycle: "persistent" } };
+  const first = await remote([...receipt, ...args(action)]);
+  const replay = await local([...receipt, ...args(action)]);
+  if (first.code !== 0 || replay.code !== 0 || first.stdout !== replay.stdout ||
+      records(first.stdout)[0]?.data.agentSpace?.revision !== 1) throw new Error("guarded action lost its durable receipt");
+  const conflict = await remote([...receipt, ...args({ ...action, operation: { kind: "setLifecycle", lifecycle: "pooled" } })]);
+  if (conflict.code !== 4 || !records(conflict.stdout)[0]?.error?.message.includes("different request")) {
+    throw new Error("same operation id with different arguments was accepted");
+  }
+
+  const shell = await compare(["stream", "shell.run", ...args({ workspaceId: opened.workspaceId, argv: ["cat"] })], "same stdin");
+  if (shell.find(row => row.type === "stdout")?.data !== "same stdin" || shell.at(-1)?.type !== "exit") {
+    throw new Error("streamed shell frames lost stdin or exit");
+  }
+  const filename = path.join(opened.workspaceRoot, "generic-file.txt");
+  writeFileSync(filename, "byte-for-byte");
+  const file = await compare(["stream", "file.read", ...args({ path: filename })]);
+  const bytes = Buffer.concat(file.filter(row => row.type === "bytes").map(row =>
+    Buffer.from((row as unknown as { base64: string }).base64, "base64")));
+  if (bytes.toString() !== "byte-for-byte") throw new Error("stream changed file bytes");
+  const terminal = await remote(["stream", "pty", ...args({ type: "open", workspaceId: opened.workspaceId })],
+    JSON.stringify({ type: "close", id: 1 }) + "\n");
+  if (terminal.code !== 0 || !records(terminal.stdout).some(row => row.type === "answer")) {
+    throw new Error(`terminal control did not receive its answer (${terminal.code}): ${terminal.stderr}`);
+  }
+
+  const controller = new AbortController();
+  const chunks: Buffer[] = [];
+  const watcher = runGenetAsync(caller.daemon.genet, ["sync", "directory", "--watch", "--machine", machine],
+    caller.daemon.env, { signal: controller.signal, onStdout: chunk => chunks.push(chunk) });
+  try {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const complete = Buffer.concat(chunks).toString("utf8").split("\n").slice(0, -1)
+        .some(line => (JSON.parse(line) as { complete?: boolean }).complete);
+      if (complete) break;
+      if (Date.now() >= deadline) throw new Error("watch did not receive a confirmed directory batch");
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  } finally {
+    controller.abort();
+    await watcher;
+  }
+});

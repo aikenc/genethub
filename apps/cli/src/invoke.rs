@@ -38,7 +38,7 @@ struct CliRecord {
 }
 
 pub async fn forward(argv: Vec<String>) -> i32 {
-    // Only `genet shell` owns stdin (`docs/cli-thin-forwarder.md` §3).
+    // Only commands that consume a request body own stdin.
     // Agent tool runners commonly give every subprocess a long-lived pipe;
     // reading that pipe for control verbs makes an otherwise completed
     // `workflow`, `session`, or `workspace` command wait forever for EOF.
@@ -54,10 +54,16 @@ pub async fn forward(argv: Vec<String>) -> i32 {
 }
 
 fn accepts_stdin(argv: &[String]) -> bool {
-    genet_frontdoor::selectors::split(argv)
-        .ok()
-        .and_then(|(_, rest)| rest.first().cloned())
-        .is_some_and(|command| command == "shell")
+    let Ok((_, rest)) = genet_frontdoor::selectors::split(argv) else {
+        return false;
+    };
+    matches!(
+        (
+            rest.first().map(String::as_str),
+            rest.get(1).map(String::as_str)
+        ),
+        (Some("shell"), _) | (Some("stream"), Some("shell.run" | "pty"))
+    )
 }
 
 /// `genet status` asks the daemon for a hub summary without knowing Hub types.

@@ -67,7 +67,7 @@ pub(crate) async fn serve(
             id: connection.id.clone(),
         })?)
         .await?;
-    let result = super::endpoint::serve_streams(state, access, reader, writer, kind).await;
+    let result = super::endpoint::serve_streams(state, access, reader, writer, kind, None).await;
     if let Err(error) = &result {
         tracing::warn!(id = %connection.id, reason = %error, "connection ended");
     }

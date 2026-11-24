@@ -22,6 +22,9 @@ const FORWARDED: &[&str] = &[
     "schema",
     "context",
     "capabilities",
+    "sync",
+    "call",
+    "stream",
     "workspace",
     "space",
     "session",
@@ -167,6 +170,9 @@ fn print_usage() {
   genet schema [command]            static CLI input/output schemas
   genet context                     explicit local-daemon execution context
   genet capabilities                static read-only capability surface
+  genet sync <scope> [--query JSON] [--watch]
+  genet call <name> [--args JSON] [--op-id ID] [--if-token TOKEN]
+  genet stream <method> [--args JSON]
   genet workspace list              list local daemon workspaces
   genet workspace show <id>         show one workspace by exact id
   genet space open <dir>            open a Space directory or agent-space.genet.json

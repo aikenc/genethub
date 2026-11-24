@@ -52,6 +52,7 @@ struct Stream {
     local_sequence: u32,
     receive_budget: Arc<Semaphore>,
     local_finished: bool,
+    unfinished_request: bool,
     response_head: Option<ExchangeResponseHead>,
     response: Vec<u8>,
     received_response_bytes: u64,
@@ -111,8 +112,17 @@ impl ClientStream {
 
 impl ClientEndpoint {
     pub fn start(key: SessionKey, carrier: Carrier) -> (Self, tokio::task::JoinHandle<Result<()>>) {
+        let admit = !key.principal().starts_with("invite:");
+        Self::start_carrier(key, carrier, admit)
+    }
+
+    pub(super) fn start_carrier(
+        key: SessionKey,
+        carrier: Carrier,
+        admit: bool,
+    ) -> (Self, tokio::task::JoinHandle<Result<()>>) {
         let (commands, receiver) = mpsc::channel(COMMAND_QUEUE);
-        let task = tokio::spawn(run(key, carrier, receiver));
+        let task = tokio::spawn(run(key, carrier, admit, receiver));
         (Self { commands }, task)
     }
 
@@ -179,10 +189,31 @@ impl ClientEndpoint {
         body: Vec<u8>,
         timeout_ms: Option<u32>,
     ) -> Result<ClientStream> {
+        self.open_with_request_end(method.into(), metadata, body, timeout_ms, true)
+            .await
+    }
+
+    pub(crate) async fn open_unfinished_stream(
+        &self,
+        method: &str,
+        metadata: Value,
+        body: Vec<u8>,
+    ) -> Result<ClientStream> {
+        self.open_with_request_end(method.into(), metadata, body, None, false)
+            .await
+    }
+
+    async fn open_with_request_end(
+        &self,
+        method: String,
+        metadata: Value,
+        body: Vec<u8>,
+        timeout_ms: Option<u32>,
+        finish: bool,
+    ) -> Result<ClientStream> {
         if body.len() > MAX_REQUEST_BODY_BYTES {
             anyhow::bail!("exchange request body is too large");
         }
-        let method = method.into();
         if method.is_empty() || method.len() > 128 {
             anyhow::bail!("invalid exchange method");
         }
@@ -195,7 +226,7 @@ impl ClientEndpoint {
                     version: genehub_proto::DATA_PLANE_VERSION,
                     method,
                     metadata,
-                    body_length: Some(u64::try_from(body.len())?),
+                    body_length: finish.then_some(u64::try_from(body.len())?),
                     timeout_ms,
                 },
                 body,
@@ -217,14 +248,19 @@ impl ClientEndpoint {
     }
 }
 
-async fn run(key: SessionKey, carrier: Carrier, mut commands: mpsc::Receiver<Call>) -> Result<()> {
+async fn run(
+    key: SessionKey,
+    carrier: Carrier,
+    admit: bool,
+    mut commands: mpsc::Receiver<Call>,
+) -> Result<()> {
     let mut streams = HashMap::<u32, Stream>::new();
     let mut next_stream_id = 1u32;
     let receive_budget = Arc::new(Semaphore::new(super::endpoint::RECEIVE_QUEUE_BYTES));
-    let (mut reader, mut writer) = if key.principal().starts_with("invite:") {
-        authenticated_channel(key, carrier, Role::Client)
-    } else {
+    let (mut reader, mut writer) = if admit {
         super::logical_connection::client(key, carrier).await?
+    } else {
+        authenticated_channel(key, carrier, Role::Client)
     };
 
     let outcome = async { loop {
@@ -254,6 +290,7 @@ async fn run(key: SessionKey, carrier: Carrier, mut commands: mpsc::Receiver<Cal
                     local_sequence: 0,
                     receive_budget: Arc::new(Semaphore::new(MAX_REQUEST_BODY_BYTES)),
                     local_finished: false,
+                    unfinished_request: call.head.body_length.is_none(),
                     response_head: None,
                     response: Vec::new(),
                     received_response_bytes: 0,
@@ -501,7 +538,10 @@ async fn pump_request(
         .await?;
         stream.request_offset += length;
     }
-    if stream.request_offset == stream.request.len() && !stream.local_finished {
+    if stream.request_offset == stream.request.len()
+        && !stream.local_finished
+        && !stream.unfinished_request
+    {
         stream.local_finished = true;
         send(
             writer,

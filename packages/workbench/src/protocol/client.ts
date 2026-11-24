@@ -5,6 +5,7 @@ import type {
   CatalogBatch,
   HelloResult,
   LiveFrame,
+  LiveOpen,
   PeerWelcome,
   ProtocolError,
   Reply,
@@ -302,8 +303,8 @@ type TerminalRequest =
   | { type: "pty.resize"; payload: { ptyId: string; cols: number; rows: number } }
   | { type: "pty.close"; payload: { ptyId: string } };
 
-type ClientRequest = Request | TerminalRequest | { type: "unsubscribe"; payload: { sessionId: string } };
-type ClientReply = Reply | { type: "pty"; data: { ptyId: string } };
+type ClientRequest = Request | TerminalRequest | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } };
+export type ClientReply = Reply | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> } | { type: "pty"; data: { ptyId: string } };
 type CallOptions = { timeoutMs?: number };
 
 interface TerminalStream {
@@ -1157,7 +1158,7 @@ export class Client {
       ));
       subscription.stopViews = () => { for (const release of stop) release(); };
     }
-    return { snapshot: reply.data.snapshot, replayed: reply.data.replayed, reset: reply.data.reset };
+    return reply.data;
   }
 
   async unsubscribe(sessionId: string): Promise<void> {
@@ -1704,9 +1705,9 @@ export class Client {
 
   private async openLive(
     endpoint: DataEndpoint,
-    query: Extract<Request, { type: "subscribe" }>["payload"],
+    query: LiveOpen,
     budget: number,
-  ): Promise<Reply> {
+  ): Promise<Extract<ClientReply, { type: "subscribed" }>> {
     const { sessionId } = query;
     this.closeLive(sessionId);
     const body = encoder.encode(JSON.stringify(query));
@@ -1715,7 +1716,7 @@ export class Client {
     });
     this.liveStreams.set(sessionId, stream);
     const current = () => this.liveStreams.get(sessionId) === stream && !this.stopped;
-    const operation = async (): Promise<Reply> => {
+    const operation = async (): Promise<Extract<ClientReply, { type: "subscribed" }>> => {
       await stream.write(body);
       await stream.finish();
       const head = await stream.responseHead;

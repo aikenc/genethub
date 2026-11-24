@@ -145,8 +145,7 @@ fn diff_fields(
 }
 
 fn may_publish(services: &PeerServices) -> bool {
-    services.admission_valid()
-        && Principal::of(&services.state, &services.access).permits_stream(StreamMethod::Sync)
+    services.admission_valid() && services.principal().permits_stream(StreamMethod::Sync)
 }
 
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
@@ -205,7 +204,7 @@ async fn handle_machine_view(
     use genehub_proto::{registry::ViewMode::*, Reply};
 
     let state = &services.state;
-    let caller = Principal::of(state, &services.access);
+    let caller = services.principal();
     if kind == AgentRequests && matches!(caller, Principal::SessionController { .. }) {
         return send_error(
             stream,
@@ -254,7 +253,6 @@ async fn handle_machine_view(
                 query.clone().unwrap(),
             )
             .await
-            .reply
             {
                 Ok(reply) => reply,
                 Err(error) => anyhow::bail!("{}", error.message),
@@ -291,12 +289,12 @@ async fn handle_read_view(
             }
         };
     let state = &services.state;
-    let caller = Principal::of(state, &services.access);
+    let caller = services.principal();
     if request.watch {
         return follow_session_view(stream, services, &caller, request, query).await;
     }
     let handled = crate::router::handle(state, services.access.transport, &caller, query).await;
-    let reply = match handled.reply {
+    let reply = match handled {
         Ok(reply) => reply,
         Err(error) if history => return super::endpoint::send_protocol_error(stream, error).await,
         Err(error) => return send_error(stream, 400, error.code, error.message).await,
@@ -443,10 +441,8 @@ async fn handle_workspace_view(
     }
     let state = &services.state;
     let read = || async {
-        let principal = Principal::of(state, &services.access);
-        crate::router::handle(state, services.access.transport, &principal, query.clone())
-            .await
-            .reply
+        let principal = services.principal();
+        crate::router::handle(state, services.access.transport, &principal, query.clone()).await
     };
     let objects = |reply| match reply {
         Reply::FileTree(tree) => tree_objects(tree),

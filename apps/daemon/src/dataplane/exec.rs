@@ -249,7 +249,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             .await
         }
     };
-    let caller = Principal::of(&services.state, &services.access);
+    let caller = services.principal();
     let mut started = match start(&services.state, &caller, request, stdin).await {
         Ok(started) => started,
         Err(error) => {

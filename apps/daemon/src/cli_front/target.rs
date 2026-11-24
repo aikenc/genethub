@@ -34,8 +34,11 @@ pub enum Routing {
 /// `machine`, `device` and `shell` are reserved before they are implemented,
 /// which is the point: reserving them later would be a breaking change for
 /// anyone who had shipped an agent under one of those names.
-pub const RESERVED: [&str; 23] = [
+pub const RESERVED: [&str; 26] = [
     "schema",
+    "sync",
+    "call",
+    "stream",
     "context",
     "capabilities",
     "workspace",
@@ -60,7 +63,10 @@ pub const RESERVED: [&str; 23] = [
     "preview",
 ];
 
-pub(crate) const ROUTABLE: [&str; 58] = [
+pub(crate) const ROUTABLE: [&str; 61] = [
+    "sync",
+    "call",
+    "stream",
     "context",
     "provider.list",
     "provider.configure",
@@ -163,7 +169,7 @@ pub fn canonical(args: &[String]) -> Option<String> {
         // Everything after `shell` is the command line, so the token following
         // it is not a verb. Reading it as one would make `genet shell ls` a
         // request to route a command called `shell.ls`, which exists nowhere.
-        ("shell", _) => Some("shell".to_string()),
+        ("shell" | "sync" | "call" | "stream", _) => Some(first.to_string()),
         (_, Some(verb)) if !verb.starts_with('-') => Some(format!("{first}.{verb}")),
         _ => None,
     }

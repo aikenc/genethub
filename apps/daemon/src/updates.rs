@@ -1051,8 +1051,7 @@ mod tests {
         // The tree's manifest URL is empty (local is not on a release scale),
         // which is the one answer that needs no network: current, nothing to
         // compare against, no problem to report.
-        let genehub_proto::Reply::Update(status) = handled.reply.expect("an app check answers")
-        else {
+        let genehub_proto::Reply::Update(status) = handled.expect("an app check answers") else {
             panic!("an app check answers with an update status");
         };
         assert_eq!(status.current, state.version);

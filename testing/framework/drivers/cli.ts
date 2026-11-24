@@ -192,19 +192,22 @@ export function runGenetAsync(
   genet: string,
   args: string[],
   env: NodeJS.ProcessEnv,
-  options: { cwd?: string; stdin?: string | Uint8Array } = {},
+  options: { cwd?: string; stdin?: string | Uint8Array; signal?: AbortSignal; onStdout?: (chunk: Buffer) => void } = {},
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(genet, args, { env, cwd: options.cwd, stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
+    const child = spawn(genet, args, { env, cwd: options.cwd, signal: options.signal, stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
-    child.stdout!.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stdout!.on("data", (chunk: Buffer) => {
+      stdout.push(chunk);
+      options.onStdout?.(chunk);
+    });
     child.stderr!.on("data", (chunk: Buffer) => stderr.push(chunk));
     if (options.stdin !== undefined) {
       child.stdin!.on("error", reject);
       child.stdin!.end(options.stdin);
     }
-    child.once("error", reject);
+    child.once("error", error => { if (error.name !== "AbortError") reject(error); });
     child.once("close", (code) => {
       resolve({
         code: code ?? 1,

@@ -315,7 +315,7 @@ fn cli_record_stream(
         }
         let record = rx.recv().await?;
         let finished = matches!(record, crate::cli_front::CliRecord::Exit { .. });
-        let line = format!("{}\n", cli_record_json(&record));
+        let line = format!("{}\n", cli_record_json(record));
         Some((
             Ok::<_, std::io::Error>(bytes::Bytes::from(line)),
             (rx, finished),
@@ -337,8 +337,12 @@ fn decode_cli_stdin(encoded: Option<&str>) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
-fn cli_record_json(record: &crate::cli_front::CliRecord) -> serde_json::Value {
+fn cli_record_json(record: crate::cli_front::CliRecord) -> serde_json::Value {
     match record {
+        crate::cli_front::CliRecord::Frame { line, accepted } => {
+            let _ = accepted.send(());
+            serde_json::json!({"stream": "stdout", "line": line})
+        }
         crate::cli_front::CliRecord::Stdout { line } => {
             serde_json::json!({"stream": "stdout", "line": line})
         }

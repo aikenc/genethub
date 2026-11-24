@@ -37,6 +37,7 @@ pub enum CarrierKind {
     WebSocket,
     Fabric,
     Rtc,
+    Cli,
 }
 
 impl CarrierKind {
@@ -45,6 +46,7 @@ impl CarrierKind {
             Self::WebSocket => "websocket",
             Self::Fabric => "fabric",
             Self::Rtc => "rtc",
+            Self::Cli => "cli",
         }
     }
 }
@@ -443,12 +445,19 @@ impl ServerStream {
 }
 
 pub(crate) struct PeerServices {
+    caller: Option<Principal>,
     pub(crate) state: Shared,
     pub(crate) access: PeerAccess,
     pub(crate) carrier_kind: CarrierKind,
 }
 
 impl PeerServices {
+    pub(super) fn principal(&self) -> Principal {
+        self.caller
+            .clone()
+            .unwrap_or_else(|| Principal::of(&self.state, &self.access))
+    }
+
     pub(super) fn admission_valid(&self) -> bool {
         match &self.access.logical_id {
             Some(id) => self.state.logical_connections.access(id).is_ok(),
@@ -489,16 +498,63 @@ pub async fn serve(
     // engine with physical lifetime; it cannot create registry credentials.
     if access.bootstrap_invite.is_some() {
         let (reader, writer) = authenticated_channel(key, carrier, Role::Server);
-        return serve_streams(state, access, reader, writer, carrier_kind).await;
+        return serve_streams(state, access, reader, writer, carrier_kind, None).await;
     }
     super::logical_connection::serve(state, key, access, carrier, carrier_kind).await
 }
+pub(crate) fn cli_endpoint(
+    state: Shared,
+    caller: Principal,
+) -> (super::client::ClientEndpoint, tokio::task::JoinHandle<()>) {
+    let (incoming, outgoing, server) = carrier_channels();
+    let key = crate::channel_auth::derive_key(
+        &uuid::Uuid::new_v4().to_string(),
+        "in-process-cli",
+        "",
+        "",
+    );
+    let (reader, writer) = authenticated_channel(key.clone(), server, Role::Server);
+    let access = PeerAccess {
+        principal: "in-process-cli".into(),
+        logical_id: None,
+        hosted_authority: None,
+        direct_only: true,
+        authorization_expires_at: None,
+        transport: TransportKind::Loopback,
+        device_id: None,
+        workspace_id: None,
+        workspace_handle: None,
+        bootstrap_invite: None,
+    };
+    let monitor = tokio::spawn(async move {
+        let _ = serve_streams(
+            state,
+            access,
+            reader,
+            writer,
+            CarrierKind::Cli,
+            Some(caller),
+        )
+        .await;
+    });
+    let (client, _) = super::client::ClientEndpoint::start_carrier(
+        key,
+        Carrier {
+            inbound: outgoing,
+            outbound: incoming,
+        },
+        false,
+    );
+    (client, monitor)
+}
+
 pub(crate) async fn serve_streams(
     state: Shared,
     access: PeerAccess,
     mut channel_reader: super::authenticated_channel::AuthenticatedReader,
     channel_writer: AuthenticatedWriter,
     carrier_kind: CarrierKind,
+    caller: Option<Principal>,
 ) -> Result<()> {
     let mut revocations = state.devices.subscribe_revocations();
     if access
@@ -519,17 +575,20 @@ pub(crate) async fn serve_streams(
     let writer_task = tokio::spawn(run_writer(channel_writer, writer_rx, writer_failed_tx));
     let (commands_tx, mut commands) = mpsc::channel::<EndpointCommand>(WRITER_COMMAND_QUEUE);
     let services = Arc::new(PeerServices {
+        caller,
         state: state.clone(),
         access: access.clone(),
         carrier_kind,
     });
 
-    state.diagnostics.record(
-        "stream",
-        "data.endpoint",
-        "online",
-        Some(carrier_kind.as_str()),
-    );
+    if !matches!(carrier_kind, CarrierKind::Cli) {
+        state.diagnostics.record(
+            "stream",
+            "data.endpoint",
+            "online",
+            Some(carrier_kind.as_str()),
+        );
+    }
     if let Some(device_id) = &access.device_id {
         state.devices.mark_connected(device_id);
     }
@@ -578,7 +637,7 @@ pub(crate) async fn serve_streams(
                 _ = authorization_clock.tick(), if access.hosted_authority.is_some() || access.authorization_expires_at.is_some() => {
                     super::logical_registry::validate_access(&access)?;
                 }
-                _ = clock.tick() => {
+                _ = clock.tick(), if !matches!(carrier_kind, CarrierKind::Cli) => {
                     if (!matches!(carrier_kind, CarrierKind::Fabric) || access.bootstrap_invite.is_some()) && last_received.elapsed() >= std::time::Duration::from_secs(15) {
                         break Err(anyhow!("peer heartbeat timed out"));
                     }
@@ -966,13 +1025,12 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
     let Some(method) = StreamMethod::parse(&stream.head.method) else {
         return send_error(stream, 404, ErrorCode::NotFound, "unknown exchange method").await;
     };
-    if matches!(
-        Principal::of(&services.state, &services.access),
-        Principal::PreviewShare { .. }
-    ) && !matches!(
-        method,
-        StreamMethod::ProtocolIdentity | StreamMethod::AssetPreview
-    ) {
+    if matches!(services.principal(), Principal::PreviewShare { .. })
+        && !matches!(
+            method,
+            StreamMethod::ProtocolIdentity | StreamMethod::AssetPreview
+        )
+    {
         return send_error(
             stream,
             403,
@@ -981,7 +1039,7 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
         )
         .await;
     }
-    if !Principal::of(&services.state, &services.access).permits_stream(method) {
+    if !services.principal().permits_stream(method) {
         return send_error(
             stream,
             403,
@@ -1020,7 +1078,8 @@ async fn handle_protocol_identity(
     stream: &mut ServerStream,
     services: &PeerServices,
 ) -> Result<()> {
-    if !Principal::of(&services.state, &services.access)
+    if !services
+        .principal()
         .permits_stream(StreamMethod::ProtocolIdentity)
     {
         return send_error(
@@ -1137,7 +1196,7 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
     // Resolved once and carried into the router: a request that decides what
     // to enforce on a spawned process must be looking at the same caller the
     // gate just admitted, not at a second lookup that could disagree with it.
-    let caller = Principal::of(&services.state, &services.access);
+    let caller = services.principal();
     if caller.is_full() {
         if let Request::PreviewFeedback(feedback) = &mut request {
             if services.access.workspace_handle.as_deref() == Some(feedback.workspace_id.as_str()) {
@@ -1163,7 +1222,7 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
     )
     .instrument(span)
     .await;
-    match handled.reply {
+    match handled {
         Ok(reply) => send_reply(stream, reply).await,
         Err(error) => send_protocol_error(stream, error).await,
     }
