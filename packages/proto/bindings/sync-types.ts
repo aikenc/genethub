@@ -42,6 +42,8 @@ export interface RegisteredActionResults {
   "process.serviceStop": null;
   "process.stop": null;
   "session.interrupt": null;
+  "session.fork": SessionSummary;
+  "session.import": SessionSummary;
   "session.close": null;
   "session.delete": null;
   "session.drafts.replace": null;

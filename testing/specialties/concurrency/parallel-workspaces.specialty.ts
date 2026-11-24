@@ -3,8 +3,8 @@ import { act } from "../../framework/drivers/client.ts";
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { Request, SequencedEvent, SessionRoundPage, SessionSnapshot } from "@genehub/proto";
-import { defineSpecialty, readAllSessions, readTrunk, type CaseContext } from "../../framework/public.ts";
+import type { SequencedEvent, SessionRoundPage, SessionSnapshot } from "@genehub/proto";
+import { defineSpecialty, readAllSessions, readBlob, readTrunk, type CaseContext } from "../../framework/public.ts";
 
 type Client = Awaited<ReturnType<CaseContext["flows"]["main"]["openSecondClient"]>>;
 type Entry = { id:string; session:string; root:string; handle:string; events:Array<{type?:string;raw:unknown}> };
@@ -74,7 +74,6 @@ for(const profile of profiles)defineSpecialty({
           throw new Error(`${operation} under load failed`, { cause: error });
         }
       };
-      const sampled = (client: Client, request: Request) => measure(request.type, () => client.call(request));
       for(let i=0;i<profile.workspaces;i++){
         const root=path.join(t.env.workspace,`${profile.name}-${i}`);
         mkdirSync(path.join(root,"src"),{recursive:true});mkdirSync(path.join(root,"tests"),{recursive:true});
@@ -127,10 +126,8 @@ for(const profile of profiles)defineSpecialty({
               const trunk = await measure("round.trunk.read", () => readTrunk(client, entry.session, round.roundId, summary.index));
               const blob=trunk.batches.flatMap(b=>b.blobs).find(b=>b.kind==="toolCall"&&b.blob)?.blob;
               if (blob) {
-                const result = await sampled(client, {type:"blob.read", payload:{sessionId:entry.session, blobs:[blob]}});
-                const rows = result && "data" in result ? result.data : undefined;
-                const row = Array.isArray(rows) && rows.length === 1 ? rows[0] : undefined;
-                t.assertions.assert(row && typeof row === "object" && "id" in row && row.id === blob.id, "tool detail failed");
+                const row = await measure("blob.read", () => readBlob(client, entry.session, blob));
+                t.assertions.assert(row.id === blob.id, "tool detail failed");
               }
             }
           }

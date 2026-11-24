@@ -1,3 +1,4 @@
+import { exportFork } from "../protocol/client";
 import { DetailBackButton } from "../ui/ListLayout";
 import { WORKBENCH_SPLIT_WIDTH } from "../ui/breakpoints";
 import "../ui/entity-lists.css";
@@ -772,18 +773,8 @@ export function App({
           return { sessionId };
         });
       },
-      async createFork(machine, transfer, target) {
-        const created = await onMachine(machine, (client) =>
-          client.call({
-            type: "session.forkImport",
-            payload: { transfer, target },
-          }),
-        );
-        if (created?.type !== "session") {
-          throw new Error("目标机器没有创建 Fork 会话。");
-        }
-        return created.data;
-      },
+      createFork: (machine, transfer, target) =>
+        onMachine(machine, client => client.act("session.fork", { source: { kind: "transfer", data: transfer }, destination: { target } })),
       jumpTo(machine, sessionId) {
         // The one navigation cross-machine flows still perform — deliberately
         // chosen from the completion banner, never a side effect of confirming.
@@ -814,15 +805,9 @@ export function App({
           return state.forkSession(turnId, selection.target ?? undefined);
         }
 
-        const exported = await state.client.call({
-          type: "session.forkExport",
-          payload: { sessionId: source.id, turnId },
-        });
-        if (exported?.type !== "forkTransfer") {
-          throw new Error("源机器没有返回可迁移的 Fork 历史。");
-        }
+        const transfer = await exportFork(state.client, { sessionId: source.id, turnId });
         if (!selection.target) throw new Error("跨机器 Fork 需要明确的 Agent 与模型");
-        const created = await broker.createFork(selection.machine, exported.data, selection.target);
+        const created = await broker.createFork(selection.machine, transfer, selection.target);
         // Stay where the user is. Being yanked onto another machine the moment
         // a Fork lands is what made cross-machine Fork feel broken; the jump
         // is offered on the completion banner, not forced.

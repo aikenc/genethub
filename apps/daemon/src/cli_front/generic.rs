@@ -67,7 +67,7 @@ async fn execute(verb: &str, args: &[String], selection: &Selection) -> Result<i
         }
         _ => {
             let (meta, body) = match name.as_str() {
-                "live" => (
+                "live" | "blob.read" | "session.forkExport" => (
                     Value::Null,
                     serde_json::to_vec(&payload).map_err(invalid_json)?,
                 ),
@@ -76,7 +76,7 @@ async fn execute(verb: &str, args: &[String], selection: &Selection) -> Result<i
                 "file.read" => (payload.unwrap_or(Value::Null), Vec::new()),
                 _ => {
                     return Err(CliFailure::invalid_args(
-                        "stream needs live, shell.run, file.read or pty",
+                        "stream needs live, shell.run, file.read, pty, blob.read or session.forkExport",
                     ))
                 }
             };
@@ -332,12 +332,12 @@ impl Argument {
 enum Alias {
     Call(&'static str, AliasResult),
     Read(&'static str, &'static str),
+    Content(&'static str, &'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AliasResult {
     Data(&'static str, &'static str),
-    First(&'static str, &'static str),
     Echo,
     WorkspaceStatus(&'static str, bool),
     Agent,
@@ -439,15 +439,7 @@ async fn call_alias(
         AliasResult::Data(expected, field) if tag == expected => {
             Ok(project_data(field, reply["data"].take()))
         }
-        AliasResult::First(expected, field) if tag == expected => {
-            let item = reply["data"]
-                .get_mut(0)
-                .ok_or_else(|| CliFailure::protocol("the daemon returned an empty result"))?;
-            Ok(project_data(field, item.take()))
-        }
-        AliasResult::Data(expected, _) | AliasResult::First(expected, _) => {
-            Err(query::unexpected_type(expected, tag))
-        }
+        AliasResult::Data(expected, _) => Err(query::unexpected_type(expected, tag)),
         AliasResult::Echo => Ok(args),
         AliasResult::Accepted if tag == "action" => Ok(json!({
             "sessionId": args["sessionId"], "requestId": args["requestId"], "accepted": true,
@@ -616,7 +608,7 @@ impl CommandMetadata {
         }
         let mut args = alias_args(name, words, self.fields, self.required)?;
         match self.alias {
-            Some(Alias::Call(action, _)) => call_arguments(name, action, args, self.required),
+            Some(Alias::Call(action, _) | Alias::Content(action, _)) => call_arguments(name, action, args, self.required),
             Some(Alias::Read(scope, _)) => {
                 if scope == "session.summary" {
                     args.remove("summaryOnly");
@@ -635,7 +627,7 @@ impl CommandMetadata {
     #[cfg(test)]
     pub(super) fn alias_target(&self) -> Option<&'static str> {
         self.alias.map(|alias| match alias {
-            Alias::Call(name, _) | Alias::Read(name, _) => name,
+            Alias::Call(name, _) | Alias::Read(name, _) | Alias::Content(name, _) => name,
         })
     }
 }
@@ -649,6 +641,11 @@ pub(super) async fn run_alias(name: &str, words: &[String], selection: &Selectio
         match alias {
             Alias::Call(action, result) => call_alias(&rpc, action, result, args).await,
             Alias::Read(scope, field) => read_alias(&rpc, name, scope, field, args).await,
+            Alias::Content(method, field) => rpc.read_content(method, args).await
+                .map_err(query::rpc_error).and_then(|rows| {
+                    rows.into_iter().next().map(|item| project_data(field, item))
+                        .ok_or_else(|| CliFailure::protocol("the daemon returned an empty result"))
+                }),
         }
     }
     .await;
@@ -816,7 +813,7 @@ macro_rules! command_flag {
 macro_rules! commands {
     ($($($command:literal)|+ ($routing:ident, $behavior:ident $(, $flag:ident)?)
         => $synopsis:literal, { $($field:ident: $kind:ident $(($choices:expr))? $(= $argument:literal)? $(as $published:ident)? $(@ [$($key:literal => $constraint:expr),*])?),* $(,)? },
-        [$($required:ident),*] $(documents [$($documented:ident),*])? $(calls $action:literal => {$output:expr})? $(reads $scope:literal => ($result:literal))?;)*) => {
+        [$($required:ident),*] $(documents [$($documented:ident),*])? $(calls $action:literal => {$output:expr})? $(reads $scope:literal => ($result:literal))? $(content $method:literal => $field_name:literal)?;)*) => {
         pub(super) fn command_names() -> &'static [&'static str] {
             &[$($($command,)+)*]
         }
@@ -838,7 +835,7 @@ macro_rules! commands {
                     },)*],
                     required: &[$(stringify!($required)),*],
                     documented: required_fields!([$($required),*] $([$($documented),*])?),
-                    alias: optional!($(Alias::Call($action, $output))? $(Alias::Read($scope, $result))?),
+                    alias: optional!($(Alias::Call($action, $output))? $(Alias::Read($scope, $result))? $(Alias::Content($method, $field_name))?),
                 }),)*
                 _ => None,
             }
@@ -1036,7 +1033,7 @@ commands! {
     "session.rounds" (Routable, Read) => "genet session rounds <id> [--through-round <round-id>] [--cursor <cursor>] [--limit <n>]", { sessionId: Text, throughRoundId: MaybeText = "--through-round", cursor: MaybeText = "--cursor", limit: MaybeNumber = "--limit" }, [ sessionId ] reads "session.rounds" => ("page");
     "session.trunks" (Routable, Read) => "genet session trunks <id> --round <round-id> [--cursor <cursor>] [--limit <n>]", { sessionId: Text, roundId: Text = "--round", cursor: MaybeText = "--cursor", limit: MaybeNumber = "--limit" }, [ sessionId, roundId ] reads "round.trunk.list" => ("layer");
     "session.trunk" (Routable, Read) => "genet session trunk <id> --round <round-id> --index <n>", { sessionId: Text, roundId: Text = "--round", trunkIndex: Number = "--index" as index }, [ sessionId, roundId, trunkIndex ] reads "round.trunk.read" => ("trunk");
-    "session.blob" (Routable, Read) => "genet session blob <id> --ref <opaque-ref>", { sessionId: Text, ref: Text = "--ref" }, [ sessionId, ref ] calls "blob.read" => { AliasResult::First("blobs", "blob") };
+    "session.blob" (Routable, Read) => "genet session blob <id> --ref <opaque-ref>", { sessionId: Text, ref: Text = "--ref" }, [ sessionId, ref ] content "blob.read" => "blob";
     "session.context" (Routable, Read) => "genet session context <id> [--through-round <round-id>] [--budget-tokens <n>]", {
         sessionId: Text,
         throughRoundId: MaybeText = "--through-round",
@@ -1170,7 +1167,7 @@ commands! {
     "speech.runtime.unregister" (LocalOnly, Write) => "genet speech runtime unregister", {}, [] calls "speech.runtime.configure" => { AliasResult::Data("action", "") };
     "sync" (Routable, ReadStream) => "genet sync <scope> [--query JSON] [--watch]", { scope: Text, query: Any, watch: Flag }, [ scope ];
     "call" (Routable, Write) => "genet call <name> [--args JSON] [--op-id ID] [--if-token TOKEN]", { name: Text, args: Any, opId: Text, ifToken: Any }, [ name ];
-    "stream" (Routable, WriteStream) => "genet stream <method> [--args JSON]", { method: Choices(&["live", "shell.run", "file.read", "pty"]), args: Any }, [ method ];
+    "stream" (Routable, WriteStream) => "genet stream <method> [--args JSON]", { method: Choices(&["live", "shell.run", "file.read", "pty", "blob.read", "session.forkExport"]), args: Any }, [ method ];
 }
 
 #[cfg(test)]

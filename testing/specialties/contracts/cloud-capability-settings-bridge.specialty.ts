@@ -35,7 +35,7 @@ defineSpecialty({
     "settings.setAgentPreferences",
     "session.create",
     "session.fork",
-    "session.forkImport",
+    "session.forkExport",
     "session.route",
     "session.switchAgent",
   ]) {

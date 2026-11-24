@@ -45,7 +45,7 @@ import { observeCatalogSource, readCatalogSource, type MachineSummary } from "..
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
 import { uploadSessionArtifact } from "../preview/sessionArtifactUpload";
-import { ClientRequestTimeoutError, ConnectionOutcomeUnknownError, ProtocolError_ } from "../protocol/client";
+import { ClientRequestTimeoutError, ConnectionOutcomeUnknownError, ProtocolError_, readBlobs } from "../protocol/client";
 import { hasCurrentWork } from "./attention";
 import { resolveFileMime, stagedFileName } from "./attachments";
 import { canStartAgent } from "../presentation/catalog/resolve";
@@ -1676,11 +1676,8 @@ return create<WorkbenchState>((set, get) => ({
   async fetchBlobPayloads(sessionId, refs) {
     if (refs.length === 0) return [];
     const client = require_(get().client);
-    const reply = await asked(set, () =>
-      client.call({ type: "blob.read", payload: { sessionId, blobs: refs } }),
-    );
-    if (get().client !== client || reply?.type !== "blobs") return null;
-    const payloads = reply.data;
+    const payloads = await asked(set, () => readBlobs(client, sessionId, refs));
+    if (get().client !== client || !payloads) return null;
     patchTimeline(sessionId, set, (timeline) => ({
       blobs: {
         ...timeline.blobs,
@@ -1690,35 +1687,8 @@ return create<WorkbenchState>((set, get) => ({
     return payloads;
   },
 
-  async forkSession(turnId, target) {
-    const sessionId = get().activeSessionId;
-    if (!sessionId) return false;
-    const reply = await asked(set, () =>
-      require_(get().client).call({
-        type: "session.fork",
-        payload: { sessionId, turnId, ...(target ? { target } : {}) },
-      }),
-    );
-    if (reply?.type !== "session") return false;
-    set((state) => ({ sessions: [reply.data, ...state.sessions] }));
-    await get().selectSession(reply.data.id);
-    return true;
-  },
-
-  async forkSessionRouted(turnId, workspaceId, tags) {
-    const sessionId = get().activeSessionId;
-    if (!sessionId) return false;
-    const reply = await asked(set, () =>
-      require_(get().client).call({
-        type: "session.fork",
-        payload: { sessionId, turnId, workspaceId, tags },
-      }),
-    );
-    if (reply?.type !== "session") return false;
-    set((state) => ({ sessions: [reply.data, ...state.sessions] }));
-    await get().selectSession(reply.data.id);
-    return true;
-  },
+  forkSession: (turnId, target) => openFork(get, set, turnId, { target }),
+  forkSessionRouted: (turnId, workspaceId, tags) => openFork(get, set, turnId, { workspaceId, tags }),
 
   async listImportableSessions(workspaceId) {
     const client = get().client;
@@ -1728,18 +1698,8 @@ return create<WorkbenchState>((set, get) => ({
     return get().client === client ? listing ?? null : null;
   },
 
-  async importSessionCandidate(workspaceId, candidateId) {
-    const reply = await asked(set, () =>
-      require_(get().client).call({
-        type: "session.import",
-        payload: { workspaceId, candidateId },
-      }),
-    );
-    if (reply?.type !== "session") return false;
-    set((state) => ({ sessions: [reply.data, ...state.sessions] }));
-    await get().selectSession(reply.data.id);
-    return true;
-  },
+  importSessionCandidate: (workspaceId, candidateId) => openCreated(get, set,
+    client => client.act("session.import", { workspaceId, candidateId })),
 
   async interrupt() {
     const sessionId = get().activeSessionId;
@@ -2381,6 +2341,22 @@ function openLandingPreview(get: () => WorkbenchState, intent: LandingIntent | n
     workspaceHandle: workspace,
     path,
   });
+}
+
+function openFork(get: () => WorkbenchState, set: Setter, turnId: string, destination: import("@genehub/proto").ForkDestination) {
+  const sessionId = get().activeSessionId;
+  return sessionId
+    ? openCreated(get, set, client => client.act("session.fork", { source: { kind: "local", data: { sessionId, turnId } }, destination }))
+    : Promise.resolve(false);
+}
+
+async function openCreated(get: () => WorkbenchState, set: Setter, create: (client: Client) => Promise<SessionSummary>) {
+  const client = get().client;
+  const summary = await asked(set, () => create(require_(client)));
+  if (!summary || get().client !== client) return false;
+  set(state => ({ sessions: [summary, ...state.sessions] }));
+  await get().selectSession(summary.id);
+  return true;
 }
 
 async function readAndApplyTrunks(

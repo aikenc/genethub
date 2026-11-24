@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { readTrunk, readBlob, defineSpecialty, registerScriptedCodex } from "../../framework/public.ts";
+import { readTrunk, readBlob, defineSpecialty, forkSession, registerScriptedCodex, runGenetAsync } from "../../framework/public.ts";
 
 const frame = (method: string, body: Record<string, unknown>) => ({ method, params: { threadId: "$THREAD", turnId: "$TURN", ...body } });
 const message = (id: string) => [
@@ -91,14 +91,20 @@ defineSpecialty({
       }
       return rows;
     };
-    await readProcess(sessionId);
+    const [firstTool] = await readProcess(sessionId);
+    if (!firstTool?.blob) throw new Error("tool reference missing");
+    const opaque = Buffer.from(JSON.stringify(firstTool.blob)).toString("base64url");
+    const cli = await runGenetAsync(opened.daemon.genet, ["session", "blob", sessionId, "--ref", opaque], opened.daemon.env);
+    const envelope = JSON.parse(cli.stdout);
+    const payload = await readBlob(client, sessionId, firstTool.blob);
+    t.assertions.assert(cli.code === 0 && envelope.schema === "genet.cli/v1" && envelope.type === "session.blob" &&
+      JSON.stringify(envelope.data.blob) === JSON.stringify(payload), "CLI blob envelope or payload changed");
     const second = await send("Second request");
     t.assertions.assert(second.usage.inputTokens === 100 && second.usage.outputTokens === 10 && second.usage.llmRounds === 1 && second.usage.compactionCount === 0 && second.toolCalls === 0,
       `second turn inherited history: ${JSON.stringify(second)}`);
-    const forked = await client.call({ type: "session.fork", payload: { sessionId, turnId: second.turnId,
-      target: { agentId: "codex", modelId: "scripted" } } });
-    if (forked?.type !== "session") throw new Error("fork failed");
-    const forkId = forked.data.id;
+    const forked = await forkSession(client, sessionId, second.turnId, { target: { agentId: "codex", modelId: "scripted" } });
+    if (!forked?.id) throw new Error("fork failed");
+    const forkId = forked.id;
     await readProcess(forkId);
     await send("Parent work after fork");
     const laterRounds = await client.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, limit: 100, throughRoundId: null, cursor: null });

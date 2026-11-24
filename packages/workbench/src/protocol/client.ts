@@ -1,6 +1,10 @@
 import type {
+  BlobPayload,
+  BlobRead,
   Call,
   ExchangeRequestHead,
+  ForkRead,
+  ForkTransfer,
   HelloResult,
   LiveFrame,
   LiveOpen,
@@ -262,8 +266,8 @@ interface Subscription extends Recovery {
 }
 
 type ClientRequest = Request | NativeAction | { type: "scope.read"; payload: SyncRead } | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } };
-type FiniteUpload = Omit<ExchangeRequestHead, "version" | "bodyLength"> & { body: Uint8Array };
-type QueuedRequest = ClientRequest | { type: "action"; envelope: Call } | { type: "upload"; transfer: FiniteUpload };
+type FiniteTransfer = Omit<ExchangeRequestHead, "version" | "bodyLength"> & { body: Uint8Array; response?: "json" };
+type QueuedRequest = ClientRequest | { type: "action"; envelope: Call } | { type: "transfer"; transfer: FiniteTransfer };
 export type ClientReply = CallReply | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> };
 export type RegisteredAction = keyof RegisteredActionResults;
 export type ActionArgs<Name extends RegisteredAction> = Extract<NativeAction, { type: Name }>["payload"];
@@ -722,7 +726,8 @@ export class Client {
     if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) throw new Error("request deadline must be positive");
     // Decide before opening an operation. A failed operation is never retried
     // on another owner: it may already have executed on the daemon.
-    const bulk = request.type === "upload" || request.type === "session.import";
+    const bulk = request.type === "transfer" && !request.transfer.response ||
+      request.type === "action" && request.envelope.name === "session.import";
     if (this.dataChannelEnabled && this.bulkDial && bulk) {
       const body = await this.prepareDataChannel();
       if (body !== this) return body.submit(request, options);
@@ -730,9 +735,9 @@ export class Client {
     const operation = operationName(request);
     const id = diagnosticId("op");
     const queuedAt = this.now();
-    const upload = request.type === "upload" ? request.transfer : undefined;
-    const serialized = JSON.stringify(upload ? upload.metadata : request);
-    const bytes = encoder.encode(serialized).byteLength + (upload?.body.byteLength ?? 0);
+    const transfer = request.type === "transfer" ? request.transfer : undefined;
+    const serialized = JSON.stringify(transfer ? transfer.metadata : request);
+    const bytes = encoder.encode(serialized).byteLength + (transfer?.body.byteLength ?? 0);
     if (bytes > MAX_RPC_BODY_BYTES) {
       this.diagnostic("operation", {
         operation,
@@ -764,7 +769,7 @@ export class Client {
         queuedAt,
         // Keep the admitted JSON and its byte charge together. Callers may
         // reuse their object while this request waits for an execution slot.
-        request: upload ? { type: "upload", transfer: { ...upload, metadata: JSON.parse(serialized), body: Uint8Array.from(upload.body) } }
+        request: transfer ? { type: "transfer", transfer: { ...transfer, metadata: JSON.parse(serialized), body: Uint8Array.from(transfer.body) } }
           : JSON.parse(serialized) as QueuedRequest,
         bytes,
         resolve,
@@ -798,19 +803,25 @@ export class Client {
     });
   }
 
-  stream(request: FiniteUpload): Promise<void>;
+  stream(request: FiniteTransfer & { response: "json" }): Promise<unknown>;
+  stream(request: FiniteTransfer & { response?: undefined }): Promise<void>;
   stream(
     request: Omit<ExchangeRequestHead, "version">,
     route?: "control" | "bulk" | "direct",
     observe?: (observation: StreamObservation) => void,
   ): DataStream;
   stream(
-    request: Omit<ExchangeRequestHead, "version"> | FiniteUpload,
+    request: Omit<ExchangeRequestHead, "version"> | FiniteTransfer,
     route: "control" | "bulk" | "direct" = "control",
     observe?: (observation: StreamObservation) => void,
-  ): DataStream | Promise<void> {
+  ): DataStream | Promise<unknown> {
     if ("body" in request) {
-      return this.submit({ type: "upload", transfer: request }, request).then(() => {});
+      const json = request.response === "json";
+      return this.submit({ type: "transfer", transfer: request }, request).then(reply => {
+        if (!json) return;
+        if (reply?.type !== "action") throw new DataPlaneError("content response is missing");
+        return reply.data;
+      });
     }
     const client = route === "bulk" && this.bulkClient?.state === "ready" ? this.bulkClient : this;
     const endpoint = route === "direct" && this.identity?.transport !== "loopback"
@@ -1314,14 +1325,14 @@ export class Client {
       return { type: "ack" };
     }
     const view = request.type === "scope.read" ? request.payload : undefined;
-    const upload = request.type === "upload" ? request.transfer : undefined;
-    const body = request.type === "upload" ? request.transfer.body
+    const transfer = request.type === "transfer" ? request.transfer : undefined;
+    const body = request.type === "transfer" ? request.transfer.body
       : request.type === "action" ? encoder.encode(JSON.stringify(request.envelope))
       : request.type === "scope.read" ? encoder.encode(JSON.stringify(request.payload)) : encodeCall(request);
     const stream = endpoint.open({
       version: DATA_PLANE_VERSION,
-      method: upload?.method ?? (view ? "sync" : CALL_METHOD),
-      metadata: { ...asRecord(upload?.metadata), diagnosticId: requestId, operation: operationName(request) },
+      method: transfer?.method ?? (view ? "sync" : CALL_METHOD),
+      metadata: { ...asRecord(transfer?.metadata), diagnosticId: requestId, operation: operationName(request) },
       bodyLength: body.byteLength,
       timeoutMs: budget,
     });
@@ -1355,7 +1366,8 @@ export class Client {
       }
       const value = await collectBody(stream.body(), MAX_RPC_BODY_BYTES);
       if (!value.byteLength) return;
-      if (upload) throw new DataPlaneError("upload returned an unexpected body");
+      if (transfer?.response === "json") return { type: "action" as const, data: JSON.parse(decoder.decode(value)) };
+      if (transfer) throw new DataPlaneError("upload returned an unexpected body");
       return decodeReply(value);
     })();
     return withTimeout(
@@ -2243,6 +2255,26 @@ function rtcPhaseOf(error: unknown): RtcFailure["phase"] {
   return "upgrade";
 }
 
+async function readContent(client: Client, method: string, args: BlobRead | ForkRead): Promise<unknown> {
+  const body = encoder.encode(JSON.stringify(args));
+  return client.stream({ method, metadata: null, body, response: "json" });
+}
+
+export async function exportFork(client: Client, args: ForkRead): Promise<ForkTransfer> {
+  const value = await readContent(client, "session.forkExport", args) as ForkTransfer;
+  if (!Array.isArray(value?.items)) throw new DataPlaneError("源机器没有返回可迁移的 Fork 历史。");
+  return value;
+}
+
+export async function readBlobs(client: Client, sessionId: string, blobs: BlobRead["blobs"]): Promise<BlobPayload[]> {
+  const rows = await readContent(client, "blob.read", { sessionId, blobs });
+  if (!Array.isArray(rows) || rows.length !== blobs.length ||
+      rows.some((row, index) => row?.id !== blobs[index]?.id || !Object.hasOwn(row, "value"))) {
+    throw new DataPlaneError("the daemon did not return the requested blob payloads");
+  }
+  return rows;
+}
+
 export function errorName(error: unknown): string {
   if (error instanceof ProtocolError_) return `protocol.${error.detail.code}`;
   if (error instanceof Error && error.name) return error.name.slice(0, 80);
@@ -2255,7 +2287,7 @@ function scopeOperation(scope: string): string {
 
 function operationName(request: QueuedRequest): string {
   if (request.type === "action") return request.envelope.name;
-  if (request.type === "upload") return request.transfer.method;
+  if (request.type === "transfer") return request.transfer.method;
   return request.type === "scope.read" ? scopeOperation(request.payload.scope) : request.type;
 }
 
@@ -2265,9 +2297,9 @@ function diagnosticContext(request: QueuedRequest): ClientDiagnosticDetail {
       const { workspaceId } = asRecord(request.envelope.args);
       return typeof workspaceId === "string" ? { workspaceId } : {};
     }
-    case "upload":
+    case "transfer":
     case "scope.read": {
-      const { workspaceId, path } = asRecord(request.type === "upload" ? request.transfer.metadata : request.payload.query);
+      const { workspaceId, path } = asRecord(request.type === "transfer" ? request.transfer.metadata : request.payload.query);
       return {
         workspaceId: typeof workspaceId === "string" ? workspaceId : null,
         path: typeof path === "string" ? path : null,

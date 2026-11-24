@@ -1,3 +1,4 @@
+import { forkSession } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
 import type { Settings } from "@genehub/proto";
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
@@ -74,12 +75,12 @@ migration("history", "Legacy Workflow context is readable and forkable but neith
     const history=await client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:opened.sessionId });
     t.assertions.assert(Boolean(history?.summary?.id)&&history.summary.historyOnly===true&&!("managed"in history.summary),"legacy execution became normal running metadata");
     await t.assertions.expectProtocolCode(()=>act(client!, "session.send", {sessionId:opened.sessionId,messageId:"must-not-replay",text:"must not execute",attachments:[]}),"badRequest");
-    const fork=await client.call({type:"session.fork",payload:{sessionId:opened.sessionId,turnId:completed.turnId,target:{agentId:"genet",workspaceId:opened.workspaceId,runtimeValues:{}}}});
-    t.assertions.assert(fork?.type==="session"&&!fork.data.historyOnly,"fork retained retired control binding");
-    if(fork?.type!=="session")throw new Error("fork failed");
+    const fork=await forkSession(client, opened.sessionId, completed.turnId, {target:{agentId:"genet",workspaceId:opened.workspaceId,runtimeValues:{}}});
+    t.assertions.assert(fork?.id&&!fork.historyOnly,"fork retained retired control binding");
+    if(!fork?.id)throw new Error("fork failed");
     opened.mock.script({tool:{name:"write",arguments:{path:"history-fork.txt",content:"ordinary"}}},{text:"Finished"});
-    const events=await t.flows.main.attachEventLog(client,fork.data.id);
-    await t.flows.main.sendPrompt(client,fork.data.id,"Continue by writing the requested file");
+    const events=await t.flows.main.attachEventLog(client,fork.id);
+    await t.flows.main.sendPrompt(client,fork.id,"Continue by writing the requested file");
     await t.tools.waitUntil(()=>events.some(e=>e.type==="turnCompleted"),45_000);
     t.assertions.fileEquals(opened.workspaceRoot,"history-origin.txt","preserved");
     t.assertions.fileEquals(opened.workspaceRoot,"history-fork.txt","ordinary");

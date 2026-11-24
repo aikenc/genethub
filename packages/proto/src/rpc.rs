@@ -66,14 +66,8 @@ pub enum ProviderSettingsChange {
 #[ts(export, export_to = "index.ts")]
 pub enum Request {
     #[serde(rename = "preview.feedback")]
-    PreviewFeedback(crate::PreviewFeedbackRequest),
+    PreviewFeedback(Box<crate::PreviewFeedbackRequest>),
     // -- sessions ----------------------------------------------------------
-    /// Reads the full payloads in locator order, or fails the whole request.
-    #[serde(rename = "blob.read", rename_all = "camelCase")]
-    BlobRead {
-        session_id: String,
-        blobs: Vec<BlobRef>,
-    },
     /// Starts a daemon-owned runtime artifact bundle inside this session.
     ///
     /// File bytes travel separately through bounded chunks. The declared
@@ -108,28 +102,6 @@ pub enum Request {
         session_id: String,
         upload_id: String,
     },
-    #[serde(rename = "session.fork", rename_all = "camelCase")]
-    SessionFork {
-        session_id: String,
-        turn_id: String,
-        #[serde(flatten)]
-        destination: ForkDestination,
-    },
-    #[serde(rename = "session.forkExport", rename_all = "camelCase")]
-    SessionForkExport { session_id: String, turn_id: String },
-    #[serde(rename = "session.forkImport", rename_all = "camelCase")]
-    SessionForkImport {
-        transfer: ForkTransfer,
-        #[serde(flatten)]
-        destination: ForkDestination,
-    },
-    /// Imports one candidate from the most recent discovery pass. The opaque
-    /// token expires and cannot be replayed for another workspace.
-    #[serde(rename = "session.import", rename_all = "camelCase")]
-    SessionImport {
-        workspace_id: String,
-        candidate_id: String,
-    },
 
 }
 
@@ -146,6 +118,23 @@ macro_rules! action_arguments {
 }
 
 action_arguments! {
+    ForkArgs {
+        pub source: ForkSource,
+        pub destination: ForkDestination,
+    }
+    ForkRead {
+        pub session_id: String,
+        pub turn_id: String,
+    }
+    SessionImportArgs {
+        pub workspace_id: String,
+        pub candidate_id: String,
+    }
+    /// Read exact payloads in locator order, or fail the entire request.
+    BlobRead {
+        pub session_id: String,
+        pub blobs: Vec<BlobRef>,
+    }
     /// Change prompt preferences and optional project-local correction consent.
     SpeechPreferences {
         #[ts(optional)]
@@ -388,8 +377,6 @@ pub enum WorkspaceLifecycle {
 pub enum Reply {
     PreviewFeedback(crate::PreviewFeedbackResponse),
     Session(Box<SessionSummary>),
-    ForkTransfer(ForkTransfer),
-    Blobs(Vec<BlobPayload>),
     SessionArtifactUpload(SessionArtifactUpload),
     SessionArtifact(SessionArtifactBundle),
     /// Nothing to return, but the call succeeded.
@@ -515,6 +502,14 @@ pub enum ForkDestination {
         workspace_id: String,
         tags: Vec<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "data")]
+#[ts(export, export_to = "index.ts")]
+pub enum ForkSource {
+    Local(ForkRead),
+    Transfer(Box<ForkTransfer>),
 }
 
 /// Inputs shared by session creation and its durable receipt lookup.

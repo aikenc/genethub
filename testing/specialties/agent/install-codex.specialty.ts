@@ -474,11 +474,11 @@ installCase(
           const candidate = source!.candidates.find(matches);
           t.assertions.assert(candidate !== undefined,
             `${label} is not an import candidate; saw ${JSON.stringify(source!.candidates.map((item) => item.title.slice(0, 60)))}`);
-          const imported = await opened.client.call({ type: "session.import", payload: { workspaceId: opened.workspaceId, candidateId: candidate!.candidateId } });
-          if (imported?.type !== "session") throw new Error(`session.import of the ${label} returned ${imported?.type}`);
-          t.assertions.assert(imported.data.agentId === CODEX && imported.data.imported?.continuation === "native",
-            `imported ${label} ${JSON.stringify({ agentId: imported.data.agentId, imported: imported.data.imported })}`);
-          const snapshot = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: imported.data.id });
+          const imported = await act(opened.client, "session.import", { workspaceId: opened.workspaceId, candidateId: candidate!.candidateId });
+          if (!imported?.id) throw new Error(`session.import of the ${label} returned no session`);
+          t.assertions.assert(imported.agentId === CODEX && imported.imported?.continuation === "native",
+            `imported ${label} ${JSON.stringify({ agentId: imported.agentId, imported: imported.imported })}`);
+          const snapshot = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: imported.id });
           if (!Boolean(snapshot?.summary?.id)) throw new Error(`session.get returned ${typeof snapshot}`);
           const items = snapshot.items as Array<{ type: string; text?: string }>;
           const user = items.findIndex((item) => item.type === "userMessage" && (item.text ?? "").includes(turn.prompt));
@@ -487,8 +487,8 @@ installCase(
           const again = await opened.client.readScope<import("@genehub/proto").SessionImportListing>("session.importList", { workspaceId: opened.workspaceId, limit: 30 });
           t.assertions.assert(!again.sources.some((item) => item.candidates.some(matches)),
             `the imported ${label} is offered for import again`);
-          const events = await t.flows.main.attachEventLog(opened.client, imported.data.id);
-          await turnWithKey(t, opened, { id: imported.data.id, events }, key3, `imported-${label.split(" ")[1]}`);
+          const events = await t.flows.main.attachEventLog(opened.client, imported.id);
+          await turnWithKey(t, opened, { id: imported.id, events }, key3, `imported-${label.split(" ")[1]}`);
         }
       });
 

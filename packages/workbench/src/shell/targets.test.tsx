@@ -3,8 +3,6 @@ import { Client } from "../protocol/client";
 import type {
   AgentInfo,
   AgentSelectionPreferences,
-  Reply,
-  Request,
   SessionSummary,
   TimelineItem,
   WorkspaceInfo,
@@ -228,8 +226,8 @@ describe("switching from the sidebar", () => {
         },
       },
     ];
-    const sourceCalls: Request[] = [];
-    const remoteCalls: Request[] = [];
+    const sourceCalls: Array<{ type: string; payload?: unknown }> = [];
+    const remoteCalls: Array<{ type: string; payload?: unknown }> = [];
     const client = (remote: boolean) => {
       const summary = remote ? forkedSession : sourceSession;
       const calls = remote ? remoteCalls : sourceCalls;
@@ -256,32 +254,27 @@ describe("switching from the sidebar", () => {
           : scope === "workspace-list" ? [remote ? remoteWorkspace : sourceWorkspace]
           : scope === "agents" ? [agent(remote ? "claude" : "codex", !remote)]
           : {presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor(remote ? "claude" : "codex")},
-        call: async (request: Request): Promise<Reply | null> => {
-          calls.push(request);
-          switch (request.type) {
-            case "session.forkExport":
-              return {
-                type: "forkTransfer",
-                data: {
-                  sourceSessionId: sourceSession.id,
-                  sourceTurnId: "turn-1",
-                  sourceAgentId: sourceSession.agentId,
-                  title: sourceSession.title,
-                  items,
-                  coverage: {
-                    sourceItemCount: 2,
-                    retainedItemCount: 2,
-                    omittedItemCount: 0,
-                    retrieval: "genehub",
-                  },
-                  blobAppendix: [],
-                },
-              };
-            case "session.forkImport":
-              return { type: "session", data: forkedSession };
-            default:
-              return null;
-          }
+        stream: async (request: { method: string; body: Uint8Array }) => {
+          calls.push({ type: request.method, payload: JSON.parse(new TextDecoder().decode(request.body)) });
+          if (request.method !== "session.forkExport") throw new Error("unexpected stream");
+          return {
+            sourceSessionId: sourceSession.id,
+            sourceTurnId: "turn-1",
+            sourceAgentId: sourceSession.agentId,
+            title: sourceSession.title,
+            items,
+            coverage: {
+              sourceItemCount: 2,
+              retainedItemCount: 2,
+              omittedItemCount: 0,
+              retrieval: "genehub",
+            },
+            blobAppendix: [],
+          };
+        },
+        act: async (type: string, payload: unknown) => {
+          calls.push({ type, payload });
+          return type === "session.fork" ? forkedSession : null;
         },
         subscribe: async () => ({
           snapshot: {
@@ -336,14 +329,10 @@ describe("switching from the sidebar", () => {
       payload: { sessionId: "source-session", turnId: "turn-1" },
     }));
     await waitFor(() => expect(remoteCalls).toContainEqual({
-      type: "session.forkImport",
+      type: "session.fork",
       payload: {
-        transfer: expect.objectContaining({ sourceSessionId: "source-session" }),
-        target: {
-          agentId: "claude",
-          workspaceId: "remote-workspace",
-          runtimeValues: {},
-        },
+        source: { kind: "transfer", data: expect.objectContaining({ sourceSessionId: "source-session" }) },
+        destination: { target: { agentId: "claude", workspaceId: "remote-workspace", runtimeValues: {} } },
       },
     }));
     // The fork lands without yanking the user onto the other machine: the
@@ -429,7 +418,7 @@ describe("switching from the sidebar", () => {
         },
       },
     ];
-    const calls: Request[] = [];
+    const calls: Array<{ type: string; payload?: unknown }> = [];
     const client = {
       connectionState: "ready",
       identity: { machineId: "m_here" },
@@ -453,14 +442,9 @@ describe("switching from the sidebar", () => {
         : scope === "workspace-list" ? [workspace]
         : scope === "agents" ? [cursor]
         : {presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor("cursor")},
-      call: async (request: Request): Promise<Reply | null> => {
-        calls.push(request);
-        switch (request.type) {
-          case "session.fork":
-            return { type: "session", data: forkedSession };
-          default:
-            return null;
-        }
+      act: async (type: string, payload: unknown) => {
+        calls.push({ type, payload });
+        return type === "session.fork" ? forkedSession : null;
       },
       subscribe: async (sessionId: string) => ({
         snapshot: {
@@ -505,13 +489,8 @@ describe("switching from the sidebar", () => {
     await waitFor(() => expect(calls).toContainEqual({
       type: "session.fork",
       payload: {
-        sessionId: "cursor-session",
-        turnId: "turn-1",
-        target: {
-          agentId: "cursor",
-          workspaceId: "source-workspace",
-          runtimeValues: {},
-        },
+        source: { kind: "local", data: { sessionId: "cursor-session", turnId: "turn-1" } },
+        destination: { target: { agentId: "cursor", workspaceId: "source-workspace", runtimeValues: {} } },
       },
     }));
     await waitFor(() => expect(useWorkbench.getState().activeSessionId).toBe("cursor-fork"));

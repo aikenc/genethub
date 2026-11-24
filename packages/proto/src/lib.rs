@@ -140,22 +140,26 @@ mod tests {
     #[test]
     fn every_request_variant_parses_from_its_wire_name() {
         let cases = [
-            json!({"type": "session.fork", "payload": {"sessionId": "s", "turnId": "t"}}),
-            json!({"type": "session.fork", "payload": {
-                "sessionId": "s", "turnId": "t", "workspaceId": "w", "tags": ["Max"]
-            }}),
             json!({"type": "session.artifact.begin", "payload": {
                 "sessionId": "s",
                 "files": [{"name": "events.jsonl", "mime": "application/x-ndjson", "bytes": 0}],
                 "metadata": {"schema": "genehub.preview-runtime.v2"}
             }}),
-            json!({"type": "session.forkExport", "payload": {"sessionId": "s", "turnId": "t"}}),
         ];
         for case in cases {
             let raw = case.to_string();
             serde_json::from_str::<Request>(&raw)
                 .unwrap_or_else(|error| panic!("{raw} failed to parse: {error:?}"));
         }
+        for destination in [json!({}), json!({"workspaceId": "w", "tags": ["Max"]})] {
+            let call = Call::from_arguments("session.fork", json!({
+                "source": {"kind": "local", "data": {"sessionId": "s", "turnId": "t"}},
+                "destination": destination,
+            })).unwrap();
+            assert!(matches!(call.decode().unwrap(),
+                CallOperation::Native(registry::NativeAction::SessionFork(_))));
+        }
+        assert!(serde_json::from_value::<ForkRead>(json!({"sessionId": "s", "turnId": "t"})).is_ok());
         let rename = Call::from_arguments(
             "workspace.rename",
             json!({"workspaceId": "w", "name": "demo"}),
@@ -231,17 +235,11 @@ mod tests {
         assert!(model_id.is_none());
         assert!(effort_id.is_none());
         assert!(args.title.is_none());
-        let fork: Request = serde_json::from_value(
-            json!({"type": "session.fork", "payload": {"sessionId": "s", "turnId": "t"}}),
-        )
-        .expect("parse legacy fork");
-        assert!(matches!(
-            fork,
-            Request::SessionFork {
-                destination: ForkDestination::Explicit { target: None },
-                ..
-            }
-        ));
+        let fork: ForkArgs = serde_json::from_value(json!({
+            "source": {"kind": "local", "data": {"sessionId": "s", "turnId": "t"}},
+            "destination": {}
+        })).expect("parse a fork without an explicit target");
+        assert!(matches!(fork.destination, ForkDestination::Explicit { target: None }));
     }
 
     #[test]
@@ -260,9 +258,11 @@ mod tests {
 
     #[test]
     fn fork_target_survives_the_wire() {
-        round_trip(Request::SessionFork {
-            session_id: "source".into(),
-            turn_id: "turn-7".into(),
+        round_trip(ForkArgs {
+            source: ForkSource::Local(ForkRead {
+                session_id: "source".into(),
+                turn_id: "turn-7".into(),
+            }),
             destination: ForkDestination::Explicit {
                 target: Some(ForkTarget {
                     agent_id: "claude".into(),

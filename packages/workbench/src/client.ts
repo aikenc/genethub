@@ -13,6 +13,8 @@ export {
   MAX_RPC_BODY_BYTES,
   WEB_PROTOCOL_VERSION,
   ProtocolError_,
+  readBlobs,
+  exportFork,
 } from "./protocol/client";
 export type {
   ClientDiagnosticDetail,

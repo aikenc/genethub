@@ -154,6 +154,8 @@ macro_rules! native_sync_actions {
             "process.serviceStop" => (ProcessServiceStop, ProcessServiceStopArgs, stop_service, "", false => ());
             "process.stop" => (ProcessStop, ProcessStopArgs, stop_process, "", false => ());
             "session.interrupt" => (SessionInterrupt, SessionQuery, interrupt_session, "", false => ());
+            "session.fork" => (SessionFork, Box<ForkArgs>, fork_from_source, "", false => SessionSummary);
+            "session.import" => (SessionImport, SessionImportArgs, import_session, "", false => SessionSummary);
             "session.close" => (SessionClose, SessionQuery, close_session, "", false => ());
             "session.delete" => (SessionDelete, SessionQuery, delete_session, "", false => ());
             "session.drafts.replace" => (SessionDraftsReplace, SessionDraftsArgs, replace_session_drafts, "", false => ());
@@ -214,9 +216,9 @@ macro_rules! register_actions {
 }
 use crate::{
     AccessRequestArgs, AgentActionArgs, AgentRequestAnswerArgs, AgentRestartArgs, AgentSelectionPreferences, AgentSpaceConfigureArgs, AgentTestArgs, ClientDebugRequest, DeviceClaimArgs, DeviceRemoteChange,
-    DeviceRevokeArgs, DirectoryMkdirArgs, FileAccessConfigureArgs, FileMutationArgs, GitCommitArgs, HubConnectionTarget, HubEnrollment,
+    DeviceRevokeArgs, DirectoryMkdirArgs, FileAccessConfigureArgs, FileMutationArgs, ForkArgs, GitCommitArgs, HubConnectionTarget, HubEnrollment,
     PermissionAnswerArgs, ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
-    SessionCreateArgs, SessionDraftsArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuestionArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs, SessionSendArgs,
+    SessionCreateArgs, SessionDraftsArgs, SessionImportArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuestionArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs, SessionSendArgs,
     SessionSwitchAgentArgs, SpeechPreferences, SpeechRuntimeChange, SpeechSelection, UpdateComponent, WorkspaceAddRootArgs,
     WorkspaceLifecycleArgs, WorkspaceOpenArgs, WorkspaceRenameArgs,
 };

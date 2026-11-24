@@ -283,7 +283,11 @@ impl Rpc {
     }
 
     pub async fn call_envelope(&self, call: &Call) -> Result<Value, RpcError> {
-        serde_json::from_slice(&call_bytes(&self.endpoint, call).await?).map_err(decode_error)
+        json_exchange(&self.endpoint, genehub_proto::CALL_METHOD, call).await
+    }
+
+    pub(super) async fn read_content(&self, method: &str, args: Value) -> Result<Vec<Value>, RpcError> {
+        json_exchange(&self.endpoint, method, &args).await
     }
 
     pub async fn read_scope(&self, read: &SyncRead) -> Result<HashMap<String, Value>, RpcError> {
@@ -606,7 +610,7 @@ async fn action<T: serde::de::DeserializeOwned>(
         Call::from_arguments(name, args).map_err(encode_error)?
     };
     let reply =
-        serde_json::from_slice(&call_bytes(endpoint, &call).await?).map_err(decode_error)?;
+        json_exchange(endpoint, genehub_proto::CALL_METHOD, &call).await?;
     tagged_data(reply, expected)
 }
 
@@ -632,13 +636,11 @@ fn decode_error(error: serde_json::Error) -> RpcError {
     RpcError::Transport(format!("decode reply: {error}"))
 }
 
-async fn call_bytes(endpoint: &ClientEndpoint, call: &Call) -> Result<Vec<u8>, RpcError> {
-    exchange(
-        endpoint,
-        genehub_proto::CALL_METHOD,
-        serde_json::to_vec(call).map_err(encode_error)?,
-    )
-    .await
+async fn json_exchange<T: serde::de::DeserializeOwned>(
+    endpoint: &ClientEndpoint, method: &str, request: &impl serde::Serialize,
+) -> Result<T, RpcError> {
+    let body = exchange(endpoint, method, serde_json::to_vec(request).map_err(encode_error)?).await?;
+    serde_json::from_slice(&body).map_err(decode_error)
 }
 
 async fn read_scope(

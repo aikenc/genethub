@@ -1,3 +1,4 @@
+import { forkSession } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { readFileSync } from "node:fs";
 import { readTrunk, daemonEndpoint, defineSpecialty, registerScriptedCodex } from "../../framework/public.ts";
@@ -39,9 +40,9 @@ defineSpecialty({
     if (!Array.isArray(history?.items)) throw new Error("missing narrative");
     const last = history.items.filter((item) => item.type === "turnSummary").at(-1);
     if (last?.type !== "turnSummary") throw new Error("missing fork boundary");
-    const fork = await opened.client.call({ type: "session.fork", payload: { sessionId: source, turnId: last.stats.turnId, target: { agentId: "codex", modelId: "scripted" } } });
-    if (fork?.type !== "session") throw new Error("missing fork");
-    const sessionId = fork.data.id;
+    const fork = await forkSession(opened.client, source, last.stats.turnId, { target: { agentId: "codex", modelId: "scripted" } });
+    if (!fork?.id) throw new Error("missing fork");
+    const sessionId = fork.id;
     const rounds = await reader.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, limit: 100, cursor: null, throughRoundId: null });
     if (!Array.isArray(rounds?.rounds) || rounds.rounds.length !== count) throw new Error("incomplete inherited rounds");
     const events = await t.flows.main.attachEventLog(opened.client, sessionId);

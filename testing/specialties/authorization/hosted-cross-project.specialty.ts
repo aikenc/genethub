@@ -1,6 +1,5 @@
 import { fetchPreview } from "../../framework/public.ts";
-import { act } from "../../framework/drivers/client.ts";
-import type { NativeAction, Request } from "@genehub/proto";
+import { act, exportFork, forkSession } from "../../framework/drivers/client.ts";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defineSpecialty, openWorkspacePeer } from "../../framework/public.ts";
@@ -42,29 +41,31 @@ defineSpecialty({
     t.assertions.assert(Buffer.from(result.bytes).toString()==="written in second project","workspace locator still confines full file reads");
     const completed = (events.find(event => event.type === "turnCompleted")?.raw as {event?:{turnId?:string}})?.event;
     if (!completed?.turnId) throw new Error("source turn identity absent");
-    const exported = await routed.client.call({type:"session.forkExport",payload:{sessionId:session,turnId:completed.turnId}});
-    if (exported?.type !== "forkTransfer") throw new Error("portable fork transfer absent");
-    // Replace the deleted request_workspace ACL projection with actual public
-    // create/fork/import behavior. The connection arrived through the first
-    // workspace; every explicit destination below must remain the second one.
+    const caller = routed.client;
+    const turnId = completed.turnId;
+    const transfer = await exportFork(caller, { sessionId: session, turnId });
+    // The connection arrived through the first workspace. Each explicit
+    // destination still belongs to the second workspace.
     const target = {agentId:"genet",workspaceId:other.id,runtimeValues:{}};
-    const operations: (NativeAction | Request)[] = [
-      {type:"session.create",payload:{workspaceId:other.id,tags:["Flash"],mediaTags:[],title:null,cwd:null}},
-      {type:"session.fork",payload:{sessionId:session,turnId:completed.turnId,target}},
-      {type:"session.forkImport",payload:{transfer:exported.data,target}},
-      {type:"session.fork",payload:{sessionId:session,turnId:completed.turnId,workspaceId:other.id,tags:["Flash"]}},
-      {type:"session.forkImport",payload:{transfer:exported.data,workspaceId:other.id,tags:["Flash"]}},
+    const tags = {workspaceId:other.id,tags:["Flash"]};
+    const resource = {kind:"transfer" as const,data:transfer};
+    const results = [
+      await act(caller, "session.create", {workspaceId:other.id,tags:["Flash"],mediaTags:[],title:null,cwd:null})
+        .then(reply => reply?.type === "session" ? reply.data : undefined),
+      await forkSession(caller, session, turnId, { target }),
+      await act(caller, "session.fork", { source: resource, destination: { target } }),
+      await forkSession(caller, session, turnId, tags),
+      await act(caller, "session.fork", { source: resource, destination: tags }),
     ];
     const ids = new Set<string>();
-    for (const operation of operations) {
-      const reply = await routed.client.call(operation);
-      t.assertions.assert(reply?.type === "session" && reply.data.workspaceId === other.id, `${operation.type} lost its destination to the connection locator`);
-      if (reply?.type !== "session") throw new Error(`${operation.type} returned no Session`);
-      ids.add(reply.data.id);
-      const snapshot = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:reply.data.id });
-      t.assertions.assert(Boolean(snapshot?.summary?.id) && snapshot.summary.workspaceId === other.id && snapshot.summary.cwd === root, `${operation.type} persisted in the wrong workspace`);
+    for (const summary of results) {
+      t.assertions.assert(summary?.id && summary.workspaceId === other.id, "create or fork lost its explicit destination to the connection locator");
+      if (!summary?.id) throw new Error("create or fork returned no session");
+      ids.add(summary.id);
+      const snapshot = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:summary.id });
+      t.assertions.assert(Boolean(snapshot?.summary?.id) && snapshot.summary.workspaceId === other.id && snapshot.summary.cwd === root, "create or fork persisted in the wrong workspace");
     }
-    t.assertions.assert(ids.size === operations.length, "independent create/fork/import operations reused a Session identity");
+    t.assertions.assert(ids.size === results.length, "independent create and fork operations reused a Session identity");
     t.note("Full Cloud connection: cross-project Space, actual Agent file effect, preview and all five routed/concrete create/fork/import destination paths. Share identity restrictions are covered separately.");
   }finally{await routed?.close();opened.client.close();opened.daemon.stop();await opened.mock.stop();}
 });

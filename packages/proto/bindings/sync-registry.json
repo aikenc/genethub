@@ -44,6 +44,8 @@
       "process.serviceStop",
       "process.stop",
       "session.interrupt",
+      "session.fork",
+      "session.import",
       "session.close",
       "session.delete",
       "session.drafts.replace",
@@ -100,6 +102,8 @@
       "process.serviceStop",
       "process.stop",
       "session.interrupt",
+      "session.fork",
+      "session.import",
       "session.close",
       "session.delete",
       "session.drafts.replace",
@@ -237,5 +241,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 57
+  "webProtocol": 58
 }

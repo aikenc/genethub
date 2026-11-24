@@ -1002,11 +1002,33 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
         StreamMethod::ShellRun => crate::dataplane::exec::handle(stream, services).await,
         StreamMethod::FileRead => crate::dataplane::file_read::handle(stream, services).await,
         StreamMethod::FileWrite => super::file_read::write(stream, services).await,
+        StreamMethod::BlobRead => content(stream, services, |args: genehub_proto::BlobRead| async move {
+            services.state.sessions.blobs(&args.session_id, &args.blobs).await
+        }).await,
+        StreamMethod::ForkRead => content(stream, services, |args: genehub_proto::ForkRead| async move {
+            services.state.sessions.fork_export(&args.session_id, &args.turn_id).await
+        }).await,
         StreamMethod::GitDiff => super::file_read::git_diff(stream, services).await,
         StreamMethod::RtcNegotiate => crate::dataplane::rtc::handle(stream, services).await,
         StreamMethod::RtcConfig => crate::dataplane::rtc::config_handle(stream, services).await,
         StreamMethod::SpeechTranscribe => crate::speech::handle(stream, services).await,
     }
+}
+
+async fn content<Q: serde::de::DeserializeOwned, T: serde::Serialize>(
+    stream: &mut ServerStream, services: &PeerServices,
+    read: impl AsyncFnOnce(Q) -> Result<T>,
+) -> Result<()> {
+    stream.diagnostic_operation = Some(stream.head.method.clone());
+    let body = stream.read_body(genehub_proto::MAX_RPC_BODY_BYTES).await?;
+    let Ok(query) = serde_json::from_slice(&body) else {
+        return send_error(stream, 400, ErrorCode::BadRequest, "invalid content request").await;
+    };
+    let rows = read(query).await;
+    if !services.admission_valid() {
+        return send_error(stream, 401, ErrorCode::Unauthorized, "connection authorization expired or revoked").await;
+    }
+    send_reply(stream, rows.map_err(router::protocol_failure).and_then(router::views::reply_body)).await
 }
 
 async fn handle_protocol_identity(

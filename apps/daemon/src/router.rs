@@ -24,15 +24,6 @@ fn rejected<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, Protoco
     })
 }
 
-/// Maps an internal failure onto a client-visible error.
-///
-/// Everything that reaches a user goes through here, so the wording is worth
-/// keeping honest: `docs/testing.md` §4.4 requires every failure to say
-/// something actionable rather than render blank.
-fn failed(error: anyhow::Error) -> ReplyResult {
-    Err(protocol_failure(error))
-}
-
 pub(crate) fn protocol_failure(error: anyhow::Error) -> ProtocolError {
     let message = format!("{error:#}");
     // Typed errors classify by type so a user-facing message (any language)
@@ -961,16 +952,11 @@ async fn dispatch(
 ) -> ReplyResult {
     match request {
         Request::PreviewFeedback(request) => Box::pin(async move {
-            match crate::preview_feedback::handle(state, caller, peer, request).await {
+            match crate::preview_feedback::handle(state, caller, peer, *request).await {
                 Ok(reply) => Ok(Reply::PreviewFeedback(reply)),
                 Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
             }
         }).await,
-        Request::BlobRead { session_id, blobs } => Box::pin(async move {
-            state.sessions.blobs(&session_id, &blobs).await
-                .map(Reply::Blobs).map_err(protocol_failure)
-        }).await,
-
         Request::SessionArtifactBegin {
             session_id,
             files,
@@ -1015,40 +1001,28 @@ async fn dispatch(
             state.sessions.abort_artifact(&session_id, &upload_id).await
                 .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
-
-        Request::SessionFork { session_id, turn_id, destination } => Box::pin(async move {
-            fork_session(state, ForkOrigin::Local(&session_id, &turn_id), destination).await
-                .map(Box::new).map(Reply::Session).map_err(protocol_failure)
-        }).await,
-
-        Request::SessionForkExport {
-            session_id,
-            turn_id,
-        } => Box::pin(async move {
-            state.sessions.fork_export(&session_id, &turn_id).await
-                .map(Reply::ForkTransfer).map_err(protocol_failure)
-        }).await,
-
-        Request::SessionForkImport { transfer, destination } => Box::pin(async move {
-            fork_session(state, ForkOrigin::Transfer(transfer), destination).await
-                .map(Box::new).map(Reply::Session).map_err(protocol_failure)
-        }).await,
-
-        Request::SessionImport {
-            workspace_id,
-            candidate_id,
-        } => Box::pin(async move {
-            let workspace = match state.workspaces.get(&workspace_id).await {
-                Ok(workspace) => workspace,
-                Err(error) => return failed(error),
-            };
-            state
-                .sessions
-                .import(&workspace_id, workspace.root, &candidate_id)
-                .await
-                .map(Box::new).map(Reply::Session).map_err(protocol_failure)
-        }).await,
     }
+}
+
+async fn fork_from_source(
+    state: &Shared, _: &crate::authz::Principal, args: Box<genehub_proto::ForkArgs>,
+) -> Result<genehub_proto::SessionSummary, ProtocolError> {
+    use genehub_proto::ForkSource;
+    let origin = match *args {
+        genehub_proto::ForkArgs { source: ForkSource::Local(ref local), .. } =>
+            ForkOrigin::Local(&local.session_id, &local.turn_id),
+        genehub_proto::ForkArgs { source: ForkSource::Transfer(transfer), .. } =>
+            ForkOrigin::Transfer(*transfer),
+    };
+    fork_session(state, origin, args.destination).await.map_err(protocol_failure)
+}
+
+async fn import_session(
+    state: &Shared, _: &crate::authz::Principal, args: genehub_proto::SessionImportArgs,
+) -> Result<genehub_proto::SessionSummary, ProtocolError> {
+    let workspace = state.workspaces.get(&args.workspace_id).await.map_err(protocol_failure)?;
+    state.sessions.import(&args.workspace_id, workspace.root, &args.candidate_id)
+        .await.map_err(protocol_failure)
 }
 
 async fn configure_speech_preferences(
@@ -1269,10 +1243,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::SessionArtifactChunk { .. } => Some("session.artifact.chunk"),
         Request::SessionArtifactFinish { .. } => Some("session.artifact.finish"),
         Request::SessionArtifactAbort { .. } => Some("session.artifact.abort"),
-        Request::SessionFork { .. } => Some("session.fork"),
-        Request::SessionForkExport { .. } => Some("session.forkExport"),
-        Request::SessionForkImport { .. } => Some("session.forkImport"),
-        Request::SessionImport { .. } => Some("session.import"),
         _ => None,
     }
 }
@@ -1489,33 +1459,22 @@ mod tests {
             "root handle is not a member of this workspace",
             "a workspace resource path must name its root handle",
         ] {
-            let handled = failed(anyhow::anyhow!(message));
-            match handled {
-                Err(error) => assert_eq!(error.code, ErrorCode::Forbidden),
-                Ok(_) => panic!("expected an error"),
-            }
+            let handled = protocol_failure(anyhow::anyhow!(message));
+            assert_eq!(handled.code, ErrorCode::Forbidden);
         }
     }
 
     #[test]
     fn a_missing_entity_is_reported_as_not_found() {
-        let handled = failed(anyhow::anyhow!("no such session: s1"));
-        match handled {
-            Err(error) => assert_eq!(error.code, ErrorCode::NotFound),
-            Ok(_) => panic!("expected an error"),
-        }
+        let handled = protocol_failure(anyhow::anyhow!("no such session: s1"));
+        assert_eq!(handled.code, ErrorCode::NotFound);
     }
 
     #[test]
     fn a_missing_session_classifies_by_type_not_by_wording() {
-        let handled = failed(crate::session::manager::SessionMissing("s1".to_string()).into());
-        match handled {
-            Err(error) => {
-                assert_eq!(error.code, ErrorCode::NotFound);
-                assert_eq!(error.message, "会话不存在：s1");
-            }
-            Ok(_) => panic!("expected an error"),
-        }
+        let handled = protocol_failure(crate::session::manager::SessionMissing("s1".to_string()).into());
+        assert_eq!(handled.code, ErrorCode::NotFound);
+        assert_eq!(handled.message, "会话不存在：s1");
     }
 
     #[test]
@@ -1536,11 +1495,8 @@ mod tests {
                 ErrorCode::BadRequest,
             ),
         ] {
-            let handled = failed(anyhow::anyhow!(message));
-            match handled {
-                Err(error) => assert_eq!(error.code, expected, "{message}"),
-                Ok(_) => panic!("expected an error for {message}"),
-            }
+            let handled = protocol_failure(anyhow::anyhow!(message));
+            assert_eq!(handled.code, expected, "{message}");
         }
     }
 

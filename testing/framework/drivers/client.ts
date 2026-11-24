@@ -5,6 +5,8 @@ import registered from "@genehub/proto/sync-registry" with { type: "json" };
 import {
   Client,
   ProtocolError_,
+  readBlobs,
+  exportFork,
   type ClientDiagnosticEvent,
   type InviteChannelCredential,
   type LocalServerProof,
@@ -93,12 +95,18 @@ export async function readTrunk(client: Client, sessionId: string, roundId: stri
   return trunk;
 }
 
+export { exportFork };
+
+export function forkSession(
+  client: Client, sessionId: string, turnId: string, destination: import("@genehub/proto").ForkDestination,
+) {
+  return act(client, "session.fork", { source: { kind: "local", data: { sessionId, turnId } }, destination });
+}
+
 export async function readBlob(client: Client, sessionId: string, reference: BlobRef) {
-  const reply = await act(client, "blob.read", { sessionId, blobs: [reference] });
-  if (reply?.type !== "blobs" || reply.data.length !== 1 || reply.data[0]?.id !== reference.id) {
-    throw new Error("the daemon did not return the requested blob");
-  }
-  return reply.data[0];
+  const [row] = await readBlobs(client, sessionId, [reference]);
+  if (!row) throw new Error("the daemon did not return the requested blob");
+  return row;
 }
 
 type RelaySettings = Omit<Extract<DeviceRemoteChange, { operation: "attach" }>, "operation">;

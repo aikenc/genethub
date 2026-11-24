@@ -880,9 +880,9 @@ describe("forking a completed turn", () => {
   it("omits the target when the current Agent should use its native Fork", async () => {
     const calls: unknown[] = [];
     const client = {
-      call: async (request: unknown) => {
-        calls.push(request);
-        return { type: "session", data: { ...SESSION, id: "s-native" } };
+      act: async (type: string, payload: unknown) => {
+        calls.push({ type, payload });
+        return { ...SESSION, id: "s-native" };
       },
       subscribe: async () => ({
         snapshot: {
@@ -902,7 +902,7 @@ describe("forking a completed turn", () => {
 
     expect(calls[0]).toEqual({
       type: "session.fork",
-      payload: { sessionId: SESSION.id, turnId: "turn-native" },
+      payload: { source: { kind: "local", data: { sessionId: SESSION.id, turnId: "turn-native" } }, destination: { target: undefined } },
     });
   });
 
@@ -916,9 +916,9 @@ describe("forking a completed turn", () => {
     };
     const calls: unknown[] = [];
     const client = {
-      call: async (request: unknown) => {
-        calls.push(request);
-        return { type: "session", data: forked };
+      act: async (type: string, payload: unknown) => {
+        calls.push({ type, payload });
+        return forked;
       },
       subscribe: async (sessionId: string) => ({
         snapshot: {
@@ -942,9 +942,8 @@ describe("forking a completed turn", () => {
     expect(calls).toContainEqual({
       type: "session.fork",
       payload: {
-        sessionId: SESSION.id,
-        turnId: "turn-7",
-        target: { agentId: "claude", workspaceId: "w2" },
+        source: { kind: "local", data: { sessionId: SESSION.id, turnId: "turn-7" } },
+        destination: { target: { agentId: "claude", workspaceId: "w2" } },
       },
     });
     expect(useWorkbench.getState().sessions[0]).toEqual(forked);
@@ -956,9 +955,9 @@ describe("forking a completed turn", () => {
     const forked: SessionSummary = { ...SESSION, id: "s-routed", workspaceId: "w2" };
     const calls: unknown[] = [];
     const client = {
-      call: async (request: unknown) => {
-        calls.push(request);
-        return { type: "session", data: forked };
+      act: async (type: string, payload: unknown) => {
+        calls.push({ type, payload });
+        return forked;
       },
       subscribe: async () => ({
         snapshot: { seq: 0, items: [], pendingPermissions: [], summary: forked },
@@ -974,10 +973,8 @@ describe("forking a completed turn", () => {
     expect(calls[0]).toEqual({
       type: "session.fork",
       payload: {
-        sessionId: SESSION.id,
-        turnId: "turn-8",
-        workspaceId: "w2",
-        tags: ["Max", "图片理解"],
+        source: { kind: "local", data: { sessionId: SESSION.id, turnId: "turn-8" } },
+        destination: { workspaceId: "w2", tags: ["Max", "图片理解"] },
       },
     });
   });
@@ -2801,8 +2798,8 @@ describe("batch content reads", () => {
         calls.push(scope);
         throw new Error("unsupported batch operation");
       },
-      call: async (request: { type: string }) => {
-        calls.push(request.type);
+      stream: async (request: { method: string }) => {
+        calls.push(request.method);
         throw new Error("unsupported batch operation");
       },
     } as unknown as Client;
