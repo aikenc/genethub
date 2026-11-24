@@ -230,3 +230,50 @@ check("workspace-aliases", "Workspace aliases preserve positional arguments, out
     throw new Error("workspace action aliases changed stable result fields");
   }
 });
+
+check("history-aliases", "History aliases keep paging, projection and paired CLI bytes", async ({ opened, machine, cli, settled }) => {
+  const local = (argv: string[]) => runGenetAsync(opened.daemon.genet, argv, opened.daemon.env);
+  const compare = async (argv: string[], field: string) => {
+    const here = await local(argv);
+    const paired = await cli([...argv, "--machine", machine]);
+    if (here.code !== 0 || paired.code !== here.code || here.stdout !== paired.stdout) {
+      throw new Error(`history alias ${argv[1]} diverged (${here.code}/${paired.code}): ${here.stderr} ${paired.stderr}`);
+    }
+    const envelope = parseJson(here.stdout) as unknown as Reply;
+    if (envelope.type !== `session.${argv[1]}` || !Object.hasOwn(envelope.data, field)) {
+      throw new Error(`history alias ${argv[1]} changed the envelope or omitted ${field}`);
+    }
+    return envelope.data;
+  };
+
+  opened.mock.script({ text: "A persisted answer for the history aliases" });
+  const started = await local(["agent", "run", "--agent", "genet", "--model", "deepseek/deepseek-v4-flash",
+    "--workspace", opened.workspaceId, "Write a short answer"]);
+  const id = records(started.stdout).find(row => typeof row.data?.sessionId === "string")?.data.sessionId;
+  if (started.code !== 0 || !id) throw new Error(`fixture did not create a session: ${started.stderr}`);
+  await settled(id);
+
+  await compare(["session", "get", id, "--summary"], "summary");
+  const componentArgs = ["session", "components", id];
+  const componentResult = await local(componentArgs);
+  const components = parseJson(componentResult.stdout) as unknown as Reply;
+  if (componentResult.code !== 0 || components.type !== "session.components" ||
+      components.data.sessionId !== id || !Array.isArray(components.data.components)) {
+    throw new Error("component projection lost the session id or component list");
+  }
+  const declined = await cli([...componentArgs, "--machine", machine]);
+  if (declined.code !== 2 || records(declined.stdout)[0]?.error?.code !== "commandNotRoutable") {
+    throw new Error("components did not preserve its local-only CLI contract");
+  }
+  const rounds = await compare(["session", "rounds", id, "--limit", "2"], "page");
+  const round = rounds.page.rounds[0]?.roundId;
+  if (typeof round !== "string") throw new Error("fixture produced no round");
+  await compare(["session", "inspect", id, "--through-round", round], "inspection");
+  await compare(["session", "narrative", id, "--through-round", round, "--limit", "2"], "page");
+  const trunks = await compare(["session", "trunks", id, "--round", round, "--limit", "2"], "layer");
+  const index = trunks.layer.trunks[0]?.index;
+  if (typeof index !== "number") throw new Error("fixture produced no trunk");
+  const trunk = await compare(["session", "trunk", id, "--round", round, "--index", String(index)], "trunk");
+  if (!Array.isArray(trunk.blobRefs)) throw new Error("trunk projection dropped opaque blob references");
+  await compare(["session", "context", id, "--through-round", round, "--budget-tokens", "1000"], "context");
+}, true);

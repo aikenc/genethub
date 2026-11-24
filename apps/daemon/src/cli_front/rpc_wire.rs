@@ -228,6 +228,10 @@ impl Rpc {
         read_scope(&self.endpoint, read).await
     }
 
+    pub async fn read_result(&self, read: &SyncRead) -> Result<Value, RpcError> {
+        read_result(&self.endpoint, read).await
+    }
+
     pub async fn open_exchange(
         &self,
         method: &str,
@@ -540,8 +544,7 @@ async fn rpc_call(endpoint: &ClientEndpoint, request: Request) -> Result<Reply, 
             known: None,
             known_items: None,
         };
-        return genehub_proto::session_views::restore_reply(read_scope(endpoint, &read).await?)
-            .map_err(decode_error);
+        return serde_json::from_value(read_result(endpoint, &read).await?).map_err(decode_error);
     }
     let body = call_bytes(endpoint, &call).await?;
     serde_json::from_slice(&body).map_err(decode_error)
@@ -576,6 +579,11 @@ async fn read_scope(
     .await?;
     decode_sync_snapshot(&body)
         .map_err(|error| RpcError::Transport(format!("decode sync view {}: {error:#}", read.scope)))
+}
+
+async fn read_result(endpoint: &ClientEndpoint, read: &SyncRead) -> Result<Value, RpcError> {
+    genehub_proto::session_views::restore_reply(read_scope(endpoint, read).await?)
+        .map_err(decode_error)
 }
 
 async fn exchange(

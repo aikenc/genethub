@@ -107,7 +107,7 @@ pub fn project_reply(reply: Reply) -> serde_json::Result<BTreeMap<String, Value>
 
 pub fn restore_reply(
     mut objects: std::collections::HashMap<String, Value>,
-) -> serde_json::Result<Reply> {
+) -> serde_json::Result<Value> {
     let mut reply = objects.remove("result").ok_or_else(invalid_layout)?;
     if let Some(layout) = objects.remove("layout") {
         let layout: BTreeMap<String, Vec<String>> = serde_json::from_value(layout)?;
@@ -126,7 +126,7 @@ pub fn restore_reply(
             }
         }
     }
-    serde_json::from_value(reply)
+    Ok(reply)
 }
 
 fn invalid_layout() -> serde_json::Error {
@@ -176,6 +176,9 @@ mod tests {
             objects["layout"]["rounds"],
             json!([r#"["rounds","r2"]"#, r#"["rounds","r10"]"#])
         );
-        assert_eq!(restore_reply(objects.into_iter().collect()).unwrap(), reply);
+        assert_eq!(
+            restore_reply(objects.into_iter().collect()).unwrap(),
+            serde_json::to_value(reply).unwrap()
+        );
     }
 }

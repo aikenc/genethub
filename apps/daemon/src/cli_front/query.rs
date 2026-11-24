@@ -6,8 +6,7 @@
 
 use base64::Engine;
 use genehub_proto::{
-    BlobRef, ErrorCode, HelloResult, ProtocolError, Reply, Request, RoundLayer, RoundTrunk,
-    SessionContext, SessionInspection, SessionNarrativePage, SessionPageRequest, SessionRoundPage,
+    BlobRef, ErrorCode, HelloResult, ProtocolError, Reply, Request, RoundTrunk, SessionPageRequest,
     SessionSummary, WorkspaceInfo,
 };
 use serde_json::{json, Value};
@@ -108,49 +107,13 @@ enum Query {
         include_archived: bool,
         lean: bool,
     },
-    SessionGet {
-        session_id: String,
-    },
-    SessionComponents {
-        session_id: String,
-    },
-
-    SessionInspect {
-        session_id: String,
-        through_round_id: Option<String>,
-    },
-    SessionNarrative {
-        session_id: String,
-        through_round_id: Option<String>,
-        item_id: Option<String>,
-        cursor: Option<String>,
-        limit: Option<u32>,
-    },
-    SessionRounds {
-        session_id: String,
-        through_round_id: Option<String>,
-        cursor: Option<String>,
-        limit: Option<u32>,
-    },
-    SessionTrunks {
-        session_id: String,
-        round_id: String,
-        cursor: Option<String>,
-        limit: Option<u32>,
-    },
-    SessionTrunk {
-        session_id: String,
-        round_id: String,
-        index: u32,
+    History {
+        view: HistoryAlias,
+        query: Value,
     },
     SessionBlob {
         session_id: String,
         reference: String,
-    },
-    SessionContext {
-        session_id: String,
-        through_round_id: Option<String>,
-        token_budget: Option<u64>,
     },
 }
 
@@ -414,6 +377,88 @@ fn parse_workspace(args: &[String]) -> Result<Query, CliFailure> {
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HistoryAlias {
+    command: &'static str,
+    scope: &'static str,
+    tag: &'static str,
+    field: &'static str,
+    label: &'static str,
+}
+
+const fn history(
+    command: &'static str,
+    scope: &'static str,
+    tag: &'static str,
+    field: &'static str,
+    label: &'static str,
+) -> HistoryAlias {
+    HistoryAlias {
+        command,
+        scope,
+        tag,
+        field,
+        label,
+    }
+}
+
+const GET: HistoryAlias = history(
+    "session.get",
+    "session.get",
+    "session",
+    "summary",
+    "session summary",
+);
+const COMPONENTS: HistoryAlias = history(
+    "session.components",
+    "session.components",
+    "sessionComponents",
+    "components",
+    "session components",
+);
+const INSPECT: HistoryAlias = history(
+    "session.inspect",
+    "session.inspect",
+    "sessionInspection",
+    "inspection",
+    "session inspection",
+);
+const NARRATIVE: HistoryAlias = history(
+    "session.narrative",
+    "session.narrative",
+    "sessionNarrative",
+    "page",
+    "session narrative",
+);
+const ROUNDS: HistoryAlias = history(
+    "session.rounds",
+    "session.rounds",
+    "sessionRounds",
+    "page",
+    "session rounds",
+);
+const TRUNKS: HistoryAlias = history(
+    "session.trunks",
+    "round.trunk.list",
+    "roundLayer",
+    "layer",
+    "round layer",
+);
+const TRUNK: HistoryAlias = history(
+    "session.trunk",
+    "round.trunk.get",
+    "roundTrunk",
+    "trunk",
+    "round trunk",
+);
+const CONTEXT: HistoryAlias = history(
+    "session.context",
+    "session.context",
+    "sessionContext",
+    "context",
+    "session context",
+);
+
 fn parse_session(args: &[String]) -> Result<Query, CliFailure> {
     let Some(verb) = args.first().map(String::as_str) else {
         return Err(CliFailure::invalid_args(
@@ -583,12 +628,12 @@ fn parse_session(args: &[String]) -> Result<Query, CliFailure> {
             })
         }
         "get" => match &args[1..] {
-            [session_id] if !session_id.trim().is_empty() => Ok(Query::SessionGet {
-                session_id: session_id.clone(),
-            }),
-            [session_id, flag] if !session_id.trim().is_empty() && flag == "--summary" => {
-                Ok(Query::SessionGet {
-                    session_id: session_id.clone(),
+            [id] | [id, _]
+                if !id.trim().is_empty() && args.get(2).is_none_or(|flag| flag == "--summary") =>
+            {
+                Ok(Query::History {
+                    view: GET,
+                    query: json!({"sessionId": id, "summaryOnly": true}),
                 })
             }
             _ => Err(CliFailure::invalid_args(
@@ -596,71 +641,16 @@ fn parse_session(args: &[String]) -> Result<Query, CliFailure> {
             )),
         },
         "components" => match &args[1..] {
-            [session_id] if !session_id.trim().is_empty() => Ok(Query::SessionComponents {
-                session_id: session_id.clone(),
+            [id] if !id.trim().is_empty() => Ok(Query::History {
+                view: COMPONENTS,
+                query: json!({"sessionId": id}),
             }),
             _ => Err(CliFailure::invalid_args(
                 "session components needs exactly one session id",
             )),
         },
-
-        "inspect" => {
-            let (session_id, flags) = session_id_and_flags(args, "inspect")?;
-            reject_unknown_flags(&flags, &["--through-round"])?;
-            Ok(Query::SessionInspect {
-                session_id,
-                through_round_id: optional_string_flag(&flags, "--through-round")?,
-            })
-        }
-        "narrative" => {
-            let (session_id, flags) = session_id_and_flags(args, "narrative")?;
-            reject_unknown_flags(
-                &flags,
-                &["--through-round", "--item", "--cursor", "--limit"],
-            )?;
-            let item_id = optional_string_flag(&flags, "--item")?;
-            let cursor = optional_string_flag(&flags, "--cursor")?;
-            if item_id.is_some() && cursor.is_some() {
-                return Err(CliFailure::invalid_args(
-                    "--item and --cursor are mutually exclusive",
-                ));
-            }
-            Ok(Query::SessionNarrative {
-                session_id,
-                through_round_id: optional_string_flag(&flags, "--through-round")?,
-                item_id,
-                cursor,
-                limit: optional_u32_flag(&flags, "--limit")?,
-            })
-        }
-        "rounds" => {
-            let (session_id, flags) = session_id_and_flags(args, "rounds")?;
-            reject_unknown_flags(&flags, &["--through-round", "--cursor", "--limit"])?;
-            Ok(Query::SessionRounds {
-                session_id,
-                through_round_id: optional_string_flag(&flags, "--through-round")?,
-                cursor: optional_string_flag(&flags, "--cursor")?,
-                limit: optional_u32_flag(&flags, "--limit")?,
-            })
-        }
-        "trunks" => {
-            let (session_id, flags) = session_id_and_flags(args, "trunks")?;
-            reject_unknown_flags(&flags, &["--round", "--cursor", "--limit"])?;
-            Ok(Query::SessionTrunks {
-                session_id,
-                round_id: required_string_flag(&flags, "--round")?,
-                cursor: optional_string_flag(&flags, "--cursor")?,
-                limit: optional_u32_flag(&flags, "--limit")?,
-            })
-        }
-        "trunk" => {
-            let (session_id, flags) = session_id_and_flags(args, "trunk")?;
-            reject_unknown_flags(&flags, &["--round", "--index"])?;
-            Ok(Query::SessionTrunk {
-                session_id,
-                round_id: required_string_flag(&flags, "--round")?,
-                index: required_u32_flag(&flags, "--index")?,
-            })
+        "inspect" | "narrative" | "rounds" | "trunks" | "trunk" | "context" => {
+            parse_history(verb, args)
         }
         "blob" => {
             let (session_id, flags) = session_id_and_flags(args, "blob")?;
@@ -670,19 +660,57 @@ fn parse_session(args: &[String]) -> Result<Query, CliFailure> {
                 reference: required_string_flag(&flags, "--ref")?,
             })
         }
-        "context" => {
-            let (session_id, flags) = session_id_and_flags(args, "context")?;
-            reject_unknown_flags(&flags, &["--through-round", "--budget-tokens"])?;
-            Ok(Query::SessionContext {
-                session_id,
-                through_round_id: optional_string_flag(&flags, "--through-round")?,
-                token_budget: optional_u64_flag(&flags, "--budget-tokens")?,
-            })
-        }
         _ => Err(CliFailure::invalid_args(format!(
             "unknown session command: {verb}"
         ))),
     }
+}
+
+fn parse_history(verb: &str, args: &[String]) -> Result<Query, CliFailure> {
+    let (id, flags) = session_id_and_flags(args, verb)?;
+    let (view, allowed): (_, &[&str]) = match verb {
+        "inspect" => (INSPECT, &["--through-round"]),
+        "narrative" => (
+            NARRATIVE,
+            &["--through-round", "--item", "--cursor", "--limit"],
+        ),
+        "rounds" => (ROUNDS, &["--through-round", "--cursor", "--limit"]),
+        "trunks" => (TRUNKS, &["--round", "--cursor", "--limit"]),
+        "trunk" => (TRUNK, &["--round", "--index"]),
+        "context" => (CONTEXT, &["--through-round", "--budget-tokens"]),
+        _ => unreachable!("validated history command"),
+    };
+    reject_unknown_flags(&flags, allowed)?;
+    let item = optional_string_flag(&flags, "--item")?;
+    let cursor = optional_string_flag(&flags, "--cursor")?;
+    if item.is_some() && cursor.is_some() {
+        return Err(CliFailure::invalid_args(
+            "--item and --cursor are mutually exclusive",
+        ));
+    }
+    let mut query = json!({"sessionId": id});
+    for (flag, field) in [
+        ("--through-round", "throughRoundId"),
+        ("--item", "itemId"),
+        ("--cursor", "cursor"),
+    ] {
+        if let Some(value) = optional_string_flag(&flags, flag)? {
+            query[field] = json!(value);
+        }
+    }
+    if view == TRUNK || view == TRUNKS {
+        query["roundId"] = json!(required_string_flag(&flags, "--round")?);
+    }
+    if view == TRUNK {
+        query["trunkIndex"] = json!(required_u32_flag(&flags, "--index")?);
+    }
+    if let Some(limit) = optional_u32_flag(&flags, "--limit")? {
+        query["limit"] = json!(limit);
+    }
+    if let Some(budget) = optional_u64_flag(&flags, "--budget-tokens")? {
+        query["tokenBudget"] = json!(budget);
+    }
+    Ok(Query::History { view, query })
 }
 
 fn session_id_and_flags(
@@ -1078,131 +1106,32 @@ async fn execute(
                 json!({"workspaceId": workspace_id, "sessions": sessions, "complete": true, "nextCursor": null, "machineId": rpc.hello().machine_id}),
             ))
         }
-        Query::SessionGet { session_id } => {
+        Query::History { view, query } => {
             let rpc = connect_selected(selection).await?;
-            let reply = rpc
-                .call(Request::SessionGet {
-                    session_id,
-                    summary_only: Some(true),
-                    recent_rounds: None,
-                    before_item_id: None,
-                })
-                .await
-                .map_err(rpc_error)?;
-            match reply {
-                Reply::Session(summary) => Ok(("session.get", json!({"summary": summary}))),
-                other => Err(unexpected_reply("session summary", &other)),
+            let session = query["sessionId"].clone();
+            let read = genehub_proto::SyncRead {
+                scope: view.scope.into(),
+                query: Some(query),
+                watch: false,
+                known: None,
+                known_items: None,
+            };
+            let mut reply = rpc.read_result(&read).await.map_err(rpc_error)?;
+            let tag = reply["type"].as_str().unwrap_or("unknown reply");
+            if tag != view.tag {
+                return Err(unexpected_type(view.label, tag));
             }
-        }
-        Query::SessionComponents { session_id } => {
-            let rpc = connect_selected(selection).await?;
-            let instances = component_instances(
-                rpc.call(Request::SessionComponents {
-                    session_id: session_id.clone(),
-                })
-                .await
-                .map_err(rpc_error)?,
-            )?;
-            Ok((
-                "session.components",
-                json!({"sessionId": session_id, "components": instances}),
-            ))
-        }
-
-        Query::SessionInspect {
-            session_id,
-            through_round_id,
-        } => {
-            let rpc = connect_selected(selection).await?;
-            let inspection = inspection(
-                rpc.call(Request::SessionInspect {
-                    session_id,
-                    through_round_id,
-                })
-                .await
-                .map_err(rpc_error)?,
-            )?;
-            Ok(("session.inspect", json!({"inspection": inspection})))
-        }
-        Query::SessionNarrative {
-            session_id,
-            through_round_id,
-            item_id,
-            cursor,
-            limit,
-        } => {
-            let rpc = connect_selected(selection).await?;
-            let page = narrative(
-                rpc.call(Request::SessionNarrative {
-                    session_id,
-                    through_round_id,
-                    item_id,
-                    cursor,
-                    limit,
-                })
-                .await
-                .map_err(rpc_error)?,
-            )?;
-            Ok(("session.narrative", json!({"page": page})))
-        }
-        Query::SessionRounds {
-            session_id,
-            through_round_id,
-            cursor,
-            limit,
-        } => {
-            let rpc = connect_selected(selection).await?;
-            let page = round_page(
-                rpc.call(Request::SessionRounds {
-                    session_id,
-                    through_round_id,
-                    cursor,
-                    limit,
-                })
-                .await
-                .map_err(rpc_error)?,
-            )?;
-            Ok(("session.rounds", json!({"page": page})))
-        }
-        Query::SessionTrunks {
-            session_id,
-            round_id,
-            cursor,
-            limit,
-        } => {
-            let rpc = connect_selected(selection).await?;
-            let layer = round_layer(
-                rpc.call(Request::RoundTrunkList {
-                    session_id,
-                    round_id,
-                    cursor,
-                    limit,
-                })
-                .await
-                .map_err(rpc_error)?,
-            )?;
-            Ok(("session.trunks", json!({"layer": layer})))
-        }
-        Query::SessionTrunk {
-            session_id,
-            round_id,
-            index,
-        } => {
-            let rpc = connect_selected(selection).await?;
-            let trunk = round_trunk(
-                rpc.call(Request::RoundTrunkGet {
-                    session_id,
-                    round_id,
-                    trunk_index: index,
-                })
-                .await
-                .map_err(rpc_error)?,
-            )?;
-            let blob_refs = encoded_blob_refs(&trunk);
-            Ok((
-                "session.trunk",
-                json!({"trunk": trunk, "blobRefs": blob_refs}),
-            ))
+            let data = reply["data"].take();
+            let mut output = json!({view.field: data});
+            if view == COMPONENTS {
+                output["sessionId"] = session;
+            }
+            if view == TRUNK {
+                let trunk = serde_json::from_value(data)
+                    .map_err(|error| CliFailure::protocol(error.to_string()))?;
+                output["blobRefs"] = json!(encoded_blob_refs(&trunk));
+            }
+            Ok((view.command, output))
         }
         Query::SessionBlob {
             session_id,
@@ -1219,23 +1148,6 @@ async fn execute(
                 .map_err(rpc_error)?,
             )?;
             Ok(("session.blob", json!({"blob": blob})))
-        }
-        Query::SessionContext {
-            session_id,
-            through_round_id,
-            token_budget,
-        } => {
-            let rpc = connect_selected(selection).await?;
-            let context = session_context(
-                rpc.call(Request::SessionContext {
-                    session_id,
-                    through_round_id,
-                    token_budget,
-                })
-                .await
-                .map_err(rpc_error)?,
-            )?;
-            Ok(("session.context", json!({"context": context})))
         }
     }
 }
@@ -1269,10 +1181,8 @@ pub async fn list_workspaces(rpc: &Rpc) -> Result<Vec<WorkspaceInfo>, CliFailure
         known: None,
         known_items: None,
     };
-    let reply = genehub_proto::session_views::restore_reply(
-        rpc.read_scope(&read).await.map_err(rpc_error)?,
-    )
-    .map_err(|error| CliFailure::protocol(error.to_string()))?;
+    let reply = serde_json::from_value(rpc.read_result(&read).await.map_err(rpc_error)?)
+        .map_err(|error| CliFailure::protocol(error.to_string()))?;
     workspaces(reply)
 }
 
@@ -2504,61 +2414,10 @@ fn sessions(reply: Reply) -> Result<Vec<SessionSummary>, CliFailure> {
     }
 }
 
-fn component_instances(
-    reply: Reply,
-) -> Result<Vec<genehub_proto::ComponentInstanceInfo>, CliFailure> {
-    match reply {
-        Reply::SessionComponents(instances) => Ok(instances),
-        other => Err(unexpected_reply("session components", &other)),
-    }
-}
-
-fn inspection(reply: Reply) -> Result<SessionInspection, CliFailure> {
-    match reply {
-        Reply::SessionInspection(value) => Ok(value),
-        other => Err(unexpected_reply("session inspection", &other)),
-    }
-}
-
-fn narrative(reply: Reply) -> Result<SessionNarrativePage, CliFailure> {
-    match reply {
-        Reply::SessionNarrative(value) => Ok(value),
-        other => Err(unexpected_reply("session narrative", &other)),
-    }
-}
-
-fn round_page(reply: Reply) -> Result<SessionRoundPage, CliFailure> {
-    match reply {
-        Reply::SessionRounds(value) => Ok(value),
-        other => Err(unexpected_reply("session rounds", &other)),
-    }
-}
-
-fn round_layer(reply: Reply) -> Result<RoundLayer, CliFailure> {
-    match reply {
-        Reply::RoundLayer(value) => Ok(value),
-        other => Err(unexpected_reply("round layer", &other)),
-    }
-}
-
-fn round_trunk(reply: Reply) -> Result<RoundTrunk, CliFailure> {
-    match reply {
-        Reply::RoundTrunk(value) => Ok(value),
-        other => Err(unexpected_reply("round trunk", &other)),
-    }
-}
-
 fn blob(reply: Reply) -> Result<genehub_proto::BlobPayload, CliFailure> {
     match reply {
         Reply::Blob(value) => Ok(value),
         other => Err(unexpected_reply("blob", &other)),
-    }
-}
-
-fn session_context(reply: Reply) -> Result<SessionContext, CliFailure> {
-    match reply {
-        Reply::SessionContext(value) => Ok(value),
-        other => Err(unexpected_reply("session context", &other)),
     }
 }
 
@@ -2698,59 +2557,40 @@ mod tests {
             assert_eq!(alias.action, action);
             assert_eq!(mapped, args);
         }
-        assert_eq!(
-            parse(&words(&["session", "get", "s_1"])).unwrap(),
-            Query::SessionGet {
-                session_id: "s_1".into(),
-            }
-        );
-        assert_eq!(
-            parse(&words(&[
-                "session",
-                "narrative",
-                "s_1",
-                "--through-round",
-                "r_2",
-                "--cursor",
-                "before:20",
-                "--limit",
-                "10",
-            ]))
-            .unwrap(),
-            Query::SessionNarrative {
-                session_id: "s_1".into(),
-                through_round_id: Some("r_2".into()),
-                item_id: None,
-                cursor: Some("before:20".into()),
-                limit: Some(10),
-            }
-        );
-        assert_eq!(
-            parse(&words(&[
-                "session", "trunk", "s_1", "--round", "r_2", "--index", "3"
-            ]))
-            .unwrap(),
-            Query::SessionTrunk {
-                session_id: "s_1".into(),
-                round_id: "r_2".into(),
-                index: 3,
-            }
-        );
-        assert_eq!(
-            parse(&words(&[
-                "session",
-                "context",
-                "s_1",
-                "--budget-tokens",
-                "12000"
-            ]))
-            .unwrap(),
-            Query::SessionContext {
-                session_id: "s_1".into(),
-                through_round_id: None,
-                token_budget: Some(12_000),
-            }
-        );
+        for (argv, view, query) in [
+            (
+                &["session", "get", "s_1"][..],
+                GET,
+                json!({"sessionId": "s_1", "summaryOnly": true}),
+            ),
+            (
+                &[
+                    "session",
+                    "narrative",
+                    "s_1",
+                    "--through-round",
+                    "r_2",
+                    "--cursor",
+                    "before:20",
+                    "--limit",
+                    "10",
+                ],
+                NARRATIVE,
+                json!({"sessionId": "s_1", "throughRoundId": "r_2", "cursor": "before:20", "limit": 10}),
+            ),
+            (
+                &["session", "trunk", "s_1", "--round", "r_2", "--index", "3"],
+                TRUNK,
+                json!({"sessionId": "s_1", "roundId": "r_2", "trunkIndex": 3}),
+            ),
+            (
+                &["session", "context", "s_1", "--budget-tokens", "12000"],
+                CONTEXT,
+                json!({"sessionId": "s_1", "tokenBudget": 12_000}),
+            ),
+        ] {
+            assert_eq!(parse(&words(argv)).unwrap(), Query::History { view, query });
+        }
     }
 
     #[test]
