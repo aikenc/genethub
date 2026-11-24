@@ -6,7 +6,7 @@ import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { WebSocket } from "ws";
 import { Client, type WebSocketLike } from "@genehub/workbench/client";
-import { act, allocatePort, daemonEndpoint, defineSpecialty, openBrowser, openPreviewBrowser, openWorkbenchPage, startHub, startRelay } from "../../framework/public.ts";
+import { act, openTerminal, allocatePort, daemonEndpoint, defineSpecialty, openBrowser, openPreviewBrowser, openWorkbenchPage, startHub, startRelay } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.page-experience.preview-sharing",
@@ -141,11 +141,15 @@ defineSpecialty({
         visitorKey: crypto.randomUUID(), operation: { kind: "draft", id: secondId } } });
     } catch { foreignDraftRejected = true; }
     t.assertions.assert(foreignDraftRejected, "another browser with the same share received the visitor's feedback draft");
-    for (const request of [{ type: "scope.read" as const, payload: { scope: "workspace-list", watch: false, known: null } }, { type: "scope.read" as const, payload: { scope: "session.page", query: { requests: [{ workspaceId: opened.workspaceId, cursor: null, limit: 10 }] }, watch: false, known: null } }, {type:"pty.open" as const,payload:{workspaceId:opened.workspaceId,cols:80,rows:24}}]) {
+    for (const request of [{ type: "scope.read" as const, payload: { scope: "workspace-list", watch: false, known: null } }, { type: "scope.read" as const, payload: { scope: "session.page", query: { requests: [{ workspaceId: opened.workspaceId, cursor: null, limit: 10 }] }, watch: false, known: null } }]) {
       let denied = false; try { await shared.call(request); } catch { denied = true; }
       t.assertions.assert(denied, `share admitted machine RPC ${request.type}`);
     }
     const sharedWorkspaceId = opened.workspaceId;
+    await t.assertions.expectProtocolCode(
+      () => openTerminal(shared!, { type: "open", workspaceId: sharedWorkspaceId, cols: 80, rows: 24 }),
+      "forbidden",
+    );
     await t.assertions.expectProtocolCode(
       () => shared!.readScope("workspace.sessionCounts", { workspaceId: sharedWorkspaceId }),
       "forbidden",

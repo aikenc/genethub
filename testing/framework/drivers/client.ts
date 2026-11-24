@@ -177,3 +177,5 @@ export async function connectProductClient(input: ProtocolDial & {
     `canonical Client did not become ready (${client.connectionState}): ${JSON.stringify(close ?? {})} ${client.failure?.message ?? ""}; diagnostics=${JSON.stringify(diagnostics)}`,
   );
 }
+
+export { openTerminal } from "@genehub/workbench/client";

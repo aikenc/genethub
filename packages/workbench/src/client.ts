@@ -49,3 +49,5 @@ export { readActivitySessions } from "./protocol/scopes";
 export { clearDirectoryCaches } from "./protocol/scope-cache";
 
 export { fileTreeFromSync, gitStatusFromSync } from "./protocol/sync";
+
+export { openTerminal } from "./terminal/stream";

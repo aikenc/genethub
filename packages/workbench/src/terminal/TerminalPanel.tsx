@@ -4,6 +4,7 @@ import "@xterm/xterm/css/xterm.css";
 import { useEffect, useRef, useState } from "react";
 
 import { useWorkbench } from "../session/store";
+import { openTerminal } from "./stream";
 
 /**
  * A terminal on the machine, in the browser.
@@ -37,46 +38,27 @@ export function TerminalPanel({ workspaceId }: { workspaceId?: string } = {}) {
     terminal.open(element);
     fit.fit();
 
-    let ptyId: string | null = null;
     let disposed = false;
-
-    const stopListening = client.onPty((id, data) => {
-      if (id !== ptyId) return;
-      if (data === null) {
-        terminal.writeln("\r\n[进程已退出]");
-        return;
-      }
-      terminal.write(data);
+    const opened = openTerminal(client, {
+      type: "open", workspaceId: workspace.id, cols: terminal.cols, rows: terminal.rows,
+    }, data => {
+      if (disposed) return;
+      if (data === null) terminal.writeln("\r\n[进程已退出]");
+      else terminal.write(data);
     });
+    let source: Awaited<typeof opened> | undefined;
+    void opened.then(handle => {
+      if (disposed) return handle.close();
+      source = handle;
+    }).catch(cause => { if (!disposed) setError(String(cause)); });
 
-    void client
-      .call({
-        type: "pty.open",
-        payload: { workspaceId: workspace.id, cols: terminal.cols, rows: terminal.rows },
-      })
-      .then((reply) => {
-        if (reply?.type !== "pty") throw new Error("守护进程没有返回终端");
-        if (disposed) {
-          void client.call({ type: "pty.close", payload: { ptyId: reply.data.ptyId } });
-          return;
-        }
-        ptyId = reply.data.ptyId;
-      })
-      .catch((cause: unknown) => setError(String(cause)));
-
-    terminal.onData((data) => {
-      if (ptyId) void client.call({ type: "pty.write", payload: { ptyId, data } });
+    terminal.onData(data => {
+      void source?.write(data).catch(cause => { if (!disposed) terminal.writeln(String(cause)); });
     });
-
     const resize = () => {
       if (!element.clientWidth || !element.clientHeight) return;
       fit.fit();
-      if (ptyId) {
-        void client.call({
-          type: "pty.resize",
-          payload: { ptyId, cols: terminal.cols, rows: terminal.rows },
-        });
-      }
+      void source?.resize(terminal.cols, terminal.rows).catch(() => {});
     };
     const observer = new ResizeObserver(resize);
     observer.observe(element);
@@ -84,8 +66,7 @@ export function TerminalPanel({ workspaceId }: { workspaceId?: string } = {}) {
     return () => {
       disposed = true;
       observer.disconnect();
-      stopListening();
-      if (ptyId) void client.call({ type: "pty.close", payload: { ptyId } });
+      void source?.close().catch(() => {});
       terminal.dispose();
     };
   }, [client, workspace?.id]);

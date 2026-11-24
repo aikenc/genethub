@@ -1,3 +1,4 @@
+import { openTerminal } from "../../framework/public.ts";
 import { readAllSessions } from "../../framework/public.ts";
 import type { HubStatus } from "@genehub/proto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -649,17 +650,15 @@ defineSpecialty(
     await withOpened(
       t,
       async (opened) => {
-        const pty = await opened.client.call({
-          type: "pty.open",
-          payload: { workspaceId: opened.workspaceId, cols: 80, rows: 24 },
+        const pty = await openTerminal(opened.client, {
+          type: "open", workspaceId: opened.workspaceId, cols: 80, rows: 24,
         });
-        t.assertions.assert(pty?.type === "pty", `pty.open returned ${pty?.type}`);
-        const ptyId = pty?.type === "pty" ? pty.data.ptyId : "";
+        t.assertions.assert(Boolean(pty.ptyId), "failed to open terminal");
         opened.mock.script({ text: "concurrent with pty" });
         const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
         const events = await t.flows.main.attachEventLog(opened.client, sessionId);
         const prompt = t.flows.main.sendPrompt(opened.client, sessionId, "Say concurrent.");
-        await opened.client.call({ type: "pty.write", payload: { ptyId, data: "echo wasm-pty-marker\n" } });
+        await pty.write("echo wasm-pty-marker\n");
         await prompt;
         await t.tools.waitUntil(
           () => events.some((event) => event.type === "turnCompleted" || event.type === "turnFailed"),
@@ -669,7 +668,7 @@ defineSpecialty(
           events.some((event) => event.type === "turnCompleted"),
           "agent turn did not complete beside the PTY",
         );
-        await opened.client.call({ type: "pty.close", payload: { ptyId } });
+        await pty.close();
       },
       true,
     );

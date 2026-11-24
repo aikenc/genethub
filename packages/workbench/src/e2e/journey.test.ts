@@ -1,3 +1,4 @@
+import { openTerminal } from "../terminal/stream";
 import { readSessionPages } from "../protocol/scopes";
 import { fileTreeFromSync } from "../protocol/sync";
 // @vitest-environment node
@@ -268,29 +269,15 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       );
       expect(new TextDecoder().decode(recursive.bytes)).toContain("recursive");
 
-      const terminal = await client.call({
-        type: "pty.open",
-        payload: { workspaceId, cols: 80, rows: 24 },
-      });
-      expect(terminal?.type).toBe("pty");
-      if (terminal?.type === "pty") {
-        const output = new Promise<string>((resolve) => {
-          const stop = client.onPty((id, data) => {
-            if (id !== terminal.data.ptyId || data === null) return;
-            stop();
-            resolve(data);
-          });
-        });
-        await client.call({
-          type: "pty.write",
-          payload: { ptyId: terminal.data.ptyId, data: "echo hi\n" },
-        });
-        expect(await output).toBeTruthy();
-        await client.call({
-          type: "pty.close",
-          payload: { ptyId: terminal.data.ptyId },
-        });
-      }
+      let receive!: (data: string) => void;
+      const output = new Promise<string>(resolve => { receive = resolve; });
+      const terminal = await openTerminal(client, {
+        type: "open", workspaceId, cols: 80, rows: 24,
+      }, data => { if (data?.includes("hi")) receive(data); });
+      expect(terminal.ptyId).toBeTruthy();
+      await terminal.write("echo hi\n");
+      expect(await output).toBeTruthy();
+      await terminal.close();
     }, 20_000);
 
     it("opens a multi-root workspace and previews a file from either root", async () => {

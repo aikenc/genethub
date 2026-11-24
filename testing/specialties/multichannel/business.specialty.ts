@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync, readlinkSync, writeFileSync } fr
 import { join } from "node:path";
 import { Client, type WebSocketLike } from "@genehub/workbench/client";
 import { WebSocket } from "ws";
-import { defineSpecialty, daemonEndpoint, localGenetCli, startFaultLink, type CaseContext, BlockedError } from "../../framework/public.ts";
+import { defineSpecialty, openTerminal, daemonEndpoint, localGenetCli, startFaultLink, type CaseContext, BlockedError } from "../../framework/public.ts";
 
 const meta = (name: string, title: string, oracle: string, duration = 20000) => ({
   id: `specialty.multichannel.${name}`, title, oracle,
@@ -161,19 +161,17 @@ defineSpecialty(meta("pty-retains-session", "An interactive terminal retains its
     try {
       peer = await connect(t, o, link);
       let output = "";
-      peer.onPty((_id, text) => { if (text) output = (output + text).slice(-16384); });
-      const reply = await peer.call({ type: "pty.open", payload: { workspaceId: o.workspaceId, cols: 80, rows: 24 } });
-      if (reply?.type !== "pty") throw new Error("PTY did not open");
-      const ptyId = reply.data.ptyId;
-      await peer.call({ type: "pty.write", payload: { ptyId, data: "export MC_VALUE=731; printf 'ready-%s\\n' 42\n" } });
+      const pty = await openTerminal(peer, { type: "open", workspaceId: o.workspaceId, cols: 80, rows: 24 },
+        text => { if (text) output = (output + text).slice(-16384); });
+      await pty.write("export MC_VALUE=731; printf 'ready-%s\\n' 42\n");
       await t.tools.waitUntil(() => output.includes("ready-42"), 10000);
       const count = link.connections(); link.cut();
       await t.tools.waitUntil(() => link.connections() > count && peer!.connectionState === "ready", 10000);
       output = "";
-      await peer.call({ type: "pty.write", payload: { ptyId, data: "printf 'kept-%s\\n' \"$MC_VALUE\"\n" } });
+      await pty.write("printf 'kept-%s\\n' \"$MC_VALUE\"\n");
       await t.tools.waitUntil(() => output.includes("kept-731"), 10000);
-      await peer.call({ type: "pty.close", payload: { ptyId } });
-      await t.assertions.expectProtocolCode(() => peer!.call({ type: "pty.write", payload: { ptyId, data: "echo bad\n" } }), "notFound");
+      await pty.close();
+      await t.assertions.expectProtocolCode(() => pty.write("echo bad\n"), "notFound");
     } finally { peer?.close(); await link.stop(); }
   });
 });
@@ -183,21 +181,20 @@ defineSpecialty(meta("pty-input-resize-isolation", "Two terminals keep distinct 
   await withWorkspace(t, async o => {
     const link = await startFaultLink(daemonEndpoint(o.daemon).url);
     let peer: Client | undefined;
-    const terminals: string[] = [];
+    const terminals: Awaited<ReturnType<typeof openTerminal>>[] = [];
     try {
       peer = await connect(t, o, link);
       for (let n = 0; n < 2; n++) {
-        const reply = await peer.call({ type: "pty.open", payload: { workspaceId: o.workspaceId, cols: 80, rows: 24 } });
-        if (reply?.type !== "pty") throw new Error("PTY open failed");
-        terminals.push(reply.data.ptyId);
-        await peer.call({ type: "pty.write", payload: { ptyId: reply.data.ptyId, data: `cd '${o.workspaceRoot}'; printf ready > pty-ready-${n}\n` } });
+        const pty = await openTerminal(peer, { type: "open", workspaceId: o.workspaceId, cols: 80, rows: 24 });
+        terminals.push(pty);
+        await pty.write(`cd '${o.workspaceRoot}'; printf ready > pty-ready-${n}\n`);
       }
       await t.tools.waitUntil(() => terminals.every((_, n) => existsSync(join(o.workspaceRoot, `pty-ready-${n}`))), 10000);
       const connections = link.connections(); link.block();
       await t.tools.waitUntil(() => peer!.connectionState !== "ready", 5000);
-      const operations = Promise.all(terminals.map(async (ptyId, n) => {
-        await peer!.call({ type: "pty.resize", payload: { ptyId, cols: 91 + n, rows: 31 + n } });
-        await peer!.call({ type: "pty.write", payload: { ptyId, data: `printf 'input-${n}\\n' >> pty-input-${n}; stty size > pty-size-${n}\n` } });
+      const operations = Promise.all(terminals.map(async (pty, n) => {
+        await pty.resize(91 + n, 31 + n);
+        await pty.write(`printf 'input-${n}\\n' >> pty-input-${n}; stty size > pty-size-${n}\n`);
       }));
       void operations.catch(() => {});
       await new Promise(r => setTimeout(r, 500)); link.unblock();
@@ -210,12 +207,12 @@ defineSpecialty(meta("pty-input-resize-isolation", "Two terminals keep distinct 
         t.assertions.assert(readFileSync(join(o.workspaceRoot, `pty-input-${n}`), "utf8") === `input-${n}\n`, "terminal input duplicated or crossed ownership");
         t.assertions.assert(readFileSync(join(o.workspaceRoot, `pty-size-${n}`), "utf8").trim() === `${31 + n} ${91 + n}`, "resize applied to the wrong terminal: " + readFileSync(join(o.workspaceRoot, `pty-size-${n}`), "utf8"));
       }
-      await peer.call({ type: "pty.close", payload: { ptyId: terminals[0]! } });
-      await peer.call({ type: "pty.write", payload: { ptyId: terminals[1]!, data: "printf survivor > pty-survivor\n" } });
+      await terminals[0]!.close();
+      await terminals[1]!.write("printf survivor > pty-survivor\n");
       await t.tools.waitUntil(() => existsSync(join(o.workspaceRoot, "pty-survivor")), 5000);
       t.assertions.assert(readFileSync(join(o.workspaceRoot, "pty-survivor"), "utf8") === "survivor", "closing one terminal damaged its peer");
     } finally {
-      if (peer?.connectionState === "ready") for (const ptyId of terminals) await peer.call({ type: "pty.close", payload: { ptyId } }).catch(() => {});
+      if (peer?.connectionState === "ready") for (const pty of terminals) await pty.close().catch(() => {});
       peer?.close(); await link.stop();
     }
   });
@@ -225,24 +222,22 @@ defineSpecialty(meta("pty-flood-observer-isolation", "A slow terminal observer h
   await withWorkspace(t, async o => {
     const link = await startFaultLink(daemonEndpoint(o.daemon).url);
     let observer: Client | undefined;
-    const ids: string[] = [];
+    const terminals: Awaited<ReturnType<typeof openTerminal>>[] = [];
     try {
       observer = await connect(t, o, link);
       const open = async () => {
-        const reply = await o.client.call({ type: "pty.open", payload: {workspaceId: o.workspaceId, cols: 80, rows: 24} });
-        if (reply?.type !== "pty") throw new Error("terminal failed to open");
-        ids.push(reply.data.ptyId);
-        return reply.data.ptyId;
+        const pty = await openTerminal(o.client, { type: "open", workspaceId: o.workspaceId, cols: 80, rows: 24 });
+        terminals.push(pty);
+        return pty;
       };
       const busy = await open(), quiet = await open();
-      const attached = await observer.call({type: "pty.attach", payload: {ptyId: busy}});
-      t.assertions.assert(attached?.type === "pty" && attached.data.ptyId === busy, "slow client did not attach to the busy terminal");
+      const attached = await openTerminal(observer, { type: "resume", ptyId: busy.ptyId });
+      t.assertions.assert(attached.ptyId === busy.ptyId, "slow client did not attach to the busy terminal");
       link.blackholeAfterServerBytes(1024);
-      await o.client.call({type: "pty.write", payload: {ptyId: busy, data:
-        "yes 'terminal flooding' | head -c 16777216; printf done > pty-flood-done\n"}});
+      await busy.write("yes 'terminal flooding' | head -c 16777216; printf done > pty-flood-done\n");
       await t.tools.waitUntil(() => link.heldBytes().server > 0, 10_000);
       const started = performance.now();
-      await o.client.call({type: "pty.write", payload: {ptyId: quiet, data: "printf ready > pty-quiet-ready\n"}});
+      await quiet.write("printf ready > pty-quiet-ready\n");
       const list = await o.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list", undefined, {timeoutMs: 4000});
       t.assertions.assert(Array.isArray(list), "terminal traffic held the state scope");
       await t.tools.waitUntil(() => existsSync(join(o.workspaceRoot, "pty-quiet-ready")), 4000);
@@ -252,7 +247,7 @@ defineSpecialty(meta("pty-flood-observer-isolation", "A slow terminal observer h
     } finally {
       observer?.close();
       await link.stop();
-      for (const ptyId of ids) await o.client.call({type: "pty.close", payload: {ptyId}}).catch(() => {});
+      for (const pty of terminals) await pty.close().catch(() => {});
     }
   });
 });

@@ -1,4 +1,4 @@
-import { defineJourney } from "../../framework/public.ts";
+import { defineJourney, openTerminal } from "../../framework/public.ts";
 
 defineJourney(
   {
@@ -17,25 +17,17 @@ defineJourney(
     const device = await t.flows.main.pairDevice(opened.client, opened.daemon);
     const ownerChunks: string[] = [];
     const deviceChunks: string[] = [];
-    const stopOwner = opened.client.onPty((_id, data) => {
-      if (data) ownerChunks.push(data);
-    });
-    const stopDevice = device.client.onPty((_id, data) => {
-      if (data) deviceChunks.push(data);
-    });
     try {
-      const pty = await opened.client.call({
-        type: "pty.open",
-        payload: { workspaceId: opened.workspaceId, cols: 80, rows: 24 },
-      });
-      t.assertions.assert(pty?.type === "pty", `pty.open returned ${pty?.type}`);
-      const ptyId = pty?.type === "pty" ? pty.data.ptyId : "";
-      await opened.client.call({ type: "pty.write", payload: { ptyId, data: "echo private-until-attached\n" } });
+      const owner = await openTerminal(opened.client, {
+        type: "open", workspaceId: opened.workspaceId, cols: 80, rows: 24,
+      }, data => { if (data) ownerChunks.push(data); });
+      await owner.write("echo private-until-attached\n");
       await t.tools.waitUntil(() => ownerChunks.join("").includes("private-until-attached"), 20_000);
-      const attached = await device.client.call({ type: "pty.attach", payload: { ptyId } });
-      t.assertions.assert(attached?.type === "pty" && attached.data.ptyId === ptyId, "paired device did not attach");
+      const attached = await openTerminal(device.client, { type: "resume", ptyId: owner.ptyId },
+        data => { if (data) deviceChunks.push(data); });
+      t.assertions.assert(attached.ptyId === owner.ptyId, "paired device did not attach");
       t.assertions.assert(!deviceChunks.join("").includes("private-until-attached"), "detached client received terminal bytes");
-      await opened.client.call({ type: "pty.write", payload: { ptyId, data: "echo grant-marker\n" } });
+      await owner.write("echo grant-marker\n");
       await t.tools.waitUntil(() => ownerChunks.join("").includes("grant-marker"), 20_000);
       await t.tools.waitUntil(() => deviceChunks.join("").includes("grant-marker"), 20_000);
       t.assertions.assert(
@@ -43,8 +35,6 @@ defineJourney(
         `paired device lost shared terminal output: ${deviceChunks.join("")}`,
       );
     } finally {
-      stopOwner();
-      stopDevice();
       device.client.close();
       opened.client.close();
       opened.daemon.stop();

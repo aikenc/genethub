@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { ProtocolError_ } from "@genehub/workbench/client";
 
-import { readAllSessions, defineSpecialty, type CaseContext } from "../../framework/public.ts";
+import { openTerminal, readAllSessions, defineSpecialty, type CaseContext } from "../../framework/public.ts";
 
 type Opened = Awaited<ReturnType<CaseContext["flows"]["main"]["openWorkspace"]>>;
 
@@ -13,20 +13,21 @@ interface SchemaCase {
   title: string;
   oracle: string;
   catches: string[];
-  request(opened: Opened, sessionId: string): unknown;
+  request?(opened: Opened, sessionId: string): unknown;
+  run?(opened: Opened): Promise<unknown>;
   verify?(t: CaseContext, opened: Opened, sessionId: string): Promise<void>;
 }
 
-async function expectClose(opened: Opened, request: unknown): Promise<void> {
+async function expectClose(run: () => Promise<unknown>): Promise<void> {
   try {
-    await opened.client.call(request as never);
+    await run();
   } catch (error) {
     if (error instanceof ProtocolError_ && String(error.detail.code).toLowerCase() === "badrequest") {
       return;
     }
     throw new Error(`wrong malformed-request result: ${String(error)}`);
   }
-  throw new Error(`malformed request accepted: ${JSON.stringify(request)}`);
+  throw new Error("malformed request accepted");
 }
 
 async function assertLive(t: CaseContext, opened: Opened): Promise<void> {
@@ -73,8 +74,8 @@ const cases: SchemaCase[] = [
   { id: "file-move-missing-destination", title: "File move requires a destination", oracle: "an omitted destination cannot remove or rename the source", catches: ["destination defaults to source", "source mutation before validation"], request: (opened) => ({ type: "file.edit", payload: { kind: "transfer", moveSource: true, workspaceId: opened.workspaceId, from: `${opened.rootHandle}/keep.txt` } }) },
   { id: "file-tree-string-depth", title: "File tree rejects string depth", oracle: "numeric strings cannot silently alter recursion limits", catches: ["string integer coercion", "unbounded traversal ambiguity"], request: (opened) => ({ type: "scope.read", payload: { scope: "file-tree", query: { workspaceId: opened.workspaceId, path: null, depth: "2" }, watch: false, known: null } }) },
   { id: "file-tree-array-path", title: "File tree rejects array paths", oracle: "multiple roots cannot be smuggled into one traversal", catches: ["array path flattening", "multi-root enumeration"], request: (opened) => ({ type: "scope.read", payload: { scope: "file-tree", query: { workspaceId: opened.workspaceId, path: [opened.rootHandle], depth: 1 }, watch: false, known: null } }) },
-  { id: "pty-write-number-data", title: "PTY write rejects numeric data", oracle: "numbers cannot be converted into terminal input bytes", catches: ["numeric terminal input coercion", "unexpected PTY mutation"], request: () => ({ type: "pty.write", payload: { ptyId: "missing", data: 7 } }) },
-  { id: "pty-resize-string-columns", title: "PTY resize rejects string dimensions", oracle: "string dimensions cannot pass integer terminal geometry validation", catches: ["string geometry coercion", "invalid resize reaches PTY"], request: () => ({ type: "pty.resize", payload: { ptyId: "missing", cols: "80", rows: 24 } }) },
+  { id: "pty-write-number-data", title: "PTY write rejects numeric data", oracle: "numbers cannot be converted into terminal input bytes", catches: ["numeric terminal input coercion", "unexpected PTY mutation"], run: async opened => { const terminal = await openTerminal(opened.client, { type: "open", workspaceId: opened.workspaceId }); try { await terminal.write(7 as never); } finally { await terminal.close(); } } },
+  { id: "pty-resize-string-columns", title: "PTY resize rejects string dimensions", oracle: "string dimensions cannot pass integer terminal geometry validation", catches: ["string geometry coercion", "invalid resize reaches PTY"], run: async opened => { const terminal = await openTerminal(opened.client, { type: "open", workspaceId: opened.workspaceId }); try { await terminal.resize("80" as never, 24); } finally { await terminal.close(); } } },
 ];
 
 for (const item of cases) {
@@ -94,7 +95,7 @@ for (const item of cases) {
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
-      await expectClose(opened, item.request(opened, sessionId));
+      await expectClose(() => item.run ? item.run(opened) : opened.client.call(item.request!(opened, sessionId) as never));
       await assertLive(t, opened);
       await item.verify?.(t, opened, sessionId);
     } finally {

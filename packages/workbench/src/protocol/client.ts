@@ -12,9 +12,6 @@ import type {
   Request,
   NativeAction,
   SequencedEvent,
-  PtyAttach,
-  PtyInput,
-  PtyFrame,
   SyncRead,
   SyncBatch,
 } from "@genehub/proto";
@@ -306,28 +303,12 @@ interface Subscription extends Recovery {
   recentRounds?: number;
 }
 
-type TerminalRequest =
-  | { type: "pty.open"; payload: Omit<Extract<PtyAttach, { type: "open" }>, "type"> }
-  | { type: "pty.attach"; payload: { ptyId: string } }
-  | { type: "pty.write"; payload: { ptyId: string; data: string } }
-  | { type: "pty.resize"; payload: { ptyId: string; cols: number; rows: number } }
-  | { type: "pty.close"; payload: { ptyId: string } };
-
-type ClientRequest = Request | NativeAction | { type: "scope.read"; payload: SyncRead } | TerminalRequest | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } };
+type ClientRequest = Request | NativeAction | { type: "scope.read"; payload: SyncRead } | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } };
 type QueuedRequest = ClientRequest | { type: "action"; envelope: Call };
-export type ClientReply = CallReply | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> } | { type: "pty"; data: { ptyId: string } };
+export type ClientReply = CallReply | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> };
 export type RegisteredAction = keyof RegisteredActionResults;
 export type ActionArgs<Name extends RegisteredAction> = Extract<NativeAction, { type: Name }>["payload"];
 type CallOptions = { timeoutMs?: number };
-
-interface TerminalStream {
-  endpoint: DataEndpoint;
-  stream: DataStream;
-  ready: Promise<string>;
-  ended: boolean;
-  sequence: number;
-  answers: Map<number, { resolve(): void; reject(error: unknown): void }>;
-}
 
 interface PendingCall {
   id: string;
@@ -365,11 +346,9 @@ export class Client {
   private readonly active = new Set<PendingCall>();
   private pendingBytes = 0;
   private readonly subscriptions = new Map<string, Subscription>();
-  private readonly terminals = new Map<string, TerminalStream>();
   private readonly liveStreams = new Map<string, DataStream>();
   private readonly stateListeners = new Set<(state: ConnectionState) => void>();
   private readonly rtcListeners = new Set<(state: RtcState) => void>();
-  private readonly ptyListeners = new Set<(ptyId: string, data: string | null) => void>();
   private readonly scopes = new Map<string, ScopeWatch>();
   private state: ConnectionState = "connecting";
   private stopped = false;
@@ -482,11 +461,6 @@ export class Client {
     if (this.endpoint && this.epoch && this.identity && this.state === "ready") {
       void this.startRtc(this.endpoint, this.epoch);
     }
-  }
-
-  onPty(listener: (ptyId: string, data: string | null) => void): () => void {
-    this.ptyListeners.add(listener);
-    return () => this.ptyListeners.delete(listener);
   }
 
   /** Share the published objects and transport across all consumers of this query. */
@@ -738,8 +712,6 @@ export class Client {
     if (this.stopped && this.state === "closed") return;
     this.stopped = true;
     for (const sessionId of this.liveStreams.keys()) this.closeLive(sessionId);
-    for (const terminal of this.terminals.values()) terminal.stream.reset(DataReset.Cancelled);
-    this.terminals.clear();
     this.bulkClient?.close();
     this.bulkClient = null;
     this.bulkSubscriptions.clear();
@@ -1383,10 +1355,6 @@ export class Client {
     void this.prepareDataChannel();
     this.scheduleHeartbeat();
     this.flushQueue(epoch);
-    for (const ptyId of this.terminals.keys()) {
-      // A fresh logical connection may still be attached to the same running terminal.
-      void this.attachTerminal(endpoint, ptyId, 10_000).ready.catch(error => this.report(error));
-    }
     void this.resubscribe();
     void this.startRtc(endpoint, epoch);
   }
@@ -1533,7 +1501,6 @@ export class Client {
     requestId = diagnosticId("internal"),
   ): Promise<ClientReply | undefined> {
     const budget = timeoutMs ?? this.options.requestTimeoutMs ?? 60_000;
-    if (isTerminalRequest(request)) return this.terminalCall(endpoint, request, budget);
     if (request.type === "subscribe") return this.openLive(endpoint, request.payload, budget);
     if (request.type === "unsubscribe") {
       this.closeLive(request.payload.sessionId);
@@ -1704,135 +1671,6 @@ export class Client {
     }
     subscription.seq = event.seq;
     this.callListener(() => subscription.onEvent(event));
-  }
-
-  private notifyTerminal(ptyId: string, data: string | null): void {
-    for (const listener of this.ptyListeners) this.callListener(() => listener(ptyId, data));
-  }
-
-  private async terminalCall(endpoint: DataEndpoint, request: TerminalRequest, budget: number): Promise<ClientReply> {
-    if (request.type === "pty.open") {
-      const opened = this.openTerminalStream(endpoint, { type: "open", ...request.payload }, budget);
-      return { type: "pty", data: { ptyId: await opened.ready } };
-    }
-    const { ptyId } = request.payload;
-    const dimensions = request.type === "pty.resize" ? [request.payload.cols, request.payload.rows] : [];
-    if (typeof ptyId !== "string" ||
-        (request.type === "pty.write" && typeof request.payload.data !== "string") ||
-        dimensions.some(value => !Number.isInteger(value) || value < 1 || value > 1000)) {
-      throw new ProtocolError_({ code: "badRequest", message: "invalid terminal input" });
-    }
-    if (request.type === "pty.close" && !this.terminals.has(ptyId)) return { type: "ack" };
-    if (request.type !== "pty.attach" && !this.terminals.has(ptyId)) {
-      throw new ProtocolError_({ code: "notFound", message: "terminal is not attached" });
-    }
-
-    const active = this.attachTerminal(endpoint, ptyId, budget);
-    await active.ready;
-    if (request.type === "pty.attach") return { type: "pty", data: { ptyId } };
-
-    const id = ++active.sequence;
-    let message: PtyInput;
-    switch (request.type) {
-      case "pty.write": message = { type: "write", id, data: request.payload.data }; break;
-      case "pty.resize": message = { type: "resize", id, cols: request.payload.cols, rows: request.payload.rows }; break;
-      case "pty.close": message = { type: "close", id }; break;
-    }
-    const data = encoder.encode(JSON.stringify(message));
-    if (data.byteLength > MAX_RPC_BODY_BYTES) throw new ClientRequestTooLargeError();
-    const packet = new Uint8Array(data.byteLength + 4);
-    new DataView(packet.buffer).setUint32(0, data.byteLength);
-    packet.set(data, 4);
-    try {
-      const answer = new Promise<void>((resolve, reject) => active.answers.set(id, { resolve, reject }));
-      await withTimeout(
-        Promise.all([answer, active.stream.write(packet)]),
-        budget,
-        "terminal input was not acknowledged",
-        () => {},
-      );
-    } finally {
-      active.answers.delete(id);
-    }
-    if (request.type === "pty.close") {
-      this.terminals.delete(ptyId);
-      active.stream.reset(DataReset.Cancelled);
-    }
-    return { type: "ack" };
-  }
-
-  private attachTerminal(endpoint: DataEndpoint, ptyId: string, budget: number): TerminalStream {
-    const current = this.terminals.get(ptyId);
-    if (current?.endpoint === endpoint && !current.ended) return current;
-    current?.stream.reset(DataReset.Cancelled);
-    return this.openTerminalStream(endpoint, { type: "resume", ptyId }, budget);
-  }
-
-  private openTerminalStream(endpoint: DataEndpoint, attach: PtyAttach, budget: number): TerminalStream {
-    const stream = endpoint.open({ version: DATA_PLANE_VERSION, method: "pty", metadata: attach });
-    const ready = async (): Promise<string> => {
-      const head = await stream.responseHead;
-      if (head.error) throw new ProtocolError_(head.error);
-      const { codec, ptyId } = asRecord(head.metadata);
-      if (head.status !== 200 || codec !== "json-u32be" || typeof ptyId !== "string" ||
-          (attach.type === "resume" && ptyId !== attach.ptyId)) {
-        throw new DataPlaneError("invalid terminal response");
-      }
-      if (this.stopped || (attach.type === "resume" && this.terminals.get(ptyId) !== active)) {
-        throw new DataPlaneError("terminal attachment was replaced");
-      }
-      this.terminals.set(ptyId, active);
-      // The panel stores the returned id before receiving the shell prompt.
-      setTimeout(() => void this.consumeTerminal(ptyId, active), 0);
-      return ptyId;
-    };
-    const active: TerminalStream = {
-      endpoint, stream, answers: new Map(), ended: false, sequence: 0,
-      ready: withTimeout(ready(), budget, "terminal attachment timed out", () => stream.reset(DataReset.Timeout)),
-    };
-    if (attach.type === "resume") this.terminals.set(attach.ptyId, active);
-    void active.ready.catch(error => {
-      active.ended = true;
-      stream.reset(DataReset.Cancelled);
-      if (attach.type === "resume" && this.terminals.get(attach.ptyId) === active &&
-          error instanceof ProtocolError_ && error.detail.code === "notFound") {
-        this.terminals.delete(attach.ptyId);
-        this.notifyTerminal(attach.ptyId, null);
-      }
-    });
-    return active;
-  }
-
-  private async consumeTerminal(ptyId: string, active: TerminalStream): Promise<void> {
-    const current = () => this.terminals.get(ptyId) === active;
-    let problem: unknown = new DataPlaneError("terminal stream ended before acknowledging input");
-    try {
-      for await (const bytes of readMessages(active.stream.body(), 2 * 1024 * 1024)) {
-        if (!current()) break;
-        const frame = JSON.parse(decoder.decode(bytes)) as PtyFrame;
-        switch (frame.type) {
-          case "output": this.notifyTerminal(ptyId, frame.data); break;
-          case "gap": this.notifyTerminal(ptyId, "\r\n[终端输出过快，部分输出没有送达本窗口]\r\n"); break;
-          case "answer": {
-            const pending = active.answers.get(frame.id);
-            if (frame.error) pending?.reject(new ProtocolError_(frame.error));
-            else pending?.resolve();
-            break;
-          }
-          case "closed":
-            this.terminals.delete(ptyId);
-            this.notifyTerminal(ptyId, null);
-            return;
-        }
-      }
-    } catch (error) {
-      problem = error;
-    } finally {
-      active.ended = true;
-      for (const pending of active.answers.values()) pending.reject(problem);
-      active.answers.clear();
-      active.stream.reset(DataReset.Cancelled);
-    }
   }
 
   private async resubscribe(): Promise<void> {
@@ -2545,7 +2383,7 @@ function nextBinaryMessage(socket: WebSocketLike, timeoutMs: number): Promise<Ui
   });
 }
 
-function withTimeout<T>(
+export function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
   message: string,
@@ -2601,11 +2439,6 @@ function errorName(error: unknown): string {
   return "Error";
 }
 
-/** Only stable opaque ids and workspace-relative paths leave request payloads. */
-function isTerminalRequest(request: QueuedRequest): request is TerminalRequest {
-  return request.type.startsWith("pty.");
-}
-
 function scopeOperation(scope: string): string {
   return scope.replace("-", ".");
 }
@@ -2633,7 +2466,6 @@ function diagnosticContext(request: QueuedRequest): ClientDiagnosticDetail {
       return { sessionId: request.payload.sessionId };
     case "file.edit":
       return {workspaceId: request.payload.workspaceId, path: "path" in request.payload ? request.payload.path ?? null : null};
-    case "pty.open":
     case "session.create":
       return { workspaceId: request.payload.workspaceId };
     default:
