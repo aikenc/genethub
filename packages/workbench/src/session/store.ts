@@ -12,7 +12,6 @@ import type {
   HubClaim,
   LogTail,
   ModelCapabilities,
-  Request,
   PermissionOutcome,
   BlobPayload,
   BlobRef,
@@ -2028,7 +2027,7 @@ return create<WorkbenchState>((set, get) => ({
     }));
   },
 
-  setSpeechQwen3: payload => callWithNotice(get, set, {type: "speech.settings.setQwen3", payload}),
+  setSpeechQwen3: payload => withNotice(set, () => require_(get().client).call({type: "speech.settings.setQwen3", payload})),
 
   async probeSpeechRuntime() {
     set({ notice: null });
@@ -2043,21 +2042,14 @@ return create<WorkbenchState>((set, get) => ({
   async refreshAgents() {
     const client = get().client;
     if (!client) return;
-    await client.call({ type: "agent.refresh" }).catch(unattended(client, get, set));
+    await client.act("agent.refresh", null).catch(unattended(client, get, set));
   },
 
-  runAgentAction: (agentId, actionId) => callWithNotice(get, set,
-    {type: "agent.action", payload: {agentId, actionId}}),
+  runAgentAction: (agentId, actionId) => withNotice(set,
+    () => require_(get().client).act("agent.action", { agentId, actionId })),
 
   async answerAgentRequest(agentId, requestId, outcome) {
-    const answered = await asked(set, async () => {
-      await require_(get().client).call({
-        type: "agent.requestAnswer",
-        payload: { agentId, requestId, outcome },
-      });
-      return true;
-    });
-    return answered === true;
+    return await asked(set, () => require_(get().client).act("agent.requestAnswer", { agentId, requestId, outcome })) !== undefined;
   },
 
   hideAgentRequest(agentId, requestId) {
@@ -2088,8 +2080,10 @@ return create<WorkbenchState>((set, get) => ({
     set((state) => (state.agentConfig?.open ? { agentConfig: { open: false, target: null } } : {}));
   },
 
-  reloadAgent: agentId => callWithNotice(get, set, {type: "agent.restart", payload: {agentId, reset: false}}),
-  resetAgent: agentId => callWithNotice(get, set, {type: "agent.restart", payload: {agentId, reset: true}}),
+  reloadAgent: agentId => withNotice(set,
+    () => require_(get().client).act("agent.restart", { agentId, reset: false })),
+  resetAgent: agentId => withNotice(set,
+    () => require_(get().client).act("agent.restart", { agentId, reset: true })),
 
   async repairAgent(agentId) {
     const state = get();
@@ -2961,9 +2955,9 @@ function unattended(client: Client, get: () => WorkbenchState, set: Setter) {
  * happened" is the least debuggable report a person can give, and it was ours to
  * prevent: the daemon had already said what was wrong.
  */
-async function callWithNotice(get: () => WorkbenchState, set: Setter, request: Request): Promise<void> {
+async function withNotice(set: Setter, run: () => Promise<unknown>): Promise<void> {
   set({ notice: null });
-  await asked(set, () => require_(get().client).call(request));
+  await asked(set, run);
 }
 
 async function asked<T>(set: Setter, run: () => Promise<T>): Promise<T | undefined> {

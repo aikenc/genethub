@@ -50,7 +50,7 @@ defineJourney(
         `the complaint does not name the provider: ${provider?.problem}`,
       );
       t.assertions.assert((provider?.models.length ?? 1) === 0, "a rejected key still listed models");
-      await opened.client.call({ type: "agent.refresh" });
+      await act(opened.client, "agent.refresh", null);
       const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
       await t.flows.main.sendPrompt(opened.client, sessionId, "Say hello.");

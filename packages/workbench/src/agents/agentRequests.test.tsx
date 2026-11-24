@@ -1,4 +1,4 @@
-import type { AgentInfo, AgentSelectionPreferences, AgentUserRequest, Reply, Request } from "@genehub/proto";
+import type { AgentInfo, AgentSelectionPreferences, AgentUserRequest, NativeAction, Reply, Request } from "@genehub/proto";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -58,9 +58,15 @@ type Listeners = {
   requests?: (requests: AgentUserRequest[], initial: boolean) => void;
 };
 
-function fakeClient(answers: Partial<Record<Request["type"], (request: Request) => Reply | undefined>>) {
+type AgentFixture = Request | NativeAction;
+
+function fakeClient(answers: Partial<Record<AgentFixture["type"], (request: AgentFixture) => Reply | undefined>>) {
   const listeners: Listeners = {};
-  const calls: Request[] = [];
+  const calls: AgentFixture[] = [];
+  const dispatch = (request: AgentFixture) => {
+    calls.push(request);
+    return answers[request.type]?.(request);
+  };
   const client = {
     identity: { machineId: "m_test" },
     onStateChange: (listener: Listeners["state"]) => {
@@ -74,11 +80,10 @@ function fakeClient(answers: Partial<Record<Request["type"], (request: Request) 
       return () => {};
     },
     readScope: async () => [],
-    call: async (request: Request) => {
-      calls.push(request);
-      const answer = answers[request.type];
-      if (answer) return answer(request);
-      return undefined;
+    call: async (request: Request) => dispatch(request),
+    act: async (type: NativeAction["type"], payload: NativeAction["payload"]) => {
+      dispatch({ type, payload } as NativeAction);
+      return null;
     },
   } as unknown as Client;
   return { client, listeners, calls };
@@ -226,20 +231,20 @@ describe("Agent-level user requests in the store", () => {
 
   it("keeps the current agents view when an earlier action is acknowledged", async () => {
     const fresh = [{ id: "codex", label: "Codex" }] as unknown as AgentInfo[];
-    let release: (reply: Reply) => void = () => {};
+    let release: (result: null) => void = () => {};
     const { client, listeners } = fakeClient({
       "agent.restart": () => undefined,
     });
-    (client as unknown as { call: (request: Request) => Promise<Reply | undefined> }).call = async (request) =>
-      request.type === "agent.restart"
-        ? await new Promise<Reply>((resolve) => {
+    (client as unknown as { act: (name: string) => Promise<null | undefined> }).act = async (name) =>
+      name === "agent.restart"
+        ? await new Promise<null>((resolve) => {
             release = resolve;
           })
         : undefined;
     await useWorkbench.getState().attach(client);
     const reloading = useWorkbench.getState().reloadAgent("codex");
     listeners.agents?.(fresh);
-    release({ type: "ack" });
+    release(null);
     await reloading;
     expect(useWorkbench.getState().agents).toBe(fresh);
   });

@@ -466,7 +466,7 @@ async fn call_alias(
         AliasResult::WorkspaceStatus(field, value) => {
             Ok(json!({"workspaceId": args["workspaceId"], field: value}))
         }
-        AliasResult::Agent if tag == "ack" => {
+        AliasResult::Agent if tag == "action" => {
             let mut output = args;
             output["agent"] = agent_row(rpc, &output["agentId"]).await?;
             if output.get("actionId").is_some() {
@@ -474,10 +474,10 @@ async fn call_alias(
             }
             Ok(output)
         }
-        AliasResult::Agent => Err(query::unexpected_type("ack", tag)),
+        AliasResult::Agent => Err(query::unexpected_type("action", tag)),
         AliasResult::AgentTest => {
-            let AgentTestResult { passed, output } =
-                super::rpc::tagged_data(reply, "agentTestResult").map_err(query::rpc_error)?;
+            let genehub_proto::AgentTestResult { passed, output } =
+                super::rpc::tagged_data(reply, "action").map_err(query::rpc_error)?;
             Ok(json!({"agentId": args["agentId"], "passed": passed, "output": output}))
         }
         AliasResult::Invite if tag == "action" => {
@@ -492,12 +492,6 @@ async fn call_alias(
         }
         AliasResult::Invite => Err(query::unexpected_type("action", tag)),
     }
-}
-
-#[derive(serde::Deserialize)]
-struct AgentTestResult {
-    passed: bool,
-    output: String,
 }
 
 pub(super) async fn cli_agent_inventory(

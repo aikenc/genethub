@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { execFileSync } from "node:child_process";
 import { BlockedError, defineSpecialty, seedScriptAgentRuntime } from "../../framework/public.ts";
 
@@ -29,7 +30,7 @@ for (const cli of ["claude", "codebuddy"] as const) defineSpecialty({
   try {
     // The catalog comes from the installed CLI, not from a login: wait for
     // the script Agent's first state, whether or not this machine is signed in.
-    await opened.client.call({ type: "agent.refresh" });
+    await act(opened.client, "agent.refresh", null);
     const listed = async () => {
       const current = await opened.client.readScope<import("@genehub/proto").AgentInfo[]>("agents");
       const entry = Array.isArray(current) ? current.find((agent) => agent.id === cli) : undefined;

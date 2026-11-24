@@ -74,8 +74,8 @@ function stub(providers: ProviderInfo[] = []) {
       calls.push(request);
       return undefined;
     },
-    act: async (type: "settings.provider", payload: import("@genehub/proto").ProviderSettingsChange) => {
-      calls.push({ type, payload });
+    act: async (type: NativeAction["type"], payload: NativeAction["payload"]) => {
+      calls.push({ type, payload } as NativeAction);
       return null;
     },
   } as unknown as Client;

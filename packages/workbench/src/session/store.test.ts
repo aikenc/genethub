@@ -274,13 +274,12 @@ describe("re-probing agents after they may have been installed", () => {
         }
         return () => { if (inventory === listener) inventory = undefined; };
       },
-      call: async (request: { type: string }) => {
-        if (request.type === "agent.refresh") {
-          calls.push(request.type);
+      act: async (type: string) => {
+        if (type === "agent.refresh") {
+          calls.push(type);
           inventory?.([cursorReady]);
-          return { type: "ack" };
         }
-        return undefined;
+        return null;
       },
     } as unknown as Client;
     await useWorkbench.getState().attach(probing);

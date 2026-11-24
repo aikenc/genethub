@@ -70,33 +70,6 @@ pub enum Request {
     PreviewFeedback(crate::PreviewFeedbackRequest),
     #[serde(rename = "client.debug")]
     ClientDebug(crate::ClientDebugRequest),
-    // -- agents ------------------------------------------------------------
-    /// Re-probe the machine. Used after the user installs an agent so they do
-    /// not have to restart anything.
-    #[serde(rename = "agent.refresh")]
-    AgentRefresh,
-    /// Runs one action a script Agent declared in its state. The platform
-    /// does not know what the action does.
-    #[serde(rename = "agent.action", rename_all = "camelCase")]
-    AgentAction { agent_id: String, action_id: String },
-    /// Restarts a script Agent after rereading its definition, optionally restoring the built-in source.
-    #[serde(rename = "agent.restart", rename_all = "camelCase")]
-    AgentRestart { agent_id: String, reset: bool },
-    /// Runs the script's own acceptance tests and returns what they printed.
-    #[serde(rename = "agent.test", rename_all = "camelCase")]
-    AgentTest {
-        agent_id: String,
-        #[serde(default)]
-        live: bool,
-    },
-    /// A person's answer to an Agent-level user request.
-    #[serde(rename = "agent.requestAnswer", rename_all = "camelCase")]
-    AgentRequestAnswer {
-        agent_id: String,
-        request_id: String,
-        outcome: AgentRequestOutcome,
-    },
-
     // -- sessions ----------------------------------------------------------
     /// Reads the full payloads in locator order, or fails the whole request.
     #[serde(rename = "blob.read", rename_all = "camelCase")]
@@ -313,6 +286,28 @@ action_arguments! {
         #[ts(optional)]
         pub stop: Option<bool>,
     }
+    AgentActionArgs {
+        pub agent_id: String,
+        pub action_id: String,
+    }
+    AgentRestartArgs {
+        pub agent_id: String,
+        pub reset: bool,
+    }
+    AgentTestArgs {
+        pub agent_id: String,
+        #[serde(default)]
+        pub live: bool,
+    }
+    AgentRequestAnswerArgs {
+        pub agent_id: String,
+        pub request_id: String,
+        pub outcome: AgentRequestOutcome,
+    }
+    AgentTestResult {
+        pub passed: bool,
+        pub output: String,
+    }
     SessionSendArgs {
         /// Opts into durable receipt before Agent delivery. Retries must reuse
         /// the same ID and exact payload; absence keeps legacy send semantics.
@@ -422,11 +417,6 @@ pub enum Reply {
     PreviewFeedback(crate::PreviewFeedbackResponse),
     #[serde(rename = "client.debug")]
     ClientDebug(crate::ClientDebugResponse),
-    #[serde(rename_all = "camelCase")]
-    AgentTestResult {
-        passed: bool,
-        output: String,
-    },
     SpeechCapabilities(SpeechCapabilities),
     SpeechFeedbackReceipt(SpeechFeedbackReceipt),
     Session(Box<SessionSummary>),

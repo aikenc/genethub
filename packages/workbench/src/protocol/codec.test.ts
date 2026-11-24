@@ -4,8 +4,8 @@ import { WEB_PROTOCOL_VERSION, UnsupportedBusinessProtocolError, decodeReply, en
 
 describe("WebProtocol", () => {
   it("encodes and decodes the current protocol", () => {
-    expect(new TextDecoder().decode(encodeCall({ type: "agent.refresh" })))
-      .toBe('{"key":"machine","name":"agent.refresh"}');
+    expect(new TextDecoder().decode(encodeCall({ type: "agent.refresh", payload: null })))
+      .toBe('{"key":"machine","name":"agent.refresh","args":null}');
     expect(decodeReply(new TextEncoder().encode('{"type":"ack"}'))).toEqual({ type: "ack" });
   });
 

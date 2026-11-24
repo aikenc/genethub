@@ -1,3 +1,4 @@
+import { act } from "../../drivers/client.ts";
 import type { AgentInfo, AgentRequestOutcome, AgentUserRequest } from "@genehub/proto";
 
 import type { ProductSession } from "../main/index.ts";
@@ -105,8 +106,7 @@ export async function answerAgentRequest(
   client: Client,
   input: { agentId: string; requestId: string; outcome: AgentRequestOutcome },
 ): Promise<void> {
-  const reply = await client.call({ type: "agent.requestAnswer", payload: input });
-  if (reply?.type !== "ack") throw new Error(`agent.requestAnswer returned ${reply?.type}`);
+  await act(client, "agent.requestAnswer", input);
 }
 
 /** Agent restarts and actions, returning the error text
@@ -118,8 +118,8 @@ export async function agentControl(
     | { type: "agent.action"; payload: { agentId: string; actionId: string } },
 ): Promise<{ ok: true; agents: AgentInfo[] } | { ok: false; error: string }> {
   try {
-    const reply = await client.call(request);
-    if (reply?.type !== "ack") return { ok: false, error: `unexpected reply ${reply?.type}` };
+    if (request.type === "agent.restart") await act(client, request.type, request.payload);
+    else await act(client, request.type, request.payload);
     return { ok: true, agents: await listAgents(client) };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };

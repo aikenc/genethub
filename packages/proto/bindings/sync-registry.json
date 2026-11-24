@@ -54,6 +54,11 @@
       "workspace.addRoot",
       "workspace.rename",
       "workspace.lifecycle",
+      "agent.refresh",
+      "agent.action",
+      "agent.restart",
+      "agent.test",
+      "agent.requestAnswer",
       "session.send",
       "git.commit",
       "directory.mkdir"
@@ -97,6 +102,11 @@
       "workspace.addRoot",
       "workspace.rename",
       "workspace.lifecycle",
+      "agent.refresh",
+      "agent.action",
+      "agent.restart",
+      "agent.test",
+      "agent.requestAnswer",
       "session.send",
       "git.commit",
       "directory.mkdir"
@@ -211,5 +221,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 51
+  "webProtocol": 52
 }

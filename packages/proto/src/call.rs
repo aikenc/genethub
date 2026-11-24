@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn envelopes_preserve_guards_and_durable_send_ids() {
         for (typed, key) in [
-            (json!({"type": "agent.refresh"}), "machine"),
+            (json!({"type": "agent.refresh", "payload": null}), "machine"),
             (
                 json!({"type": "fileAccess.configure", "payload": {"expectedRevision": "abc", "additionalDirectories": ["/data"]}}),
                 "machine",

@@ -164,6 +164,11 @@ macro_rules! native_sync_actions {
             "workspace.addRoot" => (WorkspaceAddRoot, WorkspaceAddRootArgs, add_workspace_root, "", false => WorkspaceInfo);
             "workspace.rename" => (WorkspaceRename, WorkspaceRenameArgs, rename_workspace, "", false => WorkspaceInfo);
             "workspace.lifecycle" => (WorkspaceLifecycle, WorkspaceLifecycleArgs, workspace_lifecycle, "", false => ());
+            "agent.refresh" => (AgentRefresh, (), refresh_agents, "", false => ());
+            "agent.action" => (AgentAction, AgentActionArgs, run_agent_action, "", false => ());
+            "agent.restart" => (AgentRestart, AgentRestartArgs, restart_agent, "", false => ());
+            "agent.test" => (AgentTest, AgentTestArgs, run_agent_test, "", false => AgentTestResult);
+            "agent.requestAnswer" => (AgentRequestAnswer, AgentRequestAnswerArgs, answer_agent_request, "", false => ());
             "session.send" => (SessionSend, Box<SessionSendArgs>, send_session_input, "messageId", false => ());
             "git.commit" => (GitCommit, GitCommitArgs, commit_workspace, "", false => String);
             "directory.mkdir" => (DirectoryMkdir, DirectoryMkdirArgs, create_directory, "", false => ());
@@ -200,7 +205,7 @@ macro_rules! register_actions {
     }
 }
 use crate::{
-    AgentSelectionPreferences, AgentSpaceConfigureArgs, DeviceClaimArgs, DeviceRemoteChange,
+    AgentActionArgs, AgentRequestAnswerArgs, AgentRestartArgs, AgentSelectionPreferences, AgentSpaceConfigureArgs, AgentTestArgs, DeviceClaimArgs, DeviceRemoteChange,
     DeviceRevokeArgs, DirectoryMkdirArgs, FileAccessConfigureArgs, GitCommitArgs, HubConnectionTarget, HubEnrollment,
     ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
     SessionCreateArgs, SessionDraftsArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs, SessionSendArgs,

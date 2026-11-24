@@ -475,8 +475,7 @@ export async function requireAgentReady(
   agentId: string,
   timeoutMs = 30_000,
 ): Promise<AgentInfo> {
-  const reply = await client.call({ type: "agent.refresh" });
-  if (reply?.type !== "ack") throw new Error(`agent refresh returned ${reply?.type}`);
+  await act(client, "agent.refresh", null);
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const agents = await client.readScope<AgentInfo[]>("agents");

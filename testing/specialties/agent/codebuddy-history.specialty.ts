@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
@@ -48,7 +49,7 @@ for (const scenario of ["unicode", "long", "config-override"] as const) defineSp
     // A script Agent reads history only once its process is up, and it is started by the first
     // listing, not by the daemon: ask for it, then list until CodeBuddy answers as a source.
     // Being signed in is not needed to read what the CLI already wrote to disk.
-    await opened.client.call({ type: "agent.refresh" });
+    await act(opened.client, "agent.refresh", null);
     let listing = await opened.client.readScope<import("@genehub/proto").SessionImportListing>("session.importList", { workspaceId: opened.workspaceId, limit: 20 });
     for (let attempt = 0; attempt < 40; attempt += 1) {
       const source = listing.sources.find(item => item.agentId === "codebuddy");

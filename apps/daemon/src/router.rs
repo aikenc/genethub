@@ -587,26 +587,59 @@ fn agent_error(state: &Shared, agent_id: &str, error: anyhow::Error) -> Protocol
     ProtocolError { code, message }
 }
 
+async fn refresh_agents(state: &Shared, _: &crate::authz::Principal, (): ()) -> Result<(), ProtocolError> {
+    state.registry.refresh(&state.providers().await).await;
+    state.agent_sync.invalidate();
+    Ok(())
+}
+
+async fn run_agent_action(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: genehub_proto::AgentActionArgs,
+) -> Result<(), ProtocolError> {
+    state.registry.run_action(&args.agent_id, &args.action_id).await
+        .map_err(|error| agent_error(state, &args.agent_id, error))?;
+    state.agent_sync.invalidate();
+    Ok(())
+}
+
 // A restart continues when the client disconnects or its deadline expires.
-async fn restart_agent(state: &Shared, agent_id: String, reset: bool) -> ReplyResult {
+async fn restart_agent(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: genehub_proto::AgentRestartArgs,
+) -> Result<(), ProtocolError> {
     let registry = state.registry.clone();
-    let id = agent_id.clone();
-    let result = tokio::spawn(async move {
-        if reset {
-            registry.reset(&id).await
-        } else {
-            registry.reload(&id).await
-        }
-    })
-    .await;
-    match result {
-        Ok(Ok(())) => {
-            state.agent_sync.invalidate();
-            Ok(Reply::Ack)
-        }
-        Ok(Err(error)) => Err(agent_error(state, &agent_id, error)),
-        Err(error) => rejected(ErrorCode::Internal, format!("{error}")),
+    let id = args.agent_id.clone();
+    tokio::spawn(async move {
+        if args.reset { registry.reset(&id).await } else { registry.reload(&id).await }
+    }).await.map_err(|error| ProtocolError {code: ErrorCode::Internal, message: error.to_string()})?
+        .map_err(|error| agent_error(state, &args.agent_id, error))?;
+    state.agent_sync.invalidate();
+    Ok(())
+}
+
+async fn run_agent_test(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: genehub_proto::AgentTestArgs,
+) -> Result<genehub_proto::AgentTestResult, ProtocolError> {
+    state.registry.test(&args.agent_id, args.live).await
+        .map(|(passed, output)| genehub_proto::AgentTestResult { passed, output })
+        .map_err(|error| agent_error(state, &args.agent_id, error))
+}
+
+async fn answer_agent_request(
+    state: &Shared,
+    caller: &crate::authz::Principal,
+    args: genehub_proto::AgentRequestAnswerArgs,
+) -> Result<(), ProtocolError> {
+    if caller.session_controller_id().is_some() {
+        return rejected(ErrorCode::Forbidden, "Agent 级请求只能由人回答");
     }
+    state.registry.answer(&args.agent_id, &args.request_id, args.outcome).await
+        .map_err(|error| agent_error(state, &args.agent_id, error))
 }
 
 /// Every Agent with its routes. Routes depend on the Human-edited tag/cost
@@ -869,38 +902,6 @@ async fn dispatch(
         Request::ClientDebug(request) => Box::pin(async move {
             state.client_debug.handle(request).await.map(Reply::ClientDebug)
         }).await,
-        Request::AgentRefresh => Box::pin(async move {
-            state.registry.refresh(&state.providers().await).await;
-            state.agent_sync.invalidate();
-            Ok(Reply::Ack)
-        }).await,
-        Request::AgentAction { agent_id, action_id } => Box::pin(async move {
-            state.registry.run_action(&agent_id, &action_id).await
-                .map_err(|error| agent_error(state, &agent_id, error))?;
-            state.agent_sync.invalidate();
-            Ok(Reply::Ack)
-        }).await,
-        Request::AgentRestart { agent_id, reset } => restart_agent(state, agent_id, reset).await,
-
-        Request::AgentTest { agent_id, live } => Box::pin(async move {
-            state.registry.test(&agent_id, live).await
-                .map(|(passed, output)| Reply::AgentTestResult { passed, output })
-                .map_err(|error| agent_error(state, &agent_id, error))
-        }).await,
-
-        Request::AgentRequestAnswer {
-            agent_id,
-            request_id,
-            outcome,
-        } => Box::pin(async move {
-            if matches!(caller, crate::authz::Principal::SessionController { .. }) {
-                return rejected(ErrorCode::Forbidden, "Agent 级请求只能由人回答");
-            }
-            state.registry.answer(&agent_id, &request_id, outcome).await
-                .map(|()| Reply::Ack)
-                .map_err(|error| agent_error(state, &agent_id, error))
-        }).await,
-
         Request::BlobRead { session_id, blobs } => Box::pin(async move {
             state.sessions.blobs(&session_id, &blobs).await
                 .map(Reply::Blobs).map_err(protocol_failure)
@@ -1334,11 +1335,6 @@ async fn stop_process(
 /// Payload values are deliberately ignored; names are compile-time constants.
 fn diagnostic_operation(request: &Request) -> Option<&'static str> {
     match request {
-        Request::AgentRefresh => Some("agent.refresh"),
-        Request::AgentAction { .. } => Some("agent.action"),
-        Request::AgentRestart { .. } => Some("agent.restart"),
-        Request::AgentTest { .. } => Some("agent.test"),
-        Request::AgentRequestAnswer { .. } => Some("agent.requestAnswer"),
         Request::SessionArtifactBegin { .. } => Some("session.artifact.begin"),
         Request::SessionArtifactChunk { .. } => Some("session.artifact.chunk"),
         Request::SessionArtifactFinish { .. } => Some("session.artifact.finish"),

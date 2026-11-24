@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 // Full paired connections follow and answer the same machine's Agent requests.
 // Authentication, request identity and exactly-once completion remain real
 // boundaries. These cases use the shipped daemon and public client; only the
@@ -174,13 +175,10 @@ authzCase(
         const expected = createHash("sha256").update(secret).digest("hex");
         t.assertions.assert(readFileSync(marker, "utf8").trim() === expected, "the script stored something other than A's answer");
 
-        const late = await outcomeOf(b.client.call({
-          type: "agent.requestAnswer",
-          payload: {
-            agentId: agent.agentId,
-            requestId: seenByA.id,
-            outcome: { type: "answered", optionId: "ok", answers: [{ questionId: "token", selectedOptionIds: [], freeformText: "late-answer" }] },
-          },
+        const late = await outcomeOf(act(b.client, "agent.requestAnswer", {
+          agentId: agent.agentId,
+          requestId: seenByA.id,
+          outcome: { type: "answered", optionId: "ok", answers: [{ questionId: "token", selectedOptionIds: [], freeformText: "late-answer" }] },
         }));
         t.note(`late answer from B: ${late.code} (${late.message.slice(0, 120)})`);
         t.assertions.assert(late.code !== "accepted", `B's late answer was accepted: ${late.message}`);
