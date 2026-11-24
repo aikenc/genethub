@@ -45,7 +45,28 @@ class BudgetCannotBeLoosened(unittest.TestCase):
     def test_whole_repo_target_keeps_minimum_reduction(self):
         def change(b):
             b["metrics"]["lines.product"]["target"] = b["metrics"]["lines.product"]["main"] - 2000
-        self.assertTrue(any("12000 below main" in e for e in mutated(change)))
+        self.assertTrue(any("5000 below main" in e for e in mutated(change)))
+
+    def test_unregistered_target_revision_is_refused(self):
+        self.assertTrue(any("not registered" in e for e in mutated(lambda b: b.update(targetRevision="self-approved"))))
+
+    def test_target_rises_only_with_a_newly_adopted_revision(self):
+        previous = copy.deepcopy(BUDGET)
+        previous.pop("targetRevision", None)
+        previous["metrics"]["lines.daemon-state"]["target"] -= 1000
+        loosened = copy.deepcopy(previous)
+        loosened["metrics"]["lines.daemon-state"]["target"] += 1000
+        self.assertTrue(gate.validate_ratchet(loosened, previous))
+        adopted = copy.deepcopy(loosened)
+        adopted["targetRevision"] = next(iter(gate.TARGET_REVISIONS))
+        plan = gate.TARGET_REVISIONS[adopted["targetRevision"]]
+        self.assertEqual(gate.validate_ratchet(adopted, previous, plan["parent"]), [])
+        self.assertTrue(gate.validate_ratchet(adopted, previous, "0" * 40))
+        self.assertTrue(gate.validate_ratchet(previous, adopted, plan["parent"]))
+        again = copy.deepcopy(adopted)
+        again["metrics"]["lines.daemon-state"]["target"] += 1
+        self.assertTrue(gate.validate_ratchet(again, adopted))
+        self.assertTrue(gate.validate_ratchet(again, previous, plan["parent"]))
 
     def test_exceptions_are_refused(self):
         self.assertTrue(mutated(lambda b: b["exceptions"].append({"metric": "lines.product"})))

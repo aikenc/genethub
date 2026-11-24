@@ -4,6 +4,7 @@
     "main": "1fc916f7f3b2d311099a903a2fc0b9db20cdee0c",
     "adopted": "00e1c613847caf52b69e7fb059682d2f8688a6bd"
   },
+  "targetRevision": "20261124-inventory",
   "families": {
     "cli-front": [
       "apps/daemon/src/cli_front/**"
@@ -52,14 +53,14 @@
       "main": 193475,
       "adopted": 195708,
       "ceiling": 191485,
-      "target": 181475
+      "target": 188475
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
       "ceiling": 196394,
-      "target": 186384
+      "target": 193384
     },
     "lines.generated": {
       "description": "生成代码。只允许由仓内生成器复现的产物增长",
@@ -73,35 +74,35 @@
       "main": 10790,
       "adopted": 10890,
       "ceiling": 7940,
-      "target": 4000
+      "target": 7550
     },
     "lines.protocol": {
       "description": "协议包手写源：对象只定义一次，读取不再有逐族 Request/Reply",
       "main": 6817,
       "adopted": 7222,
       "ceiling": 7110,
-      "target": 6000
+      "target": 7110
     },
     "lines.daemon-sync": {
       "description": "daemon 同步入口与动作分派：由注册表驱动",
       "main": 4440,
       "adopted": 4988,
       "ceiling": 4758,
-      "target": 4000
+      "target": 4663
     },
     "lines.daemon-state": {
       "description": "daemon 各业务族的状态投影、变化发现与恢复",
       "main": 28967,
       "adopted": 29138,
       "ceiling": 29041,
-      "target": 26000
+      "target": 28841
     },
     "lines.workbench-state": {
       "description": "工作台状态层：通用对象仓库替代逐族缓存、刷新与包装",
       "main": 17662,
       "adopted": 17832,
       "ceiling": 17292,
-      "target": 14500
+      "target": 16912
     },
     "protocol.requestNames": {
       "description": "Request 枚举的命名操作（含仅本机与受限解码的名字）",

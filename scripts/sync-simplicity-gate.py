@@ -44,7 +44,23 @@ MAIN = ledger.MAIN
 # Generated output may grow while handwritten mirrors are replaced by it, but
 # only up to a fixed cap; it counts against nothing else.
 GROWTH_ALLOWED = {"lines.generated": 8000}
-MIN_REDUCTION_VS_MAIN = {"lines.product": 12000, "lines.all": 12000}
+MIN_REDUCTION_VS_MAIN = {"lines.product": 5000, "lines.all": 5000}
+# Targets only move down, except in the one commit that adopts a revision
+# registered here with the Human decision that approved it. Adding a revision
+# is a code change of this gate and goes through review like any other.
+TARGET_REVISIONS = {
+    "20261124-inventory": {
+        "approvedBy": "u_08017e3c2d254f7db08bfb614134c0a0",
+        "evidence": "docs/proposals/sync-simplicity-inventory.md",
+        "parent": "01b6b55a26cfd6a5a3d86074d5cb00d19bc57131",
+        "targets": {
+            "lines.product": 188475, "lines.all": 193384,
+            "lines.cli-front": 7550, "lines.protocol": 7110,
+            "lines.daemon-sync": 4663, "lines.daemon-state": 28841,
+            "lines.workbench-state": 16912,
+        },
+    },
+}
 ZERO_TARGETS = {
     "registry.handwrittenTables", "registry.scopeDispatchArms", "cli.requestConstructions",
     "cli.replyMatches", "workbench.scopeWrappers", "workbench.stateTimers",
@@ -166,6 +182,9 @@ def validate_budget(budget, adopted_measured=ADOPTED_VALUES):
         errors.append("budget baselines must stay pinned to the adopted and main commits")
     if set(budget.get("families", {})) != set(FAMILY_METRICS):
         errors.append(f"budget families must be exactly {FAMILY_METRICS}")
+    revision = budget.get("targetRevision")
+    if revision is not None and revision not in TARGET_REVISIONS:
+        errors.append(f"targetRevision {revision!r} is not registered in TARGET_REVISIONS")
     if budget.get("exceptions"):
         errors.append("exceptions are not allowed; fix the code or lower the scope in the proposal")
     metrics = budget.get("metrics", {})
@@ -193,10 +212,19 @@ def validate_budget(budget, adopted_measured=ADOPTED_VALUES):
     return errors
 
 
-def validate_ratchet(budget, previous):
+def validate_ratchet(budget, previous, parent=None):
     if not previous:
         return []
     errors = []
+    revision = budget.get("targetRevision")
+    former_revision = previous.get("targetRevision")
+    allowed_targets = {}
+    if revision != former_revision:
+        plan = TARGET_REVISIONS.get(revision)
+        if not plan or former_revision is not None or parent != plan["parent"]:
+            errors.append("targetRevision may only be adopted on its registered parent")
+        else:
+            allowed_targets = plan["targets"]
     if budget["families"] != previous["families"]:
         errors.append("ratcheted family coverage cannot change")
     for name in METRICS:
@@ -205,8 +233,9 @@ def validate_ratchet(budget, previous):
         if row["main"] != old["main"]:
             errors.append(f"{name}: recorded main baseline cannot change")
         for limit in ("ceiling", "target"):
-            if row[limit] > old[limit]:
-                errors.append(f"{name}: {limit} {row[limit]} exceeds the ratcheted {old[limit]}")
+            maximum = allowed_targets.get(name, old[limit]) if limit == "target" else old[limit]
+            if row[limit] > maximum:
+                errors.append(f"{name}: {limit} {row[limit]} exceeds the ratcheted {maximum}")
     return errors
 
 
@@ -248,10 +277,10 @@ def main(argv):
         return 0
     errors = validate_budget(budget)
     if not errors:
-        parents = ["HEAD"] if args.rev == "INDEX" else ledger.git("show", "-s", "--format=%P", revision).decode().split()
+        parents = [resolve("HEAD")] if args.rev == "INDEX" else ledger.git("show", "-s", "--format=%P", revision).decode().split()
         for parent in parents:
             previous = read_blob(parent, "docs/proposals/sync-simplicity-budget.json")
-            errors.extend(validate_ratchet(budget, json.loads(previous) if previous else None))
+            errors.extend(validate_ratchet(budget, json.loads(previous) if previous else None, parent))
     notes = []
     has_adopted = subprocess.run(["git", "cat-file", "-e", ADOPTED + "^{commit}"], cwd=ROOT).returncode == 0
     if args.verify_adopted and not has_adopted:
@@ -268,6 +297,7 @@ def main(argv):
             row = budget["metrics"][name]
             if name not in GROWTH_ALLOWED:
                 row["ceiling"] = min(row["ceiling"], measured[name])
+                row["target"] = min(row["target"], row["ceiling"])
         BUDGET.write_text(json.dumps(budget, indent=2, ensure_ascii=False) + "\n")
         print(json.dumps({name: budget["metrics"][name]["ceiling"] for name in METRICS}, indent=2))
         return 0
