@@ -27,6 +27,7 @@ import type {
   TrunkLocator,
   SequencedEvent,
   SessionSnapshot,
+  SessionNarrativePage,
   SessionImportListing,
   PreviewReviewDraft,
   SessionDraft,
@@ -1321,10 +1322,10 @@ return create<WorkbenchState>((set, get) => ({
     const sessionId = get().activeSessionId;
     const client = get().client;
     if (!sessionId || !client) return;
-    const reply = await client.call({type: "session.narrative", payload: {sessionId, itemId, throughRoundId: null, cursor: null, limit: null}});
-    if (get().client !== client || reply?.type !== "sessionNarrative") return;
+    const reply = await client.readObject<SessionNarrativePage>("session.narrative", { sessionId, itemId });
+    if (get().client !== client || !Array.isArray(reply?.items)) return;
     patchTimeline(sessionId, set, timeline => ({
-      items: mergeHistoryItems(timeline.items, reply.data.items),
+      items: mergeHistoryItems(timeline.items, reply.items),
       historyExcerptIds: timeline.historyExcerptIds?.filter(id => id !== itemId),
     }));
   },
@@ -2829,9 +2830,9 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
     if (retry) {
       let received = false;
       try {
-        const lookup = await client.call({ type: "session.narrative", payload: { sessionId, itemId: input.messageId ?? null, throughRoundId: null, cursor: null, limit: null } });
-        if (lookup?.type !== "sessionNarrative") throw new Error("未能核对原消息，请重试。");
-        received = lookup.data.items.some(item => item.id === input.messageId);
+        const lookup = await client.readObject<SessionNarrativePage>("session.narrative", { sessionId, itemId: input.messageId ?? null });
+        if (!Array.isArray(lookup?.items)) throw new Error("未能核对原消息，请重试。");
+        received = lookup.items.some(item => item.id === input.messageId);
       } catch (error) {
         // Absence is the only lookup failure that permits an idempotent resend.
         // Transport and authorization failures leave the receipt unresolved.

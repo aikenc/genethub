@@ -35,8 +35,8 @@ for (const count of [13, 1003]) defineSpecialty({
       t.assertions.assert(Boolean(window.historyBefore), "earlier history is unreachable");
       const excerpt = window.historyExcerptIds?.[0];
       t.assertions.assert(Boolean(excerpt), "large message was transferred without an excerpt marker");
-      const exact = await reader.call({type: "session.narrative", payload:{sessionId, itemId:excerpt!, throughRoundId:null, cursor:null, limit:null}});
-      t.assertions.assert(exact?.type === "sessionNarrative" && exact.data.items.some(i => i.type === "userMessage" && i.text === longPrompt), "exact message lookup lost content");
+      const exact = await reader.readObject<import("@genehub/proto").SessionNarrativePage>("session.narrative", {sessionId, itemId:excerpt!, throughRoundId:null, cursor:null, limit:null});
+      t.assertions.assert(Array.isArray(exact?.items) && exact.items.some(i => i.type === "userMessage" && i.text === longPrompt), "exact message lookup lost content");
       const full = await reader.call({type: "session.get",payload:{sessionId}});
       t.assertions.assert(full?.type === "snapshot" && full.data.items.filter(i => i.type === "userMessage").length === count, "legacy full snapshot was changed");
       const preview = window.summary.messagePreview;

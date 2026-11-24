@@ -58,18 +58,18 @@ defineSpecialty({
         const state = await client.call({ type: "session.get", payload: { sessionId } });
         return state?.type === "snapshot" && state.data.summary.status === "idle";
       }, 30_000);
-      const history = await client.call({ type: "session.narrative", payload: { itemId: null, sessionId, limit: 100, throughRoundId: null, cursor: null } });
-      if (history?.type !== "sessionNarrative") throw new Error("missing narrative");
-      const summary = history.data.items.filter((item) => item.type === "turnSummary").at(-1);
+      const history = await client.readObject<import("@genehub/proto").SessionNarrativePage>("session.narrative", { itemId: null, sessionId, limit: 100, throughRoundId: null, cursor: null });
+      if (!Array.isArray(history?.items)) throw new Error("missing narrative");
+      const summary = history.items.filter((item) => item.type === "turnSummary").at(-1);
       if (summary?.type !== "turnSummary") throw new Error("missing completed turn");
       return summary.stats;
     };
     const first = await send("First request");
     t.assertions.assert(first.usage.inputTokens === 500 && first.usage.llmRounds === 5 && first.usage.compactionCount === 2,
       `first usage or duplicate counting: ${JSON.stringify(first.usage)}`);
-    const rounds = await client.call({ type: "session.rounds", payload: { sessionId, limit: 100, throughRoundId: null, cursor: null } });
-    if (rounds?.type !== "sessionRounds" || !rounds.data.rounds[0]) throw new Error("missing first round");
-    const roundId = rounds.data.rounds[0].roundId;
+    const rounds = await client.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, limit: 100, throughRoundId: null, cursor: null });
+    if (!Array.isArray(rounds?.rounds) || !rounds.rounds[0]) throw new Error("missing first round");
+    const roundId = rounds.rounds[0].roundId;
     const readProcess = async (id: string) => {
       const layer = await client.call({ type: "round.trunk.list", payload: { sessionId: id, roundId, limit: 100, cursor: null } });
       if (layer?.type !== "roundLayer") throw new Error("missing process layer");
@@ -101,9 +101,9 @@ defineSpecialty({
     const forkId = forked.data.id;
     await readProcess(forkId);
     await send("Parent work after fork");
-    const laterRounds = await client.call({ type: "session.rounds", payload: { sessionId, limit: 100, throughRoundId: null, cursor: null } });
-    if (laterRounds?.type !== "sessionRounds") throw new Error("missing later rounds");
-    const laterId = laterRounds.data.rounds.at(-1)!.roundId;
+    const laterRounds = await client.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, limit: 100, throughRoundId: null, cursor: null });
+    if (!Array.isArray(laterRounds?.rounds)) throw new Error("missing later rounds");
+    const laterId = laterRounds.rounds.at(-1)!.roundId;
     let rejected = false;
     try { await client.call({ type: "round.trunk.list", payload: { sessionId: forkId, roundId: laterId, limit: 100, cursor: null } }); }
     catch { rejected = true; }

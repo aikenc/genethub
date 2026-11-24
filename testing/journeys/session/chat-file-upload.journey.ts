@@ -104,18 +104,14 @@ defineJourney(
         "the uploaded file disappeared from follow-up history",
       );
 
-      const narrative = await opened.client.call({
-        type: "session.narrative",
-        payload: { sessionId, itemId: null, throughRoundId: null, cursor: null, limit: null },
-      });
-      t.assertions.assert(narrative?.type === "sessionNarrative", "narrative lookup failed");
-      if (narrative?.type === "sessionNarrative") {
-        const user = narrative.data.items.find((item) => item.type === "userMessage");
-        t.assertions.assert(
-          user?.type === "userMessage" && user.attachments[0]?.path === storedPath,
-          "the timeline did not retain the stored file path",
-        );
-      }
+      const narrative = await opened.client.readObject<import("@genehub/proto").SessionNarrativePage>("session.narrative", { sessionId, itemId: null, throughRoundId: null, cursor: null, limit: null });
+      t.assertions.assert(Array.isArray(narrative?.items), "narrative lookup failed");
+      const user = narrative.items.find((item) => item.type === "userMessage");
+      t.assertions.assert(
+        user?.type === "userMessage" && user.attachments[0]?.path === storedPath,
+        "the timeline did not retain the stored file path",
+      );
+
     } finally {
       opened.client.close();
       opened.daemon.stop();

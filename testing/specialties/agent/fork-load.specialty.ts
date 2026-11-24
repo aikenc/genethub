@@ -34,15 +34,15 @@ defineSpecialty({
         return r?.type === "snapshot" && r.data.summary.status === "idle";
       }, 10_000);
     }
-    const history = await opened.client.call({ type: "session.narrative", payload: { sessionId: source, itemId: null, cursor: null, limit: 100, throughRoundId: null } });
-    if (history?.type !== "sessionNarrative") throw new Error("missing narrative");
-    const last = history.data.items.filter((item) => item.type === "turnSummary").at(-1);
+    const history = await opened.client.readObject<import("@genehub/proto").SessionNarrativePage>("session.narrative", { sessionId: source, itemId: null, cursor: null, limit: 100, throughRoundId: null });
+    if (!Array.isArray(history?.items)) throw new Error("missing narrative");
+    const last = history.items.filter((item) => item.type === "turnSummary").at(-1);
     if (last?.type !== "turnSummary") throw new Error("missing fork boundary");
     const fork = await opened.client.call({ type: "session.fork", payload: { sessionId: source, turnId: last.stats.turnId, target: { agentId: "codex", modelId: "scripted" } } });
     if (fork?.type !== "session") throw new Error("missing fork");
     const sessionId = fork.data.id;
-    const rounds = await reader.call({ type: "session.rounds", payload: { sessionId, limit: 100, cursor: null, throughRoundId: null } });
-    if (rounds?.type !== "sessionRounds" || rounds.data.rounds.length !== count) throw new Error("incomplete inherited rounds");
+    const rounds = await reader.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, limit: 100, cursor: null, throughRoundId: null });
+    if (!Array.isArray(rounds?.rounds) || rounds.rounds.length !== count) throw new Error("incomplete inherited rounds");
     const events = await t.flows.main.attachEventLog(opened.client, sessionId);
     const pid = daemonEndpoint(opened.daemon).localServerProof.pid;
     const readChars = () => process.platform === "linux"
@@ -50,7 +50,7 @@ defineSpecialty({
     const before = readChars();
     const started = Date.now();
     for (let n = 0; n < 50; n++) {
-      const roundId = rounds.data.rounds[n % count]!.roundId;
+      const roundId = rounds.rounds[n % count]!.roundId;
       const [detail] = await Promise.all([
         reader.call({ type: "round.trunk.get", payload: { sessionId, roundId, trunkIndex: 0 } }),
         opened.client.call({ type: "session.updateMeta", payload: { sessionId, title: `responsive-${n}` } }),
@@ -67,7 +67,7 @@ defineSpecialty({
     await t.tools.waitUntil(() => events.some((e) => JSON.stringify(e.raw).includes("responsive-49")), 2000);
     t.assertions.assert(reader.connectionState === "ready" && opened.client.connectionState === "ready", "load disrupted connection");
     reader.close(); reader = await t.flows.main.openSecondClient(opened, "reconnected-history");
-    const again = await reader.call({ type: "round.trunk.get", payload: { sessionId, roundId: rounds.data.rounds[0]!.roundId, trunkIndex: 0 } });
+    const again = await reader.call({ type: "round.trunk.get", payload: { sessionId, roundId: rounds.rounds[0]!.roundId, trunkIndex: 0 } });
     t.assertions.assert(again?.type === "roundTrunk", "reconnected reader lost process access");
     t.note(`25 inherited rounds, 50 detail reads and title updates: ${elapsed}ms; input bytes=${before !== null && after !== null ? after - before : "OS counter unavailable"}; subscribed final title observed; reconnect passed`);
   } finally {

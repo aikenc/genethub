@@ -152,11 +152,11 @@ contractCase(
 );
 
 async function rounds(session: Session) {
-  const reply = await session.client.call({ type: "session.rounds", payload: {
+  const reply = await session.client.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", {
     sessionId: session.sessionId, throughRoundId: null, cursor: null, limit: 10,
-  } });
-  if (reply?.type !== "sessionRounds") throw new Error(`session.rounds returned ${reply?.type}`);
-  return reply.data.rounds;
+  });
+  if (!Array.isArray(reply?.rounds)) throw new Error(`session.rounds returned ${typeof reply}`);
+  return reply.rounds;
 }
 
 contractCase(

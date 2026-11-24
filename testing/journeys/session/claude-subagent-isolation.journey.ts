@@ -22,10 +22,10 @@ defineJourney({
     await t.tools.waitUntil(()=>events.some(e=>e.type==="turnCompleted"||e.type==="turnFailed"),180000);
     const failed=events.find(e=>e.type==="turnFailed");
     if(failed){const text=JSON.stringify(failed.raw);if(/not logged|unauthor|auth|api key|login|credit|balance|root\/sudo|dangerously-skip-permissions/i.test(text))throw new BlockedError(`Claude provider unavailable: ${text.slice(0,500)}`);throw new Error(`Claude failed: ${text.slice(0,1000)}`);}
-    const rounds=await opened.client.call({type:"session.rounds",payload:{sessionId:session,cursor:null,throughRoundId:null,limit:20}});
-    if(rounds?.type!=="sessionRounds"||rounds.data.nextCursor)throw new Error("missing or truncated source rounds");
+    const rounds=await opened.client.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", {sessionId:session,cursor:null,throughRoundId:null,limit:20});
+    if(!Array.isArray(rounds?.rounds)||rounds.nextCursor)throw new Error("missing or truncated source rounds");
     const items:TimelineItem[]=[];
-    for(const round of rounds.data.rounds){
+    for(const round of rounds.rounds){
       let cursor:string|null=null;
       do{
         const layer=await opened.client.call({type:"round.trunk.list",payload:{sessionId:session,roundId:round.roundId,cursor,limit:100}});

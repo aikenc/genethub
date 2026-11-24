@@ -74,10 +74,10 @@ defineSpecialty({
     t.assertions.assert(Object.values(reportProof.matches).every(Boolean), "real Agent confused current state, missing history or delivered result; "+JSON.stringify(reportProof));
     // Visible tool headers deliberately clip long commands. Resolve the existing
     // public process-detail blobs instead of drawing conclusions from that clip.
-    const rounds = await opened.client.call({ type: "session.rounds", payload: { sessionId: observer, cursor: null, throughRoundId: null, limit: 20 } });
-    if (rounds?.type !== "sessionRounds" || rounds.data.nextCursor) throw new Error("missing complete source rounds");
+    const rounds = await opened.client.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId: observer, cursor: null, throughRoundId: null, limit: 20 });
+    if (!Array.isArray(rounds?.rounds) || rounds.nextCursor) throw new Error("missing complete source rounds");
     const tools: TimelineItem[] = [];
-    for (const round of rounds.data.rounds) {
+    for (const round of rounds.rounds) {
       const layer = await opened.client.call({ type: "round.trunk.list", payload: { sessionId: observer, roundId: round.roundId, cursor: null, limit: 100 } });
       if (layer?.type !== "roundLayer" || layer.data.nextCursor) throw new Error("missing complete source trunks");
       for (const trunk of layer.data.trunks) {

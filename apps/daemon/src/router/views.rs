@@ -169,6 +169,90 @@ async fn session_creation_receipt(
         .map_err(protocol_failure)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryQuery {
+    session_id: String,
+    through_round_id: Option<String>,
+    cursor: Option<String>,
+    limit: Option<u32>,
+    item_id: Option<String>,
+    token_budget: Option<u64>,
+}
+
+async fn history_components(
+    state: &Shared,
+    _: &Principal,
+    query: HistoryQuery,
+) -> Result<Vec<genehub_proto::ComponentInstanceInfo>, ProtocolError> {
+    super::session_components(state, &query.session_id)
+        .await
+        .map_err(protocol_failure)
+}
+
+async fn history_inspect(
+    state: &Shared,
+    _: &Principal,
+    query: HistoryQuery,
+) -> Result<genehub_proto::SessionInspection, ProtocolError> {
+    state
+        .sessions
+        .inspect(&query.session_id, query.through_round_id.as_deref())
+        .await
+        .map_err(protocol_failure)
+}
+
+async fn history_narrative(
+    state: &Shared,
+    _: &Principal,
+    query: HistoryQuery,
+) -> Result<genehub_proto::SessionNarrativePage, ProtocolError> {
+    state
+        .sessions
+        .narrative_page(
+            &query.session_id,
+            query.through_round_id.as_deref(),
+            query.item_id.as_deref(),
+            query.cursor.as_deref(),
+            query.limit,
+        )
+        .await
+        .map_err(protocol_failure)
+}
+
+async fn history_rounds(
+    state: &Shared,
+    _: &Principal,
+    query: HistoryQuery,
+) -> Result<genehub_proto::SessionRoundPage, ProtocolError> {
+    state
+        .sessions
+        .round_page(
+            &query.session_id,
+            query.through_round_id.as_deref(),
+            query.cursor.as_deref(),
+            query.limit,
+        )
+        .await
+        .map_err(protocol_failure)
+}
+
+async fn history_context(
+    state: &Shared,
+    _: &Principal,
+    query: HistoryQuery,
+) -> Result<genehub_proto::SessionContext, ProtocolError> {
+    state
+        .sessions
+        .session_context(
+            &query.session_id,
+            query.through_round_id.as_deref(),
+            query.token_budget,
+        )
+        .await
+        .map_err(protocol_failure)
+}
+
 async fn session_pages(
     state: &Shared,
     _: &Principal,

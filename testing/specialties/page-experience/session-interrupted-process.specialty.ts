@@ -38,9 +38,9 @@ defineSpecialty({
       payload: { sessionId, messageId, text, attachments: [], artifactPreviewBaseUrl: null, continuesRound: null },
     });
     const rounds = async () => {
-      const reply = await opened.client.call({ type: "session.rounds", payload: { sessionId, throughRoundId: null, cursor: null, limit: 20 } });
-      if (reply?.type !== "sessionRounds") throw new Error("missing process rounds");
-      return reply.data.rounds;
+      const reply = await opened.client.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, throughRoundId: null, cursor: null, limit: 20 });
+      if (!Array.isArray(reply?.rounds)) throw new Error("missing process rounds");
+      return reply.rounds;
     };
 
     const firstId = "u_interrupted_process_first";

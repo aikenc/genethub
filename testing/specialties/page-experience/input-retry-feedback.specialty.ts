@@ -35,8 +35,8 @@ defineSpecialty({
     // The reply can also become a sidebar title; require its message body.
     const delivered = page.getByTestId("markdown").getByText("RETRY_FEEDBACK_DELIVERED", { exact: true });
     await delivered.waitFor();
-    const narrative = await opened.client.call({ type: "session.narrative", payload: { sessionId: session, itemId: "u_feedback_missing", throughRoundId: null, cursor: null, limit: null } });
-    t.assertions.assert(narrative?.type === "sessionNarrative" && narrative.data.items.filter(item => item.id === "u_feedback_missing").length === 1, "retry did not retain the original ID");
+    const narrative = await opened.client.readObject<import("@genehub/proto").SessionNarrativePage>("session.narrative", { sessionId: session, itemId: "u_feedback_missing", throughRoundId: null, cursor: null, limit: null });
+    t.assertions.assert(Array.isArray(narrative?.items) && narrative.items.filter(item => item.id === "u_feedback_missing").length === 1, "retry did not retain the original ID");
     t.assertions.assert(calls === 1, "retry executed more than once");
     await restore("u_feedback_missing");
     await delivered.waitFor();

@@ -3,14 +3,14 @@
     "session.get",
     "session.drafts",
     "session.previewAnnotations.get",
+    "round.trunk.list",
+    "round.trunk.get",
+    "round.trunk.batchGet",
     "session.components",
     "session.inspect",
     "session.narrative",
     "session.rounds",
     "session.context",
-    "round.trunk.list",
-    "round.trunk.get",
-    "round.trunk.batchGet",
     "agent-logs"
   ],
   "call": {
@@ -56,11 +56,6 @@
     "session.get",
     "session.drafts",
     "session.previewAnnotations.get",
-    "session.components",
-    "session.inspect",
-    "session.narrative",
-    "session.rounds",
-    "session.context",
     "round.trunk.list",
     "round.trunk.get",
     "round.trunk.batchGet"
@@ -83,8 +78,13 @@
     "processes": "processes",
     "providers": "providers",
     "session.changes": "changes",
+    "session.components": "components",
+    "session.context": "context",
     "session.creationReceipt": "receipt",
+    "session.inspect": "inspection",
+    "session.narrative": "page",
     "session.page": "pages",
+    "session.rounds": "page",
     "settings": "settings",
     "space-children": "children",
     "speech-capabilities": "capabilities",
@@ -139,5 +139,5 @@
     "update",
     "workspace-list"
   ],
-  "webProtocol": 25
+  "webProtocol": 26
 }

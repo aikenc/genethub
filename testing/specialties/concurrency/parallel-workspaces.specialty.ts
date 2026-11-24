@@ -1,7 +1,7 @@
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { Request, SequencedEvent, SessionSnapshot } from "@genehub/proto";
+import type { Request, SequencedEvent, SessionRoundPage, SessionSnapshot } from "@genehub/proto";
 import { defineSpecialty, type CaseContext } from "../../framework/public.ts";
 
 type Client = Awaited<ReturnType<CaseContext["flows"]["main"]["openSecondClient"]>>;
@@ -63,12 +63,16 @@ for(const profile of profiles)defineSpecialty({
     await t.flows.main.configureMockProvider(opened.client,opened.mock);
       const entries:Entry[]=[];
       const operations=new Map<string,number>();
-      const sampled=async(client:Client,request:Request)=>{
-        let reply;
-        try{reply=await client.call(request);}catch(error){throw new Error(`${request.type} under load failed`,{cause:error});}
-        operations.set(request.type,(operations.get(request.type)??0)+1);
-        return reply;
+      const measure = async <T>(operation: string, read: () => Promise<T>): Promise<T> => {
+        try {
+          const result = await read();
+          operations.set(operation, (operations.get(operation) ?? 0) + 1);
+          return result;
+        } catch (error) {
+          throw new Error(`${operation} under load failed`, { cause: error });
+        }
       };
+      const sampled = (client: Client, request: Request) => measure(request.type, () => client.call(request));
       for(let i=0;i<profile.workspaces;i++){
         const root=path.join(t.env.workspace,`${profile.name}-${i}`);
         mkdirSync(path.join(root,"src"),{recursive:true});mkdirSync(path.join(root,"tests"),{recursive:true});
@@ -109,9 +113,10 @@ for(const profile of profiles)defineSpecialty({
           operations.set("subscribe",(operations.get("subscribe")??0)+1);
           if(previous&&previous!==entry.session){await client.unsubscribe(previous);operations.set("unsubscribe",(operations.get("unsubscribe")??0)+1);}
           previous=entry.session;observerSessions[observer]=entry.session;
-          const rounds=await sampled(client,{type:"session.rounds",payload:{sessionId:entry.session,limit:20,cursor:null,throughRoundId:null}});
-          if(rounds?.type!=="sessionRounds")throw new Error("rounds failed");
-          const round=rounds.data.rounds.find(r=>r.trunkCount>0);
+          const rounds = await measure("session.rounds", () => client.readObject<SessionRoundPage>(
+            "session.rounds", { sessionId: entry.session, limit: 20, cursor: null, throughRoundId: null },
+          ));
+          const round = rounds.rounds.find(r => r.trunkCount > 0);
           if(round){
             const layer=await sampled(client,{type:"round.trunk.list",payload:{sessionId:entry.session,roundId:round.roundId,cursor:null,limit:20}});
             if(layer?.type!=="roundLayer")throw new Error("trunk list failed");
@@ -196,10 +201,10 @@ for(const profile of profiles)defineSpecialty({
             const events=entry.events.slice(before[i]);
             t.assertions.assert(events.every(e=>(e.raw as {sessionId?:string}).sessionId===entry.session),`crossed publication for ${entry.session}`);
             t.assertions.assert(events.filter(e=>e.type==="turnStarted").length<=1,`crossed turn ${entry.session}`);
-            const narrative=await opened.client.call({type:"session.narrative",payload:{sessionId:entry.session,itemId:null,limit:100,throughRoundId:null,cursor:null}});
-            if(narrative?.type!=="sessionNarrative")throw new Error("missing narrative");
-            t.assertions.assert(narrative.data.items.filter(item=>item.type==="userMessage"&&item.text===token).length===1,`missing or repeated durable request for ${entry.session}`);
-            const completed=narrative.data.items.filter(item=>item.type==="turnSummary").at(-1);
+            const narrative=await opened.client.readObject<import("@genehub/proto").SessionNarrativePage>("session.narrative", {sessionId:entry.session,itemId:null,limit:100,throughRoundId:null,cursor:null});
+            if(!Array.isArray(narrative?.items))throw new Error("missing narrative");
+            t.assertions.assert(narrative.items.filter(item=>item.type==="userMessage"&&item.text===token).length===1,`missing or repeated durable request for ${entry.session}`);
+            const completed=narrative.items.filter(item=>item.type==="turnSummary").at(-1);
             t.assertions.assert(completed?.type==="turnSummary"&&completed.stats.toolCalls===6&&completed.stats.usage.llmRounds===5,`missing tool/model loop: ${JSON.stringify(completed)}`);
             t.assertions.assert(readFileSync(path.join(entry.root,"load-phases.txt"),"utf8").split("\n").filter(line=>line===token).length===profile.sessions,"tool side effects lost or duplicated");
           }
@@ -210,7 +215,7 @@ for(const profile of profiles)defineSpecialty({
           t.note(`${profile.name}/${phase}: sessions=${count}, modelRequests=${requests.length}, toolCalls=${count*6}, concurrentFirstRequests=${firstRequests}`);
         }
       }finally{polling=false;const error=await pollsDone;if(error){t.note(`observer diagnostics=${JSON.stringify(connectionDiagnostics)}`);throw error;}for(const observer of observers)observer.close();}
-      for(const operation of ["session.list","subscribe","unsubscribe","file.tree","asset.preview","round.trunk.list","round.trunk.get","blob.read"]){
+      for(const operation of ["session.list","session.rounds","subscribe","unsubscribe","file.tree","asset.preview","round.trunk.list","round.trunk.get","blob.read"]){
         t.assertions.assert((operations.get(operation)??0)>0,`missing active interaction ${operation}`);
       }
       for(const entry of entries)await opened.client.call({type:"session.close",payload:{sessionId:entry.session}});

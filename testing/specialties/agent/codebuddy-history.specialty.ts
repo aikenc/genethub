@@ -78,8 +78,8 @@ for (const scenario of ["unicode", "long", "config-override"] as const) defineSp
     const imported = await opened.client.call({ type: "session.import", payload: { workspaceId: opened.workspaceId, candidateId: candidate!.candidateId } });
     t.assertions.assert(imported?.type === "session" && imported.data.agentId === "codebuddy", "History was not imported with its original CodeBuddy identity");
     if (imported?.type === "session") {
-      const history = await opened.client.call({ type: "session.narrative", payload: { sessionId: imported.data.id, itemId: null, cursor: null, limit: 100, throughRoundId: null } });
-      const items = history?.type === "sessionNarrative" ? history.data.items : [];
+      const history = await opened.client.readObject<import("@genehub/proto").SessionNarrativePage>("session.narrative", { sessionId: imported.data.id, itemId: null, cursor: null, limit: 100, throughRoundId: null });
+      const items = Array.isArray(history?.items) ? history.items : [];
       t.assertions.assert(items.some(item => item.type === "userMessage" && item.text === prompt), "Imported CBC user message was lost");
       t.assertions.assert(items.some(item => item.type === "assistantMessage" && item.text === "CBC_HISTORY_RESPONSE"), "Imported CBC assistant response was lost");
     }

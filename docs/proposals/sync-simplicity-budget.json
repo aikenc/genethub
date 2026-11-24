@@ -80,8 +80,8 @@
       "description": "协议包手写源：对象只定义一次，读取不再有逐族 Request/Reply",
       "main": 6817,
       "adopted": 7222,
-      "ceiling": 7086,
-      "target": 7086
+      "ceiling": 7047,
+      "target": 7047
     },
     "lines.daemon-sync": {
       "description": "daemon 同步入口与动作分派：由注册表驱动",
@@ -108,14 +108,14 @@
       "description": "Request 枚举的命名操作（含仅本机与受限解码的名字）",
       "main": 132,
       "adopted": 116,
-      "ceiling": 77,
+      "ceiling": 72,
       "target": 70
     },
     "protocol.replyVariants": {
       "description": "Reply 枚举变体。状态读取直接返回已注册对象，不再逐族包回复",
       "main": 63,
       "adopted": 63,
-      "ceiling": 39,
+      "ceiling": 34,
       "target": 24
     },
     "protocol.callNames": {

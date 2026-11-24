@@ -35,11 +35,6 @@ const VIEWS: &[ViewRegistration] = &[
     view!("session.get", History),
     view!("session.drafts", History),
     view!("session.previewAnnotations.get", History),
-    view!("session.components", History),
-    view!("session.inspect", History),
-    view!("session.narrative", History),
-    view!("session.rounds", History),
-    view!("session.context", History),
     view!("round.trunk.list", History),
     view!("round.trunk.get", History),
     view!("round.trunk.batchGet", History),
@@ -63,6 +58,11 @@ macro_rules! native_sync_views {
             "hub-machines" => ((), hub_machines, "machines", false);
             "providers" => ((), providers, "providers", false);
             "session.creationReceipt" => (SessionCreateArgs, session_creation_receipt, "receipt", false);
+            "session.components" => (HistoryQuery, history_components, "components", true);
+            "session.inspect" => (HistoryQuery, history_inspect, "inspection", true);
+            "session.narrative" => (HistoryQuery, history_narrative, "page", true; &[("items", &["/id"])]);
+            "session.rounds" => (HistoryQuery, history_rounds, "page", true; &[("rounds", &["/roundId"])]);
+            "session.context" => (HistoryQuery, history_context, "context", true);
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);

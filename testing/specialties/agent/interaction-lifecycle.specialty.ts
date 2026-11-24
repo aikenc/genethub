@@ -44,9 +44,9 @@ for (const scenario of ["waiting", "restart-waiting", "answer-round", "cancel", 
       await t.tools.waitUntil(async () => (await snapshot()).pendingPermissions?.length === 1, 20_000);
       const paused = await snapshot(), request = paused.pendingPermissions![0]!;
       const rounds = async () => {
-        const reply = await client.call({ type: "session.rounds", payload: { sessionId: session.sessionId, throughRoundId: null, cursor: null, limit: 100 } });
-        if (reply?.type !== "sessionRounds") throw new Error("no round history");
-        return reply.data.rounds;
+        const reply = await client.readObject<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId: session.sessionId, throughRoundId: null, cursor: null, limit: 100 });
+        if (!Array.isArray(reply?.rounds)) throw new Error("no round history");
+        return reply.rounds;
       };
       const originalRound = (await rounds()).at(-1)!.roundId;
       if (scenario === "waiting" || scenario === "restart-waiting") {

@@ -32,8 +32,6 @@ pub fn read_request(scope: &str, query: Option<Value>) -> serde_json::Result<cra
 pub fn project_reply(reply: Reply) -> serde_json::Result<BTreeMap<String, Value>> {
     let collections: &[(&str, &[&str])] = match &reply {
         Reply::Snapshot(_) => &[("items", &["/id"]), ("rounds", &["/roundId"])],
-        Reply::SessionNarrative(_) => &[("items", &["/id"])],
-        Reply::SessionRounds(_) => &[("rounds", &["/roundId"])],
         Reply::RoundLayer(_) => &[("trunks", &["/index"])],
         Reply::SessionDrafts(_) => &[("", &["/id"])],
         Reply::PreviewAnnotations(_) => &[("annotations", &["/id"])],
@@ -154,7 +152,7 @@ mod tests {
             outcome: crate::RoundLayerOutcome::Completed,
             trunk_count: 1,
         };
-        let reply = Reply::SessionRounds(crate::SessionRoundPage {
+        let page = crate::SessionRoundPage {
             source: crate::SessionReadSource {
                 session_id: "s1".into(),
                 through_round_id: None,
@@ -163,16 +161,18 @@ mod tests {
             },
             rounds: vec![round("r2"), round("r10")],
             next_cursor: Some("previous".into()),
-        });
-        let objects = project_reply(reply.clone()).unwrap();
-        assert_eq!(objects.len(), 4);
+        };
+        let expected = serde_json::to_value(page).unwrap();
+        let mut metadata = expected.clone();
+        let objects = project_rows(&mut metadata, &[("rounds", &["/roundId"])]);
+        assert_eq!(objects.len(), 3);
         assert_eq!(
             objects["layout"]["rounds"],
             json!([r#"["rounds","r2"]"#, r#"["rounds","r10"]"#])
         );
         assert_eq!(
-            restore_reply(objects.into_iter().collect()).unwrap(),
-            serde_json::to_value(reply).unwrap()
+            restore_rows(metadata, objects.into_iter().collect()).unwrap(),
+            expected
         );
     }
 }
