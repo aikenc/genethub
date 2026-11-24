@@ -1,6 +1,6 @@
 import type { Call, Reply, Request } from "@genehub/proto";
 
-export const WEB_PROTOCOL_VERSION = 10;
+export const WEB_PROTOCOL_VERSION = 11;
 export const CALL_METHOD = "call";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });

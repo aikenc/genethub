@@ -6,8 +6,13 @@ use genehub_proto::{
     CatalogWorkspaceRow,
 };
 
-const PART_BYTES: usize = 128 * 1024;
-const SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LIVE_BYTES: usize = 16 * (128 * 1024 - 4096);
+pub(super) const PUBLISH_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) struct CatalogPublication {
+    pub batch: CatalogBatch,
+    _bytes: Option<tokio::sync::OwnedSemaphorePermit>,
+}
 
 pub(super) fn is_active(s: &SessionSummary) -> bool {
     matches!(
@@ -40,57 +45,6 @@ fn digest(value: &impl serde::Serialize) -> Result<String> {
         "{:x}",
         Sha256::digest(serde_json::to_vec(&serde_json::to_value(value)?)?)
     ))
-}
-
-/// Break a logical snapshot/change into bounded events before admission. The
-/// endpoint charges these bytes to its existing Writer budget while queued.
-async fn parts(mut input: CatalogBatch) -> Result<Vec<CatalogBatch>> {
-    let mut output = Vec::new();
-    let mut current = CatalogBatch::default();
-    let mut bytes = 0;
-    let mut budget = crate::blocking::WorkBudget::new();
-    macro_rules! append {
-        ($field:ident) => {
-            for value in input.$field.drain(..) {
-                budget.checkpoint().await;
-                let size = serde_json::to_vec(&value)?.len();
-                anyhow::ensure!(
-                    size < PART_BYTES - 4096,
-                    "directory capacity: one row exceeds event budget"
-                );
-                if bytes + size > PART_BYTES - 4096 {
-                    output.push(std::mem::take(&mut current));
-                    bytes = 0;
-                }
-                current.$field.push(value);
-                bytes += size;
-            }
-        };
-    }
-    append!(sessions);
-    append!(removed_sessions);
-    append!(active);
-    append!(inactive);
-    append!(workspaces);
-    append!(removed_workspaces);
-    // Scope errors are bounded by the same frame limit, never silently omitted.
-    current.scope_errors = input.scope_errors;
-    output.push(current);
-    let mut total = 0;
-    for part in &output {
-        budget.checkpoint().await;
-        let length = serde_json::to_vec(part)?.len();
-        anyhow::ensure!(
-            length <= PART_BYTES,
-            "directory capacity: scope diagnostics exceed event budget"
-        );
-        total += length;
-    }
-    anyhow::ensure!(
-        total <= SNAPSHOT_BYTES,
-        "directory capacity: snapshot exceeds 64 MiB"
-    );
-    Ok(output)
 }
 
 impl SessionManager {
@@ -242,39 +196,35 @@ impl SessionManager {
             || !batch.removed_workspaces.is_empty()
             || batch.scope_errors.is_some();
         if changed {
-            let frames = match parts(batch).await {
-                Ok(frames) => frames,
-                Err(error) => {
-                    let _ = self.catalog_updates.send(Arc::new(CatalogBatch {
-                        reset_required: true,
-                        ..Default::default()
-                    }));
-                    return Err(error);
-                }
+            // Bound what the broadcast retains for slow peers. The sync
+            // writer owns frame sizing and uses a single version per change.
+            let size = crate::dataplane::sync_publication::encoded_len(&batch)?;
+            let permit = if emitting && size <= MAX_LIVE_BYTES {
+                self.catalog_publish_bytes
+                    .clone()
+                    .try_acquire_many_owned(size as u32)
+                    .ok()
+            } else {
+                None
             };
-            // A large logical change cannot fit the live broadcast window.
-            // Repair it once from the current index rather than emitting a
-            // partial burst that every healthy single-threaded peer must lose.
-            let frames = if frames.len() > 16 {
-                vec![CatalogBatch {
+            if emitting && permit.is_none() {
+                batch = CatalogBatch {
                     reset_required: true,
                     ..Default::default()
-                }]
-            } else {
-                frames
-            };
-            let last = frames.len() - 1;
-            for (index, mut part) in frames.into_iter().enumerate() {
-                self.store.catalog_edit(|p| {
-                    part.previous_revision = p.revision;
-                    p.revision += 1;
-                    part.revision = p.revision;
-                });
-                part.first = index == 0;
-                part.complete = index == last;
-                if emitting {
-                    let _ = self.catalog_updates.send(Arc::new(part));
-                }
+                };
+            }
+            self.store.catalog_edit(|p| {
+                batch.previous_revision = p.revision;
+                p.revision += 1;
+                batch.revision = p.revision;
+            });
+            batch.first = true;
+            batch.complete = true;
+            if emitting {
+                let _ = self.catalog_updates.send(Arc::new(CatalogPublication {
+                    batch,
+                    _bytes: permit,
+                }));
             }
         }
         Ok((spaces, active_keys))
@@ -287,11 +237,7 @@ impl SessionManager {
         workspaces: &crate::workspace::Workspaces,
         known_sessions: Vec<CatalogKnownSession>,
         known_workspaces: Vec<CatalogKnownWorkspace>,
-    ) -> Result<(
-        u64,
-        Vec<CatalogBatch>,
-        broadcast::Receiver<Arc<CatalogBatch>>,
-    )> {
+    ) -> Result<(CatalogBatch, broadcast::Receiver<Arc<CatalogPublication>>)> {
         anyhow::ensure!(
             known_sessions.len() <= 12_000 && known_workspaces.len() <= 4096,
             "directory capacity: cached read set is too large"
@@ -380,15 +326,11 @@ impl SessionManager {
             .filter(|id| !spaces.contains_key(*id))
             .cloned()
             .collect();
-        let mut frames = parts(batch).await?;
-        let last = frames.len() - 1;
-        for (i, frame) in frames.iter_mut().enumerate() {
-            frame.revision = revision;
-            frame.previous_revision = revision;
-            frame.snapshot = true;
-            frame.first = i == 0;
-            frame.complete = i == last;
-        }
-        Ok((revision, frames, receiver))
+        batch.revision = revision;
+        batch.previous_revision = revision;
+        batch.snapshot = true;
+        batch.first = true;
+        batch.complete = true;
+        Ok((batch, receiver))
     }
 }

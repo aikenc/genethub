@@ -25,7 +25,7 @@ use genehub_proto::{
 };
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock, Semaphore};
 
 use super::context_seed::{
     build_context_seed, build_portable_context_seed, prompt_with_seed, seed_token_budget,
@@ -547,7 +547,8 @@ async fn open_annotation_source(
 pub struct SessionManager {
     store: Store,
     catalog_gate: Mutex<()>,
-    catalog_updates: broadcast::Sender<Arc<genehub_proto::CatalogBatch>>,
+    catalog_updates: broadcast::Sender<Arc<catalog::CatalogPublication>>,
+    catalog_publish_bytes: Arc<Semaphore>,
     list_reads: crate::blocking::InFlightReads<(Option<String>, bool, bool), Vec<SessionSummary>>,
     page_reads: crate::blocking::InFlightReads<String, genehub_proto::SessionPageResult>,
     registry: Arc<Registry>,
@@ -593,6 +594,7 @@ impl SessionManager {
             store,
             catalog_gate: Mutex::new(()),
             catalog_updates: broadcast::channel(32).0,
+            catalog_publish_bytes: Arc::new(Semaphore::new(catalog::PUBLISH_QUEUE_BYTES)),
             list_reads: Default::default(),
             page_reads: Default::default(),
             registry,

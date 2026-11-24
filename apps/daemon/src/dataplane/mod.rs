@@ -13,6 +13,7 @@ mod pty;
 pub mod rtc;
 pub mod service_preview;
 pub(crate) mod sync;
+pub(crate) mod sync_publication;
 pub(crate) mod workspace_views;
 
 mod logical_connection;

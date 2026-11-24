@@ -47,8 +47,7 @@ export function decodeSyncBatch(bytes: Uint8Array): SyncBatch {
   return batch;
 }
 
-export function applySyncBatch(cache: ReadonlyMap<string, unknown>, batch: SyncBatch): Map<string, unknown> {
-  const next = batch.reset ? new Map<string, unknown>() : new Map(cache);
+export function applySyncPart(next: Map<string, unknown>, batch: SyncBatch): void {
   for (const operation of batch.ops) {
     if (!operation || typeof operation.key !== "string") throw new DataPlaneError("invalid sync key");
     switch (operation.op) {
@@ -60,7 +59,6 @@ export function applySyncBatch(cache: ReadonlyMap<string, unknown>, batch: SyncB
       default: throw new DataPlaneError("invalid sync operation");
     }
   }
-  return next;
 }
 
 export function applySyncUpdate(

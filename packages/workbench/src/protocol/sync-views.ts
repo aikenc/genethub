@@ -122,13 +122,15 @@ export function directoryBatchFromSync(
   initial: boolean, first: boolean, previous?: number,
 ): CatalogBatch {
   const revision = Number(message.version);
+  const previousRevision = initial ? revision : revision - 1;
   if (message.reset || !Number.isSafeInteger(revision) || revision < 0 ||
-      (initial ? message.baseVersion != null : message.baseVersion !== String(previous)) ||
-      (previous !== undefined && revision !== previous + (initial ? 0 : 1))) {
+      (initial ? message.baseVersion != null : message.baseVersion !== String(previousRevision)) ||
+      (!initial && previous === undefined) ||
+      (previous !== undefined && revision !== previous + (initial || !first ? 0 : 1))) {
     throw new DataPlaneError("directory sync version discontinuity");
   }
   const batch: CatalogBatch = {
-    revision, previousRevision: initial ? revision : previous!, first, complete: message.complete,
+    revision, previousRevision, first, complete: message.complete,
     snapshot: initial, resetRequired: false, sessions: [], removedSessions: [], active: [], inactive: [],
     workspaces: [], removedWorkspaces: [], scopeErrors: null,
   };

@@ -48,7 +48,7 @@ import {
   type RtcPhase,
 } from "../dataplane";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
-import { applySyncBatch, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES, readMessages } from "./sync";
+import { applySyncPart, decodeSyncBatch, MAX_SYNC_MESSAGE_BYTES, readMessages } from "./sync";
 import { agentRequestsFromSync, agentsFromSync, directoryBatchFromSync, directorySyncHints, fileTreeFromSync, gitStatusFromSync, isSessionRead, processesFromSync, readObservedView, readViewReply, syncReadForRequest } from "./sync-views";
 import {
   CALL_METHOD,
@@ -585,16 +585,23 @@ export class Client {
       let initial = true;
       const consume = async () => {
         const maximum = isSessionRead(scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
-        for await (const { batch } of this.readSync(active, body, maximum)) {
+        let staged = cache;
+        for await (const { batch, bytes, first } of this.readSync(active, body, maximum)) {
           if (stream !== active) return;
-          if (!batch.complete) throw new DataPlaneError("unexpected partial state view");
-          if (initial && !batch.reset && (known === null || batch.version !== known || batch.ops.length)) {
+          this.diagnostic("operation", {
+            operation: "sync.receive", phase: "finish", scope, version: batch.version,
+            baseVersion: batch.baseVersion ?? null, complete: batch.complete, responseBytes: bytes,
+          });
+          if (initial && !batch.reset && (known === null || batch.version !== known || batch.ops.length || !batch.complete)) {
             throw new DataPlaneError("sync confirmation has no matching cached version");
           }
           if (!initial && batch.baseVersion !== known) {
             throw new DataPlaneError("sync patch base does not match the last applied version");
           }
-          cache = applySyncBatch(cache, batch);
+          if (first) staged = batch.reset ? new Map() : new Map(cache);
+          applySyncPart(staged, batch);
+          if (!batch.complete) continue;
+          cache = staged;
           known = batch.version;
           this.callListener(() => onChange(cache, initial));
           initial = false;
@@ -1118,14 +1125,12 @@ export class Client {
     progress: () => void, finish: () => void,
   ): Promise<void> {
     let initial = true;
-    let first = true;
     let revision: number | undefined;
     const bases: Parameters<typeof directoryBatchFromSync>[1] = new Map();
-    for await (const { batch: message, bytes } of this.readSync(stream, body)) {
+    for await (const { batch: message, bytes, first } of this.readSync(stream, body)) {
       if (this.catalog !== subscription || subscription.stream !== stream) return;
       const batch = directoryBatchFromSync(message, bases, initial, first, revision);
       revision = batch.revision;
-      first = message.complete;
       if (initial) progress();
       this.diagnostic("operation", { operation: "catalog.receive", requestId, phase: "finish", outcome: "ok",
         snapshot: batch.snapshot, complete: batch.complete, revision: batch.revision, previousRevision: batch.previousRevision,
@@ -1614,7 +1619,7 @@ export class Client {
       });
   }
 
-  private async *readSync(stream: DataStream, body: Uint8Array, maximum = MAX_SYNC_MESSAGE_BYTES): AsyncGenerator<{ batch: SyncBatch; bytes: number }> {
+  private async *readSync(stream: DataStream, body: Uint8Array, maximum = MAX_SYNC_MESSAGE_BYTES): AsyncGenerator<{ batch: SyncBatch; bytes: number; first: boolean }> {
     await stream.write(body);
     await stream.finish();
     const head = await stream.responseHead;
@@ -1622,9 +1627,26 @@ export class Client {
     if (head.status !== 200 || asRecord(head.metadata).codec !== "json-u32be") {
       throw new DataPlaneError("invalid sync response");
     }
+    let pending: Pick<SyncBatch, "version" | "baseVersion" | "reset"> | undefined;
+    let remaining = MAX_SYNC_READ_BYTES;
     for await (const bytes of readMessages(stream.body(), maximum)) {
-      yield { batch: decodeSyncBatch(bytes), bytes: bytes.byteLength };
+      const batch = decodeSyncBatch(bytes);
+      remaining -= bytes.byteLength;
+      if (remaining < 0) throw new DataPlaneError("sync publication exceeds byte budget");
+      const first = pending === undefined;
+      if (pending && (batch.version !== pending.version || batch.baseVersion !== pending.baseVersion || batch.reset !== pending.reset)) {
+        throw new DataPlaneError("sync publication changed before completion");
+      }
+      if (batch.complete) {
+        pending = undefined;
+        remaining = MAX_SYNC_READ_BYTES;
+      } else {
+        if (!batch.ops.length) throw new DataPlaneError("empty sync publication part");
+        pending ??= { version: batch.version, baseVersion: batch.baseVersion, reset: batch.reset };
+      }
+      yield { batch, bytes: bytes.byteLength, first };
     }
+    if (pending) throw new DataPlaneError("incomplete sync publication");
   }
 
   private async rpc(
@@ -1651,14 +1673,17 @@ export class Client {
     });
     const operation = (async () => {
       if (view) {
-        let snapshot: SyncBatch | undefined;
+        const snapshot = new Map<string, unknown>();
+        let complete = false;
         const maximum = isSessionRead(view.scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
         for await (const { batch } of this.readSync(stream, body, maximum)) {
-          if (snapshot) throw new DataPlaneError("multiple batches in a one-shot state view");
-          snapshot = batch;
+          if (complete) throw new DataPlaneError("multiple publications in a one-shot state view");
+          if (!batch.reset) throw new DataPlaneError("sync snapshot did not provide a base");
+          applySyncPart(snapshot, batch);
+          complete = batch.complete;
         }
-        if (!snapshot?.reset || !snapshot.complete) throw new DataPlaneError("sync snapshot did not provide a base");
-        return readViewReply(view.scope, applySyncBatch(new Map(), snapshot));
+        if (!complete) throw new DataPlaneError("incomplete sync snapshot");
+        return readViewReply(view.scope, snapshot);
       }
       if (body.byteLength > 0) await stream.write(body);
       await stream.finish();

@@ -452,6 +452,7 @@ export class MachineSummaryDirectory {
     const changedInstance = row.daemonInstanceId && row.daemonInstanceId !== client.identity?.daemonInstanceId;
     row.daemonInstanceId = client.identity?.daemonInstanceId;
     if (changedInstance) {row.nextCursor=null; row.projectPages=undefined;}
+    let removedWorkspaces = false;
     const subscription = client.followCatalog({
       known: () => {
         const row = current();
@@ -476,9 +477,11 @@ export class MachineSummaryDirectory {
       },
       onBatch: batch => {
         const row = current(); if (!row || !this.canPublish(row) || this.watches.get(target.id)?.client !== client) return;
+        if (batch.first) removedWorkspaces = false;
+        removedWorkspaces ||= batch.removedWorkspaces.length > 0;
         this.applyCatalog(row,batch);
         if (batch.complete && !batch.snapshot && !row.cached) this.confirm(row);
-        if (batch.complete && (batch.snapshot || batch.removedWorkspaces.length > 0)) this.repairVisible(target,client);
+        if (batch.complete && (batch.snapshot || removedWorkspaces)) this.repairVisible(target,client);
         this.emit();
       },
     });
@@ -494,7 +497,7 @@ export class MachineSummaryDirectory {
 
   private applyCatalog(row: MachineSummary, batch: CatalogBatch): void {
     if (batch.first) {if (batch.snapshot) row.catalogGeneration=(row.catalogGeneration ?? 0)+1;row.activityComplete=false;}
-    row.catalogRevision=batch.revision;
+    if (batch.complete) row.catalogRevision=batch.revision;
     const sessions = new Map(row.sessions.map(s => [s.id,s]));
     const active = new Map((row.activeSessions ?? []).map(s => [s.id,s]));
     const spaces = new Map(row.workspaces.map(w => [w.id,w]));

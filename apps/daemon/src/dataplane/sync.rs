@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Mutex};
 
 use super::endpoint::{send_error, PeerServices, ServerStream};
+use super::sync_publication::Publication;
 use crate::authz::{Principal, StreamMethod};
 use crate::state::Shared;
 
@@ -495,8 +496,17 @@ async fn handle_read_view(
         .await;
     }
     let snapshot = Snapshot::new(objects)?;
-    respond(stream).await?;
-    write_batch(stream, &snapshot.batch(None, None)).await?;
+    let batch = snapshot.batch(None, None);
+    if !respond_and_write(
+        stream,
+        services,
+        &batch,
+        genehub_proto::MAX_SYNC_MESSAGE_BYTES,
+    )
+    .await?
+    {
+        return Ok(());
+    }
     stream.finish().await
 }
 
@@ -539,16 +549,7 @@ async fn handle_session_view(
         Err(error) => return super::endpoint::send_protocol_error(stream, error).await,
     };
     let snapshot = Snapshot::new(genehub_proto::session_views::session_view_reply(reply)?)?;
-    let body = serde_json::to_vec(&snapshot.batch(None, request.known.as_deref()))?;
-    if body.len() > genehub_proto::MAX_SYNC_READ_BYTES {
-        return send_error(
-            stream,
-            413,
-            ErrorCode::BadRequest,
-            "session view exceeds byte budget",
-        )
-        .await;
-    }
+    let batch = snapshot.batch(None, request.known.as_deref());
     if !may_publish(services) {
         return send_error(
             stream,
@@ -558,8 +559,9 @@ async fn handle_session_view(
         )
         .await;
     }
-    respond(stream).await?;
-    write_message_body(stream, &body).await?;
+    if !respond_and_write(stream, services, &batch, genehub_proto::MAX_SYNC_READ_BYTES).await? {
+        return Ok(());
+    }
     stream.finish().await
 }
 
@@ -726,8 +728,17 @@ async fn handle_workspace_view(
         .await;
     }
     let snapshot = Snapshot::new(objects(reply)?)?;
-    respond(stream).await?;
-    write_batch(stream, &snapshot.batch(None, request.known.as_deref())).await?;
+    let batch = snapshot.batch(None, request.known.as_deref());
+    if !respond_and_write(
+        stream,
+        services,
+        &batch,
+        genehub_proto::MAX_SYNC_MESSAGE_BYTES,
+    )
+    .await?
+    {
+        return Ok(());
+    }
     stream.finish().await
 }
 
@@ -761,13 +772,16 @@ where
     } else {
         genehub_proto::MAX_SYNC_MESSAGE_BYTES
     };
-    respond(stream).await?;
-    write_bounded_batch(
+    if !respond_and_write(
         stream,
+        services,
         &current.batch(None, request.known.as_deref()),
         maximum,
     )
-    .await?;
+    .await?
+    {
+        return Ok(());
+    }
     // The data-plane runtime aborts this handler on reset or peer teardown.
     while request.watch && changes.changed().await.is_ok() {
         if !may_publish(services) {
@@ -783,25 +797,55 @@ where
             break;
         }
         if next.version != current.version {
-            write_bounded_batch(stream, &next.batch(Some(&current), None), maximum).await?;
+            let batch = next.batch(Some(&current), None);
+            let publication =
+                Publication::prepare(&batch, maximum, genehub_proto::MAX_SYNC_READ_BYTES).await?;
+            write_publication(stream, services, &publication).await?;
             current = next;
         }
     }
     stream.finish().await
 }
 
-async fn write_batch(stream: &mut ServerStream, batch: &SyncBatch) -> Result<()> {
-    write_bounded_batch(stream, batch, genehub_proto::MAX_SYNC_MESSAGE_BYTES).await
-}
-
-async fn write_bounded_batch(
+async fn respond_and_write(
     stream: &mut ServerStream,
+    services: &PeerServices,
     batch: &SyncBatch,
     maximum: usize,
+) -> Result<bool> {
+    let publication =
+        match Publication::prepare(batch, maximum, genehub_proto::MAX_SYNC_READ_BYTES).await {
+            Ok(publication) => publication,
+            Err(error) => {
+                send_error(stream, 413, ErrorCode::BadRequest, error.to_string()).await?;
+                return Ok(false);
+            }
+        };
+    if !may_publish(services) {
+        send_error(
+            stream,
+            403,
+            ErrorCode::Forbidden,
+            "sync authorization revoked",
+        )
+        .await?;
+        return Ok(false);
+    }
+    respond(stream).await?;
+    write_publication(stream, services, &publication).await?;
+    Ok(true)
+}
+
+async fn write_publication(
+    stream: &mut ServerStream,
+    services: &PeerServices,
+    publication: &Publication<'_>,
 ) -> Result<()> {
-    let body = serde_json::to_vec(batch)?;
-    anyhow::ensure!(body.len() <= maximum, "sync scope exceeds message budget");
-    write_message_body(stream, &body).await
+    for body in publication.frames() {
+        anyhow::ensure!(may_publish(services), "sync authorization revoked");
+        write_message_body(stream, &body?).await?;
+    }
+    Ok(())
 }
 
 async fn write_message_body(stream: &mut ServerStream, body: &[u8]) -> Result<()> {
@@ -875,7 +919,7 @@ async fn handle_directory(
         }
     };
     let state = &services.state;
-    let (_, snapshot, mut updates) = match state
+    let (snapshot, mut updates) = match state
         .sessions
         .catalog_sync(&state.workspaces, sessions, workspaces)
         .await
@@ -892,22 +936,33 @@ async fn handle_directory(
         )
         .await;
     }
-    respond(stream).await?;
     let mut objects = DirectoryObjects::default();
-    for batch in snapshot {
-        if !may_publish(services) {
-            return stream.finish().await;
-        }
-        write_directory_batch(stream, &batch, &mut objects).await?;
+    let initial = directory_batch(&snapshot, &mut objects).await?;
+    if !respond_and_write(
+        stream,
+        services,
+        &initial,
+        genehub_proto::MAX_SYNC_MESSAGE_BYTES,
+    )
+    .await?
+    {
+        return Ok(());
     }
     if watch {
         loop {
             match updates.recv().await {
-                Ok(batch) if !batch.reset_required => {
+                Ok(publication) if !publication.batch.reset_required => {
                     if !may_publish(services) {
                         break;
                     }
-                    write_directory_batch(stream, &batch, &mut objects).await?;
+                    let batch = directory_batch(&publication.batch, &mut objects).await?;
+                    let publication = Publication::prepare(
+                        &batch,
+                        genehub_proto::MAX_SYNC_MESSAGE_BYTES,
+                        genehub_proto::MAX_SYNC_READ_BYTES,
+                    )
+                    .await?;
+                    write_publication(stream, services, &publication).await?;
                 }
                 _ => break,
             }
@@ -944,11 +999,10 @@ impl DirectoryObjects {
     }
 }
 
-async fn write_directory_batch(
-    stream: &mut ServerStream,
+async fn directory_batch(
     batch: &genehub_proto::CatalogBatch,
     objects: &mut DirectoryObjects,
-) -> Result<()> {
+) -> Result<SyncBatch> {
     let mut ops = Vec::new();
     let mut put = |parts: &[&str], value: Value| -> Result<()> {
         let key = directory_key(parts);
@@ -960,13 +1014,16 @@ async fn write_directory_batch(
         ops.push(op);
         Ok(())
     };
+    let mut budget = crate::blocking::WorkBudget::new();
     for row in &batch.sessions {
+        budget.checkpoint().await;
         put(
             &["session", &row.summary.workspace_id, &row.summary.id],
             serde_json::to_value(row)?,
         )?;
     }
     for row in &batch.workspaces {
+        budget.checkpoint().await;
         put(
             &["workspace", &row.workspace.id],
             serde_json::to_value(row)?,
@@ -974,6 +1031,7 @@ async fn write_directory_batch(
     }
     for (references, value) in [(&batch.active, true), (&batch.inactive, false)] {
         for row in references {
+            budget.checkpoint().await;
             put(&["active", &row.workspace_id, &row.id], Value::Bool(value))?;
         }
     }
@@ -981,26 +1039,24 @@ async fn write_directory_batch(
         put(&["errors"], serde_json::to_value(errors)?)?;
     }
     for row in &batch.removed_sessions {
+        budget.checkpoint().await;
         let key = directory_key(&["session", &row.workspace_id, &row.id]);
         objects.bases.remove(&key);
         ops.push(SyncOp::Remove { key });
     }
     for id in &batch.removed_workspaces {
+        budget.checkpoint().await;
         let key = directory_key(&["workspace", id]);
         objects.bases.remove(&key);
         ops.push(SyncOp::Remove { key });
     }
-    write_batch(
-        stream,
-        &SyncBatch {
-            version: batch.revision.to_string(),
-            base_version: (!batch.snapshot).then(|| batch.previous_revision.to_string()),
-            reset: false,
-            complete: batch.complete,
-            ops,
-        },
-    )
-    .await
+    Ok(SyncBatch {
+        version: batch.revision.to_string(),
+        base_version: (!batch.snapshot).then(|| batch.previous_revision.to_string()),
+        reset: false,
+        complete: true,
+        ops,
+    })
 }
 
 #[cfg(test)]
