@@ -5,7 +5,7 @@ import { defineSpecialty, daemonEndpoint, createLease, releaseLease } from "../.
 defineSpecialty({
   id: "specialty.connectivity.shared-machine-connections",
   title: "Active view, directory and message operations reuse one machine client",
-  oracle: "Real daemon identities and socket opens prove concurrent leases share a client, summary reads do not close its active lease, route aliases deduplicate, cancellation preserves other users, and directory removal clears cached authority",
+  oracle: "Real daemon identities and socket opens prove concurrent leases share a client, the first summary arrives without a separate page request, its active lease remains open, route aliases deduplicate, cancellation preserves other users, and directory removal clears cached authority",
   catches: ["duplicate handshake per consumer", "reader cancellation closes the active view", "route locator confused with machine identity", "revoked source cache survives directory removal"],
   tags: ["machine-connections", "connectivity"], llm: { default: "none" },
   expectedDurationMs: 20_000, timeoutMs: 90_000,
@@ -45,7 +45,7 @@ defineSpecialty({
     directory = new MachineSummaryDirectory(pool);
     const result = await directory.refresh(() => {});
     t.assertions.assert(result.complete && result.sources.length === 2 && result.sources[0]!.sessions.some(s => s.id === sessionA) && result.sources[1]!.sessions.some(s => s.id === sessionB), "shared directory omitted source facts");
-    t.assertions.assert(sockets === 2 && pageReads === 2 && peak <= 2, "summary opened duplicate clients or repeated the first page");
+    t.assertions.assert(sockets === 2 && pageReads === 0 && peak <= 2, "first summaries opened duplicate clients or needed a separate page");
     directory.close(); directory = undefined;
     const reply = await first.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(Array.isArray(reply), "closing directory closed the active machine");
