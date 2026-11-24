@@ -46,7 +46,7 @@ import {
 } from "../location/locator";
 import type { AddressScope } from "../location/workbench";
 import type { Client, ConnectionState } from "../protocol/client";
-import { readSessionPages } from "../protocol/session-pages";
+import { readPages, readSessionPages } from "../protocol/scopes";
 import { acceptSessionSummary, acceptWorkspaceRemoval, observeCatalogSource, readCatalogSource, type MachineSummary } from "../protocol/summary-directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
@@ -2585,19 +2585,17 @@ async function applyLanding(
     // Resolve only that addressed Space, through bounded metadata pages. Never
     // turn initial navigation into a machine-wide full-history read.
     if (!sessionId && client && workspaceId) {
-      let cursor: string | null = null;
-      const matches = new Set<string>(), visited = new Set<string>();
-      do {
-        const [page] = await readSessionPages(client, [{workspaceId, limit: 100, cursor}], true);
+      const matches = new Set<string>();
+      for await (const page of readPages(async cursor => {
+        const [page] = await readSessionPages(client, [{ workspaceId, limit: 100, cursor }], true);
+        return page!;
+      }, true)) {
         if (get().client !== client || get().activeSessionId !== before.activeSessionId || get().activeTabId !== before.activeTabId) return "superseded";
-        if (!page || page.error) break;
-        for (const row of page.sessions) if (locatorsMatch(intent.sessionId,row.id)) matches.add(row.id);
-        if (matches.size > 1) break; // Never guess an ambiguous compact address.
-        cursor = page.nextCursor;
-        if (cursor && visited.has(cursor)) break;
-        if (cursor) visited.add(cursor);
-      } while (cursor);
-      if (!cursor && matches.size === 1) sessionId = [...matches][0]!;
+        if (page.error) break;
+        for (const row of page.sessions) if (locatorsMatch(intent.sessionId, row.id)) matches.add(row.id);
+        if (matches.size > 1) break;
+        if (!page.nextCursor && matches.size === 1) sessionId = [...matches][0]!;
+      }
     }
     if (sessionId) {
       await get().selectSession(sessionId);

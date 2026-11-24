@@ -1,4 +1,4 @@
-import { readSessionPage } from "../protocol/session-pages";
+import { readSessionPages } from "../protocol/scopes";
 import { fileTreeFromSync } from "../protocol/sync";
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
@@ -25,6 +25,12 @@ import {
   fromSnapshot,
 } from "../session/timeline";
 import { builtBinary, missingArtifacts, runtimeArtifacts, startListeningDaemon } from "./artifacts";
+
+async function readSessionPage(client: Client, workspaceId: string) {
+  const [page] = await readSessionPages(client, [{ workspaceId, cursor: null, limit: 100 }], true);
+  if (!page || page.error) throw new Error(page?.error ?? "target returned no session page");
+  return page;
+}
 
 const REPO = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -357,7 +363,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
         '{"multiRoot":true}\n',
       );
 
-      const sessionsBefore = (await readSessionPage(client, workspaceId, null, 100, true)).sessions;
+      const sessionsBefore = (await readSessionPage(client, workspaceId)).sessions;
       expect(sessionsBefore.length).toBeGreaterThan(0);
 
       const removed = await client.call({
@@ -369,7 +375,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
 
       // An unregistered scope is unavailable, rather than a successful empty
       // catalog. Reopening it below must still recover the original history.
-      await expect(readSessionPage(client, workspaceId, null, 100, true))
+      await expect(readSessionPage(client, workspaceId))
         .rejects.toThrow(`no such workspace: ${workspaceId}`);
 
       const reopened = await client.call({
@@ -380,7 +386,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       if (reopened?.type !== "workspace") return;
       expect(reopened.data.id).toBe(workspaceId);
 
-      const sessionsAfter = (await readSessionPage(client, workspaceId, null, 100, true)).sessions;
+      const sessionsAfter = (await readSessionPage(client, workspaceId)).sessions;
       expect(sessionsAfter).toEqual(sessionsBefore);
     }, 20_000);
   },

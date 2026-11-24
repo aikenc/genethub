@@ -16,7 +16,7 @@ import { claimMachine, deviceName } from "../devices/claim";
 import { emitClientDiagnostic } from "../diagnostics";
 import { MachineConnections, dialOf, type MachineLease } from "../protocol/machine-connections";
 import { MachineConnectionsContext } from "../protocol/machine-connection-context";
-import { readRecentSessions } from "../protocol/session-pages";
+import { readRecentSessions } from "../protocol/scopes";
 import { DevicesPanel } from "../devices/DevicesPanel";
 import { FilesPanel } from "../files/FilesPanel";
 import { BackgroundBadge } from "../processes/BackgroundBadge";

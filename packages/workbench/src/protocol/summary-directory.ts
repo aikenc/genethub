@@ -2,7 +2,7 @@ import type { CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, Session
 import type { Endpoint, Target } from "./target";
 import { type Client, type ClientOptions } from "./client";
 import { MachineConnections, abortable, accessDenied, type MachineRetireReason } from "./machine-connections";
-import { readSessionPages } from "./session-pages";
+import { readPages, readSessionPages } from "./scopes";
 import { directoryCacheEpoch, onDirectoryCachesCleared, readDirectoryCache, writeDirectoryCache, removeDirectoryCache } from "./summary-directory-cache";
 
 export interface SummarySource { targets():Promise<Target[]>; openTarget(id:string,options?:{remember?:boolean}):Promise<Endpoint>; }
@@ -475,16 +475,10 @@ export class MachineSummaryDirectory {
   }
   private async history(target: Target, client: Client, workspaceId: string, complete: boolean, signal: AbortSignal) {
     const wanted = () => !signal.aborted && this.watches.get(target.id)?.client === client;
-    const visited = new Set<string>();
-    let cursor: string | null = null;
-    do {
-      const page = await this.currentPage(target, client, workspaceId, cursor, complete ? 100 : 10, wanted);
+    for await (const _page of readPages(cursor => this.currentPage(target, client, workspaceId, cursor, complete ? 100 : 10, wanted))) {
       this.emit();
-      cursor = page.nextCursor;
-      if (!complete || !cursor) return;
-      if (visited.has(cursor)) throw new Error("会话分页游标未前进。");
-      visited.add(cursor);
-    } while (wanted());
+      if (!complete || !wanted()) return;
+    }
   }
 
   /** Continue a source's history without redialing or re-reading earlier pages. */
