@@ -486,31 +486,6 @@ async fn link_up(
     context: &str,
     nonce: &str,
 ) -> Result<(ClientEndpoint, tokio::task::JoinHandle<()>), ConnectError> {
-    let (key, carrier, pump) =
-        authenticated_fabric(endpoint, route_ticket, auth, secret, context, nonce).await?;
-    let (data, endpoint_task) = ClientEndpoint::start(key, carrier);
-    let monitor = tokio::spawn(async move {
-        let _ = endpoint_task.await;
-        drop(pump);
-    });
-    Ok((data, monitor))
-}
-
-async fn authenticated_fabric(
-    endpoint: &str,
-    route_ticket: &str,
-    auth: PeerAuth,
-    secret: &str,
-    context: &str,
-    nonce: &str,
-) -> Result<
-    (
-        crate::channel_auth::SessionKey,
-        crate::dataplane::endpoint::Carrier,
-        crate::transport::fabric::FabricPump,
-    ),
-    ConnectError,
-> {
     let hello = PeerHello {
         version: genehub_proto::DATA_PLANE_VERSION,
         client_name: format!("{}-cli", crate::channel::CLI_BINARY),
@@ -556,7 +531,12 @@ async fn authenticated_fabric(
     })?;
     let key = crate::channel_auth::derive_key(secret, context, nonce, &link.welcome.server_nonce);
     let crate::transport::fabric::FabricLink { carrier, pump, .. } = link;
-    Ok((key, carrier, pump))
+    let (data, endpoint_task) = ClientEndpoint::start(key, carrier);
+    let monitor = tokio::spawn(async move {
+        let _ = endpoint_task.await;
+        drop(pump);
+    });
+    Ok((data, monitor))
 }
 
 /// Keeps the dialer's distinction between "not now" and "not you".
