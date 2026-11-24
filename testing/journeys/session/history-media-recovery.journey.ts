@@ -18,7 +18,7 @@ defineJourney({
   try {
     await t.flows.main.configureMockProvider(opened.client, opened.mock);
     await act(opened.client, "settings.provider", { operation: "set",  providerId: "deepseek", apiKey: null, baseUrl: null, label: null, dialect: null, models: ["deepseek-v4-flash"], modelInputs: { "deepseek-v4-flash": ["image", "video"] } });
-    await opened.client.call({ type: "settings.setAgentPreferences", payload: { preferences: { runtimes: {}, selectedTags: ["Flash"], modelProfiles: [{ agentId: "genet", modelId: "deepseek/deepseek-v4-flash", tags: ["Flash", "图片理解", "视频理解"], cost: "low" }] } } });
+    await act(opened.client, "settings.setAgentPreferences", { runtimes: {}, selectedTags: ["Flash"], modelProfiles: [{ agentId: "genet", modelId: "deepseek/deepseek-v4-flash", tags: ["Flash", "图片理解", "视频理解"], cost: "low" }] });
     const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7XcAAAAASUVORK5CYII=", "base64");
     const file = join(t.env.workspace, "recon_front.png");
     writeFileSync(file, image);

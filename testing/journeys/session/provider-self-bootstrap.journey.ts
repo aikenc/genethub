@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -32,9 +33,8 @@ defineJourney({
     const key = "test-builtin-" + randomBytes(20).toString("hex");
     // One non-streaming probe, then the resumed actual Agent's model turn.
     s.mock.script({ text: "ok" }, { text: "Provider operation checked." });
-    const receipt = await s.client.call({ type: "provider.operation", payload: { sessionId,
-      operation: { type: "submit", actionId: "builtin-provider-action", approved: true, apiKey: key } } });
-    t.assertions.assert(receipt?.type === "providerOperation" && receipt.data.validation.status === "ready", "built-in configuration did not verify");
+    const receipt = await act(s.client, "provider.operation", { sessionId, type: "submit", actionId: "builtin-provider-action", approved: true, apiKey: key });
+    t.assertions.assert(receipt?.validation.status === "ready", "built-in configuration did not verify");
     await t.tools.waitUntil(async () => (await snapshot()).summary.status === "idle" && events.some(e => e.type === "turnCompleted"), 30_000);
     t.assertions.assert((await snapshot()).summary.id === original.summary.id && s.mock.requests.length >= 3, "built-in Agent did not resume the same Session");
     t.assertions.assert(!JSON.stringify([await snapshot(), s.mock.requests, receipt]).includes(key), "secret reached built-in model context");
@@ -77,11 +77,11 @@ defineJourney({
     }, 90_000);
     const request = (await snapshot()).pendingPermissions.find(p => p.kind === "providerConfiguration")!;
     const actionId = request.id.slice("provider-".length);
-    const prepared = await s.client.call({ type: "provider.operation", payload: { sessionId, operation: { type: "get", actionId } } });
-    t.assertions.assert(prepared?.type === "providerOperation" && prepared.data.draft.providerId === "discovery-provider" && prepared.data.draft.dialect === "anthropic" && prepared.data.draft.baseUrl === s.mock.origin, "real model configured a different target");
+    const prepared = await act(s.client, "provider.operation", { sessionId, type: "get", actionId });
+    t.assertions.assert(prepared?.draft.providerId === "discovery-provider" && prepared.draft.dialect === "anthropic" && prepared.draft.baseUrl === s.mock.origin, "real model configured a different target");
     const key = "test-discovery-" + randomBytes(20).toString("hex");
     const before = events.length;
-    await s.client.call({ type: "provider.operation", payload: { sessionId, operation: { type: "submit", actionId, approved: true, apiKey: key } } });
+    await act(s.client, "provider.operation", { sessionId, type: "submit", actionId, approved: true, apiKey: key });
     await t.tools.waitUntil(() => events.slice(before).some(e => e.type === "turnCompleted" || e.type === "turnFailed"), 90_000);
     t.assertions.assert(!events.slice(before).some(e => e.type === "turnFailed") && (await snapshot()).pendingPermissions.length === 0, "real model did not finish the original task");
     t.assertions.assert((existsSync(claude) ? readFileSync(claude, "utf8") : null) === original, "real Agent changed unrelated Claude settings");

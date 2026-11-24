@@ -103,7 +103,7 @@ macro_rules! action_response {
     ($result:expr, $output:ty) => { $result.and_then(|value: $output| action_body(value)) };
 }
 
-use genehub_proto::{DeviceCredential, DeviceInvite, UpdateDownload, UpdateStatus};
+use genehub_proto::{DeviceCredential, DeviceInvite, ProviderOperationReceipt, UpdateDownload, UpdateStatus};
 
 macro_rules! action_handlers {
     ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(=> $output:ty)?);)+) => {

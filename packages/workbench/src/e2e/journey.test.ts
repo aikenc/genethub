@@ -88,9 +88,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       await waitFor(() => client.connectionState === "ready");
 
       // The key the user would type in settings, pointed at the fake model.
-      await client.call({
-        type: "settings.provider",
-        payload: { operation: "set",
+      await client.act("settings.provider", { operation: "set",
           providerId: "deepseek",
           apiKey: "sk-test",
           baseUrl: model.origin,
@@ -99,8 +97,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
           // Left out on purpose: the daemon asks the address above what it has, and
           // that answer is what fills the picker in a real install.
           models: null,
-        },
-      });
+        });
 
       const workspace = await client.call({
         type: "workspace.open",

@@ -17,12 +17,12 @@ export function ProviderConfigurationCard({ request, sessionId }: { request: Per
     let disposed = false;
     setKey(""); setOperation(null); setAuthority(null); setError(null);
     if (client) void Promise.all([
-      client.call({ type: "provider.operation", payload: { sessionId, operation: { type: "get", actionId } } }),
+      client.act("provider.operation", { sessionId, type: "get", actionId }),
       client.readObject<CallerAuthority>("caller.authority"),
     ])
       .then(([reply, access]) => {
         if (disposed) return;
-        if (reply?.type === "providerOperation") setOperation(reply.data);
+        setOperation(reply);
         setAuthority(access);
       })
       .catch(() => { if (!disposed) setError("无法读取配置请求，请重新连接后再试。"); });

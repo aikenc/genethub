@@ -2076,17 +2076,14 @@ return create<WorkbenchState>((set, get) => ({
       set({ settings: { ...before, agentPreferences: preferences } });
     }
     const reply = await asked(set, () =>
-      require_(get().client).call({
-        type: "settings.setAgentPreferences",
-        payload: { preferences },
-      }),
+      require_(get().client).act("settings.setAgentPreferences", preferences),
     );
     // A newer preference write owns the screen even if this request finishes
     // later. Object identity is intentional: the optimistic value above is
     // retained verbatim until another write replaces it.
     const stillCurrent = !before || get().settings?.agentPreferences === preferences;
-    if (reply?.type !== "ack" && before && stillCurrent) set({ settings: before });
-    return reply?.type === "ack";
+    if (reply === undefined && before && stillCurrent) set({ settings: before });
+    return reply !== undefined;
   },
 
   setMode: modeId => configureRuntime(get, set, "modeId", modeId),
@@ -2194,11 +2191,10 @@ return create<WorkbenchState>((set, get) => ({
 
   async submitProviderConfiguration(sessionId, actionId, approved, apiKey) {
     // Do not place the credential in store, timeline, notices or logs.
-    const reply = await asked(set, () => require_(get().client).call({
-      type: "provider.operation", payload: { sessionId, operation: { type: "submit", actionId, approved, ...(apiKey === undefined ? {} : { apiKey }) } },
+    const receipt = await asked(set, () => require_(get().client).act("provider.operation", {
+      sessionId, type: "submit", actionId, approved, ...(apiKey === undefined ? {} : { apiKey }),
     }));
-    if (reply?.type !== "providerOperation") return null;
-    const receipt = reply.data;
+    if (!receipt) return null;
     if (receipt.state === "saved") {
       set({ notice: receipt.validation.status === "ready" ? "模型服务已保存，认证与模型调用已验证。" : `模型服务已保存；${receipt.validation.detail}` });
     }
@@ -2231,9 +2227,10 @@ return create<WorkbenchState>((set, get) => ({
 
   async setProvider(input) {
     const { apiKey = null, baseUrl = null, label = null, dialect = null, models = null } = input;
-    await callWithNotice(get, set, {type: "settings.provider", payload: { operation: "set",
-      ...input, apiKey, baseUrl, label, dialect, models,
-    }});
+    set({ notice: null });
+    await asked(set, () => require_(get().client).act("settings.provider", {
+      operation: "set", ...input, apiKey, baseUrl, label, dialect, models,
+    }));
   },
 
   setSpeechQwen3: payload => callWithNotice(get, set, {type: "speech.settings.setQwen3", payload}),
@@ -2243,7 +2240,10 @@ return create<WorkbenchState>((set, get) => ({
     return await asked(set, () => require_(get().client).readObject<SpeechRuntimeStatus>("speech.runtime.probe")) ?? null;
   },
 
-  forgetProvider: providerId => callWithNotice(get, set, {type: "settings.provider", payload: { operation: "forget",providerId}}),
+  async forgetProvider(providerId) {
+    set({ notice: null });
+    await asked(set, () => require_(get().client).act("settings.provider", { operation: "forget", providerId }));
+  },
 
   async refreshAgents() {
     const client = get().client;

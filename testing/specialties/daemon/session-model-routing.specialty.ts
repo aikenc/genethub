@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions } from "../../framework/public.ts";
 // Which Agent and model a Session runs on has to be something a script can read, choose and change with
 // the shipped `genet`, not something only the workbench can see. These cases drive the real CLI against a
@@ -287,9 +288,9 @@ modelCase(
   async (t, { cli, client, workspaceId, snapshot, mock }) => {
     // Explicit profiles resolve a permitted model at creation. This case instead
     // exercises an unconfigured Agent whose own catalog default is used at start.
-    await client.call({ type: "settings.setAgentPreferences", payload: { preferences: {
+    await act(client, "settings.setAgentPreferences", {
       runtimes: {}, selectedTags: [], modelProfiles: [],
-    } } });
+    });
     const catalog = (
       succeeded(t, cli(["agent", "list"]), "agent.list").agents as Array<{ id: string; catalog: { defaultModel?: string } }>
     ).find((agent) => agent.id === "genet");

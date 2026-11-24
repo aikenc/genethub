@@ -130,9 +130,6 @@ pub(crate) async fn handle_in_workspace(
             "this connection does not permit this operation",
         );
     }
-    if let Err(message) = authorize_session_request(state, caller, &request).await {
-        return rejected(ErrorCode::Forbidden, message);
-    }
     let operation = diagnostic_operation(&request);
     let handled = dispatch(state, transport, caller, peer, request).await;
     if let Some(operation) = operation {
@@ -156,36 +153,6 @@ pub(crate) fn record_operation<T>(
         if code.is_some() { "error" } else { "ok" },
         code,
     );
-}
-
-async fn authorize_session_request(
-    _state: &Shared,
-    caller: &crate::authz::Principal,
-    request: &Request,
-) -> Result<(), String> {
-    // OS-account capability parity does not turn an Agent into the Human
-    // answering a credential card. Keep this semantic gate independent of
-    // the coarse Settings grant.
-    if caller.session_controller_id().is_some()
-        && matches!(
-            request,
-            Request::SettingsProvider(_)
-                | Request::ProviderOperation {
-                    operation: genehub_proto::ProviderOperationCommand::Submit { .. },
-                    ..
-                }
-        )
-    {
-        return Err("provider 配置须由 Human 确认；请用 provider configure 创建配置卡片".into());
-    }
-    if let (Some(controller), Request::ProviderOperation { session_id, .. }) =
-        (caller.session_controller_id(), request)
-    {
-        if controller != session_id {
-            return Err("provider operation belongs to another Session".into());
-        }
-    }
-    Ok(())
 }
 
 async fn mark_if_started_by_a_session(
@@ -1166,26 +1133,6 @@ async fn dispatch(
                 .map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
-        Request::ProviderOperation { session_id, operation } => Box::pin(async move {
-            // Preparation stops its calling execution; do not tie it to the old CLI future.
-            let state = state.clone();
-            match tokio::spawn(async move { crate::provider_control::execute(&state, &session_id, operation).await }).await {
-                Ok(Ok(receipt)) => Ok(Reply::ProviderOperation(receipt)),
-                Ok(Err(error)) => {
-                    if error.is::<crate::session::manager::SessionMissing>() { failed(error) }
-                    else if error.root_cause().is::<std::io::Error>() || error.root_cause().is::<serde_json::Error>() {
-                        rejected(ErrorCode::Internal, "配置操作存储不可用；请检查原操作回执后重试，不会盲目重复保存")
-                    } else { rejected(ErrorCode::BadRequest, error.to_string()) }
-                },
-                Err(_) => rejected(ErrorCode::Internal, "配置请求处理意外中止；请读取原操作回执"),
-            }
-        }).await,
-
-        Request::SettingsSetAgentPreferences { preferences } => Box::pin(async move {
-            state.set_agent_preferences(preferences).await
-                .map(|()| Reply::Ack).map_err(protocol_failure)
-        }).await,
-
         Request::SpeechSettingsSetQwen3 {
             stub_enabled,
             context_enabled,
@@ -1244,27 +1191,6 @@ async fn dispatch(
                 Ok(receipt) => Ok(Reply::SpeechFeedbackReceipt(receipt)),
                 Err(error) => failed(error),
             }
-        }).await,
-
-        Request::SettingsProvider(change) => Box::pin(async move {
-            use genehub_proto::ProviderSettingsChange::*;
-            let result = match change {
-                Set {
-                    provider_id,
-                    api_key,
-                    base_url,
-                    label,
-                    dialect,
-                    models,
-                    model_inputs,
-                    model_capabilities,
-                } => state.set_provider(
-                    &provider_id, api_key, base_url, label, dialect, models,
-                    model_inputs, model_capabilities,
-                ).await,
-                Forget { provider_id } => state.forget_provider(&provider_id).await,
-            };
-            result.map(|()| Reply::Ack).map_err(protocol_failure)
         }).await,
 
         Request::HubPair {
@@ -1537,9 +1463,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::SessionRoute { .. } => Some("session.route"),
         Request::SessionRespondPermission { .. } => Some("session.respondPermission"),
         Request::SessionAsk { .. } => Some("session.ask"),
-        Request::SettingsProvider(_) => Some("settings.provider"),
-        Request::ProviderOperation { .. } => Some("provider.operation"),
-        Request::SettingsSetAgentPreferences { .. } => Some("settings.setAgentPreferences"),
         Request::HubPair { .. } => Some("hub.pair"),
         Request::HubTrial { .. } => Some("hub.trial"),
         Request::HubClaimLink => Some("hub.claimLink"),
@@ -1556,6 +1479,72 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::GitCommit { .. } => Some("git.commit"),
         _ => None,
     }
+}
+
+async fn provider_operation(
+    state: &Shared,
+    caller: &crate::authz::Principal,
+    genehub_proto::ProviderOperationArgs { session_id, operation }: genehub_proto::ProviderOperationArgs,
+) -> Result<genehub_proto::ProviderOperationReceipt, ProtocolError> {
+    if let Some(controller) = caller.session_controller_id() {
+        if matches!(operation, genehub_proto::ProviderOperationCommand::Submit { .. }) {
+            return provider_requires_human();
+        }
+        if controller != session_id {
+            return Err(ProtocolError { code: ErrorCode::Forbidden, message: "provider operation belongs to another Session".into() });
+        }
+    }
+    // Preparing a card stops the initiating execution, so persistence is independent of the CLI call.
+    let state = state.clone();
+    match tokio::spawn(async move { crate::provider_control::execute(&state, &session_id, operation).await }).await {
+        Ok(Ok(receipt)) => Ok(receipt),
+        Ok(Err(error)) if error.is::<crate::session::manager::SessionMissing>() => Err(protocol_failure(error)),
+        Ok(Err(error)) if error.root_cause().is::<std::io::Error>() || error.root_cause().is::<serde_json::Error>() => {
+            Err(ProtocolError { code: ErrorCode::Internal, message: "配置操作存储不可用；请检查原操作回执后重试，不会盲目重复保存".into() })
+        }
+        Ok(Err(error)) => Err(ProtocolError { code: ErrorCode::BadRequest, message: error.to_string() }),
+        Err(_) => Err(ProtocolError { code: ErrorCode::Internal, message: "配置请求处理意外中止；请读取原操作回执".into() }),
+    }
+}
+
+fn provider_requires_human<T>() -> Result<T, ProtocolError> {
+    Err(ProtocolError {
+        code: ErrorCode::Forbidden,
+        message: "provider 配置须由 Human 确认；请用 provider configure 创建配置卡片".into(),
+    })
+}
+
+async fn settings_provider(
+    state: &Shared, caller: &crate::authz::Principal, change: genehub_proto::ProviderSettingsChange,
+) -> Result<(), ProtocolError> {
+    if caller.session_controller_id().is_some() {
+        return provider_requires_human();
+    }
+    use genehub_proto::ProviderSettingsChange::*;
+    let result = match change {
+        Set {
+            provider_id,
+            api_key,
+            base_url,
+            label,
+            dialect,
+            models,
+            model_inputs,
+            model_capabilities,
+        } => state.set_provider(
+            &provider_id, api_key, base_url, label, dialect, models,
+            model_inputs, model_capabilities,
+        ).await,
+        Forget { provider_id } => state.forget_provider(&provider_id).await,
+    };
+
+    result.map_err(protocol_failure)
+}
+
+async fn set_agent_preferences(
+    state: &Shared, _: &crate::authz::Principal, preferences: genehub_proto::AgentSelectionPreferences,
+) -> Result<(), ProtocolError> {
+    state.set_agent_preferences(preferences).await.map_err(protocol_failure)
 }
 
 async fn check_update(

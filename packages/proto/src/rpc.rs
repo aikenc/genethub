@@ -264,26 +264,6 @@ pub enum Request {
         questions: Vec<crate::InteractionQuestion>,
     },
 
-    #[serde(rename = "provider.operation", rename_all = "camelCase")]
-    ProviderOperation {
-        session_id: String,
-        operation: crate::ProviderOperationCommand,
-    },
-
-    // -- settings ----------------------------------------------------------
-    #[serde(rename = "settings.provider")]
-    SettingsProvider(ProviderSettingsChange),
-
-    /// Replaces machine-global Agent/model tag, cost and remembered runtime
-    /// choices. These preferences are deliberately independent of workspaces.
-    #[serde(rename = "settings.setAgentPreferences", rename_all = "camelCase")]
-    SettingsSetAgentPreferences {
-        preferences: AgentSelectionPreferences,
-    },
-
-    // -- speech input ------------------------------------------------------
-    /// Describes the stable GeneHub speech contract and this machine's
-    /// Stores the Qwen3 prompt and project-local correction preferences.
     #[serde(rename = "speech.settings.setQwen3", rename_all = "camelCase")]
     SpeechSettingsSetQwen3 {
         /// Selects the deterministic no-model protocol Stub. Optional so an
@@ -510,7 +490,6 @@ pub enum Reply {
         claim: HubClaim,
     },
     HubTicket(HubTicket),
-    ProviderOperation(crate::ProviderOperationReceipt),
     SpeechCapabilities(SpeechCapabilities),
     SpeechFeedbackReceipt(SpeechFeedbackReceipt),
     Session(Box<SessionSummary>),

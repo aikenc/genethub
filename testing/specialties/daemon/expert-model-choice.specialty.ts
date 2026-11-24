@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { defineSpecialty, openTeam } from "../../framework/public.ts";
 
 defineSpecialty({
@@ -24,10 +25,10 @@ defineSpecialty({
     t.assertions.assert(current.agentId === "ctl-normal" && current.modelId === "fixture-alt", "shared model moved away from current owner");
     const profiles = ["ctl-accept-then-silent", "ctl-exit-without-terminal", "ctl-native-question"]
       .map(agentId => ({ agentId, modelId: agentId === "ctl-exit-without-terminal" ? "fixture" : "fixture-alt", tags: ["Pro"], cost: "low" as const }));
-    await r.client.call({ type: "settings.setAgentPreferences", payload: { preferences: {
+    await act(r.client, "settings.setAgentPreferences", {
       runtimes: {}, selectedTags: ["Pro"], disabledAgentIds: [], modelProfiles: [...profiles,
         { agentId: "ctl-normal", modelId: "fixture-alt", tags: ["Pro"], cost: "low" }], tagGroups: [],
-    } } });
+    });
     // The current Agent is disallowed for fixture, but the first valid alternate is allowed.
     await r.client.call({ type: "session.configure", payload: { sessionId: r.front, modelId: "fixture" } });
     current = (await r.snapshot(r.front)).summary;

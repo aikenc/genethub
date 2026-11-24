@@ -1,3 +1,4 @@
+import type { NativeAction } from "@genehub/proto";
 import type { AgentInfo, ProviderInfo, Reply, Request } from "@genehub/proto";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -61,7 +62,7 @@ const SHIPPED = [
 ];
 
 function stub(providers: ProviderInfo[] = []) {
-  const calls: Request[] = [];
+  const calls: Array<Request | NativeAction> = [];
   const settings = { lanEnabled: false, presets: SHIPPED, providers } as import("@genehub/proto").Settings;
   const client = {
     identity: { machineId: "m_test" },
@@ -71,6 +72,10 @@ function stub(providers: ProviderInfo[] = []) {
     call: async (request: Request): Promise<Reply | undefined> => {
       calls.push(request);
       return undefined;
+    },
+    act: async (type: "settings.provider", payload: import("@genehub/proto").ProviderSettingsChange) => {
+      calls.push({ type, payload });
+      return null;
     },
   } as unknown as Client;
   return { client, calls, settings };

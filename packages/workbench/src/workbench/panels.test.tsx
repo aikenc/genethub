@@ -1,4 +1,4 @@
-import type { FileNode, GitStatus, Reply, Request, UpdateComponent, UpdateStatus } from "@genehub/proto";
+import type { FileNode, GitStatus, NativeAction, Reply, Request, UpdateComponent, UpdateStatus } from "@genehub/proto";
 import type { ProviderInfo } from "@genehub/proto";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -19,7 +19,7 @@ import { browserHost } from "../host";
 type ScopeFixture =
   | { type: "file.tree"; payload: { workspaceId: string; path?: string | null; depth?: number } }
   | { type: "git.status"; payload: { workspaceId: string } };
-type PanelFixture = Request | { type: "update.check"; payload: UpdateComponent } | { type: "update.download"; payload: null } | { type: "settings" | "hub-status" | "speech.runtime.probe" } | ScopeFixture | { type: "log.tail"; payload: { name: string | null } };
+type PanelFixture = Request | NativeAction | { type: "update.check"; payload: UpdateComponent } | { type: "update.download"; payload: null } | { type: "settings" | "hub-status" | "speech.runtime.probe" } | ScopeFixture | { type: "log.tail"; payload: { name: string | null } };
 type PanelReply = Reply | { type: "update"; data: UpdateStatus } | { type: "speechRuntimeStatus"; data: import("@genehub/proto").SpeechRuntimeStatus } | { type: "settings"; data: import("@genehub/proto").Settings } | { type: "log"; data: import("@genehub/proto").LogTail } | { type: "fileTree"; data: FileNode } | { type: "gitStatus"; data: GitStatus };
 type ScopeObjects = ReadonlyMap<string, unknown>;
 
@@ -57,10 +57,11 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       ? { type: "file.tree", payload: query }
       : { type: "git.status", payload: query };
   const client = {
-    act: async (name: "update.check" | "update.download", payload: UpdateComponent | null) => {
+    act: async (name: NativeAction["type"], payload: unknown) => {
       const request = { type: name, payload } as PanelFixture;
       calls.push(request);
       const reply = answer(request);
+      if (reply?.type === "settings") for (const listener of settingsListeners) listener(reply.data);
       return reply?.type === "update" ? reply.data : null;
     },
     call: async (request: Request) => {

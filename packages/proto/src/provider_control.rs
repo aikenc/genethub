@@ -2,6 +2,21 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+#[derive(Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct ProviderOperationArgs {
+    pub session_id: String,
+    #[serde(flatten)]
+    pub operation: ProviderOperationCommand,
+}
+
+impl std::fmt::Debug for ProviderOperationArgs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("ProviderOperationArgs").field("session_id", &self.session_id).finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export, export_to = "index.ts")]
@@ -107,5 +122,31 @@ impl std::fmt::Debug for ProviderOperationCommand {
                 .field("has_api_key", &api_key.is_some())
                 .finish(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{registry::NativeAction, Call, CallOperation};
+    use serde_json::json;
+
+    #[test]
+    fn provider_receipt_id_uses_the_shared_envelope_and_debug_omits_credentials() {
+        let call = Call::from_arguments(
+            "provider.operation",
+            json!({"sessionId": "s1", "type": "submit", "actionId": "approve-1",
+                   "approved": true, "apiKey": "fixture-key"}),
+        )
+        .unwrap();
+        assert_eq!(call.op_id.as_deref(), Some("approve-1"));
+        assert!(call.args.as_ref().unwrap().get("actionId").is_none());
+        let CallOperation::Native(NativeAction::ProviderOperation(args)) = call.decode().unwrap() else {
+            panic!("provider action did not use the registry");
+        };
+        assert!(!format!("{args:?}").contains("fixture-key"));
+        assert_eq!(args.session_id, "s1");
+        assert!(matches!(args.operation, ProviderOperationCommand::Submit { action_id, approved: true, .. }
+            if action_id == "approve-1"));
     }
 }

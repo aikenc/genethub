@@ -213,14 +213,11 @@ defineSpecialty({
       initiator.close();
       await Promise.allSettled([creation]);
       const before = await opened.client.readObject<Settings>("settings");
-      const settings = await opened.client.call({
-        type: "settings.setAgentPreferences",
-        payload: { preferences: {
+      const settings = await act(opened.client, "settings.setAgentPreferences", {
           runtimes: {}, ...before.agentPreferences,
           disabledAgentIds: [...(before.agentPreferences?.disabledAgentIds ?? []), "genet"],
-        } },
-      });
-      t.assertions.assert(settings?.type === "ack", "could not disable the original route");
+        });
+      t.assertions.assert(settings === null, "could not disable the original route");
       const committed = await receipt();
       t.assertions.assert(committed?.sessionId === committedId && committed.workspaceId === opened.workspaceId,
         "the receipt view did not identify the commit after its route was disabled");

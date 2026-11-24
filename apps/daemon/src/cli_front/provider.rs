@@ -24,12 +24,12 @@ pub(super) fn operation_args(
             if !capabilities.is_empty() {
                 fields.insert("modelCapabilities".into(), json!(capabilities));
             }
-            json!({"type":"prepare", "actionId": action_id, "draft": fields})
+            json!({"sessionId": session, "type":"prepare", "actionId": action_id, "draft": fields})
         }
-        "provider.verify" => json!({"type":"verify", "actionId": action_id}),
-        _ => json!({"type":"get", "actionId": action_id}),
+        "provider.verify" => json!({"sessionId": session, "type":"verify", "actionId": action_id}),
+        _ => json!({"sessionId": session, "type":"get", "actionId": action_id}),
     };
-    Ok(json!({"sessionId": session, "operation": operation}))
+    Ok(operation)
 }
 
 /// `<model>:<field>=<value>`, e.g. `claude-opus-5-5:thinking=adaptive`. The
@@ -106,7 +106,7 @@ mod tests {
             )
             .unwrap();
         let caps: std::collections::BTreeMap<String, genehub_proto::ModelCapabilities> =
-            serde_json::from_value(request["operation"]["draft"]["modelCapabilities"].clone())
+            serde_json::from_value(request["draft"]["modelCapabilities"].clone())
                 .unwrap();
         assert_eq!(
             caps["claude-opus-5-5"].thinking.as_deref(),

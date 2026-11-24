@@ -14,9 +14,9 @@ async function snapshot(s: Opened, client = s.client) {
   return reply;
 }
 async function operation(s: Opened, command: ProviderOperationCommand, client = s.client) {
-  const reply = await client.call({ type: "provider.operation", payload: { sessionId: s.sessionId, operation: command } });
-  if (reply?.type !== "providerOperation") throw new Error("provider receipt missing");
-  return reply.data;
+  const reply = await act(client, "provider.operation", { sessionId: s.sessionId, ...command });
+  if (!reply?.actionId) throw new Error("provider receipt missing");
+  return reply;
 }
 async function prepare(t: CaseContext, s: Opened) {
   await t.flows.main.sendPrompt(s.client, s.sessionId, "给 GeneHub 配置模型服务，密钥我来输入。", null, "u_" + randomBytes(16).toString("hex"));
@@ -206,6 +206,6 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.stop",
     await act(s.client, "settings.provider", { operation: "set", providerId: "legacy", apiKey: "old-legacy", baseUrl: s.mock.origin, label: "Legacy", dialect: "openai", models: ["mock-llm"] });
     const nextUrl = s.mock.origin + "/another-endpoint";
     const changed = await act(s.client, "settings.provider", { operation: "set", providerId: "legacy", apiKey: null, baseUrl: nextUrl, label: null, dialect: null, models: null });
-    t.assertions.assert(changed?.type === "ack" && (await s.client.readObject<Settings>("settings")).providers.find(p => p.id === "legacy")?.hasApiKey === false && s.mock.calls.length === 0, "legacy endpoint update retained or sent the old key");
+    t.assertions.assert(changed === null && (await s.client.readObject<Settings>("settings")).providers.find(p => p.id === "legacy")?.hasApiKey === false && s.mock.calls.length === 0, "legacy endpoint update retained or sent the old key");
   } finally { await s.dispose(); }
 });

@@ -35,15 +35,15 @@ defineJourney(
           models: ["deepseek-v4-flash", "deepseek-text"],
           modelInputs: { "deepseek-v4-flash": ["image", "video"] },
         });
-      t.assertions.assert(saved?.type === "ack", "model input settings were not saved");
+      t.assertions.assert(saved === null, "model input settings were not saved");
       // Both the media model and the later text-only choice are explicitly allowed.
-      await opened.client.call({ type: "settings.setAgentPreferences", payload: { preferences: {
+      await act(opened.client, "settings.setAgentPreferences", {
         runtimes: {}, selectedTags: ["Flash"], modelProfiles: [
           { agentId: "genet", modelId: "deepseek/deepseek-v4-flash", tags: ["Flash", "图片理解", "视频理解"], cost: "low" },
           { agentId: "genet", modelId: "deepseek/deepseek-text", tags: ["Pro"], cost: "medium" },
         ],
-      } } });
-      const provider = saved?.type === "ack"
+      });
+      const provider = saved === null
         ? (await opened.client.readObject<Settings>("settings")).providers.find((item) => item.id === "deepseek")
         : undefined;
       t.assertions.assert(

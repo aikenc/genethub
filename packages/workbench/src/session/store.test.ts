@@ -1263,6 +1263,10 @@ describe("opening a new conversation", () => {
     const sent: unknown[] = [];
     const recording = {
       ...client,
+      act: async (type: string, payload: AgentSelectionPreferences) => {
+        sent.push({ type, payload });
+        return null;
+      },
       call: async (request: { type: string; payload?: unknown }) => {
         sent.push(request);
         return request.type === "session.create"
@@ -1278,9 +1282,7 @@ describe("opening a new conversation", () => {
 
     expect(sent).toContainEqual({
       type: "settings.setAgentPreferences",
-      payload: {
-        preferences: expect.objectContaining({ selectedTags: ["Max", "私有"] }),
-      },
+      payload: expect.objectContaining({ selectedTags: ["Max", "私有"] }),
     });
     expect(sent).toContainEqual({
       type: "session.create",
@@ -1519,13 +1521,11 @@ describe("machine-global model selection", () => {
   });
 
   it("says whether the machine stored the preferences, and puts the old ones back when it did not", async () => {
-    const stored = { type: "ack" };
-    let reply: unknown = stored;
+    let refused = false;
     const client = {
-      call: async (request: { type: string }) => {
-        if (request.type !== "settings.setAgentPreferences") return undefined;
-        if (reply === "refuse") throw new Error("机器拒绝了");
-        return reply;
+      act: async () => {
+        if (refused) throw new Error("机器拒绝了");
+        return null;
       },
     } as unknown as Client;
     const before = { presets: [], providers: [], lanEnabled: false, agentPreferences: { ...preferences, selectedTags: ["Max"] } };
@@ -1533,7 +1533,7 @@ describe("machine-global model selection", () => {
 
     expect(await useWorkbench.getState().setAgentPreferences(preferences)).toBe(true);
 
-    reply = "refuse";
+    refused = true;
     useWorkbench.setState({ settings: before as never });
     const next = { ...preferences, selectedTags: ["Flash"] };
     expect(await useWorkbench.getState().setAgentPreferences(next)).toBe(false);
@@ -1545,12 +1545,11 @@ describe("machine-global model selection", () => {
     async (hiddenBy) => {
       // The Beta settings editor omitted three saved Claude rows when its
       // probe was unavailable. Inspect the persistence request, not the draft.
-      const calls: Request[] = [];
+      const calls: AgentSelectionPreferences[] = [];
       const client = {
-        call: async (request: Request) => {
-          calls.push(request);
-          if (request.type !== "settings.setAgentPreferences") return undefined;
-          return { type: "ack" };
+        act: async (_name: string, preferences: AgentSelectionPreferences) => {
+          calls.push(preferences);
+          return null;
         },
       } as unknown as Client;
       const hiddenAgent = hiddenBy === "unavailable"
@@ -1566,24 +1565,22 @@ describe("machine-global model selection", () => {
       expect(await useWorkbench.getState().setAgentPreferences(next)).toBe(true);
 
       const expected = { ...next, modelProfiles: [visible, ...preferences.modelProfiles!.slice(0, 2)] };
-      expect(calls).toEqual([{ type: "settings.setAgentPreferences", payload: { preferences: expected } }]);
+      expect(calls).toEqual([expected]);
       expect(useWorkbench.getState().settings?.agentPreferences).toEqual(expected);
     },
   );
 
   it("removes visible catalog models without resurrecting them as hidden settings", async () => {
-    const calls: Request[] = [];
+    const calls: AgentSelectionPreferences[] = [];
     useWorkbench.setState({ client: {
-      call: async (request: Request) => {
-        calls.push(request);
-        return request.type === "settings.setAgentPreferences"
-          ? { type: "ack" }
-          : undefined;
+      act: async (_name: string, preferences: AgentSelectionPreferences) => {
+        calls.push(preferences);
+        return null;
       },
     } as unknown as Client });
     const next = { ...preferences, modelProfiles: [preferences.modelProfiles![2]!] };
     expect(await useWorkbench.getState().setAgentPreferences(next)).toBe(true);
-    expect(calls).toEqual([{ type: "settings.setAgentPreferences", payload: { preferences: next } }]);
+    expect(calls).toEqual([next]);
     expect(useWorkbench.getState().settings?.agentPreferences?.modelProfiles).toEqual(next.modelProfiles);
   });
 
@@ -1591,7 +1588,7 @@ describe("machine-global model selection", () => {
     const before = useWorkbench.getState().settings;
     useWorkbench.setState({
       agents: [codex],
-      client: { call: async () => { throw new Error("save refused"); } } as unknown as Client,
+      client: { act: async () => { throw new Error("save refused"); } } as unknown as Client,
     });
     const next = { ...preferences, modelProfiles: [{ ...preferences.modelProfiles![2]!, cost: "low" as const }] };
     expect(await useWorkbench.getState().setAgentPreferences(next)).toBe(false);
@@ -1601,11 +1598,12 @@ describe("machine-global model selection", () => {
   it("changes filter tags without silently replacing the draft model", async () => {
     const calls: Array<{ type: string; payload?: unknown }> = [];
     const client = {
+      act: async (type: string, payload: AgentSelectionPreferences) => {
+        calls.push({ type, payload });
+        return null;
+      },
       call: async (request: { type: string; payload?: unknown }) => {
         calls.push(request);
-        if (request.type === "settings.setAgentPreferences") {
-          return { type: "ack" };
-        }
         return undefined;
       },
     } as unknown as Client;
@@ -1629,11 +1627,12 @@ describe("machine-global model selection", () => {
   it("does not re-resolve an open draft when live costs change", async () => {
     const sent: Array<{ type: string; payload?: Record<string, unknown> }> = [];
     const client = {
+      act: async (type: string, payload: Record<string, unknown>) => {
+        sent.push({ type, payload });
+        return null;
+      },
       call: async (request: { type: string; payload?: Record<string, unknown> }) => {
         sent.push(request);
-        if (request.type === "settings.setAgentPreferences") {
-          return { type: "ack" };
-        }
         if (request.type === "session.create") {
           return {
             type: "session",
@@ -1696,6 +1695,10 @@ describe("machine-global model selection", () => {
   it("creates the chosen model, then migrates for an unsupported image", async () => {
     const sent: Array<{ type: string; payload?: Record<string, unknown> }> = [];
     const client = {
+      act: async (type: string, payload: Record<string, unknown>) => {
+        sent.push({ type, payload });
+        return null;
+      },
       call: async (request: { type: string; payload?: Record<string, unknown> }) => {
         sent.push(request);
         if (request.type === "session.create") {
@@ -1769,6 +1772,10 @@ describe("machine-global model selection", () => {
   it("keeps an existing conversation on its model when only filters change", async () => {
     const calls: Array<{ type: string; payload?: unknown }> = [];
     const client = {
+      act: async (type: string, payload: AgentSelectionPreferences) => {
+        calls.push({ type, payload });
+        return null;
+      },
       call: async (request: { type: string; payload?: unknown }) => {
         calls.push(request);
         return undefined;
@@ -1793,6 +1800,10 @@ describe("machine-global model selection", () => {
   it("switches the exact Agent and model in place when the user chooses one", async () => {
     const calls: Array<{ type: string; payload?: unknown }> = [];
     const client = {
+      act: async (type: string, payload: AgentSelectionPreferences) => {
+        calls.push({ type, payload });
+        return null;
+      },
       call: async (request: { type: string; payload?: unknown }) => {
         calls.push(request);
         if (request.type === "session.switchAgent") {
@@ -1804,9 +1815,6 @@ describe("machine-global model selection", () => {
               modelId: "gpt-5.6-sol",
             },
           };
-        }
-        if (request.type === "settings.setAgentPreferences") {
-          return { type: "ack" };
         }
         return undefined;
       },
@@ -1852,11 +1860,12 @@ describe("machine-global model selection", () => {
   it("retargets the same Agent in place instead of switching while a turn runs", async () => {
     const calls: Array<{ type: string; payload?: unknown }> = [];
     const client = {
+      act: async (type: string, payload: AgentSelectionPreferences) => {
+        calls.push({ type, payload });
+        return null;
+      },
       call: async (request: { type: string; payload?: unknown }) => {
         calls.push(request);
-        if (request.type === "settings.setAgentPreferences") {
-          return { type: "ack" };
-        }
         return undefined;
       },
     } as unknown as Client;
@@ -1901,8 +1910,8 @@ describe("machine-global model selection", () => {
     ]);
     const preferencesWrite = [...calls]
       .filter((request) => request.type === "settings.setAgentPreferences")
-      .at(-1)?.payload as { preferences: AgentSelectionPreferences };
-    expect(preferencesWrite.preferences.selectedTags).toEqual(["Pro"]);
+      .at(-1)?.payload as AgentSelectionPreferences;
+    expect(preferencesWrite.selectedTags).toEqual(["Pro"]);
     expect(useWorkbench.getState().timeline).toMatchObject({
       modelId: "gpt-5.7",
       effortId: "high",

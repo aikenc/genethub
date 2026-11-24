@@ -27,12 +27,16 @@
       "device.claim",
       "device.revoke",
       "device.remote",
+      "provider.operation",
+      "settings.provider",
+      "settings.setAgentPreferences",
       "update.check",
       "update.download",
       "update.dismiss"
     ],
     "receipts": {
       "agentSpace.configure": "actionId",
+      "provider.operation": "actionId",
       "session.create": "creationId",
       "session.send": "messageId"
     },
@@ -41,6 +45,9 @@
       "device.claim",
       "device.revoke",
       "device.remote",
+      "provider.operation",
+      "settings.provider",
+      "settings.setAgentPreferences",
       "update.check",
       "update.download",
       "update.dismiss"
@@ -155,5 +162,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 38
+  "webProtocol": 39
 }

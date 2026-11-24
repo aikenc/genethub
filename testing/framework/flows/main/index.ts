@@ -371,10 +371,7 @@ export async function configureMockProvider(
   // The synthetic catalog has no trustworthy vendor modality metadata. Give
   // the one fixture model an explicit machine-global profile so Workflow
   // role.v3 tests exercise tag routing instead of relying on inference.
-  await client.call({
-    type: "settings.setAgentPreferences",
-    payload: {
-      preferences: {
+  await act(client, "settings.setAgentPreferences", {
         runtimes: {},
         selectedTags: ["Flash"],
         modelProfiles: [
@@ -391,9 +388,7 @@ export async function configureMockProvider(
             cost: "medium",
           },
         ],
-      },
-    },
-  });
+      });
 }
 
 export async function createBuiltinSession(
