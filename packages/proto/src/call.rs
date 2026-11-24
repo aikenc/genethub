@@ -227,14 +227,19 @@ mod tests {
             json!({"type":"session.create","payload":{"workspaceId":"w","creationId":"once","agentId":"genet"}}),
             json!({"type":"session.create","payload":{"workspaceId":"w","creationId":"once","tags":["code"]}}),
         ] {
-            let request: Request = serde_json::from_value(payload).unwrap();
-            let call = Call::encode(request.clone()).unwrap();
+            let request: NativeAction = serde_json::from_value(payload.clone()).unwrap();
+            let mut call =
+                Call::from_arguments("session.create", payload["payload"].clone()).unwrap();
+            assert_eq!(call.key, r#"["workspace","w"]"#);
+            assert_eq!(call.if_token, None);
             assert_eq!(call.op_id.as_deref(), Some("once"));
             assert!(call.args.as_ref().unwrap().get("creationId").is_none());
             assert_eq!(
-                serde_json::to_value(call.decode().unwrap()).unwrap(),
+                serde_json::to_value(call.clone().decode().unwrap()).unwrap(),
                 serde_json::to_value(request).unwrap()
             );
+            call.if_token = Some(json!("unexpected"));
+            assert!(call.decode().is_err());
         }
     }
 

@@ -167,28 +167,24 @@ mod tests {
 
     #[test]
     fn optional_request_fields_may_be_omitted() {
-        let request: Request = serde_json::from_value(
+        let request: registry::NativeAction = serde_json::from_value(
             json!({"type": "session.create", "payload": {"workspaceId": "w", "agentId": "genet"}}),
         )
         .expect("parse");
-        match request {
-            Request::SessionCreate {
-                route:
-                    SessionCreationRoute::Concrete {
-                        model_id,
-                        effort_id,
-                        ..
-                    },
-                title,
-                ..
-            } => {
-                assert!(model_id.is_none());
-                assert!(effort_id.is_none());
-                assert!(title.is_none());
-            }
-            other => panic!("wrong variant: {other:?}"),
-        }
-
+        let registry::NativeAction::SessionCreate(args) = request else {
+            panic!("wrong variant: {request:?}");
+        };
+        let SessionCreationRoute::Concrete {
+            model_id,
+            effort_id,
+            ..
+        } = args.route
+        else {
+            panic!("wrong route: {:?}", args.route);
+        };
+        assert!(model_id.is_none());
+        assert!(effort_id.is_none());
+        assert!(args.title.is_none());
         let fork: Request = serde_json::from_value(
             json!({"type": "session.fork", "payload": {"sessionId": "s", "turnId": "t"}}),
         )

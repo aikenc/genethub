@@ -1,10 +1,10 @@
-import type { Settings } from "@genehub/proto";
+import type { SessionCreationReceipt, Settings } from "@genehub/proto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { WebSocketLike } from "@genehub/workbench/client";
 import { WebSocket } from "ws";
 
-import { defineSpecialty, parseJson, runGenetAsync, type CaseContext } from "../../framework/public.ts";
+import { act, defineSpecialty, parseJson, runGenetAsync, type CaseContext } from "../../framework/public.ts";
 
 type Opened = Awaited<ReturnType<CaseContext["flows"]["main"]["openWorkspace"]>>;
 
@@ -168,14 +168,14 @@ stateCase("parallel-read-snapshot-consistent", "Parallel clients read one conver
 defineSpecialty({
   id: "specialty.daemon.state-machine.creation-receipt-after-route-change",
   title: "A lost Session creation reply can be checked after its route is disabled",
-  oracle: "After a lost authenticated response, replaying the original ID and payload with the Agent route disabled returns the committed Session. Different parameters and a new ID are refused and do not create Sessions.",
+  oracle: "After a lost authenticated response, the registered receipt view and a replay of the action both identify the original Session with the Agent route disabled. Changing the inputs is refused.",
   catches: ["a lost reply duplicates a durable Session", "replaying a committed operation checks current routing", "a changed payload reuses the same operation ID"],
   tags: ["core", "daemon", "state-machine-depth"], llm: { default: "none" },
   expectedDurationMs: 15_000, timeoutMs: 90_000,
   resources: { environments: 1, cpu: 1, memoryMb: 1024, io: 1, browser: 0 },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   surfaces: ["daemon", "workbench-client", "tcp"],
-  productInterfaces: ["session.create", "session.list", "settings.setAgentPreferences"],
+  productInterfaces: ["session.create", "session.creationReceipt", "session.list", "settings.setAgentPreferences"],
 }, async t => {
   const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   try {
@@ -186,24 +186,27 @@ defineSpecialty({
         return socket as unknown as WebSocketLike;
       },
     });
-    const request = {
-      type: "session.create" as const,
-      payload: {
-        workspaceId: opened.workspaceId, creationId: "creation-receipt-once",
-        agentId: "genet", modelId: "deepseek/deepseek-v4-flash", modeId: null,
-        cwd: null, title: "Durable receipt can be rediscovered",
-      },
+    const creationArgs = {
+      workspaceId: opened.workspaceId, creationId: "creation-receipt-once",
+      agentId: "genet", modelId: "deepseek/deepseek-v4-flash", modeId: null,
+      cwd: null, title: "Durable receipt can be rediscovered",
     };
+    const receipt = (args = creationArgs) =>
+      opened.client.readObject<SessionCreationReceipt | null>("session.creationReceipt", args);
     try {
       if (!socket) throw Error("missing authenticated caller socket");
+      t.assertions.assert(await receipt() === null, "read exposed a creation before it was committed");
       socket.pause();
       let replyConsumed = false;
-      const creation = initiator.call(request).then(reply => { replyConsumed = true; return reply; });
+      const creation = act(initiator, "session.create", creationArgs).then(reply => {
+        replyConsumed = true;
+        return reply;
+      });
       void creation.catch(() => {});
       let committedId = "";
       await t.tools.waitUntil(async () => {
         const rows = await sessions(opened, true);
-        committedId = rows.find(row => row.title === request.payload.title)?.id ?? "";
+        committedId = rows.find(row => row.title === creationArgs.title)?.id ?? "";
         return Boolean(committedId);
       }, 10_000);
       t.assertions.assert(!replyConsumed, "fault missed the action response");
@@ -218,15 +221,24 @@ defineSpecialty({
         } },
       });
       t.assertions.assert(settings?.type === "ack", "could not disable the original route");
-      const retried = await opened.client.call(request);
+      const committed = await receipt();
+      t.assertions.assert(committed?.sessionId === committedId && committed.workspaceId === opened.workspaceId,
+        "the receipt view did not identify the commit after its route was disabled");
+      const retried = await act(opened.client, "session.create", creationArgs);
       t.assertions.assert(retried?.type === "session" && retried.data.id === committedId,
         "a confirmed commit could not be retrieved after its route was disabled");
       for (const change of [{ title: "different payload" }, { creationId: "new-action-on-disabled-route" }]) {
         let denied = false;
-        try { await opened.client.call({ ...request, payload: { ...request.payload, ...change } }); }
+        try { await act(opened.client, "session.create", { ...creationArgs, ...change }); }
         catch { denied = true; }
         t.assertions.assert(denied, "reused parameters or a new disabled action was accepted");
       }
+      await receipt({ ...creationArgs, title: "different payload" }).then(
+        () => { throw Error("a receipt lookup accepted different inputs for the same operation"); },
+        () => {},
+      );
+      t.assertions.assert(await receipt({ ...creationArgs, creationId: "unknown-operation" }) === null,
+        "an unknown operation returned a receipt");
       const after = await sessions(opened, true);
       t.assertions.assert(after.length === 1 && after[0]?.id === committedId,
         "creation retry or failure produced an extra durable Session");

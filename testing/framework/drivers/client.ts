@@ -9,6 +9,15 @@ import {
   type WebSocketLike,
 } from "@genehub/workbench/client";
 
+type ClientRequest = Parameters<Client["call"]>[0];
+type NamedRequest = Extract<ClientRequest, { payload: unknown }>;
+
+export function act<Name extends NamedRequest["type"]>(
+  client: Client, name: Name, args: Extract<NamedRequest, { type: Name }>["payload"],
+) {
+  return client.call({ type: name, payload: args } as NamedRequest);
+}
+
 export async function connectProductClient(input: ProtocolDial & {
   url: string;
   localServerProof?: LocalServerProof;

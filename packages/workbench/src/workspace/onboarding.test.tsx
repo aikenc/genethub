@@ -1,4 +1,4 @@
-import type { AgentInfo, Reply, Request, WorkspaceInfo } from "@genehub/proto";
+import type { AgentInfo, NativeAction, Reply, Request, WorkspaceInfo } from "@genehub/proto";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -24,7 +24,7 @@ vi.mock("../protocol/summary-directory", async (original) => {
  * greyed out and no explanation. These cases exist so that cannot come back.
  */
 
-type PickerRequest = Request | { type: "hub-status" | "settings" } | { type: "directory.list"; payload: { path: string | null } };
+type PickerRequest = Request | NativeAction | { type: "hub-status" | "settings" } | { type: "directory.list"; payload: { path: string | null } };
 
 function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: never) => Reply | {type: "settings"; data: import("@genehub/proto").Settings}>>) {
   const calls: PickerRequest[] = [];

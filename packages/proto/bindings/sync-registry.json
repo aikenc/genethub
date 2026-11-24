@@ -21,7 +21,8 @@
       "agentSpace.configure"
     ],
     "nativeActions": [
-      "agentSpace.configure"
+      "agentSpace.configure",
+      "session.create"
     ],
     "receipts": {
       "agentSpace.configure": "actionId",
@@ -78,6 +79,7 @@
     "log.tail": "log",
     "providers": "providers",
     "session.changes": "changes",
+    "session.creationReceipt": "receipt",
     "session.page": "pages",
     "settings": "settings",
     "space-children": "children",
@@ -125,6 +127,7 @@
     "session.changes",
     "session.components",
     "session.context",
+    "session.creationReceipt",
     "session.drafts",
     "session.get",
     "session.inspect",

@@ -3,8 +3,8 @@ use std::path::Path;
 use genehub_proto::{
     AccessReport, AgentSpaceChangePlan, AgentSpacePlanQuery, CallerAuthority, DirectoryListing,
     ErrorCode, FileAccessInfo, HubMachine, LogEntry, LogTail, ProtocolError, ProviderInfo,
-    SessionChangesQuery, SessionPagesQuery, SpeechCapabilities, SpeechContextPack,
-    SupportDiagnostics, WorkspaceInfo,
+    SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery,
+    SpeechCapabilities, SpeechContextPack, SupportDiagnostics, WorkspaceInfo,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -91,6 +91,32 @@ async fn update(
     (): (),
 ) -> Result<genehub_proto::UpdateDownload, ProtocolError> {
     Ok(state.updates.state())
+}
+
+async fn session_creation_receipt(
+    state: &Shared,
+    _: &Principal,
+    args: SessionCreateArgs,
+) -> Result<Option<SessionCreationReceipt>, ProtocolError> {
+    let operation = args.creation_id.as_deref().ok_or_else(|| ProtocolError {
+        code: ErrorCode::BadRequest,
+        message: "creationId is required to look up a creation receipt".into(),
+    })?;
+    state
+        .sessions
+        .creation_receipt(
+            &args.workspace_id,
+            operation,
+            &super::session_creation_parameters(&args),
+        )
+        .await
+        .map(|summary| {
+            summary.map(|summary| SessionCreationReceipt {
+                workspace_id: summary.workspace_id,
+                session_id: summary.id,
+            })
+        })
+        .map_err(protocol_failure)
 }
 
 async fn session_pages(

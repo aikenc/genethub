@@ -69,6 +69,7 @@ macro_rules! native_sync_views {
             "update" => ((), update, "download", false, updates.projection);
             "hub-machines" => ((), hub_machines, "machines", false);
             "providers" => ((), providers, "providers", false);
+            "session.creationReceipt" => (SessionCreateArgs, session_creation_receipt, "receipt", false);
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);
@@ -136,6 +137,7 @@ macro_rules! native_sync_actions {
     ($register:ident) => {
         $register! {
             "agentSpace.configure" => (AgentSpaceConfigure, AgentSpaceConfigureArgs, configure_agent_space, "actionId", true);
+            "session.create" => (SessionCreate, Box<SessionCreateArgs>, create_session, "creationId", false);
         }
     };
 }
@@ -158,7 +160,7 @@ macro_rules! register_actions {
         const NATIVE_ACTIONS: &[(&str, &str, bool)] = &[$(($name, $receipt, $guard),)+];
     }
 }
-use crate::AgentSpaceConfigureArgs;
+use crate::{AgentSpaceConfigureArgs, SessionCreateArgs};
 native_sync_actions!(register_actions);
 
 pub(crate) fn native_action_receipt(name: &str) -> Option<&'static str> {
@@ -185,10 +187,7 @@ pub(crate) const CALL_GUARDS: &[&str] = &[
     "session.previewAnnotations.upsert",
     "session.previewAnnotations.remove",
 ];
-pub(crate) const CALL_RECEIPTS: &[(&str, &str)] = &[
-    ("session.create", "creationId"),
-    ("session.send", "messageId"),
-];
+pub(crate) const CALL_RECEIPTS: &[(&str, &str)] = &[("session.send", "messageId")];
 
 #[cfg(test)]
 mod tests {

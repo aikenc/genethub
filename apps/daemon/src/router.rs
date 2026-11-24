@@ -347,6 +347,140 @@ async fn session_components(
         .collect())
 }
 
+fn session_creation_parameters(input: &genehub_proto::SessionCreateArgs) -> serde_json::Value {
+    use genehub_proto::SessionCreationRoute;
+    // Keep the exact receipt inputs used by earlier durable Sessions.
+    match &input.route {
+        SessionCreationRoute::Concrete {
+            agent_id,
+            model_id,
+            effort_id,
+            fast,
+            mode_id,
+            runtime_values,
+        } => {
+            serde_json::json!({"kind":"concrete","cwd":input.cwd,"agentId":agent_id,"modelId":model_id,"effortId":effort_id,"fast":fast,"modeId":mode_id,"runtime":runtime_values,"title":input.title})
+        }
+        SessionCreationRoute::Tags { tags, media_tags } => {
+            serde_json::json!({"kind":"routed","cwd":input.cwd,"tags":tags,"mediaTags":media_tags,"title":input.title})
+        }
+    }
+}
+
+async fn create_session(
+    state: &Shared,
+    caller: &crate::authz::Principal,
+    args: Box<genehub_proto::SessionCreateArgs>,
+) -> ReplyResult {
+    use crate::agent_routing::*;
+    use genehub_proto::SessionCreationRoute;
+    let parameters = session_creation_parameters(&args);
+    let genehub_proto::SessionCreateArgs {
+        creation_id,
+        workspace_id,
+        route,
+        title,
+        cwd,
+    } = *args;
+    let workspace = state
+        .workspaces
+        .get(&workspace_id)
+        .await
+        .map_err(protocol_failure)?;
+    if let Some(operation) = creation_id.as_deref() {
+        if let Some(summary) = state
+            .sessions
+            .creation_receipt(&workspace_id, operation, &parameters)
+            .await
+            .map_err(protocol_failure)?
+        {
+            return Ok(Reply::Session(
+                mark_if_started_by_a_session(state, caller, summary).await,
+            ));
+        }
+    }
+    let start_in = match cwd {
+        Some(cwd) => {
+            let candidate = std::path::Path::new(&cwd);
+            workspace
+                .folders
+                .iter()
+                .map(|folder| &folder.root)
+                .chain(std::iter::once(&workspace.root))
+                .find_map(|root| crate::session::store::ensure_within(root, candidate).ok())
+                .ok_or_else(|| {
+                    protocol_failure(anyhow::anyhow!("cwd {cwd} escapes the workspace"))
+                })?
+        }
+        None => state.workspaces.default_cwd(&workspace),
+    };
+    let (target, tags) = match route {
+        SessionCreationRoute::Concrete {
+            agent_id,
+            model_id,
+            effort_id,
+            fast,
+            mode_id,
+            runtime_values,
+        } => {
+            let model_id = ensure_concrete_route_allowed(state, &agent_id, model_id)
+                .await
+                .map_err(protocol_failure)?;
+            (
+                SessionAgentTarget {
+                    agent_id,
+                    model_id,
+                    effort_id,
+                    fast,
+                    mode_id,
+                    runtime_values: runtime_values.unwrap_or_default(),
+                },
+                None,
+            )
+        }
+        SessionCreationRoute::Tags { tags, media_tags } => {
+            let routing_tags = validate_selected_tags(tags).map_err(protocol_failure)?;
+            let media_tags = validate_media_tags(media_tags).map_err(protocol_failure)?;
+            let required = normalize_tags(routing_tags.iter().chain(media_tags.iter()).cloned());
+            let (route, _) = resolve_live_route(state, &required)
+                .await
+                .map_err(protocol_failure)?;
+            (
+                SessionAgentTarget {
+                    agent_id: route.agent_id,
+                    model_id: route.model_id,
+                    effort_id: route.effort_id,
+                    fast: route.fast,
+                    mode_id: route.mode_id,
+                    runtime_values: route.runtime_values,
+                },
+                Some((routing_tags, media_tags)),
+            )
+        }
+    };
+    let summary = state
+        .sessions
+        .create_durable(
+            &workspace_id,
+            start_in,
+            &target.agent_id,
+            target.model_id,
+            target.effort_id,
+            target.fast,
+            target.mode_id,
+            target.runtime_values,
+            title,
+            creation_id,
+            tags,
+            parameters,
+        )
+        .await
+        .map_err(protocol_failure)?;
+    Ok(Reply::Session(
+        mark_if_started_by_a_session(state, caller, summary).await,
+    ))
+}
+
 pub(crate) async fn configure_agent_space(
     state: &Shared,
     _: &crate::authz::Principal,
@@ -624,76 +758,6 @@ async fn dispatch(
             state.registry.answer(&agent_id, &request_id, outcome).await
                 .map(|()| Reply::Ack)
                 .map_err(|error| agent_error(state, &agent_id, error))
-        }).await,
-
-        Request::SessionCreate { creation_id, workspace_id, route, title, cwd } => Box::pin(async move {
-            use genehub_proto::SessionCreationRoute;
-            let workspace = match state.workspaces.get(&workspace_id).await {
-                Ok(workspace) => workspace,
-                Err(error) => return failed(error),
-            };
-            // Keep the exact receipt inputs used by earlier durable Sessions.
-            let parameters = match &route {
-                SessionCreationRoute::Concrete { agent_id, model_id, effort_id, fast, mode_id, runtime_values } =>
-                    serde_json::json!({"kind":"concrete","cwd":cwd,"agentId":agent_id,"modelId":model_id,"effortId":effort_id,"fast":fast,"modeId":mode_id,"runtime":runtime_values,"title":title}),
-                SessionCreationRoute::Tags { tags, media_tags } =>
-                    serde_json::json!({"kind":"routed","cwd":cwd,"tags":tags,"mediaTags":media_tags,"title":title}),
-            };
-            if let Some(operation) = creation_id.as_deref() {
-                match state.sessions.creation_receipt(&workspace_id, operation, &parameters).await {
-                    Ok(Some(summary)) => return Ok(Reply::Session(
-                        mark_if_started_by_a_session(state, caller, summary).await,
-                    )),
-                    Ok(None) => {}
-                    Err(error) => return failed(error),
-                }
-            }
-            let start_in = match cwd {
-                Some(cwd) => {
-                    let candidate = std::path::Path::new(&cwd);
-                    let resolved = workspace.folders.iter().map(|folder| &folder.root)
-                        .chain(std::iter::once(&workspace.root))
-                        .find_map(|root| crate::session::store::ensure_within(root, candidate).ok());
-                    let Some(resolved) = resolved else {
-                        return failed(anyhow::anyhow!("cwd {cwd} escapes the workspace"));
-                    };
-                    resolved
-                }
-                None => state.workspaces.default_cwd(&workspace),
-            };
-            let resolved = async {
-                use crate::agent_routing::*;
-                Ok::<_, anyhow::Error>(match route {
-                    SessionCreationRoute::Concrete { agent_id, model_id, effort_id, fast, mode_id, runtime_values } => {
-                        let model_id = ensure_concrete_route_allowed(state, &agent_id, model_id).await?;
-                        (SessionAgentTarget { agent_id, model_id, effort_id, fast, mode_id,
-                            runtime_values: runtime_values.unwrap_or_default() }, None)
-                    }
-                    SessionCreationRoute::Tags { tags, media_tags } => {
-                        let routing_tags = validate_selected_tags(tags)?;
-                        let media_tags = validate_media_tags(media_tags)?;
-                        let required = normalize_tags(routing_tags.iter().chain(media_tags.iter()).cloned());
-                        let (route, _) = resolve_live_route(state, &required).await?;
-                        (SessionAgentTarget { agent_id: route.agent_id, model_id: route.model_id,
-                            effort_id: route.effort_id, fast: route.fast, mode_id: route.mode_id,
-                            runtime_values: route.runtime_values }, Some((routing_tags, media_tags)))
-                    }
-                })
-            }.await;
-            let (target, tags) = match resolved {
-                Ok(target) => target,
-                Err(error) => return failed(error),
-            };
-            match state.sessions.create_durable(
-                &workspace_id, start_in, &target.agent_id, target.model_id,
-                target.effort_id, target.fast, target.mode_id, target.runtime_values,
-                title, creation_id, tags, parameters,
-            ).await {
-                Ok(summary) => Ok(Reply::Session(
-                    mark_if_started_by_a_session(state, caller, summary).await,
-                )),
-                Err(error) => failed(error),
-            }
         }).await,
 
         Request::SessionList {
@@ -1772,7 +1836,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::AgentReset { .. } => Some("agent.reset"),
         Request::AgentTest { .. } => Some("agent.test"),
         Request::AgentRequestAnswer { .. } => Some("agent.requestAnswer"),
-        Request::SessionCreate { .. } => Some("session.create"),
         Request::SessionSend { .. } => Some("session.send"),
         Request::SessionDraftsReplace { .. } => Some("session.drafts.replace"),
         Request::SessionPreviewAnnotationUpsert { .. } => Some("session.previewAnnotations.upsert"),

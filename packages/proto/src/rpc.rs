@@ -77,18 +77,6 @@ pub enum Request {
     },
 
     // -- sessions ----------------------------------------------------------
-    #[serde(rename = "session.create", rename_all = "camelCase")]
-    SessionCreate {
-        /// Stable creation operation, scoped to the durable workspace.
-        #[ts(optional)]
-        creation_id: Option<String>,
-        workspace_id: String,
-        #[serde(flatten)]
-        route: SessionCreationRoute,
-        title: Option<String>,
-        /// Relative to the workspace root or an absolute path within its folders.
-        cwd: Option<String>,
-    },
     #[serde(rename = "session.list", rename_all = "camelCase")]
     SessionList {
         workspace_id: Option<String>,
@@ -867,6 +855,29 @@ pub enum ForkDestination {
         workspace_id: String,
         tags: Vec<String>,
     },
+}
+
+/// Inputs shared by session creation and its durable receipt lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct SessionCreateArgs {
+    #[ts(optional)]
+    pub creation_id: Option<String>,
+    pub workspace_id: String,
+    #[serde(flatten)]
+    pub route: SessionCreationRoute,
+    pub title: Option<String>,
+    /// Relative to the workspace root or an absolute path within its folders.
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct SessionCreationReceipt {
+    pub workspace_id: String,
+    pub session_id: String,
 }
 
 /// Resolves an explicit configuration or tags against current machine settings.

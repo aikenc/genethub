@@ -1,4 +1,4 @@
-import type { Request } from "@genehub/proto";
+import type { NativeAction, Request } from "@genehub/proto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defineSpecialty, openWorkspacePeer } from "../../framework/public.ts";
@@ -46,7 +46,7 @@ defineSpecialty({
     // create/fork/import behavior. The connection arrived through the first
     // workspace; every explicit destination below must remain the second one.
     const target = {agentId:"genet",workspaceId:other.data.id,runtimeValues:{}};
-    const operations: Request[] = [
+    const operations: (NativeAction | Request)[] = [
       {type:"session.create",payload:{workspaceId:other.data.id,tags:["Flash"],mediaTags:[],title:null,cwd:null}},
       {type:"session.fork",payload:{sessionId:session,turnId:completed.turnId,target}},
       {type:"session.forkImport",payload:{transfer:exported.data,target}},

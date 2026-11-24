@@ -1059,7 +1059,7 @@ inputModalities?: Array<string>,
  */
 supportsFast: boolean, };
 
-export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs };
+export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs };
 
 /**
  * How a peer proves possession of an end-to-end secret during carrier setup.
@@ -1286,15 +1286,7 @@ export type RemoteAccessChannel = { id: number, url: string, online: boolean, };
  */
 export type Reply = { "type": "previewFeedback", "data": PreviewFeedbackResponse } | { "type": "client.debug", "data": ClientDebugResponse } | { "type": "hello", "data": HelloResult } | { "type": "agents", "data": Array<AgentInfo> } | { "type": "agentRequests", "data": Array<AgentUserRequest> } | { "type": "agentTestResult", "data": { passed: boolean, output: string, } } | { "type": "hubStatus", "data": HubStatus } | { "type": "hubClaim", "data": { status: HubStatus, claim: HubClaim, } } | { "type": "hubTicket", "data": HubTicket } | { "type": "devices", "data": { devices: Array<DeviceInfo>, remote: RemoteAccess, } } | { "type": "invite", "data": DeviceInvite } | { "type": "claimed", "data": DeviceCredential } | { "type": "remoteAccess", "data": RemoteAccess } | { "type": "providerOperation", "data": ProviderOperationReceipt } | { "type": "speechCapabilities", "data": SpeechCapabilities } | { "type": "speechFeedbackReceipt", "data": SpeechFeedbackReceipt } | { "type": "update", "data": UpdateStatus } | { "type": "session", "data": SessionSummary } | { "type": "forkTransfer", "data": ForkTransfer } | { "type": "sessions", "data": Array<SessionSummary> } | { "type": "sessionDrafts", "data": Array<SessionDraft> } | { "type": "previewAnnotations", "data": PreviewReviewDraft } | { "type": "sessionComponents", "data": Array<ComponentInstanceInfo> } | { "type": "sessionImports", "data": SessionImportListing } | { "type": "snapshot", "data": SessionSnapshot } | { "type": "sessionInspection", "data": SessionInspection } | { "type": "sessionNarrative", "data": SessionNarrativePage } | { "type": "sessionRounds", "data": SessionRoundPage } | { "type": "sessionContext", "data": SessionContext } | { "type": "roundLayer", "data": RoundLayer } | { "type": "roundTrunk", "data": RoundTrunk } | { "type": "roundTrunks", "data": Array<RoundTrunk> } | { "type": "blob", "data": BlobPayload } | { "type": "blobs", "data": Array<BlobPayload> } | { "type": "sessionArtifactUpload", "data": SessionArtifactUpload } | { "type": "sessionArtifact", "data": SessionArtifactBundle } | { "type": "workspace", "data": WorkspaceInfo } | { "type": "workspaces", "data": Array<WorkspaceInfo> } | { "type": "directory", "data": DirectoryListing } | { "type": "fileAccess", "data": FileAccessInfo } | { "type": "accessSetup", "data": AccessSetupResult } | { "type": "gitDiff", "data": { diff: string, } } | { "type": "gitCommit", "data": { commit: string, } } | { "type": "processes", "data": Array<BackgroundProcess> } | { "type": "ack" };
 
-export type Request = { "type": "preview.feedback", "payload": PreviewFeedbackRequest } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "connection.identity" } | { "type": "agent.list" } | { "type": "agent.refresh" } | { "type": "agent.action", "payload": { agentId: string, actionId: string, } } | { "type": "agent.reload", "payload": { agentId: string, } } | { "type": "agent.reset", "payload": { agentId: string, } } | { "type": "agent.test", "payload": { agentId: string, live: boolean, } } | { "type": "agent.requests" } | { "type": "agent.requestAnswer", "payload": { agentId: string, requestId: string, outcome: AgentRequestOutcome, } } | { "type": "session.create", "payload": { 
-/**
- * Stable creation operation, scoped to the durable workspace.
- */
-creationId?: string, workspaceId: string, title: string | null, 
-/**
- * Relative to the workspace root or an absolute path within its folders.
- */
-cwd: string | null, } & ({ agentId: string, modelId: string | null, effortId?: string, fast?: boolean, modeId: string | null, runtimeValues?: { [key in string]?: string }, } | { tags: Array<string>, mediaTags: Array<string>, }) } | { "type": "session.list", "payload": { workspaceId: string | null, includeArchived: boolean, lean: boolean, } } | { "type": "session.get", "payload": { sessionId: string, 
+export type Request = { "type": "preview.feedback", "payload": PreviewFeedbackRequest } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "connection.identity" } | { "type": "agent.list" } | { "type": "agent.refresh" } | { "type": "agent.action", "payload": { agentId: string, actionId: string, } } | { "type": "agent.reload", "payload": { agentId: string, } } | { "type": "agent.reset", "payload": { agentId: string, } } | { "type": "agent.test", "payload": { agentId: string, live: boolean, } } | { "type": "agent.requests" } | { "type": "agent.requestAnswer", "payload": { agentId: string, requestId: string, outcome: AgentRequestOutcome, } } | { "type": "session.list", "payload": { workspaceId: string | null, includeArchived: boolean, lean: boolean, } } | { "type": "session.get", "payload": { sessionId: string, 
 /**
  * Metadata and current state only; replies with Session, not Snapshot.
  */
@@ -1561,6 +1553,17 @@ export type SessionContext = { source: SessionReadSource, coverage: HistoryCover
  * the native execution queue or grants permission to wake a paused Session.
  */
 export type SessionCoordinationSummary = { source: string, taskId: string | null, active: boolean, pending: number, ready: number, unknown: number, updatedAtMs: number, stale: boolean, };
+
+/**
+ * Inputs shared by session creation and its durable receipt lookup.
+ */
+export type SessionCreateArgs = { creationId?: string, workspaceId: string, title: string | null, 
+/**
+ * Relative to the workspace root or an absolute path within its folders.
+ */
+cwd: string | null, } & ({ agentId: string, modelId: string | null, effortId?: string, fast?: boolean, modeId: string | null, runtimeValues?: { [key in string]?: string }, } | { tags: Array<string>, mediaTags: Array<string>, });
+
+export type SessionCreationReceipt = { workspaceId: string, sessionId: string, };
 
 /**
  * Resolves an explicit configuration or tags against current machine settings.
