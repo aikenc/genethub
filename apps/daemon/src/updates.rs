@@ -1041,6 +1041,7 @@ mod tests {
         let bytes = Box::pin(crate::router::views::execute_action(
             &state,
             &crate::authz::Principal::LocalUser,
+            genehub_proto::TransportKind::Loopback,
             genehub_proto::registry::NativeAction::UpdateCheck(genehub_proto::UpdateComponent::App),
         )).await.expect("an app check answers");
         let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

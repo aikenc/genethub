@@ -321,19 +321,14 @@ describe("Qwen3 speech review flow", () => {
       if (request.type === "speech.context.preview") {
         return { type: "speechContext", data: context };
       }
-      if (request.type === "speech.feedback.record") {
-        return {
-          type: "speechFeedbackReceipt",
-          data: {
-            stored: true,
-            learnedTerms: ["GeneHub"],
-            relativePath: ".genethub/speech/preferences.jsonl",
-          },
-        };
-      }
       throw new Error(`unexpected ${request.type}`);
     });
-    const client = { call, readScope: async (type: string) => {
+    const recordFeedback = vi.fn(async (_name: string, _args: unknown) => ({
+      stored: true,
+      learnedTerms: ["GeneHub"],
+      relativePath: ".genethub/speech/preferences.jsonl",
+    }));
+    const client = { act: recordFeedback, readScope: async (type: string) => {
       const reply = await call({ type });
       if (reply?.type !== "speechContext" && reply?.type !== "speechCapabilities") throw new Error("speech view fixture missing");
       return reply.data;
@@ -390,7 +385,7 @@ describe("Qwen3 speech review flow", () => {
         firstSegment.uncertainSpans[0],
       ),
     );
-    expect(call.mock.calls.some(([request]) => request.type === "speech.feedback.record")).toBe(false);
+    expect(recordFeedback).not.toHaveBeenCalled();
 
     await act(async () =>
       result.current.selectSegmentCandidate(
@@ -405,27 +400,25 @@ describe("Qwen3 speech review flow", () => {
       s1: "s1-c2",
       s2: "s2-c1",
     });
-    expect(call).toHaveBeenCalledWith(
+    expect(recordFeedback).toHaveBeenCalledWith(
+      "speech.feedback.record",
       expect.objectContaining({
-        type: "speech.feedback.record",
-        payload: expect.objectContaining({
-          workspaceId: "workspace-1",
-          candidates: firstSegment.candidates,
-          selectedCandidateId: "s1-c2",
-          rejectedCandidateId: "s1-c1",
-          scope: {
-            level: "span",
-            utteranceText: `${firstAlternative}${secondDefault}`,
-            segmentId: "s1",
-            segmentStartMs: 0,
-            segmentEndMs: 400,
-            precedingText: "",
-            followingText: secondDefault,
-            uncertainSpanId: "span-model",
-            spanStartChar: 0,
-            spanEndChar: Array.from("基因 Hub").length,
-          },
-        }),
+        workspaceId: "workspace-1",
+        requestId: completed.requestId,
+        selectedCandidateId: "s1-c2",
+        rejectedCandidateId: "s1-c1",
+        scope: {
+          level: "span",
+          utteranceText: `${firstAlternative}${secondDefault}`,
+          segmentId: "s1",
+          segmentStartMs: 0,
+          segmentEndMs: 400,
+          precedingText: "",
+          followingText: secondDefault,
+          uncertainSpanId: "span-model",
+          spanStartChar: 0,
+          spanEndChar: Array.from("基因 Hub").length,
+        },
       }),
     );
     expect(result.current.notice).toContain("preferences.jsonl");
@@ -438,19 +431,15 @@ describe("Qwen3 speech review flow", () => {
       ),
     );
     expect(commit).toHaveBeenLastCalledWith(snapshot, `${firstAlternative}${secondAlternative}`);
-    const feedbackCalls = call.mock.calls.filter(
-      ([request]) => request.type === "speech.feedback.record",
-    );
-    expect(feedbackCalls).toHaveLength(2);
-    expect(feedbackCalls[1]![0]).toEqual(
+    expect(recordFeedback).toHaveBeenCalledTimes(2);
+    expect(recordFeedback).toHaveBeenNthCalledWith(2,
+      "speech.feedback.record",
       expect.objectContaining({
-        payload: expect.objectContaining({
-          selectedCandidateId: "s2-c2",
-          rejectedCandidateId: "s2-c1",
-          scope: expect.objectContaining({
-            precedingText: firstAlternative,
-            followingText: "",
-          }),
+        selectedCandidateId: "s2-c2",
+        rejectedCandidateId: "s2-c1",
+        scope: expect.objectContaining({
+          precedingText: firstAlternative,
+          followingText: "",
         }),
       }),
     );
@@ -462,7 +451,7 @@ describe("Qwen3 speech review flow", () => {
         secondSegment.uncertainSpans[0],
       ),
     );
-    expect(call.mock.calls.filter(([request]) => request.type === "speech.feedback.record")).toHaveLength(2);
+    expect(recordFeedback).toHaveBeenCalledTimes(2);
   });
 
   it("sends real PCM through the protocol Stub and never records its invented candidates", async () => {
@@ -529,7 +518,8 @@ describe("Qwen3 speech review flow", () => {
       }
       throw new Error(`unexpected ${request.type}`);
     });
-    const client = { call, readScope: async (type: string) => {
+    const recordFeedback = vi.fn();
+    const client = { act: recordFeedback, readScope: async (type: string) => {
       const reply = await call({ type });
       if (reply?.type !== "speechContext" && reply?.type !== "speechCapabilities") throw new Error("speech view fixture missing");
       return reply.data;
@@ -564,7 +554,7 @@ describe("Qwen3 speech review flow", () => {
       { text: "", selectionStart: 0, selectionEnd: 0 },
       completed.candidates[1]!.text,
     );
-    expect(call.mock.calls.some(([request]) => request.type === "speech.feedback.record")).toBe(false);
+    expect(recordFeedback).not.toHaveBeenCalled();
     expect(result.current.notice).toContain("不会写入训练数据");
   });
 });

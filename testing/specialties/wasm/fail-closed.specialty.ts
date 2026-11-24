@@ -3,6 +3,7 @@ import { chmodSync, copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import {
+  act,
   BlockedError,
   defineSpecialty,
   genetEnv,
@@ -115,6 +116,14 @@ defineSpecialty(
       const reply = await opened.client.readScope<SpeechCapabilities>("speech-capabilities");
       t.assertions.assert(Date.now() - began < 5_000, "speech.capabilities blocked the guest");
       t.assertions.assert(typeof reply.protocolVersion === "number" && typeof reply.runtime?.id === "string", "speech-capabilities returned an invalid runtime");
+      const runtime = await act(opened.client, "speech.runtime.configure", {});
+      t.assertions.assert(runtime?.protocolVersion === reply.protocolVersion, "local unregister lost its capabilities result");
+      await act(opened.client, "speech.settings.setQwen3", {
+        stubEnabled: true, contextEnabled: true, pinnedTerms: ["GeneHub"], languageHints: ["zh"],
+        collectCorrections: false,
+      });
+      const stub = await opened.client.readScope<SpeechCapabilities>("speech-capabilities");
+      t.assertions.assert(stub.runtime.implementation === "stub", "live preference change did not select the Stub");
       const context = await opened.client.readScope<SpeechContextPack>("speech.context.preview", {
         workspaceId: opened.workspaceId, draft: "请检查现有项目",
       });

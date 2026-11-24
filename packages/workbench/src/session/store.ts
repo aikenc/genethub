@@ -2004,7 +2004,7 @@ return create<WorkbenchState>((set, get) => ({
     }));
   },
 
-  setSpeechQwen3: payload => withNotice(set, () => require_(get().client).call({type: "speech.settings.setQwen3", payload})),
+  setSpeechQwen3: payload => withNotice(set, () => require_(get().client).act("speech.settings.setQwen3", payload)),
 
   async probeSpeechRuntime() {
     set({ notice: null });

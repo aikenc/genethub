@@ -1117,7 +1117,7 @@ inputModalities?: Array<string>,
  */
 supportsFast: boolean, };
 
-export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "fileAccess.configure", "payload": FileAccessConfigureArgs } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "access.request", "payload": AccessRequestArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null } | { "type": "hub.pair", "payload": HubEnrollment } | { "type": "hub.trial", "payload": HubEnrollment } | { "type": "hub.claimLink", "payload": null } | { "type": "hub.connect", "payload": HubConnectionTarget } | { "type": "hub.unpair", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs } | { "type": "session.interrupt", "payload": SessionQuery } | { "type": "session.close", "payload": SessionQuery } | { "type": "session.delete", "payload": SessionQuery } | { "type": "session.drafts.replace", "payload": SessionDraftsArgs } | { "type": "session.previewAnnotations.edit", "payload": SessionChange<PreviewAnnotationEdit> } | { "type": "session.configure", "payload": SessionChange<SessionRuntimeChange> } | { "type": "session.route", "payload": SessionRouteArgs } | { "type": "session.switchAgent", "payload": SessionSwitchAgentArgs } | { "type": "session.updateMeta", "payload": SessionMetaUpdateArgs } | { "type": "workspace.open", "payload": WorkspaceOpenArgs } | { "type": "workspace.addRoot", "payload": WorkspaceAddRootArgs } | { "type": "workspace.rename", "payload": WorkspaceRenameArgs } | { "type": "workspace.lifecycle", "payload": WorkspaceLifecycleArgs } | { "type": "agent.refresh", "payload": null } | { "type": "agent.action", "payload": AgentActionArgs } | { "type": "agent.restart", "payload": AgentRestartArgs } | { "type": "agent.test", "payload": AgentTestArgs } | { "type": "agent.requestAnswer", "payload": AgentRequestAnswerArgs } | { "type": "session.ask", "payload": SessionQuestionArgs } | { "type": "session.respondPermission", "payload": PermissionAnswerArgs } | { "type": "session.send", "payload": SessionSendArgs } | { "type": "file.edit", "payload": FileMutationArgs } | { "type": "git.commit", "payload": GitCommitArgs } | { "type": "directory.mkdir", "payload": DirectoryMkdirArgs };
+export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "fileAccess.configure", "payload": FileAccessConfigureArgs } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "access.request", "payload": AccessRequestArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null } | { "type": "hub.pair", "payload": HubEnrollment } | { "type": "hub.trial", "payload": HubEnrollment } | { "type": "hub.claimLink", "payload": null } | { "type": "hub.connect", "payload": HubConnectionTarget } | { "type": "hub.unpair", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs } | { "type": "session.interrupt", "payload": SessionQuery } | { "type": "session.close", "payload": SessionQuery } | { "type": "session.delete", "payload": SessionQuery } | { "type": "session.drafts.replace", "payload": SessionDraftsArgs } | { "type": "session.previewAnnotations.edit", "payload": SessionChange<PreviewAnnotationEdit> } | { "type": "session.configure", "payload": SessionChange<SessionRuntimeChange> } | { "type": "session.route", "payload": SessionRouteArgs } | { "type": "session.switchAgent", "payload": SessionSwitchAgentArgs } | { "type": "session.updateMeta", "payload": SessionMetaUpdateArgs } | { "type": "workspace.open", "payload": WorkspaceOpenArgs } | { "type": "workspace.addRoot", "payload": WorkspaceAddRootArgs } | { "type": "workspace.rename", "payload": WorkspaceRenameArgs } | { "type": "workspace.lifecycle", "payload": WorkspaceLifecycleArgs } | { "type": "agent.refresh", "payload": null } | { "type": "agent.action", "payload": AgentActionArgs } | { "type": "agent.restart", "payload": AgentRestartArgs } | { "type": "agent.test", "payload": AgentTestArgs } | { "type": "agent.requestAnswer", "payload": AgentRequestAnswerArgs } | { "type": "session.ask", "payload": SessionQuestionArgs } | { "type": "session.respondPermission", "payload": PermissionAnswerArgs } | { "type": "session.send", "payload": SessionSendArgs } | { "type": "file.edit", "payload": FileMutationArgs } | { "type": "git.commit", "payload": GitCommitArgs } | { "type": "directory.mkdir", "payload": DirectoryMkdirArgs } | { "type": "speech.settings.setQwen3", "payload": SpeechPreferences } | { "type": "speech.runtime.configure", "payload": SpeechRuntimeChange } | { "type": "speech.feedback.record", "payload": SpeechSelection };
 
 /**
  * How a peer proves possession of an end-to-end secret during carrier setup.
@@ -1394,19 +1394,9 @@ export type RemoteAccessChannel = { id: number, url: string, online: boolean, };
 /**
  * Successful payloads, one per request that returns something.
  */
-export type Reply = { "type": "previewFeedback", "data": PreviewFeedbackResponse } | { "type": "speechCapabilities", "data": SpeechCapabilities } | { "type": "speechFeedbackReceipt", "data": SpeechFeedbackReceipt } | { "type": "session", "data": SessionSummary } | { "type": "forkTransfer", "data": ForkTransfer } | { "type": "blobs", "data": Array<BlobPayload> } | { "type": "sessionArtifactUpload", "data": SessionArtifactUpload } | { "type": "sessionArtifact", "data": SessionArtifactBundle } | { "type": "ack" };
+export type Reply = { "type": "previewFeedback", "data": PreviewFeedbackResponse } | { "type": "session", "data": SessionSummary } | { "type": "forkTransfer", "data": ForkTransfer } | { "type": "blobs", "data": Array<BlobPayload> } | { "type": "sessionArtifactUpload", "data": SessionArtifactUpload } | { "type": "sessionArtifact", "data": SessionArtifactBundle } | { "type": "ack" };
 
-export type Request = { "type": "preview.feedback", "payload": PreviewFeedbackRequest } | { "type": "blob.read", "payload": { sessionId: string, blobs: Array<BlobRef>, } } | { "type": "session.artifact.begin", "payload": { sessionId: string, files: Array<SessionArtifactFile>, metadata: JsonValue, } } | { "type": "session.artifact.chunk", "payload": { sessionId: string, uploadId: string, fileIndex: number, offset: number, dataBase64: string, } } | { "type": "session.artifact.finish", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.artifact.abort", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.fork", "payload": { sessionId: string, turnId: string, } & ({ target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, }) } | { "type": "session.forkExport", "payload": { sessionId: string, turnId: string, } } | { "type": "session.forkImport", "payload": { transfer: ForkTransfer, } & ({ target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, }) } | { "type": "session.import", "payload": { workspaceId: string, candidateId: string, } } | { "type": "speech.settings.setQwen3", "payload": { 
-/**
- * Selects the deterministic no-model protocol Stub. Optional so an
- * older client changing prompt terms does not change runtime mode.
- */
-stubEnabled?: boolean, contextEnabled: boolean, pinnedTerms: Array<string>, languageHints: Array<string>, collectCorrections: boolean, 
-/**
- * Required when changing project-local correction consent. Optional
- * for wire compatibility with clients that only change prompt terms.
- */
-workspaceId?: string, } } | { "type": "speech.runtime.configure", "payload": { command: string | null, args: Array<string>, } } | { "type": "speech.feedback.record", "payload": { workspaceId: string, requestId: string, contextSnapshotId: string, candidates: Array<SpeechCandidate>, selectedCandidateId: string, rejectedCandidateId?: string, scope?: SpeechFeedbackScope, scoreKind: SpeechScoreKind, } };
+export type Request = { "type": "preview.feedback", "payload": PreviewFeedbackRequest } | { "type": "blob.read", "payload": { sessionId: string, blobs: Array<BlobRef>, } } | { "type": "session.artifact.begin", "payload": { sessionId: string, files: Array<SessionArtifactFile>, metadata: JsonValue, } } | { "type": "session.artifact.chunk", "payload": { sessionId: string, uploadId: string, fileIndex: number, offset: number, dataBase64: string, } } | { "type": "session.artifact.finish", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.artifact.abort", "payload": { sessionId: string, uploadId: string, } } | { "type": "session.fork", "payload": { sessionId: string, turnId: string, } & ({ target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, }) } | { "type": "session.forkExport", "payload": { sessionId: string, turnId: string, } } | { "type": "session.forkImport", "payload": { transfer: ForkTransfer, } & ({ target?: ForkTarget, } | { workspaceId: string, tags: Array<string>, }) } | { "type": "session.import", "payload": { workspaceId: string, candidateId: string, } };
 
 /**
  * Whether text outside the retained GeneHub window can be read again.
@@ -2052,6 +2042,11 @@ export type SpeechNBestCapabilities = { maxCandidates: number, scoreKind: Speech
  */
 export type SpeechPartial = { requestId: string, revision: number, text: string, audioEndMs: number, stablePrefixChars: number, };
 
+/**
+ * Change prompt preferences and optional project-local correction consent.
+ */
+export type SpeechPreferences = { stubEnabled?: boolean, contextEnabled: boolean, pinnedTerms: Array<string>, languageHints: Array<string>, collectCorrections: boolean, workspaceId?: string, };
+
 export type SpeechReady = { requestId: string, runtimeId: string, modelId: string, contextRevision: number, };
 
 /**
@@ -2061,6 +2056,11 @@ export type SpeechReady = { requestId: string, runtimeId: string, modelId: strin
  * the GeneHub distribution.
  */
 export type SpeechRuntimeCapabilities = { schema: string, speechProtocolVersion: number, runtime: SpeechRuntimeDescriptor, audio: Array<SpeechAudioFormat>, languages: Array<string>, maxLanguageHints: number, maxDurationMs: number, nBest: SpeechNBestCapabilities, segmentation: SpeechSegmentationCapabilities, };
+
+/**
+ * Register or remove the trusted machine-local adapter.
+ */
+export type SpeechRuntimeChange = { command?: string, args?: Array<string>, };
 
 export type SpeechRuntimeDescriptor = { id: string, model: string, label: string, 
 /**
@@ -2091,6 +2091,11 @@ export type SpeechSegmentationCapabilities = { maxSegments: number,
  * audio is arriving. Segments and candidate review remain final-only.
  */
 partialResults: boolean, localNBest: boolean, uncertainSpans: boolean, };
+
+/**
+ * A deliberate candidate selection from the completed transcription.
+ */
+export type SpeechSelection = { workspaceId: string, requestId: string, selectedCandidateId: string, rejectedCandidateId?: string, scope?: SpeechFeedbackScope, };
 
 /**
  * Machine-local Qwen3 prompt and preference settings.

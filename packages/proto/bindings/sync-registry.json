@@ -66,7 +66,10 @@
       "session.send",
       "file.edit",
       "git.commit",
-      "directory.mkdir"
+      "directory.mkdir",
+      "speech.settings.setQwen3",
+      "speech.runtime.configure",
+      "speech.feedback.record"
     ],
     "receipts": {
       "agentSpace.configure": "actionId",
@@ -119,7 +122,10 @@
       "session.send",
       "file.edit",
       "git.commit",
-      "directory.mkdir"
+      "directory.mkdir",
+      "speech.settings.setQwen3",
+      "speech.runtime.configure",
+      "speech.feedback.record"
     ],
     "subjects": [
       [
@@ -231,5 +237,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 56
+  "webProtocol": 57
 }

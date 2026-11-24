@@ -351,31 +351,24 @@ export function useSpeechInput({
       return;
     }
     try {
-      const reply = await operation.target.client.call({
-        type: "speech.feedback.record",
-        payload: {
-          workspaceId: operation.target.workspaceId,
-          requestId: operation.completed.requestId,
-          contextSnapshotId: operation.completed.contextSnapshotId,
-          candidates: operation.completed.candidates,
-          selectedCandidateId: known.candidateId,
-          scoreKind: operation.completed.scoreKind,
-        },
+      const receipt = await operation.target.client.act("speech.feedback.record", {
+        workspaceId: operation.target.workspaceId,
+        requestId: operation.completed.requestId,
+        selectedCandidateId: known.candidateId,
       });
       if (review.current !== operation || operation.selectionRevision !== selectionRevision) return;
-      if (reply?.type !== "speechFeedbackReceipt") return;
       setNotice(
-        reply.data.stored
-          ? `已采用候选 ${known.rank}；偏好已保存到 ${reply.data.relativePath ?? ".genethub/speech"}`
+        receipt.stored
+          ? `已采用候选 ${known.rank}；偏好已保存到 ${receipt.relativePath ?? ".genethub/speech"}`
           : `已采用候选 ${known.rank}；本地纠正收集未开启`,
       );
       emitSpeechDiagnostic({
         action: "feedback_recorded",
         requestId: operation.completed.requestId,
         stage: "review",
-        stored: reply.data.stored,
+        stored: receipt.stored,
         scope: "utterance",
-        ...(reply.data.feedbackId ? { feedbackId: reply.data.feedbackId } : {}),
+        ...(receipt.feedbackId ? { feedbackId: receipt.feedbackId } : {}),
       });
     } catch (error) {
       if (review.current !== operation || operation.selectionRevision !== selectionRevision) return;
@@ -442,48 +435,41 @@ export function useSpeechInput({
     }
 
     try {
-      const reply = await operation.target.client.call({
-        type: "speech.feedback.record",
-        payload: {
-          workspaceId: operation.target.workspaceId,
-          requestId: operation.completed.requestId,
-          contextSnapshotId: operation.completed.contextSnapshotId,
-          candidates: knownSegment.candidates,
-          selectedCandidateId: known.candidateId,
-          ...(rejectedCandidateId ? { rejectedCandidateId } : {}),
-          scope: {
-            level: knownSpan ? "span" : "segment",
-            utteranceText: transcript,
-            segmentId: knownSegment.segmentId,
-            segmentStartMs: knownSegment.startMs,
-            segmentEndMs: knownSegment.endMs,
-            precedingText: segmentTexts.slice(0, segmentIndex).join(""),
-            followingText: segmentTexts.slice(segmentIndex + 1).join(""),
-            ...(knownSpan
-              ? {
-                  uncertainSpanId: knownSpan.spanId,
-                  spanStartChar: knownSpan.startChar,
-                  spanEndChar: knownSpan.endChar,
-                }
-              : {}),
-          },
-          scoreKind: operation.completed.scoreKind,
+      const receipt = await operation.target.client.act("speech.feedback.record", {
+        workspaceId: operation.target.workspaceId,
+        requestId: operation.completed.requestId,
+        selectedCandidateId: known.candidateId,
+        ...(rejectedCandidateId ? { rejectedCandidateId } : {}),
+        scope: {
+          level: knownSpan ? "span" : "segment",
+          utteranceText: transcript,
+          segmentId: knownSegment.segmentId,
+          segmentStartMs: knownSegment.startMs,
+          segmentEndMs: knownSegment.endMs,
+          precedingText: segmentTexts.slice(0, segmentIndex).join(""),
+          followingText: segmentTexts.slice(segmentIndex + 1).join(""),
+          ...(knownSpan
+            ? {
+                uncertainSpanId: knownSpan.spanId,
+                spanStartChar: knownSpan.startChar,
+                spanEndChar: knownSpan.endChar,
+              }
+            : {}),
         },
       });
       if (review.current !== operation || operation.selectionRevision !== selectionRevision) return;
-      if (reply?.type !== "speechFeedbackReceipt") return;
       setNotice(
-        reply.data.stored
-          ? `已更新第 ${segmentIndex + 1} 段；分段偏好已保存到 ${reply.data.relativePath ?? ".genethub/speech"}`
+        receipt.stored
+          ? `已更新第 ${segmentIndex + 1} 段；分段偏好已保存到 ${receipt.relativePath ?? ".genethub/speech"}`
           : `已更新第 ${segmentIndex + 1} 段；本地纠正收集未开启`,
       );
       emitSpeechDiagnostic({
         action: "feedback_recorded",
         requestId: operation.completed.requestId,
         stage: "review",
-        stored: reply.data.stored,
+        stored: receipt.stored,
         scope: knownSpan ? "span" : "segment",
-        ...(reply.data.feedbackId ? { feedbackId: reply.data.feedbackId } : {}),
+        ...(receipt.feedbackId ? { feedbackId: receipt.feedbackId } : {}),
       });
     } catch (error) {
       if (review.current !== operation || operation.selectionRevision !== selectionRevision) return;

@@ -1120,7 +1120,7 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
         let mut request = match call {
             CallOperation::Legacy(request) => request,
             CallOperation::Native(action) => {
-                return router::views::execute_action(&services.state, &caller, action).await
+                return router::views::execute_action(&services.state, &caller, services.access.transport, action).await
             }
         };
         if let Request::PreviewFeedback(feedback) = request.as_mut() {
@@ -1135,7 +1135,6 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
         }
         router::handle_in_workspace(
             &services.state,
-            services.access.transport,
             &caller,
             Some(&services.access),
             *request,

@@ -1166,8 +1166,8 @@ commands! {
     "speech.runtime.register" (LocalOnly, Write) => "genet speech runtime register --command <absolute-path> [--arg <value>...]", {
         command: Text = "--command" @ ["$comment" => "an absolute executable path; never resolved through PATH or a shell"],
         args: RawTexts = "--arg" @ ["maxItems" => 32],
-    }, [ command ] calls "speech.runtime.configure" => { AliasResult::Data("speechCapabilities", "") };
-    "speech.runtime.unregister" (LocalOnly, Write) => "genet speech runtime unregister", {}, [] calls "speech.runtime.configure" => { AliasResult::Data("speechCapabilities", "") };
+    }, [ command ] calls "speech.runtime.configure" => { AliasResult::Data("action", "") };
+    "speech.runtime.unregister" (LocalOnly, Write) => "genet speech runtime unregister", {}, [] calls "speech.runtime.configure" => { AliasResult::Data("action", "") };
     "sync" (Routable, ReadStream) => "genet sync <scope> [--query JSON] [--watch]", { scope: Text, query: Any, watch: Flag }, [ scope ];
     "call" (Routable, Write) => "genet call <name> [--args JSON] [--op-id ID] [--if-token TOKEN]", { name: Text, args: Any, opId: Text, ifToken: Any }, [ name ];
     "stream" (Routable, WriteStream) => "genet stream <method> [--args JSON]", { method: Choices(&["live", "shell.run", "file.read", "pty"]), args: Any }, [ method ];

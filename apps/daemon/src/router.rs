@@ -102,7 +102,6 @@ pub(crate) fn protocol_failure(error: anyhow::Error) -> ProtocolError {
 
 pub(crate) async fn handle_in_workspace(
     state: &Shared,
-    transport: TransportKind,
     caller: &crate::authz::Principal,
     peer: Option<&crate::dataplane::endpoint::PeerAccess>,
     request: Request,
@@ -114,7 +113,7 @@ pub(crate) async fn handle_in_workspace(
         );
     }
     let operation = diagnostic_operation(&request);
-    let handled = dispatch(state, transport, caller, peer, request).await;
+    let handled = dispatch(state, caller, peer, request).await;
     if let Some(operation) = operation {
         record_operation(state, operation, &handled);
     }
@@ -956,7 +955,6 @@ use crate::client_debug::debug_client;
 
 async fn dispatch(
     state: &Shared,
-    transport: TransportKind,
     caller: &crate::authz::Principal,
     peer: Option<&crate::dataplane::endpoint::PeerAccess>,
     request: Request,
@@ -1050,67 +1048,39 @@ async fn dispatch(
                 .await
                 .map(Box::new).map(Reply::Session).map_err(protocol_failure)
         }).await,
-
-        Request::SpeechSettingsSetQwen3 {
-            stub_enabled,
-            context_enabled,
-            pinned_terms,
-            language_hints,
-            collect_corrections,
-            workspace_id,
-        } => Box::pin(async move {
-            state
-                .set_qwen3_speech(
-                    stub_enabled,
-                    context_enabled,
-                    pinned_terms,
-                    language_hints,
-                    collect_corrections,
-                    workspace_id,
-                )
-                .await
-                .map(|()| Reply::Ack).map_err(protocol_failure)
-        }).await,
-
-        Request::SpeechRuntimeConfigure { command, args } => Box::pin(async move {
-            if transport != TransportKind::Loopback {
-                rejected(
-                    ErrorCode::Forbidden,
-                    "语音 runtime 只能由这台电脑上的本地用户注册或移除",
-                )
-            } else {
-                state.configure_speech_runtime(command, args).await
-                    .map(Reply::SpeechCapabilities).map_err(protocol_failure)
-            }
-        }).await,
-
-        Request::SpeechFeedbackRecord {
-            workspace_id,
-            request_id,
-            context_snapshot_id: _,
-            candidates: _,
-            selected_candidate_id,
-            rejected_candidate_id,
-            scope,
-            score_kind: _,
-        } => Box::pin(async move {
-            match crate::speech::record_feedback_for_state(
-                state,
-                crate::speech::FeedbackSubmission {
-                    workspace_id,
-                    request_id,
-                    selected_candidate_id,
-                    rejected_candidate_id,
-                    scope,
-                },
-            )
-            .await
-            {
-                Ok(receipt) => Ok(Reply::SpeechFeedbackReceipt(receipt)),
-                Err(error) => failed(error),
-            }
-        }).await,
     }
+}
+
+async fn configure_speech_preferences(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: genehub_proto::SpeechPreferences,
+) -> Result<(), ProtocolError> {
+    state.set_qwen3_speech(args.stub_enabled, args.context_enabled, args.pinned_terms,
+        args.language_hints, args.collect_corrections, args.workspace_id)
+        .await.map_err(protocol_failure)
+}
+
+async fn configure_speech_runtime(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: genehub_proto::SpeechRuntimeChange,
+) -> Result<genehub_proto::SpeechCapabilities, ProtocolError> {
+    state.configure_speech_runtime(args.command, args.args.unwrap_or_default()).await.map_err(protocol_failure)
+}
+
+async fn record_speech_feedback(
+    state: &Shared,
+    _: &crate::authz::Principal,
+    args: Box<genehub_proto::SpeechSelection>,
+) -> Result<genehub_proto::SpeechFeedbackReceipt, ProtocolError> {
+    crate::speech::record_feedback_for_state(state, crate::speech::FeedbackSubmission {
+        workspace_id: args.workspace_id,
+        request_id: args.request_id,
+        selected_candidate_id: args.selected_candidate_id,
+        rejected_candidate_id: args.rejected_candidate_id,
+        scope: args.scope,
+    }).await.map_err(protocol_failure)
 }
 
 macro_rules! session_control {

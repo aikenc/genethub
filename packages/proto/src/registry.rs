@@ -177,6 +177,9 @@ macro_rules! native_sync_actions {
             "file.edit" => (FileEdit, FileMutationArgs, edit_workspace_files, "", false => ());
             "git.commit" => (GitCommit, GitCommitArgs, commit_workspace, "", false => String);
             "directory.mkdir" => (DirectoryMkdir, DirectoryMkdirArgs, create_directory, "", false => ());
+            "speech.settings.setQwen3" => (SpeechPreferences, SpeechPreferences, configure_speech_preferences, "", false => ());
+            "speech.runtime.configure" => (SpeechRuntimeConfigure, SpeechRuntimeChange, configure_speech_runtime, "", false, Loopback "语音 runtime 只能由这台电脑上的本地用户注册或移除" => SpeechCapabilities);
+            "speech.feedback.record" => (SpeechFeedbackRecord, Box<SpeechSelection>, record_speech_feedback, "", false => SpeechFeedbackReceipt);
         }
     };
 }
@@ -189,7 +192,7 @@ macro_rules! result_name {
 }
 
 macro_rules! register_actions {
-    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(=> $output:ty)?);)+) => {
+    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $(=> $output:ty)?);)+) => {
         #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
         #[serde(tag = "type", content = "payload")]
         #[ts(export, export_to = "index.ts")]
@@ -214,7 +217,7 @@ use crate::{
     DeviceRevokeArgs, DirectoryMkdirArgs, FileAccessConfigureArgs, FileMutationArgs, GitCommitArgs, HubConnectionTarget, HubEnrollment,
     PermissionAnswerArgs, ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
     SessionCreateArgs, SessionDraftsArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuestionArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs, SessionSendArgs,
-    SessionSwitchAgentArgs, UpdateComponent, WorkspaceAddRootArgs,
+    SessionSwitchAgentArgs, SpeechPreferences, SpeechRuntimeChange, SpeechSelection, UpdateComponent, WorkspaceAddRootArgs,
     WorkspaceLifecycleArgs, WorkspaceOpenArgs, WorkspaceRenameArgs,
 };
 native_sync_actions!(register_actions);
@@ -274,7 +277,7 @@ mod tests {
             };
         }
         macro_rules! actions {
-            ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(=> $output:ty)?);)+) => {
+            ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $(=> $output:ty)?);)+) => {
                 vec![$($({
                     types.visit::<$output>();
                     format!("  {:?}: {};", $name, <$output as TS>::name())

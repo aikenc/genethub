@@ -6,7 +6,7 @@ use ts_rs::TS;
 
 use crate::domain::*;
 use crate::event::PermissionOutcome;
-use crate::speech::*;
+use crate::speech::SpeechFeedbackScope;
 use crate::timeline::Attachment;
 
 /// The generation numbers live in `genehub-identity` so that a build which only
@@ -130,45 +130,6 @@ pub enum Request {
         workspace_id: String,
         candidate_id: String,
     },
-    #[serde(rename = "speech.settings.setQwen3", rename_all = "camelCase")]
-    SpeechSettingsSetQwen3 {
-        /// Selects the deterministic no-model protocol Stub. Optional so an
-        /// older client changing prompt terms does not change runtime mode.
-        #[ts(optional)]
-        stub_enabled: Option<bool>,
-        context_enabled: bool,
-        pinned_terms: Vec<String>,
-        language_hints: Vec<String>,
-        collect_corrections: bool,
-        /// Required when changing project-local correction consent. Optional
-        /// for wire compatibility with clients that only change prompt terms.
-        #[ts(optional)]
-        workspace_id: Option<String>,
-    },
-    /// Registers or removes the one trusted machine-local community adapter.
-    /// The daemon accepts this mutation only over its loopback transport.
-    #[serde(rename = "speech.runtime.configure", rename_all = "camelCase")]
-    SpeechRuntimeConfigure {
-        command: Option<String>,
-        #[serde(default)]
-        args: Vec<String>,
-    },
-    /// Records an explicit human choice among one Qwen3 N-best result. New
-    /// clients send segment/span scope and the immediately rejected candidate;
-    /// both remain optional for compatibility with utterance-only clients.
-    #[serde(rename = "speech.feedback.record", rename_all = "camelCase")]
-    SpeechFeedbackRecord {
-        workspace_id: String,
-        request_id: String,
-        context_snapshot_id: String,
-        candidates: Vec<SpeechCandidate>,
-        selected_candidate_id: String,
-        #[ts(optional)]
-        rejected_candidate_id: Option<String>,
-        #[ts(optional)]
-        scope: Option<SpeechFeedbackScope>,
-        score_kind: SpeechScoreKind,
-    },
 
 }
 
@@ -185,6 +146,34 @@ macro_rules! action_arguments {
 }
 
 action_arguments! {
+    /// Change prompt preferences and optional project-local correction consent.
+    SpeechPreferences {
+        #[ts(optional)]
+        pub stub_enabled: Option<bool>,
+        pub context_enabled: bool,
+        pub pinned_terms: Vec<String>,
+        pub language_hints: Vec<String>,
+        pub collect_corrections: bool,
+        #[ts(optional)]
+        pub workspace_id: Option<String>,
+    }
+    /// Register or remove the trusted machine-local adapter.
+    SpeechRuntimeChange {
+        #[ts(optional)]
+        pub command: Option<String>,
+        #[ts(optional)]
+        pub args: Option<Vec<String>>,
+    }
+    /// A deliberate candidate selection from the completed transcription.
+    SpeechSelection {
+        pub workspace_id: String,
+        pub request_id: String,
+        pub selected_candidate_id: String,
+        #[ts(optional)]
+        pub rejected_candidate_id: Option<String>,
+        #[ts(optional)]
+        pub scope: Option<SpeechFeedbackScope>,
+    }
     SessionQuery {
         pub session_id: String,
     }
@@ -398,8 +387,6 @@ pub enum WorkspaceLifecycle {
 #[ts(export, export_to = "index.ts")]
 pub enum Reply {
     PreviewFeedback(crate::PreviewFeedbackResponse),
-    SpeechCapabilities(SpeechCapabilities),
-    SpeechFeedbackReceipt(SpeechFeedbackReceipt),
     Session(Box<SessionSummary>),
     ForkTransfer(ForkTransfer),
     Blobs(Vec<BlobPayload>),
