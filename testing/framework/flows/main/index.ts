@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { userInfo } from "node:os";
 import path from "node:path";
 
-import type { DeviceCredential, Reply } from "@genehub/proto";
+import type { AgentInfo, DeviceCredential } from "@genehub/proto";
 
 import type { MockLlmHandle } from "../../../infrastructure/public.ts";
 import { BlockedError } from "../../../infrastructure/public.ts";
@@ -483,18 +483,18 @@ export async function requireAgentReady(
   client: ProductSession["client"],
   agentId: string,
   timeoutMs = 30_000,
-): Promise<Extract<Reply, { type: "agents" }>["data"][number]> {
-  let reply = await client.call({ type: "agent.refresh" });
+): Promise<AgentInfo> {
+  const reply = await client.call({ type: "agent.refresh" });
+  if (reply?.type !== "ack") throw new Error(`agent refresh returned ${reply?.type}`);
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    if (reply?.type !== "agents") throw new Error(`agent listing returned ${reply?.type}`);
-    const agent = reply.data.find((item) => item.id === agentId);
+    const agents = await client.readObject<AgentInfo[]>("agents");
+    const agent = agents.find((item) => item.id === agentId);
     if (agent?.probe.state === "ready") return agent;
     if (Date.now() >= deadline) {
       throw new BlockedError(`${agentId} agent is not ready: ${JSON.stringify(agent?.probe)} ${agent?.message ?? ""}`);
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
-    reply = await client.call({ type: "agent.list" });
   }
 }
 

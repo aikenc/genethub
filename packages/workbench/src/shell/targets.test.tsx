@@ -245,12 +245,11 @@ describe("switching from the sidebar", () => {
         observeObject: () => () => {},
         onEvent: () => () => {},
         onPty: () => () => {},
-        readObject: async () => ({presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor(remote ? "claude" : "codex")}),
+        readObject: async (scope: string) => scope === "agents" ? [agent(remote ? "claude" : "codex", !remote)]
+          : {presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor(remote ? "claude" : "codex")},
         call: async (request: Request): Promise<Reply | null> => {
           calls.push(request);
           switch (request.type) {
-            case "agent.list":
-              return { type: "agents", data: [agent(remote ? "claude" : "codex", !remote)] };
             case "workspace.list":
               return { type: "workspaces", data: [remote ? remoteWorkspace : sourceWorkspace] };
             case "session.list":
@@ -439,12 +438,11 @@ describe("switching from the sidebar", () => {
       observeObject: () => () => {},
       onEvent: () => () => {},
       onPty: () => () => {},
-      readObject: async () => ({presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor("cursor")}),
+      readObject: async (scope: string) => scope === "agents" ? [cursor]
+        : {presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor("cursor")},
       call: async (request: Request): Promise<Reply | null> => {
         calls.push(request);
         switch (request.type) {
-          case "agent.list":
-            return { type: "agents", data: [cursor] };
           case "workspace.list":
             return { type: "workspaces", data: [workspace] };
           case "session.list":

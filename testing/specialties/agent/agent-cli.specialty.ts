@@ -528,14 +528,16 @@ const SESSION_TRIGGER = "RUN_AGENT_CLI_FROM_SESSION";
 cliCase(
   "session-controller-refused",
   "An ordinary session can manage its account's Agents without losing session identity",
-  "a real built-in Agent runs action/reset/test/logs through its session-bound CLI; the action reaches the fixture exactly once and reset removes its user override",
-  ["ordinary session lacks owner settings capabilities", "Agent repair cannot complete", "reset reports success without removing the user override"],
+  "a real built-in Agent runs action/reset/test/logs through its session-bound CLI; the action reaches the fixture exactly once, reset removes its user override, and the human request view denies the Agent even after the owner read it",
+  ["ordinary session lacks owner settings capabilities", "Agent repair cannot complete", "reset reports success without removing the user override", "a cached human request view admits a Session controller"],
   async (t) => {
     const agent = installScriptAgent(t.env, { id: "fixture-cli", control: { profile: "normal" } });
     const override = installScriptAgent(t.env, { id: "codex", control: { profile: "normal" } });
     await withDaemon(t, [agent, override], async (opened) => {
       await t.flows.main.configureMockProvider(opened.client, opened.mock);
       await t.flows.branches.waitForAgent(opened.client, agent.agentId, t.flows.branches.agentReady, { what: "ready" });
+      const requests = await opened.client.readObject<unknown[]>("agent-requests");
+      t.assertions.assert(Array.isArray(requests), "the owner could not read the current Agent requests");
       const root = opened.workspaceRoot;
       const step = (name: string, command: string) =>
         `"$GENEHUB_CLI" ${command} < /dev/null > ${name}.out 2> ${name}.err; echo $? > ${name}.exit`;
@@ -545,6 +547,7 @@ cliCase(
         step("reset", "agent reset codex"),
         step("test", `agent test ${agent.agentId}`),
         step("logs", `agent logs ${agent.agentId} --lines 5`),
+        step("request-list", "sync agent-requests"),
         "touch cli.done",
       ].join("; ");
       let issued = false;
@@ -582,6 +585,9 @@ cliCase(
         const got = outcome(name);
         if (!(got.exit === "0" && got.body.type === `agent.${name}`)) problems.push(`agent ${name} from a session: exit ${got.exit} ${got.text}`);
       }
+      const requestList = outcome("request-list");
+      t.assertions.assert(requestList.exit === "4" && requestList.body.error?.code === "forbidden",
+        "a Session controller was not denied the cached human request view");
       t.assertions.assert(problems.length === 0, problems.join("\n"));
       t.assertions.assert(journalOf(agent, "action").length === 1, "owner action did not execute exactly once");
       t.assertions.assert(!existsSync(path.join(override.dir, "agent.toml")), "owner reset left user/codex in place");

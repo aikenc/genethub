@@ -854,12 +854,11 @@ return create<WorkbenchState>((set, get) => ({
     attachedListeners.push(client.observeObject<UpdateDownload>("update", download => {
       if (get().client === client) set({ download });
     }));
-    attachedListeners.push(client.observeView("agents", "agents", (agents) => {
+    attachedListeners.push(client.observeObject<AgentInfo[]>("agents", (agents) => {
       if (get().client !== client) return;
-      agentsEpoch++;
       set({ agents });
     }));
-    attachedListeners.push(client.observeView("agent-requests", "agentRequests", (requests, initial) => {
+    attachedListeners.push(client.observeObject<AgentUserRequest[]>("agent-requests", (requests, initial) => {
       if (get().client !== client) return;
       set(state => {
         const live = new Set(requests.map(request => agentRequestKey(request.agentId, request.id)));
@@ -2324,29 +2323,27 @@ return create<WorkbenchState>((set, get) => ({
 
   async setProvider(input) {
     const { apiKey = null, baseUrl = null, label = null, dialect = null, models = null } = input;
-    await saveSettings(get, set, {type: "settings.setProvider", payload: {
+    await callWithNotice(get, set, {type: "settings.setProvider", payload: {
       ...input, apiKey, baseUrl, label, dialect, models,
     }});
   },
 
-  setSpeechQwen3: payload => saveSettings(get, set, {type: "speech.settings.setQwen3", payload}),
+  setSpeechQwen3: payload => callWithNotice(get, set, {type: "speech.settings.setQwen3", payload}),
 
   async probeSpeechRuntime() {
     set({ notice: null });
     return await asked(set, () => require_(get().client).readObject<SpeechRuntimeStatus>("speech.runtime.probe")) ?? null;
   },
 
-  forgetProvider: providerId => saveSettings(get, set, {type: "settings.forgetProvider", payload: {providerId}}),
+  forgetProvider: providerId => callWithNotice(get, set, {type: "settings.forgetProvider", payload: {providerId}}),
 
   async refreshAgents() {
     const client = get().client;
     if (!client) return;
-    const epoch = agentsEpoch;
-    const agents = await client.call({ type: "agent.refresh" }).catch(unattended(client, get, set));
-    if (agents?.type === "agents") adoptAgents(set, epoch, agents.data);
+    await client.call({ type: "agent.refresh" }).catch(unattended(client, get, set));
   },
 
-  runAgentAction: (agentId, actionId) => applyAgentChange(get, set,
+  runAgentAction: (agentId, actionId) => callWithNotice(get, set,
     {type: "agent.action", payload: {agentId, actionId}}),
 
   async answerAgentRequest(agentId, requestId, outcome) {
@@ -2388,8 +2385,8 @@ return create<WorkbenchState>((set, get) => ({
     set((state) => (state.agentConfig?.open ? { agentConfig: { open: false, target: null } } : {}));
   },
 
-  reloadAgent: agentId => applyAgentChange(get, set, {type: "agent.reload", payload: {agentId}}),
-  resetAgent: agentId => applyAgentChange(get, set, {type: "agent.reset", payload: {agentId}}),
+  reloadAgent: agentId => callWithNotice(get, set, {type: "agent.restart", payload: {agentId, reset: false}}),
+  resetAgent: agentId => callWithNotice(get, set, {type: "agent.restart", payload: {agentId, reset: true}}),
 
   async repairAgent(agentId) {
     const state = get();
@@ -2407,9 +2404,9 @@ return create<WorkbenchState>((set, get) => ({
     // session starts from the failure instead of asking for it.
     const client = require_(state.client);
     const logs = await asked(set, () => client.readObject<string[]>("agent-logs", { agentId }));
-    const listed = await asked(set, () => client.call({ type: "agent.list" }));
+    const listed = await asked(set, () => client.readObject<AgentInfo[]>("agents"));
     const dir =
-      (listed?.type === "agents" ? listed.data : state.agents).find((agent) => agent.id === agentId)
+      (listed ?? state.agents).find((agent) => agent.id === agentId)
         ?.dir ?? null;
     if (!dir) {
       set({ notice: "找不到这个 Agent 的目录，无法开始修复会话。" });
@@ -2636,7 +2633,7 @@ async function refreshCatalog(
   // request, but settle it immediately. If workspace loading fails first, a
   // raw rejected Promise here would otherwise escape after attach has already
   // reported the useful workspace error.
-  const agents = client.call({ type: "agent.list" }).then(
+  const agents = client.readObject<AgentInfo[]>("agents").then(
     (reply) => ({ reply } as const),
     (error: unknown) => ({ error } as const),
   );
@@ -2660,7 +2657,7 @@ async function refreshCatalog(
   if ("error" in listedAgentsResult) throw listedAgentsResult.error;
   const listedAgents = listedAgentsResult.reply;
   if (get().client !== client) return;
-  if (listedAgents?.type === "agents") set({ agents: listedAgents.data });
+  set({ agents: listedAgents });
   // A project with no saved conversation needs an Agent before it can land on
   // its draft. A named session already opened above without waiting for this.
   if (mayLand()) await land(get);
@@ -3348,7 +3345,7 @@ function unattended(client: Client, get: () => WorkbenchState, set: Setter) {
  * happened" is the least debuggable report a person can give, and it was ours to
  * prevent: the daemon had already said what was wrong.
  */
-async function saveSettings(get: () => WorkbenchState, set: Setter, request: Request): Promise<void> {
+async function callWithNotice(get: () => WorkbenchState, set: Setter, request: Request): Promise<void> {
   set({ notice: null });
   await asked(set, () => require_(get().client).call(request));
 }
@@ -3364,21 +3361,6 @@ async function asked<T>(set: Setter, run: () => Promise<T>): Promise<T | undefin
 
 export function agentRequestKey(agentId: string, requestId: string): string {
   return `${agentId}\u0000${requestId}`;
-}
-
-/** A newer `agents` push wins over a reply to a call made before it. */
-let agentsEpoch = 0;
-
-async function applyAgentChange(get: () => WorkbenchState, set: Setter, request: Request): Promise<void> {
-  set({ notice: null });
-  const client = get().client;
-  const epoch = agentsEpoch;
-  const reply = await asked(set, () => require_(client).call(request));
-  if (get().client === client && reply?.type === "agents") adoptAgents(set, epoch, reply.data);
-}
-
-function adoptAgents(set: Setter, epoch: number, agents: AgentInfo[]): void {
-  if (epoch === agentsEpoch) set({ agents });
 }
 
 /** `<agents>/builtin/<id>` or `<agents>/user/<id>` → `<agents>`, on any host. */

@@ -68,8 +68,10 @@
   "nativeKeys": {
     "access": "access",
     "agent-logs": "lines",
+    "agent-requests": "requests",
     "agentSpace.changePlan": "plan",
     "agentSpace.receipt": "receipt",
+    "agents": "agents",
     "caller.authority": "authority",
     "diagnostics.snapshot": "diagnostics",
     "directory.list": "directory",
@@ -91,8 +93,6 @@
   },
   "queryReads": {},
   "reads": {
-    "agent.list": "agents",
-    "agent.requests": "agent-requests",
     "device.list": "devices",
     "session.list": "session-list",
     "workspace.list": "workspace-list"
@@ -140,5 +140,5 @@
     "update",
     "workspace-list"
   ],
-  "webProtocol": 22
+  "webProtocol": 23
 }

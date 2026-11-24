@@ -21,9 +21,9 @@ defineJourney(
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       await t.flows.main.configureMockProvider(opened.client, opened.mock);
-      const reply = await opened.client.call({ type: "agent.list" });
-      t.assertions.assert(reply?.type === "agents", `agent.list returned ${reply?.type}`);
-      const genet = reply?.type === "agents" ? reply.data.find((agent) => agent.id === "genet") : undefined;
+      const reply = await opened.client.readObject<import("@genehub/proto").AgentInfo[]>("agents");
+      t.assertions.assert(Array.isArray(reply), `agent.list returned ${typeof reply}`);
+      const genet = Array.isArray(reply) ? reply.find((agent) => agent.id === "genet") : undefined;
       t.assertions.assert(Boolean(genet), "the built-in agent is always listed");
       const ids = (genet?.catalog.models ?? []).map((model) => model.id);
       t.assertions.assert(

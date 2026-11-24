@@ -40,9 +40,6 @@ pub enum Request {
     #[serde(rename = "connection.identity")]
     ConnectionIdentity,
     // -- agents ------------------------------------------------------------
-    /// Client operation encoded as a one-shot state exchange.
-    #[serde(rename = "agent.list")]
-    AgentList,
     /// Re-probe the machine. Used after the user installs an agent so they do
     /// not have to restart anything.
     #[serde(rename = "agent.refresh")]
@@ -51,13 +48,9 @@ pub enum Request {
     /// does not know what the action does.
     #[serde(rename = "agent.action", rename_all = "camelCase")]
     AgentAction { agent_id: String, action_id: String },
-    /// Re-reads a script Agent's directory and restarts it in a controlled
-    /// way. The only way an edit under `user/` takes effect.
-    #[serde(rename = "agent.reload", rename_all = "camelCase")]
-    AgentReload { agent_id: String },
-    /// Removes `user/<id>` and goes back to the built-in directory.
-    #[serde(rename = "agent.reset", rename_all = "camelCase")]
-    AgentReset { agent_id: String },
+    /// Restarts a script Agent after rereading its definition, optionally restoring the built-in source.
+    #[serde(rename = "agent.restart", rename_all = "camelCase")]
+    AgentRestart { agent_id: String, reset: bool },
     /// Runs the script's own acceptance tests and returns what they printed.
     #[serde(rename = "agent.test", rename_all = "camelCase")]
     AgentTest {
@@ -65,9 +58,6 @@ pub enum Request {
         #[serde(default)]
         live: bool,
     },
-    /// Client operation encoded as a one-shot state exchange.
-    #[serde(rename = "agent.requests")]
-    AgentRequests,
     /// A person's answer to an Agent-level user request.
     #[serde(rename = "agent.requestAnswer", rename_all = "camelCase")]
     AgentRequestAnswer {
@@ -664,8 +654,6 @@ pub enum Reply {
     #[serde(rename = "client.debug")]
     ClientDebug(crate::ClientDebugResponse),
     Hello(HelloResult),
-    Agents(Vec<AgentInfo>),
-    AgentRequests(Vec<AgentUserRequest>),
     #[serde(rename_all = "camelCase")]
     AgentTestResult {
         passed: bool,

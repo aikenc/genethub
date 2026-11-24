@@ -167,6 +167,15 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     let Some(view) = view_registration(&request.scope) else {
         return send_error(stream, 404, ErrorCode::NotFound, "unknown sync scope").await;
     };
+    if view.human_only && services.principal().session_controller_id().is_some() {
+        return send_error(
+            stream,
+            403,
+            ErrorCode::Forbidden,
+            "Agent requests require a human connection",
+        )
+        .await;
+    }
     let base_view = request.query.is_none() && request.known_items.is_none();
     match view.mode {
         ViewMode::FileTree | ViewMode::Git => {
@@ -201,9 +210,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         ViewMode::Directory if request.known.is_none() && request.query.is_none() => {
             handle_directory(stream, services, request).await
         }
-        source @ (ViewMode::Agents | ViewMode::AgentRequests | ViewMode::Devices) if base_view => {
-            handle_machine_view(stream, services, request, source).await
-        }
+        ViewMode::Devices if base_view => handle_devices(stream, services, request).await,
         mode if request.known_items.is_none()
             && (mode == ViewMode::History
                 || !request.watch
@@ -225,55 +232,30 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     }
 }
 
-async fn handle_machine_view(
+async fn handle_devices(
     stream: &mut ServerStream,
     services: &PeerServices,
     request: SyncRead,
-    kind: genehub_proto::registry::ViewMode,
 ) -> Result<()> {
-    use genehub_proto::{registry::ViewMode::*, Reply};
-
     let state = &services.state;
     let caller = services.principal();
-    if kind == AgentRequests && matches!(caller, Principal::SessionController { .. }) {
-        return send_error(
-            stream,
-            403,
-            ErrorCode::Forbidden,
-            "Agent requests require a human connection",
-        )
-        .await;
-    }
-    let source = match kind {
-        Agents => &state.agent_sync,
-        AgentRequests => &state.registry.request_sync.view,
-        Devices => &state.devices.projection,
-        _ => anyhow::bail!("unregistered projection source"),
-    };
-    let query = match kind {
-        AgentRequests => None,
-        _ => Some(genehub_proto::session_views::read_request(
-            &request.scope,
-            None,
-        )?),
-    };
-    handle_projection(stream, services, source, request, || async {
-        let reply = match kind {
-            AgentRequests => Reply::AgentRequests(state.registry.requests()),
-            _ => match crate::router::handle(
+    handle_projection(
+        stream,
+        services,
+        &state.devices.projection,
+        request,
+        || async {
+            let reply = crate::router::handle(
                 state,
                 services.access.transport,
                 &caller,
-                query.clone().unwrap(),
+                genehub_proto::Request::DeviceList,
             )
             .await
-            {
-                Ok(reply) => reply,
-                Err(error) => anyhow::bail!("{}", error.message),
-            },
-        };
-        Ok(genehub_proto::session_views::project_reply(reply)?)
-    })
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+            Ok(genehub_proto::session_views::project_reply(reply)?)
+        },
+    )
     .await
 }
 

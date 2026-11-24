@@ -521,7 +521,7 @@ describe("the settings panel", () => {
           },
         };
       },
-      "agent.refresh": () => ({ type: "agents", data: [] }),
+      "agent.refresh": () => ({ type: "ack" }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     install(client);
@@ -620,7 +620,7 @@ describe("the settings panel", () => {
           providers: [provider({ id: "kimi", label: "Kimi", hasApiKey: true, custom: true })],
         },
       }),
-      "agent.refresh": () => ({ type: "agents", data: [] }),
+      "agent.refresh": () => ({ type: "ack" }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     install(client);
@@ -725,7 +725,7 @@ describe("the settings panel", () => {
         type: "settings",
         data: { lanEnabled: false, presets: PRESETS, providers: [provider({ id: "openai", hasApiKey: true })] },
       }),
-      "agent.refresh": () => ({ type: "agents", data: [] }),
+      "agent.refresh": () => ({ type: "ack" }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
     });
     install(client);

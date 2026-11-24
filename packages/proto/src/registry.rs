@@ -7,10 +7,8 @@ pub enum ViewMode {
     FileTree,
     Git,
     Directory,
-    Agents,
     NativeRead,
     NativeWatch,
-    AgentRequests,
     Processes,
     Devices,
 }
@@ -20,18 +18,17 @@ pub struct ViewRegistration {
     pub mode: ViewMode,
     pub reads: &'static [&'static str],
     pub object: Option<(&'static str, bool)>,
+    pub human_only: bool,
 }
 
 macro_rules! view {
     ($scope:literal, $mode:expr $(, $read:literal)*) => {
-        ViewRegistration { scope: $scope, mode: $mode, reads: &[$($read),*], object: None }
+        ViewRegistration { scope: $scope, mode: $mode, reads: &[$($read),*], object: None, human_only: false }
     };
 }
 
 use ViewMode::*;
 const VIEWS: &[ViewRegistration] = &[
-    view!("agents", Agents, "agent.list"),
-    view!("agent-requests", AgentRequests, "agent.requests"),
     view!("workspace-list", Read, "workspace.list"),
     view!("file-tree", FileTree),
     view!("git-status", Git),
@@ -56,6 +53,8 @@ const VIEWS: &[ViewRegistration] = &[
 macro_rules! native_sync_views {
     ($register:ident) => {
         $register! {
+            "agents" => ((), agents, "agents", false, NativeWatch: agent_sync; &[("", &["/id"])]);
+            "agent-requests" => ((), agent_requests, "requests", false, NativeWatch: registry.request_sync.view @ true; &[("", &["/agentId", "/id"])]);
             "processes" => (Option<WorkspaceQuery>, processes, "processes", false, Processes: processes.projection; PROCESS_ROWS);
             "access" => ((), access, "access", false);
             "file-access" => ((), file_access, "fileAccess", false);
@@ -92,9 +91,9 @@ macro_rules! native_mode {
 }
 
 macro_rules! registrations {
-    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $(; $rows:expr)?);)+) => {
+    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)?);)+) => {
         const NATIVE_READS: &[ViewRegistration] = &[$(ViewRegistration {
-            scope: $scope, mode: native_mode!($($mode)?), reads: &[], object: Some(($key, $bulk)),
+            scope: $scope, mode: native_mode!($($mode)?), reads: &[], object: Some(($key, $bulk)), human_only: false $(|| $human)?,
         },)+];
     };
 }

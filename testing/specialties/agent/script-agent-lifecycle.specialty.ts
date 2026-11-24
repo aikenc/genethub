@@ -199,7 +199,7 @@ lifecycleCase(
       const agent = installScriptAgent(t.env, { id: "fixture-echo", control: { profile: "normal", chunks: 3 } });
       const before = await t.flows.branches.listAgents(opened.client);
       t.assertions.assert(!before.some((item) => item.id === agent.agentId), "a user directory took effect without reload");
-      const reloaded = await t.flows.branches.agentControl(opened.client, { type: "agent.reload", payload: { agentId: agent.agentId } });
+      const reloaded = await t.flows.branches.agentControl(opened.client, { type: "agent.restart", payload: { agentId: agent.agentId, reset: false } });
       t.assertions.assert(reloaded.ok, `agent.reload failed: ${reloaded.ok ? "" : reloaded.error}`);
       const ready = await t.flows.branches.waitForAgent(opened.client, agent.agentId, t.flows.branches.agentReady, { what: "ready" });
       t.assertions.assert(ready.source === "user" && ready.label === "Fixture Agent" && ready.version === "1.0.0",
@@ -283,8 +283,8 @@ lifecycleCase(
         const logs = await t.flows.branches.agentLogs(opened.client, agent.agentId);
         t.assertions.assert(logs.some((line) => line.includes("fixture-login: received token ***")),
           `the script's own echo of the token never reached agent.logs: ${logs.slice(-10).join(" | ")}`);
-        const remaining = await opened.client.call({ type: "agent.requests" });
-        t.assertions.assert(remaining?.type === "agentRequests" && !remaining.data.some((item) => item.id === request.id),
+        const remaining = await opened.client.readObject<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
+        t.assertions.assert(Array.isArray(remaining) && !remaining.some((item) => item.id === request.id),
           "the answered request is still listed");
         const leaks: string[] = [];
         if (logs.join("\n").includes(secret)) leaks.push("agent.logs");
@@ -323,7 +323,7 @@ lifecycleCase(
       const startsBefore = serveStarts(agent).length;
 
       breakScriptAgentManifest(agent);
-      const refused = await t.flows.branches.agentControl(opened.client, { type: "agent.reload", payload: { agentId: agent.agentId } });
+      const refused = await t.flows.branches.agentControl(opened.client, { type: "agent.restart", payload: { agentId: agent.agentId, reset: false } });
       t.assertions.assert(!refused.ok && /protocol/i.test(refused.error), `reload of protocol 99: ${JSON.stringify(refused)}`);
       const shown = await t.flows.branches.waitForAgent(opened.client, agent.agentId,
         (info) => /protocol/i.test(info.message ?? ""), { what: "showing the manifest problem" });
@@ -336,7 +336,7 @@ lifecycleCase(
       t.assertions.assert(Number(journalOf(agent, "prompt").at(-1)!.pid) === servePid, "the turn was served by another process");
 
       copyFileSync(fileURLToPath(new URL("../../fixtures/script-agent/agent.toml", import.meta.url)), path.join(agent.dir, "agent.toml"));
-      const fixed = await t.flows.branches.agentControl(opened.client, { type: "agent.reload", payload: { agentId: agent.agentId } });
+      const fixed = await t.flows.branches.agentControl(opened.client, { type: "agent.restart", payload: { agentId: agent.agentId, reset: false } });
       t.assertions.assert(fixed.ok, `reload of the fixed manifest failed: ${fixed.ok ? "" : fixed.error}`);
       await t.flows.branches.waitForAgent(opened.client, agent.agentId, t.flows.branches.agentReady, { what: "ready after the fix" });
       t.assertions.assert(serveStarts(agent).length === startsBefore + 1 && !alive(servePid), "a valid reload did not replace the process");
@@ -498,7 +498,7 @@ lifecycleCase(
     const override = installScriptAgent(t.env, { id: "codex", control: { profile: "crash-on-start" } });
     await withWorkspace(t, async (opened) => {
       const sources = new Set<string>();
-      const off = opened.client.observeView("agents", "agents", (agents) => {
+      const off = opened.client.observeObject<import("@genehub/proto").AgentInfo[]>("agents", (agents) => {
         const codex = agents.find((item) => item.id === "codex");
         if (codex?.source) sources.add(codex.source);
       });
@@ -515,7 +515,7 @@ lifecycleCase(
           `no daemon note about the fallback: ${logs.slice(-8).join(" | ")}`);
 
         const after = journalOf(override, "fault").length;
-        const reset = await t.flows.branches.agentControl(opened.client, { type: "agent.reset", payload: { agentId: "codex" } });
+        const reset = await t.flows.branches.agentControl(opened.client, { type: "agent.restart", payload: { agentId: "codex", reset: true } });
         t.assertions.assert(reset.ok, `agent.reset failed: ${reset.ok ? "" : reset.error}`);
         t.assertions.assert(!existsSync(override.dir), "agent.reset left user/codex");
         t.assertions.assert(existsSync(override.stateDir), "agent.reset deleted state/codex");

@@ -260,24 +260,35 @@ describe("re-probing agents after they may have been installed", () => {
     },
   } as AgentInfo;
 
-  function probingClient() {
+  async function probingClient() {
     const { client, fire } = stubClient();
     const calls: string[] = [];
+    let inventory: ((rows: AgentInfo[]) => void) | undefined;
     const probing = {
       ...client,
+      connectionState: "ready",
+      onStateChange: () => () => {},
+      observeObject: (scope: string, listener: (rows: AgentInfo[]) => void) => {
+        if (scope === "agents") inventory = listener;
+        return () => { if (inventory === listener) inventory = undefined; };
+      },
+      readObject: async () => [cursorMissing],
       call: async (request: { type: string }) => {
-        calls.push(request.type);
         if (request.type === "agent.refresh") {
-          return { type: "agents", data: [cursorReady] };
+          calls.push(request.type);
+          inventory?.([cursorReady]);
+          return { type: "ack" };
         }
         return undefined;
       },
     } as unknown as Client;
+    await useWorkbench.getState().attach(probing);
+    useWorkbench.setState({ sessions: [SESSION] });
     return { client: probing, fire, calls };
   }
 
   it("replaces the cached catalog when refreshAgents is asked", async () => {
-    const { client, calls } = probingClient();
+    const { client, calls } = await probingClient();
     useWorkbench.setState({ client, agents: [cursorMissing] });
     await useWorkbench.getState().refreshAgents();
     expect(calls).toEqual(["agent.refresh"]);
@@ -285,7 +296,7 @@ describe("re-probing agents after they may have been installed", () => {
   });
 
   it("re-probes after a turn when some Agent is still unusable", async () => {
-    const { client, fire, calls } = probingClient();
+    const { client, fire, calls } = await probingClient();
     useWorkbench.setState({ client, agents: [cursorMissing] });
     await useWorkbench.getState().selectSession("s1");
     fire({
@@ -314,7 +325,7 @@ describe("re-probing agents after they may have been installed", () => {
   });
 
   it("does not re-probe after a turn when every Agent is already startable", async () => {
-    const { client, fire, calls } = probingClient();
+    const { client, fire, calls } = await probingClient();
     useWorkbench.setState({ client, agents: [cursorReady] });
     await useWorkbench.getState().selectSession("s1");
     fire({
@@ -2403,7 +2414,8 @@ describe("returning after a disconnection", () => {
       },
       onNotice: () => {},
       observeView: () => () => {},
-    observeObject: () => () => {},
+      observeObject: () => () => {},
+      readObject: async () => [],
       call: async () => undefined,
       lastCloseReason: close,
       failure: undefined,
@@ -2553,7 +2565,8 @@ describe("landing from a bookmark", () => {
       onStateChange: () => () => {},
       onNotice: () => {},
       observeView: () => () => {},
-    observeObject: () => () => {},
+      observeObject: () => () => {},
+      readObject: async () => [],
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2605,7 +2618,8 @@ describe("landing from a bookmark", () => {
       onStateChange: () => () => {},
       onNotice: () => {},
       observeView: () => () => {},
-    observeObject: () => () => {},
+      observeObject: () => () => {},
+      readObject: async () => [],
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2659,7 +2673,9 @@ describe("landing from a bookmark", () => {
       onNotice: () => {},
       observeView: () => () => {},
       observeObject: () => () => {},
-      readObject: vi.fn().mockResolvedValue([{ workspaceId: "w1", nextCursor: null, sessions: [first, second] }]),
+      readObject: vi.fn(async (scope: string) => scope === "agents" ? [] : [
+        { workspaceId: "w1", nextCursor: null, sessions: [first, second] },
+      ]),
       call: async (request: { type: string }) => {
         if (request.type === "workspace.list") {
           return {
@@ -2757,6 +2773,7 @@ function catalogClient(
     onNotice: () => {},
     observeView: () => () => {},
     observeObject: () => () => {},
+    readObject: async () => [],
     call: async (request: { type: string }) => {
       if (request.type === "workspace.list") {
         return { type: "workspaces", data: workspaces };

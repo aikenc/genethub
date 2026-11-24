@@ -29,9 +29,9 @@ for (const scenario of ["answer", "cancel", "uncertain"] as const) {
     const pendingFile = path.join(t.env.data, "agents", "pending", agent.agentId + ".json");
     const receipts = () => existsSync(receipt) ? readFileSync(receipt, "utf8").trim().split("\n").filter(Boolean) : [];
     const requests = async () => {
-      const reply = await client.call({ type: "agent.requests" });
-      if (reply?.type !== "agentRequests") throw new Error("no request list");
-      return reply.data.filter(r => r.agentId === agent.agentId);
+      const reply = await client.readObject<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
+      if (!Array.isArray(reply)) throw new Error("no request list");
+      return reply.filter(r => r.agentId === agent.agentId);
     };
     const restart = async () => {
       client.close(); opened.daemon.stop();
@@ -92,7 +92,7 @@ defineSpecialty({
   catches: ["corruption silently loses outstanding obligation", "new action overwrites unreadable record", "reload cannot repair continuation"],
   tags: ["core", "agent", "script-agent", "durable-interaction"], llm: { default: "none" },
   expectedDurationMs: 10_000, timeoutMs: 60_000,
-  surfaces: ["daemon", "script-agent", "filesystem"], productInterfaces: ["agent.list", "agent.action", "agent.reload"],
+  surfaces: ["daemon", "script-agent", "filesystem"], productInterfaces: ["agent.list", "agent.action", "agent.restart"],
 }, async t => {
   hideHostAgentClis(t.env); seedScriptAgentRuntime(t.env);
   const agent = installScriptAgent(t.env, { id: "damaged-pending", control: { profile: "durable" } });
@@ -105,7 +105,7 @@ defineSpecialty({
     t.assertions.assert(!refused.ok && readFileSync(file, "utf8") === "damaged continuation"
       && !readScriptAgentJournal(agent).some(e => e.event === "action"), "damaged record overwritten or action dispatched");
     writeFileSync(file, "{}", { mode: 0o600 });
-    const reload = await t.flows.branches.agentControl(opened.client, { type: "agent.reload", payload: { agentId: agent.agentId } });
+    const reload = await t.flows.branches.agentControl(opened.client, { type: "agent.restart", payload: { agentId: agent.agentId, reset: false } });
     t.assertions.assert(reload.ok, "repair reload failed");
     await t.flows.branches.waitForAgent(opened.client, agent.agentId, a => a.probe.state === "ready");
     const ran = await t.flows.branches.agentControl(opened.client, { type: "agent.action", payload: { agentId: agent.agentId, actionId: "noop" } });
@@ -121,15 +121,15 @@ for (const changed of ["agent", "sdk"] as const) {
     catches: ["new code consumes old approval", "source revision comes from untrusted notification", "stale secret dispatched", "old request cannot be canceled"],
     tags: ["core", "agent", "script-agent", "durable-interaction"], llm: { default: "none" },
     expectedDurationMs: 12_000, timeoutMs: 75_000,
-    surfaces: ["daemon", "script-agent", "filesystem"], productInterfaces: ["agent.action", "agent.requestAnswer", "agent.requests", "agent.reload"],
+    surfaces: ["daemon", "script-agent", "filesystem"], productInterfaces: ["agent.action", "agent.requestAnswer", "agent.requests", "agent.restart"],
   }, async t => {
     hideHostAgentClis(t.env); seedScriptAgentRuntime(t.env);
     const agent = installScriptAgent(t.env, { id: "bound-revision", control: { profile: "durable" } });
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     const requests = async () => {
-      const reply = await opened.client.call({ type: "agent.requests" });
-      if (reply?.type !== "agentRequests") throw new Error("no requests");
-      return reply.data.filter(r => r.agentId === agent.agentId);
+      const reply = await opened.client.readObject<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
+      if (!Array.isArray(reply)) throw new Error("no requests");
+      return reply.filter(r => r.agentId === agent.agentId);
     };
     try {
       await t.flows.branches.waitForAgent(opened.client, agent.agentId, a => a.probe.state === "ready");
@@ -151,7 +151,7 @@ for (const changed of ["agent", "sdk"] as const) {
         && (await requests())[0]?.id === original.id && !existsSync(path.join(agent.stateDir, "receipts.jsonl")), "old approval consumed by changed code");
       await t.flows.branches.answerAgentRequest(opened.client, { agentId: agent.agentId, requestId: original.id, outcome: { type: "canceled" } });
       t.assertions.assert((await requests()).length === 0 && readScriptAgentJournal(agent).filter(e => e.event === "action").length === 1, "stale cancellation executed new code");
-      await t.flows.branches.agentControl(opened.client, { type: "agent.reload", payload: { agentId: agent.agentId } });
+      await t.flows.branches.agentControl(opened.client, { type: "agent.restart", payload: { agentId: agent.agentId, reset: false } });
       await t.flows.branches.waitForAgent(opened.client, agent.agentId, a => a.probe.state === "ready");
       await t.flows.branches.agentControl(opened.client, { type: "agent.action", payload: { agentId: agent.agentId, actionId: "login" } });
       await t.tools.waitUntil(async () => (await requests()).length === 1, 15_000);
@@ -190,8 +190,8 @@ defineSpecialty({
     client = await connectProductClient(daemonEndpoint(opened.daemon));
     const state = await t.flows.branches.waitForAgent(client, agent.agentId, a => a.job?.phase === "unknown" && a.job.done);
     t.assertions.assert(!!state.job?.error, "unconfirmed stop has no actionable error");
-    const list = await client.call({ type: "agent.requests" });
-    t.assertions.assert(list?.type === "agentRequests" && !list.data.some(r => r.agentId === agent.agentId)
+    const list = await client.readObject<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
+    t.assertions.assert(Array.isArray(list) && !list.some(r => r.agentId === agent.agentId)
       && !pushes.requests.some(r => r.agentId === agent.agentId), "unconfirmed stop was published as a Human card");
     const refused = await t.flows.branches.agentControl(client, { type: "agent.action", payload: { agentId: agent.agentId, actionId: "prepare-crash" } });
     t.assertions.assert(!refused.ok && readScriptAgentJournal(agent).filter(e => e.event === "action").length === 1, "prepared operation replayed");

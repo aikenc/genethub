@@ -633,7 +633,10 @@ async fn restart_agent(state: &Shared, agent_id: String, reset: bool) -> ReplyRe
     })
     .await;
     match result {
-        Ok(Ok(())) => Ok(Reply::Agents(agent_infos(state, false).await)),
+        Ok(Ok(())) => {
+            state.agent_sync.invalidate();
+            Ok(Reply::Ack)
+        }
         Ok(Err(error)) => Err(agent_error(state, &agent_id, error)),
         Err(error) => rejected(ErrorCode::Internal, format!("{error}")),
     }
@@ -641,15 +644,8 @@ async fn restart_agent(state: &Shared, agent_id: String, reset: bool) -> ReplyRe
 
 /// Every Agent with its routes. Routes depend on the Human-edited tag/cost
 /// configuration, so they are attached per call and never cached.
-pub(crate) async fn agent_infos(state: &Shared, refresh: bool) -> Vec<genehub_proto::AgentInfo> {
-    let providers = state.providers().await;
-    let mut agents = if refresh {
-        let result = state.registry.refresh(&providers).await;
-        state.agent_sync.invalidate();
-        result
-    } else {
-        state.registry.list(&providers).await
-    };
+pub(crate) async fn agent_infos(state: &Shared) -> Vec<genehub_proto::AgentInfo> {
+    let mut agents = state.registry.list(&state.providers().await).await;
     let preferences = state
         .config
         .read()
@@ -725,27 +721,24 @@ async fn dispatch(
                 isolation: Some(crate::isolation::report()),
             }))
         }).await,
-        request @ (Request::AgentList | Request::AgentRefresh) => Box::pin(async move {
-            Ok(Reply::Agents(agent_infos(state, matches!(request, Request::AgentRefresh)).await))
+        Request::AgentRefresh => Box::pin(async move {
+            state.registry.refresh(&state.providers().await).await;
+            state.agent_sync.invalidate();
+            Ok(Reply::Ack)
         }).await,
         Request::AgentAction { agent_id, action_id } => Box::pin(async move {
             state.registry.run_action(&agent_id, &action_id).await
                 .map_err(|error| agent_error(state, &agent_id, error))?;
-            Ok(Reply::Agents(agent_infos(state, false).await))
+            state.agent_sync.invalidate();
+            Ok(Reply::Ack)
         }).await,
-        Request::AgentReload { agent_id } => restart_agent(state, agent_id, false).await,
-        Request::AgentReset { agent_id } => restart_agent(state, agent_id, true).await,
+        Request::AgentRestart { agent_id, reset } => restart_agent(state, agent_id, reset).await,
 
         Request::AgentTest { agent_id, live } => Box::pin(async move {
             state.registry.test(&agent_id, live).await
                 .map(|(passed, output)| Reply::AgentTestResult { passed, output })
                 .map_err(|error| agent_error(state, &agent_id, error))
         }).await,
-
-        Request::AgentRequests => rejected(
-            ErrorCode::Forbidden,
-            "Agent 级请求通过工作台的待答视图读取",
-        ),
 
         Request::AgentRequestAnswer {
             agent_id,
@@ -1819,8 +1812,7 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
     match request {
         Request::AgentRefresh => Some("agent.refresh"),
         Request::AgentAction { .. } => Some("agent.action"),
-        Request::AgentReload { .. } => Some("agent.reload"),
-        Request::AgentReset { .. } => Some("agent.reset"),
+        Request::AgentRestart { .. } => Some("agent.restart"),
         Request::AgentTest { .. } => Some("agent.test"),
         Request::AgentRequestAnswer { .. } => Some("agent.requestAnswer"),
         Request::SessionSend { .. } => Some("session.send"),

@@ -139,11 +139,11 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
     });
 
     it("offers the built-in agent with the models the key unlocked", async () => {
-      const reply = await client.call({ type: "agent.list" });
-      expect(reply?.type).toBe("agents");
-      if (reply?.type !== "agents") return;
+      const reply = await client.readObject<import("@genehub/proto").AgentInfo[]>("agents");
+      expect(Array.isArray(reply)).toBe(true);
+      if (!Array.isArray(reply)) return;
 
-      const builtin = reply.data.find((agent) => agent.builtin);
+      const builtin = reply.find((agent) => agent.builtin);
       expect(builtin, "the shipped agent should always be listed").toBeTruthy();
       expect(builtin!.probe.state).toBe("ready");
       // Ids are provider-qualified, which is what the session has to send back.

@@ -19,10 +19,10 @@ defineJourney(
     hideHostAgentClis(t.env);
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
-      const reply = await opened.client.call({ type: "agent.list" });
-      t.assertions.assert(reply?.type === "agents", `agent.list returned ${reply?.type}`);
-      if (reply?.type !== "agents") return;
-      for (const agent of reply.data) {
+      const reply = await opened.client.readObject<import("@genehub/proto").AgentInfo[]>("agents");
+      t.assertions.assert(Array.isArray(reply), `agent.list returned ${typeof reply}`);
+      if (!Array.isArray(reply)) return;
+      for (const agent of reply) {
         if (!agent.capabilities.setModel) {
           t.assertions.assert(agent.catalog.models.length === 0, `${agent.id} lists models it cannot switch`);
         }

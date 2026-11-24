@@ -11,7 +11,7 @@ export async function openProviderSession(t: CaseContext, dialect: "openai" | "a
   try {
     writeScriptAgentControl(agent, { profile: "provider-cli", once: true, providerBaseUrl: opened.mock.origin,
       providerDialect: dialect, expectedResume: "GeneHub provider operation", processTree: true });
-    await opened.client.call({ type: "agent.reload", payload: { agentId: agent.agentId } });
+    await opened.client.call({ type: "agent.restart", payload: { agentId: agent.agentId, reset: false } });
     await waitForAgent(opened.client, agent.agentId, agentReady);
     const sessionId = await createAgentSession(opened.client, { workspaceId: opened.workspaceId, agentId: agent.agentId, modelId: null });
     return { ...opened, agent, sessionId, actionId: "fixture-provider-action", journal: () => readScriptAgentJournal(agent),

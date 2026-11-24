@@ -93,9 +93,9 @@ async function startLogin(t: CaseContext, client: Client, agentId: string): Prom
 }
 
 const pendingIds = async (client: Client) => {
-  const reply = await client.call({ type: "agent.requests" });
-  if (reply?.type !== "agentRequests") throw new Error(`agent.requests returned ${reply?.type}`);
-  return reply.data.map((item) => item.id);
+  const reply = await client.readObject<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
+  if (!Array.isArray(reply)) throw new Error(`agent.requests returned ${typeof reply}`);
+  return reply.map((item) => item.id);
 };
 
 authzCase(

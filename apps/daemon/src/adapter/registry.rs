@@ -266,15 +266,13 @@ impl Registry {
         self.snapshot().await
     }
 
-    /// Asks every Agent to look again and returns what is known right now;
-    /// script answers arrive later as `agents` pushes.
-    pub async fn refresh(&self, providers: &ProviderMap) -> Vec<AgentInfo> {
+    /// Asks every Agent to look again. Script answers arrive in the agents view.
+    pub async fn refresh(&self, providers: &ProviderMap) {
         self.warmed.store(true, std::sync::atomic::Ordering::SeqCst);
         for host in self.hosts() {
             host.refresh();
         }
         self.probe_native(providers).await;
-        self.snapshot().await
     }
 
     async fn probe_native(&self, providers: &ProviderMap) {
@@ -540,7 +538,8 @@ mod tests {
             listed[0].catalog.models[0].id, "old",
             "list keeps the cache"
         );
-        let refreshed = registry.refresh(&providers).await;
+        registry.refresh(&providers).await;
+        let refreshed = registry.list(&providers).await;
         assert_eq!(refreshed[0].catalog.models[0].id, "new");
     }
 }

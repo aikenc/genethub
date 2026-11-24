@@ -51,9 +51,9 @@ defineJourney(
         JSON.stringify(provider?.modelInputs?.["deepseek-v4-flash"]) === JSON.stringify(["image", "video"]),
         "the chosen model lost its input capabilities",
       );
-      const agents = await opened.client.call({ type: "agent.list" });
-      const model = agents?.type === "agents"
-        ? agents.data.find((agent) => agent.id === "genet")?.catalog.models.find((item) => item.id === "deepseek/deepseek-v4-flash")
+      const agents = await opened.client.readObject<import("@genehub/proto").AgentInfo[]>("agents");
+      const model = Array.isArray(agents)
+        ? agents.find((agent) => agent.id === "genet")?.catalog.models.find((item) => item.id === "deepseek/deepseek-v4-flash")
         : undefined;
       t.assertions.assert(
         JSON.stringify(model?.inputModalities) === JSON.stringify(["image", "video"]),

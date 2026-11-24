@@ -1,15 +1,15 @@
-import type { AgentRequestOutcome, AgentUserRequest, Reply } from "@genehub/proto";
+import type { AgentInfo, AgentRequestOutcome, AgentUserRequest } from "@genehub/proto";
 
 import type { ProductSession } from "../main/index.ts";
 
 type Client = ProductSession["client"];
-export type AgentInfo = Extract<Reply, { type: "agents" }>["data"][number];
+export type { AgentInfo };
 
 /** `agent.list`: what the daemon knows right now, without asking anyone. */
 export async function listAgents(client: Client): Promise<AgentInfo[]> {
-  const reply = await client.call({ type: "agent.list" });
-  if (reply?.type !== "agents") throw new Error(`agent.list returned ${reply?.type}`);
-  return reply.data;
+  const reply = await client.readObject<AgentInfo[]>("agents");
+  if (!Array.isArray(reply)) throw new Error(`agent.list returned ${typeof reply}`);
+  return reply;
 }
 
 /**
@@ -32,7 +32,7 @@ export async function waitForAgent(
     if (agent) last = agent;
     if (!found && agent && accept(agent)) found = agent;
   };
-  const off = client.observeView("agents", "agents", consider);
+  const off = client.observeObject<AgentInfo[]>("agents", consider);
   try {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -78,8 +78,8 @@ export function recordAgentPushes(client: Client): AgentPushes {
   const pushes: Omit<AgentPushes, "stop"> = { lists: [], requests: [], closed: [] };
   let previous = new Map<string, AgentUserRequest>();
   const offs = [
-    client.observeView("agents", "agents", (agents) => pushes.lists.push(agents)),
-    client.observeView("agent-requests", "agentRequests", requests => {
+    client.observeObject<AgentInfo[]>("agents", (agents) => pushes.lists.push(agents)),
+    client.observeObject<import("@genehub/proto").AgentUserRequest[]>("agent-requests", requests => {
       const current = new Map(requests.map(request => [
         JSON.stringify([request.agentId, request.id]), request,
       ]));
@@ -109,19 +109,18 @@ export async function answerAgentRequest(
   if (reply?.type !== "ack") throw new Error(`agent.requestAnswer returned ${reply?.type}`);
 }
 
-/** `agent.reload` / `agent.reset` / `agent.action`, returning the error text
+/** Agent restarts and actions, returning the error text
  * instead of throwing, because a refusal is often the fact under test. */
 export async function agentControl(
   client: Client,
   request:
-    | { type: "agent.reload"; payload: { agentId: string } }
-    | { type: "agent.reset"; payload: { agentId: string } }
+    | { type: "agent.restart"; payload: { agentId: string; reset: boolean } }
     | { type: "agent.action"; payload: { agentId: string; actionId: string } },
 ): Promise<{ ok: true; agents: AgentInfo[] } | { ok: false; error: string }> {
   try {
     const reply = await client.call(request);
-    if (reply?.type !== "agents") return { ok: false, error: `unexpected reply ${reply?.type}` };
-    return { ok: true, agents: reply.data };
+    if (reply?.type !== "ack") return { ok: false, error: `unexpected reply ${reply?.type}` };
+    return { ok: true, agents: await listAgents(client) };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }

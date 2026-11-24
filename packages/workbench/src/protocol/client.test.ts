@@ -499,10 +499,10 @@ describe("the logical peer connection", () => {
 
   it("settles a fake peer reply that races with closing the carrier", async () => {
     const { client, socket } = await connected();
-    const pending = client.call({ type: "agent.list" });
-    await waitFor(() => socket.sent.some((message) => message.type === "agent.list"));
+    const pending = client.readObject<unknown[]>("agents");
+    await waitFor(() => socket.sent.some((message) => message.type === "agents"));
 
-    socket.reply(socket.lastOf("agent.list").id, { type: "agents", data: [] });
+    socket.replyScope(socket.lastOf("agents").id, new Map([["agents", []]]));
     client.close();
 
     await pending.catch(() => undefined);
@@ -522,7 +522,7 @@ describe("RPC exchanges are independent logical streams", () => {
       socketFactory: queue.factory,
       rtcEnabled: false,
     });
-    const first = client.call({ type: "agent.list" });
+    const first = client.readObject<unknown[]>("agents");
     const second = client.call({ type: "workspace.list" });
     client.connect();
     queue.latest().open();
@@ -530,13 +530,13 @@ describe("RPC exchanges are independent logical streams", () => {
     queue.latest().acceptHandshake();
     await waitFor(() => queue.latest().sent.some((message) => message.type === "workspace.list"));
 
-    const agent = queue.latest().lastOf("agent.list");
+    const agent = queue.latest().lastOf("agents");
     const workspace = queue.latest().lastOf("workspace.list");
     queue.latest().reply(workspace.id, { type: "workspaces", data: [] });
-    queue.latest().reply(agent.id, { type: "agents", data: [] });
+    queue.latest().replyScope(agent.id, new Map([["agents", []]]));
 
     expect(await second).toEqual({ type: "workspaces", data: [] });
-    expect(await first).toEqual({ type: "agents", data: [] });
+    expect(await first).toEqual([]);
     client.close();
   });
 
@@ -545,16 +545,16 @@ describe("RPC exchanges are independent logical streams", () => {
     const { client, socket } = await connected({
       onDiagnostic: (event) => diagnostics.push(event),
     });
-    const request = client.call({ type: "agent.list" });
-    await waitFor(() => socket.sent.some((message) => message.type === "agent.list"));
+    const request = client.readObject<unknown[]>("agents");
+    await waitFor(() => socket.sent.some((message) => message.type === "agents"));
     socket.close(1006, "injected response loss");
 
     await expect(request).rejects.toBeInstanceOf(ConnectionOutcomeUnknownError);
-    expect(socket.sent.filter(message => message.type === "agent.list")).toHaveLength(1);
+    expect(socket.sent.filter(message => message.type === "agents")).toHaveLength(1);
     const finish = diagnostics.find(
       (event) =>
         event.kind === "operation" &&
-        event.detail.operation === "agent.list" &&
+        event.detail.operation === "agents" &&
         event.detail.phase === "finish",
     );
     expect(finish?.detail.outcome).toBe("ConnectionOutcomeUnknownError");
@@ -563,11 +563,11 @@ describe("RPC exchanges are independent logical streams", () => {
       hasCloseReason: true,
     });
     const error = diagnostics.find(
-      (event) => event.kind === "error" && event.detail.operation === "agent.list",
+      (event) => event.kind === "error" && event.detail.operation === "agents",
     );
     expect(error?.detail).toMatchObject({
       errorName: "ConnectionOutcomeUnknownError",
-      operation: "agent.list",
+      operation: "agents",
       closeCode: 1006,
       hasCloseReason: true,
     });
@@ -577,10 +577,10 @@ describe("RPC exchanges are independent logical streams", () => {
 
   it("maps one response error without closing unrelated streams", async () => {
     const { client, socket } = await connected();
-    const denied = client.call({ type: "agent.list" });
+    const denied = client.readObject<unknown[]>("agents");
     const healthy = client.call({ type: "workspace.list" });
     await waitFor(() => socket.sent.some((message) => message.type === "workspace.list"));
-    socket.fail(socket.lastOf("agent.list").id, "forbidden", "not yours");
+    socket.fail(socket.lastOf("agents").id, "forbidden", "not yours");
     socket.reply(socket.lastOf("workspace.list").id, { type: "workspaces", data: [] });
 
     await expect(denied).rejects.toMatchObject({
@@ -605,8 +605,8 @@ describe("RPC exchanges are independent logical streams", () => {
         maxQueueAgeMs: 5,
         rtcEnabled: false,
       });
-      const waiting = offline.call({ type: "agent.list" });
-      await expect(offline.call({ type: "agent.list" })).rejects.toBeInstanceOf(
+      const waiting = offline.readObject<unknown[]>("agents");
+      await expect(offline.readObject<unknown[]>("agents")).rejects.toBeInstanceOf(
         ClientQueueFullError,
       );
       const queueExpired = expect(waiting).rejects.toBeInstanceOf(ClientRequestTimeoutError);
@@ -616,11 +616,11 @@ describe("RPC exchanges are independent logical streams", () => {
 
       const ready = await connected({ requestTimeoutMs: 5 });
       client = ready.client;
-      const unanswered = client.call({ type: "agent.list" });
+      const unanswered = client.readObject<unknown[]>("agents");
       const finished = vi.fn();
       void unanswered.then(finished, finished);
       const expired = expect(unanswered).rejects.toBeInstanceOf(ClientRequestTimeoutError);
-      await waitFor(() => ready.socket.sent.some((message) => message.type === "agent.list"));
+      await waitFor(() => ready.socket.sent.some((message) => message.type === "agents"));
       await vi.advanceTimersByTimeAsync(4);
       expect(finished).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);

@@ -68,11 +68,12 @@ function fakeClient(answers: Partial<Record<Request["type"], (request: Request) 
       return () => {};
     },
     onNotice: () => () => {},
-    observeView: (scope: string, _type: string, listener: Listeners["agents"] | Listeners["requests"]) => {
+    observeObject: (scope: string, listener: Listeners["agents"] | Listeners["requests"]) => {
       if (scope === "agents") listeners.agents = listener as Listeners["agents"];
       if (scope === "agent-requests") listeners.requests = listener as Listeners["requests"];
       return () => {};
     },
+    readObject: async () => [],
     call: async (request: Request) => {
       calls.push(request);
       const answer = answers[request.type];
@@ -177,19 +178,21 @@ describe("Agent-level user requests in the store", () => {
     });
   });
 
-  it("reload and reset adopt the agents reply", async () => {
+  it("reload and reset use the updated agents view", async () => {
     const after = [{ id: "codex", label: "Codex", source: "builtin" }] as unknown as AgentInfo[];
-    const { client, calls } = fakeClient({
-      "agent.reset": () => ({ type: "agents", data: after }),
-      "agent.reload": () => ({ type: "agents", data: after }),
+    const { client, calls, listeners } = fakeClient({
+      "agent.restart": () => { listeners.agents?.(after); return { type: "ack" }; },
     });
-    useWorkbench.setState({ client });
+    await useWorkbench.getState().attach(client);
     await useWorkbench.getState().resetAgent("codex");
     expect(useWorkbench.getState().agents).toBe(after);
     useWorkbench.setState({ agents: [] });
     await useWorkbench.getState().reloadAgent("codex");
     expect(useWorkbench.getState().agents).toBe(after);
-    expect(calls.map((call) => call.type)).toEqual(["agent.reset", "agent.reload"]);
+    expect(calls.slice(-2)).toEqual([
+      { type: "agent.restart", payload: { agentId: "codex", reset: true } },
+      { type: "agent.restart", payload: { agentId: "codex", reset: false } },
+    ]);
   });
 
   it("drops requests closed while away and preserves user decisions for live requests", async () => {
@@ -222,15 +225,14 @@ describe("Agent-level user requests in the store", () => {
     expect(useWorkbench.getState().agentRequests).toEqual([]);
   });
 
-  it("does not let a reply to an earlier call overwrite a newer agents push", async () => {
-    const stale = [{ id: "codex", label: "Codex (stale)" }] as unknown as AgentInfo[];
+  it("keeps the current agents view when an earlier action is acknowledged", async () => {
     const fresh = [{ id: "codex", label: "Codex" }] as unknown as AgentInfo[];
     let release: (reply: Reply) => void = () => {};
     const { client, listeners } = fakeClient({
-      "agent.reload": () => undefined,
+      "agent.restart": () => undefined,
     });
     (client as unknown as { call: (request: Request) => Promise<Reply | undefined> }).call = async (request) =>
-      request.type === "agent.reload"
+      request.type === "agent.restart"
         ? await new Promise<Reply>((resolve) => {
             release = resolve;
           })
@@ -238,7 +240,7 @@ describe("Agent-level user requests in the store", () => {
     await useWorkbench.getState().attach(client);
     const reloading = useWorkbench.getState().reloadAgent("codex");
     listeners.agents?.(fresh);
-    release({ type: "agents", data: stale });
+    release({ type: "ack" });
     await reloading;
     expect(useWorkbench.getState().agents).toBe(fresh);
   });
@@ -248,10 +250,8 @@ describe("Agent-level user requests in the store", () => {
     const send = vi.fn(async () => true);
     const dir = "/data/agents/builtin/codex";
     const codex = { id: "codex", label: "Codex", builtin: false, source: "builtin", dir };
-    const { client } = fakeClient({
-      "agent.list": () => ({ type: "agents", data: [codex] as unknown as AgentInfo[] }),
-    });
-    client.readObject = vi.fn(async () => ["Traceback: boom"]) as Client["readObject"];
+    const { client } = fakeClient({});
+    client.readObject = vi.fn(async (scope: string) => scope === "agents" ? [codex] : ["Traceback: boom"]) as Client["readObject"];
     const genet = {
       id: "genet",
       label: "GeneHub",

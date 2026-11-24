@@ -77,9 +77,9 @@ const shownIds = (pushes: Pushes, agent: ScriptAgentHandle) =>
   pushes.requests.filter((item) => item.agentId === agent.agentId).map((item) => item.id);
 
 async function listedIds(client: Opened["client"], agent: ScriptAgentHandle): Promise<string[]> {
-  const reply = await client.call({ type: "agent.requests" });
-  if (reply?.type !== "agentRequests") throw new Error(`agent.requests returned ${reply?.type}`);
-  return reply.data.filter((item) => item.agentId === agent.agentId).map((item) => item.id);
+  const reply = await client.readObject<import("@genehub/proto").AgentUserRequest[]>("agent-requests");
+  if (!Array.isArray(reply)) throw new Error(`agent.requests returned ${typeof reply}`);
+  return reply.filter((item) => item.agentId === agent.agentId).map((item) => item.id);
 }
 
 requestsCase(

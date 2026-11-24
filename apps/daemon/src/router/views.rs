@@ -39,7 +39,7 @@ const PROCESS_ROWS: &[(&str, &[&str])] = &[(
 )];
 
 macro_rules! handlers {
-    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $(; $rows:expr)?);)+) => {
+    ($($scope:literal => ($query:ty, $handler:ident, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)?);)+) => {
         pub(crate) fn registered_projection<'a>(
             state: &'a Shared, scope: &str,
         ) -> Option<&'a crate::dataplane::sync::Projection> {
@@ -52,7 +52,7 @@ macro_rules! handlers {
             state: &Shared, caller: &Principal, scope: &str, query: Option<Value>,
         ) -> Result<BTreeMap<String, Value>, ProtocolError> {
             let query = query.unwrap_or_default();
-            let (key, result, rows) = match scope {
+            let (key, result, rows): (_, _, &[(&str, &[&str])]) = match scope {
                 $($scope => {
                     let query: $query = serde_json::from_value(query).map_err(|_| ProtocolError {
                         code: ErrorCode::BadRequest,
@@ -91,6 +91,22 @@ macro_rules! action_handlers {
     };
 }
 genehub_proto::native_sync_actions!(action_handlers);
+
+async fn agents(
+    state: &Shared,
+    _: &Principal,
+    (): (),
+) -> Result<Vec<genehub_proto::AgentInfo>, ProtocolError> {
+    Ok(super::agent_infos(state).await)
+}
+
+async fn agent_requests(
+    state: &Shared,
+    _: &Principal,
+    (): (),
+) -> Result<Vec<genehub_proto::AgentUserRequest>, ProtocolError> {
+    Ok(state.registry.requests())
+}
 
 async fn hub_status_view(
     state: &Shared,

@@ -238,8 +238,9 @@ agentCase(
       let baselineModes: string[] | undefined;
       for (let index = 0; index < 20; index += 1) {
         const reply = await opened.client.call({ type: "agent.refresh" });
-        t.assertions.assert(reply?.type === "agents", `agent.refresh returned ${reply?.type}`);
-        const genet = reply?.type === "agents" ? reply.data.filter((agent) => agent.id === "genet") : [];
+        t.assertions.assert(reply?.type === "ack", `agent.refresh returned ${reply?.type}`);
+        const agents = await opened.client.readObject<import("@genehub/proto").AgentInfo[]>("agents");
+        const genet = agents.filter((agent) => agent.id === "genet");
         t.assertions.assert(genet.length === 1, `refresh ${index} returned ${genet.length} genet entries`);
         const current = genet[0];
         t.assertions.assert(current?.probe.state === "ready", `refresh ${index} probe ${JSON.stringify(current?.probe)}`);

@@ -357,6 +357,9 @@ fn call_arguments(
             return Err(CliFailure::invalid_args(command_input(command).0));
         }
         ("client.debug", _) => return Ok(client_debug_args(&command["client.".len()..], args)),
+        ("agent.restart", _) => {
+            args.insert("reset".into(), json!(command == "agent.reset"));
+        }
         ("provider.operation", _) => return super::provider::operation_args(command, args),
         ("workspace.lifecycle", _) => {
             args.insert("operation".into(), json!(&command["workspace.".len()..]));
@@ -419,9 +422,13 @@ async fn call_alias(
         AliasResult::WorkspaceStatus(field, value) => {
             Ok(json!({"workspaceId": args["workspaceId"], field: value}))
         }
-        AliasResult::Agent if tag == "agents" => {
+        AliasResult::Agent if tag == "ack" => {
             let mut output = args;
-            let agent = reply["data"].as_array_mut().and_then(|agents| {
+            let mut agents = rpc
+                .read_object("agents", None)
+                .await
+                .map_err(query::rpc_error)?;
+            let agent = agents.as_array_mut().and_then(|agents| {
                 agents
                     .iter_mut()
                     .find(|agent| agent["id"] == output["agentId"])
@@ -440,7 +447,7 @@ async fn call_alias(
             }
             Ok(output)
         }
-        AliasResult::Agent => Err(query::unexpected_type("agents", tag)),
+        AliasResult::Agent => Err(query::unexpected_type("ack", tag)),
         AliasResult::Invite if tag == "invite" => {
             let ticket = &reply["data"];
             let next = ticket["rendezvousUrl"].as_str().map(|url| format!(
@@ -979,8 +986,8 @@ commands! {
         agentId: Text,
         actionId: Text @ ["$comment" => "one of the ids in the Agent's `actions`; needs the settings grant"],
     }, [ agentId, actionId ] calls "agent.action" => { AliasResult::Agent };
-    "agent.reload" (Routable, Write) => "genet agent reload <id>", { agentId: Text }, [ agentId ] calls "agent.reload" => { AliasResult::Agent };
-    "agent.reset" (Routable, Write) => "genet agent reset <id>", { agentId: Text }, [ agentId ] calls "agent.reset" => { AliasResult::Agent };
+    "agent.reload" (Routable, Write) => "genet agent reload <id>", { agentId: Text }, [ agentId ] calls "agent.restart" => { AliasResult::Agent };
+    "agent.reset" (Routable, Write) => "genet agent reset <id>", { agentId: Text }, [ agentId ] calls "agent.restart" => { AliasResult::Agent };
     "agent.test" (Routable, Read) => "genet agent test <id> [--live]", {
         agentId: Text,
         live: Flag = "--live" @ ["default" => false],

@@ -765,11 +765,10 @@ fn without_icon(mut agent: genehub_proto::AgentInfo) -> genehub_proto::AgentInfo
 }
 
 async fn agent_list(rpc: &Rpc) -> Result<Value, CliFailure> {
-    let result = rpc
-        .read_view("agents", None)
+    let agents: Vec<genehub_proto::AgentInfo> = rpc
+        .read_data("agents", None)
         .await
         .map_err(query::rpc_error)?;
-    let agents: Vec<genehub_proto::AgentInfo> = decode_data(result, "agents")?;
     Ok(json!({"agents": agents.into_iter().map(without_icon).collect::<Vec<_>>()}))
 }
 

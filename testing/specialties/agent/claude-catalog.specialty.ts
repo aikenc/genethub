@@ -31,14 +31,14 @@ for (const cli of ["claude", "codebuddy"] as const) defineSpecialty({
     // the script Agent's first state, whether or not this machine is signed in.
     await opened.client.call({ type: "agent.refresh" });
     const listed = async () => {
-      const current = await opened.client.call({ type: "agent.list" });
-      const entry = current?.type === "agents" ? current.data.find((agent) => agent.id === cli) : undefined;
+      const current = await opened.client.readObject<import("@genehub/proto").AgentInfo[]>("agents");
+      const entry = Array.isArray(current) ? current.find((agent) => agent.id === cli) : undefined;
       return (entry?.catalog.modes.length ?? 0) > 0;
     };
     await t.tools.waitUntil(listed, 60_000);
-    const reply = await opened.client.call({ type: "agent.list" });
-    t.assertions.assert(reply?.type === "agents", "Agent list was not returned");
-    const claude = reply?.type === "agents" ? reply.data.find((agent) => agent.id === cli) : undefined;
+    const reply = await opened.client.readObject<import("@genehub/proto").AgentInfo[]>("agents");
+    t.assertions.assert(Array.isArray(reply), "Agent list was not returned");
+    const claude = Array.isArray(reply) ? reply.find((agent) => agent.id === cli) : undefined;
     t.assertions.assert(!!claude, `Installed ${cli} agent is missing`);
     const actual = (claude?.catalog.modes ?? []).map((mode) => mode.id).sort();
     t.assertions.assert(JSON.stringify(actual) === JSON.stringify(expected), `Permission catalog differs: actual=${actual}, CLI=${expected}`);
