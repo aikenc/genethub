@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import path from "node:path";
 import { existsSync } from "node:fs";
 import { defineSpecialty, daemonEndpoint, openWorkbenchPage } from "../../framework/public.ts";
@@ -19,7 +20,7 @@ for (const width of [390, 1280]) defineSpecialty({
     await t.flows.main.configureMockProvider(opened.client, opened.mock);
     const id = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     await opened.client.call({type: "session.updateMeta", payload: {sessionId: id, title: "会话标题验收"}});
-    await opened.client.call({type: "workspace.rename", payload: {workspaceId: opened.workspaceId, name: "当前验收项目"}});
+    await act(opened.client, "workspace.rename", {workspaceId: opened.workspaceId, name: "当前验收项目"});
     browser = await openWorkbenchPage(t.openRoot, () => daemonEndpoint(opened.daemon), opened.workspaceId, id, { hasTouch: width < 768, isMobile: width < 768, viewport: { width, height: 844 } });
     const page = browser.page;
     await page.setViewportSize({width, height: 844});

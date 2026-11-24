@@ -227,11 +227,7 @@ export const OpenProject = forwardRef<
     setPickerBusy(true);
     setError(null);
     try {
-      const reply = await client.call({
-        type: "directory.mkdir",
-        payload: { parent: picker.path, name },
-      });
-      if (reply?.type !== "ack") throw new Error("设备未确认文件夹创建");
+      await client.act("directory.mkdir", { parent: picker.path, name });
       if (useWorkbench.getState().client !== client) return;
       setNewFolderName("新建文件夹");
       await browse(picker.path);

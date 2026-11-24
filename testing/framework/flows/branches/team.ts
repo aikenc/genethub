@@ -1,3 +1,4 @@
+import { act } from "../../drivers/client.ts";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -42,7 +43,7 @@ export async function openTeam(t: CaseContext, name = "review-team", extraAgents
   };
   const built = spawnSync("python3", [builder, "build", source, ...(options.portable ? ["--output", root] : []), "--format", "json"], { env, encoding: "utf8" });
   t.assertions.assert(built.status === 0, `team build: ${built.stdout} ${built.stderr}`);
-  await opened.client.call({ type: "workspace.open", payload: { root } });
+  await act(opened.client, "workspace.open", { root });
   let spaces: WorkspaceInfo[] = [];
   await t.tools.waitUntil(async () => {
     const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");

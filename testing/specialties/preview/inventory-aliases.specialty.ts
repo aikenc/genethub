@@ -35,14 +35,14 @@ defineSpecialty({
       await mkdir(definitionRoot);
       const definition = join(definitionRoot, "project.code-workspace");
       await writeFile(definition, JSON.stringify({ folders: [{ path: t.env.workspace }, { path: definitionRoot }] }));
-      const opened = await o.client.call({ type: "workspace.open", payload: { root: definition } });
-      if (opened?.type !== "workspace") throw new Error("real alias workspace did not open");
-      aliases.push({ id: opened.data.id, entryPath: `${opened.data.folders[0]!.rootHandle}/index.html` });
+      const opened = await act(o.client, "workspace.open", { root: definition });
+      if (!opened) throw new Error("real alias workspace did not open");
+      aliases.push({ id: opened.id, entryPath: `${opened.folders[0]!.rootHandle}/index.html` });
     }
     t.assertions.assert(new Set(aliases.map(a => a.id)).size === 33, "fixture aliases collapsed into one project");
     const otherRoot = join(t.env.root, "unrelated-project"); await mkdir(otherRoot);
-    const other = await o.client.call({ type: "workspace.open", payload: { root: otherRoot } });
-    if (other?.type !== "workspace") throw new Error("unrelated project did not open");
+    const other = await act(o.client, "workspace.open", { root: otherRoot });
+    if (!other) throw new Error("unrelated project did not open");
     let discovered: ServicePreviewClient | null = null;
     await t.tools.waitUntil(async () => {
       if (app.exitCode !== null) throw new Error("actual preview application exited");
@@ -70,7 +70,7 @@ defineSpecialty({
     t.assertions.assert(unavailableMs < 3000, "same Run timeout multiplied across aliases: " + unavailableMs);
     t.assertions.assert(app.kill("SIGCONT"), "could not resume actual SDK app");
     await checkAliases(true);
-    const isolated = await o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: other.data.id });
+    const isolated = await o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: other.id });
     t.assertions.assert(Array.isArray(isolated) && !isolated.some(p => p.service?.runId === runId), "preview crossed an unrelated project scope");
     const alias = aliases.at(-1)!;
     const scoped = await o.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", { workspaceId: alias.id });

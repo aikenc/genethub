@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { SessionPageResult } from "@genehub/proto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -20,7 +21,7 @@ for (const width of [390, 1280]) defineSpecialty({
     const first = await t.flows.main.createBuiltinSession(a.client, a.workspaceId), second = await t.flows.main.createBuiltinSession(b.client, b.workspaceId);
     for (const [o, id, label] of [[a, first, "甲"], [b, second, "乙"]] as const) {
       await o.client.call({ type: "session.updateMeta", payload: { sessionId: id, title: `${label}机器专属会话` } });
-      await o.client.call({ type: "workspace.rename", payload: { workspaceId: o.workspaceId, name: `${label}机器项目` } });
+      await act(o.client, "workspace.rename", { workspaceId: o.workspaceId, name: `${label}机器项目` });
     }
     const note = join(otherLease.workspace, "remote-artifact.md");
     await writeFile(note, "# Remote artifact on machine B\n\nSource-owned bytes.\n");

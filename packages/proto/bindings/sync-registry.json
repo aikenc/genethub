@@ -39,7 +39,12 @@
       "hub.connect",
       "hub.unpair",
       "process.serviceStop",
-      "process.stop"
+      "process.stop",
+      "workspace.open",
+      "workspace.addRoot",
+      "workspace.rename",
+      "workspace.lifecycle",
+      "directory.mkdir"
     ],
     "receipts": {
       "agentSpace.configure": "actionId",
@@ -64,7 +69,12 @@
       "hub.connect",
       "hub.unpair",
       "process.serviceStop",
-      "process.stop"
+      "process.stop",
+      "workspace.open",
+      "workspace.addRoot",
+      "workspace.rename",
+      "workspace.lifecycle",
+      "directory.mkdir"
     ],
     "subjects": [
       [
@@ -176,5 +186,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 41
+  "webProtocol": 42
 }

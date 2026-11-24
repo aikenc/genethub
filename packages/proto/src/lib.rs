@@ -142,7 +142,6 @@ mod tests {
         let cases = [
             json!({"type": "session.send", "payload": {"sessionId": "s", "text": "go"}}),
             json!({"type": "git.commit", "payload": {"workspaceId": "w", "message": "m"}}),
-            json!({"type": "workspace.rename", "payload": {"workspaceId": "w", "name": "demo"}}),
             json!({"type": "session.fork", "payload": {"sessionId": "s", "turnId": "t"}}),
             json!({"type": "session.fork", "payload": {
                 "sessionId": "s", "turnId": "t", "workspaceId": "w", "tags": ["Max"]
@@ -163,6 +162,15 @@ mod tests {
             serde_json::from_str::<Request>(&raw)
                 .unwrap_or_else(|error| panic!("{raw} failed to parse: {error:?}"));
         }
+        let rename = Call::from_arguments(
+            "workspace.rename",
+            json!({"workspaceId": "w", "name": "demo"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            rename.decode().unwrap(),
+            CallOperation::Native(registry::NativeAction::WorkspaceRename(_))
+        ));
     }
 
     #[test]

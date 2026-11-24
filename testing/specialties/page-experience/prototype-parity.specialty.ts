@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { SessionPageResult } from "@genehub/proto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -19,7 +20,7 @@ for (const width of [390,744,768,820,1280]) defineSpecialty({
   let phase = "fixture";
   try {
     await t.flows.main.configureMockProvider(o.client,o.mock);
-    await o.client.call({type:"workspace.rename",payload:{workspaceId:o.workspaceId,name:"原型团队"}});
+    await act(o.client, "workspace.rename", {workspaceId:o.workspaceId,name:"原型团队"});
     writeFileSync(join(o.workspaceRoot,"agent-space.genet.json"),JSON.stringify({name:"原型团队",folders:[{path:"."}]}));
     const registered = await o.client.call({type:"agentSpace.configure",payload:{workspaceId:o.workspaceId,expectedRevision:0,operation:{kind:"setLifecycle",lifecycle:"persistent"}}});
     t.assertions.assert(registered?.type === "workspace","root registration failed");
@@ -32,9 +33,9 @@ for (const width of [390,744,768,820,1280]) defineSpecialty({
     for(const name of ["设计Space","验证Space"]) {
       const root=join(o.workspaceRoot,"spaces",name); mkdirSync(root,{recursive:true});
       writeFileSync(join(root,"agent-space.genet.json"),JSON.stringify({name,folders:[{path:"."}]}));
-      const opened=await o.client.call({type:"workspace.open",payload:{root}});
-      if(opened?.type!=="workspace") throw new Error("child open failed");
-      const attached=await o.client.call({type:"agentSpace.configure",payload:{workspaceId:opened.data.id,expectedRevision:opened.data.agentSpace?.revision??0,operation:{kind:"setParent",parentWorkspaceId:o.workspaceId}}});
+      const opened=await act(o.client, "workspace.open", {root});
+      if(!opened) throw new Error("child open failed");
+      const attached=await o.client.call({type:"agentSpace.configure",payload:{workspaceId:opened.id,expectedRevision:opened.agentSpace?.revision??0,operation:{kind:"setParent",parentWorkspaceId:o.workspaceId}}});
       if(attached?.type!=="workspace") throw new Error("child attachment failed"); spaces.push(attached.data);
     }
     const internalIds:string[]=[];
@@ -47,12 +48,12 @@ for (const width of [390,744,768,820,1280]) defineSpecialty({
     o.mock.script({status:400}); await t.flows.main.sendPrompt(o.client,failed,"执行失败场景");
     await t.tools.waitUntil(async()=>{const r=await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:failed });return Boolean(r?.summary?.id)&&r.summary.status==="failed";},30_000);
     const ordinaryRoot=join(t.env.root,"ordinary");mkdirSync(ordinaryRoot);
-    const ordinary=await o.client.call({type:"workspace.open",payload:{root:ordinaryRoot}});
-    if(ordinary?.type!=="workspace") throw new Error("ordinary open failed");
-    await o.client.call({type:"workspace.rename",payload:{workspaceId:ordinary.data.id,name:"普通项目"}});
-    const ordinaryId=await create(ordinary.data.id,"普通会话直接可见");
+    const ordinary=await act(o.client, "workspace.open", {root:ordinaryRoot});
+    if(!ordinary) throw new Error("ordinary open failed");
+    await act(o.client, "workspace.rename", {workspaceId:ordinary.id,name:"普通项目"});
+    const ordinaryId=await create(ordinary.id,"普通会话直接可见");
     const machineId=o.client.identity!.machineId;
-    browser=await openWorkbenchPage(t.openRoot,()=>daemonEndpoint(o.daemon),ordinary.data.id,ordinaryId,
+    browser=await openWorkbenchPage(t.openRoot,()=>daemonEndpoint(o.daemon),ordinary.id,ordinaryId,
       {viewport:{width,height:width<1024?1133:844},hasTouch:width<1024,isMobile:width<700},{trace:false},
       {targets:()=>[{id:machineId,deviceHandle:machineId,label:"原型验收机器",kind:"remote",online:true}],endpoint:()=>daemonEndpoint(o.daemon)});
     const page=browser.page;
@@ -223,7 +224,7 @@ for (const width of [390,744,768,820,1280]) defineSpecialty({
     await input.fill("切换项目仍保留的草稿");
     await draft.getByRole("button",{name:/原型团队.*原型验收机器/}).click();
     await t.tools.waitUntil(async()=>await input.inputValue()==="切换项目仍保留的草稿",5_000);
-    const pageReply=await o.client.readObject<SessionPageResult[]>("session.page", {requests:[{workspaceId:ordinary.data.id,limit:100,cursor:null}],includeArchived:true});
+    const pageReply=await o.client.readObject<SessionPageResult[]>("session.page", {requests:[{workspaceId:ordinary.id,limit:100,cursor:null}],includeArchived:true});
     t.assertions.assert(Array.isArray(pageReply)&&pageReply[0]?.sessions.length===1,"draft creation wrote a stored conversation");
     t.assertions.assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),"responsive page overflowed horizontally");
     t.note(JSON.stringify({width,ordinaryFlat:true,rootPreview:5,rootHistory:8,internalHistory:internalIds.length+2,memberSource:true,headerMenu:true,bulkArchiveRecover:true,pinnedCollapse:true,draftWithoutWrite:true}));

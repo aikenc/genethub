@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { readAllSessions, defineSpecialty } from "../../framework/public.ts";
@@ -18,9 +19,9 @@ defineSpecialty({
     const workspaces = [o.workspaceId], expected = new Map<string, Set<string>>();
     for (let n = 0; n < 9; n++) {
       const root = join(t.env.root, `catalog-project-${n}`); mkdirSync(root);
-      const opened = await o.client.call({ type: "workspace.open", payload: { root } });
-      if (opened?.type !== "workspace") throw Error("project did not open");
-      workspaces.push(opened.data.id);
+      const opened = await act(o.client, "workspace.open", { root });
+      if (!opened) throw Error("project did not open");
+      workspaces.push(opened.id);
     }
     for (const workspace of workspaces) {
       const ids = new Set<string>(); expected.set(workspace, ids);

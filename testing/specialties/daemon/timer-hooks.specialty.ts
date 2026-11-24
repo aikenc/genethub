@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 // A project's timer hooks are commands the daemon runs on a schedule, found by
 // reading `<project>/.genethub/hooks/`. These cases hold the shipped daemon (a
 // wasm component starting processes through its host) to the contract that
@@ -271,7 +272,7 @@ hookCase("shared-project-execution", "two independent daemons share hook executi
     let other: Opened | undefined;
     try {
       other = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease });
-      await other.client.call({ type: "workspace.open", payload: { root } });
+      await act(other.client, "workspace.open", { root });
       const script = String.raw`const fs=require('fs');try{fs.mkdirSync('critical')}catch{fs.appendFileSync('overlap','bad\n')}fs.appendFileSync('shared-starts',Date.now()+'\n');setTimeout(()=>{fs.rmSync('critical',{recursive:true,force:true})},1500)`;
       writeHook(root, "shared", { event: "timer", every: "3s", timeout: 10, exec: [process.execPath, "-e", script] });
       await t.tools.waitUntil(() => lines(root, "shared-starts").length >= 3, 25000);
@@ -309,8 +310,8 @@ hookCase("removed-project-stops-starts", "removing a project stops hook launches
   ["cached project roster starts commands for a removed project"], async (t, opened, cli, root) => {
     writeHook(root, "membership", { event: "timer", every: "1s", exec: [process.execPath, "-e", "require('fs').appendFileSync('membership.log','tick\\n')"] });
     await t.tools.waitUntil(() => lines(root,"membership.log").length >= 1, 12000);
-    const removed = await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: opened.workspaceId } });
-    t.assertions.assert(removed?.type === "ack", "project removal failed");
+    const removed = await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: opened.workspaceId });
+    t.assertions.assert(removed === null, "project removal failed");
     const before = lines(root,"membership.log").length;
     await sleep(2500);
     t.assertions.assert(lines(root,"membership.log").length === before && existsSync(root), "removed project continued launching hooks or lost files");

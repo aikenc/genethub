@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ProtocolError_ } from "@genehub/workbench/client";
@@ -74,9 +75,9 @@ defineSpecialty({
     const removed = readFileSync(metaPath(t.env.workspace, deleted), "utf8");
     await o.client.call({ type: "session.delete", payload: { sessionId: deleted } });
     const otherRoot = join(t.env.root, "copied-project"); mkdirSync(otherRoot);
-    const opened = await o.client.call({ type: "workspace.open", payload: { root: otherRoot } });
-    if (opened?.type !== "workspace") throw new Error("second project missing");
-    const other = await t.flows.main.createBuiltinSession(o.client, opened.data.id);
+    const opened = await act(o.client, "workspace.open", { root: otherRoot });
+    if (!opened) throw new Error("second project missing");
+    const other = await t.flows.main.createBuiltinSession(o.client, opened.id);
     o.client.close(); o.daemon.stop(); await o.mock.stop();
     // Prepare external persistent state while stopped so startup, rather than
     // a background reconciliation race, owns this cold-lookup scenario.
@@ -101,11 +102,11 @@ defineSpecialty({
     writeFileSync(metaPath(t.env.workspace, deleted), removed);
     o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     const selected = await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target });
-    t.assertions.assert(Boolean(selected?.summary?.id) && selected.summary.workspaceId === opened.data.id && selected.summary.title === copy.title, "cold lookup changed the newest copied conversation's project");
+    t.assertions.assert(Boolean(selected?.summary?.id) && selected.summary.workspaceId === opened.id && selected.summary.title === copy.title, "cold lookup changed the newest copied conversation's project");
     const retained = await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: foreign });
-    t.assertions.assert(Boolean(retained?.summary?.id) && retained.summary.workspaceId === o.workspaceId && retained.summary.title !== wrongOwner.title, `foreign project key moved the original conversation: ${JSON.stringify({sessionId:retained?.summary.id, source:o.workspaceId, destination:opened.data.id, actual:Boolean(retained?.summary?.id) ? retained.summary.workspaceId : null, foreignTitle:Boolean(retained?.summary?.id) && retained.summary.title === wrongOwner.title, distinctKeys:wrongOwner.projectKey !== destination.projectKey, sourceKeyPresent:typeof wrongOwner.projectKey === "string"})}`);
+    t.assertions.assert(Boolean(retained?.summary?.id) && retained.summary.workspaceId === o.workspaceId && retained.summary.title !== wrongOwner.title, `foreign project key moved the original conversation: ${JSON.stringify({sessionId:retained?.summary.id, source:o.workspaceId, destination:opened.id, actual:Boolean(retained?.summary?.id) ? retained.summary.workspaceId : null, foreignTitle:Boolean(retained?.summary?.id) && retained.summary.title === wrongOwner.title, distinctKeys:wrongOwner.projectKey !== destination.projectKey, sourceKeyPresent:typeof wrongOwner.projectKey === "string"})}`);
     const second = await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: other });
-    t.assertions.assert(Boolean(second?.summary?.id) && second.summary.workspaceId === opened.data.id, "second project's own conversation was lost");
+    t.assertions.assert(Boolean(second?.summary?.id) && second.summary.workspaceId === opened.id, "second project's own conversation was lost");
     for (const id of [future, deleted, "../outside", "..", "\\outside"]) {
       let refused = false;
       try { await o.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: id }); }
@@ -114,6 +115,6 @@ defineSpecialty({
     }
     const catalog = await readAllSessions(o.client, null, true);
     t.assertions.assert(Array.isArray(catalog) && catalog.some(s => s.id === future && Boolean(s.unsupported)) && !catalog.some(s => s.id === deleted), "catalog lost future-format visibility or deletion fence");
-    t.assertions.assert(Array.isArray(catalog) && catalog.find(row => row.id === target)?.workspaceId === opened.data.id && catalog.find(row => row.id === target)?.title === copy.title, "cold point lookup and catalog disagreed on copied conversation ownership");
+    t.assertions.assert(Array.isArray(catalog) && catalog.find(row => row.id === target)?.workspaceId === opened.id && catalog.find(row => row.id === target)?.title === copy.title, "cold point lookup and catalog disagreed on copied conversation ownership");
   } finally { o.client.close(); o.daemon.stop(); await o.mock.stop(); }
 });

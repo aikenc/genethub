@@ -22,7 +22,7 @@ defineSpecialty({
   let browser: Awaited<ReturnType<typeof openWorkbenchPage>> | undefined;
   try {
     await t.flows.main.configureMockProvider(opened.client, opened.mock);
-    await opened.client.call({ type: "workspace.rename", payload: { workspaceId: opened.workspaceId, name: "Preview regression" } });
+    await act(opened.client, "workspace.rename", { workspaceId: opened.workspaceId, name: "Preview regression" });
     const session = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     const relativePath = `${opened.rootHandle}/review.md`;
     const asset = await opened.client.preview(opened.workspaceId, relativePath);

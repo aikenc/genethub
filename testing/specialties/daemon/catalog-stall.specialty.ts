@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { SessionPageResult } from "@genehub/proto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -25,10 +26,10 @@ defineSpecialty({
     const request = { requests: [{ workspaceId: o.workspaceId, cursor: null, limit: 20 }], includeArchived: true };
     await o.client.readObject<SessionPageResult[]>("session.page", request);
     const smallRoot = join(t.env.root, "small-project"); mkdirSync(smallRoot);
-    const opened = await o.client.call({ type: "workspace.open", payload: { root: smallRoot } });
-    if (opened?.type !== "workspace") throw new Error("small probe project did not open");
-    const smallId = await t.flows.main.createBuiltinSession(o.client, opened.data.id);
-    const smallRequest = { requests: [{ workspaceId: opened.data.id, cursor: null, limit: 20 }], includeArchived: true };
+    const opened = await act(o.client, "workspace.open", { root: smallRoot });
+    if (!opened) throw new Error("small probe project did not open");
+    const smallId = await t.flows.main.createBuiltinSession(o.client, opened.id);
+    const smallRequest = { requests: [{ workspaceId: opened.id, cursor: null, limit: 20 }], includeArchived: true };
     await o.client.readObject<SessionPageResult[]>("session.page", smallRequest);
     // Unscoped history is the cached projection. A scoped read deliberately
     // validates its own files; exercise that promise on a different home so

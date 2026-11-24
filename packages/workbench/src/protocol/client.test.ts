@@ -164,10 +164,10 @@ describe("the logical peer connection", () => {
       socketFactory: queue.factory, rtcEnabled: false });
     client.connect();
     const socket = queue.latest();
-    const request = { type: "workspace.open" as const, payload: { root: "/original" } };
-    const pending = client.call(request);
+    const args = { root: "/original" };
+    const pending = client.act("workspace.open", args);
     void pending.catch(() => {});
-    request.payload.root = "/changed-after-admission";
+    args.root = "/changed-after-admission";
     expect(socket.sent.filter(r => r.type === "workspace.open")).toHaveLength(0);
     try {
       socket.open();

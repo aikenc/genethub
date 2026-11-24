@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { Settings } from "@genehub/proto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -52,9 +53,9 @@ defineSpecialty({
     // explicit filesystem operations against a detached primary root.
     lay("offline-local-first", [{path: "."}, external]);
     await t.tools.waitUntil(() => saved().some(x => x.id === w.id && x.name === "offline-local-first"), 15_000);
-    const removed = await o.client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId: w.id}});
+    const removed = await act(o.client, "workspace.lifecycle", { operation: "remove",workspaceId: w.id});
     const removedRoster = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
-    t.assertions.assert(removed?.type === "ack" && !removedRoster.some(x => x.id === w.id), "remove failed");
+    t.assertions.assert(removed === null && !removedRoster.some(x => x.id === w.id), "remove failed");
     lay("must-stay-removed", [{path: "."}, external]);
     // A sibling's registration witnesses a subsequent discovery pass.
     const sibling = join(t.env.data, "spaces", "scan-witness"); mkdirSync(sibling);

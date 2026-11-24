@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 // The machine's administrator ships with the product: a Space made from the team template under
 // `<data>/spaces/admin/`, named after the machine, built by the shipped SpaceBuilder, and registered by the
 // ordinary scan. These cases start the shipped daemon on an empty data directory and look at what is there.
@@ -153,7 +154,7 @@ adminCase(
       // Children go first: a Space with members cannot be removed.
       const spaces = await list(opened);
       for (const space of [...spaces.filter((s) => s.agentSpace?.parentWorkspaceId === root!.id), root!]) {
-        await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: space.id } });
+        await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: space.id });
       }
       writeFileSync(script, "# left alone because the user removed it\n");
     } finally {

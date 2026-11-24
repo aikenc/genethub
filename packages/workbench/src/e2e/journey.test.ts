@@ -105,14 +105,11 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
           models: null,
         });
 
-      const workspace = await client.call({
-        type: "workspace.open",
-        payload: { root: workspaceDir },
-      });
-      if (workspace?.type !== "workspace")
+      const workspace = await client.act("workspace.open", { root: workspaceDir });
+      if (!workspace)
         throw new Error("the workspace would not open");
-      workspaceId = workspace.data.id;
-      workspaceRootHandle = workspace.data.folders[0]!.rootHandle;
+      workspaceId = workspace.id;
+      workspaceRootHandle = workspace.folders[0]!.rootHandle;
     }, 120_000);
 
     afterAll(async () => {
@@ -321,27 +318,22 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
         }),
       );
 
-      const opened = await client.call({
-        type: "workspace.open",
-        payload: { root: definition },
-      });
-      expect(opened?.type).toBe("workspace");
-      if (opened?.type !== "workspace") return;
+      const opened = await client.act("workspace.open", { root: definition });
       // Opening sources are distinct projects, while their shared physical
       // directory keeps one device-wide resource locator.
-      expect(opened.data.id).not.toBe(workspaceId);
-      expect(opened.data.root).toBe(realpathSync(workspaceDir));
-      expect(opened.data.folders[0]?.rootHandle).toBe(workspaceRootHandle);
-      const productHandle = opened.data.folders[0]!.rootHandle;
-      const docsHandle = opened.data.folders[1]!.rootHandle;
+      expect(opened.id).not.toBe(workspaceId);
+      expect(opened.root).toBe(realpathSync(workspaceDir));
+      expect(opened.folders[0]?.rootHandle).toBe(workspaceRootHandle);
+      const productHandle = opened.folders[0]!.rootHandle;
+      const docsHandle = opened.folders[1]!.rootHandle;
       expect(docsHandle).not.toBe(productHandle);
 
-      const root = fileTreeFromSync(await client.readScope("file-tree", { workspaceId: opened.data.id, path: null, depth: 1 }));
+      const root = fileTreeFromSync(await client.readScope("file-tree", { workspaceId: opened.id, path: null, depth: 1 }));
       expect(root.children?.map(node => node.path)).toEqual([productHandle, docsHandle]);
       expect(root.children?.[0]?.children).toBeUndefined();
 
       const preview = await client.preview(
-        opened.data.id,
+        opened.id,
         `${docsHandle}/guide.custom-text`,
       );
       expect(preview.metadata.kind).toBe("text");
@@ -353,7 +345,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       const write = await client.call({
         type: "file.edit",
         payload: { kind: "file",
-          workspaceId: opened.data.id,
+          workspaceId: opened.id,
           path: `${docsHandle}/generated.json`,
           content: '{"multiRoot":true}\n',
         },
@@ -366,10 +358,8 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       const sessionsBefore = (await readSessionPage(client, workspaceId)).sessions;
       expect(sessionsBefore.length).toBeGreaterThan(0);
 
-      const removed = await client.call({
-        type: "workspace.lifecycle", payload: { operation: "remove", workspaceId },
-      });
-      expect(removed?.type).toBe("ack");
+      const removed = await client.act("workspace.lifecycle", { operation: "remove", workspaceId });
+      expect(removed).toBeNull();
       const registered = await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       expect(registered.some((workspace) => workspace.id === workspaceId)).toBe(false);
 
@@ -378,13 +368,8 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       await expect(readSessionPage(client, workspaceId))
         .rejects.toThrow(`no such workspace: ${workspaceId}`);
 
-      const reopened = await client.call({
-        type: "workspace.open",
-        payload: { root: workspaceDir },
-      });
-      expect(reopened?.type).toBe("workspace");
-      if (reopened?.type !== "workspace") return;
-      expect(reopened.data.id).toBe(workspaceId);
+      const reopened = await client.act("workspace.open", { root: workspaceDir });
+      expect(reopened.id).toBe(workspaceId);
 
       const sessionsAfter = (await readSessionPage(client, workspaceId)).sessions;
       expect(sessionsAfter).toEqual(sessionsBefore);

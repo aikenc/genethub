@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -60,12 +61,12 @@ pathCase(
     mkdirSync(material, { recursive: true });
     const definition = path.join(directory, "review.code-workspace");
     writeFileSync(definition, JSON.stringify({ folders: [{ path: "." }, { path: "..\\..\\material\\任务 data" }] }));
-    const result = await opened.client.call({ type: "workspace.open", payload: { root: definition } });
-    t.assertions.assert(result?.type === "workspace", `Windows-authored folders failed: ${JSON.stringify(result)}`);
-    if (result?.type !== "workspace") return;
-    const handle = result.data.folders[1]?.rootHandle;
+    const result = await act(opened.client, "workspace.open", { root: definition });
+    t.assertions.assert(Boolean(result), `Windows-authored folders failed: ${JSON.stringify(result)}`);
+    if (!result) return;
+    const handle = result.folders[1]?.rootHandle;
     t.assertions.assert(Boolean(handle), "material root handle missing");
-    const written = await opened.client.call({ type: "file.edit", payload: { kind: "file", workspaceId: result.data.id, path: `${handle}/canary.txt`, content: "material-only" } });
+    const written = await opened.client.call({ type: "file.edit", payload: { kind: "file", workspaceId: result.id, path: `${handle}/canary.txt`, content: "material-only" } });
     t.assertions.assert(written?.type === "ack", "material write failed");
     t.assertions.assert(readFileSync(path.join(material, "canary.txt"), "utf8") === "material-only", "folder resolved to the wrong directory");
     t.assertions.assert(!existsSync(path.join(directory, "canary.txt")), "material write landed in the role root");
@@ -202,14 +203,14 @@ pathCase(
   async (t, opened) => {
     const root = path.join(t.env.root, "项目 root 🧬");
     mkdirSync(root, { recursive: true });
-    const extra = await opened.client.call({ type: "workspace.open", payload: { root } });
-    t.assertions.assert(extra?.type === "workspace", `Unicode workspace.open returned ${extra?.type}`);
-    if (extra?.type !== "workspace") return;
-    const handle = extra.data.folders[0]?.rootHandle;
+    const extra = await act(opened.client, "workspace.open", { root });
+    t.assertions.assert(Boolean(extra?.id), "Unicode workspace.open did not return an identity");
+    if (!extra) return;
+    const handle = extra.folders[0]?.rootHandle;
     t.assertions.assert(Boolean(handle), "Unicode workspace had no root handle");
     const reply = await opened.client.call({
       type: "file.edit",
-      payload: { kind: "file", workspaceId: extra.data.id, path: `${handle}/hello 世界.txt`, content: "root-ok" },
+      payload: { kind: "file", workspaceId: extra.id, path: `${handle}/hello 世界.txt`, content: "root-ok" },
     });
     t.assertions.assert(reply?.type === "ack", "write in Unicode root failed");
     t.assertions.assert(readFileSync(path.join(root, "hello 世界.txt"), "utf8") === "root-ok", "write landed in wrong root");

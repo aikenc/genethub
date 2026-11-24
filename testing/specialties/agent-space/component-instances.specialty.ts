@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
@@ -66,12 +67,9 @@ defineSpecialty(
       };
 
       const root = writeAgentSpaceSource(path.join(opened.workspaceRoot, "spaces", "team"), "team");
-      const openedSpace = await opened.client.call({
-        type: "workspace.open",
-        payload: { root },
-      });
-      t.assertions.assert(openedSpace?.type === "workspace", "workspace.open did not return a workspace");
-      const spaceId = openedSpace?.type === "workspace" ? openedSpace.data.id : "";
+      const openedSpace = await act(opened.client, "workspace.open", { root });
+      t.assertions.assert(Boolean(openedSpace), "workspace.open did not return a workspace");
+      const spaceId = Boolean(openedSpace) ? openedSpace.id : "";
 
       const mount = (component: string, revision: number, extra: string[] = []) =>
         genet([

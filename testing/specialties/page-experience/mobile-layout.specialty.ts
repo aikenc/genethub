@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import path from "node:path";
 import { defineSpecialty, daemonEndpoint, openWorkbenchPage } from "../../framework/public.ts";
 
@@ -16,7 +17,7 @@ defineSpecialty({
   let browser: Awaited<ReturnType<typeof openWorkbenchPage>> | undefined;
   try {
     await t.flows.main.configureMockProvider(opened.client, opened.mock);
-    await opened.client.call({ type: "workspace.rename", payload: { workspaceId: opened.workspaceId, name: "很长的项目名称用于检查列表布局" } });
+    await act(opened.client, "workspace.rename", { workspaceId: opened.workspaceId, name: "很长的项目名称用于检查列表布局" });
     const session = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     browser = await openWorkbenchPage(t.openRoot, () => daemonEndpoint(opened.daemon), opened.workspaceId, session);
     const page = browser.page;

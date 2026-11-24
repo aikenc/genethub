@@ -670,6 +670,8 @@ workspaceFiles: Array<DirectoryEntry>,
  */
 roots: boolean, };
 
+export type DirectoryMkdirArgs = { parent: string, name: string, };
+
 export type ErrorCode = "badRequest" | "unauthorized" | "notFound" | "conflict" | "unsupported" | "forbidden" | "internal" | "webProtocol";
 
 /**
@@ -1086,7 +1088,7 @@ inputModalities?: Array<string>,
  */
 supportsFast: boolean, };
 
-export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null } | { "type": "hub.pair", "payload": HubEnrollment } | { "type": "hub.trial", "payload": HubEnrollment } | { "type": "hub.claimLink", "payload": null } | { "type": "hub.connect", "payload": HubConnectionTarget } | { "type": "hub.unpair", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs };
+export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null } | { "type": "hub.pair", "payload": HubEnrollment } | { "type": "hub.trial", "payload": HubEnrollment } | { "type": "hub.claimLink", "payload": null } | { "type": "hub.connect", "payload": HubConnectionTarget } | { "type": "hub.unpair", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs } | { "type": "workspace.open", "payload": WorkspaceOpenArgs } | { "type": "workspace.addRoot", "payload": WorkspaceAddRootArgs } | { "type": "workspace.rename", "payload": WorkspaceRenameArgs } | { "type": "workspace.lifecycle", "payload": WorkspaceLifecycleArgs } | { "type": "directory.mkdir", "payload": DirectoryMkdirArgs };
 
 /**
  * How a peer proves possession of an end-to-end secret during carrier setup.
@@ -1404,7 +1406,7 @@ stubEnabled?: boolean, contextEnabled: boolean, pinnedTerms: Array<string>, lang
  * Required when changing project-local correction consent. Optional
  * for wire compatibility with clients that only change prompt terms.
  */
-workspaceId?: string, } } | { "type": "speech.runtime.configure", "payload": { command: string | null, args: Array<string>, } } | { "type": "speech.feedback.record", "payload": { workspaceId: string, requestId: string, contextSnapshotId: string, candidates: Array<SpeechCandidate>, selectedCandidateId: string, rejectedCandidateId?: string, scope?: SpeechFeedbackScope, scoreKind: SpeechScoreKind, } } | { "type": "workspace.open", "payload": { root: string, } } | { "type": "workspace.addRoot", "payload": { workspaceId: string, root: string, } } | { "type": "workspace.create", "payload": { root: string, name: string, } } | { "type": "workspace.rename", "payload": { workspaceId: string, name: string, } } | { "type": "workspace.lifecycle", "payload": { workspaceId: string, operation: WorkspaceLifecycle, stop?: boolean, } } | { "type": "directory.mkdir", "payload": { parent: string, name: string, } } | { "type": "fileAccess.configure", "payload": { expectedRevision: string, additionalDirectories: Array<string>, } } | { "type": "access.request", "payload": { ids?: Array<string>, } } | { "type": "file.edit", "payload": { workspaceId: string, } & ({ "kind": "file", path: string, content: string, } | { "kind": "folder", path: string, } | { "kind": "transfer", from: string, to: string, moveSource?: boolean, } | { "kind": "remove", paths: Array<string>, }) } | { "type": "git.diff", "payload": { workspaceId: string, path: string | null, } } | { "type": "git.commit", "payload": { workspaceId: string, message: string, 
+workspaceId?: string, } } | { "type": "speech.runtime.configure", "payload": { command: string | null, args: Array<string>, } } | { "type": "speech.feedback.record", "payload": { workspaceId: string, requestId: string, contextSnapshotId: string, candidates: Array<SpeechCandidate>, selectedCandidateId: string, rejectedCandidateId?: string, scope?: SpeechFeedbackScope, scoreKind: SpeechScoreKind, } } | { "type": "fileAccess.configure", "payload": { expectedRevision: string, additionalDirectories: Array<string>, } } | { "type": "access.request", "payload": { ids?: Array<string>, } } | { "type": "file.edit", "payload": { workspaceId: string, } & ({ "kind": "file", path: string, content: string, } | { "kind": "folder", path: string, } | { "kind": "transfer", from: string, to: string, moveSource?: boolean, } | { "kind": "remove", paths: Array<string>, }) } | { "type": "git.diff", "payload": { workspaceId: string, path: string | null, } } | { "type": "git.commit", "payload": { workspaceId: string, message: string, 
 /**
  * Empty means "everything currently changed".
  */
@@ -2367,6 +2369,8 @@ avgOutputRateTps?: number,
  */
 outputRateEstimated: boolean, costUsd?: number, };
 
+export type WorkspaceAddRootArgs = { workspaceId: string, root: string, };
+
 export type WorkspaceFileSource = { "kind": "workspaceFile", workspaceHandle: string, path: string, } | { "kind": "machineFile", absolutePath: string, };
 
 export type WorkspaceFileSourceKind = "workspaceFile";
@@ -2413,4 +2417,10 @@ terminatedAtMs?: number, };
 
 export type WorkspaceLifecycle = "remove" | "terminate" | "resume";
 
+export type WorkspaceLifecycleArgs = { workspaceId: string, operation: WorkspaceLifecycle, stop?: boolean, };
+
+export type WorkspaceOpenArgs = { root: string, };
+
 export type WorkspaceQuery = { workspaceId: string, };
+
+export type WorkspaceRenameArgs = { workspaceId: string, name: string, };

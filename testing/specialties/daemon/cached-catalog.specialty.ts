@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { SessionPageResult } from "@genehub/proto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -32,8 +33,8 @@ defineSpecialty({
     const root = join(t.env.root, "descriptor-owner"); mkdirSync(root);
     const descriptor = join(root, "agent-space.genet.json");
     writeFileSync(descriptor, JSON.stringify({ name: "Descriptor owner", members: [member] }));
-    const project = await o.client.call({ type: "workspace.open", payload: { root } });
-    t.assertions.assert(project?.type === "workspace", "descriptor project did not open");
+    const project = await act(o.client, "workspace.open", { root });
+    t.assertions.assert(Boolean(project), "descriptor project did not open");
     // Older artifacts enrich the opened project on workspace.list. Wait for
     // this public readiness contract before timing either implementation.
     await t.tools.waitUntil(async () => {

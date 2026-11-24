@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { SessionSnapshot, WorkspaceInfo } from "@genehub/proto";
@@ -18,7 +19,7 @@ for (const width of [390, 1280]) defineSpecialty({
   let browser: Awaited<ReturnType<typeof openWorkbenchPage>> | undefined;
   try {
     await t.flows.main.configureMockProvider(opened.client, opened.mock);
-    await opened.client.call({ type: "workspace.rename", payload: { workspaceId: opened.workspaceId, name: "观察项目" } });
+    await act(opened.client, "workspace.rename", { workspaceId: opened.workspaceId, name: "观察项目" });
     const project = { id: opened.workspaceId };
     const root = opened.workspaceRoot;
     writeFileSync(path.join(root, "agent-space.genet.json"), JSON.stringify({ name: "observation-project", tags: [], folders: [{ path: "." }] }));
@@ -30,18 +31,18 @@ for (const width of [390, 1280]) defineSpecialty({
       const dir = path.join(root, "spaces", name);
       mkdirSync(dir, { recursive: true });
       writeFileSync(path.join(dir, "agent-space.genet.json"), JSON.stringify({ name, tags: [], folders: [{ path: "." }] }));
-      const reply = await opened.client.call({ type: "workspace.open", payload: { root: dir } });
-      if (reply?.type !== "workspace") throw new Error(`Could not open ${name}`);
-      const attached = await opened.client.call({ type: "agentSpace.configure", payload: { workspaceId: reply.data.id,
-        expectedRevision: reply.data.agentSpace?.revision ?? 0, operation: { kind: "setParent", parentWorkspaceId } } });
+      const reply = await act(opened.client, "workspace.open", { root: dir });
+      if (!reply) throw new Error(`Could not open ${name}`);
+      const attached = await opened.client.call({ type: "agentSpace.configure", payload: { workspaceId: reply.id,
+        expectedRevision: reply.agentSpace?.revision ?? 0, operation: { kind: "setParent", parentWorkspaceId } } });
       if (attached?.type !== "workspace" || attached.data.agentSpace?.parentWorkspaceId !== parentWorkspaceId) throw new Error(`Could not attach ${name}`);
       return attached.data;
     };
     const qa = await createSpace("verification", project.id);
     const work = await createSpace("delivery", qa.id);
     const plainRoot = path.join(t.env.root, "ordinary-project"); mkdirSync(plainRoot);
-    const plainReply = await opened.client.call({ type: "workspace.open", payload: { root: plainRoot } });
-    if (plainReply?.type !== "workspace") throw new Error("Could not open ordinary project");
+    const plainReply = await act(opened.client, "workspace.open", { root: plainRoot });
+    if (!plainReply) throw new Error("Could not open ordinary project");
     mkdirSync(path.join(root, "deliverables"), { recursive: true });
     writeFileSync(path.join(root, "deliverables", "progress.html"), '<!doctype html><meta charset="utf-8"><h1>TEAM_PROGRESS_FROM_MESSAGE</h1>');
     const create = async (workspaceId: string, title: string) => {
@@ -71,7 +72,7 @@ for (const width of [390, 1280]) defineSpecialty({
     await t.flows.main.sendPrompt(opened.client, failed, "执行失败场景");
     await t.tools.waitUntil(async () => (await snapshot(failed)).summary.status === "failed", 30_000);
     await opened.client.call({ type: "session.updateMeta", payload: { sessionId: failed, archived: true } });
-    const plain = await create(plainReply.data.id, "另一项目普通会话");
+    const plain = await create(plainReply.id, "另一项目普通会话");
     opened.mock.script({ text: "[团队进展](deliverables/progress.html)" });
     await t.flows.main.sendPrompt(opened.client, front, "请交付进展页面");
     await t.tools.waitUntil(async () => (await snapshot(front)).summary.status === "idle" && !!(await snapshot(front)).summary.latestReply, 30_000);
@@ -147,8 +148,8 @@ for (const width of [390, 1280]) defineSpecialty({
     await delivery.getByRole("button",{name:/深层工作会话/}).click();
     await page.getByRole("heading",{name:"深层工作会话",exact:true}).waitFor();
     await page.getByRole("button",{name:"当前项目",exact:true}).getByText("观察项目 / verification / delivery").waitFor();
-    await opened.client.call({type:"workspace.rename",payload:{workspaceId:project.id,name:"改名项目"}});
-    await opened.client.call({type:"workspace.rename",payload:{workspaceId:qa.id,name:"验证空间"}});
+    await act(opened.client, "workspace.rename", {workspaceId:project.id,name:"改名项目"});
+    await act(opened.client, "workspace.rename", {workspaceId:qa.id,name:"验证空间"});
     await page.evaluate(() => window.history.replaceState(null,"",location.href));
     await page.reload();
     await page.getByRole("heading",{name:"深层工作会话",exact:true}).waitFor();

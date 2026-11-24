@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -34,13 +35,10 @@ defineJourney(
       const foreignRoot = path.join(t.env.root, "foreign-workspace");
       mkdirSync(foreignRoot, { recursive: true });
       writeFileSync(path.join(foreignRoot, "guide.txt"), "foreign bytes");
-      const foreign = await opened.client.call({
-        type: "workspace.open",
-        payload: { root: foreignRoot },
-      });
-      t.assertions.assert(foreign?.type === "workspace", `unexpected ${foreign?.type}`);
-      if (foreign?.type !== "workspace") throw new Error("foreign workspace.open failed");
-      const foreignHandle = foreign.data.folders[0]?.rootHandle;
+      const foreign = await act(opened.client, "workspace.open", { root: foreignRoot });
+      t.assertions.assert(Boolean(foreign?.id), "no workspace identity in the action result");
+      if (!foreign) throw new Error("foreign workspace.open failed");
+      const foreignHandle = foreign.folders[0]?.rootHandle;
       t.assertions.assert(Boolean(foreignHandle), "foreign workspace has no rootHandle");
       if (!foreignHandle) throw new Error("foreign workspace has no rootHandle");
 

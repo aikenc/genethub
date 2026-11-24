@@ -26,9 +26,9 @@ defineSpecialty({
     await t.flows.main.configureMockProvider(o.client, o.mock);
     for (let i = 1; i < 100; i++) {
       const root = join(t.env.root, "inventory-project-" + i); mkdirSync(root);
-      const opened = await o.client.call({ type: "workspace.open", payload: { root } });
-      if (opened?.type !== "workspace") throw Error("inventory project did not open");
-      projects.push({ id: opened.data.id, root });
+      const opened = await act(o.client, "workspace.open", { root });
+      if (!opened) throw Error("inventory project did not open");
+      projects.push({ id: opened.id, root });
     }
     for (const project of projects.slice(0, 8)) {
       const id = await t.flows.main.createBuiltinSession(o.client, project.id);

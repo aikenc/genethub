@@ -65,9 +65,9 @@ defineSpecialty({
       return reply;
     };
     const otherRoot=join(t.env.workspace,"other-project");mkdirSync(otherRoot,{recursive:true});
-    const other=await opened.client.call({type:"workspace.open",payload:{root:otherRoot}});
-    if(other?.type!=="workspace")throw new Error("other project not opened");
-    const target = await t.flows.main.createBuiltinSession(opened.client, other.data.id);
+    const other=await act(opened.client, "workspace.open", {root:otherRoot});
+    if(!other)throw new Error("other project not opened");
+    const target = await t.flows.main.createBuiltinSession(opened.client, other.id);
     const sender = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     const listIds = async (): Promise<string[]> => {
       const listed = await readAllSessions(opened.client, opened.workspaceId, false);

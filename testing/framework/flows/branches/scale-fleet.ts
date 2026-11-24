@@ -1,3 +1,4 @@
+import { act } from "../../drivers/client.ts";
 import { configureRelay } from "../../drivers/client.ts";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -48,11 +49,11 @@ export async function openScaleFleet(t: CaseContext, machines: number, members: 
       for (let member = 0; member < members; member++) {
         const root = join(lease.workspace, `team-${machine}`, `member-${member}`);
         mkdirSync(root, { recursive: true });
-        const workspace = await opened.client.call({ type: "workspace.open", payload: { root } });
-        if (workspace?.type !== "workspace") throw new Error("member workspace was not opened");
-        node.workspaces.push(workspace.data.id);
+        const workspace = await act(opened.client, "workspace.open", { root });
+        if (!workspace) throw new Error("member workspace was not opened");
+        node.workspaces.push(workspace.id);
         const session = await opened.client.call({ type: "session.create", payload: {
-          workspaceId: workspace.data.id, agentId: "scale-agent", modelId: null, modeId: null, title: `Team ${machine} member ${member}`, cwd: null,
+          workspaceId: workspace.id, agentId: "scale-agent", modelId: null, modeId: null, title: `Team ${machine} member ${member}`, cwd: null,
         } });
         if (session?.type !== "session") throw new Error("member session was not created");
         node.sessions.push(session.data.id);

@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { mkdirSync } from "node:fs";
 
 import { defineSpecialty } from "../../framework/public.ts";
@@ -22,9 +23,9 @@ defineSpecialty(
       opened.mock.script({ text: "one", delayMs: 200 }, { text: "two", delayMs: 200 });
       const secondRoot = `${t.env.workspace}-b`;
       mkdirSync(secondRoot, { recursive: true });
-      const extra = await opened.client.call({ type: "workspace.open", payload: { root: secondRoot } });
-      t.assertions.assert(extra?.type === "workspace", `workspace.open returned ${extra?.type}`);
-      const secondId = extra?.type === "workspace" ? extra.data.id : "";
+      const extra = await act(opened.client, "workspace.open", { root: secondRoot });
+      t.assertions.assert(Boolean(extra?.id), "no workspace identity in the action result");
+      const secondId = Boolean(extra) ? extra.id : "";
       const first = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       const second = await t.flows.main.createBuiltinSession(opened.client, secondId);
       const firstEvents = await t.flows.main.attachEventLog(opened.client, first);

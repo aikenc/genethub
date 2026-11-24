@@ -179,12 +179,12 @@ describe.skipIf(
     mkdirSync(path.join(workspaceRoot, "docs"), { recursive: true });
     writeFileSync(path.join(workspaceRoot, relative), source);
 
-    const opened = await owner.call({ type: "workspace.open", payload: { root: workspaceRoot } });
-    if (opened?.type !== "workspace") throw new Error("the preview workspace was not opened");
+    const opened = await owner.act("workspace.open", { root: workspaceRoot });
+    if (!opened) throw new Error("the preview workspace was not opened");
     const first = await pairedClient("预览浏览器一");
     const workspaces = await first.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     const offered = Array.isArray(workspaces)
-      ? workspaces.find(workspace => workspace.id === opened.data.id) : undefined;
+      ? workspaces.find(workspace => workspace.id === opened.id) : undefined;
     if (!offered) throw new Error("the paired browser could not see the preview workspace");
     const workspace = offered.id;
     const rootHandle = offered.folders[0]!.rootHandle;

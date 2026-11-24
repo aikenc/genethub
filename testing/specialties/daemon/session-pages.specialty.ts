@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { SessionCounts, SessionPageResult } from "@genehub/proto";
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -149,12 +150,12 @@ defineSpecialty({ ...shared,
     writeFileSync(join(path, "meta.json"), JSON.stringify({ ...model, id: external, title: "external writer", titleLocked: true, updatedAtMs: Date.now() + 1000 }));
     await t.tools.waitUntil(async () => (await all()).includes(external), 12_000);
     const root = join(t.env.root, "other-project"); mkdirSync(root);
-    const opened = await o.client.call({ type: "workspace.open", payload: { root } });
-    if (opened?.type !== "workspace") throw Error("other project missing");
-    const other = await t.flows.main.createBuiltinSession(o.client, opened.data.id);
+    const opened = await act(o.client, "workspace.open", { root });
+    if (!opened) throw Error("other project missing");
+    const other = await t.flows.main.createBuiltinSession(o.client, opened.id);
     await request([{ workspaceId: null, limit: 100, cursor: null }]);
-    await o.client.call({ type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: opened.data.id } });
-    const [removed] = await request([{ workspaceId: opened.data.id, limit: 10, cursor: null }]);
+    await act(o.client, "workspace.lifecycle", { operation: "remove", workspaceId: opened.id });
+    const [removed] = await request([{ workspaceId: opened.id, limit: 10, cursor: null }]);
     const [global] = await request([{ workspaceId: null, limit: 100, cursor: null }]);
     t.assertions.assert(Boolean(removed?.error) && !global?.sessions.some(s => s.id === other), "registry removal did not invalidate warm pages");
     t.note("25 native records; static pages complete; warm rename/archive/delete, external reconciliation, cursor/size errors and registry invalidation verified");
@@ -173,16 +174,16 @@ defineSpecialty({ ...shared,
   let browser: Awaited<ReturnType<typeof openWorkbenchPage>> | undefined;
   try {
     await t.flows.main.configureMockProvider(o.client, o.mock);
-    await o.client.call({type:"workspace.rename",payload:{workspaceId:o.workspaceId,name:"分页验收"}});
+    await act(o.client, "workspace.rename", {workspaceId:o.workspaceId,name:"分页验收"});
     await o.client.call({type:"agentSpace.configure",payload:{workspaceId:o.workspaceId,expectedRevision:0,operation:{kind:"setLifecycle",lifecycle:"persistent"}}});
     const childRoot=join(t.env.root,"child-space");mkdirSync(childRoot);
-    const child=await o.client.call({type:"workspace.open",payload:{root:childRoot}});
-    if(child?.type!=="workspace") throw Error("child missing");
-    await o.client.call({type:"workspace.rename",payload:{workspaceId:child.data.id,name:"子岗位"}});
-    await o.client.call({type:"agentSpace.configure",payload:{workspaceId:child.data.id,expectedRevision:0,operation:{kind:"setParent",parentWorkspaceId:o.workspaceId}}});
+    const child=await act(o.client, "workspace.open", {root:childRoot});
+    if(!child) throw Error("child missing");
+    await act(o.client, "workspace.rename", {workspaceId:child.id,name:"子岗位"});
+    await o.client.call({type:"agentSpace.configure",payload:{workspaceId:child.id,expectedRevision:0,operation:{kind:"setParent",parentWorkspaceId:o.workspaceId}}});
     let old="";
     for(let i=0;i<15;i++){
-      const id=await t.flows.main.createBuiltinSession(o.client,child.data.id);
+      const id=await t.flows.main.createBuiltinSession(o.client,child.id);
       if(i===0){old=id;await o.client.call({type:"session.updateMeta",payload:{sessionId:id,title:"隐藏旧会话"}});}
     }
     const rootIds:string[]=[];

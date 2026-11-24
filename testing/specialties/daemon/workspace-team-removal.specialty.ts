@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -23,12 +24,12 @@ for (const busy of [false, true]) defineSpecialty({
       mkdirSync(root, { recursive: true });
       writeFileSync(path.join(root, "agent-space.genet.json"), JSON.stringify({ schema: "agent-space.v1", name, tags: ["team"], skills: ["team-core"], team: {}, folders: [{path:"."}] }));
       cpSync(path.join(source, "tools"), path.join(root, "tools"), { recursive: true });
-      const w = await opened.client.call({type:"workspace.open",payload:{root}});
-      if (w?.type !== "workspace") throw new Error("open failed");
-      const configured = await opened.client.call({type:"agentSpace.configure",payload:{workspaceId:w.data.id,expectedRevision:w.data.agentSpace?.revision ?? 0,operation: parent ? {kind:"setParent",parentWorkspaceId:parent} : {kind:"setLifecycle",lifecycle:"persistent"}}});
+      const w = await act(opened.client, "workspace.open", {root});
+      if (!w) throw new Error("open failed");
+      const configured = await opened.client.call({type:"agentSpace.configure",payload:{workspaceId:w.id,expectedRevision:w.agentSpace?.revision ?? 0,operation: parent ? {kind:"setParent",parentWorkspaceId:parent} : {kind:"setLifecycle",lifecycle:"persistent"}}});
       if (configured?.type !== "workspace") throw new Error("configure failed");
       writeFileSync(path.join(root, "sentinel.txt"), name);
-      return {id:w.data.id, root};
+      return {id:w.id, root};
     };
     const root = await make("removed-team");
     const child = await make("child", root.id);
@@ -45,16 +46,16 @@ for (const busy of [false, true]) defineSpecialty({
         return Boolean(x?.summary?.id) && x.summary.status === "waiting";
       }, 30000);
       let refused = false;
-      try { await opened.client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId:root.id}}); } catch { refused = true; }
+      try { await act(opened.client, "workspace.lifecycle", { operation: "remove",workspaceId:root.id}); } catch { refused = true; }
       t.assertions.assert(refused, "busy subtree was removed");
       const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(Array.isArray(listed) && ids.every(id => listed.some(w=>w.id===id)), "busy rejection partially removed members");
       return;
     }
-    const removed = await opened.client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId:root.id}});
+    const removed = await act(opened.client, "workspace.lifecycle", { operation: "remove",workspaceId:root.id});
     const removedRoster = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
-    t.assertions.assert(removed?.type === "ack" && ids.every(id => !removedRoster.some(w=>w.id===id)), "single RPC left descendants registered");
-    await opened.client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId:root.id}});
+    t.assertions.assert(removed === null && ids.every(id => !removedRoster.some(w=>w.id===id)), "single RPC left descendants registered");
+    await act(opened.client, "workspace.lifecycle", { operation: "remove",workspaceId:root.id});
     const env = {...opened.daemon.env, GENEHUB_CLI:opened.daemon.genet};
     for (const args of [["directory"],["directory","--team","removed-team"]]) {
       await promisify(execFile)(process.env.GENEHUB_PYTHON!,[path.join(root.root,"tools/run.py"),...args],{cwd:root.root,env,timeout:30000,maxBuffer:128*1024});
@@ -62,8 +63,8 @@ for (const busy of [false, true]) defineSpecialty({
     const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(Array.isArray(listed) && ids.every(id=>!listed.some(w=>w.id===id)) && listed.some(w=>w.id===survivor.id), "directory query resurrected registrations or removed unrelated project");
     for (const item of [root,child,nested,survivor]) t.assertions.assert(existsSync(path.join(item.root,"sentinel.txt")) && readFileSync(path.join(item.root,"sentinel.txt"),"utf8") !== "", "user files changed");
-    const reopened = await opened.client.call({type:"workspace.open",payload:{root:nested.root}});
-    t.assertions.assert(reopened?.type === "workspace" && reopened.data.id===nested.id, "explicit reopen lost identity");
+    const reopened = await act(opened.client, "workspace.open", {root:nested.root});
+    t.assertions.assert(Boolean(reopened) && reopened.id===nested.id, "explicit reopen lost identity");
     const history = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:sid });
     t.assertions.assert(Boolean(history?.summary?.id) && history.summary.id===sid, "historical session lost");
   } finally { opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
@@ -91,13 +92,13 @@ defineSpecialty({
     const peerEndpoint = daemonEndpoint(peer.daemon);
     fault = await startFaultLink(peerEndpoint.url); fault.blackhole("both");
     await t.flows.main.configureMockProvider(opened.client, opened.mock);
-    await opened.client.call({type:"workspace.rename",payload:{workspaceId:opened.workspaceId,name:"cleanup-target"}});
+    await act(opened.client, "workspace.rename", {workspaceId:opened.workspaceId,name:"cleanup-target"});
     await opened.client.call({type:"agentSpace.configure",payload:{workspaceId:opened.workspaceId,expectedRevision:0,operation:{kind:"setLifecycle",lifecycle:"persistent"}}});
     const childRoot = path.join(opened.workspaceRoot,"child"); mkdirSync(childRoot);
     writeFileSync(path.join(childRoot,"keep.txt"),"preserved");
-    const child = await opened.client.call({type:"workspace.open",payload:{root:childRoot}});
-    if (child?.type !== "workspace") throw new Error("child open failed");
-    await opened.client.call({type:"agentSpace.configure",payload:{workspaceId:child.data.id,expectedRevision:0,operation:{kind:"setParent",parentWorkspaceId:opened.workspaceId}}});
+    const child = await act(opened.client, "workspace.open", {root:childRoot});
+    if (!child) throw new Error("child open failed");
+    await opened.client.call({type:"agentSpace.configure",payload:{workspaceId:child.id,expectedRevision:0,operation:{kind:"setParent",parentWorkspaceId:opened.workspaceId}}});
     const sid = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     browser = await openWorkbenchPage(t.openRoot,()=>daemonEndpoint(opened.daemon),opened.workspaceId,sid,{viewport:{width:1280,height:900}},{trace:false},{
       targets:()=>{rosterReads++;return [
@@ -123,7 +124,7 @@ defineSpecialty({
     t.assertions.assert(rosterReads===before&&fault!.attempts()===0,"successful local removal re-read all machines or waited for the stalled peer");
     t.note(JSON.stringify({ackToUsableMs:Math.round(performance.now()-began),extraRosterReads:rosterReads-before,slowPeerAttempts:fault!.attempts()}));
     const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
-    t.assertions.assert(Array.isArray(listed) && !listed.some(w=>[opened.workspaceId,child.data.id].includes(w.id)),"browser removal left part of the team registered");
+    t.assertions.assert(Array.isArray(listed) && !listed.some(w=>[opened.workspaceId,child.id].includes(w.id)),"browser removal left part of the team registered");
     t.assertions.assert(readFileSync(path.join(childRoot,"keep.txt"),"utf8")==="preserved","browser removal changed user files");
   } finally { await browser?.close(); await fault?.stop(); if(peer){peer.client.close();peer.daemon.stop();await peer.mock.stop();}releaseLease(peerLease);opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
 });

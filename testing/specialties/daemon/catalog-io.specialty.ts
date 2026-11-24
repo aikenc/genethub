@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { daemonEndpoint, defineSpecialty, observeFileOpens } from "../../framework/public.ts";
@@ -34,8 +35,8 @@ for (const mode of ["idle-receipts", "project-descriptors"] as const) {
           const root = join(t.env.root, `descriptor-${n}`); mkdirSync(root);
           descriptors.push(root);
           writeFileSync(join(root, "agent-space.genet.json"), JSON.stringify({ name: `Descriptor ${n}` }));
-          const opened = await o.client.call({ type: "workspace.open", payload: { root } });
-          t.assertions.assert(opened?.type === "workspace", "descriptor project did not open");
+          const opened = await act(o.client, "workspace.open", { root });
+          t.assertions.assert(Boolean(opened), "descriptor project did not open");
         }
         await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       }

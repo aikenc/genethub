@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 // Terminating a project is the user's decision that nothing in it runs any
 // more, and the platform keeps it: a team's own scripts, timer hooks and
 // Agents cannot start it again, only an explicit resume of the terminated
@@ -29,13 +30,13 @@ async function team(t: CaseContext, client: Client) {
     const root = path.join(t.env.root, "spaces", name);
     mkdirSync(root, { recursive: true });
     writeFileSync(path.join(root, "agent-space.genet.json"), JSON.stringify({ schema: "agent-space.v1", name, tags: ["team"], folders: [{ path: "." }] }));
-    const opened = await client.call({ type: "workspace.open", payload: { root } });
-    if (opened?.type !== "workspace") throw new Error(`open ${name} failed`);
-    const configured = await client.call({ type: "agentSpace.configure", payload: { workspaceId: opened.data.id, expectedRevision: opened.data.agentSpace?.revision ?? 0,
+    const opened = await act(client, "workspace.open", { root });
+    if (!opened) throw new Error(`open ${name} failed`);
+    const configured = await client.call({ type: "agentSpace.configure", payload: { workspaceId: opened.id, expectedRevision: opened.agentSpace?.revision ?? 0,
       operation: parent ? { kind: "setParent", parentWorkspaceId: parent } : { kind: "setLifecycle", lifecycle: "persistent" } } });
     if (configured?.type !== "workspace") throw new Error(`configure ${name} failed`);
     writeFileSync(path.join(root, "sentinel.txt"), name);
-    return { id: opened.data.id, root };
+    return { id: opened.id, root };
   };
   const root = await make("stopped-team");
   const child = await make("member", root.id);
@@ -178,29 +179,29 @@ defineSpecialty({
     const { make, root, nested, survivor, ids } = await team(t, opened.client);
     await t.flows.main.configureMockProvider(opened.client, opened.mock);
     const sid = await waitingSession(t, opened, nested.id);
-    const removed = await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: root.id, stop: true } });
+    const removed = await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: root.id, stop: true });
     const removedRoster = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
-    t.assertions.assert(removed?.type === "ack" && ids.every(id => !removedRoster.some(w => w.id === id)) && removedRoster.some(w => w.id === survivor.id), "terminating removal left registrations or removed an unrelated project");
+    t.assertions.assert(removed === null && ids.every(id => !removedRoster.some(w => w.id === id)) && removedRoster.some(w => w.id === survivor.id), "terminating removal left registrations or removed an unrelated project");
     t.assertions.assert(readFileSync(path.join(nested.root, "sentinel.txt"), "utf8") === "nested", "removal changed user files");
     t.assertions.assert(!existsSync(path.join(root.root, ".genethub", "terminated.json")), "removal left a termination in the project");
-    const reopened = await opened.client.call({ type: "workspace.open", payload: { root: root.root } });
-    t.assertions.assert(reopened?.type === "workspace" && reopened.data.id === root.id && reopened.data.terminatedAtMs === undefined, "removal left the reopened project terminated");
-    const member = await opened.client.call({ type: "workspace.open", payload: { root: nested.root } });
-    t.assertions.assert(member?.type === "workspace" && member.data.id === nested.id && member.data.terminatedAtMs === undefined, "the removed member could not be reopened as runnable");
+    const reopened = await act(opened.client, "workspace.open", { root: root.root });
+    t.assertions.assert(Boolean(reopened) && reopened.id === root.id && reopened.terminatedAtMs === undefined, "removal left the reopened project terminated");
+    const member = await act(opened.client, "workspace.open", { root: nested.root });
+    t.assertions.assert(Boolean(member) && member.id === nested.id && member.terminatedAtMs === undefined, "the removed member could not be reopened as runnable");
 
-    const chosen = await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "terminate", workspaceId: survivor.id } });
-    t.assertions.assert(chosen?.type === "ack", "terminating the bystander failed");
-    const gone = await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: survivor.id, stop: true } });
+    const chosen = await act(opened.client, "workspace.lifecycle", { operation: "terminate", workspaceId: survivor.id });
+    t.assertions.assert(chosen === null, "terminating the bystander failed");
+    const gone = await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: survivor.id, stop: true });
     const goneRoster = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
-    t.assertions.assert(gone?.type === "ack" && !goneRoster.some(w => w.id === survivor.id), "the terminated project was not removed");
-    const kept = await opened.client.call({ type: "workspace.open", payload: { root: survivor.root } });
-    t.assertions.assert(kept?.type === "workspace" && kept.data.terminatedAtMs !== undefined, "removal cleared a termination the user chose");
+    t.assertions.assert(gone === null && !goneRoster.some(w => w.id === survivor.id), "the terminated project was not removed");
+    const kept = await act(opened.client, "workspace.open", { root: survivor.root });
+    t.assertions.assert(Boolean(kept) && kept.terminatedAtMs !== undefined, "removal cleared a termination the user chose");
 
     const deleted = await make("deleted-on-disk");
     rmSync(deleted.root, { recursive: true, force: true });
-    const forgotten = await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: deleted.id, stop: true } });
+    const forgotten = await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: deleted.id, stop: true });
     const forgottenRoster = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
-    t.assertions.assert(forgotten?.type === "ack" && !forgottenRoster.some(w => w.id === deleted.id), "a project whose folder was deleted could not be removed");
+    t.assertions.assert(forgotten === null && !forgottenRoster.some(w => w.id === deleted.id), "a project whose folder was deleted could not be removed");
     t.assertions.assert(!existsSync(deleted.root), "removal recreated the deleted project folder");
     const history = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });
     t.assertions.assert(Boolean(history?.summary?.id) && history.summary.status !== "waiting" && history.summary.status !== "running", "the member session still waited when it was removed");
@@ -223,10 +224,10 @@ defineSpecialty({
     await t.flows.main.configureMockProvider(opened.client, opened.mock);
     const make = async (name: string) => {
       const root = path.join(t.env.root, "spaces", name); mkdirSync(root, { recursive: true });
-      const w = await opened.client.call({ type: "workspace.open", payload: { root } });
-      if (w?.type !== "workspace") throw new Error("open failed");
-      await opened.client.call({ type: "workspace.rename", payload: { workspaceId: w.data.id, name } });
-      return w.data.id;
+      const w = await act(opened.client, "workspace.open", { root });
+      if (!w) throw new Error("open failed");
+      await act(opened.client, "workspace.rename", { workspaceId: w.id, name });
+      return w.id;
     };
     const stopped = await make("stop-target"), busy = await make("busy-target");
     const busyRoot = path.join(t.env.root, "spaces", "busy-target");
@@ -267,8 +268,8 @@ defineSpecialty({
     await page.getByRole("heading", { name: "Removal bystander conversation", exact: true }).waitFor();
     const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     t.assertions.assert(Array.isArray(listed) && !listed.some(w => w.id === busy), "the busy project is still registered");
-    const reopened = await opened.client.call({ type: "workspace.open", payload: { root: busyRoot } });
-    t.assertions.assert(reopened?.type === "workspace" && reopened.data.id === busy && reopened.data.terminatedAtMs === undefined, "the removal left the busy project terminated");
+    const reopened = await act(opened.client, "workspace.open", { root: busyRoot });
+    t.assertions.assert(Boolean(reopened) && reopened.id === busy && reopened.terminatedAtMs === undefined, "the removal left the busy project terminated");
     t.assertions.assert(!["waiting", "running"].includes((await status(opened.client, busySid)) ?? ""), "the removed project's session still waited");
     const history = await opened.client.readObject<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: busySid });
     t.assertions.assert(Boolean(history?.summary?.id) && history.items.some(item => item.type === "userMessage" && item.text.includes("请先确认再继续")), "registration removal erased conversation history");
@@ -298,30 +299,30 @@ defineSpecialty({
     await t.flows.main.configureMockProvider(peer.client, peer.mock);
     const root = path.join(t.env.root, "spaces", "shared-project");
     mkdirSync(path.join(root, ".genethub", "hooks"), { recursive: true });
-    const here = await opened.client.call({ type: "workspace.open", payload: { root } });
-    const there = await peer.client.call({ type: "workspace.open", payload: { root } });
-    if (here?.type !== "workspace" || there?.type !== "workspace") throw new Error("opening the shared project failed");
+    const here = await act(opened.client, "workspace.open", { root });
+    const there = await act(peer.client, "workspace.open", { root });
+    if (!here || !there) throw new Error("opening the shared project failed");
     writeFileSync(path.join(root, ".genethub", "hooks", "tick.genet.json"), JSON.stringify({ schema: "genet.hook.v1", event: "timer", every: "1s", exec: ["sh", "-c", "date +%s%N >> ticks.log"] }));
     await t.tools.waitUntil(() => ticks(root) >= 2, 30_000);
 
-    const sid = await waitingSession(t, peer, there.data.id);
+    const sid = await waitingSession(t, peer, there.id);
     await peer.client.call({ type: "session.send", payload: { sessionId: sid, messageId: "stale-team-order", text: "团队调度：继续上一个任务", attachments: [], artifactPreviewBaseUrl: null, continuesRound: null, origin: { machineId: "", sessionId: "system" } } });
     await t.tools.waitUntil(() => inboxEntry(root, sid, "stale-team-order")?.state === "queued", 10_000)
       .catch(() => t.assertions.assert(false, `the team notice was not queued behind the question: ${JSON.stringify(inboxEntry(root, sid, "stale-team-order"))}`));
 
-    const terminated = await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "terminate", workspaceId: here.data.id } });
-    t.assertions.assert(terminated?.type === "ack", "terminating in the first channel failed");
+    const terminated = await act(opened.client, "workspace.lifecycle", { operation: "terminate", workspaceId: here.id });
+    t.assertions.assert(terminated === null, "terminating in the first channel failed");
     await t.tools.waitUntil(async () => !["waiting", "running"].includes((await status(peer!.client, sid)) ?? ""), 10_000)
       .catch(() => t.assertions.assert(false, "the other channel kept its session waiting in a terminated project"));
-    t.assertions.assert((await terminatedIds(peer.client)).includes(there.data.id), "the other channel does not list the project as terminated");
+    t.assertions.assert((await terminatedIds(peer.client)).includes(there.id), "the other channel does not list the project as terminated");
     const send = await refused(() => peer!.client.call({ type: "session.send", payload: { sessionId: sid, text: "继续干活", attachments: [], artifactPreviewBaseUrl: null, continuesRound: null } }));
     t.assertions.assert(send.includes(TERMINATED), `the other channel accepted input: ${send}`);
     await hookStaysQuiet(t, root, "terminated elsewhere");
     t.assertions.assert(inboxEntry(root, sid, "stale-team-order")?.state === "queued", `termination changed the team's queued notice: ${JSON.stringify(inboxEntry(root, sid, "stale-team-order"))}`);
 
-    const resumed = await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "resume", workspaceId: here.data.id } });
-    t.assertions.assert(resumed?.type === "ack", "resuming in the first channel failed");
-    await t.tools.waitUntil(async () => !(await terminatedIds(peer!.client)).includes(there.data.id), 10_000)
+    const resumed = await act(opened.client, "workspace.lifecycle", { operation: "resume", workspaceId: here.id });
+    t.assertions.assert(resumed === null, "resuming in the first channel failed");
+    await t.tools.waitUntil(async () => !(await terminatedIds(peer!.client)).includes(there.id), 10_000)
       .catch(() => t.assertions.assert(false, "the other channel still lists the resumed project as terminated"));
     const before = ticks(root);
     await t.tools.waitUntil(() => ticks(root) > before, 30_000);
@@ -359,21 +360,21 @@ defineSpecialty({
     await t.flows.main.configureMockProvider(peer.client, peer.mock);
     const root = path.join(t.env.root, "spaces", "shared-project");
     mkdirSync(root, { recursive: true });
-    const here = await opened.client.call({ type: "workspace.open", payload: { root } });
-    const there = await peer.client.call({ type: "workspace.open", payload: { root } });
-    if (here?.type !== "workspace" || there?.type !== "workspace") throw new Error("opening the shared project failed");
-    const sid = await waitingSession(t, peer, there.data.id);
+    const here = await act(opened.client, "workspace.open", { root });
+    const there = await act(peer.client, "workspace.open", { root });
+    if (!here || !there) throw new Error("opening the shared project failed");
+    const sid = await waitingSession(t, peer, there.id);
     peer.client.close(); peer.daemon.stop(); await peer.mock.stop();
 
-    const terminated = await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "terminate", workspaceId: here.data.id } });
-    t.assertions.assert(terminated?.type === "ack", "terminating failed");
+    const terminated = await act(opened.client, "workspace.lifecycle", { operation: "terminate", workspaceId: here.id });
+    t.assertions.assert(terminated === null, "terminating failed");
     t.assertions.assert(!["waiting", "running"].includes((await status(opened.client, sid)) ?? ""), "the waiting session was not stopped");
-    const resumed = await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "resume", workspaceId: here.data.id } });
-    t.assertions.assert(resumed?.type === "ack", "resuming failed");
+    const resumed = await act(opened.client, "workspace.lifecycle", { operation: "resume", workspaceId: here.id });
+    t.assertions.assert(resumed === null, "resuming failed");
 
     peer = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: peerLease });
     await t.flows.main.configureMockProvider(peer.client, peer.mock);
-    await peer.client.call({ type: "workspace.open", payload: { root } });
+    await act(peer.client, "workspace.open", { root });
     peer.mock.script({ text: "continued-elsewhere-marker" });
     const send = await refused(() => peer!.client.call({ type: "session.send", payload: { sessionId: sid, text: "恢复后继续", attachments: [], artifactPreviewBaseUrl: null, continuesRound: null } }));
     t.assertions.assert(send === "", `the other channel could not continue the session: ${send}`);

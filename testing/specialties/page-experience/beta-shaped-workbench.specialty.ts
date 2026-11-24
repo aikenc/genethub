@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions } from "../../framework/public.ts";
 import type { SessionPageResult } from "@genehub/proto";
 import { createHash } from "node:crypto";
@@ -114,8 +115,8 @@ async function seed<Label extends string>(t: CaseContext, fixtures: FleetFixture
   await renewActivity();
   for (const [index, [parent]] of layout.workspaces.entries()) {
     if (parent !== null) continue;
-    const opened = await daemon.client.call({ type: "workspace.open", payload: { root: directory(index) } });
-    t.assertions.assert(opened?.type === "workspace", `opening sampled project ${label}/${index} failed`);
+    const opened = await act(daemon.client, "workspace.open", { root: directory(index) });
+    t.assertions.assert(Boolean(opened), `opening sampled project ${label}/${index} failed`);
   }
   await renewActivity();
   const projects = await daemon.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");

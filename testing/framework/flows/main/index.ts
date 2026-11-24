@@ -330,16 +330,13 @@ export async function openWorkspace(input: {
 }): Promise<OpenedWorkspace> {
   const started = await startLocalEnvironment(input);
   try {
-    const opened = await started.client.call({
-      type: "workspace.open",
-      payload: { root: input.lease.workspace },
-    });
-    if (opened?.type !== "workspace") throw new Error("workspace.open failed");
-    const rootHandle = opened.data.folders[0]?.rootHandle;
+    const opened = await act(started.client, "workspace.open", { root: input.lease.workspace });
+    if (!opened) throw new Error("workspace.open failed");
+    const rootHandle = opened.folders[0]?.rootHandle;
     if (!rootHandle) throw new Error("workspace has no rootHandle");
     return {
       ...started,
-      workspaceId: opened.data.id,
+      workspaceId: opened.id,
       workspaceRoot: input.lease.workspace,
       rootHandle,
     };

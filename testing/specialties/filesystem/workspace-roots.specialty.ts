@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -51,40 +52,34 @@ defineSpecialty(
         source,
         '{ // user settings\n "folders": [{"path":"first", "name":"Primary"}], "settings":{"editor.tabSize":7}, "extensions":{"recommendations":["example.tool"]}}',
       );
-      const before = await opened.client.call({
-        type: "workspace.open",
-        payload: { root: source },
-      });
-      if (before?.type !== "workspace")
+      const before = await act(opened.client, "workspace.open", { root: source });
+      if (!before)
         throw new Error("open did not return saved workspace");
-      t.assertions.assert(before.data.id === opened.workspaceId, "saved file split its owning directory identity");
+      t.assertions.assert(before.id === opened.workspaceId, "saved file split its owning directory identity");
       const plainRoot = path.join(opened.workspaceRoot, "plain-folder");
       mkdirSync(plainRoot);
-      const plain = await opened.client.call({ type: "workspace.open", payload: { root: plainRoot } });
-      if (plain?.type !== "workspace") throw new Error("plain folder did not open");
-      const id = before.data.id,
-        firstHandle = before.data.folders[0]!.rootHandle;
+      const plain = await act(opened.client, "workspace.open", { root: plainRoot });
+      if (!plain) throw new Error("plain folder did not open");
+      const id = before.id,
+        firstHandle = before.folders[0]!.rootHandle;
       const observer = await t.flows.main.pairDevice(
         opened.client,
         opened.daemon,
         "root-observer",
       );
       try {
-        const addedByDevice = await observer.client.call({type:"workspace.addRoot",payload:{workspaceId:id,root:second}});
-        t.assertions.assert(addedByDevice?.type === "workspace", "complete paired device cannot add a root");
+        const addedByDevice = await act(observer.client, "workspace.addRoot", {workspaceId:id,root:second});
+        t.assertions.assert(Boolean(addedByDevice), "complete paired device cannot add a root");
       } finally {
         observer.client.close();
       }
-      const added = await opened.client.call({
-        type: "workspace.addRoot",
-        payload: { workspaceId: id, root: second },
-      });
-      if (added?.type !== "workspace")
+      const added = await act(opened.client, "workspace.addRoot", { workspaceId: id, root: second });
+      if (!added)
         throw new Error("addRoot did not return workspace");
       t.assertions.assert(
-        added.data.id === id &&
-          added.data.folders.length === 2 &&
-          added.data.folders[0]!.rootHandle === firstHandle,
+        added.id === id &&
+          added.folders.length === 2 &&
+          added.folders[0]!.rootHandle === firstHandle,
         "identity/order changed",
       );
       const disk = JSON.parse(readFileSync(source, "utf8"));
@@ -96,7 +91,7 @@ defineSpecialty(
       );
       const tree = fileTreeFromSync(await opened.client.readScope("file-tree", {
           workspaceId: id,
-          path: added.data.folders[1]!.rootHandle,
+          path: added.folders[1]!.rootHandle,
           depth: 1,
         }));
       t.assertions.assert(
@@ -104,10 +99,7 @@ defineSpecialty(
         "added root not accessible",
       );
       const committed = readFileSync(source, "utf8");
-      await opened.client.call({
-        type: "workspace.addRoot",
-        payload: { workspaceId: id, root: second },
-      });
+      await act(opened.client, "workspace.addRoot", { workspaceId: id, root: second });
       t.assertions.assert(
         readFileSync(source, "utf8") === committed,
         "duplicate addition changed file",
@@ -115,14 +107,11 @@ defineSpecialty(
       for (const [workspaceId, root] of [
         [id, path.join(second, "missing")],
         [id, path.join(second, "proof.txt")],
-        [plain.data.id, second],
+        [plain.id, second],
       ]) {
         let rejected = false;
         try {
-          await opened.client.call({
-            type: "workspace.addRoot",
-            payload: { workspaceId: workspaceId!, root: root! },
-          });
+          await act(opened.client, "workspace.addRoot", { workspaceId: workspaceId!, root: root! });
         } catch {
           rejected = true;
         }
@@ -145,7 +134,7 @@ defineSpecialty(
       t.assertions.assert(
         Array.isArray(durable) &&
           JSON.stringify(durable.find((w) => w.id === id)?.folders) ===
-            JSON.stringify(added.data.folders),
+            JSON.stringify(added.folders),
         "restart lost directory membership",
       );
       afterRestart.close();
@@ -153,15 +142,12 @@ defineSpecialty(
         opened,
         "root-reopen",
       );
-      const reopened = await reopenedClient.call({
-        type: "workspace.open",
-        payload: { root: source },
-      });
+      const reopened = await act(reopenedClient, "workspace.open", { root: source });
       t.assertions.assert(
-        reopened?.type === "workspace" &&
-          reopened.data.id === id &&
-          JSON.stringify(reopened.data.folders) ===
-            JSON.stringify(added.data.folders),
+        Boolean(reopened) &&
+          reopened.id === id &&
+          JSON.stringify(reopened.folders) ===
+            JSON.stringify(added.folders),
         "reopening lost identity or handles",
       );
       reopenedClient.close();

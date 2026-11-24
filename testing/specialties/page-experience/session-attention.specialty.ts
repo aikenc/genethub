@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { SessionSnapshot } from "@genehub/proto";
 import { defineSpecialty, daemonEndpoint, openWorkbenchPage } from "../../framework/public.ts";
 
@@ -17,7 +18,7 @@ for (const scenario of ["pending-entry", "reply-read"] as const) {
     let browser: Awaited<ReturnType<typeof openWorkbenchPage>> | undefined;
     try {
       await t.flows.main.configureMockProvider(opened.client, opened.mock);
-      await opened.client.call({ type: "workspace.rename", payload: { workspaceId: opened.workspaceId, name: "提示验收项目" } });
+      await act(opened.client, "workspace.rename", { workspaceId: opened.workspaceId, name: "提示验收项目" });
       let calls = 0;
       const respond = () => {
         const call = calls++;

@@ -1,3 +1,4 @@
+import { act } from "../../drivers/client.ts";
 import { spawnSync } from "node:child_process";
 
 import type { EnvironmentLease } from "../../../infrastructure/public.ts";
@@ -36,10 +37,10 @@ export async function reconnectAfterStop(input: {
     ...firstEndpoint,
     redial: async () => daemonEndpoint(first),
   });
-  const registered = await firstClient.call({ type: "workspace.open", payload: { root: input.lease.workspace } });
-  if (registered?.type !== "workspace") throw new Error("pre-restart workspace registration failed");
-  const workspaceId = registered.data.id;
-  await firstClient.call({ type: "workspace.rename", payload: { workspaceId, name: "persisted-network-workspace" } });
+  const registered = await act(firstClient, "workspace.open", { root: input.lease.workspace });
+  if (!registered) throw new Error("pre-restart workspace registration failed");
+  const workspaceId = registered.id;
+  await act(firstClient, "workspace.rename", { workspaceId, name: "persisted-network-workspace" });
   const before = await firstClient.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
   const oldLogicalId = firstClient.logicalConnectionId;
   firstClient.close();

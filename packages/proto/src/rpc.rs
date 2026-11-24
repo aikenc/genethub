@@ -304,28 +304,6 @@ pub enum Request {
         score_kind: SpeechScoreKind,
     },
 
-    // -- workspaces --------------------------------------------------------
-    #[serde(rename = "workspace.open", rename_all = "camelCase")]
-    WorkspaceOpen { root: String },
-    /// Append a directory to a saved code-workspace; preserves workspace identity.
-    #[serde(rename = "workspace.addRoot", rename_all = "camelCase")]
-    WorkspaceAddRoot { workspace_id: String, root: String },
-    #[serde(rename = "workspace.create", rename_all = "camelCase")]
-    WorkspaceCreate { root: String, name: String },
-    #[serde(rename = "workspace.rename", rename_all = "camelCase")]
-    WorkspaceRename { workspace_id: String, name: String },
-    /// Change the project's runnable registration. Removing preserves files and history.
-    #[serde(rename = "workspace.lifecycle", rename_all = "camelCase")]
-    WorkspaceLifecycle {
-        workspace_id: String,
-        operation: WorkspaceLifecycle,
-        #[ts(optional)]
-        stop: Option<bool>,
-    },
-    /// Creates a folder on the daemon machine (project picker, outside a workspace).
-    #[serde(rename = "directory.mkdir", rename_all = "camelCase")]
-    DirectoryMkdir { parent: String, name: String },
-
     /// Replace only manually configured directories, with optimistic concurrency.
     #[serde(rename = "fileAccess.configure", rename_all = "camelCase")]
     FileAccessConfigure {
@@ -363,20 +341,72 @@ pub enum Request {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[ts(export, export_to = "index.ts")]
-pub struct WorkspaceQuery {
-    pub workspace_id: String,
+macro_rules! action_arguments {
+    ($($(#[$doc:meta])* $name:ident { $($fields:tt)* })+) => {
+        $(
+            $(#[$doc])*
+            #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            #[ts(export, export_to = "index.ts")]
+            pub struct $name { $($fields)* }
+        )+
+    };
 }
 
-/// Begin browser approval or enroll a new trial account.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[ts(export, export_to = "index.ts")]
-pub struct HubEnrollment {
-    pub hub_url: String,
-    pub display_name: Option<String>,
+action_arguments! {
+    WorkspaceQuery {
+        pub workspace_id: String,
+    }
+    /// Begin browser approval or enroll a new trial account.
+    HubEnrollment {
+        pub hub_url: String,
+        pub display_name: Option<String>,
+    }
+    HubConnectionTarget {
+        pub machine_id: String,
+    }
+    /// Authenticated application shutdown. Its registered identity selects the run.
+    ProcessServiceStopArgs {
+        pub workspace_id: String,
+        pub entry_path: String,
+        pub run_id: String,
+    }
+    /// Stop one owned process tree or all background processes of a session.
+    ProcessStopArgs {
+        #[ts(optional)]
+        pub session_id: Option<String>,
+        #[ts(optional)]
+        pub pid: Option<u32>,
+    }
+    WorkspaceOpenArgs {
+        pub root: String,
+    }
+    WorkspaceAddRootArgs {
+        pub workspace_id: String,
+        pub root: String,
+    }
+    WorkspaceRenameArgs {
+        pub workspace_id: String,
+        pub name: String,
+    }
+    WorkspaceLifecycleArgs {
+        pub workspace_id: String,
+        pub operation: WorkspaceLifecycle,
+        #[ts(optional)]
+        pub stop: Option<bool>,
+    }
+    DirectoryMkdirArgs {
+        pub parent: String,
+        pub name: String,
+    }
+    AgentSpaceConfigureArgs {
+        #[serde(flatten)]
+        pub query: AgentSpacePlanQuery,
+        #[ts(optional)]
+        pub plan_digest: Option<String>,
+        #[ts(optional)]
+        pub action_id: Option<String>,
+    }
 }
 
 /// The account recovery information is delivered once to the caller.
@@ -385,34 +415,6 @@ pub struct HubEnrollment {
 pub struct HubClaimResult {
     pub status: HubStatus,
     pub claim: HubClaim,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[ts(export, export_to = "index.ts")]
-pub struct HubConnectionTarget {
-    pub machine_id: String,
-}
-
-/// Authenticated application shutdown. Its registered identity selects the run.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[ts(export, export_to = "index.ts")]
-pub struct ProcessServiceStopArgs {
-    pub workspace_id: String,
-    pub entry_path: String,
-    pub run_id: String,
-}
-
-/// Stop one owned process tree or all background processes of a session.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[ts(export, export_to = "index.ts")]
-pub struct ProcessStopArgs {
-    #[ts(optional)]
-    pub session_id: Option<String>,
-    #[ts(optional)]
-    pub pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -455,18 +457,6 @@ pub struct AgentSpacePlanQuery {
     #[ts(type = "number")]
     pub expected_revision: u64,
     pub operation: AgentSpaceOperation,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[ts(export, export_to = "index.ts")]
-pub struct AgentSpaceConfigureArgs {
-    #[serde(flatten)]
-    pub query: AgentSpacePlanQuery,
-    #[ts(optional)]
-    pub plan_digest: Option<String>,
-    #[ts(optional)]
-    pub action_id: Option<String>,
 }
 
 /// Successful payloads, one per request that returns something.

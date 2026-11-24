@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { observeScope } from "../../framework/drivers/client.ts";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -94,7 +95,7 @@ defineSpecialty({
     const retiredRefreshing = Boolean(before.refreshing);
     const oldRevision = before.catalogRevision!;
     const added = await t.flows.main.createBuiltinSession(nodes[0]!.client, nodes[0]!.workspaceId);
-    await nodes[0]!.client.call({ type: "workspace.rename", payload: { workspaceId: nodes[0]!.workspaceId, name: "Renamed while directory retired" } });
+    await act(nodes[0]!.client, "workspace.rename", { workspaceId: nodes[0]!.workspaceId, name: "Renamed while directory retired" });
     let daemonRevision = oldRevision;
     const catalog = observeScope(nodes[0]!.client, "directory", { readCache: () => new Map(), cachedVersions: () => ({}) }, ({ batch }) => { daemonRevision = Number(batch.version); });
     stopCatalog = catalog.stop; await catalog.ready;
@@ -130,10 +131,10 @@ defineSpecialty({
     const node = nodes[0]!, projects: string[] = [];
     for (let i = 0; i < 12; i++) {
       const root = join(t.env.root, "projects", `p${i}`); mkdirSync(root, { recursive: true });
-      const opened = await node.client.call({ type: "workspace.open", payload: { root } });
-      if (opened?.type !== "workspace") throw new Error("workspace.open failed");
-      projects.push(opened.data.id);
-      await t.flows.main.createBuiltinSession(node.client, opened.data.id);
+      const opened = await act(node.client, "workspace.open", { root });
+      if (!opened) throw new Error("workspace.open failed");
+      projects.push(opened.id);
+      await t.flows.main.createBuiltinSession(node.client, opened.id);
     }
     const targets = targetsOf(nodes);
     let pages = 0;

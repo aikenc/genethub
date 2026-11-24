@@ -168,8 +168,8 @@ protocolCase(
     try {
       for (let index = 0; index < 8; index += 1) {
         const invalid = expectProtocolClose(opened, {
-          type: index % 2 === 0 ? "workspace.open" : "workspace.create",
-          payload: index % 2 === 0 ? { root: { invalid: index } } : { root: [], name: index },
+          type: index % 2 === 0 ? "workspace.open" : "workspace.rename",
+          payload: index % 2 === 0 ? { root: { invalid: index } } : { workspaceId: [], name: index },
         });
         const observed = observer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         const [, listed] = await Promise.all([invalid, observed]);

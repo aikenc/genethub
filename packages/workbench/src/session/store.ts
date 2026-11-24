@@ -899,9 +899,8 @@ return create<WorkbenchState>((set, get) => ({
   async openWorkspace(root) {
     const client = require_(get().client);
     get().pauseSessionBody();
-    const reply = await client.call({ type: "workspace.open", payload: { root } });
-    if (reply?.type !== "workspace") return;
-    const opened = reply.data;
+    const opened = await client.act("workspace.open", { root });
+    if (get().client !== client) return;
     set((state) => ({
       workspaces: upsertBy(state.workspaces, opened, (w) => w.id),
       activeWorkspaceId: opened.id,
@@ -923,20 +922,12 @@ return create<WorkbenchState>((set, get) => ({
   async renameWorkspace(workspaceId, name) {
     const wanted = name.trim();
     if (!wanted) return;
-    const reply = await asked(set, () =>
-      require_(get().client).call({
-        type: "workspace.rename",
-        payload: { workspaceId, name: wanted },
-      }),
-    );
-    if (reply?.type !== "workspace") throw new Error("项目重命名失败，请检查连接或错误提示。");
-    // The rename reply is the authority for this action. A follow-up list can
-    // lag behind it (and older daemons may not answer that request at all), so
-    // applying the returned Workspace locally also updates every derived
-    // AgentSpace breadcrumb without reverting the visible rename.
-    set((state) => ({
-      workspaces: upsertBy(state.workspaces, reply.data, (workspace) => workspace.id),
-    }));
+    const client = require_(get().client);
+    const renamed = await asked(set, () => client.act("workspace.rename", { workspaceId, name: wanted }));
+    if (!renamed) throw new Error("项目重命名失败，请检查连接或错误提示。");
+    if (get().client === client) {
+      set(state => ({ workspaces: upsertBy(state.workspaces, renamed, workspace => workspace.id) }));
+    }
   },
 
   async terminateWorkspace(workspaceId, resume = false) {
@@ -2421,8 +2412,7 @@ function draftState(state: WorkbenchState, sessionId: string, drafts: SessionDra
 export async function changeWorkspaceLifecycle(
   client: Client, workspaceId: string, operation: import("@genehub/proto").WorkspaceLifecycle,
 ): Promise<void> {
-  const reply = await client.call({ type: "workspace.lifecycle", payload: { workspaceId, operation, stop: operation === "remove" } });
-  if (reply?.type !== "ack") throw new Error("设备未确认项目状态变更");
+  await client.act("workspace.lifecycle", { workspaceId, operation, stop: operation === "remove" });
 }
 
 function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchState, set: Setter): void {

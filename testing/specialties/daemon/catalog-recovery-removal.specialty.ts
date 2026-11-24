@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { observeScope } from "../../framework/drivers/client.ts";
 import type { CatalogScopeError, SessionPageResult } from "@genehub/proto";
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
@@ -37,8 +38,8 @@ defineSpecialty({...base,id:"specialty.catalog.cold-scope-error-preserves-cache"
   try{
     const bad=await t.flows.main.createBuiltinSession(o.client,o.workspaceId);
     const healthyRoot=join(t.env.root,"healthy");mkdirSync(healthyRoot);
-    const w=await o.client.call({type:"workspace.open",payload:{root:healthyRoot}});if(w?.type!=="workspace")throw Error("healthy workspace missing");
-    const healthy=await t.flows.main.createBuiltinSession(o.client,w.data.id),removed=await t.flows.main.createBuiltinSession(o.client,w.data.id);
+    const w=await act(o.client, "workspace.open", {root:healthyRoot});if(!w)throw Error("healthy workspace missing");
+    const healthy=await t.flows.main.createBuiltinSession(o.client,w.id),removed=await t.flows.main.createBuiltinSession(o.client,w.id);
     const page=await o.client.readObject<SessionPageResult[]>("session.page", {includeArchived:true,requests:[{workspaceId:null,cursor:null,limit:100}]});
     if(!Array.isArray(page))throw Error("page missing");
     const known=Object.fromEntries(page[0]!.sessions.filter(s=>[bad,healthy,removed].includes(s.id)).map(s=>[
@@ -60,7 +61,7 @@ defineSpecialty({...base,id:"specialty.catalog.cold-scope-error-preserves-cache"
     t.assertions.assert(scopes.some(errors=>errors.some(e=>e.workspaceId===o.workspaceId)),"cold damaged scope was not reported unknown");
     const removedKey = (id: string) => Object.keys(known).some(key => JSON.parse(key)[2] === id && removals.includes(key));
     t.assertions.assert(!removedKey(bad) && removedKey(removed),"unknown scope was deleted or genuine deletion hidden");
-    const good=await o.client.readObject<SessionPageResult[]>("session.page", {requests:[{workspaceId:w.data.id,cursor:null,limit:10}],includeArchived:true});
+    const good=await o.client.readObject<SessionPageResult[]>("session.page", {requests:[{workspaceId:w.id,cursor:null,limit:10}],includeArchived:true});
     t.assertions.assert(Array.isArray(good)&&!good[0]?.error&&good[0]?.sessions.some(s=>s.id===healthy),"healthy project became unreadable");
     writeFileSync(badPath,original);
     await t.tools.waitUntil(()=>scopes.some(errors=>errors.length===0),15000);
@@ -78,10 +79,10 @@ defineSpecialty({...base,id:"specialty.workspace-removal.unrelated-history-untou
    const model=JSON.parse(readFileSync(join(home,seed,"meta.json"),"utf8"));const records:Array<[string,string]>=[];
    for(let n=0;n<1000;n++){const id=`s_unrelated_${n}`,root=join(home,id);mkdirSync(root);const raw=JSON.stringify({...model,id,title:"Skill Selection Guidance",titleLocked:false});writeFileSync(join(root,"meta.json"),raw);writeFileSync(join(root,"chat.jsonl"),JSON.stringify({t:"item",item:{type:"userMessage",id:`u_${n}`,text:"Preserve my historical title during unrelated project removal",attachments:[]}})+"\n");records.push([join(root,"meta.json"),raw]);}
    const root=join(t.env.root,"remove-target");mkdirSync(root);writeFileSync(join(root,"keep.txt"),"preserved");
-   const w=await o.client.call({type:"workspace.open",payload:{root}});if(w?.type!=="workspace")throw Error("target missing");
-   const start=performance.now();const result=await o.client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId:w.data.id}});
+   const w=await act(o.client, "workspace.open", {root});if(!w)throw Error("target missing");
+   const start=performance.now();const result=await act(o.client, "workspace.lifecycle", { operation: "remove",workspaceId:w.id});
    const resultRoster = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
-   t.assertions.assert(result?.type==="ack"&&!resultRoster.some(x=>x.id===w.data.id),"target remained registered");
+   t.assertions.assert(result === null&&!resultRoster.some(x=>x.id===w.id),"target remained registered");
    t.assertions.assert(records.every(([p,raw])=>readFileSync(p,"utf8")===raw)&&readFileSync(join(root,"keep.txt"),"utf8")==="preserved","removal projected and rewrote unrelated history or changed user files");
    t.note(JSON.stringify({unrelatedRecords:1000,elapsedMs:Math.round(performance.now()-start)}));
  }finally{o.client.close();o.daemon.stop();await o.mock.stop();}

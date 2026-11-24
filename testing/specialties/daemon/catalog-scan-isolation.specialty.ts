@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { SessionPageResult } from "@genehub/proto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -30,9 +31,9 @@ defineSpecialty({ ...common,
     const small = await t.flows.main.createBuiltinSession(o.client, o.workspaceId);
     const smallFile = join(o.workspaceRoot, ".genethub/sessions", small, "meta.json");
     const bigRoot = join(o.workspaceRoot, "z-unrelated"); mkdirSync(bigRoot);
-    const opened = await o.client.call({ type: "workspace.open", payload: { root: bigRoot } });
-    if (opened?.type !== "workspace") throw Error("unrelated workspace did not open");
-    const seed = await t.flows.main.createBuiltinSession(o.client, opened.data.id);
+    const opened = await act(o.client, "workspace.open", { root: bigRoot });
+    if (!opened) throw Error("unrelated workspace did not open");
+    const seed = await t.flows.main.createBuiltinSession(o.client, opened.id);
     const home = join(bigRoot, ".genethub/sessions");
     const model = JSON.parse(readFileSync(join(home, seed, "meta.json"), "utf8"));
     for (let i = 0; i < 30_000; i++) {
@@ -44,7 +45,7 @@ defineSpecialty({ ...common,
       if (!Array.isArray(r) || r[0]?.error) throw Error("scope could not be read");
       return r[0]!;
     };
-    await page(opened.data.id);
+    await page(opened.id);
     // Local public mutations keep a sizeable part of the other home hot. This
     // makes the overlapping scan repeatable even after the cold-watch spread.
     for (let first = 0; first < 3_000; first += 8) {

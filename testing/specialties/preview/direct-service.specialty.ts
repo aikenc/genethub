@@ -55,10 +55,10 @@ requiredArtifacts:["genehub-host-local","genehub_guest.wasm"],
     t.assertions.assert(service !== undefined && service.pid===app.pid && service.workspaceId===opened.workspaceId && service.service?.entryPath===entryPath && service.service.reachable && service.service.canStop,"application not associated with workspace preview");
     t.assertions.assert(!JSON.stringify(snapshot).includes('"secret"')&&!JSON.stringify(snapshot).includes('"port"'),"private registration leaked");
     const otherRoot=join(t.env.workspace,"other");await mkdir(otherRoot);
-    const other=await opened.client.call({type:"workspace.open",payload:{root:otherRoot}});
-    t.assertions.assert(other?.type==="workspace","second workspace not opened");
-    if(other?.type==="workspace"){
-      const isolated=await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:other.data.id});
+    const other=await act(opened.client, "workspace.open", {root:otherRoot});
+    t.assertions.assert(Boolean(other),"second workspace not opened");
+    if(Boolean(other)){
+      const isolated=await opened.client.readObject<import("@genehub/proto").BackgroundProcess[]>("processes", {workspaceId:other.id});
       t.assertions.assert(Array.isArray(isolated)&&!isolated.some(p=>p.service?.runId===firstRun),"service leaked into another workspace");
     }
     const narrow=await t.flows.main.pairDevice(opened.client,opened.daemon,"no-services");

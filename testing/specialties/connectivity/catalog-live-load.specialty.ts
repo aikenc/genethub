@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readAllSessions, defineSpecialty } from "../../framework/public.ts";
@@ -20,9 +21,9 @@ defineSpecialty({
     const workspaces = [o.workspaceId], ids: string[] = [];
     for (let i = 1; i < 100; i++) {
       const root = join(t.env.root, `live-project-${i}`); mkdirSync(root);
-      const opened = await o.client.call({ type: "workspace.open", payload: { root } });
-      if (opened?.type !== "workspace") throw Error("workspace did not open");
-      workspaces.push(opened.data.id);
+      const opened = await act(o.client, "workspace.open", { root });
+      if (!opened) throw Error("workspace did not open");
+      workspaces.push(opened.id);
     }
     for (const workspace of workspaces) {
       ids.push(...await Promise.all(Array.from({ length: 4 }, () => t.flows.main.createBuiltinSession(o.client, workspace))));
@@ -105,7 +106,7 @@ defineSpecialty({
     // A new registered home requires a genuinely cold read set. A warm cached
     // read is now correctly fast, so expiry alone cannot prove cancellation.
     const coldRoot = join(t.env.root, "cold-registry"); mkdirSync(coldRoot);
-    await o.client.call({type:"workspace.open",payload:{root:coldRoot}});
+    await act(o.client, "workspace.open", {root:coldRoot});
     let settled = false;
     const abandoned = readAllSessions(first, null, true).then(() => { settled = true; }, () => { settled = true; });
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -117,7 +118,7 @@ defineSpecialty({
     const abandonedClients = await Promise.all(Array.from({ length: 4 }, (_, i) => t.flows.main.openSecondClient(o, `catalog-abandon-${i}`)));
     clients.push(...abandonedClients);
     const nextRoot = join(t.env.root, "cold-registry-again"); mkdirSync(nextRoot);
-    await o.client.call({type:"workspace.open",payload:{root:nextRoot}});
+    await act(o.client, "workspace.open", {root:nextRoot});
     const pending = abandonedClients.map(client => readAllSessions(client, null, true).catch(() => undefined));
     await new Promise(resolve => setTimeout(resolve, 20));
     abandonedClients.forEach(client => client.close()); await Promise.all(pending);

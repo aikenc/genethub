@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { SessionPageResult } from "@genehub/proto";
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -37,8 +38,8 @@ defineSpecialty({
       writeFileSync(join(root, "spaces", "leader", "agent-space.genet.json"), JSON.stringify({ schema: "agent-space.v1", name: "leader", folders: [{ path: "." }] }));
       mkdirSync(join(root, "spaces", "qa"));
       writeFileSync(join(root, "spaces", "qa", "agent-space.genet.json"), JSON.stringify({ schema: "agent-space.v1", name: "qa", folders: [{ path: "." }] }));
-      const opened = await o.client.call({ type: "workspace.open", payload: { root } });
-      t.assertions.assert(opened?.type === "workspace", "Team workspace did not open");
+      const opened = await act(o.client, "workspace.open", { root });
+      t.assertions.assert(Boolean(opened), "Team workspace did not open");
       const listed = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       if (!Array.isArray(listed)) throw new Error("workspace.list did not return workspaces");
       const leader = listed.find(w => w.folders[0]?.root === join(root, "spaces", "leader"));
@@ -113,8 +114,8 @@ sys.stdout.write(out);sys.stderr.write(r.stderr);sys.exit(r.returncode)
       writeFileSync(join(source, file), readFileSync(join(teams[0]!.root, file)));
     }
     cpSync(join(teams[0]!.root, "tools/genet_builtin"), join(source, "tools/genet_builtin"), { recursive: true });
-    const sourceOpened = await o.client.call({ type: "workspace.open", payload: { root: source } });
-    t.assertions.assert(sourceOpened?.type === "workspace", "same-name source did not open");
+    const sourceOpened = await act(o.client, "workspace.open", { root: source });
+    t.assertions.assert(Boolean(sourceOpened), "same-name source did not open");
     const sourceCatalog = await o.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     if (!Array.isArray(sourceCatalog)) throw new Error("source catalog unavailable");
     const sourceLeader = sourceCatalog.find(w => w.folders[0]?.root === join(source, "spaces", "leader"));

@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { fileTreeFromSync, gitStatusFromSync } from "@genehub/workbench/client";
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -40,9 +41,9 @@ defineSpecialty(
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     const reader = await t.flows.main.openSecondClient(opened, "canary-git-read");
     try {
-      const extra = await opened.client.call({ type: "workspace.open", payload: { root: gitRoot } });
-      t.assertions.assert(extra?.type === "workspace", `workspace.open returned ${extra?.type}`);
-      const workspaceId = extra?.type === "workspace" ? extra.data.id : "";
+      const extra = await act(opened.client, "workspace.open", { root: gitRoot });
+      t.assertions.assert(Boolean(extra?.id), "no workspace identity in the action result");
+      const workspaceId = Boolean(extra) ? extra.id : "";
       const gitStatus = opened.client.readScope("git-status", { workspaceId }).then(gitStatusFromSync);
       await t.tools.waitUntil(() => existsSync(marker), 10_000);
       const readStarted = Date.now();

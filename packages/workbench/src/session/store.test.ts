@@ -1,5 +1,5 @@
 import { fixtureSessionPage } from "../protocol/fake-socket";
-import type { AgentInfo, AgentSelectionPreferences, Request, SequencedEvent, SessionSummary, WorkspaceInfo } from "@genehub/proto";
+import type { AgentInfo, AgentSelectionPreferences, SequencedEvent, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Client } from "../protocol/client";
@@ -2496,10 +2496,8 @@ describe("renaming a workspace", () => {
       folders: [{ name: "project", root: "/tmp/project", rootHandle: "r_project" }],
     };
     const client = {
-      call: async (request: { type: string }) =>
-        request.type === "workspace.rename"
-          ? { type: "workspace", data: { ...workspace, name: "核心项目" } }
-          : undefined,
+      act: async (name: string) =>
+        name === "workspace.rename" ? { ...workspace, name: "核心项目" } : undefined,
     } as unknown as Client;
     useWorkbench.setState({ client, workspaces: [workspace] });
 
@@ -2534,12 +2532,11 @@ describe("removing a workspace registration", () => {
         if (scope === "workspace-list") return workspaces;
         return scope === "session.page" ? fixtureSessionPage([SESSION, other]) : [];
       },
-      call: async (request: Request) => {
-        if (request.type === "workspace.lifecycle" && request.payload.operation === "remove") {
+      act: async (name: string, args: { operation: string }) => {
+        if (name === "workspace.lifecycle" && args.operation === "remove") {
           workspaces = [second];
-          return { type: "ack" };
         }
-        return undefined;
+        return null;
       },
     } as unknown as Client;
     useWorkbench.setState({

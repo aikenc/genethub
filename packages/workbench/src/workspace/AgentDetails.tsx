@@ -56,9 +56,7 @@ export function ExpertDirectories({ workspace }: { workspace: WorkspaceInfo }) {
     <section><h3 className="mb-2 text-sm font-medium">Root 目录 · {folders.length}</h3><ul className="space-y-2">{folders.map((folder) => <li key={folder.root} className="rounded-lg border border-line bg-raised/40 p-3"><p className="text-sm font-medium">{folder.name}</p><p className="mt-1 break-all text-xs leading-5 text-muted">{folder.root}</p></li>)}</ul>
       {workspace.workspaceFile && environment && <div className="mt-3"><OpenProject host={environment.host} endpoint={environment.endpoint} directoryAction={{initialDirectory: workspace.root, onPick: async (root) => {
         if (!client) throw new Error("设备尚未连接");
-        const reply = await client.call({ type: "workspace.addRoot", payload: { workspaceId: workspace.id, root } });
-        if (reply?.type !== "workspace") throw new Error("未收到目录更新结果");
-        if (useWorkbench.getState().client === client) await useWorkbench.getState().refreshSessions();
+        await client.act("workspace.addRoot", { workspaceId: workspace.id, root });
       }}} /><p className="mt-2 text-xs text-muted">新增目录会写入 .code-workspace，新会话使用更新后的目录。</p></div>}
     </section>
   );

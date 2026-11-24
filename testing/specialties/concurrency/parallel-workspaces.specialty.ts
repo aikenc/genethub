@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -81,13 +82,13 @@ for(const profile of profiles)defineSpecialty({
         writeFileSync(path.join(root,"src/main.rs"),"fn main() {}\n");
         writeFileSync(path.join(root,"tests/workflow.rs"),"// fixture test\n");
         writeFileSync(path.join(root,"notes.md"),"preview fixture\n".repeat(4096));
-        const reply=await opened.client.call({type:"workspace.open",payload:{root}});
-        if(reply?.type!=="workspace"||!reply.data.folders[0])throw new Error("workspace not opened");
+        const reply=await act(opened.client, "workspace.open", {root});
+        if(!reply||!reply.folders[0])throw new Error("workspace not opened");
         for(let j=0;j<profile.sessions;j++){
-          const session=await t.flows.main.createBuiltinSession(opened.client,reply.data.id);
+          const session=await t.flows.main.createBuiltinSession(opened.client,reply.id);
           const collectorIndex=Math.floor(entries.length/32);
           if(!collectors[collectorIndex])collectors.push(await t.flows.main.openSecondClient(opened,`turn-collector-${collectorIndex}`));
-          entries.push({id:reply.data.id,session,root,handle:reply.data.folders[0].rootHandle,events:await observe(collectors[collectorIndex]!,session)});
+          entries.push({id:reply.id,session,root,handle:reply.folders[0].rootHandle,events:await observe(collectors[collectorIndex]!,session)});
         }
       }
       const connectionDiagnostics:unknown[]=[];

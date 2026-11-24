@@ -94,12 +94,12 @@ migration("space-config", "Old Space records migrate once without losing new com
     t.assertions.assert(configured?.type==="workspace","normal component setup failed");
     const secondRoot=path.join(t.env.workspace,"legacy-child");
     mkdirSync(secondRoot,{recursive:true});
-    const second=await opened.client.call({type:"workspace.open",payload:{root:secondRoot}});
-    if(second?.type!=="workspace")throw new Error("second workspace not opened");
+    const second=await act(opened.client, "workspace.open", {root:secondRoot});
+    if(!second)throw new Error("second workspace not opened");
     opened.client.close();opened.daemon.stop();
     const file=path.join(t.env.data,"config.json");
     const config=JSON.parse(readFileSync(file,"utf8"));
-    config.pipeSpaces=[{workspaceId:opened.workspaceId,workerRole:"tester",lifecycle:"pooled"},{workspaceId:second.data.id,parentWorkspaceId:"missing-parent",workerRole:"tester",lifecycle:"pooled"}];
+    config.pipeSpaces=[{workspaceId:opened.workspaceId,workerRole:"tester",lifecycle:"pooled"},{workspaceId:second.id,parentWorkspaceId:"missing-parent",workerRole:"tester",lifecycle:"pooled"}];
     config.speech={...(config.speech??{}),apiKey:"legacy-fixture-secret",region:"legacy-region",dashscopeWorkspaceId:"legacy-workspace"};
     const invalid=JSON.stringify(config);writeFileSync(file,invalid);
     t.assertions.assert(runGenet(opened.daemon.genet,["daemon","start"],opened.daemon.env).code!==0,"invalid legacy parent was accepted");
@@ -110,12 +110,12 @@ migration("space-config", "Old Space records migrate once without losing new com
     client=await connectProductClient({...daemonEndpoint(opened.daemon)});
     const listed=await client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
     if(!Array.isArray(listed))throw new Error("migrated workspace list missing");
-    const root=listed.find(w=>w.id===opened.workspaceId),child=listed.find(w=>w.id===second.data.id);
+    const root=listed.find(w=>w.id===opened.workspaceId),child=listed.find(w=>w.id===second.id);
     t.assertions.assert(root?.agentSpace?.components.some(c=>c.componentId==="worker"&&c.role==="coder"),"legacy entry overwrote an existing component");
     t.assertions.assert(child?.agentSpace?.parentWorkspaceId===opened.workspaceId&&child.agentSpace.components.some(c=>c.role==="tester"),"legacy tree or role was lost");
     t.assertions.assert(listed.every(w=>!("pipeSpace"in w)),"removed projection leaked into the current protocol");
     const saved=JSON.parse(readFileSync(file,"utf8"));
-    t.assertions.assert(!("pipeSpaces"in saved)&&saved.agentSpaces.some((s:{workspaceId:string})=>s.workspaceId===second.data.id),"legacy data was not durably migrated");
+    t.assertions.assert(!("pipeSpaces"in saved)&&saved.agentSpaces.some((s:{workspaceId:string})=>s.workspaceId===second.id),"legacy data was not durably migrated");
   } finally {client?.close();opened.client.close();opened.daemon.stop();await opened.mock.stop();}
 });
 

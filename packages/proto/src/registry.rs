@@ -150,6 +150,11 @@ macro_rules! native_sync_actions {
             "hub.unpair" => (HubUnpair, (), unpair_hub, "", false => HubStatus);
             "process.serviceStop" => (ProcessServiceStop, ProcessServiceStopArgs, stop_service, "", false => ());
             "process.stop" => (ProcessStop, ProcessStopArgs, stop_process, "", false => ());
+            "workspace.open" => (WorkspaceOpen, WorkspaceOpenArgs, open_workspace, "", false => WorkspaceInfo);
+            "workspace.addRoot" => (WorkspaceAddRoot, WorkspaceAddRootArgs, add_workspace_root, "", false => WorkspaceInfo);
+            "workspace.rename" => (WorkspaceRename, WorkspaceRenameArgs, rename_workspace, "", false => WorkspaceInfo);
+            "workspace.lifecycle" => (WorkspaceLifecycle, WorkspaceLifecycleArgs, workspace_lifecycle, "", false => ());
+            "directory.mkdir" => (DirectoryMkdir, DirectoryMkdirArgs, create_directory, "", false => ());
         }
     };
 }
@@ -184,8 +189,10 @@ macro_rules! register_actions {
 }
 use crate::{
     AgentSelectionPreferences, AgentSpaceConfigureArgs, DeviceClaimArgs, DeviceRemoteChange,
-    DeviceRevokeArgs, HubConnectionTarget, HubEnrollment, ProcessServiceStopArgs, ProcessStopArgs,
-    ProviderOperationArgs, ProviderSettingsChange, SessionCreateArgs, UpdateComponent,
+    DeviceRevokeArgs, DirectoryMkdirArgs, HubConnectionTarget, HubEnrollment,
+    ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
+    SessionCreateArgs, UpdateComponent, WorkspaceAddRootArgs, WorkspaceLifecycleArgs,
+    WorkspaceOpenArgs, WorkspaceRenameArgs,
 };
 native_sync_actions!(register_actions);
 

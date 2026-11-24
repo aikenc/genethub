@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -48,11 +49,8 @@ daemonCase(
     await withWorkspace(t, async (opened) => {
       const observer = await t.flows.main.openSecondClient(opened, "rename-observer");
       try {
-        const renamed = await opened.client.call({
-          type: "workspace.rename",
-          payload: { workspaceId: opened.workspaceId, name: "renamed-by-specialty" },
-        });
-        t.assertions.assert(renamed?.type === "workspace", `workspace.rename returned ${renamed?.type}`);
+        const renamed = await act(opened.client, "workspace.rename", { workspaceId: opened.workspaceId, name: "renamed-by-specialty" });
+        t.assertions.assert(Boolean(renamed?.id), "no workspace identity in the action result");
         const listed = await observer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
         const found = Array.isArray(listed)
           ? listed.find((item) => item.id === opened.workspaceId)
@@ -78,9 +76,7 @@ daemonCase(
     const sentinel = path.join(t.env.workspace, "keep-me.txt");
     writeFileSync(sentinel, "user data must survive\n");
     await withWorkspace(t, async (opened) => {
-      await opened.client.call({
-        type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: opened.workspaceId },
-      });
+      await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: opened.workspaceId });
       const listed = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       t.assertions.assert(
         Array.isArray(listed) && !listed.some((item) => item.id === opened.workspaceId),
@@ -274,7 +270,7 @@ daemonCase(
   ["authorization trusts stale workspace handles", "removed workspace remains a mutation capability"],
   async (t) => {
     await withWorkspace(t, async (opened) => {
-      await opened.client.call({ type: "workspace.lifecycle", payload: { operation: "remove", workspaceId: opened.workspaceId } });
+      await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: opened.workspaceId });
       try {
         await opened.client.call({
           type: "file.edit",

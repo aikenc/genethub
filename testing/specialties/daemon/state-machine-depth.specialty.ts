@@ -41,7 +41,7 @@ async function sessions(opened: Opened, includeArchived: boolean) {
 
 stateCase("workspace-unicode-rename", "Workspace names preserve full Unicode", "a second client sees the exact Unicode name on the same workspace id", ["name encoding loss", "rename creates replacement identity"], async (t, opened) => {
   const name = "工程 Δ 🧬 e\u0301";
-  await opened.client.call({ type: "workspace.rename", payload: { workspaceId: opened.workspaceId, name } });
+  await act(opened.client, "workspace.rename", { workspaceId: opened.workspaceId, name });
   const observer = await t.flows.main.openSecondClient(opened, "unicode-workspace-observer");
   try {
     const reply = await observer.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
@@ -51,7 +51,7 @@ stateCase("workspace-unicode-rename", "Workspace names preserve full Unicode", "
 });
 
 stateCase("workspace-rename-idempotent", "Repeating the same workspace rename is idempotent", "three identical renames leave exactly one workspace with the original id", ["duplicate registration", "id changes on no-op rename"], async (t, opened) => {
-  for (let index = 0; index < 3; index += 1) await opened.client.call({ type: "workspace.rename", payload: { workspaceId: opened.workspaceId, name: "stable-name" } });
+  for (let index = 0; index < 3; index += 1) await act(opened.client, "workspace.rename", { workspaceId: opened.workspaceId, name: "stable-name" });
   const reply = await opened.client.readObject<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
   const matches = Array.isArray(reply) ? reply.filter((item) => item.id === opened.workspaceId) : [];
   t.assertions.assert(matches.length === 1 && matches[0]?.name === "stable-name", `workspace duplicated: ${JSON.stringify(matches)}`);

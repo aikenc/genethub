@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -208,10 +209,10 @@ cli(
       writeFileSync(path.join(elsewhere, "secret.txt"), "OUT-OF-BOUNDS");
       const definition = path.join(home, "suite.code-workspace");
       writeFileSync(definition, JSON.stringify({ folders: [{ path: "product" }, { path: "docs" }] }));
-      const suite = await opened.client.call({ type: "workspace.open", payload: { root: definition } });
-      t.assertions.assert(suite?.type === "workspace", `workspace.open returned ${suite?.type}`);
-      t.assertions.assert(suite?.type === "workspace" && suite.data.folders.length === 2, "fixture is not multi-root");
-      const workspaceId = suite?.type === "workspace" ? suite.data.id : "";
+      const suite = await act(opened.client, "workspace.open", { root: definition });
+      t.assertions.assert(Boolean(suite?.id), "no workspace identity in the action result");
+      t.assertions.assert(Boolean(suite) && suite.folders.length === 2, "fixture is not multi-root");
+      const workspaceId = Boolean(suite) ? suite.id : "";
       const device = await t.flows.main.pairDevice(opened.client, opened.daemon);
       try {
         const write = await t.flows.main.runShell(device.client, {

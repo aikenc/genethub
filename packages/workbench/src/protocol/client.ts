@@ -2629,6 +2629,10 @@ function operationName(request: QueuedRequest): string {
 
 function diagnosticContext(request: QueuedRequest): ClientDiagnosticDetail {
   switch (request.type) {
+    case "action": {
+      const { workspaceId } = asRecord(request.envelope.args);
+      return typeof workspaceId === "string" ? { workspaceId } : {};
+    }
     case "scope.read": {
       const { workspaceId, path } = asRecord(request.payload.query);
       return {
@@ -2644,8 +2648,6 @@ function diagnosticContext(request: QueuedRequest): ClientDiagnosticDetail {
       return {workspaceId: request.payload.workspaceId, path: "path" in request.payload ? request.payload.path ?? null : null};
     case "git.commit":
     case "pty.open":
-    case "workspace.rename":
-    case "workspace.lifecycle":
     case "session.create":
       return { workspaceId: request.payload.workspaceId };
     default:

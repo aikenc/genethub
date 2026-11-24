@@ -1203,80 +1203,6 @@ async fn dispatch(
                 Err(error) => rejected(ErrorCode::BadRequest, error.to_string()),
             }
         }).await,
-        Request::WorkspaceOpen { root } => Box::pin(async move {
-            state.workspaces.open_with_children(Path::new(&root)).await
-                .map(Reply::Workspace).map_err(protocol_failure)
-        }).await,
-
-        Request::WorkspaceAddRoot { workspace_id, root } => Box::pin(async move {
-            state
-                .workspaces
-                .add_root(&workspace_id, Path::new(&root))
-                .await
-                .map(Reply::Workspace).map_err(protocol_failure)
-        }).await,
-
-        Request::WorkspaceCreate { root, name } => Box::pin(async move {
-            let path = crate::guest_paths::guest_path(Path::new(&root));
-            if let Err(error) = std::fs::create_dir_all(&path) {
-                return rejected(
-                    ErrorCode::BadRequest,
-                    format!("could not create {root}: {error}"),
-                );
-            }
-            state.workspaces.open(&path, Some(name)).await
-                .map(Reply::Workspace).map_err(protocol_failure)
-        }).await,
-
-        Request::WorkspaceRename { workspace_id, name } => Box::pin(async move {
-            match state.workspaces.rename(&workspace_id, &name).await {
-                Ok(workspace) => Ok(Reply::Workspace(workspace)),
-                Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
-            }
-        }).await,
-
-        Request::WorkspaceLifecycle { workspace_id, operation, stop } => Box::pin(async move {
-            use genehub_proto::WorkspaceLifecycle::*;
-            let bad_request = |error| ProtocolError { code: ErrorCode::BadRequest, message: format!("{error:#}") };
-            let planned = match operation {
-                Remove => state.workspaces.removal_plan(&workspace_id).await,
-                Terminate | Resume => state.workspaces.set_terminated(&workspace_id, operation == Terminate).await,
-            }.map_err(bad_request)?;
-            let stop = operation == Terminate || operation == Remove && stop == Some(true);
-            if stop {
-                state.hooks.stop(&planned);
-                if let Err(error) = state.sessions.stop_workspaces(&planned).await {
-                    let message = if operation == Terminate {
-                        format!("项目已终止，但有会话未能完全停下（{error:#}）；可再次终止以重试。")
-                    } else {
-                        format!("有会话未能停下（{error:#}），暂未移除；请稍后重试移除。")
-                    };
-                    return rejected(ErrorCode::Conflict, message);
-                }
-            }
-            tracing::info!(workspace = %workspace_id, ?caller, ?operation, members = planned.len(), stop, "workspace.lifecycle");
-            if operation != Remove {
-                return Ok(Reply::Ack);
-            }
-            if state.sessions.has_blocking_workspace_sessions(&planned).await.map_err(protocol_failure)? {
-                let message = if stop {
-                    "项目里仍有会话在运行或等待交互（可能由另一个版本的 GeneHub 打开着），暂未移除；请在那边处理后再重试移除。"
-                } else {
-                    "项目或成员仍有运行中、等待交互的会话，请先处理后再移除。"
-                };
-                return rejected(ErrorCode::Conflict, message);
-            }
-            state.workspaces.remove_planned(&workspace_id, &planned).await.map_err(bad_request)?;
-            if stop { state.hooks.stop(&planned); }
-            Ok(Reply::Ack)
-        }).await,
-
-        Request::DirectoryMkdir { parent, name } => {
-            crate::workspace::mkdir_directory(Path::new(&parent), &name).map_err(protocol_failure)?;
-            tracing::info!(%parent, %name, "directory.mkdir");
-            Ok(Reply::Ack)
-        },
-
         Request::FileEdit { workspace_id, edit } => Box::pin(async move {
             use genehub_proto::FileEdit::*;
             let resolve = async |path: &str| state.workspaces.resolve(&workspace_id, path).await;
@@ -1324,6 +1250,75 @@ async fn dispatch(
             Ok(Reply::GitCommit { commit })
         }).await,
     }
+}
+
+async fn open_workspace(
+    state: &Shared, _: &crate::authz::Principal, args: genehub_proto::WorkspaceOpenArgs,
+) -> Result<genehub_proto::WorkspaceInfo, ProtocolError> {
+    state.workspaces.open_with_children(Path::new(&args.root)).await.map_err(protocol_failure)
+}
+
+async fn add_workspace_root(
+    state: &Shared, _: &crate::authz::Principal, args: genehub_proto::WorkspaceAddRootArgs,
+) -> Result<genehub_proto::WorkspaceInfo, ProtocolError> {
+    state.workspaces.add_root(&args.workspace_id, Path::new(&args.root)).await.map_err(protocol_failure)
+}
+
+async fn rename_workspace(
+    state: &Shared, _: &crate::authz::Principal, args: genehub_proto::WorkspaceRenameArgs,
+) -> Result<genehub_proto::WorkspaceInfo, ProtocolError> {
+    state.workspaces.rename(&args.workspace_id, &args.name).await.map_err(|error| ProtocolError {
+        code: ErrorCode::BadRequest, message: format!("{error:#}"),
+    })
+}
+
+async fn workspace_lifecycle(
+    state: &Shared,
+    caller: &crate::authz::Principal,
+    genehub_proto::WorkspaceLifecycleArgs { workspace_id, operation, stop }: genehub_proto::WorkspaceLifecycleArgs,
+) -> Result<(), ProtocolError> {
+    use genehub_proto::WorkspaceLifecycle::*;
+    let bad_request = |error| ProtocolError { code: ErrorCode::BadRequest, message: format!("{error:#}") };
+    let planned = match operation {
+        Remove => state.workspaces.removal_plan(&workspace_id).await,
+        Terminate | Resume => state.workspaces.set_terminated(&workspace_id, operation == Terminate).await,
+    }.map_err(bad_request)?;
+    let stop = operation == Terminate || operation == Remove && stop == Some(true);
+    if stop {
+        state.hooks.stop(&planned);
+        if let Err(error) = state.sessions.stop_workspaces(&planned).await {
+            let message = if operation == Terminate {
+                format!("项目已终止，但有会话未能完全停下（{error:#}）；可再次终止以重试。")
+            } else {
+                format!("有会话未能停下（{error:#}），暂未移除；请稍后重试移除。")
+            };
+            return rejected(ErrorCode::Conflict, message);
+        }
+    }
+    tracing::info!(workspace = %workspace_id, ?caller, ?operation, members = planned.len(), stop, "workspace.lifecycle");
+    if operation != Remove {
+        return Ok(());
+    }
+    if state.sessions.has_blocking_workspace_sessions(&planned).await.map_err(protocol_failure)? {
+        let message = if stop {
+            "项目里仍有会话在运行或等待交互（可能由另一个版本的 GeneHub 打开着），暂未移除；请在那边处理后再重试移除。"
+        } else {
+            "项目或成员仍有运行中、等待交互的会话，请先处理后再移除。"
+        };
+        return rejected(ErrorCode::Conflict, message);
+    }
+    state.workspaces.remove_planned(&workspace_id, &planned).await.map_err(bad_request)?;
+    if stop { state.hooks.stop(&planned); }
+    Ok(())
+}
+
+async fn create_directory(
+    _: &Shared, _: &crate::authz::Principal,
+    genehub_proto::DirectoryMkdirArgs { parent, name }: genehub_proto::DirectoryMkdirArgs,
+) -> Result<(), ProtocolError> {
+    crate::workspace::mkdir_directory(Path::new(&parent), &name).map_err(protocol_failure)?;
+    tracing::info!(%parent, %name, "directory.mkdir");
+    Ok(())
 }
 
 fn ready_hub(state: &Shared) -> Result<&crate::link::SharedLink, ProtocolError> {
@@ -1436,12 +1431,6 @@ fn diagnostic_operation(request: &Request) -> Option<&'static str> {
         Request::SessionRoute { .. } => Some("session.route"),
         Request::SessionRespondPermission { .. } => Some("session.respondPermission"),
         Request::SessionAsk { .. } => Some("session.ask"),
-        Request::WorkspaceOpen { .. } => Some("workspace.open"),
-        Request::WorkspaceAddRoot { .. } => Some("workspace.addRoot"),
-        Request::WorkspaceCreate { .. } => Some("workspace.create"),
-        Request::WorkspaceRename { .. } => Some("workspace.rename"),
-        Request::WorkspaceLifecycle { .. } => Some("workspace.lifecycle"),
-        Request::DirectoryMkdir { .. } => Some("directory.mkdir"),
         Request::FileEdit { .. } => Some("file.edit"),
         Request::GitDiff { .. } => Some("git.diff"),
         Request::GitCommit { .. } => Some("git.commit"),

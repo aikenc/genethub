@@ -336,7 +336,7 @@ pub(super) async fn open_workspace(
         None,
     );
     let mut reply = rpc.call_envelope(&call).await.map_err(rpc_error)?;
-    if reply["type"] != "workspace" {
+    if reply["type"] != "action" {
         return Err(CliFailure::protocol(mismatch));
     }
     serde_json::from_value(reply["data"].take())

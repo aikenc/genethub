@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { SessionPageResult } from "@genehub/proto";
 import {mkdirSync, readFileSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
@@ -24,9 +25,9 @@ defineSpecialty({
     const roots = [{id: o.workspaceId, root: o.workspaceRoot}];
     for (let n = 1; n < 100; n++) {
       const root = join(t.env.root, `history-project-${n}`); mkdirSync(root);
-      const reply = await o.client.call({type: "workspace.open", payload: {root}});
-      if (reply?.type !== "workspace") throw Error("history project did not open");
-      roots.push({id: reply.data.id, root});
+      const reply = await act(o.client, "workspace.open", {root});
+      if (!reply) throw Error("history project did not open");
+      roots.push({id: reply.id, root});
     }
     const expected = new Set([seed]);
     for (let n = 0; n < 2000; n++) {

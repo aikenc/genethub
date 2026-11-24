@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { AccessReport, FileAccessInfo } from "@genehub/proto";
 import { mkdir, writeFile, symlink, readFile, readdir, unlink } from "node:fs/promises";
 import path from "node:path";
@@ -57,20 +58,20 @@ defineJourney({
     // native helper test while its deployed guest opens an ambient path.
     await symlink(similar, path.join(extra, "escape"), process.platform === "win32" ? "junction" : "dir");
     await denied(path.join(extra, "escape", "secret.txt"));
-    const project = await client.call({type: "workspace.open", payload: {root: extra}});
-    if (project?.type !== "workspace") throw new Error("extra project not opened");
+    const project = await act(client, "workspace.open", {root: extra});
+    if (!project) throw new Error("extra project not opened");
     const container = path.join(t.env.root, "container"); await mkdir(container);
     const definition = path.join(container, "shared.code-workspace");
     await writeFile(definition, JSON.stringify({folders: [{path: extra}]}));
-    const second = await client.call({type: "workspace.open", payload: {root: definition}});
-    if (second?.type !== "workspace") throw new Error("second registration not opened");
+    const second = await act(client, "workspace.open", {root: definition});
+    if (!second) throw new Error("second registration not opened");
     const origins = (await directories()).directories.find(row => row.absolutePath === extra);
     t.assertions.assert(origins?.additional && origins.workspaceIds.length === 2, "root sources were flattened or lost");
-    await client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId: project.data.id}});
+    await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: project.id});
     const current = await directories();
     await client.call({type: "fileAccess.configure", payload: {expectedRevision: current.revision, additionalDirectories: []}});
     t.assertions.assert(new TextDecoder().decode((await read(external)).bytes) === "manual bytes", "removing two sources revoked the remaining project source");
-    await client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId: second.data.id}});
+    await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: second.id});
     await denied(external);
 
     const info = await client.call({type: "preview.feedback", payload: {workspaceId: "", operation: {kind: "source", path: entry}}});
@@ -109,14 +110,14 @@ defineJourney({
     }
     t.assertions.assert(await readFile(path.join(oldDirectory, "draft.json"), "utf8") === oldRecord, "migration modified the original feedback record");
     const refresh = await runGenetAsync(opened.daemon.genet, ["workspace", "open", definition], opened.daemon.env);
-    t.assertions.assert(refresh.code === 0 && refresh.stdout.includes(second.data.id), "formal registration refresh lost the existing workspace ID");
-    const append = await runGenetAsync(opened.daemon.genet, ["workspace", "add-root", second.data.id, opened.workspaceRoot], opened.daemon.env);
-    t.assertions.assert(append.code === 0 && append.stdout.includes(second.data.id), "formal add-root failed to preserve workspace identity");
+    t.assertions.assert(refresh.code === 0 && refresh.stdout.includes(second.id), "formal registration refresh lost the existing workspace ID");
+    const append = await runGenetAsync(opened.daemon.genet, ["workspace", "add-root", second.id, opened.workspaceRoot], opened.daemon.env);
+    t.assertions.assert(append.code === 0 && append.stdout.includes(second.id), "formal add-root failed to preserve workspace identity");
     const cli = await runGenetAsync(opened.daemon.genet, ["file-access", "list"], opened.daemon.env);
     t.assertions.assert(cli.code === 0 && cli.stdout.includes("additionalDirectories"), "public directory CLI did not return the policy");
     // A real Cloud workspace route chooses placement for a complete connection.
     // It must retain directory confinement without inventing a project ACL.
-    await client.call({type: "workspace.open", payload: {root: extra}});
+    await act(client, "workspace.open", {root: extra});
     const foreign = await read(external);
     const foreignDraft = await client.call({type: "preview.feedback", payload: {workspaceId: "", operation: {kind: "open", path: external, version: foreign.metadata.version, draftId: null}}});
     if (foreignDraft?.type !== "previewFeedback" || foreignDraft.data.kind !== "draft") throw new Error("foreign draft absent");
@@ -165,8 +166,8 @@ defineJourney({
     if (otherShare?.type !== "previewFeedback" || otherShare.data.kind !== "share") throw new Error("foreign share absent");
     const otherShareId = otherShare.data.data.shareId;
     t.assertions.assert((await call({kind: "revoke", shareId: otherShareId})).kind === "ack", "full connection could not revoke another project’s share");
-    await client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId: opened.workspaceId}});
-    await client.call({type: "workspace.lifecycle", payload: { operation: "remove",workspaceId: second.data.id}});
+    await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: opened.workspaceId});
+    await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: second.id});
     await denied(submitted.data.data.workspacePath);
     await refuse(() => scoped.preview("", scopeReceipt.data.workspacePath));
     t.note("Real public Client/CLI with local WASI: v2/v3 file identity, manual roots, live source union/revocation, CAS, prefix/symlink confinement, cross-project full connection feedback and bounded explicit share manifests. Anonymous share rejection and revocation are exercised independently by specialty.page-experience.preview-sharing.");

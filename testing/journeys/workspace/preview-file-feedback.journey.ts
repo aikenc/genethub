@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { existsSync } from "node:fs";
@@ -22,11 +23,11 @@ defineJourney({
   await writeFile(config, JSON.stringify({ folders: [{ name: "Primary", path: "." }, { name: "Assets", path: secondary }] }));
   const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   try {
-    const ws = await opened.client.call({ type: "workspace.open", payload: { root: config } });
-    if (ws?.type !== "workspace") throw new Error("workspace.open did not return multi-root workspace");
-    const workspaceId = ws.data.id;
-    await opened.client.call({type: "workspace.rename", payload: {workspaceId, name: "Friendly project"}});
-    const sourcePath = `${ws.data.folders[1]!.rootHandle}/notes.md`;
+    const ws = await act(opened.client, "workspace.open", { root: config });
+    if (!ws) throw new Error("workspace.open did not return multi-root workspace");
+    const workspaceId = ws.id;
+    await act(opened.client, "workspace.rename", {workspaceId, name: "Friendly project"});
+    const sourcePath = `${ws.folders[1]!.rootHandle}/notes.md`;
     const call = async (operation: PreviewFeedbackOperation): Promise<PreviewFeedbackResponse> => {
       const reply = await opened.client.call({ type: "preview.feedback", payload: { workspaceId, operation } });
       if (reply?.type !== "previewFeedback") throw new Error("missing preview feedback response");

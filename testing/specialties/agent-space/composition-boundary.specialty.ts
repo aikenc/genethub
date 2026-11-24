@@ -1,3 +1,4 @@
+import { act } from "../../framework/drivers/client.ts";
 import type { WorkspaceInfo } from "@genehub/proto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -76,12 +77,9 @@ defineSpecialty(
         path.join(opened.workspaceRoot, "spaces", "project"),
         "project",
       );
-      const projectReply = await opened.client.call({
-        type: "workspace.open",
-        payload: { root: projectRoot },
-      });
-      t.assertions.assert(projectReply?.type === "workspace", "workspace.open failed for project");
-      ids.project = projectReply?.type === "workspace" ? projectReply.data.id : "";
+      const projectReply = await act(opened.client, "workspace.open", { root: projectRoot });
+      t.assertions.assert(Boolean(projectReply), "workspace.open failed for project");
+      ids.project = Boolean(projectReply) ? projectReply.id : "";
 
       // One Space, two responsibilities. The exclusive model this replaced
       // could not express it at all.
@@ -154,9 +152,9 @@ defineSpecialty(
       for (const [key, root] of Object.entries(childRoots) as Array<
         [Exclude<SpaceKey, "project">, string]
       >) {
-        const reply = await opened.client.call({ type: "workspace.open", payload: { root } });
-        t.assertions.assert(reply?.type === "workspace", `workspace.open failed for ${key}`);
-        ids[key] = reply?.type === "workspace" ? reply.data.id : "";
+        const reply = await act(opened.client, "workspace.open", { root });
+        t.assertions.assert(Boolean(reply), `workspace.open failed for ${key}`);
+        ids[key] = Boolean(reply) ? reply.id : "";
       }
 
       const attach = (child: string, parent: string) =>

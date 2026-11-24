@@ -43,6 +43,10 @@ function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: nev
     setDataChannelEnabled() {},
     setRtcEnabled() {},
     call,
+    act: async (type: string, payload: unknown) => {
+      const result = await call({ type, payload } as PickerRequest);
+      return result && "data" in result ? result.data : null;
+    },
     readObject: async (scope: "directory.list" | "settings" | "hub-status" | "agents" | "session.page" | "workspace-list", payload: { path: string | null }) => {
       const result = await call(scope === "directory.list" ? { type: scope, payload } : {type: scope});
       if (result && "data" in result) return result.data;
@@ -534,6 +538,7 @@ describe("the first run", () => {
 
   it("says a directory that is not there is not there, instead of doing nothing", async () => {
     const { client } = stubClient({
+      "workspace.open": () => { throw new Error("no such directory: /nope"); },
       "agents": () => ({ type: "agents", data: [READY_AGENT] }),
       "workspace-list": () => ({ type: "workspace-list", data: [] }),
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
@@ -543,14 +548,7 @@ describe("the first run", () => {
         data: { path: "/nope", parent: "/", directories: [], workspaceFiles: [], roots: false },
       }),
     });
-    (client as unknown as { call: (request: PickerRequest) => Promise<PickerReply> }).call = async (
-      request,
-    ) => {
-      if (request.type === "workspace.open") throw new Error("no such directory: /nope");
-      if (request.type === "agents") return { type: "agents", data: [READY_AGENT] };
-      if (request.type === "workspace-list") return { type: "workspace-list", data: [] };
-      return { type: "hubStatus", data: { state: "unpaired" } };
-    };
+
     await start(client, hostWith());
 
     await userEvent.click(
