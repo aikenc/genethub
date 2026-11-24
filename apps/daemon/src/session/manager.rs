@@ -2288,21 +2288,19 @@ impl SessionManager {
         let selected_views = boundary.map(|index| &views[..=index]).unwrap_or(&[]);
         let rounds: Vec<RoundSummary> = selected_views.iter().map(round_summary).collect();
 
-        let all_items = live.items.lock().await.clone();
         // The next round's user item is a stronger boundary than an adapter
         // turn id: imported and stitched rounds can contain a different number
         // of adapter turns, while every round begins with at most one stable
         // user narrative item.
-        let end = boundary
-            .and_then(|index| views.get(index + 1))
-            .and_then(|next| next.user_item_id.as_deref())
-            .and_then(|next_user| all_items.iter().position(|item| item.id() == next_user))
-            .unwrap_or(all_items.len());
-        let items: Vec<TimelineItem> = all_items[..end]
-            .iter()
-            .filter(|item| !store::is_work_item(item))
-            .cloned()
-            .collect();
+        let items: Vec<TimelineItem> = {
+            let items = live.items.lock().await;
+            let end = boundary
+                .and_then(|index| views.get(index + 1))
+                .and_then(|next| next.user_item_id.as_deref())
+                .and_then(|id| items.iter().position(|item| item.id() == id))
+                .unwrap_or(items.len());
+            items[..end].iter().filter(|item| !store::is_work_item(item)).cloned().collect()
+        };
 
         let encoded = serde_json::to_vec(&(items.as_slice(), rounds.as_slice()))?;
         let digest = format!("sha256:{:x}", Sha256::digest(&encoded));
@@ -2376,9 +2374,8 @@ impl SessionManager {
             }
             let item = view
                 .items
-                .iter()
+                .into_iter()
                 .find(|item| item.id() == item_id)
-                .cloned()
                 .ok_or_else(|| anyhow!("no such narrative item: {item_id}"))?;
             return Ok(SessionNarrativePage {
                 source: view.source,
@@ -2386,13 +2383,11 @@ impl SessionManager {
                 next_cursor: None,
             });
         }
-        let end = crate::dataplane::sync::before_position(cursor, view.items.len())?;
-        let limit = limit.unwrap_or(20).clamp(1, 100) as usize;
-        let start = end.saturating_sub(limit);
+        let (items, next_cursor) = crate::dataplane::sync::before_page(view.items, cursor, limit.unwrap_or(20))?;
         Ok(SessionNarrativePage {
             source: view.source,
-            items: view.items[start..end].to_vec(),
-            next_cursor: crate::dataplane::sync::before_cursor(start),
+            items,
+            next_cursor,
         })
     }
 
@@ -2404,13 +2399,11 @@ impl SessionManager {
         limit: Option<u32>,
     ) -> Result<SessionRoundPage> {
         let view = self.read_view(session_id, through_round_id).await?;
-        let end = crate::dataplane::sync::before_position(cursor, view.rounds.len())?;
-        let limit = limit.unwrap_or(20).clamp(1, 100) as usize;
-        let start = end.saturating_sub(limit);
+        let (rounds, next_cursor) = crate::dataplane::sync::before_page(view.rounds, cursor, limit.unwrap_or(20))?;
         Ok(SessionRoundPage {
             source: view.source,
-            rounds: view.rounds[start..end].to_vec(),
-            next_cursor: crate::dataplane::sync::before_cursor(start),
+            rounds,
+            next_cursor,
         })
     }
 
@@ -2677,20 +2670,17 @@ impl SessionManager {
         expand_last_trunk: bool,
     ) -> Result<RoundLayer> {
         let index = self.trunk_index(live, view).await?;
-        let end = crate::dataplane::sync::before_position(cursor, index.len())?;
-        let limit = limit.clamp(1, 100) as usize;
-        let start = end.saturating_sub(limit);
-        let trunks = index[start..end].to_vec();
+        let mut round = round_summary(view);
+        round.trunk_count = index.len() as u32;
+        let (trunks, next_cursor) = crate::dataplane::sync::before_page(index, cursor, limit)?;
         let expanded_trunk = match expand_last_trunk.then(|| trunks.last()).flatten() {
             Some(summary) => Some(self.build_round_trunk(live, view, summary).await?),
             None => None,
         };
-        let mut round = round_summary(view);
-        round.trunk_count = index.len() as u32;
         Ok(RoundLayer {
             round,
             trunks,
-            next_cursor: crate::dataplane::sync::before_cursor(start),
+            next_cursor,
             expanded_trunk,
         })
     }

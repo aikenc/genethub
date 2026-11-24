@@ -73,18 +73,18 @@ pub(crate) struct SessionPageAnchor {
     pub(crate) owner: String,
 }
 
-pub(crate) fn before_cursor(start: usize) -> Option<String> {
-    (start > 0).then(|| format!("before:{start}"))
-}
-
-pub(crate) fn before_position(cursor: Option<&str>, len: usize) -> Result<usize> {
-    match cursor {
-        None => Ok(len),
-        Some(cursor) => cursor.strip_prefix("before:")
-            .and_then(|value| value.parse::<usize>().ok())
-            .map(|value| value.min(len))
-            .ok_or_else(|| anyhow::anyhow!("invalid trunk cursor")),
-    }
+pub(crate) fn before_page<T>(
+    mut items: Vec<T>, cursor: Option<&str>, limit: u32,
+) -> Result<(Vec<T>, Option<String>)> {
+    let len = items.len();
+    let end = match cursor {
+        None => len,
+        Some(cursor) => cursor.strip_prefix("before:").and_then(|n| n.parse::<usize>().ok())
+            .ok_or_else(|| anyhow::anyhow!("invalid trunk cursor"))?.min(len),
+    };
+    let start = end.saturating_sub(limit.clamp(1, 100) as usize);
+    items.truncate(end);
+    Ok((items.split_off(start), (start > 0).then(|| format!("before:{start}"))))
 }
 
 pub(super) type Objects = BTreeMap<String, Value>;
@@ -580,6 +580,18 @@ async fn handle_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backward_pages_return_the_same_opaque_cursor_and_move_selected_values() {
+        let read = |cursor, limit| before_page((0..5).collect(), cursor, limit).unwrap();
+        let (tail, previous) = read(None, 2);
+        assert_eq!(tail, [3, 4]);
+        assert_eq!(previous.as_deref(), Some("before:3"));
+        assert_eq!(read(Some("before:3"), 2), (vec![1, 2], Some("before:1".into())));
+        assert_eq!(read(Some("before:1"), 2), (vec![0], None));
+        assert_eq!(read(Some("before:9"), 0), (vec![4], Some("before:4".into())));
+        assert!(before_page(vec![0], Some("after:2"), 2).is_err());
+    }
 
     #[test]
     fn machine_bound_cursors_preserve_cli_bytes_and_reject_foreign_owners() {
