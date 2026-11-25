@@ -403,32 +403,37 @@ struct ActiveRound {
 struct RoundView {
     /// Storage owner for a historical round inherited through a fork.
     source: Option<(String, String)>,
-    round_id: String,
     ord: u32,
-    user_item_id: Option<String>,
-    started_at_ms: i64,
-    ended_at_ms: i64,
-    outcome: RoundLayerOutcome,
-    trunk_count: u32,
+    summary: RoundSummary,
 }
 
 impl RoundView {
+    async fn origin(&self, live: &Live) -> (String, String) {
+        if let Some(origin) = &self.source {
+            return origin.clone();
+        }
+        let meta = live.meta.lock().await;
+        (meta.workspace_id.clone(), meta.id.clone())
+    }
+
     fn from_record(record: &RoundRecord) -> Self {
         Self {
             source: None,
-            round_id: record.round_id.clone(),
             ord: record.ord,
-            user_item_id: record.user_item_id.clone(),
-            started_at_ms: record.started_at_ms,
-            ended_at_ms: record.ended_at_ms,
-            // Only an active in-memory round can confirm an unfinished record.
-            outcome: match record.outcome {
-                Some(RoundOutcome::Completed) => RoundLayerOutcome::Completed,
-                Some(RoundOutcome::Canceled) => RoundLayerOutcome::Canceled,
-                Some(RoundOutcome::Superseded) => RoundLayerOutcome::Superseded,
-                _ => RoundLayerOutcome::Failed,
+            summary: RoundSummary {
+                round_id: record.round_id.clone(),
+                user_item_id: record.user_item_id.clone(),
+                started_at_ms: record.started_at_ms,
+                ended_at_ms: record.ended_at_ms,
+                // Only an active in-memory round can confirm an unfinished record.
+                outcome: match record.outcome {
+                    Some(RoundOutcome::Completed) => RoundLayerOutcome::Completed,
+                    Some(RoundOutcome::Canceled) => RoundLayerOutcome::Canceled,
+                    Some(RoundOutcome::Superseded) => RoundLayerOutcome::Superseded,
+                    _ => RoundLayerOutcome::Failed,
+                },
+                trunk_count: record.trunk_count,
             },
-            trunk_count: record.trunk_count,
         }
     }
 }
@@ -2207,7 +2212,7 @@ impl SessionManager {
             return Ok(snapshot);
         }
         let views = self.round_views(&live).await;
-        snapshot.rounds = Some(views.iter().map(round_summary).collect());
+        snapshot.rounds = Some(views.iter().map(|view| view.summary.clone()).collect());
         {
             let items = live.items.lock().await;
             if let Some(limit) = recent_rounds {
@@ -2321,13 +2326,13 @@ impl SessionManager {
             Some(round_id) => Some(
                 views
                     .iter()
-                    .position(|view| view.round_id == round_id)
+                    .position(|view| view.summary.round_id == round_id)
                     .ok_or_else(|| anyhow!("no such round: {round_id}"))?,
             ),
             None => views.len().checked_sub(1),
         };
         let selected_views = boundary.map(|index| &views[..=index]).unwrap_or(&[]);
-        let rounds: Vec<RoundSummary> = selected_views.iter().map(round_summary).collect();
+        let rounds: Vec<RoundSummary> = selected_views.iter().map(|view| view.summary.clone()).collect();
 
         // The next round's user item is a stronger boundary than an adapter
         // turn id: imported and stitched rounds can contain a different number
@@ -2337,14 +2342,14 @@ impl SessionManager {
             let items = live.items.lock().await;
             let end = boundary
                 .and_then(|index| views.get(index + 1))
-                .and_then(|next| next.user_item_id.as_deref());
+                .and_then(|next| next.summary.user_item_id.as_deref());
             items.ordered().take_while(|item| end != Some(item.id()))
                 .filter(|item| !store::is_work_item(item)).cloned().collect()
         };
 
         let encoded = serde_json::to_vec(&(items.as_slice(), rounds.as_slice()))?;
         let digest = format!("sha256:{:x}", Sha256::digest(&encoded));
-        let through_round_id = boundary.map(|index| views[index].round_id.clone());
+        let through_round_id = boundary.map(|index| views[index].summary.round_id.clone());
         let coverage = coverage_for_meta(&meta, items.len());
         Ok(SessionReadView {
             meta,
@@ -2473,33 +2478,38 @@ impl SessionManager {
                 + u32::from(!live.open_trunk_items.lock().await.is_empty());
             match views
                 .iter_mut()
-                .find(|view| view.round_id == round.round_id)
+                .find(|view| view.summary.round_id == round.round_id)
             {
                 Some(view) => {
-                    view.outcome = RoundLayerOutcome::Running;
-                    view.trunk_count = open_trunks;
+                    view.summary.outcome = RoundLayerOutcome::Running;
+                    view.summary.trunk_count = open_trunks;
                 }
                 None => views.push(RoundView {
                     source: None,
-                    round_id: round.round_id.clone(),
                     ord: round.ord,
-                    user_item_id: round.user_item_id.clone(),
-                    started_at_ms: round.started_at_ms,
-                    ended_at_ms: 0,
-                    outcome: RoundLayerOutcome::Running,
-                    trunk_count: open_trunks,
+                    summary: RoundSummary {
+                        round_id: round.round_id,
+                        user_item_id: round.user_item_id,
+                        started_at_ms: round.started_at_ms,
+                        ended_at_ms: 0,
+                        outcome: RoundLayerOutcome::Running,
+                        trunk_count: open_trunks,
+                    },
                 }),
             }
         }
         // A fork owns its new rounds, while its inherited narrative refers to
         // immutable completed turns in its ancestry. Resolve those rounds from
         // their actual storage owner; never widen access beyond captured turns.
-        let meta = live.meta.lock().await.clone();
-        if meta.lineage.is_some() {
+        let (mut lineage, session_id) = {
+            let meta = live.meta.lock().await;
+            (meta.lineage.clone(), meta.id.clone())
+        };
+        if lineage.is_some() {
             let mut cached = live.inherited_rounds.lock().await;
             if let Some(inherited) = cached.as_ref() {
                 views.extend(inherited.iter().cloned());
-                views.sort_by_key(|view| (view.started_at_ms, view.ord));
+                views.sort_by_key(|view| (view.summary.started_at_ms, view.ord));
                 return views;
             }
             let own_count = views.len();
@@ -2517,8 +2527,7 @@ impl SessionManager {
                     }
                 })
                 .collect();
-            let mut lineage = meta.lineage;
-            let mut visited = HashSet::from([meta.id]);
+            let mut visited = HashSet::from([session_id]);
             while let Some(origin) = lineage {
                 if !visited.insert(origin.source_session_id.clone()) {
                     break;
@@ -2537,7 +2546,7 @@ impl SessionManager {
                             .iter()
                             .all(|id| captured.contains(id))
                         || record.outcome.is_none()
-                        || views.iter().any(|view| view.round_id == record.round_id)
+                        || views.iter().any(|view| view.summary.round_id == record.round_id)
                     {
                         continue;
                     }
@@ -2545,28 +2554,21 @@ impl SessionManager {
                     view.source = Some((parent.workspace_id.clone(), parent.id.clone()));
                     views.push(view);
                 }
-                lineage = parent.lineage.clone();
+                lineage = parent.lineage;
             }
             if complete {
                 *cached = Some(views[own_count..].to_vec());
             }
         }
-        views.sort_by_key(|view| (view.started_at_ms, view.ord));
+        views.sort_by_key(|view| (view.summary.started_at_ms, view.ord));
         views
     }
 
     /// The trunk index for one round: closed trunks from its own index file,
     /// plus the trunk still being built, which only memory knows about.
     async fn trunk_index(&self, live: &Arc<Live>, view: &RoundView) -> Result<Vec<TrunkSummary>> {
-        let meta = live.meta.lock().await.clone();
-        let (workspace_id, session_id) = view
-            .source
-            .as_ref()
-            .map(|(workspace, session)| (workspace.as_str(), session.as_str()))
-            .unwrap_or((&meta.workspace_id, &meta.id));
-        let mut summaries = self
-            .store
-            .load_trunk_index(workspace_id, session_id, view.ord)?;
+        let (workspace_id, session_id) = view.origin(live).await;
+        let mut summaries = self.store.load_trunk_index(&workspace_id, &session_id, view.ord)?;
         if let Some(open) = self.open_trunk(live, view).await {
             match summaries
                 .iter_mut()
@@ -2609,7 +2611,7 @@ impl SessionManager {
             // Keep that settling trunk readable until its items move to the
             // closed index; otherwise list followed by get can transiently
             // report "no such trunk" at the exact end of a turn.
-            if round.round_id != view.round_id {
+            if round.round_id != view.summary.round_id {
                 return None;
             }
             round.closed_trunks.len() as u32
@@ -2626,7 +2628,7 @@ impl SessionManager {
         expand_last_trunk: bool,
     ) -> Result<RoundLayer> {
         let index = self.trunk_index(live, view).await?;
-        let mut round = round_summary(view);
+        let mut round = view.summary.clone();
         round.trunk_count = index.len() as u32;
         let (trunks, next_cursor) = crate::dataplane::sync::before_page(index, cursor, limit)?;
         let expanded_trunk = match expand_last_trunk.then(|| trunks.last()).flatten() {
@@ -2649,30 +2651,18 @@ impl SessionManager {
         view: &RoundView,
         summary: &TrunkSummary,
     ) -> Result<RoundTrunk> {
-        let mut meta = live.meta.lock().await.clone();
-        if let Some((workspace_id, session_id)) = &view.source {
-            meta.workspace_id = workspace_id.clone();
-            meta.id = session_id.clone();
-        }
-        let mut trunk = if let Some(open) = self.open_trunk(live, view).await {
-            if open.summary.index == summary.index {
-                open
-            } else {
-                self.store
-                    .load_trunk(&meta.workspace_id, &meta.id, view.ord, summary)?
-            }
-        } else {
-            self.store
-                .load_trunk(&meta.workspace_id, &meta.id, view.ord, summary)?
+        let (workspace_id, session_id) = view.origin(live).await;
+        let mut trunk = match self.open_trunk(live, view).await
+            .filter(|open| open.summary.index == summary.index)
+        {
+            Some(open) => open,
+            None => self.store.load_trunk(&workspace_id, &session_id, view.ord, summary)?,
         };
-        if let Ok(root) = self.store.workspace_root(&meta.workspace_id) {
-            let store = self.store.clone();
-            let workspace_id = meta.workspace_id.clone();
-            let session_id = meta.id.clone();
+        if let Ok(root) = self.store.workspace_root(&workspace_id) {
             images::hydrate_produced_images(
                 &root,
                 &session_id,
-                |blob| store.get_blob(&workspace_id, &session_id, blob),
+                |blob| self.store.get_blob(&workspace_id, &session_id, blob),
                 &mut trunk,
             );
         }
@@ -2710,7 +2700,7 @@ impl SessionManager {
         let view = if round_id == "latest" {
             views.last()
         } else {
-            views.iter().find(|view| view.round_id == round_id)
+            views.iter().find(|view| view.summary.round_id == round_id)
         }
         .ok_or_else(|| anyhow!("no such round: {round_id}"))?;
         self.build_round_layer(&live, view, cursor, limit.unwrap_or(20), false)
@@ -2770,7 +2760,7 @@ impl SessionManager {
         for locator in refs {
             let view = views
                 .iter()
-                .find(|view| view.round_id == locator.round_id)
+                .find(|view| view.summary.round_id == locator.round_id)
                 .ok_or_else(|| anyhow!("no such round: {}", locator.round_id))?;
             let summary = self
                 .trunk_index(&live, view)
@@ -4972,17 +4962,6 @@ fn truncate_import_item(mut item: TimelineItem, max_bytes: usize) -> TimelineIte
             reason: "单条历史记录过长，导入时已省略".into(),
             received_at_ms: None,
         }
-    }
-}
-
-fn round_summary(view: &RoundView) -> RoundSummary {
-    RoundSummary {
-        round_id: view.round_id.clone(),
-        user_item_id: view.user_item_id.clone(),
-        started_at_ms: view.started_at_ms,
-        ended_at_ms: view.ended_at_ms,
-        outcome: view.outcome,
-        trunk_count: view.trunk_count,
     }
 }
 

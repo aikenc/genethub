@@ -93,7 +93,6 @@ beforeEach(() => {
     // hand it to the next one.
     timeline: emptyTimeline(),
     sessionTimelines: {},
-    subscribedSessionIds: [],
     tabLimit: 16,
   });
 });
@@ -166,7 +165,9 @@ describe("warm chat tabs", () => {
 
     expect(subscriptions).toBe(3);
     expect(released).toEqual(["s1", "s2"]);
-    expect(useWorkbench.getState().subscribedSessionIds).toEqual(["s1"]);
+    await useWorkbench.getState().selectSession("s1");
+    expect(subscriptions).toBe(3);
+    expect(released).toEqual(["s1", "s2"]);
     expect(useWorkbench.getState().tabs.map((tab) => tab.id)).toEqual(["chat:s1", "chat:s2"]);
   });
 

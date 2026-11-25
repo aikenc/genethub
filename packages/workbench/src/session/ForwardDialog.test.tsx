@@ -138,7 +138,6 @@ beforeEach(() => {
     completionNotice: null,
     timeline: emptyTimeline(),
     sessionTimelines: {},
-    subscribedSessionIds: [],
   });
 });
 

@@ -260,19 +260,6 @@ interface WorkbenchState {
    * replay it again.
    */
   sessionTimelines: Record<string, TimelineState>;
-  /** Sessions whose live event stream we intentionally keep while their tab is open. */
-  subscribedSessionIds: string[];
-  /**
-   * Which client the subscriptions above were made on.
-   *
-   * Switching machines builds a new client and throws the old one away, but
-   * this bookkeeping is global to the store. Without an owner, a session opened
-   * before the switch still counts as subscribed afterwards, and selecting it
-   * takes the warm path — no subscribe, no snapshot, and the transcript stays at
-   * whatever it last said, which for a turn that has since finished is Stop
-   * forever.
-   */
-  subscriptionOwner: Client | null;
   /** Six tabs fit a phone; a desktop can keep sixteen useful work surfaces. */
   tabLimit: number;
   notice: string | null;
@@ -667,13 +654,19 @@ function applyRoundLayer(sessionId: string, set: Setter, layer: RoundLayer): voi
 
 function createMachineStore() {
 let attachedListeners: (() => void)[] = [];
-let selectedSessionLoad: { client: Client; sessionId: string; controller: AbortController } | null = null;
+let selectedSessionLoad: { client: Client; sessionId: string; controller: AbortController; ready: boolean } | null = null;
 
 function discardSubscriptions(client: Client | null, tabs: WorkbenchTab[]): void {
   const selection = selectedSessionLoad;
-  if (!selection || selection.client !== client || !tabs.some(tab => tab.sessionId === selection.sessionId)) return;
-  selection.controller.abort();
+  if (selection && selection.client === client && tabs.some(tab => tab.sessionId === selection.sessionId)) {
+    releaseSelection();
+  }
+}
+
+function releaseSelection(): void {
+  const current = selectedSessionLoad;
   selectedSessionLoad = null;
+  current?.controller.abort();
 }
 
 return create<WorkbenchState>((set, get) => ({
@@ -700,8 +693,6 @@ return create<WorkbenchState>((set, get) => ({
   previewFloat: null,
   timeline: emptyTimeline(),
   sessionTimelines: {},
-  subscribedSessionIds: [],
-  subscriptionOwner: null,
   tabLimit: 16,
   notice: null,
   interfaceLogs: [],
@@ -727,19 +718,15 @@ return create<WorkbenchState>((set, get) => ({
   },
   async attach(client) {
     if (get().client) get().detach(get().client!);
-    selectedSessionLoad = null;
     reconnectNotice = null;
     connectionLossNotice = null;
-      // Subscriptions belong to the client that made them. This one has never
-    // subscribed to anything, and saying otherwise is how a session opened
-    // before a machine switch ends up with no live stream at all.
     set({ client, connection: client.connectionState, notice: null,
       activeWorkspaceId: null, activeSessionId: null, draft: null,
       tabs: [], activeTabId: null, timeline: emptyTimeline(), sessionTimelines: {},
       rightPanel: null, previewFloat: null, forwardDraft: null,
       preferenceEdit: null, claim: null,
       update: null, appUpdate: null, updating: false, appUpdating: false,
-      completionNotice: null, subscribedSessionIds: [], subscriptionOwner: null,
+      completionNotice: null,
       sessions: [], sessionsLoaded: false, sessionsError: false,
       activitySessions: [], activityComplete: false,
       sessionsCheckedAtMs: 0, sessionsFailedAtMs: 0, sessionObservations: {},
@@ -843,12 +830,7 @@ return create<WorkbenchState>((set, get) => ({
     }
   },
 
-  pauseSessionBody() {
-    selectedSessionLoad?.controller.abort();
-    selectedSessionLoad = null;
-    const state = get();
-    if (state.subscribedSessionIds.length || state.subscriptionOwner) set({ subscribedSessionIds: [], subscriptionOwner: null });
-  },
+  pauseSessionBody: releaseSelection,
 
   resumeSessionBody() {
     const state = get(), client = state.client, id = state.activeSessionId;
@@ -918,9 +900,6 @@ return create<WorkbenchState>((set, get) => ({
         activeTabId,
         timeline: removedWasActive ? emptyTimeline() : state.timeline,
         sessionTimelines: omitMany(state.sessionTimelines, [...removedSessionIds]),
-        subscribedSessionIds: state.subscribedSessionIds.filter(
-          (id) => !removedSessionIds.has(id),
-        ),
       };
     });
     if (removedWasActive && nextWorkspaceId) {
@@ -1028,9 +1007,6 @@ return create<WorkbenchState>((set, get) => ({
       timeline: emptyTimeline(),
       tabs: limited.tabs,
       sessionTimelines: omitMany(state.sessionTimelines, evictedSessionIds),
-      subscribedSessionIds: state.subscribedSessionIds.filter(
-        (id) => !evictedSessionIds.includes(id),
-      ),
       activeTabId: DRAFT_TAB,
     });
     discardSubscriptions(state.client, limited.evicted);
@@ -1039,11 +1015,9 @@ return create<WorkbenchState>((set, get) => ({
   async selectSession(sessionId) {
     const client = require_(get().client);
     const previousSelection = selectedSessionLoad;
-    const stateBefore = get();
-    const warm = previousSelection?.client === client && previousSelection.sessionId === sessionId &&
-      stateBefore.subscriptionOwner === client && stateBefore.subscribedSessionIds.includes(sessionId);
-    if (!warm) previousSelection?.controller.abort();
-    const selection = warm ? previousSelection : { client, sessionId, controller: new AbortController() };
+    const warm = previousSelection?.client === client && previousSelection.sessionId === sessionId && previousSelection.ready;
+    if (!warm) releaseSelection();
+    const selection = warm ? previousSelection : { client, sessionId, controller: new AbortController(), ready: false };
     selectedSessionLoad = selection;
     const ownsSelection = () => get().client === client && get().activeSessionId === sessionId && selectedSessionLoad === selection;
     const summary = get().sessions.find((entry) => entry.id === sessionId);
@@ -1086,7 +1060,6 @@ return create<WorkbenchState>((set, get) => ({
         timeline: state.sessionTimelines[sessionId] ?? emptyTimeline(),
         tabs: limited.tabs,
         sessionTimelines: omitMany(state.sessionTimelines, tabSessionIds(limited.evicted)),
-        subscribedSessionIds: warm ? [sessionId] : [],
         activeTabId: tabId,
       };
     });
@@ -1135,7 +1108,7 @@ return create<WorkbenchState>((set, get) => ({
         set((state) => timelineUpdate(state, sessionId, timeline));
       },
     }).catch((error: unknown) => {
-      if (ownsSelection()) { selectedSessionLoad = null; throw error; }
+      if (ownsSelection()) { releaseSelection(); throw error; }
       return null;
     });
 
@@ -1154,16 +1127,8 @@ return create<WorkbenchState>((set, get) => ({
     // next. This is easy to hit when switching pages over a relay: both replies
     // are valid, but only the currently selected session owns the timeline.
     if (!summaryConfirmed) adoptSessionSummary(sessionId, typedSnapshot.summary, set);
-    set((state) => {
-      // Whose subscriptions these are. A client that has been replaced takes its
-      // subscriptions with it, so the list restarts from this one.
-      const mine = state.subscriptionOwner === client ? state.subscribedSessionIds : [];
-      return {
-        subscriptionOwner: client,
-        subscribedSessionIds: mine.includes(sessionId) ? mine : [...mine, sessionId],
-        ...timelineUpdate(state, sessionId, timeline),
-      };
-    });
+    selection.ready = true;
+    set(state => timelineUpdate(state, sessionId, timeline));
   },
 
   async loadNarrativeItem(itemId) {
@@ -1307,9 +1272,6 @@ return create<WorkbenchState>((set, get) => ({
       return {
         tabs: limited.tabs,
         sessionTimelines: omitMany(state.sessionTimelines, tabSessionIds(limited.evicted)),
-        subscribedSessionIds: state.subscribedSessionIds.filter(
-          (sessionId) => !tabSessionIds(limited.evicted).includes(sessionId),
-        ),
       };
     });
   },
@@ -1339,9 +1301,6 @@ return create<WorkbenchState>((set, get) => ({
       return {
         tabs: limited.tabs,
         sessionTimelines: omitMany(state.sessionTimelines, tabSessionIds(limited.evicted)),
-        subscribedSessionIds: state.subscribedSessionIds.filter(
-          (sessionId) => !tabSessionIds(limited.evicted).includes(sessionId),
-        ),
         activeTabId: id,
       };
     });
@@ -1358,7 +1317,7 @@ return create<WorkbenchState>((set, get) => ({
       ),
     }));
     if (tab.kind === "chat" && tab.sessionId && (tab.sessionId !== get().activeSessionId ||
-        get().subscriptionOwner !== get().client || !get().subscribedSessionIds.includes(tab.sessionId))) {
+        selectedSessionLoad?.client !== get().client || selectedSessionLoad?.sessionId !== tab.sessionId || !selectedSessionLoad.ready)) {
       void get().selectSession(tab.sessionId);
     }
   },
@@ -1369,17 +1328,12 @@ return create<WorkbenchState>((set, get) => ({
     if (index < 0) return;
     const wasActive = activeTabId === tabId;
     if (wasActive) get().pauseSessionBody();
-    else if (tabs[index]!.sessionId && get().subscriptionOwner === get().client && get().subscribedSessionIds.includes(tabs[index]!.sessionId!)) {
-      discardSubscriptions(get().client, [tabs[index]!]);
-    }
+    else discardSubscriptions(get().client, [tabs[index]!]);
     const next = tabs.filter((tab) => tab.id !== tabId);
     const fallback = next[Math.max(0, index - 1)] ?? next[0] ?? null;
     set({
       tabs: next,
       sessionTimelines: omitMany(get().sessionTimelines, tabSessionIds([tabs[index]!])),
-      subscribedSessionIds: get().subscribedSessionIds.filter(
-        (sessionId) => !tabSessionIds([tabs[index]!]).includes(sessionId),
-      ),
       activeTabId: activeTabId === tabId ? (fallback?.id ?? null) : activeTabId,
     });
     if (wasActive && fallback?.kind === "chat" && fallback.sessionId) {
@@ -1397,9 +1351,6 @@ return create<WorkbenchState>((set, get) => ({
         tabLimit: bounded,
         tabs: limited.tabs,
         sessionTimelines: omitMany(state.sessionTimelines, tabSessionIds(limited.evicted)),
-        subscribedSessionIds: state.subscribedSessionIds.filter(
-          (sessionId) => !tabSessionIds(limited.evicted).includes(sessionId),
-        ),
       };
     });
     discardSubscriptions(get().client, evicted);
@@ -1815,13 +1766,11 @@ return create<WorkbenchState>((set, get) => ({
       sessions: state.sessions.filter((entry) => entry.id !== sessionId),
       tabs: state.tabs.filter((tab) => tab.id !== tabId),
       sessionTimelines: omit(state.sessionTimelines, sessionId),
-      subscribedSessionIds: state.subscribedSessionIds.filter((id) => id !== sessionId),
       activeTabId: state.activeTabId === tabId ? null : state.activeTabId,
       ...(wasOpen ? { activeSessionId: null, timeline: emptyTimeline() } : {}),
     }));
     if (selectedSessionLoad?.client === client && selectedSessionLoad.sessionId === sessionId) {
-      selectedSessionLoad.controller.abort();
-      selectedSessionLoad = null;
+      releaseSelection();
     }
     // Deleting what you were reading leaves a blank pane otherwise. `land`
     // picks the next conversation, or opens an empty one.
