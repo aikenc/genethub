@@ -2156,11 +2156,13 @@ describe("asking the machine about rounds", () => {
       ...emptyTimeline(),
       rounds: [round],
       roundLayers: {
-        r1: { round, trunks: [trunk(0), trunk(1), trunk(2)], nextCursor: undefined },
+        r1: { round, trunks: [trunk(2)], nextCursor: "before:2" },
       },
     };
     const client = {
-      readScope: async () => ({ round, trunks: [trunk(2), trunk(3)], nextCursor: "before:2" }),
+      readScope: async (_scope: string, query: { cursor?: string }) => query.cursor
+        ? { round, trunks: [trunk(0), trunk(1)], nextCursor: undefined }
+        : { round, trunks: [trunk(2), trunk(3)], nextCursor: "before:2" },
     } as unknown as Client;
     useWorkbench.setState({
       client,
@@ -2168,6 +2170,10 @@ describe("asking the machine about rounds", () => {
       timeline,
       sessionTimelines: { s1: timeline },
     });
+
+    const loadOlder = useWorkbench.getState().loadOlderTrunks;
+    await Promise.all([loadOlder("r1"), loadOlder("r1")]);
+    expect(useWorkbench.getState().timeline.roundLayers.r1?.trunks.map(({ index }) => index)).toEqual([0, 1, 2]);
 
     await useWorkbench.getState().loadRound("latest");
 

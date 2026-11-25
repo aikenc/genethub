@@ -118,12 +118,12 @@ export function fromSnapshot(
   previous: TimelineState | null = null,
 ): TimelineState {
   const pendingPermission = snapshot.pendingPermissions?.[0] ?? null;
-  const rounds = roundsFromSnapshot(snapshot);
+  const rounds = snapshot.rounds ?? [];
   const previousItems = new Map(previous?.items.map(item => [item.id, item]));
   const excerptIds = new Set(snapshot.historyExcerptIds ?? []);
   const items = snapshot.items.map(item => excerptIds.has(item.id) && previousItems.has(item.id) && !previous?.historyExcerptIds?.includes(item.id) ? previousItems.get(item.id)! : item);
   const retainedExcerpts = [...new Set([...(previous?.historyExcerptIds ?? []).filter(id => !snapshot.items.some(item => item.id === id)), ...(snapshot.historyExcerptIds ?? []).filter(id => !previousItems.has(id) || previous?.historyExcerptIds?.includes(id))])];
-  return {
+  const merged: TimelineState = {
     ...emptyTimeline(),
     pending,
     inputOutbox: previous?.inputOutbox?.filter(input => !snapshot.items.some(item => item.id === input.messageId)),
@@ -155,37 +155,46 @@ export function fromSnapshot(
         (entry): entry is [string, string] => entry[1] !== undefined,
       ),
     ),
-    rounds: snapshot.historyWindowed && previous
-      ? [...new Map([...previous.rounds, ...rounds.rounds].map(round => [round.roundId, round])).values()].sort((a,b) => a.startedAtMs - b.startedAtMs)
-      : rounds.rounds,
-    roundLayers: previous
-      ? { ...previous.roundLayers, ...rounds.roundLayers }
-      : rounds.roundLayers,
-    roundTrunks: previous
-      ? { ...previous.roundTrunks, ...rounds.roundTrunks }
-      : rounds.roundTrunks,
-    blobs: previous ? previous.blobs : {},
+    rounds: snapshot.historyWindowed && previous ? mergeRounds(previous.rounds, rounds) : rounds,
+    roundLayers: previous?.roundLayers ?? {},
+    roundTrunks: previous?.roundTrunks ?? {},
+    blobs: previous?.blobs ?? {},
   };
+  return snapshot.expandedRound
+    ? { ...merged, ...mergeRoundLayer(merged, snapshot.expandedRound) }
+    : merged;
 }
 
-/**
- * The round layer a snapshot arrives with: every round unexpanded, plus
- * whichever one the daemon was asked to expand.
- */
-function roundsFromSnapshot(
-  snapshot: SessionSnapshot,
-): Pick<TimelineState, "rounds" | "roundLayers" | "roundTrunks"> {
-  const roundLayers: Record<string, RoundLayer> = {};
-  const roundTrunks: Record<string, RoundTrunk> = {};
-  const expanded = snapshot.expandedRound;
-  if (expanded) {
-    roundLayers[expanded.round.roundId] = expanded;
-    if (expanded.expandedTrunk) {
-      roundTrunks[`${expanded.round.roundId}:${expanded.expandedTrunk.summary.index}`] =
-        expanded.expandedTrunk;
-    }
-  }
-  return { rounds: snapshot.rounds ?? [], roundLayers, roundTrunks };
+export function mergeRounds(previous: RoundSummary[], observed: RoundSummary[]): RoundSummary[] {
+  const rounds = new Map(previous.map(round => [round.roundId, round]));
+  for (const round of observed) rounds.set(round.roundId, round);
+  return [...rounds.values()].sort((a, b) => a.startedAtMs - b.startedAtMs);
+}
+
+/** Adopt one confirmed page without disturbing already-visible older trunks. */
+export function mergeRoundLayer(
+  timeline: TimelineState, page: RoundLayer, before?: string,
+): Partial<Pick<TimelineState, "roundLayers" | "roundTrunks">> {
+  const id = page.round.roundId;
+  const existing = timeline.roundLayers[id];
+  if (before !== undefined && existing?.nextCursor !== before) return {};
+
+  const latest = before === undefined;
+  const layer = latest ? page : existing!;
+  const groups = latest ? [existing?.trunks ?? [], page.trunks] : [page.trunks, layer.trunks];
+  const trunks = new Map(groups.flat().map(trunk => [trunk.index, trunk]));
+  const olderKept = latest && existing?.trunks[0] && existing.trunks[0].index < (page.trunks[0]?.index ?? 0);
+  const expanded = latest ? page.expandedTrunk : undefined;
+  return {
+    roundLayers: {
+      ...timeline.roundLayers,
+      [id]: { ...layer, trunks: [...trunks.values()].sort((a,b) => a.index - b.index),
+        nextCursor: olderKept ? existing?.nextCursor : page.nextCursor },
+    },
+    roundTrunks: expanded
+      ? { ...timeline.roundTrunks, [`${id}:${expanded.summary.index}`]: expanded }
+      : timeline.roundTrunks,
+  };
 }
 
 /**

@@ -69,6 +69,8 @@ import {
   mergeHistoryItems,
   insertHistoryPage,
   fromSnapshot,
+  mergeRoundLayer,
+  mergeRounds,
   type PendingMessage,
   type TimelineState,
 } from "./timeline";
@@ -609,47 +611,11 @@ function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
   return next;
 }
 
-function applyRoundLayer(sessionId: string, set: Setter, layer: RoundLayer): void {
-  patchTimeline(sessionId, set, (timeline) => {
-    const existing = timeline.roundLayers[layer.round.roundId];
-    const trunks = existing
-      ? [
-          ...new Map(
-            [...existing.trunks, ...layer.trunks].map((trunk) => [trunk.index, trunk]),
-          ).values(),
-        ].sort((left, right) => left.index - right.index)
-      : layer.trunks;
-    const existingFirst = existing?.trunks[0]?.index;
-    const keptOlder =
-      existingFirst !== undefined && existingFirst < (layer.trunks[0]?.index ?? 0);
-    // The list reply carries summaries only. Clearing a body whose summary
-    // just moved unmounts the open batches until the follow-up read
-    // returns, so the card jumps every few seconds and again when a round
-    // settles. Keep the body; the refresh replaces it when the summary
-    // actually changed.
-    const expanded = layer.expandedTrunk;
-    const nextRoundTrunks = expanded
-      ? {
-          ...timeline.roundTrunks,
-          [`${layer.round.roundId}:${expanded.summary.index}`]: expanded,
-        }
-      : timeline.roundTrunks;
-    return {
-      rounds: [
-        ...timeline.rounds.filter((round) => round.roundId !== layer.round.roundId),
-        layer.round,
-      ],
-      roundLayers: {
-        ...timeline.roundLayers,
-        [layer.round.roundId]: {
-          ...layer,
-          trunks,
-          nextCursor: keptOlder ? existing?.nextCursor : layer.nextCursor,
-        },
-      },
-      roundTrunks: nextRoundTrunks,
-    };
-  });
+function applyRoundLayer(sessionId: string, set: Setter, layer: RoundLayer, before?: string): void {
+  patchTimeline(sessionId, set, timeline => ({
+    ...mergeRoundLayer(timeline, layer, before),
+    ...(before === undefined ? { rounds: mergeRounds(timeline.rounds, [layer.round]) } : {}),
+  }));
 }
 
 function createMachineStore() {
@@ -1153,7 +1119,7 @@ return create<WorkbenchState>((set, get) => ({
     if (!page.historyWindowed) throw new Error("此服务尚不支持历史窗口，请更新服务后重试。");
     patchTimeline(sessionId, set, timeline => ({
       items: insertHistoryPage(timeline.items, page.items, beforeItemId),
-      rounds: [...new Map([...(page.rounds ?? []), ...timeline.rounds].map(round => [round.roundId, round])).values()].sort((a,b) => a.startedAtMs-b.startedAtMs),
+      rounds: mergeRounds(page.rounds ?? [], timeline.rounds),
       historyBefore: page.historyBefore ?? null,
       historyExcerptIds: [...new Set([...(page.historyExcerptIds ?? []).filter(id => !timeline.items.some(item => item.id === id) || timeline.historyExcerptIds?.includes(id)), ...(timeline.historyExcerptIds ?? [])])],
     }));
@@ -1175,21 +1141,7 @@ return create<WorkbenchState>((set, get) => ({
     const cursor = timelineOf(get(), sessionId).roundLayers[roundId]?.nextCursor;
     if (!cursor) return;
     const older = await client.readScope<RoundLayer>("round.trunk.list", { sessionId, roundId, cursor, limit: 20 });
-    if (get().client !== client) return;
-    patchTimeline(sessionId, set, (timeline) => {
-      const existing = timeline.roundLayers[roundId];
-      if (!existing) return {};
-      return {
-        roundLayers: {
-          ...timeline.roundLayers,
-          [roundId]: {
-            ...existing,
-            trunks: [...older.trunks, ...existing.trunks],
-            nextCursor: older.nextCursor,
-          },
-        },
-      };
-    });
+    if (get().client === client && older.round.roundId === roundId) applyRoundLayer(sessionId, set, older, cursor);
   },
 
   async loadTrunk(roundId, trunkIndex) {

@@ -2212,12 +2212,12 @@ impl SessionManager {
             return Ok(snapshot);
         }
         let views = self.round_views(&live).await;
-        snapshot.rounds = Some(views.iter().map(|view| view.summary.clone()).collect());
         {
             let items = live.items.lock().await;
             if let Some(limit) = recent_rounds {
-                Self::select_history_window(&mut snapshot, &items, limit, before_item_id)?;
+                Self::select_history_window(&mut snapshot, &views, &items, limit, before_item_id)?;
             } else {
+                snapshot.rounds = Some(views.iter().map(|view| view.summary.clone()).collect());
                 snapshot.items = items
                     .ordered()
                     .filter(|item| !store::is_work_item(item))
@@ -2237,6 +2237,7 @@ impl SessionManager {
 
     fn select_history_window(
         snapshot: &mut SessionSnapshot,
+        views: &[RoundView],
         items: &TimelineRows,
         recent_rounds: u32,
         before_item_id: Option<&str>,
@@ -2248,19 +2249,13 @@ impl SessionManager {
         let end = before_item_id
             .map(|id| position(id).ok_or_else(|| anyhow!("history cursor no longer exists; reopen the session")))
             .transpose()?;
-        let rounds = snapshot.rounds.as_deref().unwrap_or(&[]);
-        let boundaries: Vec<_> = rounds
-            .iter()
-            .filter_map(|round| round.user_item_id.as_deref().and_then(position))
+        let mut boundaries = views.iter().rev()
+            .filter_map(|view| view.summary.user_item_id.as_deref().and_then(position))
             .filter(|pos| end.is_none_or(|end| *pos < end))
-            .collect();
+            .peekable();
         let rounds_limit = recent_rounds.clamp(1, 100) as usize;
-        let start = (boundaries.len() > rounds_limit).then(|| boundaries[boundaries.len() - rounds_limit]);
-        let item_limit = if boundaries.is_empty() {
-            (rounds_limit * 4).min(128)
-        } else {
-            128
-        };
+        let item_limit = if boundaries.peek().is_none() { (rounds_limit * 4).min(128) } else { 128 };
+        let start = boundaries.nth(rounds_limit - 1).filter(|_| boundaries.next().is_some());
         let visible = |item: &&TimelineItem| !store::is_work_item(item);
         let mut page: Vec<_> = items
             .window(end)
@@ -2274,12 +2269,10 @@ impl SessionManager {
             let first = position(item.id())?;
             items.window(Some(first)).find(visible).map(|_| item.id().to_owned())
         });
-        if let Some(rounds) = snapshot.rounds.as_mut() {
-            let included: HashSet<_> = page.iter().map(TimelineItem::id).collect();
-            rounds.retain(|round| {
-                round.user_item_id.as_deref().is_some_and(|id| included.contains(id))
-            });
-        }
+        let included: HashSet<_> = page.iter().map(TimelineItem::id).collect();
+        snapshot.rounds = Some(views.iter().map(|view| &view.summary)
+            .filter(|round| round.user_item_id.as_deref().is_some_and(|id| included.contains(id)))
+            .cloned().collect());
         for item in &mut page {
             if serde_json::to_vec(item)?.len() <= 16 * 1024 {
                 continue;
