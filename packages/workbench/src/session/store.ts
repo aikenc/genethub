@@ -69,6 +69,7 @@ import {
   mergeHistoryItems,
   insertHistoryPage,
   fromSnapshot,
+  runtimeFields,
   mergeRoundLayer,
   mergeRounds,
   type PendingMessage,
@@ -1038,7 +1039,9 @@ return create<WorkbenchState>((set, get) => ({
       }
       if (!summaryConfirmed) adoptSessionSummary(sessionId, snapshot.summary, set);
       selection.ready = true;
-      set(state => timelineUpdate(state, sessionId, fromSnapshot(snapshot, previous.pending, previous)));
+      // The confirmed detail watch owns the binding across history cuts.
+      const runtime = summaryConfirmed ? runtimeFields(prior) : undefined;
+      set(state => timelineUpdate(state, sessionId, fromSnapshot(snapshot, previous.pending, previous, runtime)));
       return true;
     };
     const typedSnapshot = await client.stream({
@@ -1595,7 +1598,7 @@ return create<WorkbenchState>((set, get) => ({
       require_(state.client).act("session.switchAgent", { sessionId, target: exact }),
     );
     if (!summary || get().client !== state.client) return;
-    adoptRoutedSession(summary, set);
+    adoptSessionSummary(sessionId, summary, set);
     await get().setAgentPreferences(remembered);
   },
 
@@ -2376,22 +2379,7 @@ async function ensureWorkbenchTagRoute(
     medium === "image" ? IMAGE_TAG : VIDEO_TAG,
   );
   const summary = await client.act("session.route", { sessionId, tags, mediaTags });
-  if (get().client === client) adoptRoutedSession(summary, set);
-}
-
-function adoptRoutedSession(summary: SessionSummary, set: Setter): void {
-  set((current) => ({
-    sessions: current.sessions.map((session) =>
-      session.id === summary.id && session.workspaceId === summary.workspaceId ? summary : session,
-    ),
-    ...(current.activeSessionId === summary.id ? timelineUpdate(current, summary.id, {
-      ...timelineOf(current, summary.id),
-      modelId: summary.modelId ?? null,
-      modeId: summary.modeId ?? null,
-      effortId: summary.effortId ?? null,
-      runtimeValues: definedRuntimeValues(summary.runtimeValues),
-    }) : {}),
-  }));
+  if (get().client === client) adoptSessionSummary(sessionId, summary, set);
 }
 
 /** Records a choice made before there was a session to make it on. */
@@ -2520,8 +2508,13 @@ function adoptSessionSummary(sessionId: string, summary: SessionSummary, set: Se
   set((state) => {
     const sessions = state.sessions.slice();
     const index = sessions.findIndex(s => s.id === sessionId && s.workspaceId === summary.workspaceId);
-    sessions[index < 0 ? sessions.length : index] = { ...sessions[index], ...summary };
+    const last = sessions[index];
+    sessions[index < 0 ? sessions.length : index] = { ...last, ...summary };
+    const runtime = runtimeFields(summary);
+    const previous = last && runtimeFields(last);
     return {
+      ...(state.activeSessionId === sessionId && JSON.stringify(runtime) !== JSON.stringify(previous)
+        ? timelineUpdate(state, sessionId, { ...timelineOf(state, sessionId), ...runtime }) : {}),
       sessionObservations: { ...state.sessionObservations, [sessionObject(summary.workspaceId, sessionId)]: Date.now() },
       // A directory/deep link can select a session outside the loaded pages.
       // The authoritative snapshot must introduce its summary as well as update it.

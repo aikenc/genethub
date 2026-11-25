@@ -4929,7 +4929,7 @@ impl Live {
     ) -> Result<SessionSummary> {
         // An independently accepted edit may have committed during target
         // discovery or native Agent shutdown. Replace only binding facts.
-        let (summary, event) = self
+        let summary = self
             .edit_meta(|next| {
                 next.tag_routing = proposed.tag_routing;
                 next.routing_tags = proposed.routing_tags;
@@ -4945,24 +4945,12 @@ impl Live {
                     next.agent_pid = None;
                 }
                 next.updated_at_ms = now_ms();
-                let summary = next.summary(status);
-                let event = SessionEvent::AgentChanged {
-                    agent_id: next.agent_id.clone(),
-                    model_id: next.model_id.clone(),
-                    mode_id: next.mode_id.clone(),
-                    effort_id: next.effort_id.clone(),
-                    fast: next.fast,
-                    runtime_values: next.runtime_values.clone(),
-                    routing_tags: next.routing_tags.clone(),
-                    media_tags: next.media_tags.clone(),
-                };
-                (summary, event)
+                next.summary(status)
             })
             .await?;
         if migrated {
             *self.additional_system_prompt.lock().await = None;
         }
-        self.publish(event).await;
         Ok(summary)
     }
 
@@ -7067,25 +7055,6 @@ fn apply_runtime_event(meta: &mut SessionMeta, event: &SessionEvent) {
         SessionEvent::ModelChanged { model_id } => {
             meta.model_id = Some(model_id.clone());
         }
-        SessionEvent::AgentChanged {
-            agent_id,
-            model_id,
-            mode_id,
-            effort_id,
-            fast,
-            runtime_values,
-            routing_tags,
-            media_tags,
-        } => {
-            meta.agent_id = agent_id.clone();
-            meta.model_id = model_id.clone();
-            meta.mode_id = mode_id.clone();
-            meta.effort_id = effort_id.clone();
-            meta.fast = *fast;
-            meta.runtime_values = runtime_values.clone();
-            meta.routing_tags = routing_tags.clone();
-            meta.media_tags = media_tags.clone();
-        }
         SessionEvent::ModeChanged { mode_id } => {
             meta.mode_id = Some(mode_id.clone());
         }
@@ -7195,7 +7164,6 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
             };
         }
         SessionEvent::ModelChanged { .. }
-        | SessionEvent::AgentChanged { .. }
         | SessionEvent::ModeChanged { .. }
         | SessionEvent::EffortChanged { .. }
         | SessionEvent::FastChanged { .. }

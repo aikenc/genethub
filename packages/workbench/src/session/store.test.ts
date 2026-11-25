@@ -2956,6 +2956,34 @@ describe("a reconnect the daemon could not fill in", () => {
     }
   });
 
+  it("uses a confirmed Agent binding even when a history repair carries the older binding", async () => {
+    const previous = { ...SESSION, agentId: "former", modelId: "former-model", effortId: "low" };
+    const current = { ...SESSION, agentId: "current", modelId: "current-model", effortId: "high", fast: true };
+    const initial = { seq: 2, items: [], pendingPermissions: [], summary: previous };
+    let watches: ((summary: SessionSummary) => void) | undefined;
+    let repair: ((snapshot: SessionSnapshot) => void) | undefined;
+    const client = {
+      watchScope: (scope: string) => ({
+        subscribe(change: typeof watches) {
+          if (scope === "session.summary") watches = change;
+          return () => {};
+        },
+      }),
+      stream: fixtureTimeline(async (_id, handlers) => {
+        handlers.observeViews?.(client);
+        repair = handlers.onResync;
+        return { snapshot: initial };
+      }),
+    } as unknown as Client;
+    useWorkbench.setState({ client, sessions: [previous] });
+
+    await useWorkbench.getState().selectSession(SESSION.id);
+    watches!(current);
+    repair!(initial);
+    expect(useWorkbench.getState().sessions[0]?.agentId).toBe("current");
+    expect(timelineOf(useWorkbench.getState())).toMatchObject({ modelId: "current-model", effortId: "high", fast: true });
+  });
+
   /**
    * Switching machines builds a whole new client (`App` tears the old one down
    * and dials the new target), and the subscription bookkeeping is global to the

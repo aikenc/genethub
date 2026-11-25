@@ -7,6 +7,7 @@ import type {
   RoundTrunk,
   SessionEvent,
   SessionSnapshot,
+  SessionSummary,
   SessionStatus,
   TimelineItem,
   TurnError,
@@ -103,6 +104,18 @@ export function emptyTimeline(): TimelineState {
   };
 }
 
+type Runtime = Pick<TimelineState, "modelId" | "modeId" | "effortId" | "fast" | "runtimeValues">;
+
+export function runtimeFields(summary: Pick<SessionSummary, keyof Runtime> | Runtime): Runtime {
+  return {
+    modelId: summary.modelId ?? null,
+    modeId: summary.modeId ?? null,
+    effortId: summary.effortId ?? null,
+    fast: summary.fast ?? null,
+    runtimeValues: definedRuntimeValues(summary.runtimeValues),
+  };
+}
+
 /**
  * A snapshot replaces the timeline, but it cannot speak for a message this
  * client is still holding: `pending` is ours, the daemon has never heard of it,
@@ -116,6 +129,7 @@ export function fromSnapshot(
   snapshot: SessionSnapshot,
   pending: PendingMessage | null = null,
   previous: TimelineState | null = null,
+  runtime = runtimeFields(snapshot.summary),
 ): TimelineState {
   const pendingPermission = snapshot.pendingPermissions?.[0] ?? null;
   const rounds = snapshot.rounds ?? [];
@@ -146,15 +160,7 @@ export function fromSnapshot(
     // no such array — and losing the whole session view over a missing field
     // is worse than the hang this fixes.
     pendingPermission,
-    modelId: snapshot.summary.modelId ?? null,
-    modeId: snapshot.summary.modeId ?? null,
-    effortId: snapshot.summary.effortId ?? null,
-    fast: snapshot.summary.fast ?? null,
-    runtimeValues: Object.fromEntries(
-      Object.entries(snapshot.summary.runtimeValues ?? {}).filter(
-        (entry): entry is [string, string] => entry[1] !== undefined,
-      ),
-    ),
+    ...runtime,
     rounds: snapshot.historyWindowed && previous ? mergeRounds(previous.rounds, rounds) : rounds,
     roundLayers: previous?.roundLayers ?? {},
     roundTrunks: previous?.roundTrunks ?? {},
@@ -302,16 +308,6 @@ export function apply(state: TimelineState, event: SessionEvent): TimelineState 
 
     case "modelChanged":
       return { ...state, modelId: event.modelId };
-
-    case "agentChanged":
-      return {
-        ...state,
-        modelId: event.modelId ?? null,
-        modeId: event.modeId ?? null,
-        effortId: event.effortId ?? null,
-        fast: event.fast ?? null,
-        runtimeValues: definedRuntimeValues(event.runtimeValues),
-      };
 
     case "modeChanged":
       return { ...state, modeId: event.modeId };
