@@ -13,14 +13,13 @@
 //! for again. A source that changes in between is refused, never spliced.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 use super::output::{self, CliFailure};
 use super::rpc::{Rpc, RpcError};
@@ -33,7 +32,6 @@ use crate::transfer::wire::{FileIdentity, FileReadHead, FileReadRequest};
 const MAX_RETRIES: u32 = 6;
 const PERSIST_EVERY_BYTES: u64 = 8 * 1024 * 1024;
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
-const HASH_STEP_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -490,32 +488,14 @@ async fn verify(
         .head
         .sha256
         .ok_or_else(|| Stop::Fatal("the source did not report a digest".into()))?;
-    let local_digest = hash(received).await.map_err(local)?;
+    let mut file = std::fs::File::open(received).map_err(local)?;
+    let (_, local_digest) = crate::transfer::digest(&mut file).await.map_err(local)?;
     if local_digest != remote {
         return Err(Stop::Fatal(format!(
             "integrityMismatch: received sha256 {local_digest} but the source has {remote}"
         )));
     }
     Ok(remote)
-}
-
-async fn hash(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut step = vec![0u8; HASH_STEP_BYTES];
-    loop {
-        let read = file.read(&mut step)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&step[..read]);
-        tokio::task::yield_now().await;
-    }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
 }
 
 fn discard_partial(live: &Live) {

@@ -6,6 +6,25 @@
 //! shell`). The receiver owns resume, verification and the final rename, so
 //! completion is decided where the file lands.
 
+pub(crate) const READ_STEP_BYTES: usize = 256 * 1024;
+
+pub(crate) async fn digest(file: &mut impl std::io::Read) -> std::io::Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; READ_STEP_BYTES];
+    let mut total = 0;
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            return Ok((total, format!("{:x}", hasher.finalize())));
+        }
+        total += count as u64;
+        hasher.update(&buffer[..count]);
+        tokio::task::yield_now().await;
+    }
+}
+
 pub mod wire {
     use serde::{Deserialize, Serialize};
 

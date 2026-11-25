@@ -10,10 +10,9 @@ use std::io::{Read, Seek, SeekFrom};
 
 use anyhow::Result;
 use genehub_proto::{ErrorCode, ExchangeResponseHead};
-use sha2::{Digest, Sha256};
 
 use super::endpoint::{send_error, PeerServices, ServerStream};
-use crate::transfer::wire::{FileIdentity, FileReadHead, FileReadRequest};
+use crate::transfer::{digest, wire::{FileIdentity, FileReadHead, FileReadRequest}, READ_STEP_BYTES};
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,8 +66,6 @@ pub(super) async fn write(stream: &mut ServerStream, services: &PeerServices) ->
     };
     super::endpoint::send_reply(stream, result).await
 }
-
-const READ_STEP_BYTES: usize = 256 * 1024;
 
 pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) -> Result<()> {
     stream.read_body(0).await?;
@@ -140,19 +137,7 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
     }
 
     let (remaining, sha256) = if request.digest {
-        let mut hasher = Sha256::new();
-        let mut step = vec![0u8; READ_STEP_BYTES];
-        let mut total = 0u64;
-        loop {
-            let read = file.read(&mut step)?;
-            if read == 0 {
-                break;
-            }
-            total += read as u64;
-            hasher.update(&step[..read]);
-            // A multi-GB hash must not hold the runtime for its whole length.
-            tokio::task::yield_now().await;
-        }
+        let (total, digest) = digest(&mut file).await?;
         let after = FileIdentity::of(&file.metadata()?);
         if total != identity.size || after != identity {
             return send_error(
@@ -163,7 +148,7 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
             )
             .await;
         }
-        (0, Some(format!("{:x}", hasher.finalize())))
+        (0, Some(digest))
     } else {
         if request.offset > identity.size {
             return send_error(stream, 416, ErrorCode::BadRequest,
