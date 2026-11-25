@@ -40,15 +40,22 @@ const PROCESS_ROWS: &[(&str, &[&str])] = &[(
 )];
 
 macro_rules! view_value {
-    ((config $module:ident::$reader:ident), $state:ident, $caller:ident, $query:expr) => {
+    ((observed $handler:tt $(, $field:ident)?), $state:ident, $caller:ident, $query:expr, $observation:ident) => {{
+        let revision = $state.sessions.summary_source().revision();
+        let value = view_value!($handler, $state, $caller, $query, $observation);
+        let (_, version) = crate::session::manager::summary_version(&value$(.$field)?).map_err(protocol_failure)?;
+        $observation = Some(serde_json::json!([revision, version]));
+        value
+    }};
+    ((config $module:ident::$reader:ident), $state:ident, $caller:ident, $query:expr, $observation:ident) => {
         { let () = $query; crate::$module::$reader(&*$state.config.read().await) }
     };
-    ((session $method:ident), $state:ident, $caller:ident, $query:expr) => {
-        $state.sessions.$method(&$query.session_id).await.map_err(protocol_failure)?
+    (($owner:ident $method:ident, $key:ident), $state:ident, $caller:ident, $query:expr, $observation:ident) => {
+        $state.$owner.$method(&$query.$key).await.map_err(protocol_failure)?
     };
-    ((await $($method:ident).+), $state:ident, $caller:ident, $query:expr) => {{ let () = $query; $state.$($method).+().await }};
-    (($($method:ident).+), $state:ident, $caller:ident, $query:expr) => {{ let () = $query; $state.$($method).+() }};
-    ($handler:ident, $state:ident, $caller:ident, $query:expr) => { $handler($state, $caller, $query).await? };
+    ((await $($method:ident).+), $state:ident, $caller:ident, $query:expr, $observation:ident) => {{ let () = $query; $state.$($method).+().await }};
+    (($($method:ident).+), $state:ident, $caller:ident, $query:expr, $observation:ident) => {{ let () = $query; $state.$($method).+() }};
+    ($handler:ident, $state:ident, $caller:ident, $query:expr, $observation:ident) => { $handler($state, $caller, $query).await? };
 }
 
 macro_rules! handlers {
@@ -64,8 +71,7 @@ macro_rules! handlers {
         pub(crate) async fn snapshot(
             state: &Shared, caller: &Principal, scope: &str, query: Option<Value>,
         ) -> Result<BTreeMap<String, Value>, ProtocolError> {
-            let observed = matches!(scope, "session.summary" | "session.history")
-                .then(|| state.sessions.summary_source().revision());
+            let mut observation = None;
             let query = query.unwrap_or_default();
             let (key, result, rows): (_, _, &[(&str, &[&str])]) = match scope {
                 $($scope => {
@@ -73,18 +79,15 @@ macro_rules! handlers {
                         code: ErrorCode::BadRequest,
                         message: "invalid view query".into(),
                     })?;
-                    let value $( : $output )? = view_value!($handler, state, caller, query);
+                    let value $( : $output )? = view_value!($handler, state, caller, query, observation);
                     ($key, serde_json::to_value(value), rows!($($rows)?))
                 },)+
                 _ => unreachable!("native views use the same registration for lookup and dispatch"),
             };
             let mut result = result.map_err(|error| protocol_failure(error.into()))?;
             let mut objects = genehub_proto::session_views::project_rows(&mut result, rows);
-            if let Some(revision) = observed {
-                let summary = serde_json::from_value(result.get("summary").unwrap_or(&result).clone())
-                    .map_err(|error| protocol_failure(error.into()))?;
-                let row = crate::session::manager::summary_row(summary).map_err(protocol_failure)?;
-                objects.insert("catalog.revision".into(), serde_json::json!([revision, row.version]));
+            if let Some(observation) = observation {
+                objects.insert("catalog.revision".into(), observation);
             }
             objects.insert(key.into(), result);
             Ok(objects)
@@ -340,19 +343,6 @@ async fn session_import_candidates(
         .await
         .map_err(protocol_failure)
 }
-
-async fn session_counts(
-    state: &Shared,
-    _: &Principal,
-    query: WorkspaceQuery,
-) -> Result<genehub_proto::SessionCounts, ProtocolError> {
-    state
-        .sessions
-        .session_counts(&query.workspace_id)
-        .await
-        .map_err(protocol_failure)
-}
-
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -99,7 +99,12 @@ defineSpecialty({
 
     let observed: SessionSummary | undefined;
     const watch = opened.client.watchScope("session.summary", { query: { sessionId } });
-    const unsubscribe = watch.subscribe(summary => { observed = summary; });
+    let observedVersion: unknown;
+    const unsubscribe = watch.subscribe((summary, _initial, objects) => {
+      observed = summary;
+      const observation = objects?.get("catalog.revision");
+      observedVersion = Array.isArray(observation) ? observation[1] : undefined;
+    });
     try {
       await watch.ready();
       const external = JSON.parse(readFileSync(meta, "utf8"));
@@ -108,7 +113,8 @@ defineSpecialty({
       renameSync(meta + ".next", meta);
       await t.tools.waitUntil(() => observed?.title === external.title, 20_000);
       const reconciled = await page();
-      t.assertions.assert(reconciled.summary.title === external.title && reconciled.version !== confirmed.version,
+      t.assertions.assert(reconciled.summary.title === external.title && reconciled.version !== confirmed.version &&
+        reconciled.version === observedVersion,
         "the live detail and directory did not reconcile the same external value");
     } finally {
       unsubscribe();

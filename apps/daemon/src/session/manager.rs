@@ -619,19 +619,20 @@ fn summary_is_active(s: &SessionSummary) -> bool {
 }
 fn lean_summary(summary: &mut SessionSummary) {
     summary.lineage = None;
-    if let Some(preview) = &mut summary.message_preview {
-        if preview.text.chars().count() > 200 {
-            preview.text = preview.text.chars().take(200).collect::<String>() + "…";
-        }
+    if let Some(preview) = summary.message_preview.as_mut().filter(|preview| preview.text.chars().count() > 200) {
+        preview.text = preview.text.chars().take(200).collect::<String>() + "…";
     }
 }
 
-pub(crate) fn summary_row(summary: SessionSummary) -> Result<genehub_proto::CatalogSessionRow> {
-    let active = summary_is_active(&summary);
+pub(crate) fn summary_version(summary: &SessionSummary) -> Result<(bool, String)> {
+    let active = summary_is_active(summary);
     let mut stable = summary.clone();
     stable.last_activity_at_ms = None;
     lean_summary(&mut stable);
-    let version = format!("{}:{}", object_version(&stable)?, u8::from(active));
+    Ok((active, format!("{}:{}", object_version(&stable)?, u8::from(active))))
+}
+fn summary_row(summary: SessionSummary) -> Result<genehub_proto::CatalogSessionRow> {
+    let (active, version) = summary_version(&summary)?;
     Ok(genehub_proto::CatalogSessionRow { summary, active, version })
 }
 fn finish_session_page<T>(
@@ -1868,16 +1869,11 @@ impl SessionManager {
     async fn project_summary(&self, meta: &SessionMeta, live: Option<&Live>) -> SessionSummary {
         // A suspended approval survives daemon restarts without a live
         // Agent process or client connection.
-        let (status, activity) = match live {
-            Some(live) => {
-                let status = *live.status.lock().await;
-                (status, live.activity_of(status))
-            }
-            None => (meta.restored_status(), None),
-        };
-        let pending = match live {
-            Some(live) => Some(live.pending_permissions.lock().await),
-            None => None,
+        let (status, activity, pending) = if let Some(live) = live {
+            let status = *live.status.lock().await;
+            (status, live.activity_of(status), Some(live.pending_permissions.lock().await))
+        } else {
+            (meta.restored_status(), None, None)
         };
         self.store.published_summary(meta, status, activity, pending.as_deref().map(Vec::as_slice))
     }

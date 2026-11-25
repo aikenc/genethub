@@ -53,8 +53,8 @@ macro_rules! native_sync_views {
             "providers" => ((), (await configured_providers), "providers", false);
             "session.creationReceipt" => (SessionCreateArgs, session_creation_receipt, "receipt", false);
             "workspace-list" => ((), (await workspaces.list), "workspaces", false; &[("", &["/id"])]);
-            "session.summary" => (SessionQuery, (session metadata_summary) => SessionSummary, "summary", false, SessionWatch: session);
-            "session.history" => (SnapshotQuery, session_snapshot, "snapshot", true; &[("items", &["/id"]), ("rounds", &["/roundId"])]);
+            "session.summary" => (SessionQuery, (observed (sessions metadata_summary, session_id)) => SessionSummary, "summary", false, SessionWatch: session);
+            "session.history" => (SnapshotQuery, (observed session_snapshot, summary), "snapshot", true; &[("items", &["/id"]), ("rounds", &["/roundId"])]);
             "session.components" => (HistoryQuery, history_components, "components", true);
             "session.inspect" => (HistoryQuery, history_inspect, "inspection", true);
             "session.narrative" => (HistoryQuery, history_narrative, "page", true; &[("items", &["/id"])]);
@@ -62,11 +62,11 @@ macro_rules! native_sync_views {
             "session.context" => (HistoryQuery, history_context, "context", true);
             "round.trunk.read" => (TrunksQuery, round_trunks, "trunks", true; &[("", &["/summary/index"])]);
             "session.importList" => (ImportQuery, session_import_candidates, "listing", true; &[("sources", &["/agentId"])]);
-            "workspace.sessionCounts" => (WorkspaceQuery, session_counts, "counts", false);
-            "session.drafts" => (SessionQuery, (session drafts) => Vec<$crate::SessionDraftRow>, "drafts", true, SessionWatch: session; &[("", &["/id"])]);
-            "session.previewAnnotations.get" => (SessionQuery, (session preview_annotations) => PreviewReviewDraft, "review", true, SessionWatch: session; &[("annotations", &["/id"])]);
+            "workspace.sessionCounts" => (WorkspaceQuery, (sessions session_counts, workspace_id), "counts", false);
+            "session.drafts" => (SessionQuery, (sessions drafts, session_id) => Vec<$crate::SessionDraftRow>, "drafts", true, SessionWatch: session; &[("", &["/id"])]);
+            "session.previewAnnotations.get" => (SessionQuery, (sessions preview_annotations, session_id) => PreviewReviewDraft, "review", true, SessionWatch: session; &[("annotations", &["/id"])]);
             "round.trunk.list" => (RoundLayerQuery, round_layer, "layer", true; &[("trunks", &["/index"])]);
-            "round.latest" => (SessionQuery, (session observed_latest_round) => Option<$crate::RoundLayer>, "layer", true, SessionWatch: session; &[("trunks", &["/index"])]);
+            "round.latest" => (SessionQuery, (sessions observed_latest_round, session_id) => Option<$crate::RoundLayer>, "layer", true, SessionWatch: session; &[("trunks", &["/index"])]);
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);
