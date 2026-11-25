@@ -6640,47 +6640,22 @@ async fn pump_events(
     };
     let (blob_sender, mut blob_receiver) = mpsc::unbounded_channel::<BlobWrite>();
     let blob_store = store.clone();
-    let blob_workspace_id = workspace_id.clone();
-    let blob_session_id = session_id.clone();
+    let blob_home = (workspace_id.clone(), session_id.clone());
     let blob_live = live.clone();
-    // Blocking, because it is doing file IO, and single-tasked, so appends to
-    // one bucket stay ordered and the offset each reference carries is the one
-    // the bytes actually landed at. The references it produces go back onto
-    // `Live` for the trunk writer to pick up; a `Flush` is awaited before any
-    // turn ends, so a work row is never written before its payload's address
-    // is known.
-    #[cfg(not(target_family = "wasm"))]
-    let blob_writer = tokio::task::spawn_blocking(move || {
-        while let Some(write) = blob_receiver.blocking_recv() {
-            match write {
-                BlobWrite::Put { item_id, value } => {
-                    match blob_store.put_blob(&blob_workspace_id, &blob_session_id, value) {
-                        Ok(blob) => {
-                            blob_live.blob_refs.blocking_lock().insert(item_id, blob);
-                        }
-                        Err(error) => {
-                            tracing::warn!("could not preserve blob {item_id}: {error}")
-                        }
-                    }
-                }
-                BlobWrite::Flush(done) => {
-                    let _ = done.send(());
-                }
-            }
-        }
-    });
-    #[cfg(target_family = "wasm")]
+    // One writer preserves append order. Idle sessions hold no blocking
+    // threads. A flush waits for every preceding payload address.
     let blob_writer = tokio::spawn(async move {
         while let Some(write) = blob_receiver.recv().await {
             match write {
                 BlobWrite::Put { item_id, value } => {
-                    match blob_store.put_blob(&blob_workspace_id, &blob_session_id, value) {
+                    let store = blob_store.clone();
+                    let (workspace_id, session_id) = blob_home.clone();
+                    let put = move || store.put_blob(&workspace_id, &session_id, value);
+                    match crate::blocking::run(put).await.and_then(std::convert::identity) {
                         Ok(blob) => {
                             blob_live.blob_refs.lock().await.insert(item_id, blob);
                         }
-                        Err(error) => {
-                            tracing::warn!("could not preserve blob {item_id}: {error}")
-                        }
+                        Err(error) => tracing::warn!("could not preserve blob {item_id}: {error}"),
                     }
                 }
                 BlobWrite::Flush(done) => {
