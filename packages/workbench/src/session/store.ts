@@ -1032,7 +1032,7 @@ return create<WorkbenchState>((set, get) => ({
       if (machineId) for (const input of inputs.values()) {
         if (snapshot.items.some(item => item.id === input.messageId)) saveInputReceipt(machineId, sessionId, input, true);
       }
-      if (!summaryConfirmed) adoptSessionSummary(sessionId, snapshot.summary, set);
+      if (!summaryConfirmed) adoptSessionSummary(sessionId, snapshot.summary, set, true);
       selection.ready = true;
       // The confirmed detail watch owns the binding across history cuts.
       const runtime = summaryConfirmed ? runtimeFields(prior) : undefined;
@@ -1053,7 +1053,7 @@ return create<WorkbenchState>((set, get) => ({
         const stopSummary = source.watchScope("session.summary", options).subscribe(summary => {
           if (!ownsSelection()) return;
           summaryConfirmed = true;
-          adoptSessionSummary(sessionId, summary, set);
+          adoptSessionSummary(sessionId, summary, set, true);
         });
         return () => {
           stopRound();
@@ -2475,13 +2475,13 @@ async function updateSessionSummary(
   return true;
 }
 
-function adoptSessionSummary(sessionId: string, summary: SessionSummary, set: Setter): void {
+function adoptSessionSummary(sessionId: string, summary: SessionSummary, set: Setter, complete = false): void {
   if (summary?.id !== sessionId) return;
   set((state) => {
     const sessions = state.sessions.slice();
     const index = sessions.findIndex(s => s.id === sessionId && s.workspaceId === summary.workspaceId);
     const last = sessions[index];
-    sessions[index < 0 ? sessions.length : index] = { ...last, ...summary };
+    sessions[index < 0 ? sessions.length : index] = complete || !last ? summary : { ...last, ...summary };
     const runtime = runtimeFields(summary);
     const previous = last && runtimeFields(last);
     return {

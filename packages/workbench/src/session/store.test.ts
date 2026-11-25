@@ -2959,7 +2959,7 @@ describe("a reconnect the daemon could not fill in", () => {
   });
 
   it("uses a confirmed Agent binding even when a history repair carries the older binding", async () => {
-    const previous = { ...SESSION, agentId: "former", modelId: "former-model", effortId: "low" };
+    const previous = { ...SESSION, agentId: "former", modelId: "former-model", effortId: "low", description: "old optional field" };
     const current = {
       ...SESSION, agentId: "current", modelId: "current-model", modeId: "plan", effortId: "high",
       fast: true, runtimeValues: { speed: "max" },
@@ -2985,6 +2985,7 @@ describe("a reconnect the daemon could not fill in", () => {
     await useWorkbench.getState().selectSession(SESSION.id);
     watches!(current);
     repair!(initial);
+    expect(useWorkbench.getState().sessions[0]).toBe(current);
     expect(useWorkbench.getState().sessions[0]?.agentId).toBe("current");
     expect(timelineOf(useWorkbench.getState())).toMatchObject({
       modelId: "current-model", modeId: "plan", effortId: "high", fast: true, runtimeValues: { speed: "max" },
