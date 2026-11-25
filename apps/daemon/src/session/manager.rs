@@ -1956,22 +1956,22 @@ impl SessionManager {
         result
     }
 
-    pub(crate) async fn summary_selection(
+    pub(crate) async fn directory_snapshot(
         &self,
         state: &crate::state::Shared,
-        keys: &std::collections::BTreeMap<String, String>,
+        keys: &crate::dataplane::sync::ConfirmedObjects,
         after: Option<u64>,
         history: Option<bool>,
-    ) -> Result<crate::dataplane::sync::Selection> {
+    ) -> Result<crate::dataplane::sync::Snapshot> {
         use genehub_proto::CatalogSessionRef;
-        use crate::dataplane::sync::Selection;
+        use crate::dataplane::sync::Snapshot;
         let mut known = Vec::new();
         for (raw, version) in keys {
             let parts: Vec<String> = serde_json::from_str(raw)?;
             match parts.as_slice() {
                 [kind, workspace_id, id] if kind == "session" && id.len() <= 200 && workspace_id.len() <= 200 => {
                     let key = CatalogSessionRef { workspace_id: workspace_id.clone(), id: id.clone() };
-                    known.push((raw.clone(), key, version.ends_with(":1")));
+                    known.push((raw.clone(), key, version.version().is_some_and(|value| value.ends_with(":1"))));
                 }
                 [kind, id] if kind == "workspace" && id.len() <= 200 => {}
                 [kind] if kind == "errors" || kind == "page" => {}
@@ -1981,7 +1981,7 @@ impl SessionManager {
         const HEAD_LIMIT: usize = 100;
         let (rows, mut head, errors) =
             self.store.confirmed_window(after, known, self.running_sessions().await, history, HEAD_LIMIT, keys).await?;
-        let mut selected = Selection::new(rows.revision);
+        let mut selected = Snapshot::indexed(rows.revision);
         for key in rows.retained { selected.retain(key); }
         if let Some(include_archived) = history {
             let page = finish_session_page(&mut head, HEAD_LIMIT, Arc::as_ref, None, include_archived, false, None)
@@ -2002,7 +2002,7 @@ impl SessionManager {
             selected.put(key, &row, row.version.clone())?;
         }
         let workspaces = state.workspaces.summary_objects(&state.sync_objects).await?;
-        for (key, row) in &workspaces.objects {
+        for (key, row) in workspaces.entries() {
             let version = row["version"].as_str().expect("workspace summary version");
             selected.put(key.clone(), row, version.into())?;
         }

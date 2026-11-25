@@ -2174,7 +2174,7 @@ impl Store {
     pub(super) async fn confirmed_window(
         &self, after: Option<u64>, known: Vec<(String, CatalogSessionRef, bool)>,
         live: Vec<CatalogSessionRef>, history: Option<bool>, limit: usize,
-        references: &BTreeMap<String, String>,
+        references: &crate::dataplane::sync::ConfirmedObjects,
     ) -> Result<DirectoryCut> {
         self.with_activity(None, live, |cache, mut wanted| {
             let errors = cache.scope_errors();

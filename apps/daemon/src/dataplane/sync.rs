@@ -151,85 +151,77 @@ impl ObjectStore {
     }
 }
 
+/// Indexed objects carry their durable version. Other views compare content.
+#[derive(Clone, PartialEq)]
+pub(crate) enum ObjectProof {
+    Version(String),
+    Content(Arc<Value>),
+}
+
+impl ObjectProof {
+    pub(crate) fn version(&self) -> Option<&str> {
+        match self {
+            Self::Version(value) => Some(value),
+            Self::Content(_) => None,
+        }
+    }
+}
+
+pub(crate) type ConfirmedObjects = BTreeMap<String, ObjectProof>;
+
 pub(crate) struct Snapshot {
-    pub(crate) objects: Objects,
-    version: String,
+    objects: BTreeMap<String, (ObjectProof, Arc<Value>)>,
+    version: Option<String>,
+    cursor: Option<u64>,
+    retained: BTreeSet<String>,
 }
 
 impl Snapshot {
     fn new(objects: Objects) -> Result<Self> {
         let version = super::object_versions::object_version(&objects)?;
-        Ok(Self { objects, version })
+        let objects = objects.into_iter().map(|(key, value)| {
+            let body = Arc::new(value);
+            (key, (ObjectProof::Content(body.clone()), body))
+        }).collect();
+        Ok(Self { objects, version: Some(version), cursor: None, retained: BTreeSet::new() })
     }
 
-    fn confirm(&self, base: Option<&Self>, known: Option<&str>) -> (bool, Vec<SyncOp>) {
-        let reset = base.is_none() && known != Some(self.version.as_str());
-        let ops = if reset || base.is_some_and(|old| old.version != self.version) {
-            object_changes(base.map(|old| &old.objects), &self.objects, None, Value::eq, Value::clone)
-        } else { Vec::new() };
-        (reset, ops)
-    }
-}
-
-/// A view may confirm only the selected rows. Unreadable rows and rows outside
-/// the selection retain the receiver's last confirmed value.
-pub(crate) struct Selection {
-    cursor: u64,
-    rows: BTreeMap<String, (String, Value)>,
-    unconfirmed: BTreeSet<String>,
-}
-
-impl Selection {
-    pub(crate) fn new(cursor: u64) -> Self {
-        Self { cursor, rows: BTreeMap::new(), unconfirmed: BTreeSet::new() }
+    pub(crate) fn indexed(cursor: u64) -> Self {
+        Self { objects: BTreeMap::new(), version: None, cursor: Some(cursor), retained: BTreeSet::new() }
     }
 
-    pub(crate) fn put(
-        &mut self, key: String, data: impl serde::Serialize, version: String,
-    ) -> Result<()> {
-        self.rows.insert(key, (version, serde_json::to_value(data)?));
+    pub(crate) fn put(&mut self, key: String, data: impl serde::Serialize, version: String) -> Result<()> {
+        self.objects.insert(key, (ObjectProof::Version(version), Arc::new(serde_json::to_value(data)?)));
         Ok(())
     }
 
-    pub(crate) fn retain(&mut self, key: String) {
-        self.unconfirmed.insert(key);
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.objects.iter().map(|(key, (_, body))| (key, body.as_ref()))
     }
 
-    fn apply(mut self, known: &mut BTreeMap<String, String>) -> Vec<SyncOp> {
-        let ops = object_changes(Some(known), &self.rows, Some(&self.unconfirmed),
-            |version, row| version == &row.0, |row| row.1.clone());
-        for operation in &ops {
-            match operation {
-                SyncOp::Put { key, .. } => {
-                    let (version, _) = self.rows.remove(key).expect("changed row");
-                    known.insert(key.clone(), version);
-                }
-                SyncOp::Remove { key } => { known.remove(key); }
-            }
+    pub(crate) fn retain(&mut self, key: String) {
+        self.retained.insert(key);
+    }
+
+    fn needs_reset(&self, request: &SyncRead, version: &str) -> bool {
+        if self.cursor.is_some() { request.known_items.is_none() }
+        else { request.known.as_deref() != Some(version) }
+    }
+
+    fn apply(&self, known: &mut ConfirmedObjects, send: bool) -> Vec<SyncOp> {
+        let mut ops = Vec::new();
+        known.retain(|key, _| {
+            let keep = self.objects.contains_key(key) || self.retained.contains(key);
+            if send && !keep { ops.push(SyncOp::Remove { key: key.clone() }); }
+            keep
+        });
+        for (key, (proof, body)) in &self.objects {
+            if known.get(key) == Some(proof) { continue; }
+            known.insert(key.clone(), proof.clone());
+            if send { ops.push(SyncOp::Put { key: key.clone(), value: body.as_ref().clone() }); }
         }
         ops
     }
-}
-
-fn object_changes<Old, New>(
-    previous: Option<&BTreeMap<String, Old>>,
-    current: &BTreeMap<String, New>,
-    unconfirmed: Option<&BTreeSet<String>>,
-    same: impl Fn(&Old, &New) -> bool,
-    value: impl Fn(&New) -> Value,
-) -> Vec<SyncOp> {
-    let removals = previous.into_iter().flat_map(BTreeMap::keys)
-        .filter(|key| !current.contains_key(*key) && !unconfirmed.is_some_and(|keys| keys.contains(*key)))
-        .map(|key| SyncOp::Remove { key: key.clone() });
-    let updates = current.iter()
-        .filter(|(key, row)| !previous.and_then(|old| old.get(*key)).is_some_and(|old| same(old, row)))
-        .map(|(key, row)| SyncOp::Put { key: key.clone(), value: value(row) });
-    removals.chain(updates).collect()
-}
-
-enum Projected {
-    Snapshot(Arc<Snapshot>),
-    Selection(Selection),
 }
 
 fn may_publish(services: &PeerServices) -> bool {
@@ -374,8 +366,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     let (read, request) = (&read, &request);
     handle_projection(stream, services, source, request, maximum, |after, refs| async move {
         if view.mode == ViewMode::Directory {
-            return state.sessions.summary_selection(state, &refs, after, request.query.as_ref().and_then(Value::as_bool))
-                .await.map(Projected::Selection).map_err(crate::router::protocol_failure);
+            return state.sessions.directory_snapshot(state, &refs, after, request.query.as_ref().and_then(Value::as_bool))
+                .await.map(Arc::new).map_err(crate::router::protocol_failure);
         }
         let snapshot = if let Some(source) = source {
             state.sync_objects.snapshot((source, view.scope), async {
@@ -390,7 +382,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         } else {
             Snapshot::new(read().await?).map(Arc::new)
         };
-        snapshot.map(Projected::Snapshot).map_err(crate::router::protocol_failure)
+        snapshot.map_err(crate::router::protocol_failure)
     }).await
 }
 
@@ -400,15 +392,15 @@ async fn handle_projection<F>(
     source: Option<&Projection>,
     request: &SyncRead,
     maximum: usize,
-    read: impl Fn(Option<u64>, Arc<BTreeMap<String, String>>) -> F,
+    read: impl Fn(Option<u64>, Arc<ConfirmedObjects>) -> F,
 ) -> Result<()>
 where
-    F: Future<Output = Result<Projected, genehub_proto::ProtocolError>>,
+    F: Future<Output = Result<Arc<Snapshot>, genehub_proto::ProtocolError>>,
 {
     let mut changes = source.map(Projection::subscribe);
-    let mut last = None;
     let mut cursor = None;
-    let mut known = Arc::new(request.known_items.clone().unwrap_or_default());
+    let mut known: Arc<ConfirmedObjects> = Arc::new(request.known_items.iter().flatten()
+        .map(|(key, version)| (key.clone(), ObjectProof::Version(version.clone()))).collect());
     let mut published_version = None;
     let mut initial = true;
     loop {
@@ -427,19 +419,12 @@ where
             if initial { return send_revoked(stream).await; }
             break;
         }
-        let (version, reset, ops) = match projected {
-            Projected::Snapshot(next) => {
-                let (reset, ops) = next.confirm(last.as_deref(), request.known.as_deref());
-                let version = next.version.clone();
-                last = Some(next);
-                (version, reset, ops)
-            }
-            Projected::Selection(selection) => {
-                cursor = Some(selection.cursor);
-                let ops = selection.apply(Arc::make_mut(&mut known));
-                (revision.to_string(), initial && request.known_items.is_none(), ops)
-            }
-        };
+        cursor = projected.cursor;
+        let version = projected.version.clone().unwrap_or_else(|| revision.to_string());
+        let reset = initial && projected.needs_reset(request, &version);
+        let ops = if cursor.is_some() || published_version.as_deref() != Some(version.as_str()) {
+            projected.apply(Arc::make_mut(&mut known), cursor.is_some() || !initial || reset)
+        } else { Vec::new() };
         let batch = confirmed_batch(version, published_version.clone(), reset, ops);
         if initial || !batch.ops.is_empty() {
             // An oversized change starts a fresh snapshot on the same carrier.
@@ -518,19 +503,19 @@ mod tests {
     #[test]
     fn selected_snapshot_retains_unreadable_keys_and_deletes_confirmed_absences() {
         let mut known = BTreeMap::from([
-            ("unreadable".into(), "old".into()), ("gone".into(), "old".into()),
-            ("same".into(), "unchanged".into()), ("changed".into(), "old".into()),
+            ("unreadable".into(), ObjectProof::Version("old".into())), ("gone".into(), ObjectProof::Version("old".into())),
+            ("same".into(), ObjectProof::Version("unchanged".into())), ("changed".into(), ObjectProof::Version("old".into())),
         ]);
-        let mut selection = Selection::new(3);
+        let mut selection = Snapshot::indexed(3);
         selection.retain("unreadable".into());
         selection.put("same".into(), Value::Null, "unchanged".into()).unwrap();
         selection.put("changed".into(), Value::Bool(true), "current".into()).unwrap();
-        assert_eq!(selection.apply(&mut known), vec![
+        assert_eq!(selection.apply(&mut known, true), vec![
             SyncOp::Remove { key: "gone".into() },
             SyncOp::Put { key: "changed".into(), value: Value::Bool(true) },
         ]);
-        assert_eq!(known.get("unreadable").map(String::as_str), Some("old"));
-        assert_eq!(known.get("changed").map(String::as_str), Some("current"));
+        assert_eq!(known.get("unreadable").and_then(ObjectProof::version), Some("old"));
+        assert_eq!(known.get("changed").and_then(ObjectProof::version), Some("current"));
     }
 
     #[test]
@@ -589,8 +574,10 @@ mod tests {
             })
             .await
             .unwrap();
+        let mut confirmed = ConfirmedObjects::new();
+        before.apply(&mut confirmed, false);
         assert!(
-            matches!(after.confirm(Some(&before), None).1.as_slice(), [SyncOp::Put { key, value }]
+            matches!(after.apply(&mut confirmed, true).as_slice(), [SyncOp::Put { key, value }]
             if key == "device" && value["connected"] == true)
         );
 
@@ -611,7 +598,8 @@ mod tests {
             let snapshot = store.snapshot((&source, key), async {
                 Ok(Objects::from([(key.into(), Value::String(key.into()))]))
             }).await.unwrap();
-            assert_eq!(snapshot.objects, Objects::from([(key.into(), Value::String(key.into()))]));
+            assert_eq!(snapshot.entries().map(|(key, value)| (key.clone(), value.clone())).collect::<Objects>(),
+                Objects::from([(key.into(), Value::String(key.into()))]));
         }
     }
 
@@ -619,21 +607,28 @@ mod tests {
     fn object_updates_replace_the_value_against_the_last_confirmed_version() {
         let old = Snapshot::new(Objects::from([("small".into(), json!({"status": "pending", "obsolete": true}))])).unwrap();
         let new = Snapshot::new(Objects::from([("small".into(), json!({"status": "done"}))])).unwrap();
-        let (reset, ops) = new.confirm(Some(&old), None);
-        let batch = confirmed_batch(new.version.clone(), Some(old.version.clone()), reset, ops);
-        assert_eq!(batch.base_version.as_deref(), Some(old.version.as_str()));
+        let mut confirmed = ConfirmedObjects::new();
+        old.apply(&mut confirmed, false);
+        let ops = new.apply(&mut confirmed, true);
+        let batch = confirmed_batch(new.version.unwrap(), old.version.clone(), false, ops);
+        assert_eq!(batch.base_version, old.version);
         assert_eq!(batch.ops, [SyncOp::Put { key: "small".into(), value: json!({"status": "done"}) }]);
     }
 
     #[test]
     fn reconnect_confirms_known_version_and_replaces_unknown_version() {
         let snapshot = Snapshot::new(Objects::from([("small".into(), json!({"status": "done"}))])).unwrap();
-        let (reset, ops) = snapshot.confirm(None, Some(&snapshot.version));
-        let known = confirmed_batch(snapshot.version.clone(), None, reset, ops);
-        assert!(known.complete && !known.reset && known.ops.is_empty());
-        let (reset, ops) = snapshot.confirm(None, Some("different"));
-        let unknown = confirmed_batch(snapshot.version.clone(), None, reset, ops);
-        assert!(unknown.complete && unknown.reset && unknown.base_version.is_none());
-        assert_eq!(unknown.ops.len(), 1);
+        let known_version = snapshot.version.as_deref();
+        for (version, expected) in [(known_version, 0), (Some("different"), 1)] {
+            let request = SyncRead {
+                scope: "test".into(), query: None, known: version.map(str::to_owned), known_items: None, watch: false,
+            };
+            let reset = snapshot.needs_reset(&request, known_version.unwrap());
+            let ops = snapshot.apply(&mut ConfirmedObjects::new(), reset);
+            let batch = confirmed_batch(known_version.unwrap().to_owned(), None, reset, ops);
+            assert!(batch.complete && batch.base_version.is_none());
+            assert_eq!(batch.reset, expected != 0);
+            assert_eq!(batch.ops.len(), expected);
+        }
     }
 }
