@@ -1276,16 +1276,17 @@ return create<WorkbenchState>((set, get) => ({
 
   async saveComposerDraft(text, attachments, videoFiles = [], files = []) {
     try {
-      let sessionId = get().activeSessionId;
-      if (!sessionId) sessionId = await start(get, set, null);
+      const client = get().client;
+      const sessionId = get().activeSessionId ?? await start(get, set, null);
+      if (get().client !== client) return false;
       if (!sessionId) throw new Error("无法创建用于保存草稿的会话");
-      const { forwardDraft: forward, client } = get();
+      const forward = get().forwardDraft;
       const payload = forward
         ? text.trim() ? `${forward.capsule}\n\n${text.trim()}` : forward.capsule
         : text.trim();
-      let savedAttachments = [...(forward?.attachments ?? []), ...attachments];
-      if (videoFiles.length > 0) savedAttachments = [...savedAttachments, ...await uploadChatVideos(get, sessionId, videoFiles)];
-      if (files.length > 0) savedAttachments = [...savedAttachments, ...await uploadChatFiles(get, sessionId, files)];
+      const uploaded = await uploadDraftAttachments(get, client, sessionId, videoFiles, files);
+      if (!uploaded) return false;
+      const savedAttachments = [...(forward?.attachments ?? []), ...attachments, ...uploaded];
       if (!payload && savedAttachments.length === 0) return false;
       const source = require_(client);
       const draft = savedDraft(payload, savedAttachments, forward);
@@ -1317,9 +1318,8 @@ return create<WorkbenchState>((set, get) => ({
     const { activeSessionId: sessionId, client } = get();
     if (!sessionId) return false;
     try {
-      const uploadedVideos = videoFiles.length > 0 ? await uploadChatVideos(get, sessionId, videoFiles) : [];
-      const uploadedFiles = files.length > 0 ? await uploadChatFiles(get, sessionId, files) : [];
-      const uploaded = [...uploadedVideos, ...uploadedFiles];
+      const uploaded = await uploadDraftAttachments(get, client, sessionId, videoFiles, files);
+      if (!uploaded) return false;
       const nextDraft = uploaded.length > 0 ? { ...draft, attachments: [...draft.attachments, ...uploaded] } : draft;
       const source = require_(client);
       await source.act("session.drafts.edit", { sessionId, operation: "save", draft: nextDraft, version, nameSession: false });
@@ -2037,25 +2037,19 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
       if (input.missingAttachments) throw new Error("本地附件已失效，原消息仍待核对；请检查服务端记录并重新附加图片。");
     }
     await ensureWorkbenchTagRoute(get, client, sessionId, input);
-    let sentAttachments = input.attachments;
-    if ((input.videoFiles?.length ?? 0) > 0) {
-      const uploaded = await uploadChatVideos(get, sessionId, input.videoFiles ?? []);
-      sentAttachments = [...sentAttachments, ...uploaded];
-      input.attachments = sentAttachments;
-      input.videoFiles = undefined;
-    }
-    if ((input.files?.length ?? 0) > 0) {
-      const uploaded = await uploadChatFiles(get, sessionId, input.files ?? []);
-      sentAttachments = [...sentAttachments, ...uploaded];
-      input.attachments = sentAttachments;
-      input.files = undefined;
+    for (const [field, kind] of [["videoFiles", "video"], ["files", "file"]] as const) {
+      if (get().client !== client) return false;
+      if (!input[field]?.length) continue;
+      const uploaded = await uploadChatAttachments(client, sessionId, input[field], kind);
+      input.attachments = [...input.attachments, ...uploaded];
+      input[field] = undefined;
+      saveInputReceipt(machine, sessionId, input);
     }
     if (get().client !== client) return false;
-    saveInputReceipt(machine, sessionId, input);
     patchTimeline(sessionId, set, timeline => ({ inputOutbox: timeline.inputOutbox?.map(item =>
       item.messageId === input.messageId ? input : item) }));
     await client.act("session.send", {
-      sessionId, messageId: input.messageId, taskRunId: input.taskRunId, text: input.text, attachments: sentAttachments,
+      sessionId, messageId: input.messageId, taskRunId: input.taskRunId, text: input.text, attachments: input.attachments,
     });
     saveInputReceipt(machine, sessionId, input, true);
     if (get().client === client) patchTimeline(sessionId, set, timeline => ({ inputOutbox: timeline.inputOutbox?.filter(item => item.messageId !== input.messageId) }));
@@ -2421,30 +2415,6 @@ function require_(client: Client | null): Client {
   return client;
 }
 
-async function uploadChatVideos(
-  get: () => WorkbenchState,
-  sessionId: string,
-  videoFiles: File[],
-): Promise<Attachment[]> {
-  if (videoFiles.length === 0) return [];
-  const stagedVideos = videoFiles.map((file, index) => ({
-    name: `video-${index + 1}.${videoExtension(file.type)}`,
-    mime: file.type,
-    blob: file,
-  }));
-  const bundle = await uploadSessionArtifact(require_(get().client), sessionId, {
-    files: stagedVideos,
-    metadata: { kind: "chat-video-input" },
-    summary: { eventCount: 0, frameCount: 0, recording: null },
-  });
-  return stagedVideos.map((staged, index) => ({
-    name: videoFiles[index]!.name,
-    mime: staged.mime,
-    path: `${bundle.workspacePath}/${staged.name}`,
-    bytes: videoFiles[index]!.size,
-  }));
-}
-
 function videoExtension(mime: string): string {
   switch (mime) {
     case "video/mp4": return "mp4";
@@ -2456,36 +2426,35 @@ function videoExtension(mime: string): string {
   }
 }
 
-/** Uploads arbitrary chat files into the session's artifact tree. The Agent
- * receives their paths in the prompt manifest; bytes never enter the timeline. */
-async function uploadChatFiles(
-  get: () => WorkbenchState,
-  sessionId: string,
-  files: File[],
+async function uploadDraftAttachments(
+  get: () => WorkbenchState, client: Client | null, sessionId: string, videos: File[], files: File[],
+): Promise<Attachment[] | null> {
+  const attachments = await uploadChatAttachments(client, sessionId, videos, "video");
+  if (get().client !== client) return null;
+  attachments.push(...await uploadChatAttachments(client, sessionId, files, "file"));
+  return get().client === client ? attachments : null;
+}
+
+/** The upload target is the authenticated client that accepted the action. */
+async function uploadChatAttachments(
+  client: Client | null, sessionId: string, files: File[], kind: "video" | "file",
 ): Promise<Attachment[]> {
-  if (files.length === 0) return [];
+  if (!files.length) return [];
   const staged = files.map((file, index) => {
-    const mime = resolveFileMime(file);
-    return { name: stagedFileName(index, file.name, mime), mime, blob: file };
+    const mime = kind === "video" ? file.type : resolveFileMime(file);
+    const name = kind === "video" ? `video-${index + 1}.${videoExtension(mime)}` : stagedFileName(index, file.name, mime);
+    return { name, mime, blob: file };
   });
-  const bundle = await uploadSessionArtifact(require_(get().client), sessionId, {
+  const bundle = await uploadSessionArtifact(require_(client), sessionId, {
     files: staged,
-    metadata: {
+    metadata: kind === "video" ? { kind: "chat-video-input" } : {
       kind: "chat-file-input",
-      files: staged.map((file, index) => ({
-        staged: file.name,
-        original: files[index]!.name,
-        mime: file.mime,
-        bytes: files[index]!.size,
-      })),
+      files: staged.map(({ name, mime, blob }) => ({ staged: name, original: blob.name, mime, bytes: blob.size })),
     },
     summary: { eventCount: 0, frameCount: 0, recording: null },
   });
-  return staged.map((file, index) => ({
-    name: files[index]!.name,
-    mime: file.mime,
-    path: `${bundle.workspacePath}/${file.name}`,
-    bytes: files[index]!.size,
+  return staged.map(({ name, mime, blob }) => ({
+    name: blob.name, mime, path: `${bundle.workspacePath}/${name}`, bytes: blob.size,
   }));
 }
 

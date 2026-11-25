@@ -499,6 +499,33 @@ describe("a message that has been sent and not yet confirmed", () => {
     expect(timelineOf(useWorkbench.getState()).status).toBe("idle");
   });
 
+  it("keeps draft attachments on the admitted machine when switching sources", async () => {
+    const finished = deferred<{ workspacePath: string }>();
+    const oldAction = vi.fn((name: string) => {
+      if (name === "session.artifact.begin") return Promise.resolve({ uploadId: "upload", maxChunkBytes: 1024 });
+      if (name === "session.artifact.finish") return finished.promise;
+      return Promise.resolve(null);
+    });
+    const oldClient = { act: oldAction, stream: vi.fn().mockResolvedValue(undefined) } as unknown as Client;
+    const otherAction = vi.fn().mockResolvedValue(undefined);
+    useWorkbench.setState({ client: oldClient, activeSessionId: "s1" });
+    const video = new File(["clip"], "clip.mp4", { type: "video/mp4" });
+    const document = new File(["text"], "notes.txt", { type: "text/plain" });
+
+    const saving = useWorkbench.getState().saveComposerDraft("draft", [], [video], [document]);
+    await vi.waitFor(() => expect(oldAction.mock.calls.map(([name]) => name)).toEqual([
+      "session.artifact.begin", "session.artifact.finish",
+    ]));
+    useWorkbench.setState({ client: { act: otherAction } as unknown as Client });
+    finished.resolve({ workspacePath: "workspace/video" });
+
+    expect(await saving).toBe(false);
+    expect(otherAction).not.toHaveBeenCalled();
+    expect(oldAction.mock.calls.map(([name]) => name)).toEqual([
+      "session.artifact.begin", "session.artifact.finish",
+    ]);
+  });
+
   it("parks the placeholder on a draft before the session exists", () => {
     const { client } = sendingClient();
     useWorkbench.setState({
