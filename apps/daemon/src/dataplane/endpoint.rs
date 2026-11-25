@@ -241,6 +241,15 @@ pub(crate) enum StreamInput {
     Reset(u32),
 }
 
+pub(super) fn encode_message(message: &impl serde::Serialize) -> Result<Vec<u8>> {
+    let mut wire = Vec::with_capacity(128);
+    wire.extend_from_slice(&[0; 4]);
+    serde_json::to_writer(&mut wire, message)?;
+    let length = u32::try_from(wire.len() - 4).context("event message is too large")?;
+    wire[..4].copy_from_slice(&length.to_be_bytes());
+    Ok(wire)
+}
+
 impl ServerStream {
     /// Moves one request chunk into the handler and releases local queue custody.
     pub(crate) async fn next_input(&mut self) -> Result<StreamInput> {
@@ -384,12 +393,7 @@ impl ServerStream {
     }
 
     pub(super) async fn write_message<T: serde::Serialize>(&mut self, message: &T) -> Result<()> {
-        let body = serde_json::to_vec(message)?;
-        let length = u32::try_from(body.len()).context("event message is too large")?;
-        let mut wire = Vec::with_capacity(4 + body.len());
-        wire.extend_from_slice(&length.to_be_bytes());
-        wire.extend_from_slice(&body);
-        self.write(&wire).await
+        self.write(&encode_message(message)?).await
     }
 
     pub(crate) async fn finish(&mut self) -> Result<()> {

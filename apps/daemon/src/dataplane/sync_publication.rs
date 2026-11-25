@@ -97,11 +97,9 @@ impl<'a> Publication<'a> {
     pub(crate) fn frames(&self) -> impl Iterator<Item = Result<Vec<u8>>> + '_ {
         self.ranges.iter().enumerate().map(|(index, range)| {
             let complete = self.batch.complete && index == self.ranges.len() - 1;
-            Ok(serde_json::to_vec(&Frame::new(
-                self.batch,
-                complete,
-                &self.batch.ops[range.clone()],
-            ))?)
+            super::endpoint::encode_message(&Frame::new(
+                self.batch, complete, &self.batch.ops[range.clone()],
+            ))
         })
     }
 }
@@ -133,10 +131,14 @@ mod tests {
         let publication = Publication::prepare(&input, limit, 400_000).await.unwrap();
         let frames = publication.frames().collect::<Result<Vec<_>>>().unwrap();
         assert_eq!(frames.len(), 3);
-        assert!(frames.iter().all(|message| message.len() <= limit));
+        assert!(frames.iter().all(|message| message.len() <= limit + 4));
         let mut ops = Vec::new();
         for (index, message) in frames.iter().enumerate() {
-            let part: SyncBatch = serde_json::from_slice(message).unwrap();
+            assert_eq!(
+                u32::from_be_bytes(message[..4].try_into().unwrap()) as usize,
+                message.len() - 4,
+            );
+            let part: SyncBatch = serde_json::from_slice(&message[4..]).unwrap();
             assert_eq!(part.version, input.version);
             assert_eq!(part.base_version, input.base_version);
             assert_eq!(part.complete, index == frames.len() - 1);

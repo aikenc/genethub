@@ -484,16 +484,9 @@ async fn publish(
     }
     for body in publication.frames() {
         anyhow::ensure!(may_publish(services), "sync authorization revoked");
-        write_message_body(stream, &body?).await?;
+        stream.write(&body?).await?;
     }
     Ok(true)
-}
-
-async fn write_message_body(stream: &mut ServerStream, body: &[u8]) -> Result<()> {
-    stream
-        .write(&(u32::try_from(body.len())?.to_be_bytes()))
-        .await?;
-    stream.write(body).await
 }
 
 #[cfg(test)]
