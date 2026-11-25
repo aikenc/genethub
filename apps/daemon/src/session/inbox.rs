@@ -796,7 +796,6 @@ impl SessionManager {
             attachments,
             &state.providers().await,
             None,
-            None,
             Some((anchor, ids)),
             None,
         )

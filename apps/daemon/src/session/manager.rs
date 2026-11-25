@@ -2813,57 +2813,19 @@ impl SessionManager {
         Ok(self.live(session_id).await?.events.subscribe())
     }
 
-    /// Hands a prompt to the agent, one turn at a time.
-    ///
-    /// The single-turn rule is enforced here rather than in the UI that hides the
-    /// send button, because two windows on the same session are two UIs, and an
-    /// agent that receives a second prompt mid-turn does not fail cleanly — it
-    /// interleaves two conversations into one.
-    pub async fn send(
+    /// Hands a prompt to the Agent under the session's execution fence.
+    /// Preserve Agent attribution for direct sends and for restored inputs.
+    pub(crate) async fn send(
         &self,
         session_id: &str,
         text: String,
         attachments: Vec<Attachment>,
         providers: &ProviderMap,
-        artifact_preview_base_url: Option<String>,
-        continues_round: Option<String>,
-    ) -> Result<String> {
-        self.send_attributed(
-            session_id,
-            text,
-            attachments,
-            providers,
-            artifact_preview_base_url,
-            continues_round,
-            None,
-        )
-        .await
-    }
-
-    /// [`Self::send`] for a message another Agent Session wrote. The Agent
-    /// reads it with that attribution, so it is not mistaken for the Human.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn send_attributed(
-        &self,
-        session_id: &str,
-        text: String,
-        attachments: Vec<Attachment>,
-        providers: &ProviderMap,
-        artifact_preview_base_url: Option<String>,
         continues_round: Option<String>,
         origin: Option<InputOrigin>,
     ) -> Result<String> {
-        self.send_prepared(
-            session_id,
-            text,
-            attachments,
-            providers,
-            artifact_preview_base_url,
-            continues_round,
-            None,
-            origin,
-        )
-        .await
+        self.send_prepared(session_id, text, attachments, providers, continues_round, None, origin)
+            .await
     }
 
     /// Validates user-supplied attachments before the message is admitted.
@@ -2893,7 +2855,6 @@ impl SessionManager {
         text: String,
         attachments: Vec<Attachment>,
         providers: &ProviderMap,
-        artifact_preview_base_url: Option<String>,
         continues_round: Option<String>,
         prepared: Option<(TimelineItem, Vec<String>)>,
         origin: Option<InputOrigin>,
@@ -2917,11 +2878,6 @@ impl SessionManager {
                 "this imported conversation is read-only because its Agent cannot resume it"
             );
         }
-        // Preview locators are rebound in the workbench Markdown renderer from
-        // relative/absolute workspace paths. A deployment-specific URL prefix
-        // must not be injected into Agent system prompts — only path-linking
-        // rules (HTML entry file, supported kinds, no directory links).
-        let _ = artifact_preview_base_url;
         // Paths inside the guidance are spelled for the consumer: a native
         // agent opens them on the host (fb_M5CQD86STboK — a Windows codex was
         // told the CLI lived at /c/... and reported it missing), while the
@@ -3120,41 +3076,36 @@ impl SessionManager {
                 attachments: attachments.clone(),
                 origin: origin.clone(),
             };
-            live.items.lock().await.append(item.id().into(), item.clone());
-            // A session that already has a name keeps it against later prompts.
-            // An Agent title can still replace a first-prompt label unless the
-            // user locked the name with `rename`.
-            let (workspace_id, needs_title) = {
-                let meta = live.meta.lock().await;
-                (
-                    meta.workspace_id.clone(),
-                    meta.title.is_none()
-                        || (!meta.title_locked
-                            && meta.title.as_deref().is_some_and(is_catalog_noise_title)),
-                )
-            };
-            self.store
-                .append_chat_items(&workspace_id, session_id, std::slice::from_ref(&item))?;
-
-            {
+            let (title, saved) = {
                 let mut meta = live.meta.lock().await;
-                meta.message_preview = visible_message_preview(std::slice::from_ref(&item));
-                self.store.save_meta(&meta)?;
-            }
-            if needs_title {
-                if let Some(title) = prompt_title(&text) {
-                    {
-                        let mut meta = live.meta.lock().await;
-                        meta.title = Some(title.clone());
-                        meta.updated_at_ms = now_ms();
-                        self.store.save_meta(&meta)?;
-                    }
-                    // Without this, the sidebar keeps showing "新会话" until
-                    // something else happens to trigger a `session.list` refetch
-                    // (switching workspaces, reconnecting) — the title on disk
-                    // and the title on screen silently disagree until then.
-                    live.publish(SessionEvent::TitleChanged { title }).await;
+                self.store.append_chat_items(
+                    &meta.workspace_id, session_id, std::slice::from_ref(&item),
+                )?;
+                let mut next = meta.clone();
+                next.message_preview = visible_message_preview(std::slice::from_ref(&item));
+                // A Human's name remains authoritative over prompt and Agent titles.
+                let title = if next.title.is_none()
+                    || !next.title_locked && next.title.as_deref().is_some_and(is_catalog_noise_title)
+                {
+                    prompt_title(&text)
+                } else {
+                    None
+                };
+                if let Some(title) = &title {
+                    next.title = Some(title.clone());
+                    next.updated_at_ms = now_ms();
                 }
+                let saved = self.store.save_meta(&next);
+                if saved.is_ok() {
+                    *meta = next;
+                }
+                (title, saved)
+            };
+            // The prompt is durable even when publishing its metadata failed.
+            live.items.lock().await.append(item.id().into(), item.clone());
+            saved?;
+            if let Some(title) = title {
+                live.publish(SessionEvent::TitleChanged { title }).await;
             }
             item
         };
@@ -9712,7 +9663,7 @@ mod tests {
                 "生成报告".into(),
                 vec![],
                 &ProviderMap::new(),
-                Some(base.into()),
+                None,
                 None,
             )
             .await
@@ -12281,8 +12232,8 @@ mod tests {
                 "approved, keep going".into(),
                 vec![],
                 &providers,
-                None,
                 Some(round_id),
+                None,
             )
             .await
             .expect("accepted");
@@ -12878,8 +12829,8 @@ mod tests {
                 "continue".into(),
                 vec![],
                 &providers,
-                None,
                 Some(dangling_round_id.clone()),
+                None,
             )
             .await
             .expect("accepted");

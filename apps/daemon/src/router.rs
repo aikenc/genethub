@@ -791,8 +791,8 @@ async fn send_session_input(
     crate::agent_routing::route_session(state, &session_id, None, media_tags)
         .await.map_err(protocol_failure)?;
     let providers = state.providers().await;
-    state.sessions.send_attributed(
-        &session_id, text, attachments, &providers, None, continues_round, origin,
+    state.sessions.send(
+        &session_id, text, attachments, &providers, continues_round, origin,
     ).await.map(|_| ()).map_err(protocol_failure)
 }
 
