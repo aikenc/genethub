@@ -6,6 +6,7 @@ export type ScopeObjects = ReadonlyMap<string, unknown>;
 export interface ScopeCache {
   objects: ScopeObjects;
   recoverObjects?: boolean;
+  observed?: Map<string, { revision: number; at: number }>;
   confirmedReads?: Record<string, { version: string; keys: string[] }>;
 }
 

@@ -154,6 +154,37 @@ describe("the logical peer connection", () => {
     }
   });
 
+  it("retains a newer confirmed detail across a late directory publication and applies its later removal", async () => {
+    const { client, socket } = await connected();
+    const key = JSON.stringify(["session", "w", "s"]);
+    const other = JSON.stringify(["session", "w", "other"]);
+    const newer = { summary: { title: "confirmed" } };
+    const cache = {
+      objects: new Map<string, unknown>([[key, newer]]),
+      observed: new Map([[key, { revision: 7, at: 1 }]]),
+    };
+    const scope = client.watchScope("directory", { cache });
+    const stop = scope.subscribe(() => {});
+    try {
+      await waitFor(() => socket.sent.some(message => message.type === "sync"));
+      const first = socket.lastOf("sync").id;
+      socket.replyScope(first, new Map([[key, { summary: { title: "older" } }], [other, {}]]), "6");
+      await scope.ready();
+      expect(scope.snapshot()?.get(key)).toBe(newer);
+      expect(scope.snapshot()?.has(other)).toBe(true);
+
+      const refreshed = scope.refresh();
+      await waitFor(() => socket.lastOf("sync").id !== first);
+      socket.replyScope(socket.lastOf("sync").id, new Map([[other, {}]]), "8");
+      await refreshed;
+      expect(scope.snapshot()?.has(key)).toBe(false);
+      expect(cache.observed.size).toBe(0);
+    } finally {
+      stop();
+      client.close();
+    }
+  });
+
   it("does not expose a retired peer's cached settings", async () => {
     const { client, socket } = await connected();
     const scope = client.watchScope("settings");

@@ -1,6 +1,6 @@
 import { confirmRoundPage, historyFor, publishHistory } from "../protocol/scopes";
-import { setWorkbenchFixture } from "../fixtures/agent-inventory";
-import type { TimelineUpdate } from "../protocol/client";
+import { publishCatalogFixture, setWorkbenchFixture } from "../fixtures/agent-inventory";
+import type { TimelineSnapshot, TimelineUpdate } from "../protocol/client";
 import { fixtureTimeline } from "../fixtures/timeline";
 import { normalizeAgentPreferences, resolveTagRoute } from "./capability-preferences";
 import { fixtureAgentInventory, publishWorkspaceFixture, setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
@@ -40,10 +40,11 @@ const SESSION: SessionSummary = {
 
 function stubClient(summary = SESSION) {
   let onEvent: ((event: TimelineUpdate) => void) | null = null;
-  let onSummary: ((summary: SessionSummary) => void) | undefined;
+  let observation = 1;
+  let onSummary: ((summary: SessionSummary, initial: boolean, objects: ReadonlyMap<string, unknown>) => void) | undefined;
   const client = {
     watchScope: (scope: string) => ({
-      subscribe: (changed: (summary: SessionSummary) => void) => {
+      subscribe: (changed: NonNullable<typeof onSummary>) => {
         if (scope === "session.summary") onSummary = changed;
         return () => { if (scope === "session.summary") onSummary = undefined; };
       },
@@ -69,7 +70,7 @@ function stubClient(summary = SESSION) {
   return {
     client,
     fire: (event: TimelineUpdate) => onEvent?.(event),
-    publishSummary: (patch: Partial<SessionSummary>) => onSummary?.({ ...summary, ...patch }),
+    publishSummary: (patch: Partial<SessionSummary>) => onSummary?.({ ...summary, ...patch }, false, new Map([["catalog.revision", ++observation]])),
   };
 }
 
@@ -2104,8 +2105,8 @@ describe("renaming and deleting a conversation", () => {
 
   it("takes the row, its tab and the open conversation with it", async () => {
     const { client, asked } = answering(type => type === "session.delete" ? null : undefined);
-    useWorkbench.setState({
-      client,
+    setWorkbenchFixture({
+      client, sessions: [SESSION],
       activeSessionId: "s1",
       tabs: [{ id: "chat:s1", kind: "chat", title: "新会话", sessionId: "s1" }],
       activeTabId: "chat:s1",
@@ -2114,6 +2115,8 @@ describe("renaming and deleting a conversation", () => {
     await useWorkbench.getState().deleteSession("s1");
 
     expect(asked).toContain("session.delete");
+    expect(readSessions(useWorkbench.getState())).toEqual([SESSION]);
+    publishCatalogFixture(client, { sessions: [] });
     expect(readSessions(useWorkbench.getState())).toEqual([]);
     expect(useWorkbench.getState().tabs).toEqual([]);
     expect(useWorkbench.getState().activeSessionId).toBeNull();
@@ -2126,7 +2129,7 @@ describe("renaming and deleting a conversation", () => {
     const replacement = answering(() => undefined).client;
     setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: SESSION.id });
     const pending = useWorkbench.getState().deleteSession(SESSION.id);
-    useWorkbench.setState({ client: replacement });
+    setWorkbenchFixture({ client: replacement, sessions: [SESSION] });
     complete();
 
     expect(await pending).toBe(false);
@@ -2136,7 +2139,7 @@ describe("renaming and deleting a conversation", () => {
 
   it("keeps the row and active tab when deletion was not acknowledged", async () => {
     const {client} = answering(() => undefined);
-    useWorkbench.setState({client, activeSessionId:"s1",tabs:[{id:"chat:s1",kind:"chat",title:"新会话",sessionId:"s1"}],activeTabId:"chat:s1"});
+    setWorkbenchFixture({client, sessions:[SESSION], activeSessionId:"s1",tabs:[{id:"chat:s1",kind:"chat",title:"新会话",sessionId:"s1"}],activeTabId:"chat:s1"});
     expect(await useWorkbench.getState().deleteSession("s1")).toBe(false);
     expect(readSessions(useWorkbench.getState()).map(s => s.id)).toEqual(["s1"]);
     expect(useWorkbench.getState().activeSessionId).toBe("s1");
@@ -2970,7 +2973,7 @@ describe("a reconnect the daemon could not fill in", () => {
        */
       resyncSayingNothingWasMissed: (nextSummary: SessionSummary, items: SessionSnapshot["items"] = []) =>
         resync?.(
-          { seq: 7, items, pendingPermissions: [], summary: nextSummary },
+          { seq: 7, items, pendingPermissions: [], summary: nextSummary, observation: 2 } as TimelineSnapshot,
         ),
     };
   }
@@ -3014,7 +3017,7 @@ describe("a reconnect the daemon could not fill in", () => {
       fast: true, runtimeValues: { speed: "max" },
     };
     const initial = { seq: 2, items: [], pendingPermissions: [], summary: previous };
-    let watches: ((summary: SessionSummary) => void) | undefined;
+    let watches: ((summary: SessionSummary, initial: boolean, objects: ReadonlyMap<string, unknown>) => void) | undefined;
     let repair: ((snapshot: SessionSnapshot) => void) | undefined;
     const client = {
       watchScope: (scope: string) => ({
@@ -3032,7 +3035,7 @@ describe("a reconnect the daemon could not fill in", () => {
     setWorkbenchFixture({ client, sessions: [previous] });
 
     await useWorkbench.getState().selectSession(SESSION.id);
-    watches!(current);
+    watches!(current, false, new Map([["catalog.revision", 2]]));
     repair!(initial);
     expect(readSessions(useWorkbench.getState())[0]).toBe(current);
     expect(readSessions(useWorkbench.getState())[0]?.agentId).toBe("current");

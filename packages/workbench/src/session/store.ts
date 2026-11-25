@@ -40,9 +40,9 @@ import {
   NEW_SESSION_ID,
 } from "../location/locator";
 import type { AddressScope } from "../location/workbench";
-import type { ActionArgs, Client, ConnectionState } from "../protocol/client";
+import type { ActionArgs, Client, ConnectionState, TimelineSnapshot } from "../protocol/client";
 import { confirmRoundPage, historyFor, historyRecords, readBlobObjects, readPages, readRoundPage, readSessionPages, readTrunkObjects, useScope } from "../protocol/scopes";
-import { catalogSourceSnapshot, observeCatalogSource, readCatalogSource, sessionObject, type MachineSummary } from "../workspace/directory";
+import { catalogSourceSnapshot, confirmSessionObservation, observeCatalogSource, readCatalogSource, type MachineSummary } from "../workspace/directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
 import { uploadSessionArtifact } from "../preview/sessionArtifactUpload";
@@ -223,8 +223,6 @@ export interface AgentConfigState {
   target: string | null;
 }
 
-type SessionReceipt = { summary: SessionSummary | null; at: number; created?: boolean };
-
 interface WorkbenchState {
   client: Client | null;
   connection: ConnectionState;
@@ -239,7 +237,6 @@ interface WorkbenchState {
    */
   agentConfig: AgentConfigState | null;
   activeWorkspaceId: string | null;
-  sessionReceipts: Record<string, SessionReceipt>;
   includeArchived: boolean;
   activeSessionId: string | null;
   /** Set while an unstarted conversation is on screen. See `Draft`. */
@@ -409,7 +406,7 @@ interface WorkbenchState {
       target?: SessionAgentTarget;
     },
   ): void;
-  selectSession(sessionId: string): Promise<void>;
+  selectSession(sessionId: string, initial?: Pick<SessionSummary, "title" | "workspaceId">): Promise<void>;
   archiveSession(sessionId: string, archived: boolean): Promise<boolean>;
   loadHistory(): Promise<void>;
   loadNarrativeItem(itemId: string): Promise<void>;
@@ -425,7 +422,6 @@ interface WorkbenchState {
   /** Adds URL strip tokens without changing which tab is focused. */
   restoreStrip(tokens: string[]): void;
   activateTab(tabId: string): void;
-  closeTab(tabId: string): void;
   setTabLimit(limit: number): void;
   setRightPanel(panel: RightPanel): void;
   openPreviewFloat(target: PreviewFloatRequest): void;
@@ -565,7 +561,7 @@ function reportError(set: Setter, error: unknown): void {
 }
 
 const clearedSessionContent = {
-  sessionReceipts: {}, activeSessionId: null, activeWorkspaceId: null, sessionTimelines: {},
+  activeSessionId: null, activeWorkspaceId: null, sessionTimelines: {},
   tabs: [], activeTabId: null, previewFloat: null, draft: null, forwardDraft: null, preferenceEdit: null,
 };
 
@@ -788,7 +784,6 @@ return create<WorkbenchState>((set, get) => ({
         ? state.activeTabId
         : (tabs.at(-1)?.id ?? null);
       return {
-        sessionReceipts: receiveSessions(state, removed, "removed"),
         activeWorkspaceId: nextWorkspaceId,
         activeSessionId: removedWasActive ? null : state.activeSessionId,
         draft: state.draft && removedIds.has(state.draft.workspaceId) ? null : state.draft,
@@ -908,7 +903,7 @@ return create<WorkbenchState>((set, get) => ({
     discardSubscriptions(state.client, limited.evicted);
   },
 
-  async selectSession(sessionId) {
+  async selectSession(sessionId, initial) {
     const client = require_(get().client);
     const previousSelection = selectedSessionLoad;
     const warm = previousSelection?.client === client && previousSelection.sessionId === sessionId && previousSelection.ready;
@@ -916,7 +911,7 @@ return create<WorkbenchState>((set, get) => ({
     const selection = warm ? previousSelection : { client, sessionId, controller: new AbortController(), ready: false };
     selectedSessionLoad = selection;
     const ownsSelection = () => get().client === client && get().activeSessionId === sessionId && selectedSessionLoad === selection;
-    const summary = readSessions(get()).find((entry) => entry.id === sessionId);
+    const summary = readSessions(get()).find((entry) => entry.id === sessionId) ?? initial;
     if (summary && client.identity) saveLocalValue(`last:${client.identity.machineId}:${summary.workspaceId}`, sessionId);
     const tabId = `chat:${sessionId}`;
     set((state) => {
@@ -966,8 +961,16 @@ return create<WorkbenchState>((set, get) => ({
     // Warm tabs retain their existing authorized state streams.
     if (warm) return;
 
-    let summaryConfirmed = false;
-    const installSnapshot = (snapshot: SessionSnapshot) => {
+    let detailConfirmed = false;
+    const installSummary = (summary: SessionSummary, revision: unknown, instance?: string) => {
+      if (summary?.id !== sessionId || instance !== client.identity?.daemonInstanceId) return false;
+      const previous = readSessions(get()).find(entry => entry.id === sessionId && entry.workspaceId === summary.workspaceId);
+      const confirmed = confirmSessionObservation(client, summary, revision);
+      if (!(confirmed ?? !detailConfirmed)) return false;
+      adoptSessionSummary(summary, previous, set);
+      return true;
+    };
+    const installSnapshot = (snapshot: TimelineSnapshot) => {
       if (!ownsSelection()) return false;
       const prior = timelineOf(get(), sessionId);
       const machineId = client.identity?.machineId;
@@ -979,10 +982,10 @@ return create<WorkbenchState>((set, get) => ({
       if (machineId) for (const input of inputs.values()) {
         if (snapshot.items.some(item => item.id === input.messageId)) saveInputReceipt(machineId, sessionId, input, true);
       }
-      if (!summaryConfirmed) adoptSessionSummary(sessionId, snapshot.summary, set);
+      const current = installSummary(snapshot.summary, snapshot.observation, snapshot.source);
       selection.ready = true;
-      // The confirmed detail watch owns the binding across history cuts.
-      const runtime = summaryConfirmed ? runtimeFields(prior) : undefined;
+      // A late history cut must preserve a newer confirmed binding.
+      const runtime = current ? undefined : runtimeFields(prior);
       set(state => timelineUpdate(state, sessionId, fromSnapshot(snapshot, previous.pending, previous, runtime)));
       return true;
     };
@@ -999,10 +1002,10 @@ return create<WorkbenchState>((set, get) => ({
           confirmRoundPage(client, sessionId, layer);
           patchTimeline(sessionId, set, timeline => ({ rounds: mergeRounds(timeline.rounds, [layer.round]) }));
         });
-        const stopSummary = source.watchScope("session.summary", options).subscribe(summary => {
-          if (!ownsSelection()) return;
-          summaryConfirmed = true;
-          adoptSessionSummary(sessionId, summary, set);
+        const stopSummary = source.watchScope("session.summary", options).subscribe((summary, _initial, objects) => {
+          if (ownsSelection() && installSummary(summary, objects?.get("catalog.revision"), source.identity?.daemonInstanceId)) {
+            detailConfirmed = true;
+          }
         });
         return () => {
           stopRound();
@@ -1057,8 +1060,8 @@ return create<WorkbenchState>((set, get) => ({
     const { activeSessionId: sessionId, client } = get();
     if (!sessionId || !client) return;
     const page = await readRoundPage(client, sessionId, roundId,
-      () => mayCacheHistory(get, client, sessionId) && get().activeSessionId === sessionId, cursor);
-    if (page && cursor === undefined && mayCacheHistory(get, client, sessionId)) patchTimeline(sessionId, set,
+      () => mayCacheHistory(get, client) && get().activeSessionId === sessionId, cursor);
+    if (page && cursor === undefined && mayCacheHistory(get, client)) patchTimeline(sessionId, set,
       timeline => ({ rounds: mergeRounds(timeline.rounds, [page.round]) }));
   },
 
@@ -1066,7 +1069,7 @@ return create<WorkbenchState>((set, get) => ({
     const { activeSessionId: sessionId, client } = get();
     if (!sessionId || !client) return;
     await readTrunkObjects(client, sessionId, [{ roundId, trunkIndex }],
-      () => mayCacheHistory(get, client, sessionId) && get().activeSessionId === sessionId, true);
+      () => mayCacheHistory(get, client) && get().activeSessionId === sessionId, true);
   },
 
   restoreStrip(tokens) {
@@ -1171,25 +1174,6 @@ return create<WorkbenchState>((set, get) => ({
     if (tab.kind === "chat" && tab.sessionId && (tab.sessionId !== get().activeSessionId ||
         selectedSessionLoad?.client !== get().client || selectedSessionLoad?.sessionId !== tab.sessionId || !selectedSessionLoad.ready)) {
       void get().selectSession(tab.sessionId);
-    }
-  },
-
-  closeTab(tabId) {
-    const { tabs, activeTabId } = get();
-    const index = tabs.findIndex((tab) => tab.id === tabId);
-    if (index < 0) return;
-    const wasActive = activeTabId === tabId;
-    if (wasActive) get().pauseSessionBody();
-    else discardSubscriptions(get().client, [tabs[index]!]);
-    const next = tabs.filter((tab) => tab.id !== tabId);
-    const fallback = next[Math.max(0, index - 1)] ?? next[0] ?? null;
-    set({
-      tabs: next,
-      sessionTimelines: omitMany(get().sessionTimelines, tabTimelineKeys([tabs[index]!])),
-      activeTabId: activeTabId === tabId ? (fallback?.id ?? null) : activeTabId,
-    });
-    if (wasActive && fallback?.kind === "chat" && fallback.sessionId) {
-      void get().selectSession(fallback.sessionId);
     }
   },
 
@@ -1353,13 +1337,13 @@ return create<WorkbenchState>((set, get) => ({
   async fetchTrunkDetails(sessionId, refs) {
     if (refs.length === 0) return [];
     const client = require_(get().client);
-    return await asked(set, () => readTrunkObjects(client, sessionId, refs, () => mayCacheHistory(get, client, sessionId))) ?? null;
+    return await asked(set, () => readTrunkObjects(client, sessionId, refs, () => mayCacheHistory(get, client))) ?? null;
   },
 
   async fetchBlobPayloads(sessionId, refs) {
     if (refs.length === 0) return [];
     const client = require_(get().client);
-    return await asked(set, () => readBlobObjects(client, sessionId, refs, () => mayCacheHistory(get, client, sessionId))) ?? null;
+    return await asked(set, () => readBlobObjects(client, sessionId, refs, () => mayCacheHistory(get, client))) ?? null;
   },
 
   forkSession: (turnId, target) => openFork(get, set, turnId, { target }),
@@ -1526,7 +1510,6 @@ return create<WorkbenchState>((set, get) => ({
     const wasOpen = get().activeSessionId === sessionId;
     const tabId = `chat:${sessionId}`;
     set((state) => ({
-      sessionReceipts: receiveSessions(state, readSessions(state).filter(entry => entry.id === sessionId), "removed"),
       tabs: state.tabs.filter((tab) => tab.id !== tabId),
       sessionTimelines: omit(state.sessionTimelines, sessionId),
       activeTabId: state.activeTabId === tabId ? null : state.activeTabId,
@@ -1537,7 +1520,7 @@ return create<WorkbenchState>((set, get) => ({
     }
     // Deleting what you were reading leaves a blank pane otherwise. `land`
     // picks the next conversation, or opens an empty one.
-    if (wasOpen) await land(get);
+    if (wasOpen) await land(get, sessionId);
     return true;
   },
 
@@ -1819,33 +1802,13 @@ export const catalogUnavailable = (row: MachineSummary | null) =>
   Boolean(row?.catalogRevision !== undefined && ["offline", "timeout", "unavailable", "rateLimited"].includes(row.state));
 
 const emptySessions: SessionSummary[] = [];
-const sessionSelections = new WeakMap<WorkbenchState["sessionReceipts"], [SessionSummary[], number, string | null, SessionSummary[]]>();
-
-export function readSessions(state: Pick<WorkbenchState, "client" | "sessionReceipts" | "activeSessionId">, source = catalogSourceSnapshot(state.client)): SessionSummary[] {
-  const rows = source?.sessions ?? emptySessions;
-  const at = Date.parse(source?.updatedAt ?? "") || 0;
-  const { sessionReceipts, activeSessionId } = state;
-  const cached = sessionSelections.get(sessionReceipts);
-  if (cached?.[0] === rows && cached[1] === at && cached[2] === activeSessionId) return cached[3];
-  const selected = new Map(rows.map(row => [sessionObject(row.workspaceId, row.id), row]));
-  for (const [key, receipt] of Object.entries(sessionReceipts)) {
-    if (receipt.summary === null) selected.delete(key);
-    else if (receipt.at >= at || !selected.has(key) && receipt.summary.id === activeSessionId) selected.set(key, receipt.summary);
-  }
-  const created: SessionSummary[] = [], retained: SessionSummary[] = [];
-  for (const [key, summary] of selected) {
-    const receipt = sessionReceipts[key];
-    (receipt?.created && receipt.at >= at ? created : retained).push(summary);
-  }
-  const view = [...created, ...retained];
-  sessionSelections.set(sessionReceipts, [rows, at, activeSessionId, view]);
-  return view;
+export function readSessions(state: Pick<WorkbenchState, "client">): SessionSummary[] {
+  return catalogSourceSnapshot(state.client)?.sessions ?? emptySessions;
 }
 
-function mayCacheHistory(get: () => WorkbenchState, client: Client, id: string): boolean {
+function mayCacheHistory(get: () => WorkbenchState, client: Client): boolean {
   const state = get();
-  return state.client === client && state.connection !== "closed" && catalogSourceSnapshot(client)?.state !== "denied" &&
-    !Object.entries(state.sessionReceipts).some(([key, receipt]) => receipt.summary === null && key.endsWith(`,${JSON.stringify(id)}]`));
+  return state.client === client && state.connection !== "closed" && catalogSourceSnapshot(client)?.state !== "denied";
 }
 
 export function useHistoryObjects<T>(select: (objects: ReturnType<typeof historyFor>) => T): T {
@@ -1855,18 +1818,7 @@ export function useHistoryObjects<T>(select: (objects: ReturnType<typeof history
 }
 
 export function useSessions(): SessionSummary[] {
-  const source = useCatalog();
-  return useWorkbench(state => readSessions(state, source));
-}
-
-function receiveSessions(state: WorkbenchState, summaries: readonly SessionSummary[], operation?: "created" | "removed") {
-  const at = Date.now();
-  const receipts = { ...state.sessionReceipts };
-  for (const summary of summaries) {
-    const key = sessionObject(summary.workspaceId, summary.id);
-    receipts[key] = { summary: operation === "removed" ? null : summary, at, created: operation === "created" || receipts[key]?.created };
-  }
-  return receipts;
+  return useCatalog()?.sessions ?? emptySessions;
 }
 
 /**
@@ -1878,7 +1830,7 @@ function receiveSessions(state: WorkbenchState, summaries: readonly SessionSumma
  * when the address names one. The splash screen remains the one case nothing
  * here can act on: no model to run the turn with.
  */
-async function land(get: () => WorkbenchState): Promise<void> {
+async function land(get: () => WorkbenchState, removed?: string): Promise<void> {
   const intent = takeLandingIntent();
   if (intent) {
     const applied = await applyLanding(get, intent);
@@ -1908,7 +1860,7 @@ async function land(get: () => WorkbenchState): Promise<void> {
   if (!workspaceId) return;
 
   const latest = newest(
-    readSessions(state).filter((session) => session.workspaceId === workspaceId),
+    readSessions(state).filter((session) => session.workspaceId === workspaceId && session.id !== removed),
   );
   if (latest) {
     await get().selectSession(latest.id);
@@ -2022,8 +1974,7 @@ async function openCreated(get: () => WorkbenchState, set: Setter, create: (clie
   const client = get().client;
   const summary = await asked(set, () => create(require_(client)));
   if (!summary || get().client !== client) return false;
-  set(state => ({ sessionReceipts: receiveSessions(state, [summary], "created") }));
-  await get().selectSession(summary.id);
+  await get().selectSession(summary.id, summary);
   return true;
 }
 
@@ -2151,7 +2102,6 @@ async function start(
   if (!created?.id || get().client !== state.client) return null;
 
   set((current) => ({
-    sessionReceipts: receiveSessions(current, [created], "created"),
     // A forward capsule parked on the unstarted conversation belongs to the
     // session that conversation just became; re-key it or the card vanishes.
     ...(current.draft?.localId === draft.localId && current.forwardDraft?.sessionId === null
@@ -2173,7 +2123,7 @@ async function start(
   }
   if (!pending && draft.localId && state.client?.identity) forgetDraftIdentity(state.client.identity.machineId, draft.localId);
   // Only the originating draft may follow this late create response.
-  if (get().draft?.localId === draft.localId && !get().activeSessionId) await get().selectSession(created.id);
+  if (get().draft?.localId === draft.localId && !get().activeSessionId) await get().selectSession(created.id, created);
   if (pending) patchTimeline(created.id, set, () => ({ pending }));
   return created.id;
 }
@@ -2315,16 +2265,13 @@ async function updateSessionSummary(
     (patch.archived === undefined || reply.archived === patch.archived));
 }
 
-function adoptSessionSummary(sessionId: string, summary: SessionSummary, set: Setter): void {
-  if (summary?.id !== sessionId) return;
+function adoptSessionSummary(summary: SessionSummary, before: SessionSummary | undefined, set: Setter): void {
+  const sessionId = summary.id, runtime = runtimeFields(summary);
+  const previous = before && runtimeFields(before);
   set((state) => {
-    const last = readSessions(state).find(s => s.id === sessionId && s.workspaceId === summary.workspaceId);
-    const runtime = runtimeFields(summary);
-    const previous = last && runtimeFields(last);
     return {
       ...(state.activeSessionId === sessionId && JSON.stringify(runtime) !== JSON.stringify(previous)
         ? timelineUpdate(state, sessionId, { ...timelineOf(state, sessionId), ...runtime }) : {}),
-      sessionReceipts: receiveSessions(state, [summary]),
       tabs: state.tabs.map(tab => tab.kind === "chat" && tab.sessionId === sessionId
         ? { ...tab, title: summary.title || "新会话" } : tab),
       ...(state.activeSessionId === sessionId ? { activeWorkspaceId: summary.workspaceId } : {}),

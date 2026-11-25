@@ -8,7 +8,7 @@ import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { markContentRead } from "../session/localConversation";
 import { sessionAttention } from "../session/attention";
 import { Hand, Loader2, Pin } from "lucide-react";
-import { sessionObject } from "../workspace/directory";
+import { pointCheckedAt } from "../workspace/directory";
 import { catalogUnavailable, useCatalog, useSessions, useWorkbench } from "../session/store";
 import { sessionPinned, setSessionPinned, useSessionPreferences } from "../session/session-preferences";
 import { orderSessions, splitPinnedSessions } from "../session/session-order";
@@ -381,8 +381,7 @@ function SessionRow({
   const [processesOpen, setProcessesOpen] = useState(false);
   const summaries = useSessions();
   const catalog = useCatalog();
-  const observed = useWorkbench(state => state.sessionReceipts[sessionObject(session.workspaceId, session.id)]?.at ?? 0);
-  const observedAtMs = Math.max(Date.parse(catalog?.updatedAt ?? "") || 0, observed);
+  const observedAtMs = Math.max(Date.parse(catalog?.updatedAt ?? "") || 0, pointCheckedAt(catalog, session));
   const disconnected = useWorkbench(state => state.connection !== "ready");
   const failedAtMs = catalogUnavailable(catalog) ? Date.parse(catalog?.observedAt ?? "") || Date.now() : -Infinity;
   const stale = disconnected || observedAtMs <= failedAtMs;

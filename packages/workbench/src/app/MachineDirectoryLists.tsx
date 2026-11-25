@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, MoreHorizontal, Pin, Plus, Search } from "lucide-react";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Endpoint, Target } from "../host";
 import { MachineConnections } from "../protocol/machine-connections";
-import { MachineSummaryDirectory, sessionObject, type MachineSummary, type SummaryDirectory } from "../workspace/directory";
-import { readSessions, changeWorkspaceLifecycle, useWorkbench, workbenchForClient } from "../session/store";
+import { MachineSummaryDirectory, pointCheckedAt, type MachineSummary, type SummaryDirectory } from "../workspace/directory";
+import { changeWorkspaceLifecycle, useWorkbench, workbenchForClient } from "../session/store";
 import { hasUnreadReply, initializeReplyReads, useConversationLocalChanges } from "../session/localConversation";
 import { hasCurrentWork, matchesAttention } from "../session/attention";
 import { initialListViews, patchListView, projectFrontTime, projectSearchMatches, type ListViewState, type ListViews } from "../session/project-view";
@@ -48,7 +48,6 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
 }) {
   const client = useWorkbench(state => state.client), connection = useWorkbench(state => state.connection);
   const activeId = useWorkbench(state => state.activeSessionId);
-  const sessionReceipts = useWorkbench(state => state.sessionReceipts);
   useConversationLocalChanges(); useProjectPreferences(); useSessionPreferences();
   const [directory, setDirectory] = useState<SummaryDirectory>({ sources: [], checked: 0, complete: false });
   const [machineId, setMachineId] = useState("");
@@ -128,10 +127,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     return () => clearTimeout(scheduled);
   }, [directory, sharedDirectory, refresh]);
   useEffect(() => { setSelection(new Set()); setConfirming(false); }, [machineId, query, filter, projectFilter, section, includeArchived]);
-  const sources = useMemo(() => directory.sources.map(row =>
-    client?.identity && row.target.deviceHandle === client.identity.machineId && row.state !== "denied"
-      ? { ...row, sessions: readSessions({ client, activeSessionId: activeId, sessionReceipts }, row) }
-      : row), [directory, client, activeId, sessionReceipts]);
+  const sources = directory.sources;
   useEffect(() => { onSources?.(sources); }, [sources, onSources]);
   useEffect(() => { for (const row of directory.sources) if (fresh(row)) initializeReplyReads(row.target.deviceHandle ?? row.target.id, row.sessions); }, [directory]);
   const selectedSources = sources.filter(row => !machineId || row.target.id === machineId);
@@ -284,7 +280,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     const pinned = sessionPinned(machineKey, session.id);
     const unread = hasUnreadReply(machineKey, session);
     const checkedAt = row.updatedAt ? Date.parse(row.updatedAt) : 0;
-    const bodyObservedAt = row.target.deviceHandle === client?.identity?.machineId ? sessionReceipts[sessionObject(session.workspaceId, session.id)]?.at ?? 0 : 0;
+    const bodyObservedAt = pointCheckedAt(row, session);
     // Only a body read after this source's observation can resolve this row's
     // stale status. Other rows and the source failure retain their own state.
     const independentlyChecked = client?.connectionState === "ready"

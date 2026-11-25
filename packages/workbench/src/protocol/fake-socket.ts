@@ -177,9 +177,9 @@ export class FakeSocket implements WebSocketLike {
     this.background(this.respond(id, { status: 200, metadata: null }, bytes));
   }
 
-  replyScope(id: string, objects: ReadonlyMap<string, unknown>): void {
+  replyScope(id: string, objects: ReadonlyMap<string, unknown>, version = "test"): void {
     const ops = Array.from(objects, ([key, value]) => ({ op: "put", key, value }));
-    const packet = lengthFrame({ reset: true, complete: true, version: "test", ops });
+    const packet = lengthFrame({ reset: true, complete: true, version, ops });
     this.background(this.respond(id, { status: 200, metadata: { codec: "json-u32be" } }, packet));
   }
 

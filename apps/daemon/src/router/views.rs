@@ -64,6 +64,8 @@ macro_rules! handlers {
         pub(crate) async fn snapshot(
             state: &Shared, caller: &Principal, scope: &str, query: Option<Value>,
         ) -> Result<BTreeMap<String, Value>, ProtocolError> {
+            let observed = matches!(scope, "session.summary" | "session.history")
+                .then(|| state.sessions.summary_source().revision());
             let query = query.unwrap_or_default();
             let (key, result, rows): (_, _, &[(&str, &[&str])]) = match scope {
                 $($scope => {
@@ -80,6 +82,9 @@ macro_rules! handlers {
                 code: ErrorCode::Internal, message: error.to_string(),
             })?;
             let mut objects = genehub_proto::session_views::project_rows(&mut result, rows);
+            if let Some(revision) = observed {
+                objects.insert("catalog.revision".into(), Value::from(revision));
+            }
             objects.insert(key.into(), result);
             Ok(objects)
         }

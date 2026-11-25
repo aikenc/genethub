@@ -1,5 +1,6 @@
 import type { CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SessionPageRequest, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Target } from "../protocol/target";
+import { hasCurrentWork } from "../session/attention";
 import type { Client, ClientOptions } from "../protocol/client";
 import { accessDenied, type MachineConnections, type MachineSource } from "../protocol/machine-connections";
 import { MachineScopeSet, sourceError as classify, sourceReady as machineReady, type ScopeSource, type SourceStatus, type SourceState } from "../protocol/machine-scopes";
@@ -19,6 +20,7 @@ export interface MachineSummary extends SourceStatus {
   sessions: SessionSummary[];
   /** A complete current-work set; history paging is independent. */
   activeSessionKeys?: ReadonlySet<string>;
+  pointChecks?: ScopeCache["observed"];
   activityComplete?: boolean;
   workspaces: WorkspaceInfo[];
 }
@@ -32,12 +34,18 @@ export interface SummaryDirectory {
 // body store reads this view instead of running another summary synchronizer.
 interface CatalogSource {
   current: MachineSummary;
+  confirm(summary: SessionSummary, revision: number): boolean;
   history(workspaceId: string, complete: boolean, signal: AbortSignal): Promise<void>;
 }
 const clientSources = new WeakMap<Client, CatalogSource>();
 export const bindCatalogSource = (client: Client, source: CatalogSource) => clientSources.set(client, source);
 const sourceReaders = new WeakMap<Client, Set<(row: MachineSummary) => void>>();
 export const catalogSourceSnapshot = (client: Client | null) => client && clientSources.get(client)?.current;
+export function confirmSessionObservation(client: Client, summary: SessionSummary, revision: unknown) {
+  if (typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0) {
+    return clientSources.get(client)?.confirm(summary, revision);
+  }
+}
 export function notifyCatalogSource(client: Client, row: MachineSummary, failed?: () => void) {
   const source = clientSources.get(client);
   if (source) source.current = row;
@@ -80,6 +88,8 @@ function summaryOf({ cache: _cache, watch: _watch, retry: _retry, attempted: _at
   return row;
 }
 export const sessionObject = (workspace: string, session: string) => JSON.stringify(["session", workspace, session]);
+export const pointCheckedAt = (source: MachineSummary | null, session: SessionSummary) =>
+  source?.pointChecks?.get(sessionObject(session.workspaceId, session.id))?.at ?? 0;
 const workspaceObject = (workspace: string) => JSON.stringify(["workspace", workspace]);
 const errorsObject = JSON.stringify(["errors"]);
 const pageObject = JSON.stringify(["page"]);
@@ -152,7 +162,7 @@ function useObjects(row: SourceRow, objects: ScopeObjects): void {
       workspaces.push(item.workspace);
     }
   }
-  Object.assign(row, { sessions, activeSessionKeys,
+  Object.assign(row, { sessions, activeSessionKeys, pointChecks: cacheOf(row).observed,
     workspaces: workspaces.length === row.workspaces.length && workspaces.every((value, index) => value === row.workspaces[index]) ? row.workspaces : workspaces,
     catalogErrors: objects.get(errorsObject) ?? [],
   });
@@ -231,7 +241,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
     row.cache = undefined;
     row.dirty = false;
     void forgetScope(scopeCacheKey(this.owner, row.target));
-    Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),sessions:[],activeSessionKeys:undefined,activityComplete:false,workspaces:[],updatedAt:null,nextCursor:null,version:undefined,catalogRevision:undefined,cached:false});
+    Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),sessions:[],activeSessionKeys:undefined,pointChecks:undefined,activityComplete:false,workspaces:[],updatedAt:null,nextCursor:null,version:undefined,catalogRevision:undefined,cached:false});
     if (client) notifyCatalogSource(client, summaryOf(row), () => this.diagnostic("summary.reader", "failed"));
   }
 
@@ -261,19 +271,35 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
     this.emit();
   }
   protected observe(row: SourceRow, client: Client) {
-    const target = row.target;
+    const target = row.target, cache = cacheOf(row);
     bindCatalogSource(client, {
       current: summaryOf(row),
+      confirm: (summary, revision) => {
+        if (!this.canPublish(row) || row.watch?.client !== client ||
+            row.daemonInstanceId !== client.identity?.daemonInstanceId || revision < (row.catalogRevision ?? 0)) return false;
+        const key = sessionObject(summary.workspaceId, summary.id);
+        const observed = cache.observed ??= new Map();
+        if (revision <= (observed.get(key)?.revision ?? -1)) return false;
+        observed.set(key, { revision, at: Date.now() });
+        // A direct observation has no per-key recovery token. A subsequent
+        // directory publication can confirm it with a reusable token.
+        const objects = new Map(cache.objects);
+        objects.set(key, { summary, active: hasCurrentWork(summary), version: "" } satisfies CatalogSessionRow);
+        useObjects(row, objects);
+        this.emit();
+        return true;
+      },
       history: (id, complete, signal) => this.history(row, client, id, complete, signal),
     });
-    const changedInstance = row.daemonInstanceId && row.daemonInstanceId !== client.identity?.daemonInstanceId;
-    row.daemonInstanceId = client.identity?.daemonInstanceId;
-    row.version = client.identity?.daemonVersion;
-    const cache = cacheOf(row);
-    if (changedInstance) {
-      row.nextCursor = null;
-      cache.confirmedReads = undefined;
-    }
+    const updateIdentity = () => {
+      if (row.daemonInstanceId && row.daemonInstanceId !== client.identity?.daemonInstanceId) {
+        row.nextCursor = null;
+        cache.confirmedReads = cache.observed = undefined;
+      }
+      row.daemonInstanceId = client.identity?.daemonInstanceId;
+      row.version = client.identity?.daemonVersion;
+    };
+    updateIdentity();
     let removedWorkspaces = false;
     let revision = 0, previousPage: unknown;
     const scope = client.watchScope("directory", {
@@ -285,6 +311,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
           if (op.op === "put" && !matchesObject(op.key, op.value)) throw new Error("invalid summary object identity");
         }
         if (first) {
+          updateIdentity();
           previousPage = cache.objects.get(pageObject);
           removedWorkspaces = false;
         }
@@ -348,7 +375,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
       const views = requests.map(({ workspaceId, cursor, limit }) => {
         const key = JSON.stringify([workspaceId, cursor, limit, this.catalog.includeArchived ?? false]);
         const cached = cache.confirmedReads?.[key];
-        const known = cached?.keys.every(key => cache.objects.has(key)) ? cached : undefined;
+        const known = cached?.keys.every(key => cache.objects.has(key) && !cache.observed?.has(key)) ? cached : undefined;
         return { key, known };
       });
       const pages = await readSessionPages(client, requests.map((request, index) => {
@@ -365,7 +392,10 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
         if (page.error) continue;
         const keys = page.rows.map(item => {
           const key = sessionObject(item.summary.workspaceId, item.summary.id);
-          objects.set(key, item);
+          if ((cache.observed?.get(key)?.revision ?? 0) <= (page.catalogRevision ?? 0)) {
+            objects.set(key, item);
+            cache.observed?.delete(key);
+          }
           return key;
         });
         const { key, known } = views[index]!;

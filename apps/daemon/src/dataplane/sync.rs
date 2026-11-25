@@ -508,7 +508,12 @@ async fn publish(
             send_revoked(stream).await?;
             return Ok(false);
         }
-        respond(stream).await?;
+        stream.respond(&ExchangeResponseHead {
+            status: 200,
+            metadata: json!({"codec": "json-u32be"}),
+            body_length: None,
+            error: None,
+        }).await?;
     }
     for body in publication.frames() {
         anyhow::ensure!(may_publish(services), "sync authorization revoked");
@@ -522,17 +527,6 @@ async fn write_message_body(stream: &mut ServerStream, body: &[u8]) -> Result<()
         .write(&(u32::try_from(body.len())?.to_be_bytes()))
         .await?;
     stream.write(body).await
-}
-
-async fn respond(stream: &mut ServerStream) -> Result<()> {
-    stream
-        .respond(&ExchangeResponseHead {
-            status: 200,
-            metadata: json!({"codec": "json-u32be"}),
-            body_length: None,
-            error: None,
-        })
-        .await
 }
 
 #[cfg(test)]

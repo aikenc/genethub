@@ -221,7 +221,7 @@ export class ClientQueueFullError extends Error {
 
 type ScopeData<Name extends string> = Name extends keyof RegisteredViews
   ? RegisteredViews[Name]["value"] : Name extends RegisteredRawScope ? ReadonlyMap<string, unknown> : unknown;
-type ScopeChange<T = unknown> = (value: T, initial: boolean) => void;
+type ScopeChange<T = unknown> = (value: T, initial: boolean, objects: ScopeCache["objects"]) => void;
 type ScopeOptions = {
   query?: unknown;
   cache?: ScopeCache;
@@ -239,7 +239,7 @@ type ScopeWatch = {
   watch?: SyncWatch;
 };
 
-type SyncPart = { batch: SyncBatch; bytes: number; first: boolean; initial: boolean; confirmed?: ScopeCache["objects"] };
+type SyncPart = { batch: SyncBatch; bytes: number; first: boolean; initial: boolean; confirmed?: Map<string, unknown> };
 type SyncBase = {
   version: string | null;
   recovering: boolean;
@@ -258,7 +258,7 @@ interface Subscription {
   retryDelay: number;
   streams?: { updates: DataStream; history: DataStream };
   onEvent(event: TimelineUpdate): void;
-  onResync(snapshot: SessionSnapshot): void;
+  onResync(snapshot: TimelineSnapshot): void;
   stopViews?: () => void;
   query: TimelineStreamRequest["timeline"];
   stop(): void;
@@ -267,6 +267,7 @@ interface Subscription {
 export type TimelineEvent = Exclude<SessionEvent, {
   type: "titleChanged" | "modelChanged" | "modeChanged" | "effortChanged" | "fastChanged" | "runtimeAxisChanged";
 }> & { turnModelId?: string | null };
+export type TimelineSnapshot = SessionSnapshot & { source?: string; observation?: unknown };
 export type TimelineUpdate = { seq: number; sessionId: string; event: TimelineEvent };
 
 
@@ -481,7 +482,7 @@ export class Client {
     this.callListener(() => {
       const problem = entry.cache.objects.get("error") as ProtocolError | undefined;
       if (problem) listener.error?.(problem.message);
-      else listener.change(entry.value, initial);
+      else listener.change(entry.value, initial, entry.cache.objects);
     });
   }
 
@@ -496,6 +497,7 @@ export class Client {
       for (const observer of entry.listeners) this.callListener(() => observer.error?.(problem));
     };
     let known: string | null = null;
+    let instance: string | undefined;
     let active: { stop(error: Error): void; pending: Promise<void> | null } | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let delay = 250;
@@ -531,6 +533,13 @@ export class Client {
       this.callListener(unavailable);
       if (active !== attempt) return;
       const run = async () => {
+        const current = this.identity?.daemonInstanceId;
+        if (instance !== undefined && instance !== current) {
+          known = null;
+          entry.cache.observed = undefined;
+          entry.cache.confirmedReads = undefined;
+        }
+        instance = current;
         const recovery = entry.cache.recoverObjects ? cachedRecovery(entry.cache.objects) : undefined;
         const knownItems = recovery?.known, cached = recovery?.retained ?? entry.cache.objects;
         const body = encoder.encode(JSON.stringify({
@@ -570,6 +579,12 @@ export class Client {
               baseVersion: batch.baseVersion ?? null, complete: batch.complete, responseBytes: bytes,
             });
             if (confirmed) {
+              const observed = entry.cache.observed;
+              for (const [key, hint] of observed ?? []) {
+                const value = entry.cache.objects.get(key);
+                if (hint.revision > Number(batch.version) && value !== undefined) confirmed.set(key, value);
+                else observed?.delete(key);
+              }
               entry.value = confirmed.has("error") ? undefined : scopeValue(scope, confirmed);
               known = batch.version;
               entry.cache.objects = confirmed;
@@ -774,7 +789,7 @@ export class Client {
     });
   }
 
-  stream(request: TimelineStreamRequest): Promise<SessionSnapshot>;
+  stream(request: TimelineStreamRequest): Promise<TimelineSnapshot>;
   stream(request: FiniteTransfer & { response: "json" }): Promise<unknown>;
   stream(request: FiniteTransfer & { response?: undefined }): Promise<void>;
   stream(
@@ -823,7 +838,7 @@ export class Client {
     }, { timeoutMs }, objectContext(frozen), frozen, encoder.encode(metadata).byteLength, true);
   }
 
-  private async followTimeline(request: TimelineStreamRequest): Promise<SessionSnapshot> {
+  private async followTimeline(request: TimelineStreamRequest): Promise<TimelineSnapshot> {
     const { signal, timeline, onEvent, onResync, observeViews } = request;
     const { sessionId } = timeline;
     signal?.throwIfAborted();
@@ -863,7 +878,7 @@ export class Client {
     }
   }
 
-  private readTimeline(subscription: Subscription): Promise<SessionSnapshot> {
+  private readTimeline(subscription: Subscription): Promise<TimelineSnapshot> {
     const { sessionId } = subscription.query;
     const bytes = encoder.encode(JSON.stringify(subscription.query)).byteLength;
     return this.submit("live", bytes, { sessionId }, {}, () => (endpoint, budget) => {
@@ -1369,7 +1384,7 @@ export class Client {
     endpoint: DataEndpoint,
     subscription: Subscription,
     budget: number,
-  ): Promise<SessionSnapshot> {
+  ): Promise<TimelineSnapshot> {
     const query = subscription.query;
     const { sessionId } = query;
     this.closeLive(subscription);
@@ -1387,7 +1402,7 @@ export class Client {
     });
     subscription.streams = { updates: stream, history: snapshotStream };
     const current = () => subscription.streams?.updates === stream && !this.stopped;
-    const operation = async (): Promise<SessionSnapshot> => {
+    const operation = async (): Promise<TimelineSnapshot> => {
       const head = await this.responseHead(stream, body);
       if (head.error) throw new ProtocolError_(head.error);
       const { codec, sessionId: owner, baseRevision } = asRecord(head.metadata);
@@ -1405,7 +1420,7 @@ export class Client {
       setTimeout(() => {
         if (current()) void this.consumeLive(subscription, stream, baseRevision, snapshot.seq);
       }, 0);
-      return snapshot;
+      return { ...snapshot, source: this.identity?.daemonInstanceId, observation: objects.get("catalog.revision") };
     };
     try {
       return await withTimeout(operation(), budget, "live history timed out", () => stream.reset(DataReset.Timeout));

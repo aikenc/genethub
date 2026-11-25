@@ -1,11 +1,11 @@
-import { setWorkbenchFixture } from "../fixtures/agent-inventory";
+import { publishCatalogFixture, setWorkbenchFixture } from "../fixtures/agent-inventory";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { cleanup, render, renderHook, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MachineDirectoryLists } from "./MachineDirectoryLists";
-import { bindCatalogSource, type MachineSummaryDirectory } from "../workspace/directory";
+import type { MachineSummaryDirectory } from "../workspace/directory";
 import { useAgentActivities } from "../workspace/useAgentActivity";
 import type { Client } from "../protocol/client";
 
@@ -81,11 +81,11 @@ it("takes published activity for directory rows and the observed state for selec
   const client = {} as Client;
   const listed = { ...memberSession, status: "running" as const };
   const detail = { ...teamSession, status: "running" as const };
-  bindCatalogSource(client, {
-    current: { ...row, catalogRevision: 1, sessions: [teamSession, listed] },
-    history: async () => {},
+  publishCatalogFixture(client, {
+    sessions: [detail, listed],
+    activeSessionKeys: new Set([JSON.stringify(["session", detail.workspaceId, detail.id])]),
   });
-  setWorkbenchFixture({ client, sessions: [detail, listed] });
+  setWorkbenchFixture({ client });
 
   const { result } = renderHook(useAgentActivities);
   expect(result.current.agents?.get("root")).toMatchObject({ running: true, ownRunning: true });
