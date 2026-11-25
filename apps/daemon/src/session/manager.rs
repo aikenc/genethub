@@ -3110,14 +3110,14 @@ impl SessionManager {
             }
         }
         if prepared.is_some() {
-            let mut meta = live.meta.lock().await;
-            let mut next = meta.clone();
-            for entry in &mut next.inbox.entries {
-                if execution.input_ids.contains(&entry.message_id) {
-                    entry.turn_id = Some(turn_id.clone());
+            live.edit_meta(|next| {
+                for entry in &mut next.inbox.entries {
+                    if execution.input_ids.contains(&entry.message_id) {
+                        entry.turn_id = Some(turn_id.clone());
+                    }
                 }
-            }
-            live.commit_meta(&mut meta, next)?;
+            })
+            .await?;
         }
 
         // The user message belongs to the turn it started.
@@ -3907,10 +3907,8 @@ impl SessionManager {
                 SessionEvent::RuntimeAxisChanged { axis_id, value_id }
             }
         };
-        {
-            let mut meta = live.meta.lock().await;
-            let mut next = meta.clone();
-            apply_runtime_event(&mut next, &event);
+        live.edit_meta(|next| {
+            apply_runtime_event(next, &event);
             if let SessionEvent::ModelChanged { model_id } = &event {
                 let model = offered().models.iter().find(|model| &model.id == model_id);
                 if let Some(model) = model {
@@ -3927,8 +3925,8 @@ impl SessionManager {
                 }
             }
             next.updated_at_ms = now_ms();
-            live.commit_meta(&mut meta, next)?;
-        }
+        })
+        .await?;
         live.publish(event).await;
         Ok(())
     }
@@ -3992,20 +3990,19 @@ impl SessionManager {
             // write failure never leaves `meta` mutated without a recorded event.
             let has_continuation = continuation_for(&request, &outcome)?.is_some();
             self.record_human_response(&live, &decision).await?;
-            let mut meta = live.meta.lock().await;
-            let mut next = meta.clone();
-            if !has_continuation {
-                for entry in &mut next.inbox.entries {
-                    if entry.state == "sent" {
-                        entry.state = "handled".into();
+            live.edit_meta(|next| {
+                if !has_continuation {
+                    for entry in &mut next.inbox.entries {
+                        if entry.state == "sent" {
+                            entry.state = "handled".into();
+                        }
                     }
                 }
-            }
-            next.format = SESSION_FORMAT;
-            next.human_continuation = Some(decision);
-            next.pending_permission = None;
-            live.commit_meta(&mut meta, next)?;
-            drop(meta);
+                next.format = SESSION_FORMAT;
+                next.human_continuation = Some(decision);
+                next.pending_permission = None;
+            })
+            .await?;
             live.continuation_dispatched.store(false, Ordering::SeqCst);
             let resolved = SessionEvent::PermissionResolved {
                 request_id: request_id.into(),
@@ -4320,10 +4317,8 @@ impl SessionManager {
         };
         if !decision.grant_recorded {
             decision.grant_recorded = true;
-            let mut meta = live.meta.lock().await;
-            let mut next = meta.clone();
-            next.human_continuation = Some(decision.clone());
-            live.commit_meta(&mut meta, next)?;
+            live.edit_meta(|next| next.human_continuation = Some(decision.clone()))
+                .await?;
         }
         if let Some(continuation) = continuation_for(&decision.request, &decision.outcome)? {
             Ok(Some((decision.request.id, continuation)))
@@ -4610,10 +4605,8 @@ impl SessionManager {
             Some(receipt) => receipt,
             None => {
                 let receipt = self.processes.prepare_cleanup(session_id).await;
-                let mut meta = live.meta.lock().await;
-                let mut next = meta.clone();
-                next.execution_cleanup = Some(receipt.clone());
-                live.commit_meta(&mut meta, next)?;
+                live.edit_meta(|next| next.execution_cleanup = Some(receipt.clone()))
+                    .await?;
                 receipt
             }
         };
@@ -4625,12 +4618,8 @@ impl SessionManager {
         live.shutdown().await?;
         self.processes.verify_cleanup(&receipt).await?;
         receipt.completed = true;
-        {
-            let mut meta = live.meta.lock().await;
-            let mut next = meta.clone();
-            next.execution_cleanup = Some(receipt);
-            live.commit_meta(&mut meta, next)?;
-        }
+        live.edit_meta(|next| next.execution_cleanup = Some(receipt))
+            .await?;
         self.sessions.write().await.remove(session_id);
         self.processes.forget(session_id).await;
         Ok(())
@@ -4925,6 +4914,16 @@ impl Live {
         Ok(())
     }
 
+    /// Edit the currently published metadata under its write lock. The
+    /// staged fields become visible only after the durable write succeeds.
+    async fn edit_meta<T>(&self, edit: impl FnOnce(&mut SessionMeta) -> T) -> Result<T> {
+        let mut current = self.meta.lock().await;
+        let mut next = current.clone();
+        let result = edit(&mut next);
+        self.commit_meta(&mut current, next)?;
+        Ok(result)
+    }
+
     async fn commit_agent_binding(
         &self,
         proposed: SessionMeta,
@@ -4933,35 +4932,36 @@ impl Live {
     ) -> Result<SessionSummary> {
         // An independently accepted edit may have committed during target
         // discovery or native Agent shutdown. Replace only binding facts.
-        let mut current = self.meta.lock().await;
-        let mut next = current.clone();
-        next.tag_routing = proposed.tag_routing;
-        next.routing_tags = proposed.routing_tags;
-        next.media_tags = proposed.media_tags;
-        if migrated {
-            next.agent_id = proposed.agent_id;
-            next.model_id = proposed.model_id;
-            next.mode_id = proposed.mode_id;
-            next.effort_id = proposed.effort_id;
-            next.fast = proposed.fast;
-            next.runtime_values = proposed.runtime_values;
-            next.persist = None;
-            next.agent_pid = None;
-        }
-        next.updated_at_ms = now_ms();
-        let summary = next.summary(status);
-        let event = SessionEvent::AgentChanged {
-            agent_id: next.agent_id.clone(),
-            model_id: next.model_id.clone(),
-            mode_id: next.mode_id.clone(),
-            effort_id: next.effort_id.clone(),
-            fast: next.fast,
-            runtime_values: next.runtime_values.clone(),
-            routing_tags: next.routing_tags.clone(),
-            media_tags: next.media_tags.clone(),
-        };
-        self.commit_meta(&mut current, next)?;
-        drop(current);
+        let (summary, event) = self
+            .edit_meta(|next| {
+                next.tag_routing = proposed.tag_routing;
+                next.routing_tags = proposed.routing_tags;
+                next.media_tags = proposed.media_tags;
+                if migrated {
+                    next.agent_id = proposed.agent_id;
+                    next.model_id = proposed.model_id;
+                    next.mode_id = proposed.mode_id;
+                    next.effort_id = proposed.effort_id;
+                    next.fast = proposed.fast;
+                    next.runtime_values = proposed.runtime_values;
+                    next.persist = None;
+                    next.agent_pid = None;
+                }
+                next.updated_at_ms = now_ms();
+                let summary = next.summary(status);
+                let event = SessionEvent::AgentChanged {
+                    agent_id: next.agent_id.clone(),
+                    model_id: next.model_id.clone(),
+                    mode_id: next.mode_id.clone(),
+                    effort_id: next.effort_id.clone(),
+                    fast: next.fast,
+                    runtime_values: next.runtime_values.clone(),
+                    routing_tags: next.routing_tags.clone(),
+                    media_tags: next.media_tags.clone(),
+                };
+                (summary, event)
+            })
+            .await?;
         if migrated {
             *self.additional_system_prompt.lock().await = None;
         }
@@ -6190,9 +6190,7 @@ async fn stop_agent_for_interaction(live: &Arc<Live>, request: &PermissionReques
     let _retirement = live.retirement.lock().await;
     let agent = live.agent().await;
     let persist = agent.as_ref().and_then(|agent| agent.persistence());
-    {
-        let mut meta = live.meta.lock().await;
-        let mut next = meta.clone();
+    live.edit_meta(|next| {
         if let Some(persist) = persist {
             next.persist = Some(persist);
         }
@@ -6200,9 +6198,9 @@ async fn stop_agent_for_interaction(live: &Arc<Live>, request: &PermissionReques
         next.pending_permission = Some(request.clone());
         next.human_continuation = None;
         next.updated_at_ms = now_ms();
-        live.commit_meta(&mut meta, next)
-            .context("persisting Human pause before stopping Agent")?;
-    }
+    })
+    .await
+    .context("persisting Human pause before stopping Agent")?;
     live.round_blocked().await;
     // Set Waiting before interrupt so a terminal event cannot complete the
     // business round while its Human interaction is being installed.
@@ -6224,14 +6222,14 @@ async fn stop_agent_for_interaction(live: &Arc<Live>, request: &PermissionReques
 }
 
 async fn cancel_human_continuation(live: &Arc<Live>) -> Result<()> {
-    let mut meta = live.meta.lock().await;
-    let mut next = meta.clone();
-    let pending = next.pending_permission.take();
-    if let Some(decision) = &mut next.human_continuation {
-        decision.completed = true;
-    }
-    live.commit_meta(&mut meta, next)?;
-    drop(meta);
+    let pending = live
+        .edit_meta(|next| {
+            if let Some(decision) = &mut next.human_continuation {
+                decision.completed = true;
+            }
+            next.pending_permission.take()
+        })
+        .await?;
     live.continuation_dispatched.store(true, Ordering::SeqCst);
     live.pending_permissions.lock().await.clear();
     if let Some(request) = pending {
@@ -6269,16 +6267,16 @@ async fn fail_human_pause(live: &Arc<Live>, error: anyhow::Error) {
 }
 
 async fn finish_human_continuation(live: &Live, request_id: &str) -> Result<()> {
-    let mut meta = live.meta.lock().await;
-    let mut next = meta.clone();
-    if let Some(decision) = next
-        .human_continuation
-        .as_mut()
-        .filter(|decision| decision.request.id == request_id)
-    {
-        decision.completed = true;
-    }
-    live.commit_meta(&mut meta, next)
+    live.edit_meta(|next| {
+        if let Some(decision) = next
+            .human_continuation
+            .as_mut()
+            .filter(|decision| decision.request.id == request_id)
+        {
+            decision.completed = true;
+        }
+    })
+    .await
 }
 
 enum BlobWrite {
@@ -7697,6 +7695,26 @@ mod tests {
     /// registry anything, so an empty one is enough to exercise both.
     fn manager(root: &std::path::Path) -> SessionManager {
         SessionManager::new(test_store(root), Arc::new(Registry::builtin_only()))
+    }
+
+    #[tokio::test]
+    async fn rejected_metadata_edit_preserves_the_live_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let mut confirmed = meta();
+        confirmed.cwd = dir.path().to_path_buf();
+        confirmed.title = Some("confirmed".into());
+        store.save_meta(&confirmed).unwrap();
+        let live = Live::new(confirmed.clone(), store.clone());
+        store
+            .delete(&confirmed.workspace_id, &confirmed.id)
+            .unwrap();
+
+        let write = live
+            .edit_meta(|next| next.title = Some("uncommitted".into()))
+            .await;
+        assert!(write.is_err());
+        assert_eq!(live.meta.lock().await.title, confirmed.title);
     }
 
     #[tokio::test]

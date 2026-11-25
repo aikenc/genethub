@@ -776,25 +776,29 @@ pub(super) enum InputDelivery<'a> {
 }
 
 impl Live {
-    pub(super) async fn mark_inputs(&self, ids: &[String], delivery: InputDelivery<'_>) -> Result<()> {
+    pub(super) async fn mark_inputs(
+        &self,
+        ids: &[String],
+        delivery: InputDelivery<'_>,
+    ) -> Result<()> {
         let (state, turn) = match delivery {
             // Preserve the last turn until the new adapter turn is known.
             InputDelivery::Starting => ("sent", None),
             InputDelivery::Steered(turn) => ("sent", Some(turn)),
             InputDelivery::Queued => ("queued", Some(None)),
         };
-        let mut meta = self.meta.lock().await;
-        let mut next = meta.clone();
-        for entry in &mut next.inbox.entries {
-            if ids.contains(&entry.message_id) {
-                entry.state = state.into();
-                if let Some(turn) = turn {
-                    entry.turn_id = turn.map(str::to_string);
+        self.edit_meta(|next| {
+            for entry in &mut next.inbox.entries {
+                if ids.contains(&entry.message_id) {
+                    entry.state = state.into();
+                    if let Some(turn) = turn {
+                        entry.turn_id = turn.map(str::to_string);
+                    }
                 }
             }
-        }
-        next.inbox.has_delivered |= state == "sent";
-        self.commit_meta(&mut meta, next)
+            next.inbox.has_delivered |= state == "sent";
+        })
+        .await
     }
 }
 
@@ -817,29 +821,25 @@ pub(super) async fn settle_inputs(
     let Some(execution) = execution.filter(|execution| !execution.input_ids.is_empty()) else {
         return Ok(());
     };
-    let completed = matches!(event, SessionEvent::TurnCompleted { .. });
-    let failed = matches!(event, SessionEvent::TurnFailed { .. });
-    if !completed && !failed {
-        return Ok(());
-    }
-    // Retiring a daemon intentionally ends its Agent process. Its pending
-    // input stays recoverable; explicit Human stop already persisted pause.
-    if failed && live.closing.load(Ordering::SeqCst) {
-        return Ok(());
-    }
-    let mut meta = live.meta.lock().await;
-    let mut next = meta.clone();
-    if completed {
-        for entry in &mut next.inbox.entries {
-            if execution.input_ids.contains(&entry.message_id) {
-                entry.state = "handled".into();
+    // An intentional daemon retirement keeps pending input recoverable.
+    let completed = match event {
+        SessionEvent::TurnCompleted { .. } => true,
+        SessionEvent::TurnFailed { .. } if !live.closing.load(Ordering::SeqCst) => false,
+        _ => return Ok(()),
+    };
+    live.edit_meta(|next| {
+        if completed {
+            for entry in &mut next.inbox.entries {
+                if execution.input_ids.contains(&entry.message_id) {
+                    entry.state = "handled".into();
+                }
             }
+        } else {
+            next.inbox.paused = true;
+            next.inbox.error = Some("本轮失败，已接收消息保留；发送新消息后核对并继续。".into());
         }
-    } else {
-        next.inbox.paused = true;
-        next.inbox.error = Some("本轮失败，已接收消息保留；发送新消息后核对并继续。".into());
-    }
-    live.commit_meta(&mut meta, next)
+    })
+    .await
 }
 
 #[cfg(test)]
