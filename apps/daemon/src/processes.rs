@@ -82,9 +82,8 @@ pub struct Processes {
     agents: RwLock<HashMap<String, Agent>>,
     inventory_reads: crate::blocking::InFlightReads<(), Vec<BackgroundProcess>>,
     /// Concurrent observers share one inventory, without retaining it after
-    /// they leave. Full preview discovery is distinct from a restricted view.
-    pub(crate) snapshot_reads:
-        crate::blocking::InFlightReads<(Option<String>, bool), Vec<BackgroundProcess>>,
+    /// they leave.
+    pub(crate) snapshot_reads: crate::blocking::InFlightReads<Option<String>, Vec<BackgroundProcess>>,
     pub(crate) projection: crate::dataplane::sync::Projection,
     pub(crate) observation: crate::process_observation::ObservedProcesses,
 }

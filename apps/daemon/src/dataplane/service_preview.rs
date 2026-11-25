@@ -427,20 +427,20 @@ pub(crate) async fn process_snapshot(
     caller: &crate::authz::Principal,
     workspace: Option<&str>,
 ) -> Result<Vec<genehub_proto::BackgroundProcess>> {
+    anyhow::ensure!(caller.is_full(), "this connection does not permit process inventory");
     if let Some(id) = workspace {
         state.workspaces.get(id).await?;
     }
     crate::blocking::coalesce(
         &state.processes.snapshot_reads,
-        (workspace.map(str::to_owned), caller.is_full()),
-        || read_process_snapshot(state, caller.is_full(), workspace),
+        workspace.map(str::to_owned),
+        || read_process_snapshot(state, workspace),
     )
     .await
 }
 
 async fn read_process_snapshot(
     state: &crate::state::Shared,
-    full: bool,
     workspace: Option<&str>,
 ) -> Result<Vec<genehub_proto::BackgroundProcess>> {
     let started = std::time::Instant::now();
@@ -465,7 +465,7 @@ async fn read_process_snapshot(
             tracing::warn!(
                 event = "process_snapshot_slow",
                 scoped = workspace.is_some(),
-                full,
+                full = true,
                 census_ms,
                 ownership_ms,
                 preview_ms = total_ms.saturating_sub(census_ms + ownership_ms),
@@ -477,9 +477,6 @@ async fn read_process_snapshot(
         }
         rows
     };
-    if !full {
-        return Ok(finish(rows));
-    }
     let directory = state.paths.root.join("service-previews");
     if !directory.exists() {
         return Ok(finish(rows));
@@ -528,14 +525,16 @@ async fn read_process_snapshot(
     }
     let mut candidates: Vec<(Run, Vec<(String, String)>)> = Vec::new();
     let mut budget = crate::blocking::WorkBudget::new();
-    for info in state.workspaces.list().await {
-        if workspace.is_some_and(|w| w != info.id) {
-            continue;
-        }
+    let projects = match workspace {
+        Some(id) => vec![id.to_owned()],
+        None => state.workspaces.catalog().await.workspaces.into_iter()
+            .map(|project| project.local_workspace_id).collect(),
+    };
+    for id in projects {
         // Registry size is user-controlled; a global process observer must
         // leave room for conversation reads and peer handshakes.
         budget.checkpoint().await;
-        let entry = state.workspaces.get(&info.id).await?;
+        let entry = state.workspaces.get(&id).await?;
         let folders: Vec<_> = entry
             .folders
             .iter()
@@ -556,16 +555,16 @@ async fn read_process_snapshot(
                     folder.root_handle,
                     relative.to_string_lossy().replace('\\', "/")
                 );
-                if let Ok(Some(verified)) = load_entry(state, &info.id, &path).await {
+                if let Ok(Some(verified)) = load_entry(state, &id, &path).await {
                     // Each project still validates its own path and current
                     // registration. Aliases of the identical Run need only
                     // one authenticated health probe, not one per project.
                     if let Some((_, aliases)) =
                         candidates.iter_mut().find(|(run, _)| *run == verified)
                     {
-                        aliases.push((info.id.clone(), path));
+                        aliases.push((id.clone(), path));
                     } else {
-                        candidates.push((verified, vec![(info.id.clone(), path)]));
+                        candidates.push((verified, vec![(id.clone(), path)]));
                     }
                 }
                 break;
