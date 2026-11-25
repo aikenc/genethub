@@ -10,7 +10,7 @@ import { useSessions, useWorkbench, useWorkspaces } from "../session/store";
 import { ExpertPickerDialog } from "./ExpertPicker";
 import { AgentList } from "./AgentList";
 import { AgentAdvancedSettings } from "./AgentAdvancedSettings";
-import { isDescendant } from "./agent-space-tree";
+import { descendantCheck } from "./agent-space-tree";
 
 export function ExpertSquad({ workspace, onOpen, sources = [], onOpenRemote }: { workspace: WorkspaceInfo; onOpen(id: string): void; sources?: MachineSummary[]; onOpenRemote?(machine: Target,id: string): void }) {
   const { configureAgentSpace, client } = useWorkbench();
@@ -19,7 +19,8 @@ export function ExpertSquad({ workspace, onOpen, sources = [], onOpenRemote }: {
   const source = sources.find(row => row.target.deviceHandle === client?.identity?.machineId);
   const remote = source ? workspaceMembers(sources,{...source,workspaces},workspace,{ descendants: false }).filter(member => member.row?.target.deviceHandle !== client?.identity?.machineId || !member.row) : [];
   const children = workspaces.filter(w => w.agentSpace?.parentWorkspaceId === workspace.id);
-  const candidates = workspaces.filter(w => w.agentSpace && w.id !== workspace.id && !w.agentSpace.parentWorkspaceId && !isDescendant(workspaces, workspace.id, w.id));
+  const isDescendant = descendantCheck(workspaces);
+  const candidates = workspaces.filter(w => w.agentSpace && w.id !== workspace.id && !w.agentSpace.parentWorkspaceId && !isDescendant(workspace.id, w.id));
   const [selected, setSelected] = useState("");
   const [choosing, setChoosing] = useState(false);
   const [busy, setBusy] = useState(false);

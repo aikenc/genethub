@@ -1,7 +1,7 @@
 import type { WorkspaceInfo } from "@genehub/proto";
 import { describe, expect, it } from "vitest";
 
-import { buildAgentSpaceTree, isDescendant } from "./agent-space-tree";
+import { buildAgentSpaceTree, descendantCheck } from "./agent-space-tree";
 
 const workspace = (id: string, parentWorkspaceId?: string): WorkspaceInfo => ({
   id,
@@ -80,7 +80,10 @@ describe("AgentSpace Parent projection", () => {
 
   it("identifies descendants for a safe reparent picker", () => {
     const spaces = [workspace("project"), workspace("executor", "project"), workspace("coder", "executor")];
-    expect(isDescendant(spaces, "coder", "project")).toBe(true);
-    expect(isDescendant(spaces, "project", "coder")).toBe(false);
+    const isDescendant = descendantCheck([...spaces, workspace("a", "b"), workspace("b", "a")]);
+    expect(isDescendant("coder", "project")).toBe(true);
+    expect(isDescendant("project", "coder")).toBe(false);
+    expect(isDescendant("a", "b")).toBe(true);
+    expect(isDescendant("a", "project")).toBe(false);
   });
 });

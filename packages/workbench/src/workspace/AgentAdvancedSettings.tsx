@@ -2,7 +2,7 @@ import type { WorkspaceInfo } from "@genehub/proto";
 import { useEffect, useState, Fragment } from "react";
 import { useWorkbench, useWorkspaces } from "../session/store";
 import { ExpertPickerDialog } from "./ExpertPicker";
-import { isDescendant } from "./agent-space-tree";
+import { descendantCheck } from "./agent-space-tree";
 
 /** Shared configuration, independent of the row or dialog that opened it. */
 export function AgentAdvancedSettings({ workspace, section = "all", inline = false }: { workspace: WorkspaceInfo; section?: "all" | "components" | "relations"; inline?: boolean }) {
@@ -40,11 +40,9 @@ export function AgentAdvancedSettings({ workspace, section = "all", inline = fal
       setSpaceBusy(false);
     }
   };
-  const parentChoices = workspaces.filter(
-    (candidate) =>
-      candidate.id !== workspace.id &&
-      !isDescendant(workspaces, candidate.id, workspace.id),
-  );
+  const isDescendant = descendantCheck(workspaces);
+  const parentChoices = workspaces.filter(candidate =>
+    candidate.id !== workspace.id && !isDescendant(candidate.id, workspace.id));
   const Container = inline ? Fragment : "details";
   return <>
           <Container>{!inline && <summary className="cursor-pointer py-2 text-sm text-muted">高级项目配置</summary>}

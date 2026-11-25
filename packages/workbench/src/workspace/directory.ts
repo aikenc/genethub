@@ -74,14 +74,16 @@ export async function readWorkspaceHistory(client: Client, workspaceId: string, 
   await source.history(workspaceId, complete, signal);
 }
 
-interface SourceRow extends MachineSummary, ScopeSource {
+type DirectoryViewFields = Pick<MachineSummary, "sessions" | "workspaces" | "activeSessionKeys" | "catalogErrors">;
+
+interface SourceRow extends Omit<MachineSummary, keyof DirectoryViewFields | "pointChecks">, ScopeSource {
   cache?: ScopeCache;
   generation?: symbol;
   dirty?: boolean;
 }
 
-function summaryOf({ cache: _cache, generation: _generation, watch: _watch, retry: _retry, attempted: _attempted, hydrated: _hydrated, dirty: _dirty, ...row }: SourceRow): MachineSummary {
-  return row;
+function summaryOf({ cache, generation: _generation, watch: _watch, retry: _retry, attempted: _attempted, hydrated: _hydrated, dirty: _dirty, ...row }: SourceRow): MachineSummary {
+  return { ...row, ...directoryObjects(cache), pointChecks: cache?.observed };
 }
 export const sessionObject = (workspace: string, session: string) => JSON.stringify(["session", workspace, session]);
 export const pointCheckedAt = (source: MachineSummary | null, session: SessionSummary) =>
@@ -132,19 +134,26 @@ function trimRows(row: CacheRows): CacheRows | null {
 }
 
 function cacheRows(row: SourceRow): CacheRows {
-  const recent = [...row.sessions].sort((a, b) => b.updatedAtMs - a.updatedAtMs).slice(0, 500);
-  const selected = new Set([...recent.map(s => sessionObject(s.workspaceId, s.id)), ...row.activeSessionKeys ?? []]);
-  const keys = [...[...selected].slice(0, 12_000), ...row.workspaces.slice(0, 4096).map(w => workspaceObject(w.id))];
-  const source = cacheOf(row).objects;
-  const objects: CacheRows["objects"] = [];
-  for (const key of keys) {
-    const value = source.get(key) as CatalogSessionRow | CatalogWorkspaceRow | undefined;
-    if (value) objects.push([key, value]);
-  }
+  const cache = cacheOf(row);
+  const { sessions, workspaces, activeSessionKeys } = directoryObjects(cache);
+  const keys = new Set([...sessions].sort((a, b) => b.updatedAtMs - a.updatedAtMs).slice(0, 500)
+    .map(s => sessionObject(s.workspaceId, s.id)));
+  for (const key of activeSessionKeys ?? []) if (keys.size < 12_000) keys.add(key);
+  for (const workspace of workspaces.slice(0, 4096)) keys.add(workspaceObject(workspace.id));
+  const objects = [...keys].flatMap<CacheRows["objects"][number]>(key => {
+    const value = cache.objects.get(key) as CatalogSessionRow | CatalogWorkspaceRow | undefined;
+    return value ? [[key, value]] : [];
+  });
   return { objects, updatedAt: row.updatedAt };
 }
 
-function useObjects(row: SourceRow, objects: ScopeObjects): void {
+const emptyDirectory: DirectoryViewFields = { sessions: [], workspaces: [] };
+const selections = new WeakMap<ScopeCache, { objects: ScopeObjects; value: DirectoryViewFields }>();
+
+function directoryObjects(cache?: ScopeCache): DirectoryViewFields {
+  if (!cache) return emptyDirectory;
+  const { objects } = cache, previous = selections.get(cache);
+  if (previous?.objects === objects) return previous.value;
   const sessions: SessionSummary[] = [], workspaces: WorkspaceInfo[] = [];
   const activeSessionKeys = new Set<string>();
   for (const [key, value] of objects) {
@@ -153,16 +162,15 @@ function useObjects(row: SourceRow, objects: ScopeObjects): void {
       const item = value as CatalogSessionRow;
       sessions.push(item.summary);
       if (item.active) activeSessionKeys.add(key);
-    } else if ("workspace" in value) {
-      const item = value as CatalogWorkspaceRow;
-      workspaces.push(item.workspace);
-    }
+    } else if ("workspace" in value) workspaces.push((value as CatalogWorkspaceRow).workspace);
   }
-  Object.assign(row, { sessions, activeSessionKeys, pointChecks: cacheOf(row).observed,
-    workspaces: workspaces.length === row.workspaces.length && workspaces.every((value, index) => value === row.workspaces[index]) ? row.workspaces : workspaces,
-    catalogErrors: objects.get(errorsObject) ?? [],
-  });
-  cacheOf(row).objects = objects;
+  const selection = {
+    sessions, activeSessionKeys, catalogErrors: (objects.get(errorsObject) ?? []) as CatalogScopeError[],
+    workspaces: previous?.value.workspaces.length === workspaces.length &&
+      workspaces.every((workspace, index) => workspace === previous.value.workspaces[index]) ? previous.value.workspaces : workspaces,
+  };
+  selections.set(cache, { objects, value: selection });
+  return selection;
 }
 
 const MAX_ITEMS_PER_SOURCE = 500;
@@ -189,13 +197,13 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
     super.close();
   }
   protected create(source: ScopeSource): SourceRow {
-    return { ...source, updatedAt: null, sessions: [], workspaces: [] };
+    return { ...source, updatedAt: null };
   }
   protected async restore(row: SourceRow, signal: AbortSignal): Promise<void> {
     row.hydrated = true;
     const cached = await restoreScope(scopeCacheKey(this.owner, row.target), validRows);
     if (cached && row.catalogRevision === undefined && !signal.aborted && this.canPublish(row)) {
-      useObjects(row, new Map(cached.objects));
+      cacheOf(row).objects = new Map(cached.objects);
       Object.assign(row, { cached: true, activityComplete: false, updatedAt: cached.updatedAt });
     }
   }
@@ -237,7 +245,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
     row.cache = undefined;
     row.dirty = false;
     void forgetScope(scopeCacheKey(this.owner, row.target));
-    Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),sessions:[],activeSessionKeys:undefined,pointChecks:undefined,activityComplete:false,workspaces:[],updatedAt:null,nextCursor:null,version:undefined,catalogRevision:undefined,cached:false});
+    Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),activityComplete:false,updatedAt:null,nextCursor:null,version:undefined,catalogRevision:undefined,cached:false});
     if (client) notifyCatalogSource(client, summaryOf(row), () => this.diagnostic("summary.reader", "failed"));
   }
 
@@ -280,7 +288,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
         const known = objects.get(key) as CatalogSessionRow | undefined;
         const value = known?.version === version ? known : { summary, active: version.endsWith(":1"), version };
         objects.set(key, reconcileScopeObject(cache, key, revision, value, Date.now()));
-        useObjects(row, objects);
+        cache.objects = objects;
         this.emit();
         return true;
       },
@@ -337,12 +345,12 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
       if (initial || row.nextCursor === (previousPage ?? null)) {
         row.nextCursor = typeof page === "string" ? page : null;
       }
-      useObjects(row, objects);
-      row.activityComplete = !row.catalogErrors?.length;
+      const { catalogErrors, workspaces } = directoryObjects(row.cache);
+      row.activityComplete = !catalogErrors?.length;
       row.updatedAt = new Date().toISOString();
       row.dirty = true;
       if (initial || !row.cached) {
-        row.state = row.nextCursor || row.workspaces.length > MAX_ITEMS_PER_SOURCE || row.catalogErrors?.length ? "partial" : "ready";
+        row.state = row.nextCursor || workspaces.length > MAX_ITEMS_PER_SOURCE || catalogErrors?.length ? "partial" : "ready";
         Object.assign(row, { cached: false, refreshing: false, stateSource: "daemon", observedAt: row.updatedAt, retry: undefined });
       }
       if (initial || removedWorkspaces) this.repairVisible(target, client);
@@ -392,7 +400,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
           version: page.etag, revision, keys: page.notModified ? known!.keys : keys,
         };
       }
-      useObjects(row, objects);
+      cache.objects = objects;
       cache.confirmedReads = confirmedReads;
       row.dirty = true;
       return pages;
@@ -418,9 +426,10 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
         const [id, cursor] = JSON.parse(key) as [string | null, string | null];
         if (id && cursor === null) previewed.add(id);
       }
-      const unavailable = new Set(row.catalogErrors?.map(error => error.workspaceId));
-      const parents = new Set(row.workspaces.map(workspace => workspace.agentSpace?.parentWorkspaceId));
-      const scopes = row.workspaces.filter(({ id, agentSpace }) => !unavailable.has(id) &&
+      const { catalogErrors, workspaces } = directoryObjects(row.cache);
+      const unavailable = new Set(catalogErrors?.map(error => error.workspaceId));
+      const parents = new Set(workspaces.map(workspace => workspace.agentSpace?.parentWorkspaceId));
+      const scopes = workspaces.filter(({ id, agentSpace }) => !unavailable.has(id) &&
         (unavailable.size || previewed.has(id) || !agentSpace?.parentWorkspaceId && parents.has(id))).slice(0, 32);
       // Project previews share groups of at most ten scopes and one hundred rows.
       for (let offset = 0; offset < scopes.length && live(); offset += 10) {

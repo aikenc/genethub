@@ -25,13 +25,12 @@ const byName = (left: WorkspaceInfo, right: WorkspaceInfo) =>
  * recursing forever or pretending they are healthy project roots.
  */
 export function buildAgentSpaceTree(workspaces: WorkspaceInfo[]): AgentSpaceTree {
-  const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace]));
-  const inputIndex = new Map(workspaces.map((workspace, index) => [workspace.id, index]));
+  const byId = new Map(workspaces.map((workspace, index) => [workspace.id, { workspace, index }]));
   const validity = new Map<string, boolean>();
   const valid = (workspaceId: string): boolean => {
     const known = validity.get(workspaceId);
     if (known !== undefined) return known;
-    const workspace = byId.get(workspaceId);
+    const workspace = byId.get(workspaceId)?.workspace;
     if (!workspace) return false;
     // A path that reaches a node still on its own ancestor walk is invalid.
     validity.set(workspaceId, false);
@@ -55,37 +54,25 @@ export function buildAgentSpaceTree(workspaces: WorkspaceInfo[]): AgentSpaceTree
 
   const breadcrumbById: Record<string, string> = {};
   const projectRootById: Record<string, string> = {};
-  const subtreePriority = (workspaceId: string): number =>
-    Math.min(
-      inputIndex.get(workspaceId) ?? Number.MAX_SAFE_INTEGER,
-      ...(members.get(workspaceId) ?? []).map(child => subtreePriority(child.id)),
-    );
-  const makeNode = (
-    workspace: WorkspaceInfo,
-    names: string[],
-    projectRootId: string,
-  ): AgentSpaceTreeNode => {
-    const path = [...names, workspace.name];
-    const breadcrumb = path.join(" / ");
+  const makeNode = (workspace: WorkspaceInfo, parentPath: string | null, projectRootId: string): { node: AgentSpaceTreeNode; priority: number } => {
+    const breadcrumb = parentPath !== null ? `${parentPath} / ${workspace.name}` : workspace.name;
     breadcrumbById[workspace.id] = breadcrumb;
     projectRootById[workspace.id] = projectRootId;
-    const children = (members.get(workspace.id) ?? [])
-      .sort(byName)
-      .map((child) => makeNode(child, path, projectRootId));
-    return { workspace, children, breadcrumb };
+    let priority = byId.get(workspace.id)!.index;
+    const children: AgentSpaceTreeNode[] = [];
+    for (const child of (members.get(workspace.id) ?? []).sort(byName)) {
+      const entry = makeNode(child, breadcrumb, projectRootId);
+      priority = Math.min(priority, entry.priority);
+      children.push(entry.node);
+    }
+    return { node: { workspace, children, breadcrumb }, priority };
   };
-
-  const roots = workspaces
-    .filter(
-      (workspace) =>
-        validity.get(workspace.id) && !workspace.agentSpace?.parentWorkspaceId,
-    )
-    // Callers already know activity priority (the new-session page passes
-    // recent-first order). Rank a project by the earliest member of its whole
-    // subtree so selecting a recently used Coder also keeps that project near
-    // the top. Children still use one stable name order in every surface.
-    .sort((left, right) => subtreePriority(left.id) - subtreePriority(right.id))
-    .map((workspace) => makeNode(workspace, [], workspace.id));
+  // Use the caller's activity order for projects and stable names for children.
+  const roots = workspaces.filter(workspace =>
+    validity.get(workspace.id) && !workspace.agentSpace?.parentWorkspaceId)
+    .map(workspace => makeNode(workspace, null, workspace.id))
+    .sort((left, right) => left.priority - right.priority)
+    .map(({ node }) => node);
   const anomalies = workspaces
     .filter((workspace) => !validity.get(workspace.id))
     .sort(byName)
@@ -98,20 +85,15 @@ export function buildAgentSpaceTree(workspaces: WorkspaceInfo[]): AgentSpaceTree
   return { roots, anomalies, breadcrumbById, projectRootById };
 }
 
-export function isDescendant(
-  workspaces: WorkspaceInfo[],
-  possibleDescendantId: string,
-  ancestorId: string,
-): boolean {
-  const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace]));
-  const seen = new Set<string>();
-  let cursor = byId.get(possibleDescendantId);
-  while (cursor?.agentSpace?.parentWorkspaceId) {
-    const parent = cursor.agentSpace.parentWorkspaceId;
-    if (parent === ancestorId) return true;
-    if (seen.has(parent)) return false;
-    seen.add(parent);
-    cursor = byId.get(parent);
-  }
-  return false;
+/** A picker checks many candidates against the same confirmed relationships. */
+export function descendantCheck(workspaces: WorkspaceInfo[]) {
+  const parents = new Map(workspaces.map(space => [space.id, space.agentSpace?.parentWorkspaceId]));
+  return (descendant: string, ancestor: string): boolean => {
+    const seen = new Set<string>();
+    for (let parent = parents.get(descendant); parent && !seen.has(parent); parent = parents.get(parent)) {
+      if (parent === ancestor) return true;
+      seen.add(parent);
+    }
+    return false;
+  };
 }
