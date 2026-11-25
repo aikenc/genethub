@@ -514,7 +514,7 @@ export class Client {
       const pending = deferred<void>();
       void pending.promise.catch(() => {});
       let started = false;
-      const finish = (outcome: "ok" | "error" | "cancelled") => {
+      const finish = (outcome: string) => {
         if (!started) return;
         started = false;
         this.diagnostic("operation", { operation, requestId, phase: "finish", outcome });
@@ -600,7 +600,7 @@ export class Client {
         const error = controller.signal.reason ?? failure;
         active = undefined;
         pending.reject(error);
-        finish("error");
+        finish(errorName(error));
         const retryable = !(error instanceof ClientRequestTooLargeError) &&
           (!(error instanceof ProtocolError_) || error.detail.code === "internal");
         if (retryable && !this.stopped && !this.failure && this.state === "ready") {
