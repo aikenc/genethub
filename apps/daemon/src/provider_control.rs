@@ -242,6 +242,15 @@ fn check_owner(state: &Shared, record: &Record, session_id: &str, id: &str) -> R
     );
     validate(&record.receipt.draft)
 }
+async fn configured_provider(state: &Shared, provider: &str) -> Option<ProviderConfig> {
+    state.config.read().await.agents.providers.get(provider).cloned()
+}
+
+async fn has_pending_request(state: &Shared, session: &str, request: &str) -> Result<bool> {
+    Ok(state.sessions.pending_questions(session).await?.iter().any(|candidate|
+        candidate.id == request && candidate.kind == PermissionRequestKind::ProviderConfiguration))
+}
+
 async fn reconcile(state: &Shared, path: &Path, record: &mut Record) -> Result<()> {
     if record.receipt.validation.status == "verifying" {
         record.receipt.validation.status = "interrupted".into();
@@ -249,14 +258,7 @@ async fn reconcile(state: &Shared, path: &Path, record: &mut Record) -> Result<(
         save(path, record)?;
     }
     if record.receipt.state == "applying" {
-        let current = state
-            .config
-            .read()
-            .await
-            .agents
-            .providers
-            .get(&record.receipt.draft.provider_id)
-            .cloned();
+        let current = configured_provider(state, &record.receipt.draft.provider_id).await;
         record.receipt.state = if record.expected.as_deref() == Some(digest(&current)?.as_str()) {
             "saved"
         } else {
@@ -274,13 +276,7 @@ async fn continue_session(state: &Shared, record: &Record) -> Result<()> {
     }
     let id = format!("provider-{}", record.receipt.action_id);
     // Active stop/close removes the card: it must not recreate the obligation.
-    if !state
-        .sessions
-        .pending_questions(&record.receipt.session_id)
-        .await?
-        .iter()
-        .any(|r| r.id == id && r.kind == PermissionRequestKind::ProviderConfiguration)
-    {
+    if !has_pending_request(state, &record.receipt.session_id, &id).await? {
         return Ok(());
     }
     state
@@ -302,14 +298,7 @@ async fn continue_session(state: &Shared, record: &Record) -> Result<()> {
 }
 
 async fn verify_record(state: &Shared, path: &Path, record: &mut Record) -> Result<()> {
-    let config = state
-        .config
-        .read()
-        .await
-        .agents
-        .providers
-        .get(&record.receipt.draft.provider_id)
-        .cloned();
+    let config = configured_provider(state, &record.receipt.draft.provider_id).await;
     ensure!(
         Some(digest(&config)?) == record.expected,
         "provider changed after this receipt; prepare a fresh operation"
@@ -324,14 +313,7 @@ async fn verify_record(state: &Shared, path: &Path, record: &mut Record) -> Resu
         &config.unwrap_or_default(),
     )
     .await;
-    let current = state
-        .config
-        .read()
-        .await
-        .agents
-        .providers
-        .get(&record.receipt.draft.provider_id)
-        .cloned();
+    let current = configured_provider(state, &record.receipt.draft.provider_id).await;
     if Some(digest(&current)?) != record.expected {
         record.receipt.validation = ProviderValidation {
             status: "stale".into(),
@@ -396,14 +378,7 @@ pub(crate) async fn execute(
                         "this Session already has 64 provider operations"
                     );
                 }
-                let original = state
-                    .config
-                    .read()
-                    .await
-                    .agents
-                    .providers
-                    .get(&draft.provider_id)
-                    .cloned();
+                let original = configured_provider(state, &draft.provider_id).await;
                 let old = original.clone().unwrap_or_default();
                 let resolved = crate::provider::resolve(&draft.provider_id, &old);
                 let replaces_endpoint = original.is_some()
@@ -436,15 +411,7 @@ pub(crate) async fn execute(
             }
             let record = record.as_mut().expect("created");
             if record.receipt.state == "pending" {
-                let pending = state
-                    .sessions
-                    .pending_questions(session_id)
-                    .await?
-                    .iter()
-                    .any(|request| {
-                        request.id == format!("provider-{id}")
-                            && request.kind == PermissionRequestKind::ProviderConfiguration
-                    });
+                let pending = has_pending_request(state, session_id, &format!("provider-{id}")).await?;
                 if record.presented && !pending {
                     record.receipt.state = "rejected".into();
                     record.decision = Some(false);
