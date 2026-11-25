@@ -2627,41 +2627,6 @@ impl SessionManager {
             .await
     }
 
-    pub async fn blob(&self, session_id: &str, blob: &BlobRef) -> Result<BlobPayload> {
-        let live = self.live(session_id).await?;
-        let meta = live.meta.lock().await.clone();
-        if let Some(payload) = self.store.get_blob(&meta.workspace_id, &meta.id, blob)? {
-            return Ok(payload);
-        }
-        // A locator alone is not authority to read a parent's blob bucket.
-        // It must appear in a round visible within this fork's boundary.
-        for view in self.round_views(&live).await {
-            let Some((workspace_id, owner_id)) = &view.source else {
-                continue;
-            };
-            for summary in self
-                .store
-                .load_trunk_index(workspace_id, owner_id, view.ord)?
-            {
-                let trunk = self
-                    .store
-                    .load_trunk(workspace_id, owner_id, view.ord, &summary)?;
-                if trunk
-                    .batches
-                    .iter()
-                    .flat_map(|batch| &batch.blobs)
-                    .any(|row| row.blob.as_ref().is_some_and(|reference| reference == blob))
-                {
-                    return self
-                        .store
-                        .get_blob(workspace_id, owner_id, blob)?
-                        .ok_or_else(|| anyhow!("no such blob: {}", blob.id));
-                }
-            }
-        }
-        Err(anyhow!("no such blob: {}", blob.id))
-    }
-
     /// Reads only visible trunks, in locator order. A missing trunk fails the whole batch.
     pub async fn round_trunks(
         &self,
@@ -2696,20 +2661,38 @@ impl SessionManager {
         Ok(trunks)
     }
 
-    /// Batch variant of `blob`: same per-blob semantics in request order,
-    /// all-or-nothing like `round_trunks`.
+    /// Resolves an ordered set of locators through the session's visible object window.
     pub async fn blobs(&self, session_id: &str, blobs: &[BlobRef]) -> Result<Vec<BlobPayload>> {
-        if blobs.len() > MAX_BATCH_GET {
-            bail!(
-                "batch too large: {} blobs (max {MAX_BATCH_GET})",
-                blobs.len()
-            );
+        ensure!(blobs.len() <= MAX_BATCH_GET, "batch too large: {} blobs (max {MAX_BATCH_GET})", blobs.len());
+        if blobs.is_empty() { return Ok(Vec::new()); }
+
+        let live = self.live(session_id).await?;
+        let workspace = live.meta.lock().await.workspace_id.clone();
+        let mut payloads: Vec<_> = blobs.iter()
+            .map(|blob| self.store.get_blob(&workspace, session_id, blob))
+            .collect::<Result<_>>()?;
+        let mut missing = payloads.iter().filter(|payload| payload.is_none()).count();
+        if missing != 0 {
+            // A parent's blob bucket can only supply references in captured rounds.
+            'views: for view in self.round_views(&live).await {
+                let Some((workspace, owner)) = view.source else { continue; };
+                for summary in self.store.load_trunk_index(&workspace, &owner, view.ord)? {
+                    let trunk = self.store.load_trunk(&workspace, &owner, view.ord, &summary)?;
+                    for visible in trunk.batches.iter().flat_map(|batch| &batch.blobs).filter_map(|row| row.blob.as_ref()) {
+                        for (requested, payload) in blobs.iter().zip(&mut payloads) {
+                            if payload.is_some() || visible != requested { continue; }
+                            *payload = Some(self.store.get_blob(&workspace, &owner, visible)?
+                                .ok_or_else(|| anyhow!("no such blob: {}", visible.id))?);
+                            missing -= 1;
+                        }
+                        if missing == 0 { break 'views; }
+                    }
+                }
+            }
         }
-        let mut payloads = Vec::with_capacity(blobs.len());
-        for blob in blobs {
-            payloads.push(self.blob(session_id, blob).await?);
-        }
-        Ok(payloads)
+        payloads.into_iter().zip(blobs)
+            .map(|(payload, blob)| payload.ok_or_else(|| anyhow!("no such blob: {}", blob.id)))
+            .collect()
     }
 
     pub(crate) async fn open_live(&self, session_id: &str) -> Result<(u64, LiveReader<LiveDelta>)> {
@@ -12226,8 +12209,8 @@ mod tests {
             .blob
             .clone()
             .expect("the compact blob row addresses source content");
-        let payload = sessions.blob("s1", &reference).await.unwrap();
-        assert!(payload.value.to_string().contains("raw source content"));
+        let payloads = sessions.blobs("s1", &[reference]).await.unwrap();
+        assert!(payloads[0].value.to_string().contains("raw source content"));
     }
 
     #[tokio::test]
@@ -12431,6 +12414,60 @@ mod tests {
         let mut tampered = first.clone();
         tampered.id = "0".repeat(tampered.id.len());
         assert!(sessions.blobs("s1", &[first, tampered]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_blob_batch_reads_only_captured_rounds_of_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, _events, _) = wired(dir.path()).await;
+        let store = &sessions.store;
+        let write_parent = |ord, turn: &str| {
+            let blob = store.put_blob("w1", "s1", serde_json::json!({ "turn": turn })).unwrap();
+            let item = TimelineItem::Reasoning {
+                id: format!("work-{ord}"), text: "Read configuration".into(), received_at_ms: None,
+            };
+            let mut trunk = rounds::trunks_from_items(&[item]).pop().unwrap();
+            trunk.batches[0].blobs[0].blob = Some(blob.clone());
+            let round = RoundRecord {
+                schema_version: rounds::SCHEMA_VERSION,
+                round_id: format!("ancestor-{ord}"),
+                ord,
+                user_item_id: None,
+                started_at_ms: i64::from(ord),
+                ended_at_ms: i64::from(ord) + 1,
+                outcome: Some(RoundOutcome::Completed),
+                adapter_turn_ids: vec![turn.into()],
+                blocked_ms: 0,
+                synthesized: false,
+                trunk_count: 1,
+                user_preview: None,
+            };
+            store.append_round("w1", "s1", &round).unwrap();
+            store.write_trunk_for_round("w1", "s1", ord, Some(&round.round_id), &HashMap::new(), &trunk).unwrap();
+            blob
+        };
+        let inherited = write_parent(0, "source-turn");
+        let hidden = write_parent(1, "uncaptured");
+        let child = SessionMeta {
+            id: "s-child".into(),
+            lineage: Some(SessionLineage {
+                source_session_id: "s1".into(),
+                source_turn_id: "source-turn".into(),
+                source_agent_id: "genet".into(),
+                method: ForkMethod::NativeCheckpoint,
+                context: None,
+            }),
+            ..meta()
+        };
+        store.save_meta(&child).unwrap();
+        store.append_chat_items("w1", &child.id, &completed_turn(None)).unwrap();
+        let local = store.put_blob("w1", &child.id, serde_json::json!({ "child": true })).unwrap();
+
+        let payloads = sessions.blobs(&child.id, &[inherited.clone(), local.clone(), inherited]).await.unwrap();
+        assert_eq!(payloads[0].value, serde_json::json!({ "turn": "source-turn" }));
+        assert_eq!(payloads[1].value, serde_json::json!({ "child": true }));
+        assert_eq!(payloads[2], payloads[0]);
+        assert!(sessions.blobs(&child.id, &[local, hidden]).await.is_err());
     }
 
     /// The proposal's central claim: an approval mid-turn is not a new round,
