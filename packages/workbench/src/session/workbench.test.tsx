@@ -2826,7 +2826,7 @@ describe("the controls offered to the user", () => {
   });
 
   it("collapses an expanded saved draft when the main composer receives focus", async () => {
-    render(<Composer {...composerProps({ drafts: [{ id: "d1", text: "稍后修改", attachments: [] }] })} />);
+    render(<Composer {...composerProps({ drafts: [{ id: "d1", version: "draft-version-1", text: "稍后修改", attachments: [] }] })} />);
 
     await userEvent.click(screen.getByRole("button", { name: "稍后修改" }));
     expect(screen.getByRole("textbox", { name: "编辑草稿 稍后修改" })).toBeInTheDocument();
@@ -2835,7 +2835,7 @@ describe("the controls offered to the user", () => {
   });
 
   it("shows a saved GIF as a thumbnail and opens it in the attachment viewer", async () => {
-    render(<Composer {...composerProps({ drafts: [{ id: "d1", text: "动图参考", attachments: [{ name: "demo.gif", mime: "image/gif", dataBase64: "R0lGODlhAQABAIAAAAUEBA==" }] }] })} />);
+    render(<Composer {...composerProps({ drafts: [{ id: "d1", version: "draft-version-1", text: "动图参考", attachments: [{ name: "demo.gif", mime: "image/gif", dataBase64: "R0lGODlhAQABAIAAAAUEBA==" }] }] })} />);
 
     await userEvent.click(screen.getByRole("button", { name: /^动图参考/ }));
     expect(screen.getByAltText("demo.gif")).toBeInTheDocument();
@@ -2874,13 +2874,13 @@ describe("the controls offered to the user", () => {
 
   it("selects multiple saved drafts, sends them in display order, then removes them", async () => {
     const onSend = vi.fn(async () => {});
-    const onReplaceDrafts = vi.fn(async () => true);
+    const onRemoveDrafts = vi.fn(async () => true);
     render(<Composer {...composerProps({
       onSend,
-      onReplaceDrafts,
+      onRemoveDrafts,
       drafts: [
-        { id: "d1", text: "第一条", attachments: [] },
-        { id: "d2", text: "第二条", attachments: [] },
+        { id: "d1", version: "draft-version-1", text: "第一条", attachments: [] },
+        { id: "d2", version: "draft-version-2", text: "第二条", attachments: [] },
       ],
     })} />);
 
@@ -2889,18 +2889,21 @@ describe("the controls offered to the user", () => {
     await userEvent.click(screen.getByRole("button", { name: "发送" }));
 
     expect(onSend).toHaveBeenCalledWith("第一条\n\n第二条", []);
-    expect(onReplaceDrafts).toHaveBeenCalledWith([]);
+    expect(onRemoveDrafts).toHaveBeenCalledWith([
+      expect.objectContaining({ id: "d1", version: "draft-version-1" }),
+      expect.objectContaining({ id: "d2", version: "draft-version-2" }),
+    ]);
   });
 
   it("hides selected drafts as soon as send starts", async () => {
     let release: (saved: boolean) => void = () => {};
-    const onReplaceDrafts = vi.fn(() => new Promise<boolean>((resolve) => {
+    const onRemoveDrafts = vi.fn(() => new Promise<boolean>((resolve) => {
       release = resolve;
     }));
     render(<Composer {...composerProps({
       onSend: vi.fn(async () => {}),
-      onReplaceDrafts,
-      drafts: [{ id: "d1", text: "马上发出", attachments: [] }],
+      onRemoveDrafts,
+      drafts: [{ id: "d1", version: "draft-version-1", text: "马上发出", attachments: [] }],
     })} />);
 
     const sending = userEvent.click(screen.getByRole("button", { name: "发送" }));
@@ -2968,7 +2971,7 @@ describe("the controls offered to the user", () => {
 
   it("keeps text-only drafts from older peers usable when attachments are absent", async () => {
     const onSend = vi.fn(async () => {});
-    const legacyDraft = { id: "legacy", text: "旧草稿仍可继续" } as unknown as
+    const legacyDraft = { version: "draft-version-1", id: "legacy", text: "旧草稿仍可继续" } as unknown as
       NonNullable<ComponentProps<typeof Composer>["drafts"]>[number];
     render(<Composer {...composerProps({ onSend, drafts: [legacyDraft] })} />);
 

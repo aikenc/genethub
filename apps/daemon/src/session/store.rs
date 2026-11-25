@@ -3693,16 +3693,15 @@ pub fn title_from(text: &str) -> Option<String> {
 /// Session name for a prompt. A forward is named after its source sessions,
 /// `转发自「原会话名」`, instead of the envelope tag on the first line.
 pub fn prompt_title(text: &str) -> Option<String> {
-    let names = forward_source_names(text);
-    if names.is_empty() {
-        return title_from(text);
-    }
-    let labeled = names
-        .into_iter()
-        .map(|name| format!("「{name}」"))
-        .collect::<Vec<_>>()
-        .join("、");
-    title_from(&format!("转发自{labeled}"))
+    forwarded_title(forward_source_names(text).iter().map(String::as_str))
+        .and_then(|title| title_from(&title))
+        .or_else(|| title_from(text))
+}
+
+pub(super) fn forwarded_title<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let labeled = names.into_iter().map(str::trim).filter(|name| !name.is_empty())
+        .map(|name| format!("「{name}」")).collect::<Vec<_>>().join("、");
+    (!labeled.is_empty()).then(|| format!("转发自{labeled}"))
 }
 
 fn forward_source_names(text: &str) -> Vec<String> {

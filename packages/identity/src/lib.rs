@@ -23,7 +23,7 @@
 /// WebProtocol version spoken by Web/CLI clients. It deliberately does not
 /// inherit the binary carrier version: either side may evolve without turning
 /// a protocol adapter into a data-plane upgrade.
-pub const WEB_PROTOCOL_VERSION: u32 = 67;
+pub const WEB_PROTOCOL_VERSION: u32 = 68;
 
 /// Generation of the binary carrier that frames the typed protocol above.
 ///

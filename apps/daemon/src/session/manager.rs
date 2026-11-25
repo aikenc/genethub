@@ -18,7 +18,7 @@ use genehub_proto::{
     PermissionOutcome, PermissionRequest, PermissionRequestKind, ProbeState, RetrievalCapability,
     RoundLayer, RoundLayerOutcome, RoundSummary, RoundTrunk, SessionAgentTarget,
     SessionArtifactBundle, SessionArtifactFile, SessionArtifactUpload, SessionContext,
-    SessionEvent, SessionImportCandidate, SessionImportListing, SessionImportSource,
+    SessionDraft, SessionDraftEdit, SessionDraftRow, SessionEvent, SessionImportCandidate, SessionImportListing, SessionImportSource,
     SessionInspection, SessionLineage, SessionMetaPatch, SessionNarrativePage, SessionReadSource,
     SessionRoundPage, SessionRuntimeChange, SessionSnapshot, SessionStatus, SessionSummary,
     TimelineItem, ToolStatus, TrunkLocator, TurnErrorCode, TurnOutcome, TurnStats, Usage,
@@ -1807,11 +1807,16 @@ impl SessionManager {
         self.store.session_counts(workspace).await
     }
 
-    async fn project_list_row(&self, meta: &mut SessionMeta) -> SessionSummary {
-        self.store.repair_catalog_noise_title(meta, None);
+    async fn project_catalog_row(&self, meta: &SessionMeta, repair_title: bool) -> Result<genehub_proto::CatalogSessionRow> {
+        let mut repaired;
+        let meta = if repair_title {
+            repaired = meta.clone();
+            self.store.repair_catalog_noise_title(&mut repaired, None);
+            &repaired
+        } else { meta };
         let mut summary = self.project_meta(meta).await;
         lean_summary(&mut summary);
-        summary
+        summary_row(summary)
     }
 
     /// Project existing execution and collaboration facts without reading message bodies.
@@ -1990,14 +1995,7 @@ impl SessionManager {
         for meta in self.store.catalog_metadata_keys(&candidates) {
             budget.checkpoint().await;
             let identity = meta.catalog_ref();
-            let summary = if head.contains(&identity) {
-                self.project_list_row(&mut (*meta).clone()).await
-            } else {
-                let mut summary = self.project_meta(&meta).await;
-                lean_summary(&mut summary);
-                summary
-            };
-            let row = summary_row(summary)?;
+            let row = self.project_catalog_row(&meta, head.contains(&identity)).await?;
             let key = serde_json::to_string(&["session", &meta.workspace_id, &meta.id])?;
             if !self.store.confirmed_metadata(&identity).is_some_and(|current| Arc::ptr_eq(&meta, &current)) {
                 selected.retain(key);
@@ -2126,25 +2124,13 @@ impl SessionManager {
                 activity_revision,
             )
         });
-        if active_only {
-            tracing::debug!(
-                event = "session_activity_page_served",
-                continuation = cursor.is_some(),
-                more = next_cursor.is_some(),
-                rows = records.len(),
-                "activity page prepared"
-            );
-        }
         let mut rows = Vec::with_capacity(records.len());
-        for (mut meta, summary) in records {
-            let summary = match summary {
-                Some(summary) => summary,
-                None => {
-                    budget.checkpoint().await;
-                    self.project_list_row(&mut meta).await
-                }
-            };
-            rows.push(summary_row(summary)?);
+        for (meta, summary) in records {
+            budget.checkpoint().await;
+            rows.push(match summary {
+                Some(summary) => summary_row(summary)?,
+                None => self.project_catalog_row(&meta, true).await?,
+            });
         }
         let etag = object_version(&(
             &request.workspace_id,
@@ -2170,7 +2156,7 @@ impl SessionManager {
     }
 
     pub async fn snapshot(&self, session_id: &str) -> Result<SessionSnapshot> {
-        self.history_snapshot(session_id, None, None, None).await
+        self.history_snapshot(session_id, None, None).await
     }
 
     /// The same history cut serves views and live admission.
@@ -2179,38 +2165,21 @@ impl SessionManager {
         session_id: &str,
         recent_rounds: Option<u32>,
         before_item_id: Option<&str>,
-        expand_last_round: Option<bool>,
     ) -> Result<SessionSnapshot> {
         let live = self.live(session_id).await?;
         let _owner = live.execution.lock().await;
         let mut snapshot = live.snapshot_fields().await;
-        if recent_rounds.is_none() && expand_last_round.is_none() {
+        let Some(limit) = recent_rounds else {
             snapshot.items = live.items.lock().await.ordered().cloned().collect();
             return Ok(snapshot);
-        }
+        };
         // The conversation CLI only needs the current status and live cut.
-        if recent_rounds == Some(0) && before_item_id.is_none() && expand_last_round != Some(true) {
+        if limit == 0 && before_item_id.is_none() {
             return Ok(snapshot);
         }
         let views = self.round_views(&live).await;
-        {
-            let items = live.items.lock().await;
-            if let Some(limit) = recent_rounds {
-                Self::select_history_window(&mut snapshot, &views, &items, limit, before_item_id)?;
-            } else {
-                snapshot.rounds = Some(views.iter().map(|view| view.summary.clone()).collect());
-                snapshot.items = items
-                    .ordered()
-                    .filter(|item| !store::is_work_item(item))
-                    .cloned()
-                    .collect();
-            }
-        }
-        if let (Some(true), Some(last)) = (expand_last_round, views.last()) {
-            snapshot.expanded_round = Some(Box::new(
-                self.build_round_layer(&live, last, None, 20, true).await?,
-            ));
-        }
+        let items = live.items.lock().await;
+        Self::select_history_window(&mut snapshot, &views, &items, limit, before_item_id)?;
         Ok(snapshot)
     }
 
@@ -3479,36 +3448,58 @@ impl SessionManager {
         Ok(adapter.catalog(providers).await)
     }
 
-    pub async fn drafts(&self, session_id: &str) -> Result<Vec<genehub_proto::SessionDraft>> {
+    pub async fn drafts(&self, session_id: &str) -> Result<Vec<SessionDraftRow>> {
         let live = self.live(session_id).await?;
-        let drafts = live.meta.lock().await.drafts.clone();
-        Ok(drafts)
+        let meta = live.meta.lock().await;
+        let confirmed = self.store.confirmed_metadata(&meta.catalog_ref());
+        confirmed.as_deref().unwrap_or(&meta).drafts.iter().map(|draft| {
+            Ok(SessionDraftRow { draft: draft.clone(), version: object_version(draft)? })
+        }).collect()
     }
 
-    /// Replaces the small ordered set in one write so selection, edits and
-    /// deletes cannot leave half-applied composer state on disk.
-    pub async fn replace_drafts(
-        &self,
-        session_id: &str,
-        drafts: Vec<genehub_proto::SessionDraft>,
-    ) -> Result<()> {
-        if drafts.len() > 5 {
-            anyhow::bail!("a session supports at most 5 drafts");
-        }
-        let mut ids = std::collections::HashSet::new();
-        for draft in &drafts {
-            if draft.id.trim().is_empty() || !ids.insert(draft.id.as_str()) {
-                anyhow::bail!("draft ids must be non-empty and unique");
-            }
-            if draft.text.trim().is_empty() && draft.attachments.is_empty() {
-                anyhow::bail!("a draft needs text or an attachment");
-            }
-        }
+    pub(crate) async fn edit_drafts(&self, session_id: &str, change: SessionDraftEdit) -> Result<()> {
         let live = self.live(session_id).await?;
-        live.edit_meta(|next| {
-            next.drafts = drafts;
-            next.updated_at_ms = now_ms();
-        }).await
+        let mut current = live.meta.lock().await;
+        let confirmed = self.store.confirmed_metadata(&current.catalog_ref());
+        let known = confirmed.as_deref().unwrap_or(&current);
+        let mut next = current.clone();
+        next.drafts.clone_from(&known.drafts);
+        match change {
+            SessionDraftEdit::Save { draft, version, name_session } => {
+                ensure!(!draft.id.trim().is_empty(), "draft ids must be non-empty");
+                ensure!(!draft.text.trim().is_empty() || !draft.attachments.is_empty(), "a draft needs text or an attachment");
+                if let Some(existing) = next.drafts.iter_mut().find(|row| row.id == draft.id) {
+                    if *existing == draft { return Ok(()); }
+                    if version.as_deref() != Some(object_version(existing)?.as_str()) { return Err(DraftConflict.into()); }
+                    *existing = draft;
+                } else {
+                    if version.is_some() { return Err(DraftConflict.into()); }
+                    ensure!(next.drafts.len() < 5, "每个会话最多保存 5 条草稿");
+                    next.drafts.push(draft);
+                    if name_session {
+                        next.title.clone_from(&known.title);
+                        next.title_locked = known.title_locked;
+                        if known.title.is_none() || known.title == draft_title(&known.drafts) {
+                            if let Some(title) = draft_title(&next.drafts) {
+                                next.title = Some(title);
+                                next.title_locked = true;
+                            }
+                        }
+                    }
+                }
+            }
+            SessionDraftEdit::Remove { versions } => {
+                for (id, version) in versions {
+                    if let Some(index) = next.drafts.iter().position(|draft| draft.id == id) {
+                        if object_version(&next.drafts[index])? != version { return Err(DraftConflict.into()); }
+                        next.drafts.remove(index);
+                    }
+                }
+            }
+        }
+        if next.drafts == known.drafts { return Ok(()); }
+        next.updated_at_ms = now_ms();
+        live.commit_meta(&mut current, next)
     }
 
     pub async fn preview_annotations(
@@ -4869,6 +4860,17 @@ fn coverage_for_meta(meta: &SessionMeta, retained_items: usize) -> HistoryCovera
         })
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("这条草稿已在其他窗口更新，请核对后重试")]
+pub(crate) struct DraftConflict;
+
+fn draft_title(drafts: &[SessionDraft]) -> Option<String> {
+    let names = drafts.iter().filter_map(|draft| draft.forward.as_ref()).map(|source| {
+        source.source_title.as_deref().filter(|title| !title.trim().is_empty()).unwrap_or(&source.source_session_id)
+    });
+    store::forwarded_title(names).and_then(|title| normalize_session_title(&title))
+}
+
 impl Live {
     fn commit_meta(&self, published: &mut LiveMeta, next: SessionMeta) -> Result<()> {
         self.store.save_meta(&next)?;
@@ -5118,7 +5120,6 @@ impl Live {
             seq: self.events.revision(),
             pending_permissions,
             rounds: None,
-            expanded_round: None,
             history_before: None,
             history_windowed: None,
             history_excerpt_ids: None,
@@ -7735,23 +7736,21 @@ mod tests {
             forward: None,
         };
 
-        sessions
-            .replace_drafts("s1", vec![draft.clone()])
-            .await
-            .unwrap();
+        let save = |draft| SessionDraftEdit::Save { draft, version: None, name_session: false };
+        sessions.edit_drafts("s1", save(draft.clone())).await.unwrap();
         assert_eq!(sessions.metadata_summary("s1").await.unwrap().draft_count, Some(1));
-
+        sessions.close("s1").await.unwrap();
+        drop(sessions);
         let restarted = manager(workspace.path());
-        assert_eq!(restarted.drafts("s1").await.unwrap(), vec![draft.clone()]);
-        let too_many = (0..6)
-            .map(|index| genehub_proto::SessionDraft {
-                id: format!("draft-{index}"),
-                text: index.to_string(),
-                attachments: vec![],
-                forward: None,
-            })
-            .collect();
-        assert!(restarted.replace_drafts("s1", too_many).await.is_err());
+        assert_eq!(restarted.drafts("s1").await.unwrap()[0].draft, draft);
+        for index in 2..=5 {
+            let mut row = draft.clone();
+            row.id = format!("draft-{index}");
+            restarted.edit_drafts("s1", save(row)).await.unwrap();
+        }
+        let mut excess = draft;
+        excess.id = "draft-6".into();
+        assert!(restarted.edit_drafts("s1", save(excess)).await.is_err());
     }
 
     #[tokio::test]
@@ -12218,16 +12217,15 @@ mod tests {
         })
         .await;
 
-        let snapshot = sessions.history_snapshot("s1", None, None, Some(true)).await.unwrap();
+        let snapshot = sessions.history_snapshot("s1", Some(10), None).await.unwrap();
         assert!(snapshot.items.iter().all(|item| !matches!(
             item,
             TimelineItem::ToolCall { .. } | TimelineItem::Reasoning { .. }
         )));
         let rounds = snapshot.rounds.expect("session layer includes rounds");
         assert_eq!(rounds.len(), 1);
-        let expanded = snapshot
-            .expanded_round
-            .expect("the requested last round is prefetched");
+        let expanded = sessions.observed_latest_round("s1").await.unwrap()
+            .expect("the confirmed last round has its recent trunk and detail");
         assert_eq!(expanded.trunks.len(), 1);
         assert_eq!(expanded.trunks[0].batches.len(), 1);
         let trunk = expanded

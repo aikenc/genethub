@@ -21,7 +21,6 @@ fn main() -> Result<(), ts_rs::ExportError> {
     AssetPreviewKind::export_all_to(dir)?;
     AssetPreviewMetadata::export_all_to(dir)?;
     AssetPreviewError::export_all_to(dir)?;
-    AgentCapability::export_all_to(dir)?;
     Capabilities::export_all_to(dir)?;
     ModelInfo::export_all_to(dir)?;
     ModeInfo::export_all_to(dir)?;

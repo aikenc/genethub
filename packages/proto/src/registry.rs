@@ -64,7 +64,7 @@ macro_rules! native_sync_views {
             "round.trunk.read" => (TrunksQuery, round_trunks, "trunks", true; &[("", &["/summary/index"])]);
             "session.importList" => (ImportQuery, session_import_candidates, "listing", true; &[("sources", &["/agentId"])]);
             "workspace.sessionCounts" => (WorkspaceQuery, session_counts, "counts", false);
-            "session.drafts" => (SessionQuery, (session drafts) => Vec<SessionDraft>, "drafts", true, SessionWatch: session; &[("", &["/id"])]);
+            "session.drafts" => (SessionQuery, (session drafts) => Vec<$crate::SessionDraftRow>, "drafts", true, SessionWatch: session; &[("", &["/id"])]);
             "session.previewAnnotations.get" => (SessionQuery, (session preview_annotations) => PreviewReviewDraft, "review", true, SessionWatch: session; &[("annotations", &["/id"])]);
             "round.trunk.list" => (RoundLayerQuery, round_layer, "layer", true; &[("trunks", &["/index"])]);
             "round.latest" => (SessionQuery, (session observed_latest_round) => Option<$crate::RoundLayer>, "layer", true, SessionWatch: session; &[("trunks", &["/index"])]);
@@ -151,7 +151,7 @@ macro_rules! native_sync_actions {
             "session.import" => (SessionImport, SessionImportArgs, import_session, "", false => SessionSummary);
             "session.close" => (SessionClose, SessionQuery, close_session, "", false => ());
             "session.delete" => (SessionDelete, SessionQuery, delete_session, "", false => ());
-            "session.drafts.replace" => (SessionDraftsReplace, SessionDraftsArgs, replace_session_drafts, "", false => ());
+            "session.drafts.edit" => (SessionDraftsEdit, SessionDraftsArgs, edit_session_drafts, "", false => ());
             "preview.feedback" => (PreviewFeedback, Box<PreviewFeedbackRequest>, preview_feedback, "", false [preview] => PreviewFeedbackResponse);
             "session.previewAnnotations.edit" => (SessionPreviewAnnotationsEdit, SessionPreviewEditArgs, edit_preview_annotations, "", true => ());
             "session.artifact.begin" => (SessionArtifactBegin, SessionArtifactBegin, begin_artifact, "", false => SessionArtifactUpload);

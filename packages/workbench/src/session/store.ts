@@ -22,6 +22,7 @@ import type {
   SessionNarrativePage,
   SessionImportListing,
   SessionDraft,
+  SessionDraftRow,
   SessionAgentTarget,
   SessionSummary,
   SpeechRuntimeStatus,
@@ -61,7 +62,6 @@ import {
   withRuntimePreference,
   withSelectedTags,
 } from "./capability-preferences";
-import { forwardedFromNames } from "./forwardCapsule";
 import {
   apply,
   emptyTimeline,
@@ -181,6 +181,16 @@ export type ForwardDraft = {
   /** Inlined image thumbs that travel with the capsule on send. */
   attachments?: Attachment[];
 };
+
+function savedDraft(text: string, attachments: Attachment[], forward: ForwardDraft | null): SessionDraft {
+  return {
+    id: `draft-${crypto.randomUUID()}`, text, attachments,
+    forward: forward ? {
+      sourceSessionId: forward.sourceSessionId, sourceTitle: forward.sourceTitle || undefined,
+      itemCount: forward.itemCount, estimatedTokens: forward.estimatedTokens,
+    } : undefined,
+  };
+}
 
 const forwardMemory = new Map<string, ForwardDraft | null>();
 function forwardKey(state: Pick<WorkbenchState, "client" | "activeSessionId" | "draft">, id?: string): string {
@@ -441,8 +451,8 @@ interface WorkbenchState {
   /** Parks (or clears, with `null`) the forward capsule on a composer. */
   setForwardDraft(draft: ForwardDraft | null): Promise<void>;
   saveComposerDraft(text: string, attachments: Attachment[], videoFiles?: File[], files?: File[]): Promise<boolean>;
-  replaceSessionDrafts(drafts: SessionDraft[]): Promise<boolean>;
-  updateSessionDraft(draft: SessionDraft, videoFiles?: File[], files?: File[]): Promise<boolean>;
+  removeSessionDrafts(drafts: SessionDraftRow[]): Promise<boolean>;
+  updateSessionDraft(draft: SessionDraftRow, videoFiles?: File[], files?: File[]): Promise<boolean>;
   /** Drops sent preview notes without a revision, so notes added during send stay. */
   consumePreviewAnnotations(ids: string[]): Promise<boolean>;
   /** Shows (or clears, with `null`) the completed-work banner. */
@@ -1317,33 +1327,10 @@ return create<WorkbenchState>((set, get) => ({
       if (!sessionId) sessionId = await start(get, set, null);
       if (!sessionId) throw new Error("无法创建用于保存转发草稿的会话");
       const client = require_(get().client);
-      const drafts = await client.readScope<SessionDraft[]>("session.drafts", { sessionId });
-      if (drafts.length >= 5) throw new Error("每个会话最多保存 5 条草稿");
-      const next: SessionDraft[] = [...drafts, {
-        id: `draft-${crypto.randomUUID()}`,
-        text: draft.capsule,
-        attachments: draft.attachments ?? [],
-        forward: {
-          sourceSessionId: draft.sourceSessionId,
-          ...(draft.sourceTitle ? { sourceTitle: draft.sourceTitle } : {}),
-          itemCount: draft.itemCount,
-          estimatedTokens: draft.estimatedTokens,
-        },
-      }];
-      await client.act("session.drafts.replace", { sessionId, drafts: next });
-      forwardMemory.delete(key);
-      if (get().client !== client) return;
-      set({ forwardDraft: null });
-      const sourceName = (item: SessionDraft) =>
-        item.forward ? [item.forward.sourceTitle || item.forward.sourceSessionId] : [];
-      const previousTitle = forwardedFromNames(
-        drafts.flatMap(sourceName),
-      );
-      const nextTitle = forwardedFromNames(next.flatMap(sourceName));
-      const currentTitle = readSessions(get()).find((entry) => entry.id === sessionId)?.title?.trim() || null;
-      if (nextTitle && (!currentTitle || currentTitle === previousTitle)) {
-        await get().renameSession(sessionId, nextTitle);
-      }
+      const saved = savedDraft(draft.capsule, draft.attachments ?? [], draft);
+      await client.act("session.drafts.edit", { sessionId, operation: "save", draft: saved, nameSession: true });
+      if (forwardMemory.get(key) === draft) forwardMemory.delete(key);
+      if (get().client === client && get().forwardDraft === draft) set({ forwardDraft: null });
     } catch (error) {
       reportError(set, error);
     }
@@ -1363,20 +1350,8 @@ return create<WorkbenchState>((set, get) => ({
       if (files.length > 0) savedAttachments = [...savedAttachments, ...await uploadChatFiles(get, sessionId, files)];
       if (!payload && savedAttachments.length === 0) return false;
       const source = require_(client);
-      const drafts = await source.readScope("session.drafts", { sessionId });
-      if (drafts.length >= 5) throw new Error("每个会话最多保存 5 条草稿");
-      const next = [...drafts, {
-        id: `draft-${crypto.randomUUID()}`,
-        text: payload,
-        attachments: savedAttachments,
-        ...(forward ? { forward: {
-          sourceSessionId: forward.sourceSessionId,
-          ...(forward.sourceTitle ? { sourceTitle: forward.sourceTitle } : {}),
-          itemCount: forward.itemCount,
-          estimatedTokens: forward.estimatedTokens,
-        } } : {}),
-      } satisfies SessionDraft];
-      await source.act("session.drafts.replace", { sessionId, drafts: next });
+      const draft = savedDraft(payload, savedAttachments, forward);
+      await source.act("session.drafts.edit", { sessionId, operation: "save", draft, nameSession: false });
       if (forward && get().client === client && get().forwardDraft === forward) await get().setForwardDraft(null);
       return true;
     } catch (error) {
@@ -1385,11 +1360,12 @@ return create<WorkbenchState>((set, get) => ({
     }
   },
 
-  async replaceSessionDrafts(drafts) {
+  async removeSessionDrafts(drafts) {
     const sessionId = get().activeSessionId;
     if (!sessionId) return false;
     try {
-      await require_(get().client).act("session.drafts.replace", { sessionId, drafts });
+      const versions = Object.fromEntries(drafts.map(({ id, version }) => [id, version]));
+      await require_(get().client).act("session.drafts.edit", { sessionId, operation: "remove", versions });
       return true;
     } catch (error) {
       reportError(set, error);
@@ -1409,7 +1385,7 @@ return create<WorkbenchState>((set, get) => ({
     }
   },
 
-  async updateSessionDraft(draft, videoFiles = [], files = []) {
+  async updateSessionDraft({ version, ...draft }, videoFiles = [], files = []) {
     const { activeSessionId: sessionId, client } = get();
     if (!sessionId) return false;
     try {
@@ -1418,10 +1394,7 @@ return create<WorkbenchState>((set, get) => ({
       const uploaded = [...uploadedVideos, ...uploadedFiles];
       const nextDraft = uploaded.length > 0 ? { ...draft, attachments: [...draft.attachments, ...uploaded] } : draft;
       const source = require_(client);
-      const drafts = await source.readScope("session.drafts", { sessionId });
-      await source.act("session.drafts.replace", {
-        sessionId, drafts: drafts.map(item => item.id === draft.id ? nextDraft : item),
-      });
+      await source.act("session.drafts.edit", { sessionId, operation: "save", draft: nextDraft, version, nameSession: false });
       return true;
     } catch (error) {
       reportError(set, error);

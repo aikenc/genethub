@@ -132,10 +132,6 @@ action_arguments! {
     SessionQuery {
         pub session_id: String,
     }
-    SessionDraftsArgs {
-        pub session_id: String,
-        pub drafts: Vec<crate::SessionDraft>,
-    }
     SessionSwitchAgentArgs {
         pub session_id: String,
         pub target: SessionAgentTarget,
@@ -145,11 +141,6 @@ action_arguments! {
         pub tags: Vec<String>,
         #[serde(default)]
         pub media_tags: Vec<String>,
-    }
-    SessionMetaUpdateArgs {
-        pub session_id: String,
-        #[serde(flatten)]
-        pub patch: SessionMetaPatch,
     }
     WorkspaceQuery {
         pub workspace_id: String,
@@ -545,6 +536,8 @@ pub struct SessionChange<Change> {
 }
 pub type SessionRuntimeArgs = SessionChange<SessionRuntimeChange>;
 pub type SessionPreviewEditArgs = SessionChange<PreviewAnnotationEdit>;
+pub type SessionDraftsArgs = SessionChange<crate::SessionDraftEdit>;
+pub type SessionMetaUpdateArgs = SessionChange<SessionMetaPatch>;
 
 /// Updates session metadata in one durable write. Label removals precede additions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

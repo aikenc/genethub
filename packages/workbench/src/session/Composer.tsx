@@ -4,7 +4,7 @@ import type {
   Attachment,
   CommandInfo,
   PreviewReviewDraft,
-  SessionDraft,
+  SessionDraftRow,
   SessionAgentTarget,
   SessionStatus,
 } from "@genehub/proto";
@@ -173,7 +173,7 @@ export function Composer({
   lastActivityAtMs,
   onSend,
   onSaveDraft,
-  onReplaceDrafts,
+  onRemoveDrafts,
   onConsumePreviewReview,
   onUpdateDraft,
   onInterrupt,
@@ -213,7 +213,7 @@ export function Composer({
   insertDraft?: ComposerDraftInsert | null;
   /** A forward capsule parked here, sent ahead of the user's own text. */
   forwardDraft?: ForwardDraft | null;
-  drafts?: SessionDraft[];
+  drafts?: SessionDraftRow[];
   /** The session's preview annotations, shown as one checkbox. Editing stays in Preview. */
   previewReview?: PreviewReviewDraft | null;
   /** Available only when the connected daemon advertises Speech Protocol v2. */
@@ -229,10 +229,10 @@ export function Composer({
   lastActivityAtMs?: number | null;
   onSend(text: string, attachments: Attachment[], videoFiles?: File[], files?: File[]): void | Promise<void>;
   onSaveDraft?(text: string, attachments: Attachment[], videoFiles?: File[], files?: File[]): Promise<boolean>;
-  onReplaceDrafts?(drafts: SessionDraft[]): Promise<boolean>;
+  onRemoveDrafts?(drafts: SessionDraftRow[]): Promise<boolean>;
   /** Removes the notes that were snapshotted into the message just sent. */
   onConsumePreviewReview?(ids: string[]): Promise<boolean>;
-  onUpdateDraft?(draft: SessionDraft, videoFiles?: File[], files?: File[]): Promise<boolean>;
+  onUpdateDraft?(draft: SessionDraftRow, videoFiles?: File[], files?: File[]): Promise<boolean>;
   onInterrupt(): void;
   onPickTarget?(target: SessionAgentTarget, filterTags: string[]): Promise<void> | void;
   /** Reports the complete overlay height in unzoomed layout pixels. */
@@ -496,7 +496,7 @@ export function Composer({
       return;
     }
     if (removing.size > 0) {
-      const saved = await onReplaceDrafts?.((drafts ?? []).filter((item) => !removing.has(item.id)));
+      const saved = await onRemoveDrafts?.(selectedDrafts);
       setHidingDraftIds(new Set());
       if (saved !== false) {
         setSelectedDraftIds((current) => {
@@ -842,7 +842,7 @@ export function Composer({
                       type="button"
                       aria-label={`移除草稿 ${label}`}
                       className="shrink-0 px-1.5 py-1 text-xs text-muted hover:text-fg"
-                      onClick={() => void onReplaceDrafts?.((drafts ?? []).filter((candidate) => candidate.id !== item.id))}
+                      onClick={() => void onRemoveDrafts?.([item])}
                     >移除</button>
                   </div>
                   {expanded ? (

@@ -1194,7 +1194,7 @@ export function App({
                         previewReview={previewReview}
                         onClearForwardDraft={() => void workbench.setForwardDraft(null)}
                         onSaveDraft={workbench.saveComposerDraft}
-                        onReplaceDrafts={workbench.replaceSessionDrafts}
+                        onRemoveDrafts={workbench.removeSessionDrafts}
                         onConsumePreviewReview={workbench.consumePreviewAnnotations}
                         onUpdateDraft={workbench.updateSessionDraft}
                         speech={

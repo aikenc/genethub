@@ -12,7 +12,7 @@ defineSpecialty({
   expectedDurationMs: 60000, timeoutMs: 180000,
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 1, browser: 1, pool: "browser" },
   surfaces: ["workbench-ui", "daemon", "agent-sdk", "browser-lifecycle"],
-  productInterfaces: ["@genehub/workbench", "session.create", "live", "session.page", "session.drafts.replace", "sync"],
+  productInterfaces: ["@genehub/workbench", "session.create", "live", "session.page", "session.drafts.edit", "sync"],
   requirements: [{ kind: "environment", env: "DISPLAY", format: "text" }],
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"], retention: true,
 }, async t => {
@@ -52,11 +52,15 @@ defineSpecialty({
     await page.getByRole("heading", { name: "生命周期 A", exact: true }).waitFor();
     await t.tools.waitUntil(async () => await consumers() === 1, 15000);
 
+    const sessionId = ids[0]!;
+    const id = "other-device-draft";
+    let version: string | undefined;
     const replaceDraft = async (text: string | null) => {
-      const result = await act(opened.client, "session.drafts.replace", {
-        sessionId: ids[0]!, drafts: text ? [{ id: "other-device-draft", text, attachments: [] }] : [],
-      });
+      const result = await act(opened.client, "session.drafts.edit", text === null
+        ? { sessionId, operation: "remove", versions: { [id]: version! } }
+        : { sessionId, operation: "save", draft: { id, text, attachments: [] }, version, nameSession: false });
       t.assertions.assert(result === null, "second connection could not write the durable draft");
+      version = (await opened.client.readScope("session.drafts", { sessionId })).find(row => row.id === id)?.version;
     };
     const draftButton = (text: string) => page.getByRole("checkbox", { name: `选择草稿 ${text}`, exact: true });
     await replaceDraft("远程写入草稿");

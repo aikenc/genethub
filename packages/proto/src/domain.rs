@@ -952,6 +952,29 @@ pub struct SessionDraftForward {
     pub estimated_tokens: u64,
 }
 
+/// A draft and its confirmation from the owning session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "index.ts")]
+pub struct SessionDraftRow {
+    #[serde(flatten)]
+    pub draft: SessionDraft,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "operation", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub enum SessionDraftEdit {
+    Save {
+        draft: SessionDraft,
+        #[ts(optional)]
+        version: Option<String>,
+        #[serde(default)]
+        name_session: bool,
+    },
+    Remove { versions: std::collections::BTreeMap<String, String> },
+}
+
 /// Workspace root a preview annotation is anchored to.
 ///
 /// The first landing only accepts `primary`. Other roots stay in the schema so
@@ -1300,14 +1323,6 @@ pub struct SessionSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub rounds: Option<Vec<RoundSummary>>,
-    /// The last round's recent trunk index and last trunk details, prefetched
-    /// in the same response for the unread/mobile-first-screen path.
-    // Boxed, which the wire never sees: most snapshots carry no expanded round,
-    // and inline it would make every reply — and so every frame on the uplink —
-    // pay for the widest one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "RoundLayer")]
-    pub expanded_round: Option<Box<RoundLayer>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1783,16 +1798,6 @@ pub enum UpdateDownload {
     },
     #[serde(rename_all = "camelCase")]
     Failed { version: String, message: String },
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub enum AgentCapability {
-    #[default]
-    Planning,
-    Coding,
-    Multimodal,
 }
 
 /// A deliberately coarse, comparable five-step cost level used by the

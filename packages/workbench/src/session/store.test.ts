@@ -2028,27 +2028,20 @@ describe("renaming and deleting a conversation", () => {
 
   it("names an untitled session when a forward is parked, before anything is sent", async () => {
     const untitled = { ...SESSION, id: "s-new", title: undefined };
-    const client = {
-      readScope: async () => [],
-      call: async (request: { type: string; payload?: { drafts?: unknown; title?: string } }) => {
-        if (request.type === "session.drafts.replace") return { type: "ack" };
-        return undefined;
-      },
-      act: async (name: string, args: { title: string }) =>
-        name === "session.updateMeta" ? { ...untitled, title: args.title } : undefined,
-      stream: fixtureTimeline(async () => ({
-        snapshot: { seq: 0, items: [], summary: untitled },
-        replayed: [],
-        reset: false,
-      }), async () => {}),
-
-    } as unknown as Client;
+    const published = { ...untitled, title: "转发自「给我编写一个小游戏来体验」" };
+    const client = stubClient();
+    const action = vi.fn(async () => {
+      client.publishSummary(published);
+      return null;
+    });
+    client.client.act = action as Client["act"];
     setWorkbenchFixture({
-      client,
+      client: client.client,
       sessions: [untitled],
       activeSessionId: "s-new",
       tabs: [{ id: "chat:s-new", kind: "chat", title: "新会话", sessionId: "s-new" }],
     });
+    await useWorkbench.getState().selectSession("s-new");
 
     await useWorkbench.getState().setForwardDraft({
       sessionId: "s-new",
@@ -2067,21 +2060,8 @@ describe("renaming and deleting a conversation", () => {
 
   it("does not rename a session that already has a name when a forward is parked", async () => {
     const named = { ...SESSION, id: "s-old", title: "既有会话" };
-    const asked: string[] = [];
-    const client = {
-      readScope: async () => [],
-      call: async (request: { type: string; payload?: { drafts?: unknown } }) => {
-        asked.push(request.type);
-        if (request.type === "session.drafts.replace") return { type: "ack" };
-        return undefined;
-      },
-      stream: fixtureTimeline(async () => ({
-        snapshot: { seq: 0, items: [], summary: named },
-        replayed: [],
-        reset: false,
-      }), async () => {}),
-
-    } as unknown as Client;
+    const asked = vi.fn(async () => null);
+    const client = { act: asked } as unknown as Client;
     setWorkbenchFixture({ client, sessions: [named], activeSessionId: "s-old" });
 
     await useWorkbench.getState().setForwardDraft({
@@ -2093,7 +2073,8 @@ describe("renaming and deleting a conversation", () => {
       sourceTitle: "另一段",
     });
 
-    expect(asked).not.toContain("session.updateMeta");
+    expect(asked).toHaveBeenCalledOnce();
+    expect(asked).toHaveBeenCalledWith("session.drafts.edit", expect.objectContaining({ nameSession: true }));
     expect(readSessions(useWorkbench.getState())[0]?.title).toBe("既有会话");
   });
 

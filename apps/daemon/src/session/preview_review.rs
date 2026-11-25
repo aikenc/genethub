@@ -1,6 +1,6 @@
 //! One preview-annotation draft per session, stored beside `meta.json`.
 //!
-//! Old clients rewrite `meta.json` through `session.drafts.replace`. Keeping
+//! Draft edits write `meta.json`. Keeping
 //! this draft in its own file means those clients cannot drop annotations they
 //! do not understand. Only the preview-annotation RPCs write the file, and
 //! they replace it under the session metadata lock with `expected_revision`.

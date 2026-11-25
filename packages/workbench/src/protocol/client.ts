@@ -255,7 +255,7 @@ interface Subscription {
   onEvent(event: TimelineUpdate): void;
   onResync(snapshot: SessionSnapshot): void;
   stopViews?: () => void;
-  query: LiveQuery;
+  query: TimelineStreamRequest["timeline"];
   stop(): void;
 }
 
@@ -264,7 +264,6 @@ export type TimelineEvent = Exclude<SessionEvent, {
 }> & { turnModelId?: string | null };
 export type TimelineUpdate = { seq: number; sessionId: string; event: TimelineEvent };
 
-type LiveQuery = TimelineStreamRequest["timeline"] & { expandLastRound: false };
 
 export type TimelineStreamRequest = {
   method: "live";
@@ -836,7 +835,7 @@ export class Client {
     const subscription: Subscription = {
       onEvent, onResync,
       resync: null, needsResync: false, initializing: true, retry: null, retryDelay: 250,
-      query: { ...timeline, expandLastRound: false },
+      query: timeline,
       stop: () => {
         this.subscriptions.delete(sessionId);
         signal?.removeEventListener("abort", subscription.stop);

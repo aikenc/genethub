@@ -3,7 +3,7 @@ use std::path::Path;
 use genehub_proto::{
     AccessReport, AgentSpaceChangePlan, AgentSpacePlanQuery, AgentSpaceReceiptQuery, BackgroundProcess, CallerAuthority, DeviceInventory,
     DirectoryListing, ErrorCode, FileAccessInfo, HubMachine, HubStatus, LogEntry, LogTail, PreviewReviewDraft, ProtocolError,
-    SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt, SessionDraft, SessionPagesQuery, SessionQuery, SessionSummary,
+    SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery, SessionQuery, SessionSummary,
     SpeechContextPack, SupportDiagnostics, WorkspaceInfo, WorkspaceQuery,
 };
 use serde::Deserialize;
@@ -351,7 +351,6 @@ struct SnapshotQuery {
     session_id: String,
     recent_rounds: Option<u32>,
     before_item_id: Option<String>,
-    expand_last_round: Option<bool>,
 }
 
 async fn session_snapshot(
@@ -361,7 +360,6 @@ async fn session_snapshot(
 ) -> Result<genehub_proto::SessionSnapshot, ProtocolError> {
     state.sessions.history_snapshot(
         &query.session_id, query.recent_rounds, query.before_item_id.as_deref(),
-        query.expand_last_round,
     ).await.map_err(protocol_failure)
 }
 

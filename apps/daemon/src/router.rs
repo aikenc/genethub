@@ -47,6 +47,7 @@ pub(crate) fn protocol_failure(error: anyhow::Error) -> ProtocolError {
         ErrorCode::BadRequest
     } else if message.contains("artifact upload conflict")
         || message.contains("revision 冲突")
+        || error.is::<crate::session::manager::DraftConflict>()
         || message.contains("正在被另一个请求修改")
     {
         ErrorCode::Conflict
@@ -860,12 +861,12 @@ async fn configure_file_access(
     }
 }
 
-async fn replace_session_drafts(
+async fn edit_session_drafts(
     state: &Shared,
     _: &crate::authz::Principal,
     args: genehub_proto::SessionDraftsArgs,
 ) -> Result<(), ProtocolError> {
-    state.sessions.replace_drafts(&args.session_id, args.drafts).await.map_err(protocol_failure)
+    state.sessions.edit_drafts(&args.session_id, args.change).await.map_err(protocol_failure)
 }
 
 async fn edit_preview_annotations(
@@ -1028,7 +1029,7 @@ async fn update_session_meta(
     _: &crate::authz::Principal,
     args: genehub_proto::SessionMetaUpdateArgs,
 ) -> Result<genehub_proto::SessionSummary, ProtocolError> {
-    state.sessions.update_meta(&args.session_id, args.patch).await.map_err(protocol_failure)
+    state.sessions.update_meta(&args.session_id, args.change).await.map_err(protocol_failure)
 }
 
 async fn open_workspace(
