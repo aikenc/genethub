@@ -1796,7 +1796,7 @@ impl SessionManager {
             Ok(true) => {
                 if let Some(live) = self.sessions.read().await.get(&meta.id) {
                     let mut live_meta = live.meta.lock().await;
-                    if !live_meta.title_locked {
+                    if live_meta.workspace_id == meta.workspace_id && !live_meta.title_locked {
                         live_meta.title = meta.title.clone();
                         live_meta.updated_at_ms = meta.updated_at_ms;
                     }
@@ -1817,6 +1817,10 @@ impl SessionManager {
     /// Project existing execution and collaboration facts without reading message bodies.
     async fn project_meta(&self, meta: &SessionMeta) -> SessionSummary {
         let live = self.sessions.read().await.get(&meta.id).cloned();
+        let live = match live {
+            Some(live) if live.meta.lock().await.workspace_id == meta.workspace_id => Some(live),
+            _ => None,
+        };
         self.project_summary(meta, live.as_deref()).await
     }
 
@@ -1933,10 +1937,10 @@ impl SessionManager {
                 status,
                 SessionStatus::Running | SessionStatus::Waiting | SessionStatus::Failed
             ) {
-                ids.push(live.meta.lock().await.id.clone());
+                ids.push(live.meta.lock().await.catalog_ref());
             }
         }
-        self.store.activity_metadata(workspace, &ids, strict).await
+        self.store.activity_metadata(workspace, ids, strict).await
     }
 
     pub(crate) fn summary_source(&self) -> &crate::dataplane::sync::Projection {
@@ -9691,6 +9695,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let live = Arc::new(Live::new(meta, test_store(dir.path())));
         (live, dir)
+    }
+
+    #[tokio::test]
+    async fn active_execution_is_projected_only_in_its_own_workspace() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let homes = crate::session::WorkspaceHomes::default();
+        homes.attach("w1", first.path());
+        homes.attach("w2", second.path());
+        let store = Store::new(homes);
+        let meta = meta();
+        store.save_meta(&meta).unwrap();
+        let copy = SessionMeta {
+            workspace_id: "w2".into(),
+            cwd: second.path().into(),
+            ..meta.clone()
+        };
+        store.save_meta(&copy).unwrap();
+        let sessions = SessionManager::new(store.clone(), Arc::new(Registry::builtin_only()));
+        let live = Arc::new(Live::new(meta, store));
+        *live.status.lock().await = SessionStatus::Running;
+        sessions.sessions.write().await.insert(copy.id.clone(), live);
+
+        let active = sessions.activity_metadata(None, true).await.unwrap();
+        assert_eq!(active.iter().map(|meta| meta.workspace_id.as_str()).collect::<Vec<_>>(), ["w1"]);
+        assert_eq!(sessions.project_meta(&copy).await.status, SessionStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn pending_decision_does_not_block_another_project_in_the_same_home() {
+        let home = tempfile::tempdir().unwrap();
+        let homes = crate::session::WorkspaceHomes::default();
+        homes.attach_project("w1", "owner", home.path());
+        homes.attach_project("w2", "neighbor", home.path());
+        let store = Store::new(homes);
+        store.save_meta(&SessionMeta {
+            pending_permission: Some(interaction(PermissionRequestKind::Permission)),
+            ..meta()
+        }).unwrap();
+
+        assert!(!store.has_pending_interactions(&["w2".into()]).await.unwrap());
+        assert_eq!(store.pending_interactions(&["w1".into(), "w2".into()]).await.unwrap(), ["s1"]);
     }
 
     #[tokio::test]

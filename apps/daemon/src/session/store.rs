@@ -1002,7 +1002,7 @@ struct PageCatalog {
     initialized: bool,
     files: BTreeMap<PathBuf, CatalogFile>,
     by_id: HashMap<String, Vec<PathBuf>>,
-    pending: HashSet<PathBuf>,
+    pending: HashSet<CatalogSessionRef>,
     errors: HashMap<PathBuf, (Vec<String>, String)>,
     /// When each listed session's `meta.json` is next looked at, whether or
     /// not that file exists yet.
@@ -1120,6 +1120,10 @@ impl HomeLooked {
             })
     }
 
+    fn metadata(&self) -> impl Iterator<Item = &SessionMeta> {
+        self.files().filter_map(|file| file.meta.as_deref())
+    }
+
     fn failures(&self) -> impl Iterator<Item = &str> {
         self.listing_error
             .iter()
@@ -1171,10 +1175,6 @@ struct CatalogFile {
     changed: u64,
 }
 impl PageCatalog {
-    fn metadata(&self, path: &Path) -> Option<&Arc<SessionMeta>> {
-        self.files.get(path)?.meta.as_ref()
-    }
-
     /// This daemon just wrote `meta.json` at `path`: the index already holds
     /// it, so a sweep need not discover it, but it stays hot for a while.
     fn wrote(&mut self, path: &Path) {
@@ -1403,14 +1403,14 @@ impl PageCatalog {
 
     /// Removes the old indexes before replacing or forgetting a file.
     fn unindex(&mut self, path: &Path, replacement: Option<&SessionMeta>) {
-        self.pending.remove(path);
         self.errors.remove(path);
         let Some(old) = self.files.remove(path).and_then(|file| file.meta) else {
             return;
         };
-        if replacement.is_none_or(|next| next.id != old.id || next.workspace_id != old.workspace_id) {
-            let key = old.catalog_ref();
-            if self.objects.get(&key).is_some_and(|current| Arc::ptr_eq(&old, current)) {
+        let key = old.catalog_ref();
+        if self.objects.get(&key).is_some_and(|current| Arc::ptr_eq(&old, current)) {
+            self.pending.remove(&key);
+            if replacement.is_none_or(|next| next.id != old.id || next.workspace_id != old.workspace_id) {
                 self.objects.remove(key);
             }
         }
@@ -1430,14 +1430,13 @@ impl PageCatalog {
         self.unindex(&path, file.meta.as_deref());
         if let Some(meta) = &file.meta {
             let order = (meta.updated_at_ms, meta.id.clone(), meta.workspace_id.clone());
-            self.objects.put(meta.catalog_ref(), order, meta.clone());
-            self.by_id
-                .entry(meta.id.clone())
-                .or_default()
-                .push(path.clone());
+            let key = meta.catalog_ref();
+            self.pending.remove(&key);
             if Self::has_obligation(meta) {
-                self.pending.insert(path.clone());
+                self.pending.insert(key.clone());
             }
+            self.objects.put(key, order, meta.clone());
+            self.by_id.entry(meta.id.clone()).or_default().push(path.clone());
         }
         self.files.insert(path, file);
     }
@@ -2016,8 +2015,7 @@ impl Store {
         let scan = self.fresh_metadata_scan(workspace).await?;
         let mut rows: Vec<_> = scan
             .iter()
-            .flat_map(HomeLooked::files)
-            .filter_map(|file| file.meta.as_deref())
+            .flat_map(HomeLooked::metadata)
             .filter(|meta| workspace.is_none_or(|id| id == meta.workspace_id))
             .cloned()
             .collect();
@@ -2121,7 +2119,7 @@ impl Store {
     pub(super) async fn activity_metadata(
         &self,
         workspace: Option<&str>,
-        live_ids: &[String],
+        live: Vec<CatalogSessionRef>,
         strict: bool,
     ) -> Result<Vec<SessionMeta>> {
         self.check_catalog_scope(workspace).await?;
@@ -2141,26 +2139,27 @@ impl Store {
             .collect();
         let cache = self.catalog()?;
         cache.check_scope(workspace, strict)?;
-        let mut paths = cache.pending.clone();
-        let by_id = |id: &String| cache.by_id.get(id).into_iter().flatten();
-        paths.extend(live_ids.iter().flat_map(by_id).cloned());
+        let mut keys = cache.pending.clone();
+        keys.extend(live);
         for (owners, ids) in coordination {
-            let owned = |path: &&PathBuf| {
-                cache.metadata(path).is_some_and(|meta| owners.contains(&meta.workspace_id))
-            };
             if let Some(ids) = ids {
-                let owned_paths = ids.iter().flat_map(by_id).filter(owned);
-                paths.extend(owned_paths.cloned());
+                for owner in owners {
+                    keys.extend(ids.iter().map(|id| CatalogSessionRef {
+                        workspace_id: owner.clone(),
+                        id: id.clone(),
+                    }));
+                }
             } else {
                 // An unavailable coordinator makes its entire scope unknown.
-                paths.extend(cache.files.keys().filter(owned).cloned());
+                keys.extend(cache.objects.window(None)
+                    .filter(|meta| owners.contains(&meta.workspace_id))
+                    .map(|meta| meta.catalog_ref()));
             }
         }
-        let mut rows: Vec<_> = paths
-            .iter()
-            .filter_map(|p| cache.metadata(p).map(Arc::as_ref))
-            .filter(|m| workspace.is_none_or(|id| id == m.workspace_id))
-            .cloned()
+        let mut rows: Vec<_> = keys.iter()
+            .filter(|key| workspace.is_none_or(|id| id == key.workspace_id))
+            .filter_map(|key| cache.objects.get(key))
+            .map(|meta| (**meta).clone())
             .collect();
         rows.sort_by(|a, b| {
             (b.updated_at_ms, &b.id, &b.workspace_id).cmp(&(
@@ -2199,9 +2198,8 @@ impl Store {
             }
             pending.extend(
                 scan.iter()
-                    .flat_map(HomeLooked::files)
-                    .filter_map(|file| file.meta.as_ref())
-                    .filter(|meta| !meta.execution_retired && PageCatalog::has_obligation(meta))
+                    .flat_map(HomeLooked::metadata)
+                    .filter(|meta| meta.workspace_id == *workspace && !meta.execution_retired && PageCatalog::has_obligation(meta))
                     .map(|meta| meta.id.clone()),
             );
         }
@@ -2881,11 +2879,7 @@ impl Store {
             };
             observations.push(self.sweep_home(plan, &mut budget, &mut counts).await);
         }
-        let count = observations
-            .iter()
-            .flat_map(HomeLooked::files)
-            .filter(|file| file.meta.is_some())
-            .count();
+        let count = observations.iter().flat_map(HomeLooked::metadata).count();
         let failures = observations.iter().flat_map(HomeLooked::failures).count();
         tracing::debug!(
             event = "session_catalog_reconciled",
