@@ -4,7 +4,7 @@
 //! and never learns which adapter produced it. Sessions persist across
 //! reloads, so a Live update swaps the binary under a running conversation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -219,11 +219,8 @@ struct Live {
     /// day from keeping a day of tool output resident
     /// (`docs/session-storage.md` §4).
     items: Mutex<TimelineRows>,
-    /// Every round of this session, folded, as read from `chat.jsonl` and
-    /// extended as rounds settle. One small record each, never the round's
-    /// contents.
-    rounds: Mutex<ObjectRows<String, (u32, usize), RoundRecord>>,
-    unsaved_rounds: Mutex<HashSet<String>>,
+    /// Confirmed round records and pending writes share one ledger.
+    rounds: Mutex<RoundLedger>,
     /// Captured ancestor rounds are immutable for this fork. Resolve once per
     /// loaded session, without retaining ancestor narrative or tool bodies.
     inherited_rounds: Mutex<Option<Vec<RoundView>>>,
@@ -455,6 +452,42 @@ impl RoundView {
                 trunk_count: record.trunk_count,
             },
         }
+    }
+}
+
+#[derive(Default)]
+struct RoundLedger {
+    confirmed: ObjectRows<String, (u32, usize), RoundRecord>,
+    pending: BTreeMap<(u32, usize), RoundRecord>,
+}
+
+impl RoundLedger {
+    fn next_ordinal(&self) -> u32 {
+        let durable = self.confirmed.len() as u32;
+        self.pending.last_key_value().map_or(durable, |((ord, _), _)| durable.max(ord.saturating_add(1)))
+    }
+
+    fn stage(&mut self, record: RoundRecord) {
+        let order = self.confirmed.sort_key(&record.round_id).copied()
+            .or_else(|| self.pending.iter().find_map(|(order, pending)|
+                (pending.round_id == record.round_id).then_some(*order)))
+            .unwrap_or((record.ord, self.confirmed.len()));
+        self.pending.insert(order, record);
+    }
+
+    fn flush(&mut self, live: &Live, owner: &genehub_proto::CatalogSessionRef) -> Result<()> {
+        let (pending, confirmed) = (&mut self.pending, &mut self.confirmed);
+        while !pending.is_empty() {
+            live.projection.commit_confirmed(
+                || {
+                    let (_, record) = pending.first_key_value().expect("pending round");
+                    live.store.append_round(&owner.workspace_id, &owner.id, record)?;
+                    Ok(pending.pop_first().expect("the persisted round"))
+                },
+                |(order, record)| confirmed.put(record.round_id.clone(), order, record),
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -1516,7 +1549,7 @@ impl SessionManager {
         {
             let mut rows = live.rounds.lock().await;
             for (index, record) in chat.rounds.into_iter().enumerate() {
-                rows.put(record.round_id.clone(), (record.ord, index), record);
+                rows.confirmed.put(record.round_id.clone(), (record.ord, index), record);
             }
         }
         *live.turn_items.lock().await = unsaved;
@@ -2386,7 +2419,7 @@ impl SessionManager {
             let active = live.active_round.lock().await;
             let running = active.as_ref().filter(|round| round.outcome.is_none());
             // Opening and recovery install the round record before admitting it as active.
-            live.rounds.lock().await.ordered().map(|record| {
+            live.rounds.lock().await.confirmed.ordered().map(|record| {
                 let mut view = RoundView::from_record(record);
                 if let Some(round) = running.filter(|round| round.round_id == record.round_id) {
                     view.summary.outcome = RoundLayerOutcome::Running;
@@ -4988,7 +5021,6 @@ impl Live {
             status: Mutex::new(status),
             items: Mutex::default(),
             rounds: Mutex::default(),
-            unsaved_rounds: Mutex::default(),
             inherited_rounds: Mutex::new(None),
             last_activity_ms: AtomicI64::new(0),
             activity_noted_ms: AtomicI64::new(0),
@@ -5370,7 +5402,7 @@ impl Live {
             .filter(|round| round.outcome == Some(RoundOutcome::Superseded));
         let round = ActiveRound {
             round_id: format!("r_{}", uuid::Uuid::new_v4().simple()),
-            ord: self.rounds.lock().await.len() as u32,
+            ord: self.rounds.lock().await.next_ordinal(),
             user_item_id: Some(user_item_id.to_string()),
             adapter_turn_ids: vec![turn_id.to_string()],
             started_at_ms: now_ms(),
@@ -5394,14 +5426,13 @@ impl Live {
     /// list the session layer answers from. Last write per round wins in both.
     async fn record_round(&self, round: &ActiveRound) {
         let user_preview = if let Some(user_id) = round.user_item_id.as_deref() {
-            let items = self.items.lock().await;
-            items.get(user_id).and_then(|item| match item {
-                TimelineItem::UserMessage { text, .. } => {
+            match self.items.lock().await.get(user_id) {
+                Some(TimelineItem::UserMessage { text, .. }) => {
                     let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
                     (!single.is_empty()).then(|| overview::clip(&single, 100))
                 }
                 _ => None,
-            })
+            }
         } else {
             None
         };
@@ -5419,27 +5450,16 @@ impl Live {
             trunk_count: round.closed_trunks.len() as u32,
             user_preview,
         };
-        {
-            let mut rows = self.rounds.lock().await;
-            let index = rows.sort_key(&record.round_id).map_or(rows.len(), |(_, index)| *index);
-            rows.put(record.round_id.clone(), (record.ord, index), record.clone());
-        }
-        let meta = self.meta.lock().await.clone();
-        if let Err(error) = self
-            .store
-            .append_round(&meta.workspace_id, &meta.id, &record)
-        {
-            tracing::error!(
-                "could not record round {} of {}: {error}",
-                record.ord,
-                meta.id
-            );
-            self.unsaved_rounds.lock().await.insert(record.round_id);
+        let owner = self.meta.lock().await.catalog_ref();
+        let mut ledger = self.rounds.lock().await;
+        ledger.stage(record);
+        if let Err(error) = ledger.flush(self, &owner) {
+            tracing::error!(%error, session = %owner.id, "could not commit the round ledger");
         }
     }
 
     async fn round_for_turn(&self, turn_id: &str) -> Option<String> {
-        self.rounds.lock().await.window(None).rev()
+        self.rounds.lock().await.confirmed.ordered()
             .find(|round| round.adapter_turn_ids.iter().any(|id| id == turn_id))
             .map(|round| round.round_id.clone())
     }
@@ -7061,19 +7081,11 @@ async fn finalize_after_channel_closed(live: &Arc<Live>) {
     }
 }
 
-/// Records a round's final state on `chat.jsonl`.
-///
-/// Failure is logged, not propagated: a missing record degrades a later
-/// cross-session query to "this round is invisible to it", not data loss —
-/// the round's narrative and trunks already reached disk.
+/// Stages a finished round; failures stay pending in its ledger.
 async fn persist_round(live: &Live, round: ActiveRound) {
-    if round.outcome.is_none() {
-        // Should not happen: every caller only reaches here after setting an
-        // outcome. Guarded anyway rather than unwrapped, because a ledger
-        // write is not worth a panic over.
-        return;
+    if round.outcome.is_some() {
+        live.record_round(&round).await;
     }
-    live.record_round(&round).await;
 }
 
 /// Told to the Agent ahead of a message another Agent Session wrote, so it
@@ -7120,33 +7132,15 @@ fn latest_reply(items: &[TimelineItem]) -> Option<genehub_proto::SessionReplyCur
 /// Writes what this turn produced, once, when the turn ends: narrative to the
 /// chat layer, work to the open trunk.
 async fn flush_turn(live: &Live, store: &Store) -> Result<()> {
-    let pending_rounds = live.unsaved_rounds.lock().await.clone();
-    if !pending_rounds.is_empty() {
-        let meta = live.meta.lock().await.clone();
-        let records: Vec<_> = {
-            let rounds = live.rounds.lock().await;
-            let mut keys: Vec<_> = pending_rounds.iter().collect();
-            keys.sort_by_key(|key| rounds.sort_key(*key));
-            keys.into_iter().filter_map(|key| rounds.get(key).cloned()).collect()
-        };
-        for record in records {
-            store.append_round(&meta.workspace_id, &meta.id, &record)?;
-        }
-        live.unsaved_rounds
-            .lock()
-            .await
-            .retain(|id| !pending_rounds.contains(id));
-    }
+    let owner = live.meta.lock().await.catalog_ref();
+    live.rounds.lock().await.flush(live, &owner)?;
     let ids = live.turn_items.lock().await.clone();
     if ids.is_empty() {
         return Ok(());
     }
     let settled = live.turn_narrative(&ids).await;
 
-    let (workspace_id, session_id) = {
-        let meta = live.meta.lock().await;
-        (meta.workspace_id.clone(), meta.id.clone())
-    };
+    let (workspace_id, session_id) = (owner.workspace_id, owner.id);
     live.persist_open_trunk().await;
     store.append_chat_items(&workspace_id, &session_id, &settled)?;
     live.turn_items.lock().await.retain(|id| !ids.contains(id));
@@ -9629,6 +9623,46 @@ mod tests {
             live.meta.lock().await.title.as_deref(),
             Some("genet-beta 更新到最新")
         );
+    }
+
+    #[tokio::test]
+    async fn round_ledger_retries_without_publishing_a_failed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let meta = meta();
+        store.save_meta(&meta).unwrap();
+        let owner = meta.catalog_ref();
+        let live = Live::new(meta, store.clone());
+        let mut ledger = live.rounds.lock().await;
+        let record = RoundRecord {
+            schema_version: rounds::SCHEMA_VERSION, round_id: "r1".into(), ord: 0,
+            user_item_id: None, started_at_ms: 1, ended_at_ms: 0, outcome: None,
+            adapter_turn_ids: vec!["t1".into()], blocked_ms: 0, synthesized: false,
+            trunk_count: 0, user_preview: None,
+        };
+        ledger.stage(record.clone());
+        ledger.flush(&live, &owner).unwrap();
+        let revision = live.projection.revision();
+        let path = store.session_dir(&owner.workspace_id, &owner.id).unwrap().join("chat.jsonl");
+        let backup = path.with_extension("saved");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        ledger.stage(RoundRecord { outcome: Some(RoundOutcome::Completed), ended_at_ms: 2, ..record });
+        assert!(ledger.flush(&live, &owner).is_err());
+        assert_eq!(ledger.confirmed.get("r1").unwrap().outcome, None);
+        assert_eq!(live.projection.revision(), revision);
+        assert_eq!(ledger.next_ordinal(), 1);
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        ledger.flush(&live, &owner).unwrap();
+        assert!(ledger.pending.is_empty());
+        assert_eq!(live.projection.revision(), revision + 1);
+        assert_eq!(ledger.confirmed.get("r1").unwrap().outcome, Some(RoundOutcome::Completed));
+        let persisted = store.load_chat(&owner.workspace_id, &owner.id).unwrap();
+        assert_eq!(persisted.rounds.len(), 1);
+        assert_eq!(persisted.rounds[0].outcome, Some(RoundOutcome::Completed));
     }
 
     #[tokio::test]
