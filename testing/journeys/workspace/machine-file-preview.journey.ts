@@ -63,6 +63,8 @@ defineJourney({
         await t.tools.waitUntil(() => watched.snapshot()?.additionalDirectories.includes(extra) === true, 10_000);
         const currentDirectory = await client.readScope("directory", true);
         t.assertions.assert(currentDirectory.has(workspaceKey), "policy update displaced the associated workspace snapshot");
+        await directory.refresh();
+        t.assertions.assert(directory.snapshot()?.has(workspaceKey), "ordinary watch refresh did not accept a fresh directory snapshot");
       } finally { stop(); }
       let conflict = false;
       try { await act(client, "fileAccess.configure", {expectedRevision: before.revision, additionalDirectories: []}); }

@@ -331,7 +331,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             }
             Err(error) => return invalid_view(stream, error.to_string()).await,
         },
-        (_, ViewMode::Directory, _) if request.known.is_none() && request.query.as_ref().is_none_or(Value::is_boolean) => {
+        (_, ViewMode::Directory, _) if request.query.as_ref().is_none_or(Value::is_boolean) => {
             let valid = request.known_items.as_ref().is_none_or(|known| {
                 known.len() <= 16_096 && known.iter().all(|(key, version)| key.len() <= 900 && version.len() <= 66)
             });
