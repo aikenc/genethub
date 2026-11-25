@@ -1436,7 +1436,7 @@ impl SessionManager {
         let mut meta = self
             .store
             .find_meta(session_id)
-            .await?
+            .await
             .ok_or_else(|| SessionMissing(session_id.to_string()))?;
         // Reading a layout this build predates would not give a partial view,
         // it would give a wrong one, and any reply written back would corrupt
@@ -1552,7 +1552,7 @@ impl SessionManager {
         let live = self.sessions.read().await.get(session_id).cloned();
         let meta = match &live {
             Some(live) => live.meta.lock().await.clone(),
-            None => self.store.find_meta(session_id).await?
+            None => self.store.find_meta(session_id).await
                 .ok_or_else(|| SessionMissing(session_id.to_string()))?,
         };
         Ok(self.project_summary(&meta, live.as_deref()).await)
@@ -1571,7 +1571,7 @@ impl SessionManager {
         Ok(self
             .store
             .find_meta(session_id)
-            .await?
+            .await
             .map(|meta| meta.workspace_id))
     }
 
@@ -1680,7 +1680,7 @@ impl SessionManager {
         if self.has_active_sessions(workspace_ids).await {
             return Ok(true);
         }
-        self.store.has_pending_interactions(workspace_ids).await
+        Ok(!self.store.pending_interactions(workspace_ids).await?.is_empty())
     }
 
     pub fn follow_workspace_config(&self, config: Arc<tokio::sync::RwLock<crate::config::Config>>) {
@@ -2503,7 +2503,7 @@ impl SessionManager {
                 if !visited.insert(origin.source_session_id.clone()) {
                     break;
                 }
-                let Ok(Some(parent)) = self.store.find_meta_latest(&origin.source_session_id).await else {
+                let Some(parent) = self.store.find_meta_latest(&origin.source_session_id).await else {
                     break;
                 };
                 let Ok(chat) = self.store.load_chat(&parent.workspace_id, &parent.id) else {
@@ -4625,7 +4625,7 @@ impl SessionManager {
             None => self
                 .store
                 .find_meta_latest(session_id)
-                .await?
+                .await
                 .map(|meta| meta.workspace_id),
         };
         // Stopped before the files go. An agent still running would keep
@@ -9670,7 +9670,7 @@ mod tests {
             ..meta()
         }).unwrap();
 
-        assert!(!store.has_pending_interactions(&["w2".into()]).await.unwrap());
+        assert!(store.pending_interactions(&["w2".into()]).await.unwrap().is_empty());
         assert_eq!(store.pending_interactions(&["w1".into(), "w2".into()]).await.unwrap(), ["s1"]);
     }
 

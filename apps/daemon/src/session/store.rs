@@ -814,12 +814,7 @@ impl WorkspaceHomes {
         Ok(self.home_dir(workspace_id)?.join("sessions"))
     }
 
-    /// Every physical session directory once, plus the active projects allowed
-    /// to see sessions stored there.
-    fn all_sessions_dirs(&self) -> Vec<(Vec<(String, WorkspaceHome)>, PathBuf)> {
-        self.session_dirs_for(None)
-    }
-
+    /// Every selected physical session directory and its active project owners.
     fn session_dirs_for(
         &self,
         workspace: Option<&str>,
@@ -1022,6 +1017,7 @@ fn prune_home(homes: &mut Homes, root: &Path) {
 }
 
 type SummaryOrder = (i64, String, String);
+type MetadataReads = crate::blocking::InFlightReads<(u64, Option<String>), Arc<Vec<HomeLooked>>>;
 
 // One rebuildable metadata table. Scope/order indexes contain references only;
 // execution recovery still uses a fresh durable read, independently of this view.
@@ -1491,7 +1487,7 @@ impl PageCatalog {
 pub struct Store {
     homes: WorkspaceHomes,
     coordination: super::coordination::Cache,
-    catalog_reads: Arc<crate::blocking::InFlightReads<Option<String>, Arc<Vec<HomeLooked>>>>,
+    catalog_reads: Arc<MetadataReads>,
     /// Coalesce global sweeps and the initial catalog load. Scoped reads
     /// synchronize only with scans of the same physical sessions directory.
     sweep: Arc<tokio::sync::Mutex<()>>,
@@ -2172,12 +2168,6 @@ impl Store {
         Ok(rows)
     }
 
-    /// Removal needs only durable pending decisions in the checked subtree,
-    /// never complete summaries, title repair or unrelated project projection.
-    pub(super) async fn has_pending_interactions(&self, workspaces: &[String]) -> Result<bool> {
-        Ok(!self.pending_interactions(workspaces).await?.is_empty())
-    }
-
     pub(super) fn writes_session(&self, workspace_id: &str, session_id: &str) -> bool {
         self.homes.holds(workspace_id, session_id)
     }
@@ -2189,10 +2179,13 @@ impl Store {
 
     /// Sessions, loaded or not, that still owe the user an answer.
     pub(super) async fn pending_interactions(&self, workspaces: &[String]) -> Result<Vec<String>> {
+        let revision = self.homes_revision();
         let mut pending = Vec::new();
+        let mut observed = HashSet::new();
         for workspace in workspaces {
-            // This is an execution/removal decision, not a presentation read.
-            // Observe just the affected homes, including external decisions.
+            if !self.homes.root(workspace).is_ok_and(|root| observed.insert(root)) {
+                continue;
+            }
             let scan = self.fresh_metadata_scan(Some(workspace)).await?;
             if let Some(reason) = scan.iter().flat_map(HomeLooked::failures).next() {
                 anyhow::bail!("{reason}");
@@ -2200,10 +2193,11 @@ impl Store {
             pending.extend(
                 scan.iter()
                     .flat_map(HomeLooked::metadata)
-                    .filter(|meta| meta.workspace_id == *workspace && !meta.execution_retired && meta.has_pending_interaction())
+                    .filter(|meta| workspaces.contains(&meta.workspace_id) && !meta.execution_retired && meta.has_pending_interaction())
                     .map(|meta| meta.id.clone()),
             );
         }
+        anyhow::ensure!(self.homes_revision() == revision, "workspace registration changed; retry");
         Ok(pending)
     }
 
@@ -2855,13 +2849,13 @@ impl Store {
     async fn fresh_metadata_scan(&self, workspace: Option<&str>) -> Result<Arc<Vec<HomeLooked>>> {
         crate::blocking::coalesce(
             &self.catalog_reads,
-            workspace.map(str::to_owned),
-            || async { self.scan_metadata(workspace).await.map(Arc::new) },
+            (self.homes_revision(), workspace.map(str::to_owned)),
+            || async { Ok(Arc::new(self.scan_metadata(workspace).await)) },
         )
         .await
     }
 
-    async fn scan_metadata(&self, workspace: Option<&str>) -> Result<Vec<HomeLooked>> {
+    async fn scan_metadata(&self, workspace: Option<&str>) -> Vec<HomeLooked> {
         let started = std::time::Instant::now();
         let workload = crate::diagnostics::work::Window::start();
         let mut counts = SweepCounts::default();
@@ -2912,19 +2906,19 @@ impl Store {
             );
             workload.report(started.elapsed(), counts.yield_wait);
         }
-        Ok(observations)
+        observations
     }
 
     /// Locate the requested conversation by its directory, without reading
     /// every other conversation. Project keys and tombstones still decide
     /// whether a registered view can expose that directory.
-    pub async fn find_meta(&self, session_id: &str) -> Result<Option<SessionMeta>> {
+    pub async fn find_meta(&self, session_id: &str) -> Option<SessionMeta> {
         self.find_meta_at(session_id, false).await
     }
 
     /// Resolve mutations and inherited files against all registered homes.
     /// A later copy of the same conversation may not be in the view yet.
-    pub(super) async fn find_meta_latest(&self, session_id: &str) -> Result<Option<SessionMeta>> {
+    pub(super) async fn find_meta_latest(&self, session_id: &str) -> Option<SessionMeta> {
         self.find_meta_at(session_id, true).await
     }
 
@@ -2932,7 +2926,7 @@ impl Store {
         &self,
         session_id: &str,
         full_scope: bool,
-    ) -> Result<Option<SessionMeta>> {
+    ) -> Option<SessionMeta> {
         if session_id.is_empty()
             || session_id.contains(['/', '\\'])
             || !matches!(
@@ -2940,9 +2934,9 @@ impl Store {
                 Some(std::path::Component::Normal(_))
             )
         {
-            return Ok(None);
+            return None;
         }
-        let homes = self.homes.all_sessions_dirs();
+        let homes = self.homes.session_dirs_for(None);
         if full_scope {
             return self.find_meta_in(session_id, &homes, &[]).await;
         }
@@ -2957,8 +2951,8 @@ impl Store {
             .and_then(|cache| cache.by_id.get(session_id).cloned())
             .unwrap_or_default();
         if !indexed.is_empty() {
-            if let Some(found) = self.find_meta_in(session_id, &homes, &indexed).await? {
-                return Ok(Some(found));
+            if let Some(found) = self.find_meta_in(session_id, &homes, &indexed).await {
+                return Some(found);
             }
         }
         self.find_meta_in(session_id, &homes, &[]).await
@@ -2969,7 +2963,7 @@ impl Store {
         session_id: &str,
         homes: &[(Vec<(String, WorkspaceHome)>, PathBuf)],
         preferred: &[PathBuf],
-    ) -> Result<Option<SessionMeta>> {
+    ) -> Option<SessionMeta> {
         let mut found: Option<SessionMeta> = None;
         let mut budget = crate::blocking::WorkBudget::new();
         for (workspaces, sessions) in homes {
@@ -3008,7 +3002,7 @@ impl Store {
                 }
             }
         }
-        Ok(found)
+        found
     }
 
     fn metadata_owner(workspaces: &[(String, WorkspaceHome)], project_key: &str) -> Option<String> {
@@ -4120,9 +4114,9 @@ mod project_home_tests {
         copy.updated_at_ms = 20;
         write_elsewhere(second.path(), &copy, None);
 
-        assert_eq!(store.find_meta("s_copy").await.unwrap().unwrap().workspace_id, "w_first");
-        assert_eq!(store.find_meta_latest("s_copy").await.unwrap().unwrap().workspace_id, "w_second");
-        assert!(store.find_meta_latest("../s_copy").await.unwrap().is_none());
+        assert_eq!(store.find_meta("s_copy").await.unwrap().workspace_id, "w_first");
+        assert_eq!(store.find_meta_latest("s_copy").await.unwrap().workspace_id, "w_second");
+        assert!(store.find_meta_latest("../s_copy").await.is_none());
     }
 
     #[tokio::test]
@@ -4592,7 +4586,6 @@ mod project_home_tests {
             store
                 .find_meta("s_known")
                 .await
-                .unwrap()
                 .and_then(|m| m.title)
                 .as_deref(),
             Some("edited"),
@@ -4602,12 +4595,11 @@ mod project_home_tests {
             store
                 .find_meta("s_late")
                 .await
-                .unwrap()
                 .and_then(|m| m.title)
                 .as_deref(),
             Some("late")
         );
-        assert!(store.find_meta("s_none").await.unwrap().is_none());
+        assert!(store.find_meta("s_none").await.is_none());
     }
 }
 
