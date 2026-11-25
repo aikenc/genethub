@@ -259,7 +259,10 @@ interface Subscription {
   stop(): void;
 }
 
-export type TimelineUpdate = { seq: number; sessionId: string; event: SessionEvent };
+export type TimelineEvent = Exclude<SessionEvent, {
+  type: "titleChanged" | "modelChanged" | "modeChanged" | "effortChanged" | "fastChanged" | "runtimeAxisChanged";
+}> & { turnModelId?: string | null };
+export type TimelineUpdate = { seq: number; sessionId: string; event: TimelineEvent };
 
 type LiveQuery = LiveOpen & { expandLastRound: boolean; recentRounds?: number };
 
@@ -1107,12 +1110,6 @@ export class Client {
     });
   }
 
-  private markStableAfterGrace(): void {
-    // Suspended pages run no timers, so the grace period is judged from the
-    // wall clock when the next loss is scheduled.
-    this.readyAt = this.now();
-  }
-
   private async activateEndpoint(endpoint: DataEndpoint, epoch: symbol, verified?: HelloResult): Promise<void> {
     // Pairing is a deliberately tiny bootstrap session. The daemon permits
     // exactly one encrypted device.claim RPC and reveals identity in that
@@ -1136,12 +1133,12 @@ export class Client {
     // Completing E2EE proves identity, but not that the carrier is healthy.
     // A relay that kills every fresh channel must keep escalating backoff
     // instead of returning to a one-second reconnect loop after each Hello.
-    this.markStableAfterGrace();
+    this.readyAt = this.now();
     this.setState("ready");
     void this.prepareDataChannel();
     this.scheduleHeartbeat();
     this.flushQueue(epoch);
-    void this.resubscribe();
+    void Promise.allSettled([...this.subscriptions.keys()].map(sessionId => this.fillGap(sessionId)));
     void this.startRtc(endpoint, epoch);
   }
 
@@ -1428,7 +1425,7 @@ export class Client {
     try {
       for await (const bytes of readMessages(stream.body(), MAX_SYNC_MESSAGE_BYTES)) {
         if (!current()) return;
-        const event = JSON.parse(decoder.decode(bytes)) as SessionEvent;
+        const event = JSON.parse(decoder.decode(bytes)) as TimelineEvent;
         if (typeof event?.type !== "string") throw new DataPlaneError("invalid live update");
         const seq = ++revision;
         if (seq > snapshotRevision) this.callListener(() => subscription.onEvent({ seq, sessionId, event }));
@@ -1441,10 +1438,6 @@ export class Client {
         if (!this.stopped && this.state === "ready") void this.fillGap(sessionId);
       }
     }
-  }
-
-  private async resubscribe(): Promise<void> {
-    await Promise.allSettled([...this.subscriptions.keys()].map(sessionId => this.fillGap(sessionId)));
   }
 
   private async fillGap(sessionId: string): Promise<void> {

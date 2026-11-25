@@ -1,10 +1,11 @@
-import type { SessionEvent, SessionSnapshot, TimelineItem } from "@genehub/proto";
+import type { SessionSnapshot, TimelineItem } from "@genehub/proto";
+import type { TimelineEvent } from "../protocol/client";
 import { describe, expect, it } from "vitest";
 
 import { idleTimelineScroll, showsReturnToBottom, trackTimelineScroll } from "./TimelineView";
 import { apply, assistantText, emptyTimeline, fromSnapshot } from "./timeline";
 
-function run(events: SessionEvent[]) {
+function run(events: TimelineEvent[]) {
   return events.reduce(apply, emptyTimeline());
 }
 
@@ -128,14 +129,13 @@ describe("the session timeline", () => {
   });
 
   it("snapshots activeTurnModelId at turn start and preserves it across in-flight model changes", () => {
-    let state = run([
-      { type: "modelChanged", modelId: "deepseek/v4" },
-      { type: "turnStarted", turnId: "t1", startedAtMs: 1 },
-    ]);
+    let state = apply({ ...emptyTimeline(), modelId: "previous" }, {
+      type: "turnStarted", turnId: "t1", startedAtMs: 1, turnModelId: "deepseek/v4",
+    });
     expect(state.activeTurnModelId).toBe("deepseek/v4");
 
     // Model changes while turn is in flight
-    state = apply(state, { type: "modelChanged", modelId: "codex-sol" });
+    state = { ...state, modelId: "codex-sol" };
     expect(state.modelId).toBe("codex-sol");
     expect(state.activeTurnModelId).toBe("deepseek/v4");
 

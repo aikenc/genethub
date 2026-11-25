@@ -6,7 +6,6 @@ import type {
   FileNode,
   PeerHello,
   ProtocolError,
-  SessionEvent,
   SyncRead,
 } from "@genehub/proto";
 
@@ -216,7 +215,7 @@ export class FakeSocket implements WebSocketLike {
   }
 
   /** Pushes an event on the encrypted stream for this session. */
-  event(sessionId: string, event: SessionEvent): void {
+  event(sessionId: string, event: import("./client").TimelineEvent): void {
     const source = this.live.get(sessionId);
     if (!source) throw new Error("the client has not opened the session stream");
     source.pending = source.pending.then(() => source.stream.write(lengthFrame(event)));

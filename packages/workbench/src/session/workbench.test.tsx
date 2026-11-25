@@ -3376,10 +3376,10 @@ describe("a whole turn as the timeline sees it", () => {
       turnId: "t1",
       item: { type: "userMessage", id: "u1", text: "运行中的任务", attachments: [] },
     });
-    state = apply(state, { type: "turnStarted", turnId: "t1", startedAtMs: Date.now() - 5000 });
+    state = apply(state, { type: "turnStarted", turnId: "t1", startedAtMs: Date.now() - 5000, turnModelId: "deepseek/v4" });
 
     // Mid-turn, user switches model to codex-sol
-    state = apply(state, { type: "modelChanged", modelId: "codex-sol" });
+    state = { ...state, modelId: "codex-sol" };
 
     render(<TimelineView state={state} />);
     // The live TurnFooter must still show DeepSeek V4 (not Codex Sol)

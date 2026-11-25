@@ -25,7 +25,7 @@ use genehub_proto::{
 };
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use crate::dataplane::live::{LiveFeed, LiveReader};
+use crate::dataplane::live::{LiveDelta, LiveFeed, LiveReader};
 use crate::dataplane::object_versions::{object_version, ObjectRows};
 use crate::dataplane::sync::Projection;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
@@ -241,7 +241,7 @@ struct Live {
     last_activity_ms: AtomicI64,
     /// When activity was last reported to the change log.
     activity_noted_ms: AtomicI64,
-    events: LiveFeed,
+    events: LiveFeed<LiveDelta>,
     /// Shared rather than owned so a caller can take a handle to the agent and
     /// let go of the lock before awaiting it. Everything that reaches an agent
     /// crosses a process boundary, and holding this across one of those awaits
@@ -2758,7 +2758,7 @@ impl SessionManager {
         Ok(payloads)
     }
 
-    pub(crate) async fn open_live(&self, session_id: &str) -> Result<(u64, LiveReader)> {
+    pub(crate) async fn open_live(&self, session_id: &str) -> Result<(u64, LiveReader<LiveDelta>)> {
         Ok(self.live(session_id).await?.events.subscribe())
     }
 
@@ -3191,32 +3191,19 @@ impl SessionManager {
         );
         let adapter = self.registry.require(&meta.agent_id)?;
         let offered = adapter.catalog(providers).await;
-        // A session that named no model still runs on one. Record which, so
-        // `session list/get`, the review of a conversation and anyone asking
-        // "what is this running on" read the same answer the Agent was started
-        // with. Not while a migration seed is waiting for this exact route:
-        // the seed was cut for the model the switch named, and a recorded
-        // default would stop it matching.
-        if !self.has_pending_migration_seed(&meta)? {
+        {
+            // Pin the selected default unless a seed requires the original binding.
             let mut shared = live.meta.lock().await;
             let mut next = shared.clone();
-            if pin_default_model(&mut next, &offered) {
-                meta.model_id = next.model_id.clone();
-                live.commit_meta(&mut shared, next)?;
-                drop(shared);
-                if let Some(model_id) = meta.model_id.clone() {
-                    live.publish(SessionEvent::ModelChanged { model_id }).await;
-                }
+            let pinned = !self.has_pending_migration_seed(&next)? && pin_default_model(&mut next, &offered);
+            let normalized = !adapter.owns_runtime_selection() && normalize_runtime_selection(&mut next, &offered);
+            if normalized {
+                tracing::warn!(agent = %next.agent_id, session = %next.id, "recovered stale runtime selection against the current Agent catalog");
             }
-        }
-        if !adapter.owns_runtime_selection() && normalize_runtime_selection(&mut meta, &offered) {
-            tracing::warn!(
-                agent = %meta.agent_id,
-                session = %meta.id,
-                "recovered stale runtime selection against the current Agent catalog"
-            );
-            self.store.save_meta(&meta)?;
-            **live.meta.lock().await = meta.clone();
+            if pinned || normalized {
+                live.commit_meta(&mut shared, next)?;
+            }
+            meta = shared.clone();
         }
         if meta
             .persist
@@ -3899,9 +3886,6 @@ impl SessionManager {
             next.updated_at_ms = now_ms();
         })
         .await?;
-        if matches!(event, SessionEvent::ModelChanged { .. }) {
-            live.publish(event).await;
-        }
         Ok(())
     }
 
@@ -5173,7 +5157,14 @@ impl Live {
         if !matches!(&event, SessionEvent::ItemDelta { .. } | SessionEvent::TurnProgress { .. }) {
             self.projection.invalidate();
         }
-        let _ = self.events.send(event);
+        let turn_model_id = match &event {
+            SessionEvent::TurnStarted { turn_id, .. } => self.meta.lock().await.open_turn.as_ref()
+                .filter(|open| &open.turn_id == turn_id).map(|open| open.model_id.clone()),
+            _ => None,
+        };
+        if let Some(delta) = LiveDelta::from_event(event, turn_model_id) {
+            let _ = self.events.send(delta);
+        }
     }
 
     /// Opens or continues a round for a fresh `session.send`.
@@ -7155,12 +7146,9 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
             if next != **current {
                 if let Err(error) = live.commit_meta(&mut current, next) {
                     tracing::warn!(%error, "failed to persist Agent runtime selection");
-                    return None;
                 }
             }
-            if !matches!(event, SessionEvent::ModelChanged { .. }) {
-                return None;
-            }
+            return None;
         }
         // The mutation writes metadata before publishing. Subscribers use this
         // event as invalidation and read the committed metadata.
@@ -10274,7 +10262,7 @@ mod tests {
         let (_, mut events) = live.events.subscribe();
         for index in 1..=3 {
             live.publish(SessionEvent::TurnStarted { turn_id: "t".into(), started_at_ms: 1 }).await;
-            assert!(matches!(*events.recv().await.unwrap(), SessionEvent::TurnStarted { .. }));
+            assert!(matches!(events.recv().await.unwrap().event, SessionEvent::TurnStarted { .. }));
             assert_eq!(live.events.revision(), index);
         }
     }
@@ -10933,7 +10921,7 @@ mod tests {
             started_at_ms: 2,
         })
         .await;
-        assert!(matches!(&*events.recv().await.unwrap(), SessionEvent::TurnStarted { turn_id, .. } if turn_id == "current"));
+        assert!(matches!(&events.recv().await.unwrap().event, SessionEvent::TurnStarted { turn_id, .. } if turn_id == "current"));
         assert_eq!(live.events.revision(), 2);
     }
 
@@ -10950,7 +10938,7 @@ mod tests {
                 fork_checkpoint: None,
             })
             .await;
-        match &*events.recv().await.unwrap() {
+        match &events.recv().await.unwrap().event {
             SessionEvent::TurnCompleted { usage, .. } => assert_eq!(usage.input_tokens, 10),
             other => panic!("unexpected {other:?}"),
         }
@@ -10992,7 +10980,7 @@ mod tests {
         }
         let mut wire = Vec::new();
         loop {
-            let event = seen.recv().await.expect("the pump is running").as_ref().clone();
+            let event = seen.recv().await.expect("the pump is running").event.clone();
             let ended = matches!(event, SessionEvent::TurnCompleted { .. });
             wire.push(event);
             if ended {
@@ -11393,7 +11381,7 @@ mod tests {
             }
 
             let updates: HashSet<_> = (0..256).map(|_| {
-                match events.try_recv().expect("live update missing").as_ref() {
+                match &events.try_recv().expect("live update missing").event {
                     SessionEvent::TurnProgress { turn_id, .. } => turn_id.clone(),
                     other => panic!("unexpected update {other:?}"),
                 }
@@ -11643,10 +11631,10 @@ mod tests {
     }
 
     /// The session states a call published, including a failed handover.
-    fn statuses(seen: &mut LiveReader) -> Vec<SessionStatus> {
+    fn statuses(seen: &mut LiveReader<LiveDelta>) -> Vec<SessionStatus> {
         let mut out = Vec::new();
         while let Some(event) = seen.try_recv() {
-            match event.as_ref() {
+            match &event.event {
                 SessionEvent::SessionStatusChanged { status } => out.push(*status),
                 SessionEvent::TurnFailed { .. } => out.push(SessionStatus::Failed),
                 _ => {}
@@ -11674,7 +11662,7 @@ mod tests {
 
         let mut published = Vec::new();
         while let Some(event) = seen.try_recv() {
-            published.push(event.as_ref().clone());
+            published.push(event.event.clone());
         }
         let busy = published
             .iter()
@@ -13269,7 +13257,7 @@ mod tests {
             .unwrap();
         loop {
             if matches!(
-                *seen.recv().await.unwrap(),
+                seen.recv().await.unwrap().event,
                 SessionEvent::TurnFailed { .. }
             ) {
                 break;
@@ -13331,12 +13319,10 @@ mod tests {
             })
             .unwrap();
 
-        // Wait until pump_events has processed TurnStarted
         loop {
-            if matches!(
-                *seen.recv().await.unwrap(),
-                SessionEvent::TurnStarted { .. }
-            ) {
+            let update = seen.recv().await.unwrap();
+            if matches!(update.event, SessionEvent::TurnStarted { .. }) {
+                assert_eq!(update.turn_model_id.as_ref().and_then(|model| model.as_deref()), Some("model-a"));
                 break;
             }
         }
@@ -13358,7 +13344,7 @@ mod tests {
 
         let turn_summary_stats;
         loop {
-            let event = seen.recv().await.unwrap().as_ref().clone();
+            let event = seen.recv().await.unwrap().event.clone();
             if let SessionEvent::Item {
                 item: TimelineItem::TurnSummary { stats, .. },
                 ..

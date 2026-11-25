@@ -9,19 +9,42 @@ use tokio::sync::watch;
 use super::endpoint::{send_error, send_protocol_error, PeerServices, ServerStream};
 use crate::authz::StreamMethod;
 
-type EventQueue = Arc<Mutex<VecDeque<Arc<SessionEvent>>>>;
+/// Wire records carry only current execution output and handoff.
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct LiveDelta {
+    #[serde(flatten)]
+    pub(crate) event: SessionEvent,
+    #[serde(rename = "turnModelId", skip_serializing_if = "Option::is_none")]
+    pub(crate) turn_model_id: Option<Option<String>>,
+}
 
-pub struct LiveReader {
-    queue: EventQueue,
+impl LiveDelta {
+    pub(crate) fn from_event(event: SessionEvent, turn_model_id: Option<Option<String>>) -> Option<Self> {
+        use SessionEvent::*;
+        match event {
+            TurnStarted { .. } | Item { .. } | ItemDelta { .. } | TurnProgress { .. }
+            | TurnCompleted { .. } | TurnFailed { .. } | TurnCanceled { .. }
+            | PermissionRequested { .. } | PermissionResolved { .. }
+            | SessionStatusChanged { .. } => Some(Self { event, turn_model_id }),
+            _ => None,
+        }
+    }
+}
+
+type EventQueue<T> = Arc<Mutex<VecDeque<Arc<T>>>>;
+type Coalescer<T> = fn(&mut Arc<T>, &T) -> bool;
+
+pub struct LiveReader<T = SessionEvent> {
+    queue: EventQueue<T>,
     ready: watch::Receiver<()>,
 }
 
-impl LiveReader {
-    pub(crate) fn try_recv(&mut self) -> Option<Arc<SessionEvent>> {
+impl<T> LiveReader<T> {
+    pub(crate) fn try_recv(&mut self) -> Option<Arc<T>> {
         self.queue.lock().expect("live reader").pop_front()
     }
 
-    pub(crate) async fn recv(&mut self) -> Option<Arc<SessionEvent>> {
+    pub(crate) async fn recv(&mut self) -> Option<Arc<T>> {
         loop {
             if let Some(event) = self.try_recv() {
                 return Some(event);
@@ -35,33 +58,37 @@ impl LiveReader {
 
 /// Both adapter input and admitted live streams use bounded ordered readers.
 #[derive(Clone)]
-pub(crate) struct LiveFeed {
+pub(crate) struct LiveFeed<T = SessionEvent> {
     capacity: usize,
-    coalesce: bool,
-    state: Arc<Mutex<FeedState>>,
+    coalesce: Option<Coalescer<T>>,
+    state: Arc<Mutex<FeedState<T>>>,
 }
 
-#[derive(Default)]
-struct FeedState {
+struct FeedState<T> {
     revision: u64,
-    readers: Vec<(EventQueue, watch::Sender<()>)>,
+    readers: Vec<(EventQueue<T>, watch::Sender<()>)>,
 }
 
-impl LiveFeed {
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self { capacity, coalesce: false, state: Default::default() }
-    }
-
+impl LiveFeed<SessionEvent> {
     pub(crate) fn adapter(capacity: usize) -> Self {
-        Self { coalesce: true, ..Self::new(capacity) }
+        Self { coalesce: Some(merge_text), ..Self::new(capacity) }
+    }
+}
+
+impl<T> LiveFeed<T> {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            capacity, coalesce: None,
+            state: Arc::new(Mutex::new(FeedState { revision: 0, readers: Vec::new() })),
+        }
     }
 
     pub(crate) fn revision(&self) -> u64 {
         self.state.lock().expect("live feed").revision
     }
 
-    pub(crate) fn subscribe(&self) -> (u64, LiveReader) {
-        let queue = EventQueue::default();
+    pub(crate) fn subscribe(&self) -> (u64, LiveReader<T>) {
+        let queue = EventQueue::<T>::default();
         let (writer, ready) = watch::channel(());
         let mut state = self.state.lock().expect("live feed");
         state.readers.retain(|(_, reader)| !reader.is_closed());
@@ -69,7 +96,7 @@ impl LiveFeed {
         (state.revision, LiveReader { queue, ready })
     }
 
-    pub(crate) fn send(&self, event: SessionEvent) -> Option<()> {
+    pub(crate) fn send(&self, event: T) -> Option<()> {
         let mut state = self.state.lock().expect("live feed");
         state.revision += 1;
         if state.readers.is_empty() {
@@ -82,9 +109,8 @@ impl LiveFeed {
             }
             let mut queue = queue.lock().expect("live reader");
             // Batch only raw input. Every admitted wire record advances its cut once.
-            if self.coalesce
-                && queue.len() >= self.capacity / 2
-                && queue.back_mut().is_some_and(|tail| merge_text(tail, &update))
+            if queue.len() >= self.capacity / 2
+                && self.coalesce.is_some_and(|merge| queue.back_mut().is_some_and(|tail| merge(tail, &update)))
             {
                 return true;
             }
@@ -166,7 +192,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         if !allowed() {
             break;
         }
-        stream.write_message(update.as_ref()).await?;
+        let delta: &LiveDelta = &update;
+        stream.write_message(delta).await?;
     }
     stream.finish().await
 }
@@ -191,6 +218,17 @@ mod tests {
         assert!(stalled.try_recv().is_none());
         assert_eq!(feed.revision(), 1025);
         assert!(feed.subscribe().1.try_recv().is_none());
+    }
+
+    #[test]
+    fn the_wire_carries_the_execution_model_at_start_without_a_metadata_event() {
+        let started = SessionEvent::TurnStarted { turn_id: "t1".into(), started_at_ms: 1 };
+        let delta = LiveDelta::from_event(started.clone(), Some(Some("executed".into()))).unwrap();
+        let record = serde_json::to_value(delta).unwrap();
+        assert_eq!(record["type"], "turnStarted");
+        assert_eq!(record["turnModelId"], "executed");
+        assert_eq!(serde_json::from_value::<SessionEvent>(record).unwrap(), started);
+        assert!(LiveDelta::from_event(SessionEvent::ModelChanged { model_id: "selected".into() }, None).is_none());
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+import type { TimelineEvent } from "../protocol/client";
 import type {
   Attachment,
   BlobPayload,
@@ -216,15 +217,14 @@ export function mergeRoundLayer(
  * unknown id is ignored. A closed live stream is recovered from the latest
  * confirmed history before the client accepts new updates.
  */
-export function apply(state: TimelineState, event: SessionEvent): TimelineState {
+export function apply(state: TimelineState, event: TimelineEvent): TimelineState {
   switch (event.type) {
     case "turnStarted":
       return {
         ...state,
         activeTurn: event.turnId,
         activeTurnStartedAtMs: event.startedAtMs || Date.now(),
-        activeTurnModelId:
-          state.activeTurnModelId !== undefined ? state.activeTurnModelId : (state.modelId ?? null),
+        activeTurnModelId: event.turnModelId !== undefined ? event.turnModelId : state.modelId,
         status: "running",
         lastError: null,
         usage: null,
@@ -238,11 +238,6 @@ export function apply(state: TimelineState, event: SessionEvent): TimelineState 
         inputOutbox: event.item.type === "userMessage" ? state.inputOutbox?.filter(input => input.messageId !== event.item.id) : state.inputOutbox,
         // A durable admission is a session item, with no adapter turn yet.
         status: event.item.type === "userMessage" && event.turnId && state.status === "idle" ? "running" : state.status,
-        activeTurnModelId:
-          event.item.type === "userMessage" && event.turnId && state.activeTurnModelId === undefined
-            ? (state.modelId ?? null)
-            : state.activeTurnModelId,
-        permissionProgress: state.permissionProgress,
       };
 
     case "itemDelta":
@@ -305,16 +300,6 @@ export function apply(state: TimelineState, event: SessionEvent): TimelineState 
             },
           }
         : state;
-
-    case "modelChanged":
-      return { ...state, modelId: event.modelId };
-
-    case "modeChanged":
-    case "effortChanged":
-    case "fastChanged":
-    case "runtimeAxisChanged":
-    case "titleChanged":
-      return state;
 
     case "sessionStatusChanged":
       return { ...state, status: event.status };
