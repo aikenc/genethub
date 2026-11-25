@@ -1497,6 +1497,24 @@ describe("switching a runtime axis mid-conversation", () => {
       payload: { sessionId: "s1", axisId: "fast", valueId: "max" },
     });
   });
+  it("rolls back a refused axis without disturbing another confirmed selection", async () => {
+    let reject!: (error: Error) => void;
+    const client = {
+      watchScope: () => ({ snapshot: () => undefined }),
+      act: vi.fn((_name: string, args: { axisId: string }) =>
+        args.axisId === "speed" ? new Promise((_resolve, refuse) => { reject = refuse; }) : Promise.resolve(null)),
+    } as unknown as Client;
+    setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: "s1" });
+    const failed = useWorkbench.getState().setRuntimeAxis("speed", "fast");
+    await useWorkbench.getState().setRuntimeAxis("detail", "full");
+    expect(timelineOf(useWorkbench.getState()).runtimeValues).toEqual({ speed: "fast", detail: "full" });
+
+    reject(new Error("speed refused"));
+    await failed;
+    expect(timelineOf(useWorkbench.getState()).runtimeValues).toEqual({ detail: "full" });
+    expect(useWorkbench.getState().notice).toBe("speed refused");
+  });
+
 });
 
 describe("machine-global model selection", () => {

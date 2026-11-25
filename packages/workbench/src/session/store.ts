@@ -1384,17 +1384,7 @@ return create<WorkbenchState>((set, get) => ({
     );
   },
 
-  // Each of these has two homes. With a session, the machine is told now; with
-  // only a draft there is nothing to tell yet, so the choice is held and
-  // applied at `session.create`. Dropping it — which is what happened before —
-  // meant picking a model in a new chat did nothing at all.
-  async setModel(modelId) {
-    const sessionId = get().activeSessionId;
-    if (!sessionId) return void onDraft(get, set, { modelId });
-    await switched(get, set, sessionId, "modelId", modelId, () =>
-      require_(get().client).act("session.configure", { sessionId, modelId }),
-    );
-  },
+  setModel: modelId => configureRuntime(get, set, "modelId", modelId),
 
   async setAgentTarget(target, filterTags) {
     const state = get();
@@ -1503,40 +1493,21 @@ return create<WorkbenchState>((set, get) => ({
   setFast: fast => configureRuntime(get, set, "fast", fast),
 
   async setRuntimeAxis(axisId, valueId) {
-    const { activeSessionId: sessionId, client } = get();
+    const { activeSessionId: sessionId, draft } = get();
+    const change = { runtimeValues: { [axisId]: valueId } };
     if (!sessionId) {
-      const draft = get().draft;
       if (!draft) return;
-      onDraft(get, set, {
-        runtimeValues: { ...draft.runtimeValues, [axisId]: valueId },
-      });
-      await rememberMachineRuntime(get, {
-        runtimeValues: { [axisId]: valueId },
-      });
-      return;
-    }
-    const before = timelineOf(get(), sessionId).runtimeValues[axisId];
-    patchTimeline(sessionId, set, timeline => ({
-      runtimeValues: { ...timeline.runtimeValues, [axisId]: valueId },
-    }));
-    try {
-      await require_(client).act("session.configure", { sessionId, axisId, valueId });
-      if (get().client !== client || get().activeSessionId !== sessionId) return;
-      await rememberMachineRuntime(get, {
-        runtimeValues: { [axisId]: valueId },
-      });
-    } catch (error) {
-      const state = get();
-      if (state.client !== client) return;
-      const current = state.sessionTimelines[sessionId];
-      if (current?.runtimeValues[axisId] === valueId) {
-        const runtimeValues = { ...current.runtimeValues };
-        if (before === undefined) delete runtimeValues[axisId];
-        else runtimeValues[axisId] = before;
-        patchTimeline(sessionId, set, () => ({ runtimeValues }));
-      }
-      reportError(set, error);
-    }
+      onDraft(get, set, { runtimeValues: { ...draft.runtimeValues, ...change.runtimeValues } });
+    } else if (!await switchRuntime<string | undefined>(get, set, { sessionId, axisId, valueId }, {
+      value: valueId,
+      read: timeline => timeline.runtimeValues[axisId],
+      write: (timeline, value) => ({
+        runtimeValues: value === undefined
+          ? omit(timeline.runtimeValues, axisId)
+          : { ...timeline.runtimeValues, [axisId]: value },
+      }),
+    })) return;
+    await rememberMachineRuntime(get, change);
   },
 
   async renameSession(sessionId, title) {
@@ -2266,41 +2237,43 @@ function onDraft(get: () => WorkbenchState, set: Setter, change: Partial<Draft>)
  * Show a choice immediately. The session summary confirms it after the durable
  * write. A refusal restores the previous value while this choice is still current.
  */
-async function configureRuntime<K extends "modeId" | "effortId" | "fast">(
+async function configureRuntime<K extends "modelId" | "modeId" | "effortId" | "fast">(
   get: () => WorkbenchState, set: Setter, key: K, value: TimelineState[K],
 ): Promise<void> {
   const { activeSessionId: sessionId } = get();
   const change = { [key]: value };
   if (!sessionId) onDraft(get, set, change);
-  else {
-    const payload = {sessionId, ...change} as import("../protocol/client").ActionArgs<"session.configure">;
-    const applied = await switched(get, set, sessionId, key, value, () =>
-      require_(get().client).act("session.configure", payload));
-    if (!applied || get().activeSessionId !== sessionId || timelineOf(get(), sessionId)[key] !== value) return;
-  }
-  await rememberMachineRuntime(get, change);
+  else if (!await switchRuntime(get, set, { sessionId, ...change } as ActionArgs<"session.configure">, {
+    value,
+    read: timeline => timeline[key],
+    write: (_timeline, next) => ({ [key]: next }),
+  })) return;
+  if (key !== "modelId") await rememberMachineRuntime(get, change);
 }
 
-async function switched<T extends "modelId" | "modeId" | "effortId" | "fast">(
-  get: () => WorkbenchState,
-  set: Setter,
-  sessionId: string,
-  axis: T,
-  value: TimelineState[T],
-  run: () => Promise<unknown>,
+async function switchRuntime<T>(
+  get: () => WorkbenchState, set: Setter, request: ActionArgs<"session.configure">,
+  choice: {
+    value: T;
+    read(timeline: TimelineState): T;
+    write(timeline: TimelineState, value: T): Partial<TimelineState>;
+  },
 ): Promise<boolean> {
-  const client = get().client;
-  const before = timelineOf(get(), sessionId)[axis];
-  patchTimeline(sessionId, set, () => ({ [axis]: value }));
+  const { sessionId } = request;
+  const { client } = get();
+  const { value, read, write } = choice;
+  const before = read(timelineOf(get(), sessionId));
+  patchTimeline(sessionId, set, timeline => write(timeline, value));
   try {
-    await run();
-    return get().client === client;
+    await require_(client).act("session.configure", request);
+    const state = get();
+    return state.client === client && state.activeSessionId === sessionId &&
+      read(timelineOf(state, sessionId)) === value;
   } catch (error) {
     const state = get();
     if (state.client !== client) return false;
-    if (state.sessionTimelines[sessionId]?.[axis] === value) {
-      patchTimeline(sessionId, set, () => ({ [axis]: before }));
-    }
+    const current = state.sessionTimelines[sessionId];
+    if (current && read(current) === value) patchTimeline(sessionId, set, timeline => write(timeline, before));
     reportError(set, error);
     return false;
   }
