@@ -1067,6 +1067,12 @@ struct HomePlan {
     entries: Vec<(OsString, Option<MetadataStamp>, bool)>,
 }
 
+impl HomePlan {
+    fn fresh(sessions: PathBuf, projects: Vec<(String, WorkspaceHome)>) -> Self {
+        Self { sessions, projects, prior: None, list: true, tombstones: true, entries: Vec::new() }
+    }
+}
+
 #[derive(Clone)]
 enum Look {
     Same,
@@ -2255,8 +2261,7 @@ impl Store {
 
     /// The existing discovery task owns periodic external-file reconciliation.
     /// The first pass reads every home; later passes look only at what is due
-    /// (see [`CATALOG_CADENCE`]). Durable recovery continues to use
-    /// fresh_metadata_scan independently of presentation snapshots.
+    /// (see [`CATALOG_CADENCE`]). Recovery may explicitly request fresh facts.
     pub(super) async fn reconcile_catalog(&self) -> Result<()> {
         let _sweep = crate::diagnostics::read::observe("catalog_global_lock", None, None, async {
             Ok(self.sweep.lock().await)
@@ -2343,30 +2348,8 @@ impl Store {
         let started = std::time::Instant::now();
         let workload = crate::diagnostics::work::Window::start();
         let registered = self.homes.session_dirs_for(scope);
-        let registered_dirs: HashSet<PathBuf> = registered
-            .iter()
-            .map(|(_, sessions)| sessions.clone())
-            .collect();
-        if scope.is_none() {
-            // Recovery and cold presentation can share an in-flight disk
-            // observation, while leaving an intervening scoped read in place.
-            let cold = {
-                let cache = self.catalog()?;
-                (!cache.initialized).then(|| (
-                    cache.write_revision,
-                    cache.homes.iter().map(|(path, home)| (path.clone(), home.observation_revision)).collect::<HashMap<_, _>>(),
-                ))
-            };
-            if let Some((write, observed)) = cold {
-                let homes = crate::diagnostics::read::observe(
-                    "catalog_initial_scan", None, None, self.fresh_metadata_scan(None),
-                ).await?;
-                return self.publish_catalog(revision, generation, homes.iter().cloned().map(|home| {
-                    let seen = observed.get(&home.sessions).copied();
-                    (home, write, seen)
-                }), Some(registered_dirs));
-            }
-        }
+        let registered_dirs = scope.is_none().then(|| registered
+            .iter().map(|(_, sessions)| sessions.clone()).collect());
         let mut budget = crate::blocking::WorkBudget::new();
         let mut lock_wait = std::time::Duration::ZERO;
         let mut counts = SweepCounts::default();
@@ -2379,7 +2362,7 @@ impl Store {
                 // Avoid allocating a mutex and timed span for them. A due home
                 // still acquires its physical lock and replans after waiting;
                 // final generation/registry fences also cover skipped homes.
-                if cache.homes.get(&sessions).is_some_and(|home| {
+                if cache.initialized && cache.homes.get(&sessions).is_some_and(|home| {
                     home.seen
                         .owners
                         .iter()
@@ -2429,7 +2412,7 @@ impl Store {
                 let plan = if let Some(home) = cache
                     .homes
                     .get(&sessions)
-                    .filter(|home| home.seen.owners == owners)
+                    .filter(|home| (cache.initialized || force) && home.seen.owners == owners)
                 {
                     // Another reader of this home may have refreshed it while
                     // this request was waiting for the same directory.
@@ -2471,14 +2454,7 @@ impl Store {
                         entries,
                     }
                 } else {
-                    HomePlan {
-                        sessions,
-                        projects,
-                        prior: None,
-                        list: true,
-                        tombstones: true,
-                        entries: Vec::new(),
-                    }
+                    HomePlan::fresh(sessions, projects)
                 };
                 let observation_revision = cache
                     .homes
@@ -2509,7 +2485,7 @@ impl Store {
                 return Ok(false);
             }
         }
-        if !self.publish_catalog(revision, generation, looked, scope.is_none().then_some(registered_dirs))? {
+        if !self.publish_catalog(revision, generation, looked, registered_dirs)? {
             return Ok(false);
         }
         let elapsed = started.elapsed();
@@ -2743,14 +2719,7 @@ impl Store {
         for (projects, sessions) in self.homes.session_dirs_for(workspace) {
             counts.checkpoint(&mut budget).await;
             // A recovery read starts with no saved stamps or directory names.
-            let plan = HomePlan {
-                sessions,
-                projects,
-                prior: None,
-                list: true,
-                tombstones: true,
-                entries: Vec::new(),
-            };
+            let plan = HomePlan::fresh(sessions, projects);
             observations.push(self.sweep_home(plan, &mut budget, &mut counts).await);
         }
         let count = observations.iter().flat_map(HomeLooked::metadata).count();

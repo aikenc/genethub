@@ -2111,6 +2111,15 @@ impl SessionManager {
             &mut records, limit, |(meta, _)| meta, request.workspace_id.clone(),
             include_archived, active_only, activity_revision,
         );
+        if active_only {
+            tracing::debug!(
+                event = "session_activity_page_served",
+                continuation = cursor.is_some(),
+                more = next_cursor.is_some(),
+                rows = records.len(),
+                "activity page prepared"
+            );
+        }
         let mut rows = Vec::with_capacity(records.len());
         for (meta, summary) in records {
             budget.checkpoint().await;
