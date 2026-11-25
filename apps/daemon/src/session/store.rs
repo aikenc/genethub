@@ -987,7 +987,6 @@ struct PageCatalog {
     checked_at: Option<std::time::Instant>,
     initialized: bool,
     files: BTreeMap<PathBuf, ObservedFile>,
-    by_id: HashMap<String, Vec<PathBuf>>,
     pending: HashSet<CatalogSessionRef>,
     errors: HashMap<PathBuf, (Vec<String>, String)>,
     /// One per physical `sessions/` directory, keyed by that directory.
@@ -1415,12 +1414,6 @@ impl PageCatalog {
                 self.objects.remove(key);
             }
         }
-        if let Some(paths) = self.by_id.get_mut(&old.id) {
-            paths.retain(|known| known != path);
-            if paths.is_empty() {
-                self.by_id.remove(&old.id);
-            }
-        }
         true
     }
 
@@ -1450,7 +1443,6 @@ impl PageCatalog {
                 self.pending.insert(key.clone());
             }
             self.objects.put(key, order, meta.clone());
-            self.by_id.entry(meta.id.clone()).or_default().push(path.clone());
         }
         self.files.entry(path).or_default().file = Some(file);
     }
@@ -2767,43 +2759,28 @@ impl Store {
             return None;
         }
         let homes = self.homes.session_dirs_for(None);
-        if full_scope {
-            return self.find_meta_in(session_id, &homes, &[]).await;
+        if !full_scope {
+            // Previously observed physical files are located by their path
+            // from the current registration. A fresh read still owns the fact.
+            let observed = self.catalog().ok().filter(|cache| cache.initialized)
+                .map(|cache| homes.iter().filter(|(_, directory)| {
+                    let path = directory.join(session_id).join("meta.json");
+                    cache.files.get(&path).and_then(|observed| observed.file.as_ref())
+                        .and_then(|file| file.meta.as_ref()).is_some_and(|meta| meta.id == session_id)
+                }).collect::<Vec<_>>()).unwrap_or_default();
+            if let Some(meta) = self.find_meta_in(session_id, observed).await { return Some(meta); }
         }
-        // The index names the homes that held this ID when last looked at.
-        // Read those files again, and walk every home only when none of them
-        // still holds it, for example a conversation another process just made.
-        let indexed: Vec<PathBuf> = self
-            .page_catalog
-            .lock()
-            .ok()
-            .filter(|cache| cache.initialized)
-            .and_then(|cache| cache.by_id.get(session_id).cloned())
-            .unwrap_or_default();
-        if !indexed.is_empty() {
-            if let Some(found) = self.find_meta_in(session_id, &homes, &indexed).await {
-                return Some(found);
-            }
-        }
-        self.find_meta_in(session_id, &homes, &[]).await
+        self.find_meta_in(session_id, &homes).await
     }
 
-    async fn find_meta_in(
+    async fn find_meta_in<'a>(
         &self,
         session_id: &str,
-        homes: &[(Vec<(String, WorkspaceHome)>, PathBuf)],
-        preferred: &[PathBuf],
+        homes: impl IntoIterator<Item = &'a (Vec<(String, WorkspaceHome)>, PathBuf)>,
     ) -> Option<SessionMeta> {
         let mut found: Option<SessionMeta> = None;
         let mut budget = crate::blocking::WorkBudget::new();
         for (workspaces, sessions) in homes {
-            if !preferred.is_empty()
-                && !preferred
-                    .iter()
-                    .any(|path| path.parent().and_then(Path::parent) == Some(sessions.as_path()))
-            {
-                continue;
-            }
             budget.checkpoint().await;
             let Some(home) = sessions.parent() else {
                 continue;
