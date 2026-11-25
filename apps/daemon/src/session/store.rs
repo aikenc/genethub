@@ -2061,7 +2061,7 @@ impl Store {
         }
         self.ensure_catalog().await?;
         if let Some(id) = workspace {
-            self.refresh_catalog(Some(id)).await?;
+            self.reconcile_observation(Some(id)).await?;
         }
         Ok(())
     }
@@ -2269,11 +2269,11 @@ impl Store {
             Ok(self.sweep.lock().await)
         })
         .await?;
-        self.refresh_catalog(None).await
+        self.reconcile_observation(None).await
     }
 
     /// An explicit project read reuses its physical home's short observation window.
-    async fn refresh_catalog(&self, workspace: Option<&str>) -> Result<()> {
+    async fn reconcile_observation(&self, workspace: Option<&str>) -> Result<()> {
         loop {
             let revision = self.homes_revision();
             let directory = workspace.map(|id| self.homes.sessions_dir(id)).transpose()?;
@@ -4001,7 +4001,7 @@ mod project_home_tests {
         let mut updated = meta("s_new", "w1", root.path());
         updated.title = Some("scoped observation wins".into());
         write_elsewhere(root.path(), &updated, None);
-        store.refresh_catalog(Some("w1")).await.unwrap();
+        store.reconcile_observation(Some("w1")).await.unwrap();
         assert!(store.publish_catalog(
             revision, 0, observed.iter().cloned().map(|home| (home, write, Some(seen))), Some(registered),
         ).unwrap());
