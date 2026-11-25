@@ -133,50 +133,37 @@ export const OpenProject = forwardRef<
     }
   };
 
-  const readDirectory = async (path?: string) => {
-    if (!client) throw new Error("设备尚未连接");
-    return client.readScope<DirectoryListing>("directory.list", { path: path ?? null });
-  };
-
-  const browse = async (path?: string) => {
+  const browse = async (...paths: Array<string | undefined>) => {
+    if (!client) { setError("设备尚未连接"); return; }
     setPickerBusy(true);
     setError(null);
     setCreating(false);
     try {
-      const listing = await readDirectory(path);
-      setPicker(listing);
-      if (!listing.roots) rememberPickerDirectory(endpoint, listing.path);
-    } catch (failure) {
+      let failure: unknown = new Error("无法读取项目位置");
+      for (const path of paths) {
+        try {
+          const listing = await client.readScope<DirectoryListing>("directory.list", { path: path ?? null });
+          if (useWorkbench.getState().client !== client) return;
+          setPicker(listing);
+          if (!listing.roots) rememberPickerDirectory(endpoint, listing.path);
+          return;
+        } catch (caught) {
+          if (useWorkbench.getState().client !== client) return;
+          failure = caught;
+        }
+      }
       setError(warnOp("directory.list", failure));
     } finally {
       setPickerBusy(false);
     }
   };
 
-  const beginBrowse = async () => {
-    if (!client) return;
-    setPickerBusy(true);
-    setError(null);
-    const starts: Array<string | undefined> = [];
-    for (const candidate of [directoryAction?.initialDirectory, activeWorkspace?.root, rememberedDirectory()]) {
-      if (candidate && !starts.includes(candidate)) starts.push(candidate);
-    }
-    // Let the daemon choose its home only after the two user-owned hints.
-    starts.push(undefined);
-    let failure: unknown = new Error("无法读取项目位置");
-    for (const start of starts) {
-      try {
-        const listing = await readDirectory(start);
-        setPicker(listing);
-        if (!listing.roots) rememberPickerDirectory(endpoint, listing.path);
-        setPickerBusy(false);
-        return;
-      } catch (caught) {
-        failure = caught;
-      }
-    }
-    setError(warnOp("directory.list", failure));
-    setPickerBusy(false);
+  const beginBrowse = () => {
+    const hints = new Set([directoryAction?.initialDirectory, activeWorkspace?.root, rememberedDirectory()]);
+    hints.delete(undefined);
+    hints.delete("");
+    // Let the daemon choose its home after the user-owned hints.
+    return browse(...hints, undefined);
   };
 
   const startOpen = () => {

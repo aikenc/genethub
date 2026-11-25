@@ -8,6 +8,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../App";
+import { OpenProject } from "./OpenProject";
 import type { Host } from "../host";
 import { Client } from "../protocol/client";
 import { readAgents, timelineOf, useWorkbench } from "../session/store";
@@ -334,6 +335,25 @@ describe("the first run", () => {
         root: "/srv/app",
       });
     });
+  });
+
+  it("drops a late directory reply after choosing another machine", async () => {
+    const listing = (path: string) => ({ path, parent: null, directories: [], workspaceFiles: [], roots: false });
+    let reply!: (value: ReturnType<typeof listing>) => void;
+    const old = { readScope: vi.fn(() => new Promise(resolve => { reply = resolve; })) } as unknown as Client;
+    const next = { readScope: vi.fn(async () => listing("/only-on-next-machine")) } as unknown as Client;
+    setWorkbenchFixture({ client: old });
+    const endpoint = { url: "wss://relay.test", via: "relay" as const, label: "工作电脑" };
+    render(<OpenProject host={hostWith()} endpoint={endpoint} directoryAction={{ onPick: async () => {} }} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "添加目录" }));
+    await waitFor(() => expect(old.readScope).toHaveBeenCalled());
+    act(() => setWorkbenchFixture({ client: next }));
+    await act(async () => reply(listing("/only-on-previous-machine")));
+    expect(screen.queryByText("/only-on-previous-machine")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "添加目录" }));
+    expect(await screen.findByText("/only-on-next-machine")).toBeInTheDocument();
   });
 
   it("starts the project browser at the selected workspace before an older remembered path", async () => {
