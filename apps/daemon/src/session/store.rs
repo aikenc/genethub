@@ -1005,10 +1005,11 @@ const SCOPE_REUSE: std::time::Duration = std::time::Duration::from_secs(2);
 type HomeOwners = Vec<(String, String, Vec<String>)>;
 
 fn home_owners(projects: &[(String, WorkspaceHome)]) -> HomeOwners {
-    projects
-        .iter()
-        .map(|(id, home)| (id.clone(), home.project_key.clone(), home.aliases.clone()))
-        .collect()
+    project_owners(projects).map(|(id, key, aliases)| (id.clone(), key.clone(), aliases.clone())).collect()
+}
+
+fn project_owners(projects: &[(String, WorkspaceHome)]) -> impl Iterator<Item = (&String, &String, &Vec<String>)> {
+    projects.iter().map(|(id, home)| (id, &home.project_key, &home.aliases))
 }
 
 /// What the last look at one `sessions/` directory and its `tombstones/`
@@ -1023,6 +1024,10 @@ struct HomeSeen {
 }
 
 impl HomeSeen {
+    fn owns(&self, projects: &[(String, WorkspaceHome)]) -> bool {
+        self.owners.iter().map(|(id, key, aliases)| (id, key, aliases)).eq(project_owners(projects))
+    }
+
     fn live_names(&self) -> impl Iterator<Item = &OsString> {
         self.sessions
             .iter()
@@ -1655,18 +1660,6 @@ impl Store {
         self.prepare_write(workspace_id, session_id, &dir)
     }
 
-    fn meta_path(&self, workspace_id: &str, session_id: &str) -> Result<PathBuf> {
-        Ok(self
-            .session_dir(workspace_id, session_id)?
-            .join("meta.json"))
-    }
-
-    fn seed_path(&self, workspace_id: &str, session_id: &str) -> Result<PathBuf> {
-        Ok(self
-            .session_dir(workspace_id, session_id)?
-            .join("seed.json"))
-    }
-
     /// The blob overview rows a fork brought with it: thumbnails and blob
     /// references, never payloads. Persisted as one JSON value per line so the
     /// forked session keeps its picture strip and — while the source session
@@ -1711,12 +1704,6 @@ impl Store {
             .into_iter::<genehub_proto::BlobOverview>()
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
-    }
-
-    fn chat_path(&self, workspace_id: &str, session_id: &str) -> Result<PathBuf> {
-        Ok(self
-            .session_dir(workspace_id, session_id)?
-            .join("chat.jsonl"))
     }
 
     fn round_dir(&self, workspace_id: &str, session_id: &str, ord: u32) -> Result<PathBuf> {
@@ -1839,7 +1826,7 @@ impl Store {
     }
 
     fn save_meta_checked(&self, meta: &SessionMeta, validate: impl FnOnce() -> Result<()>) -> Result<()> {
-        let path = self.meta_path(&meta.workspace_id, &meta.id)?;
+        let path = self.session_dir(&meta.workspace_id, &meta.id)?.join("meta.json");
         self.prepare_write(
             &meta.workspace_id,
             &meta.id,
@@ -1897,7 +1884,7 @@ impl Store {
     }
 
     pub fn load_meta(&self, workspace_id: &str, session_id: &str) -> Result<SessionMeta> {
-        let path = self.meta_path(workspace_id, session_id)?;
+        let path = self.session_dir(workspace_id, session_id)?.join("meta.json");
         let raw =
             fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         let header: MetaHeader = serde_json::from_str(&raw)
@@ -1954,7 +1941,7 @@ impl Store {
         session_id: &str,
         seed: &ContextSeed,
     ) -> Result<()> {
-        let path = self.seed_path(workspace_id, session_id)?;
+        let path = self.session_dir(workspace_id, session_id)?.join("seed.json");
         self.prepare_write(
             workspace_id,
             session_id,
@@ -1967,7 +1954,7 @@ impl Store {
     /// it to its target Agent. Ordinary and native-forked sessions have no
     /// seed file.
     pub fn load_seed(&self, workspace_id: &str, session_id: &str) -> Result<Option<ContextSeed>> {
-        let path = self.seed_path(workspace_id, session_id)?;
+        let path = self.session_dir(workspace_id, session_id)?.join("seed.json");
         let raw = match fs::read(&path) {
             Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2326,13 +2313,7 @@ impl Store {
                 // still acquires its physical lock and replans after waiting;
                 // final generation/registry fences also cover skipped homes.
                 if cache.initialized && cache.homes.get(&sessions).is_some_and(|home| {
-                    home.seen
-                        .owners
-                        .iter()
-                        .map(|(id, key, aliases)| (id, key, aliases))
-                        .eq(projects
-                            .iter()
-                            .map(|(id, home)| (id, &home.project_key, &home.aliases)))
+                    home.seen.owns(&projects)
                         && !home.listing.due(started)
                         && !home.tombstones.due(started)
                         && home.metadata_due.is_none_or(|due| due > started)
@@ -2371,11 +2352,10 @@ impl Store {
                     return Ok(false);
                 }
                 let force = scope.is_some();
-                let owners = home_owners(&projects);
                 let plan = if let Some(home) = cache
                     .homes
                     .get(&sessions)
-                    .filter(|home| (cache.initialized || force) && home.seen.owners == owners)
+                    .filter(|home| (cache.initialized || force) && home.seen.owns(&projects))
                 {
                     // Another reader of this home may have refreshed it while
                     // this request was waiting for the same directory.
@@ -2574,12 +2554,8 @@ impl Store {
         for (name, prior, trusted) in entries {
             counts.checkpoint(budget).await;
             let path = plan.sessions.join(&name).join("meta.json");
-            if !seen.sessions.contains(&name) {
-                looked.push((path, Look::Gone));
-                continue;
-            }
             let id = name.to_string_lossy();
-            if seen.deleted.contains(id.as_ref()) {
+            if !seen.sessions.contains(&name) || seen.deleted.contains(id.as_ref()) {
                 looked.push((path, Look::Gone));
                 continue;
             }
@@ -2862,7 +2838,7 @@ impl Store {
         if rows.is_empty() {
             return Ok(());
         }
-        let path = self.chat_path(workspace_id, session_id)?;
+        let path = self.session_dir(workspace_id, session_id)?.join("chat.jsonl");
         self.prepare_write(
             workspace_id,
             session_id,
@@ -2892,7 +2868,7 @@ impl Store {
     /// A single bad line — a half-written record from a power cut, or a record
     /// from a newer version — must not make the whole conversation unopenable.
     pub fn load_chat(&self, workspace_id: &str, session_id: &str) -> Result<ChatLog> {
-        let path = self.chat_path(workspace_id, session_id)?;
+        let path = self.session_dir(workspace_id, session_id)?.join("chat.jsonl");
         let Some(file) = open_history_file(&path)? else {
             return Ok(ChatLog::default());
         };
@@ -4154,7 +4130,7 @@ mod project_home_tests {
         write_elsewhere(root.path(), &item, hour_ago());
         store.reconcile_catalog().await.unwrap();
 
-        let path = store.meta_path("w1", &item.id).unwrap();
+        let path = store.session_dir("w1", &item.id).unwrap().join("meta.json");
         std::fs::remove_file(&path).unwrap();
         symlink("meta.json", &path).unwrap();
         store.forget_validation();
