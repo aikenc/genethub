@@ -84,7 +84,7 @@ const errorsObject = JSON.stringify(["errors"]);
 const pageObject = JSON.stringify(["page"]);
 
 function cacheOf(row: MachineSummary): ScopeCache {
-  if (!caches.has(row)) caches.set(row, { objects: new Map(), versions: cachedVersions });
+  if (!caches.has(row)) caches.set(row, { objects: new Map(), recoverObjects: true });
   return caches.get(row)!;
 }
 
@@ -135,32 +135,14 @@ function trimRows(row: CacheRows): CacheRows | null {
 function cacheRows(row: MachineSummary): CacheRows {
   const recent = [...row.sessions].sort((a, b) => b.updatedAtMs - a.updatedAtMs).slice(0, 500);
   const selected = new Set([...recent, ...(row.activeSessions ?? [])].map(s => sessionObject(s.workspaceId, s.id)));
-  const sessions = new Set([...selected].slice(0, 12_000));
+  const keys = [...[...selected].slice(0, 12_000), ...row.workspaces.slice(0, 4096).map(w => workspaceObject(w.id))];
   const source = cacheOf(row).objects;
   const objects: CacheRows["objects"] = [];
-  for (const key of sessions) {
-    const value = source.get(key) as CatalogSessionRow | undefined;
-    if (value) objects.push([key, value]);
-  }
-  for (const workspace of row.workspaces.slice(0, 4096)) {
-    const key = workspaceObject(workspace.id);
-    const value = source.get(key) as CatalogWorkspaceRow | undefined;
+  for (const key of keys) {
+    const value = source.get(key) as CatalogSessionRow | CatalogWorkspaceRow | undefined;
     if (value) objects.push([key, value]);
   }
   return withObjects({ objects, updatedAt: row.updatedAt, pageViews: row.pageViews }, objects);
-}
-
-function cachedVersions(objects: ScopeObjects): Record<string, string> {
-  const versions: Record<string, string> = {};
-  let sessions = 0;
-  for (const [key, value] of objects) {
-    const row = value as CatalogSessionRow | CatalogWorkspaceRow | null;
-    if (!row || !/^[0-9a-f]{64}$/.test(row.etag)) continue;
-    if ("summary" in row) {
-      if (++sessions <= 12_000) versions[key] = row.etag + ":" + Number(row.active);
-    } else versions[key] = row.etag;
-  }
-  return versions;
 }
 
 function useObjects(row: MachineSummary, objects: ScopeObjects): void {
@@ -624,7 +606,8 @@ export class MachineSummaryDirectory {
         for (const summary of page.sessions) {
           const key = sessionObject(summary.workspaceId, summary.id);
           const current = objects.get(key) as CatalogSessionRow | undefined;
-          objects.set(key, { summary, etag: page.catalogEtags?.[summary.id] ?? "", active: current?.active ?? false });
+          const active = current?.active ?? false;
+          objects.set(key, { summary, active, version: `${page.catalogEtags?.[summary.id] ?? ""}:${Number(active)}` });
         }
         const { key, known } = views[index]!;
         if (page.notModified && !known) throw new Error("会话页缺少已确认的缓存。");

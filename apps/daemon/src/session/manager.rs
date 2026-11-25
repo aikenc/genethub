@@ -26,6 +26,7 @@ use genehub_proto::{
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use crate::dataplane::live::{LiveFeed, LiveReader};
+use crate::dataplane::object_versions::object_version;
 use crate::dataplane::sync::Projection;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock};
 
@@ -532,15 +533,8 @@ fn summary_etag(summary: &SessionSummary) -> Result<String> {
     let mut stable = summary.clone();
     stable.last_activity_at_ms = None;
     lean_summary(&mut stable);
-    digest(&stable)
+    object_version(&stable)
 }
-fn digest(value: &impl serde::Serialize) -> Result<String> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&serde_json::to_value(value)?)?)
-    ))
-}
-
 fn page_anchor(
     last: &SessionMeta, workspace: Option<String>, archived: bool, active_only: bool,
     activity_revision: Option<String>,
@@ -1993,7 +1987,7 @@ impl SessionManager {
             } else {
                 None
             };
-            selected.put("[\"page\"]".into(), &page, digest(&page)?)?;
+            selected.put("[\"page\"]".into(), &page, object_version(&page)?)?;
         }
         let mut budget = crate::blocking::WorkBudget::new();
         for meta in self.store.catalog_metadata_keys(&candidates) {
@@ -2007,13 +2001,13 @@ impl SessionManager {
                 summary
             };
             let active = summary_is_active(&summary);
-            let etag = summary_etag(&summary)?;
+            let version = format!("{}:{}", summary_etag(&summary)?, u8::from(active));
             let key = serde_json::to_string(&["session", &meta.workspace_id, &meta.id])?;
             if !self.store.is_current_metadata(&meta) {
                 selected.retain(key);
                 continue;
             }
-            selected.put(key, CatalogSessionRow { summary, etag: etag.clone(), active }, format!("{etag}:{}", u8::from(active)))?;
+            selected.put(key, CatalogSessionRow { summary, active, version: version.clone() }, version)?;
         }
         for (raw, key) in known {
             if !candidates.contains(&key) || errors.iter().any(|error| {
@@ -2024,10 +2018,10 @@ impl SessionManager {
         }
         let workspaces = state.workspaces.summary_objects(&state.sync_objects).await?;
         for (key, row) in &workspaces.objects {
-            let etag = row["etag"].as_str().expect("workspace summary version");
-            selected.put(key.clone(), row, etag.into())?;
+            let version = row["version"].as_str().expect("workspace summary version");
+            selected.put(key.clone(), row, version.into())?;
         }
-        selected.put(serde_json::to_string(&["errors"])?, &errors, digest(&errors)?)?;
+        selected.put(serde_json::to_string(&["errors"])?, &errors, object_version(&errors)?)?;
         Ok(selected)
     }
 
@@ -2091,7 +2085,7 @@ impl SessionManager {
                     selected.push((meta, summary));
                 }
             }
-            let digest = digest(&selected
+            let digest = object_version(&selected
                 .iter()
                 .map(|(m, _)| (&m.id, &m.workspace_id, m.updated_at_ms))
                 .collect::<Vec<_>>())?;
@@ -2155,7 +2149,7 @@ impl SessionManager {
             .iter()
             .map(|s| Ok((s.id.clone(), summary_etag(s)?)))
             .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-        let etag = digest(&(
+        let etag = object_version(&(
             &request.workspace_id,
             include_archived,
             &next_cursor,

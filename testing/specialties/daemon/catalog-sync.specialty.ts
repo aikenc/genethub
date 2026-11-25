@@ -1,4 +1,4 @@
-import { act, observeScope, readPeerIdentity, type ScopePublication } from "../../framework/drivers/client.ts";
+import { act, knownScopeObjects, observeScope, readPeerIdentity, type ScopePublication } from "../../framework/drivers/client.ts";
 import type { CatalogSessionRow, SessionPageResult } from "@genehub/proto";
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
@@ -49,14 +49,14 @@ defineSpecialty({...base,
     let frames:ScopePublication[]=[];
     const follow=async(known:Record<string,string>) => {
       frames=[];
-      const sub=observeScope(o.client, "directory", { cache: { objects: new Map(), versions: () => known } }, b=>frames.push(b));
+      const sub=observeScope(o.client, "directory", { cache: knownScopeObjects(known) }, b=>frames.push(b));
       stop=sub.stop;await sub.ready;
       return frames.filter(b=>b.initial).flatMap(publishedSessions);
     };
     const first=await follow({});
     t.assertions.assert(first.length===13&&new Set(first.map(r=>r.summary.id)).size===13&&first.every(r=>r.active&&ids.includes(r.summary.id)),"initial current work is incomplete");
     const known=(rows:typeof first)=>Object.fromEntries(rows.map(r=>[
-      JSON.stringify(["session", r.summary.workspaceId, r.summary.id]), `${r.etag}:${Number(r.active)}`,
+      JSON.stringify(["session", r.summary.workspaceId, r.summary.id]), r.version,
     ]));
     const target=ids[0]!,deleted=ids[1]!;
     await act(o.client, "session.updateMeta", {sessionId:target,title:"one online change"});
@@ -124,7 +124,7 @@ defineSpecialty({...base,
     },12000);
     const received=new Set<string>();let rows=0,bytes=0,maxPart=0,parts=0;
     const began=performance.now();
-    const sub=observeScope(o.client, "directory", { cache: { objects: new Map(), versions: () => ({}) } }, part=>{
+    const sub=observeScope(o.client, "directory", { cache: knownScopeObjects() }, part=>{
       if(!part.initial)return;bytes+=part.bytes;maxPart=Math.max(maxPart,part.bytes);parts++;
       for(const row of publishedSessions(part)){rows++;received.add(row.summary.id);}
     });stop=sub.stop;
@@ -177,9 +177,7 @@ defineSpecialty({...base,
     peer=new Client({...endpoint(),rtcEnabled:false,separateDataChannel:false,redial:async()=>endpoint(),socketFactory:url=>{socket=new WebSocket(url);return socket as unknown as WebSocketLike;},onDiagnostic:event=>{if(event.kind==="connection"){connections.push({state:event.detail.state,closeReason:event.detail.closeReason,errorName:event.detail.errorName});if(connections.length>15)connections.shift();}}});
     peer.connect();await t.tools.waitUntil(()=>peer!.connectionState==="ready",10000);
     const sub=observeScope(peer, "directory", {
-      cache: { objects: new Map(), versions:()=>Object.fromEntries([...state].map(([id,r])=>[
-        JSON.stringify(["session", r.workspaceId, id]), `${r.etag}:${Number(r.active)}`,
-      ])) },
+      cache: knownScopeObjects(),
       onUnavailable(error) {
         if (error instanceof Error && error.message === "sync stream ended") invalidations++;
       },
@@ -189,7 +187,7 @@ defineSpecialty({...base,
       if (initial) { lastRevision=revision; if(snapshots===0)initialParts++; if(batch.complete)snapshots++; }
       else if(revision>lastRevision){if(previous!==lastRevision)gaps++;lastRevision=revision;}
       for (const op of batch.ops) if(op.op==="remove" && op.key.startsWith('["session",')) state.delete(JSON.parse(op.key)[2]);
-      for (const row of publishedSessions(part)) state.set(row.summary.id,{pending:row.summary.coordination?.pending??0,etag:row.etag,workspaceId:row.summary.workspaceId,active:row.active});
+      for (const row of publishedSessions(part)) state.set(row.summary.id,{pending:row.summary.coordination?.pending??0,etag:row.version,workspaceId:row.summary.workspaceId,active:row.active});
     });stop=sub.stop;await sub.ready;
     t.assertions.assert(state.size===1300&&initialParts>16,"fixture must exceed the live batch part budget");
     const logicalOwner=peer.logicalConnectionId;

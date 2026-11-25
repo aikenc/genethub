@@ -4,7 +4,21 @@ export type ScopeObjects = ReadonlyMap<string, unknown>;
 
 export interface ScopeCache {
   objects: ScopeObjects;
-  versions?(objects: ScopeObjects): Record<string, string>;
+  recoverObjects?: boolean;
+}
+
+export function knownObjectVersions(objects: ScopeObjects): Record<string, string> {
+  const known = Object.create(null) as Record<string, string>;
+  const encoder = new TextEncoder();
+  let count = 0;
+  for (const [key, value] of objects) {
+    const version = (value as { version?: unknown } | null)?.version;
+    if (typeof version !== "string" || !/^[0-9a-f]{64}(?::[01])?$/.test(version)) continue;
+    if (encoder.encode(key).length > 900) continue;
+    known[key] = version;
+    if (++count === 16_096) break;
+  }
+  return known;
 }
 
 const DB = "genehub-directory-v1", STORE = "sources", CLEAR_KEY = "genehub.directory.cleared";

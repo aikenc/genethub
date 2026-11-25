@@ -3,8 +3,14 @@ use std::hash::Hash;
 use std::ops::Bound::{Excluded, Unbounded};
 
 use anyhow::{anyhow, Result};
+use sha2::{Digest, Sha256};
 
 const REMOVALS_KEPT: usize = 4096;
+
+pub(crate) fn object_version(value: &impl serde::Serialize) -> Result<String> {
+    let canonical = serde_json::to_value(value)?;
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&canonical)?)))
+}
 
 /// Published objects with a revision index and bounded deletion history.
 /// Repeated writes replace the current object instead of retaining events.

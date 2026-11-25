@@ -93,6 +93,10 @@ type WatchOptions = NonNullable<Parameters<Client["watchScope"]>[1]>;
 type SyncPart = Parameters<NonNullable<WatchOptions["onPublication"]>>[0];
 export type ScopePublication = SyncPart & { initial: boolean };
 
+export function knownScopeObjects(versions: Record<string, string> = {}) {
+  return { objects: new Map(Object.entries(versions).map(([key, version]) => [key, { version }])), recoverObjects: true };
+}
+
 /** Capture public sync publications while using the shared Workbench reader. */
 export function observeScope(
   client: Client, scope: string, options: Pick<WatchOptions, "cache" | "onUnavailable">,

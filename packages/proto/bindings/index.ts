@@ -542,9 +542,9 @@ export type CatalogScopeError = { workspaceId: string | null, message: string, }
 
 export type CatalogSessionRef = { workspaceId: string, id: string, };
 
-export type CatalogSessionRow = { summary: SessionSummary, etag: string, active: boolean, };
+export type CatalogSessionRow = { summary: SessionSummary, version: string, active: boolean, };
 
-export type CatalogWorkspaceRow = { workspace: WorkspaceInfo, etag: string, };
+export type CatalogWorkspaceRow = { workspace: WorkspaceInfo, version: string, };
 
 export type ClientDebugAction = { "kind": "inspect" } | { "kind": "eval", script: string, } | { "kind": "screenshot" } | { "kind": "act", selector: string, value: string | null, } | { "kind": "events" } | { "kind": "reload" };
 

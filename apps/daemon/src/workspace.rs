@@ -775,9 +775,8 @@ impl Workspaces {
             let mut objects = std::collections::BTreeMap::new();
             for workspace in self.list().await {
                 let key = serde_json::to_string(&["workspace", &workspace.id])?;
-                let value = serde_json::to_vec(&serde_json::to_value(&workspace)?)?;
-                let etag = format!("{:x}", Sha256::digest(value));
-                objects.insert(key, serde_json::to_value(CatalogWorkspaceRow { workspace, etag })?);
+                let version = crate::dataplane::object_versions::object_version(&workspace)?;
+                objects.insert(key, serde_json::to_value(CatalogWorkspaceRow { workspace, version })?);
             }
             Ok(objects)
         }).await

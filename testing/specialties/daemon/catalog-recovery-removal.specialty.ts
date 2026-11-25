@@ -1,5 +1,5 @@
 import { act } from "../../framework/drivers/client.ts";
-import { observeScope } from "../../framework/drivers/client.ts";
+import { knownScopeObjects, observeScope } from "../../framework/drivers/client.ts";
 import type { CatalogScopeError, SessionPageResult } from "@genehub/proto";
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
@@ -51,7 +51,7 @@ defineSpecialty({...base,id:"specialty.catalog.cold-scope-error-preserves-cache"
     o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
     const scopes: CatalogScopeError[][] = [];
     const removals: string[] = [];
-    const sub=observeScope(o.client, "directory", { cache: { objects: new Map(), versions: () => known } }, ({batch}) => {
+    const sub=observeScope(o.client, "directory", { cache: knownScopeObjects(known) }, ({batch}) => {
       for (const op of batch.ops) {
         if (op.op === "put" && op.key === '["errors"]') scopes.push(op.value as CatalogScopeError[]);
         if (op.op === "remove") removals.push(op.key);

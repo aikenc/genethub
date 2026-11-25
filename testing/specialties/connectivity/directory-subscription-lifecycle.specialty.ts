@@ -1,5 +1,5 @@
 import { act } from "../../framework/drivers/client.ts";
-import { observeScope } from "../../framework/drivers/client.ts";
+import { knownScopeObjects, observeScope } from "../../framework/drivers/client.ts";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { WebSocket } from "ws";
@@ -97,7 +97,7 @@ defineSpecialty({
     const added = await t.flows.main.createBuiltinSession(nodes[0]!.client, nodes[0]!.workspaceId);
     await act(nodes[0]!.client, "workspace.rename", { workspaceId: nodes[0]!.workspaceId, name: "Renamed while directory retired" });
     let daemonRevision = oldRevision;
-    const catalog = observeScope(nodes[0]!.client, "directory", { cache: { objects: new Map(), versions: () => ({}) } }, ({ batch }) => { daemonRevision = Number(batch.version); });
+    const catalog = observeScope(nodes[0]!.client, "directory", { cache: knownScopeObjects() }, ({ batch }) => { daemonRevision = Number(batch.version); });
     stopCatalog = catalog.stop; await catalog.ready;
     t.assertions.assert(daemonRevision > oldRevision, "real daemon catalog did not advance");
     const started = performance.now();

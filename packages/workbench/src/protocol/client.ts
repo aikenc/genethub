@@ -1,4 +1,4 @@
-import type { ScopeCache } from "./scope-cache";
+import { knownObjectVersions, type ScopeCache } from "./scope-cache";
 import type {
   BlobPayload,
   BlobRead,
@@ -487,15 +487,17 @@ export class Client {
     let cached = entry.cache.objects;
     return this.watchBatches(
       () => {
-        cached = entry.cache.objects;
-        const versions = entry.cache.versions?.(cached);
-        return { scope, watch: true, known: versions ? null : known, query: options?.query, knownItems: versions };
+        const knownItems = entry.cache.recoverObjects ? knownObjectVersions(entry.cache.objects) : undefined;
+        cached = knownItems
+          ? new Map([...entry.cache.objects].filter(([key]) => Object.hasOwn(knownItems, key)))
+          : entry.cache.objects;
+        return { scope, watch: true, known: knownItems ? null : known, query: options?.query, knownItems };
       },
       requestId => {
         let staged = new Map<string, unknown>();
         return (part, initial) => {
           const {batch, first} = part;
-          confirmSyncBase(batch, initial, known, Boolean(entry.cache.versions));
+          confirmSyncBase(batch, initial, known, Boolean(entry.cache.recoverObjects));
           if (first) staged = batch.reset ? new Map() : new Map(initial ? cached : entry.cache.objects);
           applySyncPart(staged, batch);
           const trace = options?.onPublication?.(part, initial, requestId);

@@ -424,7 +424,7 @@ pub struct CatalogSessionRef {
 #[ts(export, export_to = "index.ts")]
 pub struct CatalogSessionRow {
     pub summary: SessionSummary,
-    pub etag: String,
+    pub version: String,
     pub active: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -432,7 +432,7 @@ pub struct CatalogSessionRow {
 #[ts(export, export_to = "index.ts")]
 pub struct CatalogWorkspaceRow {
     pub workspace: WorkspaceInfo,
-    pub etag: String,
+    pub version: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
