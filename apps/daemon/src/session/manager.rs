@@ -1579,30 +1579,21 @@ impl SessionManager {
         if recovered.is_empty() {
             return Ok(Vec::new());
         }
-        let fresh: Vec<TimelineItem> = recovered
-            .into_iter()
-            .filter(|item| !chat.items.iter().any(|kept| kept.id() == item.id()))
-            .collect();
-        if !fresh.is_empty() {
-            if let Err(error) = self
-                .store
-                .append_chat_items(&meta.workspace_id, &meta.id, &fresh)
-            {
-                // Left in place to be tried again next time rather than
-                // dropped: an unwritable session directory is a reason to keep
-                // the only copy, not to discard it.
-                tracing::warn!(
-                    "could not recover the interrupted turn of {}: {error}",
-                    meta.id
-                );
-                let unsaved = fresh.iter().map(|item| item.id().to_string()).collect();
-                chat.items.extend(fresh);
-                return Ok(unsaved);
+        let known: HashSet<_> = chat.items.iter().map(TimelineItem::id).collect();
+        let fresh: Vec<_> = recovered.into_iter().filter(|item| !known.contains(item.id())).collect();
+        let unsaved = match self.store.append_chat_items(&meta.workspace_id, &meta.id, &fresh) {
+            Ok(()) => {
+                self.store.clear_open_turn(&meta.workspace_id, &meta.id);
+                Vec::new()
             }
-            chat.items.extend(fresh);
-        }
-        self.store.clear_open_turn(&meta.workspace_id, &meta.id);
-        Ok(Vec::new())
+            Err(error) => {
+                // Keep the only copy for the next durable retry.
+                tracing::warn!(session = %meta.id, %error, "could not recover the interrupted turn");
+                fresh.iter().map(|item| item.id().to_owned()).collect()
+            }
+        };
+        chat.items.extend(fresh);
+        Ok(unsaved)
     }
 
     /// Read the existing metadata/state projection without opening chat history.
@@ -9619,6 +9610,38 @@ mod tests {
             live.meta.lock().await.title.as_deref(),
             Some("genet-beta 更新到最新")
         );
+    }
+
+    #[tokio::test]
+    async fn interrupted_narrative_is_retained_until_the_log_accepts_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = manager(dir.path());
+        let store = &sessions.store;
+        let meta = meta();
+        store.save_meta(&meta).unwrap();
+        let message = |id: &str, text: &str| TimelineItem::UserMessage {
+            id: id.into(), text: text.into(), origin: None, attachments: Vec::new(),
+        };
+        let settled = message("u1", "durable");
+        let pending = message("u2", "interrupted");
+        store.append_chat_items("w1", "s1", std::slice::from_ref(&settled)).unwrap();
+        store.write_open_turn("w1", "s1", &[message("u1", "old checkpoint"), pending.clone()]).unwrap();
+
+        let mut chat = store.load_chat("w1", "s1").unwrap();
+        let path = store.session_dir("w1", "s1").unwrap().join("chat.jsonl");
+        let saved = path.with_extension("saved");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(sessions.recover_interrupted_turn(&meta, &mut chat).await.unwrap(), ["u2"]);
+        assert_eq!(chat.items, [settled.clone(), pending.clone()]);
+        assert_eq!(store.load_open_turn("w1", "s1").unwrap().len(), 2);
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(saved, &path).unwrap();
+        let mut chat = store.load_chat("w1", "s1").unwrap();
+        assert!(sessions.recover_interrupted_turn(&meta, &mut chat).await.unwrap().is_empty());
+        assert!(store.load_open_turn("w1", "s1").unwrap().is_empty());
+        assert_eq!(store.load_chat("w1", "s1").unwrap().items, [settled, pending]);
     }
 
     #[tokio::test]
