@@ -1,7 +1,7 @@
 import type { WorkspaceInfo } from "@genehub/proto";
 import { describe, expect, it } from "vitest";
 
-import { buildAgentSpaceTree, flattenAgentSpaceTree, isDescendant } from "./agent-space-tree";
+import { buildAgentSpaceTree, isDescendant } from "./agent-space-tree";
 
 const workspace = (id: string, parentWorkspaceId?: string): WorkspaceInfo => ({
   id,
@@ -26,12 +26,11 @@ describe("AgentSpace Parent projection", () => {
       workspace("executor", "project"),
       workspace("coder", "executor"),
     ]);
-    expect(flattenAgentSpaceTree(tree).map(({ id }) => id)).toEqual([
-      "project",
-      "executor",
-      "coder",
-      "reviewer",
-    ]);
+    const [project] = tree.roots;
+    expect(tree.roots.map(node => node.workspace.id)).toEqual(["project"]);
+    expect(project?.children.map(node => node.workspace.id)).toEqual(["executor"]);
+    expect(project?.children[0]?.children.map(node => node.workspace.id)).toEqual(["coder", "reviewer"]);
+    expect(tree.anomalies).toEqual([]);
     expect(tree.breadcrumbById.coder).toBe("project / executor / coder");
     expect(tree.projectRootById.coder).toBe("project");
   });

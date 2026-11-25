@@ -274,13 +274,12 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
         if (!this.canPublish(row) || row.watch?.client !== client ||
             cache.instance !== client.identity?.daemonInstanceId || revision < Number(cache.version ?? 0)) return false;
         const key = sessionObject(summary.workspaceId, summary.id);
-        const observed = cache.observed ??= new Map();
-        const latest = observed.get(key);
+        const latest = cache.observed?.get(key);
         if (latest && (latest.revision > revision || latest.revision === revision && latest.at !== undefined)) return false;
-        observed.set(key, { revision, at: Date.now() });
         const objects = new Map(cache.objects);
         const known = objects.get(key) as CatalogSessionRow | undefined;
-        objects.set(key, known?.version === version ? known : { summary, active: version.endsWith(":1"), version });
+        const value = known?.version === version ? known : { summary, active: version.endsWith(":1"), version };
+        objects.set(key, reconcileScopeObject(cache, key, revision, value, Date.now()));
         useObjects(row, objects);
         this.emit();
         return true;
@@ -385,7 +384,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
         const revision = page.catalogRevision ?? 0;
         const keys = page.rows.map(item => {
           const key = sessionObject(item.summary.workspaceId, item.summary.id);
-          objects.set(key, reconcileScopeObject(cache, key, revision, item));
+          objects.set(key, reconcileScopeObject(cache, key, revision, item, "page"));
           return key;
         });
         const { key, known } = views[index]!;

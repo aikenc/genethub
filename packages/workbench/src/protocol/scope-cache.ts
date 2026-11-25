@@ -20,12 +20,17 @@ export function identifyScopeCache(cache: ScopeCache, instance?: string): boolea
   return replaced;
 }
 
-/** Both finite pages and the watch respect the newest confirmed version of a key. */
-export function reconcileScopeObject(cache: ScopeCache, key: string, revision: number, incoming?: unknown) {
-  const confirmed = cache.observed?.get(key)?.revision ?? -1;
-  if (confirmed > revision && cache.objects.has(key)) return cache.objects.get(key);
-  if (incoming !== undefined && revision > Number(cache.version ?? 0)) {
-    (cache.observed ??= new Map()).set(key, { revision });
+/** Publish a confirmed object to the same cache from a watch, finite read, or point read. */
+export function reconcileScopeObject(
+  cache: ScopeCache, key: string, revision: number, incoming?: unknown,
+  source: "watch" | "page" | number = "watch",
+) {
+  const confirmed = cache.observed?.get(key);
+  const ahead = confirmed && (confirmed.revision > revision ||
+    confirmed.revision === revision && confirmed.at !== undefined && source !== "watch");
+  if (ahead && cache.objects.has(key)) return cache.objects.get(key);
+  if (incoming !== undefined && (typeof source === "number" || revision > Number(cache.version ?? 0))) {
+    (cache.observed ??= new Map()).set(key, { revision, ...(typeof source === "number" ? { at: source } : {}) });
   } else cache.observed?.delete(key);
   return incoming;
 }

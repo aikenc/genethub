@@ -98,17 +98,6 @@ export function buildAgentSpaceTree(workspaces: WorkspaceInfo[]): AgentSpaceTree
   return { roots, anomalies, breadcrumbById, projectRootById };
 }
 
-export function flattenAgentSpaceTree(tree: AgentSpaceTree): WorkspaceInfo[] {
-  const out: WorkspaceInfo[] = [];
-  const visit = (node: AgentSpaceTreeNode) => {
-    out.push(node.workspace);
-    node.children.forEach(visit);
-  };
-  tree.roots.forEach(visit);
-  tree.anomalies.forEach(visit);
-  return out;
-}
-
 export function isDescendant(
   workspaces: WorkspaceInfo[],
   possibleDescendantId: string,

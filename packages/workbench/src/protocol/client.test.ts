@@ -213,6 +213,17 @@ describe("the logical peer connection", () => {
     }
   });
 
+  it("keeps point-confirmed metadata when a same-version finite page arrives late", () => {
+    const key = JSON.stringify(["session", "w", "s"]);
+    const old = { summary: { title: "old" } }, edited = { summary: { title: "edited" } };
+    const cache: ScopeCache = { objects: new Map(), version: "7" };
+    cache.objects = new Map([[key, reconcileScopeObject(cache, key, 8, edited, 123)]]);
+    expect(reconcileScopeObject(cache, key, 8, old, "page")).toBe(edited);
+    expect(cache.observed?.get(key)).toEqual({ revision: 8, at: 123 });
+    expect(reconcileScopeObject(cache, key, 9, undefined)).toBeUndefined();
+    expect(cache.observed?.has(key)).toBe(false);
+  });
+
   it("does not expose a retired peer's cached settings", async () => {
     const { client, socket } = await connected();
     const scope = client.watchScope("settings");
