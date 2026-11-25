@@ -104,7 +104,6 @@ pub struct Workspaces {
     /// last read them, for listing. Gates read the markers themselves.
     terminations: std::sync::Mutex<HashMap<PathBuf, i64>>,
     pub(crate) projection: crate::dataplane::sync::Projection,
-    pub(crate) changed: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -369,7 +368,6 @@ impl Workspaces {
             terminations: Default::default(),
             discovery: Default::default(),
             projection: Default::default(),
-            changed: Default::default(),
         }
     }
 
@@ -545,21 +543,14 @@ impl Workspaces {
             return Ok(0);
         }
         let mut next = config.clone();
-        for id in &stale {
-            if let Some(entry) = entries.get_mut(id) {
-                entry.removed = true;
-            }
-            if let Some(saved) = next.workspaces.iter_mut().find(|entry| entry.id == *id) {
+        for saved in &mut next.workspaces {
+            if stale.contains(&saved.id) {
                 saved.removed = true;
             }
-            self.homes.detach(id);
         }
         next.agent_spaces
             .retain(|space| !stale.contains(&space.workspace_id));
-        next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
-        next.save(&self.config_path)?;
-        *config = next;
-        self.notify_change();
+        self.commit_removal(&mut entries, &mut config, next, &stale)?;
         Ok(stale.len())
     }
 
@@ -790,11 +781,6 @@ impl Workspaces {
             }
             Ok(objects)
         }).await
-    }
-
-    fn notify_change(&self) {
-        self.projection.invalidate();
-        self.changed.notify_one();
     }
 
     /// The timer only needs identity and whether the project may run.
@@ -1054,7 +1040,7 @@ impl Workspaces {
         }
         next.save(&self.config_path)?;
         *config = next;
-        self.notify_change();
+        self.projection.invalidate();
         Ok(workspace)
     }
 
@@ -1364,7 +1350,7 @@ impl Workspaces {
             *config = next;
             attach_project_home(&self.homes, &updated);
             entries.insert(updated.id.clone(), updated.clone());
-            self.notify_change();
+            self.projection.invalidate();
             return Ok(self.describe_with_space(&updated, &config));
         }
 
@@ -1377,7 +1363,7 @@ impl Workspaces {
         *config = next;
         attach_project_home(&self.homes, &entry);
         entries.insert(entry.id.clone(), entry.clone());
-        self.notify_change();
+        self.projection.invalidate();
 
         Ok(self.describe_with_space(&entry, &config))
     }
@@ -1464,7 +1450,7 @@ impl Workspaces {
         }
         *config = next;
         entries.insert(id.to_owned(), updated.clone());
-        self.notify_change();
+        self.projection.invalidate();
         Ok(self.describe_with_space(&updated, &config))
     }
 
@@ -1498,18 +1484,27 @@ impl Workspaces {
                     .ok_or_else(|| anyhow!("workspace {id} is missing from config"))?;
                 saved.removed = true;
             }
-            next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
+            self.commit_removal(&mut entries, &mut config, next, &planned)?;
+        }
+        Ok(planned)
+    }
+
+    fn commit_removal(
+        &self, entries: &mut HashMap<String, WorkspaceEntry>, config: &mut Config,
+        mut next: Config, removed: &[String],
+    ) -> Result<()> {
+        next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
+        self.projection.commit(|| {
             next.save(&self.config_path)?;
             *config = next;
-            for id in &planned {
+            for id in removed {
                 if let Some(entry) = entries.get_mut(id) {
                     entry.removed = true;
                 }
                 self.homes.detach(id);
             }
-            self.notify_change();
-        }
-        Ok(planned)
+            Ok(())
+        })
     }
 
     /// Records, durably and before anything is stopped, that the user
@@ -1561,7 +1556,7 @@ impl Workspaces {
             Some(at) => terminations.insert(root.clone(), at),
             None => terminations.remove(root),
         };
-        self.notify_change();
+        self.projection.invalidate();
         Ok(planned)
     }
 
@@ -1604,7 +1599,7 @@ impl Workspaces {
         next.save(&self.config_path)?;
         *config = next;
         entries.insert(id.to_string(), updated.clone());
-        self.notify_change();
+        self.projection.invalidate();
 
         Ok(self.describe_with_space(&updated, &config))
     }
@@ -1661,7 +1656,7 @@ impl Workspaces {
             return;
         }
         *config = next;
-        self.notify_change();
+        self.projection.invalidate();
     }
 }
 
@@ -2697,6 +2692,29 @@ mod tests {
         assert_eq!(spaces.get(&opened.id).await.unwrap().name, "project");
         assert_eq!(config.read().await.workspace_catalog_revision, 1);
         assert_eq!(spaces.catalog().await.revision, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_discovery_retirement_keeps_the_last_committed_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("spaces");
+        let project = projects.join("member");
+        std::fs::create_dir_all(&project).unwrap();
+        let spaces = workspaces(dir.path()).await;
+        let opened = spaces.open(&project, None).await.unwrap();
+        let changes = spaces.projection.subscribe();
+        std::fs::remove_dir_all(&project).unwrap();
+
+        crate::config::fail_next_private_save(&spaces.config_path);
+        assert!(spaces.retire_missing_scanned_children(&projects).await.is_err());
+        assert!(spaces.list().await.iter().any(|row| row.id == opened.id));
+        assert!(spaces.homes.root(&opened.id).is_ok());
+        assert!(!changes.has_changed().unwrap());
+
+        assert_eq!(spaces.retire_missing_scanned_children(&projects).await.unwrap(), 1);
+        assert!(spaces.list().await.iter().all(|row| row.id != opened.id));
+        assert!(spaces.homes.root(&opened.id).is_err());
+        assert!(changes.has_changed().unwrap());
     }
 
     #[tokio::test]
