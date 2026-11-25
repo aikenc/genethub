@@ -47,7 +47,7 @@ export {
   readWorkbenchDialog,
   readWorkbenchLocation,
 } from "./location/sync";
-export { useWorkbench } from "./session/store";
+export { readSessions, timelineOf, useSessions, useWorkbench } from "./session/store";
 export type { SpeechInputProblem } from "./speech/useSpeechInput";
 export {
   activeDiagnosticClient,
