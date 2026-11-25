@@ -88,9 +88,6 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   }, [sharedDirectory]);
   useEffect(() => {
     mounted.current = true; initialized.current = false;
-    // Current and archived views share a bounded snapshot. Archived work that
-    // still needs attention stays reachable without another transport query.
-    sharedDirectory.setIncludeArchived(true);
     const stop = sharedDirectory.subscribe(value => {if (mounted.current) setDirectory(value);});
     return () => { mounted.current = false; navigation.current++; navigationController.current?.abort(); stop(); };
   }, [sharedDirectory]);

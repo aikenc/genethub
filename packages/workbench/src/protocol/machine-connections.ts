@@ -213,7 +213,7 @@ export class MachineConnections {
     if (remaining <= 0) throw Object.assign(new Error("连接等待超时，请重试。"), {code: "timeout"});
     let wake!: () => void;
     const waiting = new Promise<void>(resolve => { wake = resolve; this.available.add(wake); });
-    try { await abortable(deadline(waiting, remaining), signal); }
+    try { await withDeadline(() => waiting, remaining, "目标机器连接超时。", signal); }
     finally { this.available.delete(wake); }
   }
   private matches(entry: Entry, target: Target): boolean {
@@ -222,7 +222,10 @@ export class MachineConnections {
   }
   private async open(entry: Entry, supplied?: Endpoint, redial?: Redial): Promise<void> {
     try {
-      const endpoint = supplied ?? await deadline(this.source.openTarget(entry.target.id, { remember: false }), this.options.timeoutMs ?? 10_000);
+      const endpoint = supplied ?? await withDeadline(
+        () => this.source.openTarget(entry.target.id, { remember: false }),
+        this.options.timeoutMs ?? 10_000, "目标机器连接超时。",
+      );
       if (entry.removed || this.disposed) throw new Error("目标机器连接已取消。");
       entry.endpoint = endpoint;
       const reconnect = async (signal?: AbortSignal) => {
@@ -322,9 +325,19 @@ export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise
   });
 }
 
-function deadline<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout>;
-  return Promise.race([promise, new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(Object.assign(new Error("目标机器连接超时。"), { code: "timeout" })), milliseconds);
-  })]).finally(() => clearTimeout(timer));
+export async function withDeadline<T>(
+  read: (signal: AbortSignal) => Promise<T>, milliseconds: number, message: string, parent?: AbortSignal,
+): Promise<T> {
+  const deadline = new AbortController();
+  const timeout = setTimeout(() => deadline.abort(Object.assign(new Error(message), { code: "timeout" })), milliseconds);
+  const cancel = () => deadline.abort(parent?.reason);
+  parent?.addEventListener("abort", cancel, { once: true });
+  if (parent?.aborted) cancel();
+  try {
+    deadline.signal.throwIfAborted();
+    return await abortable(read(deadline.signal), deadline.signal);
+  } finally {
+    clearTimeout(timeout);
+    parent?.removeEventListener("abort", cancel);
+  }
 }

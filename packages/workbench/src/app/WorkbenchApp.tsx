@@ -220,7 +220,7 @@ export function App({
       return found;
     },
   }, { connect, rtcEnabled: readRtcEnabled }), [host, connect]);
-  const directory = useMemo(() => new MachineSummaryDirectory(connections, {cacheScope:host.cacheScope}), [connections,host]);
+  const directory = useMemo(() => new MachineSummaryDirectory(connections, {cacheScope:host.cacheScope, includeArchived:true}), [connections,host]);
   const closeConnections = useRef(new Map<MachineConnections, ReturnType<typeof setTimeout>>());
   useEffect(() => {
     const pending = closeConnections.current;

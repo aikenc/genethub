@@ -1945,10 +1945,9 @@ impl SessionManager {
     ) -> Result<crate::dataplane::sync::Selection> {
         use genehub_proto::CatalogSessionRef;
         use crate::dataplane::sync::Selection;
-        self.store.ensure_catalog().await?;
+        let activity = self.activity_metadata(None, false).await?;
         let (cursor, changed) = self.store.metadata_changes_since(after);
-        let mut candidates: HashSet<_> = self.activity_metadata(None, false).await?
-            .iter().map(SessionMeta::catalog_ref).collect();
+        let mut candidates: HashSet<_> = activity.iter().map(SessionMeta::catalog_ref).collect();
         let mut known = std::collections::BTreeMap::new();
         for (raw, version) in keys {
             let parts: Vec<String> = serde_json::from_str(raw)?;

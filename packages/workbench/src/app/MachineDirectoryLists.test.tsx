@@ -40,7 +40,7 @@ const row = {
 
 const prefer = vi.fn();
 const directory = {
-  setIncludeArchived: vi.fn(), subscribe: (listener: (value: unknown) => void) => {
+  subscribe: (listener: (value: unknown) => void) => {
     listener({sources: [row], checked: 1, complete: true});
     return () => {};
   }, refresh: vi.fn(async () => {}), nextRetry: () => undefined,
