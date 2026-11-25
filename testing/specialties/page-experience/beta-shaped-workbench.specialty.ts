@@ -388,7 +388,7 @@ defineSpecialty({
       objects = 0;
       const wakeStarted = performance.now();
       directory.prefer([focus.id, source.id]);
-      const repaired = await directory.refresh(undefined, undefined, new Set([source.id]), true);
+      const repaired = await directory.refresh({ sourceIds: new Set([source.id]), force: true });
       const row = repaired.sources.find(item => item.target.id === source.id);
       const wake = { ms: Math.round(performance.now() - wakeStarted), objects, directoryBytes: received, wireBytes: wire() };
       t.assertions.assert(row && !row.cached && row.activityComplete && row.sessions.some(session => session.id === duplicate.id && session.title === changedTitle),

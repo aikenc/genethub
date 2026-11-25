@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { AgentAvatar } from "../workspace/AgentAvatar";
 import { WorkspaceDetailsDialog } from "../workspace/WorkspaceDetailsDialog";
-import { useAgents, useWorkbench } from "./store";
+import { useAgents, useWorkbench, useWorkspaces } from "./store";
 import { markContentRead } from "./localConversation";
 import { sessionPinned, setSessionPinned, useSessionPreferences } from "./session-preferences";
 import { SessionProcessesDialog } from "../processes/SessionProcessesDialog";
@@ -15,7 +15,7 @@ import { buildAgentSpaceTree } from "../workspace/agent-space-tree";
 export function SessionHeading({ session, workspace, onOpenExpert, onReportSession, machineName }: {
   session: SessionSummary; workspace?: WorkspaceInfo; onOpenExpert(id: string): void; onReportSession?(id: string): void; machineName?: string;
 }) {
-  const workspaces = useWorkbench((s) => s.workspaces);
+  const workspaces = useWorkspaces();
   const machine = useWorkbench(s => s.client?.identity?.machineId ?? "");
   useSessionPreferences();
   const pinned = sessionPinned(machine, session.id);

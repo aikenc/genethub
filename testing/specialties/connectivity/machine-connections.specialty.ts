@@ -43,7 +43,7 @@ defineSpecialty({
     let cancellation = false; try { await cancelled; } catch { cancellation = true; }
     t.assertions.assert(cancellation && first.client.connectionState === "ready", "cancellation closed another consumer's lease");
     directory = new MachineSummaryDirectory(pool);
-    const result = await directory.refresh(() => {});
+    const result = await directory.refresh();
     t.assertions.assert(result.complete && result.sources.length === 2 && result.sources[0]!.sessions.some(s => s.id === sessionA) && result.sources[1]!.sessions.some(s => s.id === sessionB), "shared directory omitted source facts");
     t.assertions.assert(sockets === 2 && pageReads === 0 && peak <= 2, "first summaries opened duplicate clients or needed a separate page");
     directory.close(); directory = undefined;

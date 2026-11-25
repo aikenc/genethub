@@ -1,5 +1,5 @@
 import { normalizeAgentPreferences, resolveTagRoute } from "./capability-preferences";
-import { fixtureAgentInventory, setAgentFixtureState } from "../fixtures/agent-inventory";
+import { fixtureAgentInventory, publishWorkspaceFixture, setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
 import { fixtureSessionPage } from "../protocol/fake-socket";
 import type { AgentInfo, AgentSelectionPreferences, SequencedEvent, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,15 +8,18 @@ import { Client } from "../protocol/client";
 import { ConnectionOutcomeUnknownError } from "../protocol/client";
 import { setLandingIntent } from "../location/landing";
 import { resolveComposerPhase } from "./Composer";
-import { agentPreferencesOf, readAgents, useWorkbench } from "./store";
+import { agentPreferencesOf, readAgents, readWorkspaces, useWorkbench } from "./store";
 import { emptyTimeline } from "./timeline";
 
 
 vi.mock("../protocol/summary-directory", async (original) => {
   const actual = await original<typeof import("../protocol/summary-directory")>();
-  const { fixtureCatalogSource } = await import("../protocol/fake-socket");
-  return { ...actual, readCatalogSource: (client: Client) => client instanceof Client
-    ? actual.readCatalogSource(client) : fixtureCatalogSource(client) };
+  const { fixtureCatalogSource, fixtureCatalogSnapshots } = await import("../protocol/fake-socket");
+  return {
+    ...actual,
+    catalogSourceSnapshot: (client: Client | null) => client && (fixtureCatalogSnapshots.get(client) ?? actual.catalogSourceSnapshot(client)),
+    readCatalogSource: (client: Client) => client instanceof Client ? actual.readCatalogSource(client) : fixtureCatalogSource(client),
+  };
 });
 
 /**
@@ -68,7 +71,6 @@ beforeEach(() => {
   useWorkbench.setState({
     client: null,
 
-    workspaces: [],
     sessions: [SESSION],
     activeSessionId: null,
     activeWorkspaceId: null,
@@ -747,7 +749,7 @@ describe("live session status in the sidebar", () => {
     await useWorkbench.getState().attach(client);
 
     expect(calls).toEqual(["workspace-list", "session.page"]);
-    expect(useWorkbench.getState().workspaces.map(({ id }) => id)).toEqual(["w1", "w2"]);
+    expect(readWorkspaces(useWorkbench.getState().client).map(({ id }) => id)).toEqual(["w1", "w2"]);
   });
 
 
@@ -1038,7 +1040,7 @@ describe("an action the user asked for that fails", () => {
       subscribe: async () => ({ snapshot: { seq: 0, items: [], summary: SESSION }, replayed: [], reset: false }),
       unsubscribe: async () => {},
     } as unknown as Client;
-    useWorkbench.setState({
+    setWorkspaceFixtureState({
       client,
       activeSessionId: "s1",
       activeWorkspaceId: "w1",
@@ -1121,7 +1123,7 @@ describe("opening a new conversation", () => {
 
   it("tells the machine nothing until there is something to say", () => {
     const { client, calls } = creatingClient();
-    useWorkbench.setState({ client, sessions: [], workspaces: [], activeWorkspaceId: "w1" });
+    useWorkbench.setState({ client, sessions: [], activeWorkspaceId: "w1" });
 
     useWorkbench.getState().newSession();
 
@@ -1520,8 +1522,7 @@ describe("machine-global model selection", () => {
     setAgentFixtureState({
       agents: [claude, codex],
       sessions: [],
-      workspaces: [],
-      preferenceEdit: preferences,
+        preferenceEdit: preferences,
     });
   });
 
@@ -2483,7 +2484,7 @@ describe("returning after a disconnection", () => {
 });
 
 describe("renaming a workspace", () => {
-  it("uses the name returned by the machine", async () => {
+  it("uses the project source publication after a rename", async () => {
     const workspace = {
       id: "w1",
       name: "project",
@@ -2491,15 +2492,17 @@ describe("renaming a workspace", () => {
       isGitRepo: false,
       folders: [{ name: "project", root: "/tmp/project", rootHandle: "r_project" }],
     };
-    const client = {
-      act: async (name: string) =>
-        name === "workspace.rename" ? { ...workspace, name: "核心项目" } : undefined,
-    } as unknown as Client;
-    useWorkbench.setState({ client, workspaces: [workspace] });
+    const updated = { ...workspace, name: "核心项目" };
+    const act = vi.fn(async () => updated);
+    const client = { act } as unknown as Client;
+    setWorkspaceFixtureState({ client, workspaces: [workspace] });
 
     await useWorkbench.getState().renameWorkspace("w1", "  核心项目  ");
 
-    expect(useWorkbench.getState().workspaces[0]?.name).toBe("核心项目");
+    expect(act).toHaveBeenCalledWith("workspace.rename", { workspaceId: "w1", name: "核心项目" });
+    expect(readWorkspaces(client)).toEqual([workspace]);
+    publishWorkspaceFixture(client, [updated]);
+    expect(readWorkspaces(client)).toEqual([updated]);
   });
 });
 
@@ -2525,11 +2528,12 @@ describe("removing a workspace registration", () => {
       unsubscribe,
       act: async (name: string, args: { operation: string }) => {
         if (name !== "workspace.lifecycle" || args.operation !== "remove") return null;
+        publishWorkspaceFixture(client, [second]);
         useWorkbench.setState({ sessions: [other] });
         return ["w1"];
       },
     } as unknown as Client;
-    useWorkbench.setState({
+    setWorkspaceFixtureState({
       client,
       workspaces: [first, second],
       activeWorkspaceId: "w2",
@@ -2545,7 +2549,7 @@ describe("removing a workspace registration", () => {
 
     await useWorkbench.getState().removeWorkspace("w1");
 
-    expect(useWorkbench.getState().workspaces).toEqual([second]);
+    expect(readWorkspaces(useWorkbench.getState().client)).toEqual([second]);
     // Removing registration clears presentation caches; durable history is
     // independently exercised through the real daemon/browser removal case.
     expect(useWorkbench.getState().sessions).toEqual([other]);

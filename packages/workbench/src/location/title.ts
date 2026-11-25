@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 
 import { PRODUCT } from "../channel";
-import { useWorkbench } from "../session/store";
+import { useWorkbench, useWorkspaces } from "../session/store";
 import type { AddressScope } from "./workbench";
 
 /**
@@ -35,10 +35,8 @@ export function workbenchDocumentTitle(input: {
 
 export function useWorkbenchDocumentTitle(machineName: string | null): void {
   const scope = useWorkbench((state) => state.addressScope);
-  const workspaceName = useWorkbench((state) => {
-    const workspaceId = state.draft?.workspaceId ?? state.activeWorkspaceId;
-    return state.workspaces.find((entry) => entry.id === workspaceId)?.name ?? null;
-  });
+  const workspaceId = useWorkbench(state => state.draft?.workspaceId ?? state.activeWorkspaceId);
+  const workspaceName = useWorkspaces().find(entry => entry.id === workspaceId)?.name ?? null;
   const sessionTitle = useWorkbench((state) => {
     if (state.draft) return "新会话";
     const session = state.sessions.find((entry) => entry.id === state.activeSessionId);

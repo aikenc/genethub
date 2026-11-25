@@ -3,7 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { useEffect, useRef, useState } from "react";
 
-import { useWorkbench } from "../session/store";
+import { useWorkbench, useWorkspaces } from "../session/store";
 import { openTerminal } from "./stream";
 
 /**
@@ -15,7 +15,7 @@ import { openTerminal } from "./stream";
  */
 export function TerminalPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const client = useWorkbench((state) => state.client);
-  const workspaces = useWorkbench((state) => state.workspaces);
+  const workspaces = useWorkspaces();
   const activeWorkspaceId = useWorkbench((state) => state.activeWorkspaceId);
   const selectedId = workspaceId ?? activeWorkspaceId;
   const workspace = workspaces.find((item) => item.id === selectedId);

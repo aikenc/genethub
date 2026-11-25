@@ -45,7 +45,6 @@ beforeEach(() => {
   useWorkbench.setState({
     client: null,
 
-    workspaces: [],
     sessions: [],
     tabs: [],
     activeTabId: null,

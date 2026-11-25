@@ -1,14 +1,15 @@
 import { useEffect, useState } from "react";
 import type { BackgroundProcess } from "@genehub/proto";
 import { useAction } from "../protocol/scopes";
-import { useWorkbench } from "../session/store";
+import { useWorkbench, useWorkspaces } from "../session/store";
 import { useProcessObservation } from "./useProcessObservation";
 
 const keyOf = (p: BackgroundProcess) => `${p.workspaceId ?? ""}:${p.sessionId}:${p.pid}:${p.service?.runId ?? ""}`;
 
 /** Processes and explicitly registered preview applications share one workspace view. */
 export function ProcessesPanel({ sessionId }: { sessionId?: string }) {
-  const { sessions, workspaces, activeWorkspaceId, client, connection, openPreviewFloat } = useWorkbench();
+  const { sessions, activeWorkspaceId, client, connection, openPreviewFloat } = useWorkbench();
+  const workspaces = useWorkspaces();
   const backgroundProcesses = useProcessObservation(client);
   const stop = useAction(client, "process.stop");
   const stopService = useAction(client, "process.serviceStop");

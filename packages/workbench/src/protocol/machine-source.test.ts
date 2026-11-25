@@ -16,7 +16,7 @@ describe("machine source identity", () => {
     });
     const directory = new MachineSummaryDirectory(pool);
     try {
-      const result = await directory.refresh(undefined, undefined, new Set());
+      const result = await directory.refresh({ sourceIds: new Set() });
       expect(result.sources.map(row => row.target.id)).toEqual(["shared-spelling", "paired-route"]);
     } finally {
       directory.close();

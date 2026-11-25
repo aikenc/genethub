@@ -24,8 +24,6 @@ export interface MachineSummary {
   stateSource: "directory" | "daemon" | "request";
   observedAt: string;
   updatedAt: string | null;
-  sessionTotal: number;
-  workspaceTotal: number;
   sessions: SessionSummary[];
   /** A complete current-work set; history paging is independent. */
   activeSessions?: SessionSummary[];
@@ -40,20 +38,26 @@ export interface SummaryDirectory {
 }
 // References/listeners only: the directory remains the sole row owner. The
 // body store reads this view instead of running another summary synchronizer.
-const clientSources = new WeakMap<Client, {
+interface CatalogSource {
   read(): MachineSummary | undefined;
   history(workspaceId: string, complete: boolean, signal: AbortSignal): Promise<void>;
-}>();
+}
+const clientSources = new WeakMap<Client, CatalogSource>();
+export const bindCatalogSource = (client: Client, source: CatalogSource) => clientSources.set(client, source);
 const sourceReaders = new WeakMap<Client, Set<(row: MachineSummary) => void>>();
+export const catalogSourceSnapshot = (client: Client | null) => client && clientSources.get(client)?.read();
+export function notifyCatalogSource(client: Client, row: MachineSummary, failed?: () => void) {
+  for (const read of sourceReaders.get(client) ?? []) try { read(row); } catch { failed?.(); }
+}
 export function observeCatalogSource(client: Client, reader: (row: MachineSummary) => void): () => void {
   let readers = sourceReaders.get(client);
   if (!readers) {readers=new Set(); sourceReaders.set(client,readers);}
   readers.add(reader);
-  const row = clientSources.get(client)?.read(); if (row) reader(row);
+  const row = catalogSourceSnapshot(client); if (row) reader(row);
   return () => readers!.delete(reader);
 }
 export function readCatalogSource(client: Client): Promise<MachineSummary> {
-  const current = clientSources.get(client)?.read();
+  const current = catalogSourceSnapshot(client);
   if (current?.catalogRevision !== undefined && machineReady(current) && !current.refreshing) return Promise.resolve(current);
   return new Promise((resolve,reject) => {
     let stop = () => {};
@@ -172,8 +176,8 @@ function useObjects(row: MachineSummary, objects: ScopeObjects): void {
       workspaces.push(item.workspace);
     }
   }
-  Object.assign(row, { sessions, activeSessions: active, workspaces,
-    sessionTotal: sessions.length, workspaceTotal: workspaces.length,
+  Object.assign(row, { sessions, activeSessions: active,
+    workspaces: workspaces.length === row.workspaces.length && workspaces.every((value, index) => value === row.workspaces[index]) ? row.workspaces : workspaces,
     catalogErrors: objects.get(errorsObject) ?? [],
   });
   cacheOf(row).objects = objects;
@@ -213,7 +217,6 @@ export class MachineSummaryDirectory {
     }
     this.includeArchived = value;
   }
-  private observer: ((value: SummaryDirectory) => void) | null = null;
   private observers = new Set<(value: SummaryDirectory) => void>();
   private watches = new Map<string, {client: Client; stop():void; ready:Promise<void>; pass?:number; refresh(): Promise<void>}>();
   private backingOff(id: string): boolean { return (this.retries.get(id)?.at ?? 0) > Date.now(); }
@@ -250,12 +253,11 @@ export class MachineSummaryDirectory {
     });
   }
 
-  async refresh(onUpdate?: (value: SummaryDirectory) => void, signal?: AbortSignal, sourceIds?: ReadonlySet<string>, force = false): Promise<SummaryDirectory> {
+  async refresh({ signal, sourceIds, force = false }: { signal?: AbortSignal; sourceIds?: ReadonlySet<string>; force?: boolean } = {}): Promise<SummaryDirectory> {
     if (this.disposed) throw new Error("summary directory is closed");
     this.controller?.abort();
     const controller = new AbortController(), generation = ++this.generation;
     this.controller = controller;
-    if (onUpdate) this.observer = onUpdate;
     const abort = () => controller.abort();
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
@@ -299,7 +301,7 @@ export class MachineSummaryDirectory {
           return Object.assign(previous, {target, refreshing: false});
         }
         const row: MachineSummary = previous ?? {
-          target, updatedAt: null, sessionTotal: 0, workspaceTotal: 0, sessions: [], workspaces: [],
+          target, updatedAt: null, sessions: [], workspaces: [],
           state: "waiting", stateSource: "directory", observedAt: new Date().toISOString(),
         };
         row.target = target;
@@ -395,7 +397,7 @@ export class MachineSummaryDirectory {
   }
 
   close(): void {
-    this.disposed = true; this.observer = null; this.observers.clear(); this.rows = [];
+    this.disposed = true; this.observers.clear(); this.rows = [];
     this.stopWatching();
     clearTimeout(this.persistTimer);
     this.stopInvalidation(); this.stopCacheClear();
@@ -421,12 +423,12 @@ export class MachineSummaryDirectory {
   private emit(): void {
     if (this.disposed) return;
     const value = this.snapshot();
-    for (const observer of [this.observer, ...this.observers]) {
-      try {observer?.(value);} catch {this.diagnostic("summary.observer", "failed");}
+    for (const observer of [...this.observers]) {
+      try {observer(value);} catch {this.diagnostic("summary.observer", "failed");}
     }
     for (const [id, watch] of this.watches) {
       const row = this.rows.find(row => row.target.id === id);
-      if (row) for (const reader of sourceReaders.get(watch.client) ?? []) {try {reader(row);} catch {this.diagnostic("summary.reader", "failed");}}
+      if (row) notifyCatalogSource(watch.client, row, () => this.diagnostic("summary.reader", "failed"));
     }
     if (this.cacheScope && this.dirtyCache.size && !this.persistTimer) this.persistTimer = setTimeout(() => {
       this.persistTimer=undefined;
@@ -444,8 +446,8 @@ export class MachineSummaryDirectory {
     if (watch) clientSources.delete(watch.client);
     caches.delete(row);
     void forgetScope(scopeCacheKey(this.cacheScope, row.target));
-    Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),sessions:[],activeSessions:[],activityComplete:false,workspaces:[],projectPages:undefined,sessionTotal:0,workspaceTotal:0,updatedAt:null,nextCursor:null,version:undefined,catalogRevision:undefined,cached:false});
-    if (watch) for (const reader of sourceReaders.get(watch.client) ?? []) {try {reader(row);} catch {this.diagnostic("summary.reader","failed");}}
+    Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),sessions:[],activeSessions:[],activityComplete:false,workspaces:[],projectPages:undefined,updatedAt:null,nextCursor:null,version:undefined,catalogRevision:undefined,cached:false});
+    if (watch) notifyCatalogSource(watch.client, row, () => this.diagnostic("summary.reader", "failed"));
   }
   async workspacePage(target: Target, workspaceId: string, cursor: string | null = null) {
     const page = await this.useSource(target, client => this.currentPage(target,client,workspaceId,cursor,10));
@@ -471,7 +473,6 @@ export class MachineSummaryDirectory {
     const cursor = row.nextCursor;
     const page = await this.useSource(target, client => this.currentPage(target,client,null,cursor,100), signal);
     if (this.disposed || signal?.aborted || !this.canPublish(row) || row.nextCursor !== cursor) return;
-    row.sessionTotal = row.sessions.length;
     row.nextCursor = page.nextCursor;
     row.state = page.nextCursor ? "partial" : "ready";
     this.emit();
@@ -479,7 +480,7 @@ export class MachineSummaryDirectory {
   /** The only way this directory reaches a source: bind it, then keep its subscription live. */
   private useSource<T>(target: Target, action: (client: Client) => Promise<T>, signal?: AbortSignal, displace = true, follow = true): Promise<T> {
     return this.connections.use(target, async client => {
-      clientSources.set(client, {
+      bindCatalogSource(client, {
         read: () => this.rows.find(row => sameMachine(row.target,target)),
         history: (id, complete, signal) => this.history(target, client, id, complete, signal),
       });
@@ -639,7 +640,7 @@ export class MachineSummaryDirectory {
 
   private confirm(row: MachineSummary): void {
     row.cached=false; row.refreshing=false; row.stateSource="daemon"; row.observedAt=new Date().toISOString();
-    row.state = row.nextCursor || row.workspaceTotal > MAX_ITEMS_PER_SOURCE || row.catalogErrors?.length ? "partial" : "ready";
+    row.state = row.nextCursor || row.workspaces.length > MAX_ITEMS_PER_SOURCE || row.catalogErrors?.length ? "partial" : "ready";
     this.retries.delete(row.target.id);
   }
 
@@ -683,16 +684,14 @@ export class MachineSummaryDirectory {
     })().catch(fail);
   }
 
-  private async read(target: Target, signal: AbortSignal, force = false, displace = true): Promise<void> {
-    try {
-      await withReadDeadline(
-        signal => this.useSource(target, client => this.follow(target, client, force), signal, displace, false),
-        signal, "summary source",
-      );
-    } catch (error) {
+  private read(target: Target, signal: AbortSignal, force = false, displace = true): Promise<void> {
+    return withReadDeadline(
+      signal => this.useSource(target, client => this.follow(target, client, force), signal, displace, false),
+      signal, "summary source",
+    ).catch(error => {
       this.diagnostic("summary.read", classify(error), target.deviceHandle ?? target.id);
       throw error;
-    }
+    });
   }
 }
 async function withReadDeadline<T>(read: (signal: AbortSignal) => Promise<T>, signal: AbortSignal, label: string): Promise<T> {

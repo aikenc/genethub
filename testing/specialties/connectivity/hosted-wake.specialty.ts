@@ -38,7 +38,7 @@ defineSpecialty({
       mc.ownerBefore = mc.client.logicalConnectionId;
     });
     stack.fabric.blackhole("server");
-    await stack.page.evaluate(async () => (window as any).mc.directory.refresh(undefined,undefined,undefined,true));
+    await stack.page.evaluate(async () => (window as any).mc.directory.refresh({ force: true }));
     const failed = await stack.page.evaluate(id => {
       const mc=(window as any).mc, row=mc.directory.value.sources[0];
       return {sameClient:mc.store.getState().client===mc.client,state:row.state,cached:row.cached,
@@ -51,7 +51,7 @@ defineSpecialty({
       "real failed catalog did not reach its current source/store failure state");
     stack.fabric.clearBlackhole();
     await stack.page.waitForFunction(()=>(window as any).mc.client.connectionState==="ready",null,{timeout:20000});
-    await stack.page.evaluate(async () => (window as any).mc.directory.refresh(undefined,undefined,undefined,true));
+    await stack.page.evaluate(async () => (window as any).mc.directory.refresh({ force: true }));
     const recovered=await stack.page.evaluate(id=>{const m=(window as any).mc,row=m.directory.value.sources[0];return {
       sameClient:m.store.getState().client===m.client,state:row.state,cached:row.cached,
       retained:row.sessions.some((s:any)=>s.id===id),storeError:m.store.getState().sessionsError};},witness);

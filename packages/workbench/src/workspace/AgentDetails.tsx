@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import type { SessionCounts, WorkspaceInfo } from "@genehub/proto";
-import { useWorkbench } from "../session/store";
+import { useWorkbench, useWorkspaces } from "../session/store";
 import type { Host, Endpoint } from "../host";
 import { OpenProject } from "./OpenProject";
 import { AgentAdvancedSettings } from "./AgentAdvancedSettings";
@@ -13,7 +13,7 @@ export const AgentDetailsEnvironment = createContext<{ host: Host; endpoint: End
 export function AgentDetails({ workspace, deviceName, compact = false }: { workspace: WorkspaceInfo; deviceName: string; compact?: boolean }) {
   const client = useWorkbench((s) => s.client);
   const connection = useWorkbench((s) => s.connection);
-  const workspaces = useWorkbench((s) => s.workspaces);
+  const workspaces = useWorkspaces();
   const [reload, setReload] = useState(0);
   const [result, setResult] = useState<{ owner: string; counts?: SessionCounts; error?: string } | null>(null);
   useEffect(() => {

@@ -24,7 +24,8 @@ defineSpecialty({
     let latest:SummaryDirectory|undefined;
     for(let i=0;i<2;i++){
       const transitions: SummaryDirectory[]=[];
-      latest=await directory.refresh(value=>{latest=value;transitions.push(value);});
+      const stop = directory.subscribe(value=>transitions.push(value));
+      latest=await directory.refresh().finally(stop);
       t.assertions.assert(latest.complete&&latest.sources[0]?.sessions.some(s=>s.id===id)&&latest.sources[0].workspaces.some(w=>w.id===o.workspaceId),"summary did not read exact source sessions/projects");
       if(i===1){
         t.assertions.assert(transitions.some(v=>v.sources[0]?.refreshing&&!v.complete),"refresh progress was not observable separately from confirmed source state");
@@ -34,13 +35,14 @@ defineSpecialty({
     t.assertions.assert(sockets===1&&body===0&&operations.filter(x=>x==="session.page").length===1&&!operations.includes("session.list")&&operations.filter(x=>x==="workspace.list").length===0&&!operations.some(x=>x==="subscribe"||x==="session.history"),"summary path multiplied owners or fetched bodies");
     await act(o.client, "device.revoke", {deviceId:pool.credential.deviceId});
     await t.tools.waitUntil(()=>closed===1,5000);
-    latest=await directory.refresh(()=>{});
+    latest=await directory.refresh();
     const state=latest.sources[0]?.state;
     t.note(JSON.stringify({refreshes:2,sessionPages:operations.filter(x=>x==="session.page").length,workspaceLists:operations.filter(x=>x==="workspace.list").length,initialSockets:1,bodySubscriptions:0,afterRevocation:state,complete:latest.complete}));
     t.assertions.assert(!latest.complete&&["timeout","unavailable","denied"].includes(state??""),"unconfirmed paired failure was treated as fresh successful data or confirmed offline");
     if(state==="denied")t.assertions.assert(latest.sources[0]!.sessions.length===0&&latest.sources[0]!.updatedAt===null,"confirmed denial retained cached content");
     const retryStates:string[]=[];
-    const retried=await directory.refresh(value=>{if(value.sources[0])retryStates.push(value.sources[0].state);});
+    const stop = directory.subscribe(value=>{if(value.sources[0])retryStates.push(value.sources[0].state);});
+    const retried=await directory.refresh().finally(stop);
     t.assertions.assert(!retried.complete&&retryStates.every(value=>!["ready","partial"].includes(value)),"starting a failed-source retry resurrected an old healthy state");
   }finally{directory.close();await pool.dispose();}
 });
@@ -71,9 +73,10 @@ defineSpecialty({
       const ticket=await json<{url:string;fingerprint:string;channelCapability:string;channelSecret:string;fabricRouteTicket:string;fabricAuthorizationExpiresAt?:string}>(`/app/machines/${id}/connect`,"POST");
       return {url:ticket.url,label:"Summary authority",via:"relay",fingerprint:ticket.fingerprint,channelCredential:{capabilityId:ticket.channelCapability,secret:ticket.channelSecret},fabricRouteTicket:ticket.fabricRouteTicket,fabricAuthorizationExpiresAt:ticket.fabricAuthorizationExpiresAt};
     }},{socketFactory:u=>new WebSocket(u) as unknown as WebSocketLike});
-    let latest:SummaryDirectory=await directory.refresh(()=>{});t.note(JSON.stringify({phase:"initial",complete:latest.complete,sources:latest.sources.map(s=>({state:s.state,sessions:s.sessions.length,projects:s.workspaces.length}))}));t.assertions.assert(latest.complete&&latest.sources.some(s=>s.sessions.length>0),"initial authorized summaries missing");
+    let latest:SummaryDirectory=await directory.refresh();t.note(JSON.stringify({phase:"initial",complete:latest.complete,sources:latest.sources.map(s=>({state:s.state,sessions:s.sessions.length,projects:s.workspaces.length}))}));t.assertions.assert(latest.complete&&latest.sources.some(s=>s.sessions.length>0),"initial authorized summaries missing");
     const revoked=await owner.fetch(`/app/sessions/${session}/revoke`,{method:"POST"});await revoked.body?.cancel();t.assertions.assert(revoked.ok,"session revoke failed");
-    await directory.refresh(v=>{latest=v;},undefined,new Set()).catch(()=>{});
+    const stop = directory.subscribe(v=>{latest=v;});
+    await directory.refresh({ sourceIds: new Set() }).catch(()=>{}).finally(stop);
     t.note(JSON.stringify({complete:latest.complete,states:latest.sources.map(s=>s.state),remainingSessions:latest.sources.reduce((n,s)=>n+s.sessions.length,0)}));
     t.assertions.assert(!latest.complete&&latest.sources.every(s=>s.state==="denied"&&s.sessions.length===0&&s.workspaces.length===0&&s.updatedAt===null),"confirmed Hub denial retained cached source content");
   }finally{directory?.close();o.client.close();o.daemon.stop();await o.mock.stop();relay.stop();await hub.stop();}

@@ -33,7 +33,7 @@ const row = {
   target: {id: "m1", deviceHandle: "m1", label: "本机", online: true},
   state: "ready", stateSource: "directory" as const,
   observedAt: new Date(3_000).toISOString(), updatedAt: new Date(3_000).toISOString(),
-  sessionTotal: 2, workspaceTotal: 2, activityComplete: true,
+  activityComplete: true,
   sessions: [teamSession, memberSession], activeSessions: [],
   workspaces: [root, child, plain],
 } as unknown as import("../protocol/summary-directory").MachineSummary;
@@ -61,7 +61,7 @@ beforeEach(() => {
   localStorage.clear();
   vi.clearAllMocks();
   useWorkbench.setState({
-    client: null, connection: "ready", sessions: [], workspaces: [],
+    client: null, connection: "ready", sessions: [],
     activeSessionId: null, sessionsCheckedAtMs: 0, sessionObservations: {},
   });
   vi.useFakeTimers({shouldAdvanceTime: true});

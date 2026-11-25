@@ -155,7 +155,7 @@ defineSpecialty({
         historyAtConfirm = sessions.every(id => row.sessions.some(session => session.id === id));
       }
     });
-    await directory.refresh(undefined, undefined, undefined, true);
+    await directory.refresh({ force: true });
     await t.tools.waitUntil(() => projects.every(id => directory!.value.sources[0]?.projectPages?.[id] && !directory!.value.sources[0]?.projectPages?.[id]?.error) && pages - baseline >= 2, 20000);
     t.note(JSON.stringify({ projects: projects.length, resyncing, pagesAtConfirm, pagesAfter: pages - baseline }));
     t.assertions.assert(resyncing && pagesAtConfirm !== undefined, "forced resynchronisation was not observable");
@@ -278,7 +278,7 @@ defineSpecialty({
     for (let i = 0; i < 2; i++) await directory.refresh();
     const failed = directory.value.sources.find(s => s.target.id === "2")!;
     const backgroundDials = failingDials;
-    await directory.refresh(undefined, undefined, undefined, true);
+    await directory.refresh({ force: true });
     t.note(JSON.stringify({ firstDials, backgroundDials, afterExplicit: failingDials, healthyCloses, failedState: failed.state, failedRefreshing: Boolean(failed.refreshing), failedAt: failed.observedAt, healthy: directory.value.sources.filter(s => s.target.id !== "2").map(s => ({ state: s.state, cached: Boolean(s.cached) })) }));
     t.assertions.assert(["timeout", "unavailable"].includes(failed.state) && !failed.refreshing && failed.stateSource === "request", "unreachable source was not reported as a failure");
     t.assertions.assert(firstDials > 0 && backgroundDials === firstDials, "background refresh re-dialled an unreachable source within its backoff");

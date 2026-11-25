@@ -283,7 +283,7 @@ describe("ForwardDialog", () => {
       }),
       unsubscribe: async () => {},
     } as unknown as Client;
-    setAgentFixtureState({ client: countingClient, agents: [agent("codex", "Codex")] });
+    setAgentFixtureState({ client: countingClient, agents: [agent("codex", "Codex")], workspaces: [workspace("w1", "GeneHub")] });
 
     const props = {
       source: SOURCE,

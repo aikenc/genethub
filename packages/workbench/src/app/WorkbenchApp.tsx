@@ -48,7 +48,7 @@ import type {
 } from "../session/TimelineView";
 import type { ForkMachineOption } from "../session/ForkDialog";
 import type { MachineCatalog } from "../session/MachineCatalogPicker";
-import { agentPreferencesOf, readAgents, useAgentPreferences, useAgents, useWorkbench, workbenchForClient } from "../session/store";
+import { agentPreferencesOf, readAgents, readWorkspaces, useAgentPreferences, useAgents, useWorkbench, useWorkspaces, workbenchForClient } from "../session/store";
 import {
   mediaTagsForTimeline,
   normalizeTags,
@@ -257,6 +257,7 @@ export function App({
 
   useEffect(() => host.onTargetRequested?.(pickTarget), [host, pickTarget]);
   const workbench = useWorkbench();
+  const workspaces = useWorkspaces();
   const agents = useAgents();
   const visiblePage = usePageVisible();
   const sessionId = workbench.activeSessionId;
@@ -442,7 +443,7 @@ export function App({
               const id = expandLocator(wantedSession, cached?.sessions.map(session => session.id) ?? []) ?? (wantedSession.startsWith("s_") ? wantedSession : null);
               if (id) { setPendingJumpFrom(state.client); setPendingJumpSession(id); }
             } else if (wantedWorkspace) {
-              const id = expandLocator(wantedWorkspace, cached?.workspaces.map(workspace => workspace.id) ?? []) ?? (wantedWorkspace.startsWith("w_") ? wantedWorkspace : null);
+              const id = expandLocator(wantedWorkspace, readWorkspaces(lease.client).map(workspace => workspace.id)) ?? (wantedWorkspace.startsWith("w_") ? wantedWorkspace : null);
               if (id) setPendingProject({ machineId: machine.deviceHandle ?? lease.client.identity!.machineId, workspaceId: id });
             }
           } finally { lease.release(); }
@@ -455,7 +456,7 @@ export function App({
       const workspaceId = loc.workspaceId
         ? expandLocator(
             loc.workspaceId,
-            state.workspaces.map((workspace) => workspace.id),
+            readWorkspaces(state.client).map((workspace) => workspace.id),
           )
         : null;
       const sessionId =
@@ -472,7 +473,7 @@ export function App({
         else if (loc.workspaceId) {
           useWorkbench.setState({ notice: "这个地址对不上。" });
         } else {
-          const home = state.activeWorkspaceId ?? state.workspaces[0]?.id;
+          const home = state.activeWorkspaceId ?? readWorkspaces(state.client)[0]?.id;
           if (home) state.newSession(home, null, { addressScope: "machine" });
         }
       } else if (loc.sessionId) {
@@ -488,7 +489,7 @@ export function App({
       } else if (workspaceId) {
         state.newSession(workspaceId, null, { addressScope: "workspace" });
       } else {
-        const home = state.activeWorkspaceId ?? state.workspaces[0]?.id;
+        const home = state.activeWorkspaceId ?? readWorkspaces(state.client)[0]?.id;
         if (home) state.newSession(home, null, { addressScope: "machine" });
       }
       if (loc.tabs?.length) state.restoreStrip(loc.tabs);
@@ -496,7 +497,7 @@ export function App({
         const device = state.client?.identity?.machineId ?? loc.deviceHandle;
         const workspace = workspaceId ?? state.activeWorkspaceId;
         const roots =
-          state.workspaces
+          readWorkspaces(state.client)
             .find((entry) => entry.id === workspace)
             ?.folders.map((folder) => folder.rootHandle) ?? [];
         const path = expandPreviewPath(loc.preview, roots) ?? loc.preview;
@@ -725,7 +726,7 @@ export function App({
           const state = useWorkbench.getState();
           return {
             agents: readAgents(state.client),
-            workspaces: state.workspaces,
+            workspaces: readWorkspaces(state.client),
             agentPreferences: agentPreferencesOf(state),
           };
         }
@@ -863,10 +864,10 @@ export function App({
   const showChat = !activeTab || activeTab.kind === "chat";
   const kind = activeTab?.kind ?? "chat";
   const workspace =
-    workbench.workspaces.find((entry) => entry.id === workbench.activeWorkspaceId) ??
-    workbench.workspaces[0];
+    workspaces.find((entry) => entry.id === workbench.activeWorkspaceId) ??
+    workspaces[0];
   const entryWorkspace = session
-    ? workbench.workspaces.find((entry) => entry.id === session.workspaceId) ?? workspace
+    ? workspaces.find((entry) => entry.id === session.workspaceId) ?? workspace
     : workspace;
   const hasEntryStrip = Boolean(
     entryWorkspace?.previewEntries?.length && entryWorkspace.folders[0] && workbench.client,
@@ -973,7 +974,7 @@ export function App({
             style={{ paddingTop: "env(safe-area-inset-top)" }}
           >
             <DetailBackButton label={nested ? "返回" : showChat ? "会话列表" : "返回"} listVisible={!nested && showChat && !sidebarHidden} onClick={backPage}/>
-            {showChat && session ? <SessionHeading key={`${sourceMachineId}:${session.id}`} session={session} workspace={workbench.workspaces.find(entry => entry.id === session.workspaceId)} onOpenExpert={openOverview} onReportSession={onReportSession} machineName={endpoint.label} /> : <div className="min-w-0 flex-1 px-2 py-2"><h1 className="truncate text-lg font-semibold">{activeTab?.title}</h1><p className="truncate text-xs text-muted">{endpoint.label}</p></div>}
+            {showChat && session ? <SessionHeading key={`${sourceMachineId}:${session.id}`} session={session} workspace={workspaces.find(entry => entry.id === session.workspaceId)} onOpenExpert={openOverview} onReportSession={onReportSession} machineName={endpoint.label} /> : <div className="min-w-0 flex-1 px-2 py-2"><h1 className="truncate text-lg font-semibold">{activeTab?.title}</h1><p className="truncate text-xs text-muted">{endpoint.label}</p></div>}
             {/* Only when it is not what it should be. A green tick on every
                 screen is one more thing to read past, and this bar has room
                 for exactly three things — but a phone that has quietly lost
@@ -1348,13 +1349,13 @@ function FirstRun({
   onOpenAgentConfig(): void;
 }) {
   const {
-    workspaces,
     activeWorkspaceId,
     newSession,
     connection,
     client,
     notice,
   } = useWorkbench();
+  const workspaces = useWorkspaces();
   const agents = useAgents();
   const workspace =
     workspaces.find((entry) => entry.id === activeWorkspaceId) ?? workspaces[0];

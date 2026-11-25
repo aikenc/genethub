@@ -6,14 +6,15 @@ import type { MachineSummary } from "../protocol/summary-directory";
 import type { Target } from "../host";
 import { useState } from "react";
 import type { WorkspaceInfo } from "@genehub/proto";
-import { useWorkbench } from "../session/store";
+import { useWorkbench, useWorkspaces } from "../session/store";
 import { ExpertPickerDialog } from "./ExpertPicker";
 import { AgentList } from "./AgentList";
 import { AgentAdvancedSettings } from "./AgentAdvancedSettings";
 import { isDescendant } from "./agent-space-tree";
 
 export function ExpertSquad({ workspace, onOpen, sources = [], onOpenRemote }: { workspace: WorkspaceInfo; onOpen(id: string): void; sources?: MachineSummary[]; onOpenRemote?(machine: Target,id: string): void }) {
-  const { workspaces, sessions, configureAgentSpace, client } = useWorkbench();
+  const { sessions, configureAgentSpace, client } = useWorkbench();
+  const workspaces = useWorkspaces();
   const source = sources.find(row => row.target.deviceHandle === client?.identity?.machineId);
   const remote = source ? workspaceMembers(sources,{...source,workspaces},workspace,false).filter(member => member.row?.target.deviceHandle !== client?.identity?.machineId || !member.row) : [];
   const children = workspaces.filter(w => w.agentSpace?.parentWorkspaceId === workspace.id);

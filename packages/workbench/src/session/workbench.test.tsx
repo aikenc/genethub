@@ -1,4 +1,4 @@
-import { setAgentFixtureState } from "../fixtures/agent-inventory";
+import { setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
 import type {
   AgentInfo,
   AgentSelectionPreferences,
@@ -103,7 +103,6 @@ afterEach(() => {
     sessions: [],
     activeSessionId: null,
 
-    workspaces: [],
     draft: null,
     retryPending,
     editPending,
@@ -647,7 +646,7 @@ describe("what the user sees in a session", () => {
       }),
       { rounds: [round], roundLayers: { r1: layer }, roundTrunks: { "r1:0": expanded } },
     );
-    useWorkbench.setState({
+    setWorkspaceFixtureState({
       activeWorkspaceId: "ws1",
       workspaces: [
         {
@@ -844,7 +843,7 @@ describe("what the user sees in a session", () => {
         roundTrunks: { "r1:0": expanded },
       },
     );
-    useWorkbench.setState({
+    setWorkspaceFixtureState({
       activeWorkspaceId: "ws1",
       workspaces: [
         {

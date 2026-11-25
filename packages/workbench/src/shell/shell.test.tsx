@@ -5,7 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Endpoint, Host, WindowControls } from "../host";
-import { useWorkbench } from "../session/store";
+import { useWorkbench, useWorkspaces } from "../session/store";
 import { useTheme } from "../theme/store";
 import { RecentSessions } from "./ConversationRows";
 import { TitleBar } from "./TitleBar";
@@ -96,7 +96,8 @@ afterEach(() => {
 
 function sidebar() {
   function Rows() {
-    const { sessions, workspaces, activeSessionId, selectSession, renameSession, deleteSession } = useWorkbench();
+    const { sessions, activeSessionId, selectSession, renameSession, deleteSession } = useWorkbench();
+    const workspaces = useWorkspaces();
     return <RecentSessions
       sessions={sessions.map(row => ({ ...row, unread: false }))}
       workspaces={workspaces}

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Host, Endpoint } from "../host";
-import { useWorkbench } from "../session/store";
+import { useWorkbench, useWorkspaces } from "../session/store";
 import { AgentList } from "./AgentList";
 import { OpenProject } from "./OpenProject";
 import { ListHeader, ListScroll, ListToolbar, ListSearch } from "../ui/ListLayout";
@@ -9,7 +9,8 @@ export function WorkspaceBrowser({host, endpoint, deviceName, onNewSession, sele
   host: Host; endpoint: Endpoint; deviceName: string; selectedId?: string;
   onNewSession(id: string): void;
 }) {
-  const {workspaces, sessions} = useWorkbench();
+  const { sessions } = useWorkbench();
+  const workspaces = useWorkspaces();
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   return <section className="flex h-full min-h-0 flex-col" aria-label="项目列表">

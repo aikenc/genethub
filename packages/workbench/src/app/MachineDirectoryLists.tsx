@@ -67,35 +67,32 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   // A project's rank is captured once per catalogue refresh; paging older
   // sessions or internal member activity cannot reshuffle the visible rows.
   const rankCache = useRef({ version: -1, times: {} as Record<string, number> });
-  const source = useRef<MachineSummaryDirectory>();
   const mounted = useRef(false), initialized = useRef(false), lock = useRef(false), refreshLock = useRef(false);
   // A request made during a refresh runs once afterwards instead of being dropped.
   const pendingRefresh = useRef<boolean | null>(null);
   const navigation = useRef(0);
   const navigationController = useRef<AbortController>();
   const refresh = useCallback(async (force = false) => {
-    if (!source.current) return;
+    if (!mounted.current) return;
     if (lock.current || refreshLock.current) { pendingRefresh.current = Boolean(pendingRefresh.current) || force; return; }
     refreshLock.current = true; setRefreshing(true); setError("");
     try {
-      for (let next: boolean | null = force; next !== null && source.current; next = pendingRefresh.current) {
+      for (let next: boolean | null = force; next !== null && mounted.current; next = pendingRefresh.current) {
         pendingRefresh.current = null;
-        await source.current.refresh(undefined,undefined,undefined,next);
+        await sharedDirectory.refresh({ force: next });
       }
       if (mounted.current) setCatalogVersion(v => v + 1);
     }
     catch (e) { if (mounted.current && !(e instanceof DOMException && e.name === "AbortError")) setError("目录刷新未完成，请重试；已读取的内容保留。"); }
     finally { refreshLock.current = false; pendingRefresh.current = null; if (mounted.current) setRefreshing(false); }
-  }, []);
+  }, [sharedDirectory]);
   useEffect(() => {
     mounted.current = true; initialized.current = false;
-    const current = sharedDirectory;
     // Current and archived views share a bounded snapshot. Archived work that
     // still needs attention stays reachable without another transport query.
-    current.setIncludeArchived(true);
-    source.current = current;
-    const stop = current.subscribe(value => {if (mounted.current) setDirectory(value);});
-    return () => { mounted.current = false; navigation.current++; navigationController.current?.abort(); stop(); source.current = undefined; };
+    sharedDirectory.setIncludeArchived(true);
+    const stop = sharedDirectory.subscribe(value => {if (mounted.current) setDirectory(value);});
+    return () => { mounted.current = false; navigation.current++; navigationController.current?.abort(); stop(); };
   }, [sharedDirectory]);
   useEffect(() => {
     if ((!client?.identity && connection !== "closed") || initialized.current) return;
@@ -114,7 +111,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
       } else {
         suspendedAfter = setTimeout(() => {
           pendingRefresh.current = null;
-          source.current?.suspend();
+          sharedDirectory.suspend();
         }, 10_000);
       }
     };
@@ -125,7 +122,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
       stopTargets?.();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [connections, refresh]);
+  }, [connections, refresh, sharedDirectory]);
   useEffect(() => {
     const next = sharedDirectory.nextRetry();
     if (next === undefined || document.visibilityState !== "visible") return;
@@ -231,9 +228,9 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     const before = new Set(preferred.current ? preferred.current.split("\n") : []);
     const ids = preferredKey ? preferredKey.split("\n") : [];
     preferred.current = preferredKey;
-    source.current?.prefer(ids);
+    sharedDirectory.prefer(ids);
     if (initialized.current && ids.some(id => !before.has(id))) void refresh();
-  }, [preferredKey, refresh]);
+  }, [preferredKey, refresh, sharedDirectory]);
   // The session view is flat: each row keeps its own rank. Projects and
   // machines are row metadata, never a grouping or sorting unit.
   const sessionRows = orderSessionRows(selectedSources.flatMap(row => row.sessions
@@ -423,7 +420,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
         {!sessionRows.length && sources.some(fresh) && <p className="p-5 text-center text-sm text-muted">{narrowed || includeArchived ? "没有匹配的会话" : "从一个项目开始会话"}</p>}
       </>}
       {selectedSources.map(row => <div key={row.target.id}>
-        {row.nextCursor && section === "sessions" && <button disabled={busy || !fresh(row)} className="min-h-11 w-full px-2 text-xs text-accent" onClick={() => void run(() => source.current!.loadMore(row.target))}>加载 {row.target.label} 的更早会话</button>}
+        {row.nextCursor && section === "sessions" && <button disabled={busy || !fresh(row)} className="min-h-11 w-full px-2 text-xs text-accent" onClick={() => void run(() => sharedDirectory.loadMore(row.target))}>加载 {row.target.label} 的更早会话</button>}
         {(row.cached || !fresh(row)) && <p role="status" className="px-3 py-2 text-xs text-muted">{row.target.label} · {row.cached ? "上次状态" : stateLabel[row.state]}{row.updatedAt ? ` · 上次同步 ${relativeTime(Date.parse(row.updatedAt))}` : " · 状态未知"}</p>}
       </div>)}
     </ListScroll>

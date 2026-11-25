@@ -13,9 +13,12 @@ import { readAgents, useWorkbench } from "../session/store";
 
 vi.mock("../protocol/summary-directory", async (original) => {
   const actual = await original<typeof import("../protocol/summary-directory")>();
-  const { fixtureCatalogSource } = await import("../protocol/fake-socket");
-  return { ...actual, readCatalogSource: (client: Client) => client instanceof Client
-    ? actual.readCatalogSource(client) : fixtureCatalogSource(client) };
+  const { fixtureCatalogSource, fixtureCatalogSnapshots } = await import("../protocol/fake-socket");
+  return {
+    ...actual,
+    catalogSourceSnapshot: (client: Client | null) => client && (fixtureCatalogSnapshots.get(client) ?? actual.catalogSourceSnapshot(client)),
+    readCatalogSource: (client: Client) => client instanceof Client ? actual.readCatalogSource(client) : fixtureCatalogSource(client),
+  };
 });
 
 /**
@@ -175,7 +178,6 @@ beforeEach(() => {
   localStorage.clear();
   useWorkbench.setState({
     client: null,
-    workspaces: [],
     activeWorkspaceId: null,
     sessions: [],
     activeSessionId: null,

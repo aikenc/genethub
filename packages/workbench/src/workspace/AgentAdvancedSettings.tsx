@@ -1,12 +1,12 @@
 import type { WorkspaceInfo } from "@genehub/proto";
 import { useEffect, useState, Fragment } from "react";
-import { useWorkbench } from "../session/store";
+import { useWorkbench, useWorkspaces } from "../session/store";
 import { ExpertPickerDialog } from "./ExpertPicker";
 import { isDescendant } from "./agent-space-tree";
 
 /** Shared configuration, independent of the row or dialog that opened it. */
 export function AgentAdvancedSettings({ workspace, section = "all", inline = false }: { workspace: WorkspaceInfo; section?: "all" | "components" | "relations"; inline?: boolean }) {
-  const workspaces = useWorkbench((s) => s.workspaces);
+  const workspaces = useWorkspaces();
   const breadcrumb = workspace.name;
   const [spaceBusy, setSpaceBusy] = useState(false);
   const [choosingParent, setChoosingParent] = useState(false);

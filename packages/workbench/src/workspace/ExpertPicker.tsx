@@ -1,6 +1,6 @@
 import { ListSearch } from "../ui/ListLayout";
 import { useState } from "react";
-import { useWorkbench } from "../session/store";
+import { useWorkbench, useWorkspaces } from "../session/store";
 import { AgentList } from "./AgentList";
 import { WorkspaceDetailsDialog } from "./WorkspaceDetailsDialog";
 
@@ -8,7 +8,8 @@ import { WorkspaceDetailsDialog } from "./WorkspaceDetailsDialog";
 export function ExpertPicker({ selectedId, onPick, onClose, onCreate, allowedIds, allowNone = false, noneLabel = "不限项目" }: {
   selectedId?: string; onPick(id: string): void; onClose?(): void; onCreate?(): void; allowedIds?: string[]; allowNone?: boolean; noneLabel?: string;
 }) {
-  const { workspaces, sessions } = useWorkbench();
+  const { sessions } = useWorkbench();
+  const workspaces = useWorkspaces();
   const [query, setQuery] = useState("");
   return <section aria-label="选择项目" className="flex min-h-0 flex-col rounded-xl border border-line p-2">
     {onCreate && <p className="mb-2 text-xs text-muted">从当前项目列表开始，选择或新建文件夹作为新项目。</p>}

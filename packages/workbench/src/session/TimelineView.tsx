@@ -65,7 +65,7 @@ import {
 } from "./roundGallery";
 import { buildSelectionCopy } from "./selectionCopy";
 import { localValue, saveLocalValue, markContentRead, type ReadingPosition } from "./localConversation";
-import { useAgentPreferences, useAgents, useWorkbench } from "./store";
+import { useAgentPreferences, useAgents, useWorkbench, useWorkspaces } from "./store";
 import { resolveArtifactRef } from "../preview/resolveArtifactRef";
 import type { PendingMessage, TimelineState } from "./timeline";
 import { kindEmoji, kindLabel, ToolCallView } from "./ToolCall";
@@ -301,7 +301,7 @@ export function TimelineView({
   const activeSessionId = useWorkbench((workbench) => workbench.activeSessionId);
   const sessions = useWorkbench((workbench) => workbench.sessions);
   const agents = useAgents();
-  const workspaces = useWorkbench((workbench) => workbench.workspaces);
+  const workspaces = useWorkspaces();
   const agentPreferences = useAgentPreferences();
   const activeSession = sessions.find((entry) => entry.id === activeSessionId);
   const activeModelId = state.modelId ?? activeSession?.modelId ?? null;

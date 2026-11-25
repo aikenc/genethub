@@ -28,6 +28,7 @@ import type {
   UpdateStatus,
   WorkspaceInfo,
 } from "@genehub/proto";
+import { useCallback, useSyncExternalStore } from "react";
 import { create } from "zustand";
 
 import { takeLandingIntent, type LandingIntent } from "../location/landing";
@@ -41,7 +42,7 @@ import {
 import type { AddressScope } from "../location/workbench";
 import type { Client, ConnectionState } from "../protocol/client";
 import { readPages, readSessionPages, useScope } from "../protocol/scopes";
-import { observeCatalogSource, readCatalogSource, type MachineSummary } from "../protocol/summary-directory";
+import { catalogSourceSnapshot, observeCatalogSource, readCatalogSource, type MachineSummary } from "../protocol/summary-directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
 import { uploadSessionArtifact } from "../preview/sessionArtifactUpload";
@@ -225,7 +226,6 @@ interface WorkbenchState {
    * `open` says whether it is on screen and `target` which window sits over it.
    */
   agentConfig: AgentConfigState | null;
-  workspaces: WorkspaceInfo[];
   activeWorkspaceId: string | null;
   sessions: SessionSummary[];
   activitySessions: SessionSummary[];
@@ -671,7 +671,6 @@ return create<WorkbenchState>((set, get) => ({
   hiddenAgentRequests: [],
   agentConfig: null,
   repairingAgentIds: [],
-  workspaces: [],
   activeWorkspaceId: null,
   sessions: [],
   sessionsLoaded: false,
@@ -724,7 +723,7 @@ return create<WorkbenchState>((set, get) => ({
     // subscribed to anything, and saying otherwise is how a session opened
     // before a machine switch ends up with no live stream at all.
     set({ client, connection: client.connectionState, notice: null,
-      workspaces: [], activeWorkspaceId: null, activeSessionId: null, draft: null,
+      activeWorkspaceId: null, activeSessionId: null, draft: null,
       tabs: [], activeTabId: null, timeline: emptyTimeline(), sessionTimelines: {},
       rightPanel: null, previewFloat: null, forwardDraft: null,
       preferenceEdit: null, claim: null,
@@ -744,7 +743,7 @@ return create<WorkbenchState>((set, get) => ({
       // it, instead of leaving a spinner and a guess about ports.
       if (connection === "closed" && client.failure) {
         const denied = ["unauthorized", "unauthenticated", "forbidden"].includes(client.failure.code);
-        set({ notice: client.failure.message, ...(denied ? { sessions: [], workspaces: [], activeSessionId: null,
+        set({ notice: client.failure.message, ...(denied ? { sessions: [], activeSessionId: null,
           activeWorkspaceId: null, draft: null, tabs: [], activeTabId: null, timeline: emptyTimeline(),
           sessionTimelines: {}, previewFloat: null } : {}) });
       }
@@ -810,7 +809,6 @@ return create<WorkbenchState>((set, get) => ({
         get().draft === initial.draft && get().activeSessionId === initial.activeSessionId &&
         get().activeTabId === initial.activeTabId;
       const row = await readCatalogSource(client);
-      adoptCatalog(client, row, get, set);
       if (!mayLand() || !row.workspaces[0]) return;
       const last = newest(row.sessions);
       const workspaceId = last && row.workspaces.some(entry => entry.id === last.workspaceId)
@@ -855,13 +853,6 @@ return create<WorkbenchState>((set, get) => ({
     get().pauseSessionBody();
     const opened = await client.act("workspace.open", { root });
     if (get().client !== client) return;
-    set((state) => ({
-      workspaces: upsertBy(state.workspaces, opened, (w) => w.id),
-      activeWorkspaceId: opened.id,
-      activeSessionId: null,
-
-      timeline: emptyTimeline(),
-    }));
     get().newSession(opened.id, null, { addressScope: "workspace" });
   },
 
@@ -878,9 +869,6 @@ return create<WorkbenchState>((set, get) => ({
     const client = require_(get().client);
     const renamed = await asked(set, () => client.act("workspace.rename", { workspaceId, name: wanted }));
     if (!renamed) throw new Error("项目重命名失败，请检查连接或错误提示。");
-    if (get().client === client) {
-      set(state => ({ workspaces: upsertBy(state.workspaces, renamed, workspace => workspace.id) }));
-    }
   },
 
   async terminateWorkspace(workspaceId, resume = false) {
@@ -905,7 +893,7 @@ return create<WorkbenchState>((set, get) => ({
       (before.activeSessionId ? removedSessionIds.has(before.activeSessionId) : false) ||
       Boolean(before.draft && removedIds.has(before.draft.workspaceId));
     const nextWorkspaceId = removedWasActive
-      ? (before.workspaces.find(w => !removedIds.has(w.id))?.id ?? null)
+      ? (readWorkspaces(client).find(w => !removedIds.has(w.id))?.id ?? null)
       : before.activeWorkspaceId;
     set((state) => {
       const tabs = state.tabs.filter((tab) => !removedTabs.some((removed) => removed.id === tab.id));
@@ -913,9 +901,6 @@ return create<WorkbenchState>((set, get) => ({
         ? state.activeTabId
         : (tabs.at(-1)?.id ?? null);
       return {
-        // Concurrent removals can finish out of order. Apply only the known
-        // removals; an older full-catalog reply must not resurrect another team.
-        workspaces: state.workspaces.filter(w => !removedIds.has(w.id)),
         sessions: state.sessions.filter(s => !removedIds.has(s.workspaceId)),
         activeWorkspaceId: nextWorkspaceId,
         activeSessionId: removedWasActive ? null : state.activeSessionId,
@@ -1457,7 +1442,7 @@ return create<WorkbenchState>((set, get) => ({
 
   openPreviewFloat(target) {
     const state = get();
-    const folders = state.workspaces.find(workspace => workspace.id === target.workspaceHandle)?.folders ?? [];
+    const folders = readWorkspaces(state.client).find(workspace => workspace.id === target.workspaceHandle)?.folders ?? [];
     const machineFiles = state.client?.identity?.machineId === target.deviceHandle
       && state.client.identity.features?.includes("asset.preview.machine-file.v1");
     // A stale catalogue keeps the v2 reader; never guess an unknown root.
@@ -2110,6 +2095,14 @@ function preferencesFor(state: WorkbenchState) {
   return normalizeAgentPreferences(agentPreferencesOf(state), readAgents(state.client));
 }
 
+const noWorkspaces: WorkspaceInfo[] = [];
+export const readWorkspaces = (client: Client | null) => catalogSourceSnapshot(client)?.workspaces ?? noWorkspaces;
+export function useWorkspaces() {
+  const client = useWorkbench(state => state.connection === "closed" ? null : state.client);
+  const subscribe = useCallback((change: () => void) => client ? observeCatalogSource(client, change) : () => {}, [client]);
+  return useSyncExternalStore(subscribe, () => readWorkspaces(client), () => noWorkspaces);
+}
+
 const noAgents: AgentInfo[] = [];
 
 export function readAgents(client: Client | null): AgentInfo[] {
@@ -2161,7 +2154,7 @@ function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchS
   if (get().client !== client || row.catalogRevision === undefined && row.state !== "denied") return;
   if (row.state === "denied") {
     get().pauseSessionBody();
-    set({sessions:[],workspaces:[],activitySessions:[],activityComplete:false,sessionsLoaded:false,
+    set({sessions:[],activitySessions:[],activityComplete:false,sessionsLoaded:false,
       activeSessionId:null,activeWorkspaceId:null,timeline:emptyTimeline(),sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
       draft:null,forwardDraft:null,preferenceEdit:null,
       hiddenAgentRequests: client.watchScope("agent-requests").snapshot()?.map(request => agentRequestKey(request.agentId, request.id)) ?? []});
@@ -2178,7 +2171,7 @@ function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchS
       ? state.sessions.filter(s => (state.sessionObservations[s.id] ?? 0) > checkedAt) : [];
     const sessions = [...new Map([...row.sessions,...observed].map(s => [s.id,s])).values()];
     if (detail && !sessions.some(s => s.id === detail.id)) sessions.push(detail);
-    return {sessions,workspaces:row.workspaces,
+    return {sessions,
       activitySessions:reconcileObservedActivity(row.activeSessions ?? [],observed,sessions),activityComplete:Boolean(row.activityComplete),
       sessionsLoaded:Boolean(row.cached) || !row.refreshing,sessionsError:failed,
       ...(failed ? {sessionsFailedAtMs:Date.parse(row.observedAt) || Date.now()} : {}),
@@ -2205,7 +2198,7 @@ async function land(get: () => WorkbenchState): Promise<void> {
   if (intent?.workspaceId) {
     const workspaceId = expandLocator(
       intent.workspaceId,
-      get().workspaces.map((entry) => entry.id),
+      readWorkspaces(get().client).map((entry) => entry.id),
     );
     if (!workspaceId) {
       sourceNotice(get, "这个地址对不上。");
@@ -2254,7 +2247,7 @@ async function applyLanding(
   if (intent.sessionId && intent.sessionId !== NEW_SESSION_ID) {
     let sessionId = expandLocator(intent.sessionId, get().sessions.map(session => session.id));
     const client = get().client;
-    const workspaceId = intent.workspaceId ? expandLocator(intent.workspaceId, get().workspaces.map(w => w.id)) : null;
+    const workspaceId = intent.workspaceId ? expandLocator(intent.workspaceId, readWorkspaces(get().client).map(w => w.id)) : null;
     const before = get();
     // Compact bookmarks may name a child/history session outside loaded pages.
     // Resolve only that addressed Space, through bounded metadata pages. Never
@@ -2281,7 +2274,7 @@ async function applyLanding(
   }
   if (intent.localDraftId && intent.localDraftWorkspaceId && get().client?.identity) {
     const cached = draftIdentities(get().client!.identity!.machineId).find(draft => draft.localId === intent.localDraftId && draft.workspaceId === intent.localDraftWorkspaceId);
-    if (cached && get().workspaces.some(workspace => workspace.id === cached.workspaceId)) {
+    if (cached && readWorkspaces(get().client).some(workspace => workspace.id === cached.workspaceId)) {
       get().newSession(cached.workspaceId, cached.agentId, {addressScope: "workspace", localId: cached.localId});
       return true;
     }
@@ -2289,7 +2282,7 @@ async function applyLanding(
   const workspaceId = intent.workspaceId
     ? expandLocator(
         intent.workspaceId,
-        get().workspaces.map((entry) => entry.id),
+        readWorkspaces(get().client).map((entry) => entry.id),
       )
     : currentWorkspace(get()) ?? get().activeWorkspaceId;
   if (intent.workspaceId && !workspaceId) {
@@ -2314,8 +2307,7 @@ function openLandingPreview(get: () => WorkbenchState, intent: LandingIntent | n
   const workspace = get().activeWorkspaceId ?? get().draft?.workspaceId;
   if (!device || !workspace) return;
   const roots =
-    get()
-      .workspaces.find((entry) => entry.id === workspace)
+    readWorkspaces(get().client).find((entry) => entry.id === workspace)
       ?.folders.map((folder) => folder.rootHandle) ?? [];
   const path = expandPreviewPath(intent.previewPath, roots);
   if (!path) {
@@ -2812,7 +2804,7 @@ function applySessionStatus(
 
 export function currentWorkspace(state: WorkbenchState): string | null {
   const session = state.sessions.find((entry) => entry.id === state.activeSessionId);
-  return session?.workspaceId ?? state.activeWorkspaceId ?? state.workspaces[0]?.id ?? null;
+  return session?.workspaceId ?? state.activeWorkspaceId ?? readWorkspaces(state.client)[0]?.id ?? null;
 }
 
 /** The inactive tab that has been ignored longest is the least surprising one to close. */

@@ -432,6 +432,8 @@ export function fixtureSessionPage(sessions: SessionSummary[]): SessionPageResul
 }
 
 /** Unit-only projection for narrow store clients that do not construct a carrier. */
+export const fixtureCatalogSnapshots = new WeakMap<Client, MachineSummary>();
+
 export async function fixtureCatalogSource(client: Client): Promise<MachineSummary> {
   const [projects, history] = await Promise.all([
     client.readScope?.<WorkspaceInfo[]>("workspace-list"),
@@ -443,10 +445,14 @@ export async function fixtureCatalogSource(client: Client): Promise<MachineSumma
   const sessions = history?.[0]?.sessions ?? [];
   const id = client.identity?.machineId ?? "test-machine";
   const at = new Date().toISOString();
-  return {
+  const row: MachineSummary = {
     target: { id, label: "Fixture", kind: "local" },
     state: "ready", stateSource: "daemon", activityComplete: true,
     observedAt: at, updatedAt: at, catalogRevision: 1,
-    sessions, workspaces, sessionTotal: sessions.length, workspaceTotal: workspaces.length,
+    sessions, workspaces,
   };
+  fixtureCatalogSnapshots.set(client, row);
+  const { notifyCatalogSource } = await import("./summary-directory");
+  notifyCatalogSource(client, row);
+  return row;
 }

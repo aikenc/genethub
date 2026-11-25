@@ -7,7 +7,7 @@ import type { Endpoint, Host } from "../host";
 import { LOCATION_MOVED } from "../location/history";
 import { patchWorkbenchLocation, readWorkbenchDialog } from "../location/sync";
 import { warnOp } from "../session/op-log";
-import { useWorkbench } from "../session/store";
+import { useWorkbench, useWorkspaces } from "../session/store";
 import { WorkspaceKindIcon } from "./WorkspaceIcon";
 
 /**
@@ -46,7 +46,7 @@ export const OpenProject = forwardRef<
 ) {
   const openWorkspace = useWorkbench((state) => state.openWorkspace);
   const client = useWorkbench((state) => state.client);
-  const workspaces = useWorkbench((state) => state.workspaces);
+  const workspaces = useWorkspaces();
   const activeWorkspaceId = useWorkbench((state) => state.activeWorkspaceId);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

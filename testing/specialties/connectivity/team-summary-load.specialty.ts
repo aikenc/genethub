@@ -36,7 +36,15 @@ defineSpecialty({
     t.note(JSON.stringify({refresh:times.length+1,complete:r.complete,matched:ids.length,unique:new Set(ids).size,sources:r.sources.map(s=>({id:s.target.id,state:s.state,cached:Boolean(s.cached),activityComplete:Boolean(s.activityComplete),sessions:s.sessions.length}))}));
     t.assertions.assert(!r.complete&&r.sources.length===10&&ids.length===200&&new Set(ids).size===200&&r.sources.every(s=>s.state==="ready"&&s.updatedAt!==null)&&r.sources.some(s=>s.cached)&&r.sources.some(s=>!s.cached&&s.activityComplete),"a source/member was omitted or bounded subscription eviction was presented as fully current data");};
   const times:number[]=[],firstReadyMs:number[]=[],socketsAfter:number[]=[];
-  const measure = async () => { const began=performance.now(); let first=0; const result=await directory.refresh(value=>{ if(!first && value.sources.some(s=>s.state==="ready"||s.state==="partial"))first=performance.now()-began; }); firstReadyMs.push(first); verify(result); times.push(performance.now()-began); socketsAfter.push(sockets); };
+  const measure = async () => {
+    let first = 0, started: number | undefined;
+    const stop = directory.subscribe(value => {
+      if (started !== undefined && !first && value.sources.some(s => s.state === "ready" || s.state === "partial")) first = performance.now() - started;
+    });
+    started = performance.now();
+    const result = await directory.refresh().finally(stop);
+    firstReadyMs.push(first); verify(result); times.push(performance.now() - started); socketsAfter.push(sockets);
+  };
   let bodyEvents=0,repairs=0;const completed=new Set<string>();
   try{
     await measure();
