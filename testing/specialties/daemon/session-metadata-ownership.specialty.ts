@@ -3,21 +3,21 @@ import { join } from "node:path";
 import type { SessionPageResult, SessionSummary } from "@genehub/proto";
 import type { WebSocketLike } from "@genehub/workbench/client";
 import { WebSocket } from "ws";
-import { act, defineSpecialty } from "../../framework/public.ts";
+import { act, defineSpecialty, parseJson, runGenetAsync } from "../../framework/public.ts";
 
 defineSpecialty({
   id: "specialty.daemon.session-metadata.confirmed-commit",
   title: "Session metadata has one confirmed value across edits, failure, and restart",
-  oracle: "Detail and directory agree after overlapping edits, a lost response and retry, a real failed file replacement, restart, and external reconciliation.",
-  catches: ["failed persistence publishes a draft", "retry advances the published version", "a parallel edit is lost", "warm detail ignores external facts"],
+  oracle: "CLI inspection, detail and directory agree after overlapping edits, a lost response and retry, a real failed file replacement, restart, and external reconciliation.",
+  catches: ["failed persistence publishes a draft", "retry advances the published version", "a parallel edit is lost", "warm detail or CLI inspection ignores external facts"],
   tags: ["core", "daemon", "state-machine-depth"],
   llm: { default: "none" },
   expectedDurationMs: 30_000,
   timeoutMs: 100_000,
   resources: { environments: 1, cpu: 1, memoryMb: 1024, io: 1, browser: 0 },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
-  surfaces: ["daemon", "workbench-client", "tcp"],
-  productInterfaces: ["session.updateMeta", "session.summary", "session.page"],
+  surfaces: ["daemon", "workbench-client", "tcp", "genet-cli"],
+  productInterfaces: ["session.updateMeta", "session.summary", "session.page", "genet-cli"],
 }, async t => {
   const open = () => t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   let opened = await open();
@@ -29,6 +29,13 @@ defineSpecialty({
   try {
     const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     const readDetail = () => opened.client.readScope("session.summary", { sessionId });
+    const inspectTitle = async () => {
+      const result = await runGenetAsync(opened.daemon.genet, ["session", "inspect", sessionId], opened.daemon.env);
+      if (result.code !== 0) throw Error(result.stderr || result.stdout);
+      const inspected = parseJson(result.stdout) as { type: string; data: { inspection: { summary: SessionSummary } } };
+      t.assertions.assert(inspected.type === "session.inspect", "CLI returned the wrong inspection shape");
+      return inspected.data.inspection.summary.title;
+    };
     const page = async () => {
       const [result] = await opened.client.readScope<SessionPageResult[]>("session.page", {
         requests: [{ workspaceId: opened.workspaceId, limit: 20 }],
@@ -84,7 +91,8 @@ defineSpecialty({
       ]);
       t.assertions.assert(rejected?.status === "rejected", "metadata was acknowledged after file replacement failed");
       const same = await readDetail();
-      t.assertions.assert(same.title === title && same.archived, "failed file replacement changed the confirmed detail");
+      t.assertions.assert(same.title === title && same.archived && await inspectTitle() === title,
+        "failed file replacement changed confirmed detail or CLI inspection");
     } finally {
       rmdirSync(meta);
       renameSync(originalMeta, meta);
@@ -114,8 +122,8 @@ defineSpecialty({
       await t.tools.waitUntil(() => observed?.title === external.title, 20_000);
       const reconciled = await page();
       t.assertions.assert(reconciled.summary.title === external.title && reconciled.version !== confirmed.version &&
-        reconciled.version === observedVersion,
-        "the live detail and directory did not reconcile the same external value");
+        reconciled.version === observedVersion && await inspectTitle() === external.title,
+        "CLI inspection, live detail and directory did not reconcile the same external value");
     } finally {
       unsubscribe();
     }

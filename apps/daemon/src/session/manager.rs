@@ -2284,11 +2284,8 @@ impl SessionManager {
         through_round_id: Option<&str>,
     ) -> Result<SessionInspection> {
         let view = self.read_view(session_id, through_round_id).await?;
-        let live = self.live(session_id).await?;
-        let status = *live.status.lock().await;
-        let summary = self.store.published_summary(&view.meta, status, live.activity_of(status), None);
         Ok(SessionInspection {
-            summary,
+            summary: self.metadata_summary(session_id).await?,
             source: view.source,
             narrative_item_count: u64::try_from(view.items.len()).unwrap_or(u64::MAX),
             round_count: u64::try_from(view.rounds.len()).unwrap_or(u64::MAX),
@@ -7392,6 +7389,23 @@ mod tests {
         state.mode_id = Some("read-only".into());
         assert!(state.save(&store).is_err());
         assert!(state.dirty);
+    }
+
+    #[tokio::test]
+    async fn inspect_reads_the_confirmed_summary_of_a_resident_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = manager(dir.path());
+        let mut saved = meta();
+        saved.cwd = dir.path().to_path_buf();
+        saved.title = Some("initial".into());
+        sessions.store.save_meta(&saved).unwrap();
+        assert_eq!(sessions.snapshot(&saved.id).await.unwrap().summary.title, saved.title);
+
+        saved.title = Some("confirmed later".into());
+        sessions.store.save_meta(&saved).unwrap();
+        let inspect = sessions.inspect(&saved.id, None).await.unwrap();
+        assert_eq!(inspect.summary.title, saved.title);
+        assert_eq!(inspect.summary, sessions.metadata_summary(&saved.id).await.unwrap());
     }
 
     #[tokio::test]
