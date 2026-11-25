@@ -1302,13 +1302,13 @@ impl Workspaces {
         if catalog_changed {
             next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
         }
-        self.projection.commit(|| {
+        self.projection.commit_confirmed(|| {
             next.save(&self.config_path)?;
             *config = next;
             attach_project_home(&self.homes, &entry);
             entries.insert(entry.id.clone(), entry.clone());
             Ok(())
-        })?;
+        }, |_| {})?;
         Ok(self.describe_with_space(&entry, config))
     }
 
@@ -1432,7 +1432,7 @@ impl Workspaces {
             next.agent_spaces.retain(|space| !removed.contains(&space.workspace_id));
         }
         next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
-        self.projection.commit(|| {
+        self.projection.commit_confirmed(|| {
             next.save(&self.config_path)?;
             *config = next;
             for id in removed {
@@ -1442,7 +1442,7 @@ impl Workspaces {
                 self.homes.detach(id);
             }
             Ok(())
-        })
+        }, |_| {})
     }
 
     /// Records, durably and before anything is stopped, that the user

@@ -363,7 +363,7 @@ impl Devices {
             authority_version: 1,
             devices: state.devices.clone(),
         })?;
-        self.projection.commit(|| crate::config::save_private(&self.path, body.as_bytes()))
+        self.projection.commit_confirmed(|| crate::config::save_private(&self.path, body.as_bytes()), |_| {})
     }
 }
 

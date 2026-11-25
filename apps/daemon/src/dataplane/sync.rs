@@ -104,13 +104,6 @@ impl Projection {
     pub(crate) fn invalidate(&self) {
         self.invalidation.send_modify(|version| *version += 1);
     }
-
-    /// The caller holds the source's write lock through persistence and publication.
-    pub(crate) fn commit(&self, persist: impl FnOnce() -> Result<()>) -> Result<()> {
-        persist()?;
-        self.invalidate();
-        Ok(())
-    }
 }
 
 type SourceSnapshot = Arc<Mutex<Option<(u64, Arc<Snapshot>)>>>;

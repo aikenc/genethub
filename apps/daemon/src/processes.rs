@@ -51,7 +51,7 @@ struct Agent {
 
 /// Persisted before stopping the adapter, so a daemon restart cannot mistake
 /// forgotten in-memory ownership for proof that cleanup succeeded.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CleanupReceipt {
     captured_at_ms: i64,
@@ -60,7 +60,7 @@ pub struct CleanupReceipt {
     pub completed: bool,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CleanupIdentity {
     pid: u32,

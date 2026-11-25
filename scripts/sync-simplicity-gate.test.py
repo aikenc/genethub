@@ -281,7 +281,7 @@ class Ownership(unittest.TestCase):
     fn commit_confirmed() {
         let saved = persist()?;
         self.install_confirmed(saved);
-        publish();
+        self.invalidate();
     }
 """,
             gate.LIVE_WIRE: b"""
@@ -330,7 +330,7 @@ fn apply_home() {
         report = self.audit(**{gate.OBJECT_STORE: b"""
 fn commit_confirmed() {
     self.install_confirmed(draft);
-    publish();
+    self.invalidate();
     persist()?;
 }
 """})

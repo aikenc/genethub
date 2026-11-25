@@ -491,7 +491,7 @@ def ownership_report(read_source):
         "session-metadata": [
             ('"session.updateMeta"' in registry and "commit_meta(" in action and ".projection.commit(" not in action,
              "registered metadata action still has a separate projection publisher or lacks the shared commit"),
-            (bool(re.search(r"persist\(.*?\)\?.*?install_confirmed\(.*?publish", commit, re.S)),
+            (bool(re.search(r"persist\(.*?\)\?.*?install_confirmed\(.*?self\.invalidate\(\)", commit, re.S)),
              "shared object commit must persist before installing and publishing"),
             ("commit_confirmed(" in writer and not re.search(r"\.objects\.put\(|summary_source\.invalidate\(", writer),
              "metadata file writer must exit the independent directory commit and publish path"),

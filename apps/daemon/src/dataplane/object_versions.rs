@@ -2,6 +2,9 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::{Arc, Weak};
+
+use super::sync::Projection;
 
 use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
@@ -16,6 +19,18 @@ pub(crate) fn object_version(value: &impl serde::Serialize) -> Result<String> {
     ))
 }
 
+impl Projection {
+    /// The caller holds the write guard through persistence, installation and publication.
+    pub(crate) fn commit_confirmed<T>(
+        &self, persist: impl FnOnce() -> Result<T>, install_confirmed: impl FnOnce(T),
+    ) -> Result<()> {
+        let committed = persist()?;
+        install_confirmed(committed);
+        self.invalidate();
+        Ok(())
+    }
+}
+
 /// Published objects with a revision index and bounded deletion history.
 /// Repeated writes replace the current object instead of retaining events.
 pub(crate) struct ObjectRows<K, S, V> {
@@ -25,6 +40,7 @@ pub(crate) struct ObjectRows<K, S, V> {
     order: BTreeMap<u64, K>,
     sorted: BTreeMap<S, K>,
     removals: VecDeque<(u64, K)>,
+    watchers: HashMap<K, Weak<Projection>>,
     floor: u64,
 }
 
@@ -37,6 +53,7 @@ impl<K, S, V> Default for ObjectRows<K, S, V> {
             order: BTreeMap::new(),
             sorted: BTreeMap::new(),
             removals: VecDeque::new(),
+            watchers: HashMap::new(),
             floor: 0,
         }
     }
@@ -75,6 +92,22 @@ impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
         self.latest.get(key).map(|(_, sort, _)| sort)
     }
 
+    pub(crate) fn source(&mut self, key: K) -> Arc<Projection> {
+        if let Some(source) = self.watchers.get(&key).and_then(Weak::upgrade) {
+            return source;
+        }
+        self.watchers.retain(|_, source| source.strong_count() > 0);
+        let source = Arc::new(Projection::default());
+        self.watchers.insert(key, Arc::downgrade(&source));
+        source
+    }
+
+    fn publish(&self, key: &K) {
+        if let Some(source) = self.watchers.get(key).and_then(Weak::upgrade) {
+            source.invalidate();
+        }
+    }
+
     /// The source supplies a unique sort key, including the object's stable identity.
     pub(crate) fn put(&mut self, key: K, sort: S, value: V) {
         self.revision += 1;
@@ -86,11 +119,8 @@ impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
             self.sorted.remove(&old_sort);
         }
         self.sorted.insert(sort, key.clone());
-        self.order.insert(self.revision, key);
-    }
-
-    pub(crate) fn touch(&mut self, key: K) {
-        self.edit(&key);
+        self.order.insert(self.revision, key.clone());
+        self.publish(&key);
     }
 
     pub(crate) fn edit(&mut self, key: &K) -> Option<&mut V> {
@@ -117,6 +147,7 @@ impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
     pub(crate) fn remove(&mut self, key: K) {
         self.revision += 1;
         self.evict(&key);
+        self.publish(&key);
         self.removals.push_back((self.revision, key));
         if self.removals.len() > REMOVALS_KEPT {
             self.floor = self.removals.pop_front().expect("retained removal").0;
@@ -222,12 +253,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_persistence_leaves_both_confirmed_projections_unchanged() {
+        let mut rows = ObjectRows::default();
+        let source = rows.source("session");
+        let directory = Projection::default();
+        directory.commit_confirmed(|| Ok("old"), |title| rows.put("session", 1, title)).unwrap();
+        assert_eq!((source.revision(), directory.revision()), (1, 1));
+
+        let failed = directory.commit_confirmed(|| Err(anyhow!("disk full")), |title| rows.put("session", 2, title));
+        assert!(failed.is_err());
+        assert_eq!(rows.get("session"), Some(&"old"));
+        assert_eq!((source.revision(), directory.revision()), (1, 1));
+
+        directory.commit_confirmed(|| Ok("new"), |title| rows.put("session", 2, title)).unwrap();
+        assert_eq!(rows.get("session"), Some(&"new"));
+        assert_eq!((source.revision(), directory.revision()), (2, 2));
+    }
+
+    #[test]
     fn ordered_window_replaces_old_sort_keys_and_deletes_current_rows() {
         let mut rows = ObjectRows::default();
         rows.put("first", 10, "old");
         rows.put("second", 20, "second");
         rows.put("first", 30, "new");
-        rows.touch("second");
+        rows.edit(&"second");
         assert_eq!(
             rows.window(None).copied().collect::<Vec<_>>(),
             ["new", "second"]
@@ -265,8 +314,8 @@ mod tests {
         changes.put(1, 10, 1);
         let begin = changes.page(None, 1, |_| true);
         changes.put(2, 20, 2);
-        changes.touch(1);
-        changes.touch(2);
+        changes.edit(&1);
+        changes.edit(&2);
         changes.remove(1);
         let page = changes.page(Some(continuation(&begin.cursor).unwrap()), 1, |_| true);
         assert_eq!(page.changed, [2]);

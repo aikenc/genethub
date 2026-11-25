@@ -143,7 +143,7 @@ impl MetaHeader {
 
 /// Durable Human decision and delivery intent. Completion is acknowledged only
 /// when its adapter turn terminates; a lost process may therefore redeliver it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HumanContinuation {
     pub request: PermissionRequest,
@@ -155,7 +155,7 @@ pub struct HumanContinuation {
     pub completed: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionActivity {
     pub last_at_ms: i64,
@@ -168,7 +168,7 @@ pub struct ExecutionActivity {
 
 /// Control records reference the one original UserMessage in chat.jsonl.
 /// `receiving` reserves delivery responsibility before appending that body.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInbox {
     #[serde(default)]
@@ -180,7 +180,7 @@ pub struct SessionInbox {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InboxEntry {
     pub message_id: String,
@@ -214,7 +214,7 @@ pub struct OpenTurnMarker {
     pub first_event_at_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMeta {
     #[serde(default)]
@@ -469,10 +469,6 @@ impl SessionMeta {
     /// it, let alone add to it.
     pub fn openable(&self) -> bool {
         self.format <= SESSION_FORMAT
-    }
-
-    pub fn derived_source_kind(&self) -> Option<String> {
-        Some(derived_source_kind_for(&self.labels).to_string())
     }
 
     pub fn summary(&self, status: SessionStatus) -> SessionSummary {
@@ -1340,18 +1336,10 @@ impl PageCatalog {
                 continue;
             }
             let (stamp, changed) = match look {
-                Look::Same => {
-                    if let Some(watch) = self.watches.get_mut(&path) {
-                        watch.looked(stamp.as_ref(), false, now, CATALOG_CADENCE);
-                    }
-                    continue;
-                }
-                Look::Changed(mut file) => {
-                    if file.error.is_some() && file.meta.is_none() {
-                        file.meta = self.files.get(&path).and_then(|old| old.meta.clone());
-                    }
+                Look::Same => (stamp, false),
+                Look::Changed(file) => {
                     let failed = file.error.clone();
-                    self.put(path.clone(), file);
+                    self.install_confirmed(path.clone(), file);
                     if let Some(error) = failed {
                         self.errors.insert(path.clone(), (scopes.clone(), error));
                     }
@@ -1434,7 +1422,18 @@ impl PageCatalog {
         self.unindex(path, None);
     }
 
-    fn put(&mut self, path: PathBuf, file: CatalogFile) {
+    fn install_confirmed(&mut self, path: PathBuf, mut file: CatalogFile) {
+        if let Some(old) = self.files.get_mut(&path) {
+            if file.error.is_some() && file.meta.is_none() {
+                file.meta = old.meta.clone();
+            }
+            if file.meta == old.meta {
+                self.errors.remove(&path);
+                file.meta = old.meta.clone();
+                *old = file;
+                return;
+            }
+        }
         self.unindex(&path, file.meta.as_deref());
         if let Some(meta) = &file.meta {
             let order = (meta.updated_at_ms, meta.id.clone(), meta.workspace_id.clone());
@@ -1861,33 +1860,30 @@ impl Store {
         let key = self.homes.project_key(&meta.workspace_id)?;
         let mut value = serde_json::to_value(&stamped)?;
         value["projectKey"] = Value::String(key.clone());
-        crate::config::save_private(&path, &serde_json::to_vec_pretty(&value)?)?;
+        let body = serde_json::to_vec_pretty(&value)?;
         let owner = self.homes.session_dirs_for(Some(&meta.workspace_id)).into_iter()
             .find(|(_, dir)| path.parent().and_then(Path::parent) == Some(dir.as_path()))
             .and_then(|(projects, _)| Self::metadata_owner(&projects, &key));
-        stamped.clear_retired_execution();
-        if let Ok(mut cache) = self.page_catalog.lock() {
-            if let Some(owner) = owner {
-                stamped.workspace_id = owner;
-                cache.write_revision = cache.write_revision.wrapping_add(1);
-                let changed = cache.write_revision;
-                cache.put(
-                    path.clone(),
-                    CatalogFile {
-                        stamp: MetadataStamp::read(&path),
-                        meta: Some(Arc::new(stamped)),
-                        error: None,
-                        changed,
-                    },
-                );
-                cache.wrote(&path);
-            } else {
-                cache.generation = cache.generation.wrapping_add(1);
-                cache.checked_at = None;
-            }
-        }
-        self.summary_source.invalidate();
-        Ok(())
+        let mut cache = self.catalog()?;
+        self.summary_source.commit_confirmed(
+            || crate::config::save_private(&path, &body),
+            |_| {
+                if let Some(owner) = owner {
+                    stamped.workspace_id = owner;
+                    stamped.clear_retired_execution();
+                    cache.write_revision = cache.write_revision.wrapping_add(1);
+                    let changed = cache.write_revision;
+                    cache.install_confirmed(path.clone(), CatalogFile {
+                        stamp: MetadataStamp::read(&path), meta: Some(Arc::new(stamped)),
+                        error: None, changed,
+                    });
+                    cache.wrote(&path);
+                } else {
+                    cache.generation = cache.generation.wrapping_add(1);
+                    cache.checked_at = None;
+                }
+            },
+        )
     }
 
     pub fn load_meta(&self, workspace_id: &str, session_id: &str) -> Result<SessionMeta> {
@@ -1981,10 +1977,6 @@ impl Store {
     /// are the user's conversations sitting in the user's own folder, so the
     /// answer to "where did my chats go" has to be visible rather than an empty
     /// list, even though this build cannot show what is inside them.
-    pub async fn list_meta(&self) -> Result<Vec<SessionMeta>> {
-        self.list_meta_for(None).await
-    }
-
     pub async fn list_meta_for(&self, workspace: Option<&str>) -> Result<Vec<SessionMeta>> {
         // Execution recovery, import de-duplication and deletion checks require
         // a fresh durable observation, independently of presentation caches.
@@ -2037,7 +2029,7 @@ impl Store {
             let changed = cache.write_revision;
             // A cold read that started before deletion must not put the row
             // back. The next reconciliation drops this empty cache entry.
-            cache.put(
+            cache.install_confirmed(
                 path.clone(),
                 CatalogFile {
                     stamp: None,
@@ -2205,7 +2197,7 @@ impl Store {
     /// Track activity and wake the directory only for visible state changes.
     pub(super) fn note_activity(&self, session: CatalogSessionRef, visible: bool) {
         if let Ok(mut cache) = self.page_catalog.lock() {
-            cache.objects.touch(session);
+            cache.objects.edit(&session);
         }
         if visible {
             self.summary_source.invalidate();
@@ -2235,6 +2227,14 @@ impl Store {
         self.page_catalog.lock().unwrap_or_else(|e| e.into_inner()).objects.touched(after)
     }
 
+    pub(super) fn confirmed_metadata(&self, key: &CatalogSessionRef) -> Option<Arc<SessionMeta>> {
+        self.page_catalog.lock().ok()?.objects.get(key).cloned()
+    }
+
+    pub(super) fn metadata_source(&self, key: CatalogSessionRef) -> Arc<crate::dataplane::sync::Projection> {
+        self.page_catalog.lock().unwrap_or_else(|e| e.into_inner()).objects.source(key)
+    }
+
     pub(super) fn catalog_metadata_keys(
         &self,
         keys: &HashSet<genehub_proto::CatalogSessionRef>,
@@ -2243,13 +2243,6 @@ impl Store {
         keys.iter()
             .filter_map(|key| cache.objects.get(key).cloned())
             .collect()
-    }
-
-    /// A projection computed during a concurrent durable write cannot
-    /// invalidate or publish over the newer value.
-    pub(super) fn is_current_metadata(&self, meta: &Arc<SessionMeta>) -> bool {
-        let cache = self.page_catalog.lock().unwrap_or_else(|e| e.into_inner());
-        cache.objects.get(&meta.catalog_ref()).is_some_and(|current| Arc::ptr_eq(meta, current))
     }
 
     pub(super) async fn ensure_catalog(&self) -> Result<()> {
@@ -3921,21 +3914,26 @@ pub fn apply_catalog_title_repair(meta: &mut SessionMeta, chat: &ChatLog) -> boo
 }
 
 impl Store {
-    /// Persists a catalog-heading repair when the chat already has a real name.
-    pub fn repair_catalog_noise_title(&self, meta: &mut SessionMeta) -> Result<bool> {
-        if meta.title_locked {
-            return Ok(false);
+    pub(super) fn repair_catalog_noise_title(&self, meta: &mut SessionMeta, chat: Option<&ChatLog>) {
+        if meta.title_locked || !meta.title.as_deref().is_some_and(is_catalog_noise_title) {
+            return;
         }
-        match meta.title.as_deref() {
-            Some(title) if is_catalog_noise_title(title) => {}
-            _ => return Ok(false),
+        let repaired = (|| {
+            let loaded;
+            let chat = match chat {
+                Some(chat) => chat,
+                None => { loaded = self.load_chat(&meta.workspace_id, &meta.id)?; &loaded }
+            };
+            let mut next = meta.clone();
+            if apply_catalog_title_repair(&mut next, chat) {
+                self.save_meta(&next)?;
+                *meta = next;
+            }
+            Ok::<_, anyhow::Error>(())
+        })();
+        if let Err(error) = repaired {
+            tracing::warn!(%error, session_id = %meta.id, "could not repair the catalog-heading title");
         }
-        let chat = self.load_chat(&meta.workspace_id, &meta.id)?;
-        if !apply_catalog_title_repair(meta, &chat) {
-            return Ok(false);
-        }
-        self.save_meta(meta)?;
-        Ok(true)
     }
 }
 
@@ -4084,14 +4082,14 @@ mod project_home_tests {
             .save_meta(&meta("s_workspace", "w_workspace", root.path()))
             .unwrap();
 
-        let listed = store.list_meta().await.unwrap();
+        let listed = store.list_meta_for(None).await.unwrap();
         assert_eq!(listed.len(), 2, "the shared directory is scanned once");
         assert!(listed.iter().any(|meta| meta.workspace_id == "w_folder"));
         assert!(listed.iter().any(|meta| meta.workspace_id == "w_workspace"));
         assert!(store.load_meta("w_workspace", "s_folder").is_err());
 
         homes.detach("w_folder");
-        let listed = store.list_meta().await.unwrap();
+        let listed = store.list_meta_for(None).await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].workspace_id, "w_workspace");
         assert!(root
@@ -4100,7 +4098,7 @@ mod project_home_tests {
             .is_file());
 
         homes.attach_project("w_folder", "folder", root.path());
-        assert_eq!(store.list_meta().await.unwrap().len(), 2);
+        assert_eq!(store.list_meta_for(None).await.unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -4120,7 +4118,7 @@ mod project_home_tests {
             &["workspace:filehash".into()],
             root.path(),
         );
-        let listed = store.list_meta().await.unwrap();
+        let listed = store.list_meta_for(None).await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "s_old");
         assert_eq!(listed[0].workspace_id, "w_dir");
@@ -4191,7 +4189,7 @@ mod project_home_tests {
             )
             .unwrap();
 
-        assert!(store.repair_catalog_noise_title(&mut session).unwrap());
+        store.repair_catalog_noise_title(&mut session, None);
         assert_eq!(session.title.as_deref(), Some("genet-beta 更新到最新"));
         assert_eq!(session.updated_at_ms, 1, "a title repair is not activity");
         let loaded = store.load_meta("w1", "s1").unwrap();

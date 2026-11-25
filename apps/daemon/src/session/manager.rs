@@ -37,7 +37,7 @@ use super::images;
 use super::overview;
 use super::rounds::{self, RoundOutcome, RoundRecord, TrunkBuilder, TrunkItem, TrunkSummary};
 use super::store::{
-    self, agent_title_fits_current, apply_catalog_title_repair, is_catalog_noise_title,
+    self, agent_title_fits_current, is_catalog_noise_title,
     normalize_session_title, now_ms, prompt_title, title_from, ChatLog, ContextSeed,
     ContextSeedState, HumanContinuation, ImportedSessionMeta, OpenTurnMarker, SessionMeta, Store,
     SESSION_FORMAT,
@@ -1478,15 +1478,7 @@ impl SessionManager {
             ));
         }
         let mut chat = self.store.load_chat(&meta.workspace_id, &meta.id)?;
-        if apply_catalog_title_repair(&mut meta, &chat) {
-            if let Err(error) = self.store.save_meta(&meta) {
-                tracing::warn!(
-                    error = %error,
-                    session_id,
-                    "could not persist a catalog-heading title repair"
-                );
-            }
-        }
+        self.store.repair_catalog_noise_title(&mut meta, Some(&chat));
         let unsaved = self.recover_interrupted_turn(&meta, &mut chat).await?;
         let restored_round = if meta.has_pending_interaction() {
             chat.rounds
@@ -1580,10 +1572,13 @@ impl SessionManager {
     pub async fn metadata_summary(&self, session_id: &str) -> Result<SessionSummary> {
         let live = self.sessions.read().await.get(session_id).cloned();
         let meta = match &live {
-            Some(live) => live.meta.lock().await.clone(),
-            None => self.store.find_meta(session_id).await
-                .ok_or_else(|| SessionMissing(session_id.to_string()))?,
-        };
+            Some(live) => {
+                let key = live.meta.lock().await.catalog_ref();
+                self.store.confirmed_metadata(&key)
+                    .or_else(|| self.store.load_meta(&key.workspace_id, &key.id).ok().map(Arc::new))
+            }
+            None => self.store.find_meta(session_id).await.map(Arc::new),
+        }.ok_or_else(|| SessionMissing(session_id.to_string()))?;
         Ok(self.project_summary(&meta, live.as_deref()).await)
     }
 
@@ -1813,23 +1808,7 @@ impl SessionManager {
     }
 
     async fn project_list_row(&self, meta: &mut SessionMeta) -> SessionSummary {
-        match self.store.repair_catalog_noise_title(meta) {
-            Ok(true) => {
-                if let Some(live) = self.sessions.read().await.get(&meta.id) {
-                    let mut live_meta = live.meta.lock().await;
-                    if live_meta.workspace_id == meta.workspace_id && !live_meta.title_locked {
-                        live_meta.title = meta.title.clone();
-                        live_meta.updated_at_ms = meta.updated_at_ms;
-                    }
-                }
-            }
-            Ok(false) => {}
-            Err(error) => tracing::warn!(
-                error = %error,
-                session_id = %meta.id,
-                "could not repair a catalog-heading session title"
-            ),
-        }
+        self.store.repair_catalog_noise_title(meta, None);
         let mut summary = self.project_meta(meta).await;
         lean_summary(&mut summary);
         summary
@@ -1882,25 +1861,13 @@ impl SessionManager {
         let mut budget = crate::blocking::WorkBudget::new();
         for indexed in changes.changed {
             budget.checkpoint().await;
-            let live = self.sessions.read().await.get(&indexed.id).cloned();
-            let current;
-            let (meta, live) = if let Some(live) = live {
-                current = live.meta.lock().await.clone();
-                if current.workspace_id == indexed.workspace_id {
-                    (&current, Some(live))
-                } else {
-                    (indexed.as_ref(), None)
-                }
-            } else {
-                (indexed.as_ref(), None)
-            };
-            if meta.archived && !include_archived {
+            if indexed.archived && !include_archived {
                 if !changes.reset {
-                    removed.push(meta.catalog_ref());
+                    removed.push(indexed.catalog_ref());
                 }
                 continue;
             }
-            let mut summary = self.project_summary(meta, live.as_deref()).await;
+            let mut summary = self.project_meta(&indexed).await;
             if lean {
                 lean_summary(&mut summary);
             }
@@ -2022,8 +1989,8 @@ impl SessionManager {
         let mut budget = crate::blocking::WorkBudget::new();
         for meta in self.store.catalog_metadata_keys(&candidates) {
             budget.checkpoint().await;
-            let row = meta.catalog_ref();
-            let summary = if head.contains(&row) {
+            let identity = meta.catalog_ref();
+            let summary = if head.contains(&identity) {
                 self.project_list_row(&mut (*meta).clone()).await
             } else {
                 let mut summary = self.project_meta(&meta).await;
@@ -2032,7 +1999,7 @@ impl SessionManager {
             };
             let row = summary_row(summary)?;
             let key = serde_json::to_string(&["session", &meta.workspace_id, &meta.id])?;
-            if !self.store.is_current_metadata(&meta) {
+            if !self.store.confirmed_metadata(&identity).is_some_and(|current| Arc::ptr_eq(&meta, &current)) {
                 selected.retain(key);
                 continue;
             }
@@ -3558,13 +3525,10 @@ impl SessionManager {
             }
         }
         let live = self.live(session_id).await?;
-        let mut meta = live.meta.lock().await;
-        live.projection.commit(|| {
-            let mut next = meta.clone();
+        live.edit_meta(|next| {
             next.drafts = drafts;
             next.updated_at_ms = now_ms();
-            live.commit_meta(&mut meta, next)
-        })
+        }).await
     }
 
     pub async fn preview_annotations(
@@ -3628,7 +3592,7 @@ impl SessionManager {
         let mut stored = super::preview_review::load(&dir)?;
         let (changed, released) = apply(&meta, &dir, &mut stored)?;
         if changed {
-            live.projection.commit(|| super::preview_review::save(&dir, &stored))?;
+            live.projection.commit_confirmed(|| super::preview_review::save(&dir, &stored), |_| {})?;
             for relative in released {
                 let path = dir.join(relative);
                 if let Err(error) = std::fs::remove_file(&path) {
@@ -4533,9 +4497,16 @@ impl SessionManager {
             })
             .transpose()?;
         let live = self.live(session_id).await?;
-        let summary = {
+        let (summary, renamed) = {
             let mut meta = live.meta.lock().await;
+            let confirmed = self.store.confirmed_metadata(&meta.catalog_ref());
+            let known = confirmed.as_deref().unwrap_or(&meta);
             let mut next = meta.clone();
+            next.title = known.title.clone();
+            next.title_locked = known.title_locked;
+            next.archived = known.archived;
+            next.labels = known.labels.clone();
+            next.description = known.description.clone();
             if patch.add.is_some() || patch.remove.is_some() {
                 next.labels = super::store::apply_session_labels(
                     &next.labels,
@@ -4554,18 +4525,19 @@ impl SessionManager {
             if let Some(archived) = patch.archived {
                 next.archived = archived;
             }
-            if title.is_some()
-                || patch.archived.is_some()
-                || meta.labels != next.labels
-                || meta.description != next.description
-            {
+            let renamed = (known.title != next.title).then_some(title).flatten();
+            if known.title != next.title || known.title_locked != next.title_locked
+                || known.archived != next.archived || known.labels != next.labels
+                || known.description != next.description {
                 next.updated_at_ms = now_ms();
-                live.projection.commit(|| live.commit_meta(&mut meta, next))?;
+                live.commit_meta(&mut meta, next)?;
+                (meta.summary(*live.status.lock().await), renamed)
+            } else {
+                (known.summary(*live.status.lock().await), None)
             }
-            meta.summary(*live.status.lock().await)
         };
-        if let Some(title) = title {
-            live.publish(SessionEvent::TitleChanged { title }).await;
+        if let Some(title) = renamed {
+            let _ = live.events.send(SessionEvent::TitleChanged { title });
         }
         Ok(summary)
     }
@@ -5127,7 +5099,7 @@ impl Live {
         let pending = meta.pending_permission.clone();
         let status = meta.restored_status();
         Live {
-            projection: Default::default(),
+            projection: store.metadata_source(meta.catalog_ref()),
             execution: Mutex::new(None),
             next_execution: AtomicU64::new(1),
             inbox_lock: Mutex::new(()),
@@ -5182,8 +5154,10 @@ impl Live {
     async fn snapshot_fields(&self) -> SessionSnapshot {
         let status = *self.status.lock().await;
         let pending_permissions = self.pending_permissions.lock().await.clone();
+        let meta = self.meta.lock().await;
+        let confirmed = self.store.confirmed_metadata(&meta.catalog_ref());
         let summary = self.store.published_summary(
-            &*self.meta.lock().await, status, self.activity_of(status), Some(&pending_permissions),
+            confirmed.as_deref().unwrap_or(&meta), status, self.activity_of(status), Some(&pending_permissions),
         );
         SessionSnapshot {
             summary,
@@ -7244,10 +7218,12 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
             {
                 return None;
             }
-            meta.title = Some(title);
-            meta.updated_at_ms = now_ms();
-            if let Err(error) = meta.save(&live.store) {
+            let mut next = meta.clone();
+            next.title = Some(title);
+            next.updated_at_ms = now_ms();
+            if let Err(error) = live.commit_meta(&mut meta, next) {
                 tracing::warn!(error = %error, "failed to persist an agent title");
+                return None;
             }
         }
     }
@@ -10020,7 +9996,7 @@ mod tests {
 
         sessions.delete("s1").await.unwrap();
 
-        assert!(sessions.store.list_meta().await.unwrap().is_empty());
+        assert!(sessions.store.list_meta_for(None).await.unwrap().is_empty());
         assert!(sessions.store.load_chat("w1", "s1").is_err());
         assert!(
             !scratch.exists(),
