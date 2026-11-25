@@ -8,17 +8,17 @@ import { openFabricPool } from "../../framework/flows/branches/fabric-pool.ts";
 
 defineSpecialty({
   id:"specialty.team-summary.public-consumer",title:"The real workbench summary consumer reuses a control-only owner and distinguishes uncertain paired-link failure",
-  oracle:"One directory subscription and one bounded history page serve two refreshes with no repeated workspace/activity read, keep one browser socket, subscribe to no bodies, and revoked paired access cannot refresh cached data or be presented as a successful read",
+  oracle:"One directory subscription carries bounded history through two refreshes with zero separate workspace or first-page reads, keep one browser socket, subscribe to no bodies, and revoked paired access cannot refresh cached data or be presented as a successful read",
   catches:["one connection or query per member", "summary view subscribes to all bodies", "uncertain disconnect is presented as fresh authorized data", "public interface is only a type projection"],
   tags:["team-summary","contract"],llm:{default:"none"},resources:{environments:1,cpu:2,memoryMb:2048,io:1,browser:0},expectedDurationMs:20000,timeoutMs:60000,
   surfaces:["daemon","relay","workbench-client","tcp"],productInterfaces:["@genehub/workbench/client MachineSummaryDirectory"],requiredArtifacts:["genet","genehub-host-local","genehub_guest.wasm"],
 },async t=>{
   const pool=await openFabricPool(t,2,1);const o=pool.opened;
-  let sockets=0,closed=0,body=0;const operations:string[]=[];
+  let sockets=0,closed=0,body=0,initialPublications=0;const operations:string[]=[];
   const directory=new MachineSummaryDirectory({
     targets:async()=>[{id:"source",deviceHandle:o.client.identity!.machineId,label:"Summary source",kind:"remote" as const,online:true}],
     openTarget:async()=>({url:pool.browserFaults[0]!.url,credential:pool.credential,via:"relay",label:"Summary source"}),
-  },{socketFactory:u=>{sockets++;const ws=new WebSocket(u);ws.on("close",()=>closed++);return ws as unknown as WebSocketLike;},onDiagnostic(e){if(e.detail.lane==="body")body++;if(e.kind==="operation"&&e.detail.phase==="finish")operations.push(String(e.detail.operation));}});
+  },{socketFactory:u=>{sockets++;const ws=new WebSocket(u);ws.on("close",()=>closed++);return ws as unknown as WebSocketLike;},onDiagnostic(e){if(e.detail.lane==="body")body++;if(e.kind==="operation"&&e.detail.phase==="finish"){operations.push(String(e.detail.operation));if(e.detail.operation==="catalog.receive"&&e.detail.snapshot===true&&e.detail.complete===true)initialPublications++;}}});
   try{
     const id=await t.flows.main.createBuiltinSession(o.client,o.workspaceId);
     let latest:SummaryDirectory|undefined;
@@ -32,7 +32,12 @@ defineSpecialty({
         t.assertions.assert(transitions.every(v=>v.sources[0]?.state==="ready"&&v.sources[0].sessions.some(s=>s.id===id)),"normal refresh temporarily replaced confirmed online data with an uncertain state");
       }
     }
-    t.assertions.assert(sockets===1&&body===0&&operations.filter(x=>x==="session.page").length===1&&!operations.includes("session.list")&&operations.filter(x=>x==="workspace.list").length===0&&!operations.some(x=>x==="subscribe"||x==="session.history"),"summary path multiplied owners or fetched bodies");
+    const sessionPages = operations.filter(op => op === "session.page").length;
+    const workspaceReads = operations.filter(op => op === "workspace.list" || op === "workspace-list").length;
+    t.note(JSON.stringify({ sockets, body, initialPublications, sessionPages, workspaceReads }));
+    t.assertions.assert(sockets === 1 && body === 0 && initialPublications === 1 && sessionPages === 0 && workspaceReads === 0 &&
+      !operations.some(op => op === "session.list" || op === "subscribe" || op === "session.history"),
+      "summary refresh repeated the complete publication or opened a separate workspace, history or body stream");
     await act(o.client, "device.revoke", {deviceId:pool.credential.deviceId});
     await t.tools.waitUntil(()=>closed===1,5000);
     latest=await directory.refresh();
