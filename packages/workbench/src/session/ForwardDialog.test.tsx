@@ -4,6 +4,7 @@ import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type {
   AgentInfo,
   AgentSelectionPreferences,
+  RoundLayer,
   RoundSummary,
   SessionSummary,
   WorkspaceInfo,
@@ -271,7 +272,7 @@ describe("ForwardDialog", () => {
       readScope: async (scope: string) => {
         if (scope === "round.trunk.list") {
           trunkLists += 1;
-          return { trunks: [], nextCursor: null };
+          return { round, trunks: [] } satisfies RoundLayer;
         }
         return undefined;
       },
@@ -311,7 +312,7 @@ describe("ForwardDialog", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
 
     expect(trunkLists).toBe(afterFirstBuild);
-    // A real content change still rebuilds.
+    // Build the changed capsule from already confirmed history.
     rerender(
       <ForwardDialog
         {...props}
@@ -319,7 +320,10 @@ describe("ForwardDialog", () => {
         rounds={[{ ...round }]}
       />,
     );
-    await waitFor(() => expect(trunkLists).toBeGreaterThan(afterFirstBuild));
+    await waitForBuilt();
+    await userEvent.click(screen.getByRole("button", { name: "放入输入框" }));
+    expect(useWorkbench.getState().forwardDraft?.capsule).toContain("补充");
+    expect(trunkLists).toBe(afterFirstBuild);
   });
 
   it("creates a session on the target machine for a cross-machine new forward", async () => {
