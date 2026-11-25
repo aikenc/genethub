@@ -1024,6 +1024,23 @@ return create<WorkbenchState>((set, get) => ({
     if (warm) return;
 
     let summaryConfirmed = false;
+    const installSnapshot = (snapshot: SessionSnapshot) => {
+      if (!ownsSelection()) return false;
+      const prior = timelineOf(get(), sessionId);
+      const machineId = client.identity?.machineId;
+      const inputs = new Map(prior.inputOutbox?.map(input => [input.messageId, input]));
+      for (const saved of machineId ? savedInputReceipts(machineId, sessionId) : []) {
+        if (!inputs.has(saved.messageId)) inputs.set(saved.messageId, saved);
+      }
+      const previous = { ...prior, inputOutbox: [...inputs.values()] };
+      if (machineId) for (const input of inputs.values()) {
+        if (snapshot.items.some(item => item.id === input.messageId)) saveInputReceipt(machineId, sessionId, input, true);
+      }
+      if (!summaryConfirmed) adoptSessionSummary(sessionId, snapshot.summary, set);
+      selection.ready = true;
+      set(state => timelineUpdate(state, sessionId, fromSnapshot(snapshot, previous.pending, previous)));
+      return true;
+    };
     const typedSnapshot = await client.stream({
       method: "live",
       timeline: { sessionId, expandLastRound: shouldExpandLastRound(summary), recentRounds: 10 },
@@ -1052,35 +1069,13 @@ return create<WorkbenchState>((set, get) => ({
         }
         set((state) => timelineUpdate(state, sessionId, apply(timelineOf(state, sessionId), event.event)));
       },
-      onResync: (snapshot) => {
-        if (!ownsSelection()) return;
-        const previous = timelineOf(get(), sessionId);
-        const timeline = fromSnapshot(snapshot, previous.pending, previous);
-        if (!summaryConfirmed) adoptSessionSummary(sessionId, snapshot.summary, set);
-        set((state) => timelineUpdate(state, sessionId, timeline));
-      },
+      onResync: installSnapshot,
     }).catch((error: unknown) => {
       if (ownsSelection()) { releaseSelection(); throw error; }
       return null;
     });
 
-    if (!typedSnapshot || !ownsSelection()) {
-      selection.controller.abort();
-      return;
-    }
-    const current = timelineOf(get(), sessionId);
-    const saved = client.identity ? savedInputReceipts(client.identity.machineId, sessionId) : [];
-    const previous = { ...current, inputOutbox: [...(current.inputOutbox ?? []), ...saved.filter(input => !current.inputOutbox?.some(existing => existing.messageId === input.messageId))] };
-    for (const input of previous.inputOutbox) {
-      if (typedSnapshot.items.some(item => item.id === input.messageId) && client.identity) saveInputReceipt(client.identity.machineId, sessionId, input, true);
-    }
-    const timeline = fromSnapshot(typedSnapshot, previous.pending, previous);
-    // A slower subscription must not repaint whichever session the user opened
-    // next. This is easy to hit when switching pages over a relay: both replies
-    // are valid, but only the currently selected session owns the timeline.
-    if (!summaryConfirmed) adoptSessionSummary(sessionId, typedSnapshot.summary, set);
-    selection.ready = true;
-    set(state => timelineUpdate(state, sessionId, timeline));
+    if (!typedSnapshot || !installSnapshot(typedSnapshot)) selection.controller.abort();
   },
 
   async loadNarrativeItem(itemId) {

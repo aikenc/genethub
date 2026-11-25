@@ -12,6 +12,7 @@ import { setLandingIntent } from "../location/landing";
 import { resolveComposerPhase } from "./Composer";
 import { agentPreferencesOf, readAgents, readWorkspaces, timelineOf, useWorkbench } from "./store";
 import { emptyTimeline } from "./timeline";
+import { savedInputReceipts, saveInputReceipt } from "./localConversation";
 
 
 vi.mock("../workspace/directory", async (original) => {
@@ -2882,11 +2883,12 @@ describe("a reconnect the daemon could not fill in", () => {
     });
   }
 
-  function subscribingClient(summary: SessionSummary) {
+  function subscribingClient(summary: SessionSummary, machineId?: string) {
     let resync: ((snapshot: SessionSnapshot) => void) | null =
       null;
     let subscribes = 0;
     const client = {
+      identity: machineId ? { machineId } : undefined,
       stream: fixtureTimeline(async (
         _sessionId: string,
         handlers: {
@@ -2915,9 +2917,9 @@ describe("a reconnect the daemon could not fill in", () => {
        * a channel does today — leaves the daemon answering "you are current"
        * while its own snapshot says the turn is over.
        */
-      resyncSayingNothingWasMissed: (nextSummary: SessionSummary) =>
+      resyncSayingNothingWasMissed: (nextSummary: SessionSummary, items: SessionSnapshot["items"] = []) =>
         resync?.(
-          { seq: 7, items: [], pendingPermissions: [], summary: nextSummary },
+          { seq: 7, items, pendingPermissions: [], summary: nextSummary },
         ),
     };
   }
@@ -2935,6 +2937,23 @@ describe("a reconnect the daemon could not fill in", () => {
     resyncSayingNothingWasMissed({ ...SESSION, status: "idle" });
 
     expect(composerPhase("s1")).toBe("idle");
+  });
+
+  it("retires the saved retry after the original input appears in a reconnect snapshot", async () => {
+    const machine = "m_reconnect_receipt";
+    const { client, resyncSayingNothingWasMissed } = subscribingClient(SESSION, machine);
+    const input = { messageId: "u_recovered", text: "original", attachments: [], sentAtMs: 1, error: null };
+    saveInputReceipt(machine, SESSION.id, input);
+    useWorkbench.setState({ client, sessions: [SESSION] });
+    try {
+      await useWorkbench.getState().selectSession(SESSION.id);
+      expect(timelineOf(useWorkbench.getState()).inputOutbox?.map(row => row.messageId)).toEqual([input.messageId]);
+      resyncSayingNothingWasMissed(SESSION, [{ type: "userMessage", id: input.messageId, text: input.text, attachments: [] }]);
+      expect(timelineOf(useWorkbench.getState()).inputOutbox).toEqual([]);
+      expect(savedInputReceipts(machine, SESSION.id)).toEqual([]);
+    } finally {
+      saveInputReceipt(machine, SESSION.id, input, true);
+    }
   });
 
   /**
