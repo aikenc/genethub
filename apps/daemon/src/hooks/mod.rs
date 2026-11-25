@@ -54,20 +54,23 @@ pub struct HookInfo {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
-    #[serde(default)]
-    pub running: bool,
-    #[serde(default)]
-    pub runs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_started_at_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_exit_code: Option<i32>,
-    #[serde(default)]
-    pub last_timed_out: bool,
-    #[serde(default)]
-    pub consecutive_failures: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
+    #[serde(flatten)]
+    status: RunStatus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RunStatus {
+    running: bool,
+    runs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_started_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_exit_code: Option<i32>,
+    last_timed_out: bool,
+    consecutive_failures: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -98,36 +101,18 @@ struct Registered {
     entries: Vec<file::Entry>,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default)]
 struct Run {
-    #[serde(skip)]
+    status: RunStatus,
     stop: Option<watch::Sender<bool>>,
-    #[serde(skip)]
     queued: bool,
-    #[serde(default)]
-    running: bool,
-    #[serde(default)]
-    runs: u64,
-    #[serde(skip)]
     last_started: Option<Instant>,
-    #[serde(skip)]
     last_finished: Option<Instant>,
-    #[serde(default)]
-    last_started_at_ms: Option<i64>,
-    #[serde(default)]
-    last_exit_code: Option<i32>,
-    #[serde(default)]
-    last_timed_out: bool,
-    #[serde(default)]
-    consecutive_failures: u32,
-    #[serde(default)]
-    last_error: Option<String>,
 }
 
 impl Run {
     fn release(&mut self) {
-        self.running = false;
+        self.status.running = false;
         self.queued = false;
         self.stop = None;
     }
@@ -136,7 +121,7 @@ impl Run {
 /// The first run is immediate. Subsequent runs default to a full interval
 /// after completion; start-based timing is an explicit, short-command opt-in.
 fn due(now: Instant, run: &Run, spec: &file::Spec) -> bool {
-    if run.running {
+    if run.status.running {
         return false;
     }
     match spec.schedule {
@@ -186,20 +171,43 @@ impl Hooks {
         let directory = hooks_dir(project_root);
         let runs = self.runs.lock().expect("never poisoned");
         let persisted = read_status_file(&directory);
-        build_hook_list(workspace_id, &directory, |id| {
-            let local = runs.get(&(workspace_id.to_string(), id.to_string()));
-            let shared = persisted.get(id);
-            match (local, shared) {
-                (Some(local), Some(shared))
-                    if local.last_started_at_ms >= shared.last_started_at_ms =>
-                {
-                    local.clone()
+        let hooks = file::snapshot(&directory)
+            .into_iter()
+            .map(|entry| {
+                let id = entry.id().to_owned();
+                let shared = persisted.get(&id);
+                let status = runs.get(&(workspace_id.to_owned(), id.clone()))
+                    .map(|run| &run.status)
+                    .filter(|local| {
+                        shared.is_none_or(|other| local.last_started_at_ms >= other.last_started_at_ms)
+                    })
+                    .or(shared)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut info = HookInfo {
+                    id,
+                    status,
+                    ..HookInfo::default()
+                };
+                match entry {
+                    file::Entry::Valid { spec, .. } => {
+                        info.valid = true;
+                        info.event = Some(file::EVENT_TIMER.into());
+                        info.every_seconds = Some(spec.every.as_secs());
+                        info.exec = spec.exec;
+                        info.enabled = spec.enabled;
+                        info.owner = spec.owner;
+                    }
+                    file::Entry::Invalid { problem, .. } => info.problem = Some(problem),
                 }
-                (_, Some(shared)) => shared.clone(),
-                (Some(local), _) => local.clone(),
-                _ => Run::default(),
-            }
-        })
+                info
+            })
+            .collect();
+        HookList {
+            workspace_id: workspace_id.to_string(),
+            directory: directory.to_string_lossy().into_owned(),
+            hooks,
+        }
     }
 
     /// Starts every hook of one project that is due. Cheap when the project has
@@ -237,7 +245,7 @@ impl Hooks {
                 }
                 let (signal, stop) = watch::channel(false);
                 run.stop = Some(signal);
-                run.running = true;
+                run.status.running = true;
                 run.queued = true;
                 stop
             };
@@ -337,7 +345,7 @@ impl Hooks {
         let mut runs = self.runs.lock().expect("never poisoned");
         let before = runs.len();
         runs.retain(|(workspace, id), run| {
-            workspace != workspace_id || present.contains(id) || (run.running && !run.queued)
+            workspace != workspace_id || present.contains(id) || (run.status.running && !run.queued)
         });
         if runs.len() != before {
             write_status_file(workspace_id, project_root, &runs);
@@ -347,7 +355,7 @@ impl Hooks {
     fn forget_projects_except(&self, workspace_ids: &HashSet<String>) {
         let mut runs = self.runs.lock().expect("never poisoned");
         runs.retain(|(workspace, _), run| {
-            workspace_ids.contains(workspace) || (run.running && !run.queued)
+            workspace_ids.contains(workspace) || (run.status.running && !run.queued)
         });
     }
 
@@ -384,7 +392,7 @@ impl Hooks {
             Err(error) => {
                 if let Some(run) = self.runs.lock().expect("never poisoned").get_mut(&key) {
                     run.release();
-                    run.last_error = Some(format!("project directory is unavailable: {error}"));
+                    run.status.last_error = Some(format!("project directory is unavailable: {error}"));
                 }
                 return;
             }
@@ -470,22 +478,22 @@ impl Hooks {
                     run.release();
                     if recovered_completion {
                         if let Some(shared) = read_status_file(&directory).get(&id) {
-                            run.runs = run.runs.max(shared.runs);
-                            run.last_started_at_ms = shared.last_started_at_ms;
-                            run.consecutive_failures = shared.consecutive_failures;
+                            run.status.runs = run.status.runs.max(shared.runs);
+                            run.status.last_started_at_ms = shared.last_started_at_ms;
+                            run.status.consecutive_failures = shared.consecutive_failures;
                         }
                         run.last_finished = Some(Instant::now());
-                        run.last_exit_code = None;
-                        run.last_timed_out = false;
-                        run.consecutive_failures = run.consecutive_failures.saturating_add(1);
-                        run.last_error = Some(
+                        run.status.last_exit_code = None;
+                        run.status.last_timed_out = false;
+                        run.status.consecutive_failures = run.status.consecutive_failures.saturating_add(1);
+                        run.status.last_error = Some(
                             "previous owner stopped without completion; waiting for the next run"
                                 .to_string(),
                         );
                     }
                     if let Err(error) = outcome {
-                        run.last_error = Some(format!("hook execution ownership failed: {error}"));
-                        run.consecutive_failures = run.consecutive_failures.saturating_add(1);
+                        run.status.last_error = Some(format!("hook execution ownership failed: {error}"));
+                        run.status.consecutive_failures = run.status.consecutive_failures.saturating_add(1);
                     }
                 }
                 if record_outcome {
@@ -502,13 +510,13 @@ impl Hooks {
             let mut runs = self.runs.lock().expect("never poisoned");
             if let Some(run) = runs.get_mut(&key) {
                 if let Some(shared) = read_status_file(&hooks_dir(&project_root)).get(&id) {
-                    run.runs = run.runs.max(shared.runs);
-                    run.consecutive_failures = shared.consecutive_failures;
+                    run.status.runs = run.status.runs.max(shared.runs);
+                    run.status.consecutive_failures = shared.consecutive_failures;
                 }
-                run.running = true;
+                run.status.running = true;
                 run.queued = false;
                 run.last_started = Some(started);
-                run.last_started_at_ms = Some(started_at_ms);
+                run.status.last_started_at_ms = Some(started_at_ms);
             }
             write_status_file(&key.0, &project_root, &runs);
         }
@@ -525,28 +533,28 @@ impl Hooks {
             return;
         };
         run.release();
-        run.runs += 1;
+        run.status.runs += 1;
         run.last_finished = Some(finished);
-        run.last_exit_code = outcome.exit_code;
-        run.last_timed_out = outcome.timed_out;
+        run.status.last_exit_code = outcome.exit_code;
+        run.status.last_timed_out = outcome.timed_out;
         match outcome.failure {
             None => {
-                run.consecutive_failures = 0;
-                run.last_error = None;
+                run.status.consecutive_failures = 0;
+                run.status.last_error = None;
             }
             Some(error) => {
-                run.consecutive_failures = run.consecutive_failures.saturating_add(1);
+                run.status.consecutive_failures = run.status.consecutive_failures.saturating_add(1);
                 // The first failure and then every twelfth: enough to notice in
                 // the log without a hook that fails every five seconds filling it.
-                if run.consecutive_failures == 1 || run.consecutive_failures % 12 == 0 {
+                if run.status.consecutive_failures == 1 || run.status.consecutive_failures % 12 == 0 {
                     tracing::warn!(
                         hook = %key.1,
-                        failures = run.consecutive_failures,
+                        failures = run.status.consecutive_failures,
                         error = %error,
                         "a timer hook failed",
                     );
                 }
-                run.last_error = Some(error);
+                run.status.last_error = Some(error);
             }
         }
         write_status_file(&key.0, &project_root, &runs);
@@ -750,48 +758,8 @@ fn hooks_dir(project_root: &Path) -> PathBuf {
     project_root.join(".genethub").join("hooks")
 }
 
-fn build_hook_list(
-    workspace_id: &str,
-    directory: &Path,
-    mut run_of: impl FnMut(&str) -> Run,
-) -> HookList {
-    let hooks = file::snapshot(directory)
-        .into_iter()
-        .map(|entry| {
-            let run = run_of(entry.id());
-            let mut info = HookInfo {
-                id: entry.id().to_string(),
-                running: run.running,
-                runs: run.runs,
-                last_started_at_ms: run.last_started_at_ms,
-                last_exit_code: run.last_exit_code,
-                last_timed_out: run.last_timed_out,
-                consecutive_failures: run.consecutive_failures,
-                last_error: run.last_error,
-                ..HookInfo::default()
-            };
-            match entry {
-                file::Entry::Valid { spec, .. } => {
-                    info.valid = true;
-                    info.event = Some(file::EVENT_TIMER.into());
-                    info.every_seconds = Some(spec.every.as_secs());
-                    info.exec = spec.exec;
-                    info.enabled = spec.enabled;
-                    info.owner = spec.owner;
-                }
-                file::Entry::Invalid { problem, .. } => info.problem = Some(problem),
-            }
-            info
-        })
-        .collect();
-    HookList {
-        workspace_id: workspace_id.to_string(),
-        directory: directory.to_string_lossy().into_owned(),
-        hooks,
-    }
-}
 
-fn read_status_file(directory: &Path) -> HashMap<String, Run> {
+fn read_status_file(directory: &Path) -> HashMap<String, RunStatus> {
     let path = directory.join(".status.json");
     std::fs::read(&path)
         .ok()
@@ -822,9 +790,9 @@ fn write_status_file(workspace_id: &str, project_root: &Path, runs: &HashMap<Key
             }
             if map
                 .get(id)
-                .is_none_or(|old| old.last_started_at_ms <= run.last_started_at_ms)
+                .is_none_or(|old| old.last_started_at_ms <= run.status.last_started_at_ms)
             {
-                map.insert(id.clone(), run.clone());
+                map.insert(id.clone(), run.status.clone());
             }
         }
         let bytes = serde_json::to_vec(&map).map_err(std::io::Error::other)?;
@@ -955,7 +923,12 @@ mod tests {
             let key = (workspace.into(), readers.len().to_string());
             hooks.runs.lock().unwrap().insert(
                 key,
-                Run { stop: Some(signal), queued: true, running: true, ..Run::default() },
+                Run {
+                    stop: Some(signal),
+                    queued: true,
+                    status: RunStatus { running: true, ..RunStatus::default() },
+                    ..Run::default()
+                },
             );
             readers.push(stop);
         }
@@ -964,6 +937,46 @@ mod tests {
         assert!(*readers[0].borrow());
         assert!(!*readers[1].borrow());
         assert!(*readers[2].borrow());
+    }
+
+    #[test]
+    fn hook_list_and_disk_use_the_same_latest_run_status() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = hooks_dir(root.path());
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("team.genet.json"), HOOK).unwrap();
+        let disk_status = serde_json::json!({
+            "running": false, "runs": 3, "lastStartedAtMs": 10,
+            "lastExitCode": 0, "lastTimedOut": false, "consecutiveFailures": 0
+        });
+        std::fs::write(directory.join(".status.json"), serde_json::json!({"team": disk_status}).to_string()).unwrap();
+        let hooks = Hooks::new(None);
+        let key = ("w".into(), "team".into());
+        hooks.runs.lock().unwrap().insert(key, Run {
+            status: RunStatus {
+                last_started_at_ms: Some(9),
+                ..RunStatus::default()
+            },
+            ..Run::default()
+        });
+        let list = serde_json::to_value(hooks.list("w", root.path())).unwrap();
+        let row = &list["hooks"][0];
+        for (key, value) in disk_status.as_object().unwrap() {
+            assert_eq!(row[key], *value, "{key}");
+        }
+        assert!(row.get("status").is_none());
+        assert!(row.get("lastError").is_none());
+
+        let mut runs = hooks.runs.lock().unwrap();
+        let local = &mut runs.values_mut().next().unwrap().status;
+        local.last_started_at_ms = Some(11);
+        local.runs = 4;
+        local.last_error = Some("fixture timeout".into());
+        write_status_file("w", root.path(), &runs);
+        drop(runs);
+        let persisted = &read_status_file(&directory)["team"];
+        assert_eq!(persisted.runs, 4);
+        assert_eq!(hooks.list("w", root.path()).hooks[0].status, *persisted);
     }
 
     #[test]
