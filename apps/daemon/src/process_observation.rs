@@ -18,11 +18,11 @@ use crate::processes::Processes;
 /// One watcher per observed OS lifetime. The projection, including ownership,
 /// is still built by the existing process census.
 #[derive(Default)]
-pub(crate) struct ObservedProcesses(Mutex<[Weak<Observation>; 2]>);
+pub(crate) struct ObservedProcesses(Mutex<Weak<Observation>>);
 
 impl ObservedProcesses {
-    pub(crate) fn published(&self, full: bool, rows: &[BackgroundProcess]) {
-        let observation = self.0.lock().unwrap()[usize::from(full)].upgrade();
+    pub(crate) fn published(&self, rows: &[BackgroundProcess]) {
+        let observation = self.0.lock().unwrap().upgrade();
         if let Some(observation) = observation {
             observation.published(rows);
         }
@@ -31,21 +31,17 @@ impl ObservedProcesses {
     pub(crate) fn open(
         &self,
         owner: &Arc<Processes>,
-        full: bool,
         registry_dir: &std::path::Path,
     ) -> Arc<Observation> {
-        let mut slots = self.0.lock().unwrap();
-        let slot = &mut slots[usize::from(full)];
+        let mut slot = self.0.lock().unwrap();
         if let Some(observation) = slot.upgrade() {
             return observation;
         }
         let current = Arc::new(Observation::default());
         *slot = Arc::downgrade(&current);
-        let source = Weak::clone(slot);
+        let source = slot.clone();
         let owner = Arc::downgrade(owner);
-        let registry = full
-            .then(|| FileObservation::open(registry_dir, false).ok())
-            .flatten();
+        let registry = FileObservation::open(registry_dir, false).ok();
         tokio::spawn(observe(source, owner, registry));
         current
     }
@@ -58,7 +54,7 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
-    pub(crate) fn published(&self, rows: &[BackgroundProcess]) {
+    fn published(&self, rows: &[BackgroundProcess]) {
         let pids: BTreeSet<u32> = rows
             .iter()
             .map(|row| row.pid)

@@ -489,10 +489,7 @@ async fn processes(
         .await
         .map_err(protocol_failure)?;
     if workspace.is_none() {
-        state
-            .processes
-            .observation
-            .published(caller.is_full(), &rows);
+        state.processes.observation.published(&rows);
     }
     Ok(rows)
 }

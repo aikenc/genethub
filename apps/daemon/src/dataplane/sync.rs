@@ -380,7 +380,6 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         }
         state.processes.observation.open(
             &state.processes,
-            caller.is_full(),
             &state.paths.root.join("service-previews"),
         )
     });
