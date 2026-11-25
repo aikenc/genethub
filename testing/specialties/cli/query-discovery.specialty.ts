@@ -80,7 +80,6 @@ defineSpecialty({
     // These are only synthetic fixture fields. Preserve a bounded mismatch
     // diagnosis before fixture cleanup, without recording auth/config or prompts.
     t.note(JSON.stringify({realQueryAudit:reportProof}));
-    t.assertions.assert(Object.values(reportProof.matches).every(Boolean), "real Agent confused current state, missing history or delivered result; "+JSON.stringify(reportProof));
     // Visible tool headers deliberately clip long commands. Resolve the existing
     // public process-detail blobs instead of drawing conclusions from that clip.
     const rounds = await opened.client.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId: observer, cursor: null, throughRoundId: null, limit: 20 });
@@ -105,6 +104,14 @@ defineSpecialty({
       if (item.detail.kind === "unknown") return JSON.stringify(item.detail.raw);
       return "";
     }).join("\n");
+    t.note(JSON.stringify({
+      cliDiscovery: {
+        summary: /session\s+get\b/.test(toolInputs),
+        narrative: /session\s+narrative\b/.test(toolInputs),
+        context: /session\s+context\b/.test(toolInputs),
+      },
+    }));
+    t.assertions.assert(Object.values(reportProof.matches).every(Boolean), "real Agent confused current state, missing history or delivered result; "+JSON.stringify(reportProof));
     t.assertions.assert(toolInputs.includes("session") && (toolInputs.includes("GENEHUB_CLI") || toolInputs.includes("genet")), "audit did not exercise the public CLI discovery path; inputs=" + toolInputs.slice(-2500));
     const after = await snapshot(target);
     const inventory = await readSessionPage(opened.client, { requests: [{ workspaceId: opened.workspaceId, cursor: null, limit: 100 }], includeArchived: true });

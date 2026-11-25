@@ -61,7 +61,7 @@ Agent 的 CLI 按目的读取（与工作台的显示页大小无关）：
 | 找会话 | `session list [--workspace <id>]` → 默认最近 50 条摘要；`complete: false` 时按 `nextCursor` 续页，不能把这一页当成全部 |
 | 查当前工作 | `session list --active --include-archived` → 完整活动集合，含归档中尚未结束的义务 |
 | 持续同步项目 | `session list --workspace <id>... --since start`，之后原样使用返回的 cursor；按 reset/removed/complete 更新同一份快照 |
-| 看发生了什么 | 按需 `session narrative` / `session rounds`；需要历史证据与摘要哈希时才用 `session inspect`，详见 genehub-introspect |
+| 读已保存的回复 | `session narrative <id>` → `data.page.items`，Agent 回复是 `type: "assistantMessage"` 条目的 `text`。有 `data.page.nextCursor` 就用 `--cursor` 继续读；轮次与证据见 genehub-introspect |
 
 目录可用 `--limit 1..100` 调整页大小，续页保持原机器、项目、归档和活动条件。`complete: false` 时，未出现在这一页不能证明会话不存在；需要确定未找到时先读完该范围。已知会话 ID 直接 `get`，无需扫描目录。
 

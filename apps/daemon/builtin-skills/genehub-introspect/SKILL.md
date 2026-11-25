@@ -25,7 +25,8 @@ Then read as needed:
 
 - `session inspect <id>`
 - `session context <id>`
-- `session narrative` / `session rounds`
+- `session narrative <id>` returns messages in `data.page.items`. Read the `text` of items with `type: "assistantMessage"` to recover a prior reply. Pass `data.page.nextCursor` unchanged to `--cursor` for older messages, or use `--item <id>` for one exact message.
+- `session rounds <id>` returns round summaries in `data.page.rounds`; their IDs can bound a narrative read.
 - `session trunks` / `session trunk` / `session blob` only for process detail
 
 For current task state, use `session get <id>` and read `data.summary`; it does not return messages. Find sessions with `session list` (one page of 50 by default); preserve scope and follow `nextCursor` until `complete: true` before concluding a session is absent. Current obligations use `session list --active --include-archived`, independently of idle history. Reading failures mean unknown, not empty history, and do not justify resubmitting a task.
