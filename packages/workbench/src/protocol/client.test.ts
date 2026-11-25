@@ -197,6 +197,35 @@ describe("the logical peer connection", () => {
     }
   });
 
+  it("owns the admitted transfer bytes and metadata before a waiting peer opens", async () => {
+    const proof = localProof();
+    const queue = socketQueue({ secret: proof.proof, identity: localIdentity });
+    const client = new Client({ url: "ws://127.0.0.1:42123/ws", localServerProof: proof,
+      socketFactory: queue.factory, rtcEnabled: false });
+    client.connect();
+    const socket = queue.latest();
+    const body = new Uint8Array([4, 5, 6]);
+    const metadata = { uploadId: "original" };
+    const pending = client.stream({ method: "upload", body, metadata });
+    void pending.catch(() => {});
+    body.fill(0);
+    metadata.uploadId = "changed";
+    try {
+      socket.open();
+      await waitFor(() => socket.sent.some(r => r.type === "hello"));
+      socket.acceptHandshake();
+      await waitFor(() => socket.sent.some(r => r.type === "upload"));
+      const upload = socket.lastOf("upload");
+      expect(upload.payload?.uploadId).toBe("original");
+      expect(upload.body).toEqual(new Uint8Array([4, 5, 6]));
+      socket.respondExchange(upload.id, 200, null);
+      await expect(pending).resolves.toBeUndefined();
+    } finally {
+      client.close();
+      await Promise.allSettled([pending]);
+    }
+  });
+
   it("cancels a pending timeline independently of another session", async () => {
     const { client, socket } = await connected();
     const pending: Promise<unknown>[] = [];

@@ -2190,23 +2190,26 @@ impl SessionManager {
     }
 
     pub async fn snapshot(&self, session_id: &str) -> Result<SessionSnapshot> {
-        let live = self.live(session_id).await?;
-        live.snapshot().await
+        self.history_snapshot(session_id, None, None, None).await
     }
 
-    /// History-only reads share the snapshot shape but never create a subscription.
+    /// The same history cut serves views and live admission.
     pub async fn history_snapshot(
         &self,
         session_id: &str,
         recent_rounds: Option<u32>,
         before_item_id: Option<&str>,
-        expand_last_round: bool,
+        expand_last_round: Option<bool>,
     ) -> Result<SessionSnapshot> {
         let live = self.live(session_id).await?;
         let _owner = live.execution.lock().await;
         let mut snapshot = live.snapshot_fields().await;
+        if recent_rounds.is_none() && expand_last_round.is_none() {
+            snapshot.items = live.items.lock().await.ordered().cloned().collect();
+            return Ok(snapshot);
+        }
         // The conversation CLI only needs the current status and live cut.
-        if recent_rounds == Some(0) && before_item_id.is_none() && !expand_last_round {
+        if recent_rounds == Some(0) && before_item_id.is_none() && expand_last_round != Some(true) {
             return Ok(snapshot);
         }
         let views = self.round_views(&live).await;
@@ -2223,7 +2226,7 @@ impl SessionManager {
                     .collect();
             }
         }
-        if expand_last_round {
+        if expand_last_round == Some(true) {
             if let Some(last) = views.last() {
                 snapshot.expanded_round = Some(Box::new(
                     self.build_round_layer(&live, last, None, 20, true).await?,
@@ -5267,13 +5270,6 @@ impl Live {
         }
         let at = self.last_activity_ms.load(Ordering::SeqCst);
         (at > 0).then_some(at)
-    }
-
-    async fn snapshot(&self) -> Result<SessionSnapshot> {
-        let _owner = self.execution.lock().await;
-        let mut snapshot = self.snapshot_fields().await;
-        snapshot.items = self.items.lock().await.ordered().cloned().collect();
-        Ok(snapshot)
     }
 
     async fn snapshot_fields(&self) -> SessionSnapshot {
@@ -10424,7 +10420,7 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(live.snapshot().await.unwrap().pending_permissions.len(), 1);
+        assert_eq!(live.snapshot_fields().await.pending_permissions.len(), 1);
         assert_eq!(*live.status.lock().await, SessionStatus::Waiting);
 
         let _ = apply(
@@ -10435,12 +10431,7 @@ mod tests {
             },
         )
         .await;
-        assert!(live
-            .snapshot()
-            .await
-            .unwrap()
-            .pending_permissions
-            .is_empty());
+        assert!(live.snapshot_fields().await.pending_permissions.is_empty());
         assert_eq!(*live.status.lock().await, SessionStatus::Idle);
     }
 
@@ -10526,7 +10517,7 @@ mod tests {
         )
         .await;
 
-        let snapshot = live.snapshot().await.unwrap();
+        let snapshot = live.snapshot_fields().await;
         assert_eq!(snapshot.pending_permissions.len(), 1);
         assert_eq!(snapshot.pending_permissions[0].id, "p2");
         assert_eq!(*live.status.lock().await, SessionStatus::Waiting);
@@ -10998,7 +10989,7 @@ mod tests {
         stored.pending_permission = Some(interaction(PermissionRequestKind::Permission));
         let (live, _store_dir) = live_session(stored);
         let live = &*live;
-        let snapshot = live.snapshot().await.unwrap();
+        let snapshot = live.snapshot_fields().await;
         assert_eq!(snapshot.summary.status, SessionStatus::Waiting);
         assert_eq!(snapshot.pending_permissions.len(), 1);
         assert!(live.agent.lock().await.is_none());
@@ -12368,7 +12359,7 @@ mod tests {
         })
         .await;
 
-        let snapshot = sessions.history_snapshot("s1", None, None, true).await.unwrap();
+        let snapshot = sessions.history_snapshot("s1", None, None, Some(true)).await.unwrap();
         assert!(snapshot.items.iter().all(|item| !matches!(
             item,
             TimelineItem::ToolCall { .. } | TimelineItem::Reasoning { .. }

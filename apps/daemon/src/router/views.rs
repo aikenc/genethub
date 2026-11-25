@@ -359,12 +359,9 @@ async fn session_snapshot(
     _: &Principal,
     query: SnapshotQuery,
 ) -> Result<genehub_proto::SessionSnapshot, ProtocolError> {
-    if query.recent_rounds.is_none() && query.expand_last_round.is_none() {
-        return state.sessions.snapshot(&query.session_id).await.map_err(protocol_failure);
-    }
     state.sessions.history_snapshot(
         &query.session_id, query.recent_rounds, query.before_item_id.as_deref(),
-        query.expand_last_round.unwrap_or(false),
+        query.expand_last_round,
     ).await.map_err(protocol_failure)
 }
 

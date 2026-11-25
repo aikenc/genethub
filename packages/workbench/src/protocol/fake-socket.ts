@@ -1,4 +1,4 @@
-import type { SessionPageResult, SessionSummary, WorkspaceInfo } from "@genehub/proto";
+import type { SessionPageResult, SessionSnapshot, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type {
   Call,
   HelloResult,
@@ -23,14 +23,15 @@ import {
   type DataStream,
   type RecordCarrier,
 } from "../dataplane";
-import { CALL_METHOD, WEB_PROTOCOL_VERSION, callRequest } from "./codec";
-import type { Client, ClientReply, WebSocketLike } from "./client";
+import { CALL_METHOD, WEB_PROTOCOL_VERSION, callRequest, type CallReply } from "./codec";
+import type { Client, WebSocketLike } from "./client";
 import type { MachineSummary } from "./summary-directory";
 
 interface Sent {
   id: string;
   type: string;
   payload?: Record<string, unknown>;
+  body?: Uint8Array;
 }
 
 function lengthFrame(value: unknown): Uint8Array {
@@ -158,7 +159,7 @@ export class FakeSocket implements WebSocketLike {
   }
 
   /** Answers an RPC captured by `lastOf`. */
-  reply(id: string, payload: ClientReply | undefined, baseRevision?: number): void {
+  reply(id: string, payload: CallReply | { type: "history"; data: SessionSnapshot } | undefined, baseRevision?: number): void {
     const stream = this.streams.get(id);
     if (stream?.requestHead.method === "live" && payload?.type === "history") {
       const [sessionId, source] = [...this.live].find(([, open]) => open.stream === stream) ?? [];
@@ -344,6 +345,7 @@ export class FakeSocket implements WebSocketLike {
     this.sent.push({
       id,
       type: method,
+      body,
       payload: stream.requestHead.metadata as unknown as Record<string, unknown>,
     });
     this.streams.set(id, stream);

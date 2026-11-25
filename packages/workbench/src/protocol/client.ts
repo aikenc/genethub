@@ -2,7 +2,6 @@ import { knownObjectVersions, type ScopeCache } from "./scope-cache";
 import type {
   BlobPayload,
   BlobRead,
-  Call,
   ExchangeRequestHead,
   ForkRead,
   ForkTransfer,
@@ -48,7 +47,6 @@ import {
   UnsupportedBusinessProtocolError,
   decodeReply,
   requireProtocolVersion,
-  type CallReply,
 } from "./codec";
 
 export { WEB_PROTOCOL_VERSION } from "./codec";
@@ -258,7 +256,6 @@ interface Subscription {
   onResync(snapshot: SessionSnapshot): void;
   stopViews?: () => void;
   query: LiveQuery;
-  id: number;
   stop(): void;
 }
 
@@ -273,10 +270,7 @@ export type TimelineStreamRequest = {
   observeViews?(source: Client): () => void;
 } & Pick<Subscription, "onEvent" | "onResync">;
 
-type QueuedRequest = { type: "scope.read"; payload: SyncRead } | { type: "live"; payload: LiveQuery; id: number }
-  | { type: "action"; envelope: Call } | { type: "transfer"; transfer: FiniteTransfer };
 type FiniteTransfer = Omit<ExchangeRequestHead, "version" | "bodyLength"> & { body: Uint8Array; response?: "json" };
-export type ClientReply = CallReply | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "history"; data: SessionSnapshot };
 export type RegisteredAction = keyof RegisteredActionResults;
 export type ActionArgs<Name extends RegisteredAction> = Extract<NativeAction, { type: Name }>["payload"];
 type CallOptions = { timeoutMs?: number };
@@ -290,9 +284,10 @@ interface PendingCall {
   id: string;
   operation: string;
   queuedAt: number;
-  request: QueuedRequest;
+  context: ClientDiagnosticDetail;
+  execute(endpoint: DataEndpoint, budget: number, id: string): Promise<unknown>;
   bytes: number;
-  resolve(value: ClientReply | undefined): void;
+  resolve(value: unknown): void;
   reject(error: unknown): void;
   queueTimer: ReturnType<typeof setTimeout> | null;
   deadline?: number;
@@ -321,7 +316,6 @@ export class Client {
   private readonly active = new Set<PendingCall>();
   private pendingBytes = 0;
   private readonly subscriptions = new Map<string, Subscription>();
-  private liveId = 0;
   private readonly stateListeners = new Set<(state: ConnectionState) => void>();
   private readonly rtcListeners = new Set<(state: RtcState) => void>();
   private readonly scopes = new Map<string, ScopeWatch>();
@@ -470,9 +464,10 @@ export class Client {
   readScope<T>(scope: keyof typeof registry.nativeKeys, query?: unknown, options?: CallOptions): Promise<T>;
   readScope(scope: RegisteredRawScope, query?: unknown, options?: CallOptions): Promise<ReadonlyMap<string, unknown>>;
   async readScope(scope: string, query?: unknown, options?: CallOptions): Promise<unknown> {
-    const reply = await this.submit({ type: "scope.read", payload: { scope, query, watch: false, known: null } }, options);
-    if (reply?.type !== "scope") throw new DataPlaneError("sync scope result missing");
-    return scopeValue(scope, reply.data);
+    const payload = encoder.encode(JSON.stringify({ scope, query, watch: false, known: null } satisfies SyncRead));
+    const objects = await this.exchange("sync", scope.replace("-", "."), payload, (stream, body) =>
+      this.readSnapshot(stream, body, scope), options ?? {}, objectContext(query));
+    return scopeValue(scope, objects);
   }
 
   private notifyScope(listener: ScopeListener, entry: ScopeWatch, initial: boolean) {
@@ -695,27 +690,27 @@ export class Client {
   }
 
   async act<Name extends RegisteredAction>(name: Name, args: ActionArgs<Name>, options: CallOptions = {}): Promise<RegisteredActionResults[Name]> {
-    const reply = await this.submit({ type: "action", envelope: actionCall(name, args) }, options);
-    if (reply?.type !== "action") throw new DataPlaneError("invalid action result");
-    return reply.data as RegisteredActionResults[Name];
+    const client = name === "session.import" && this.dataChannelEnabled && this.bulkDial
+      ? await this.prepareDataChannel() : this;
+    const call = actionCall(name, args);
+    const body = encoder.encode(JSON.stringify(call));
+    const { workspaceId } = asRecord(call.args);
+    return client.exchange(CALL_METHOD, name, body, async (stream, bytes) => {
+      const value = await this.readExchangeBody(stream, bytes);
+      if (!value.byteLength) throw new DataPlaneError("invalid action result");
+      const reply = decodeReply(value);
+      if (reply?.type !== "action") throw new DataPlaneError("invalid action result");
+      return reply.data as RegisteredActionResults[Name];
+    }, options, typeof workspaceId === "string" ? { workspaceId } : {});
   }
 
-  private async submit(request: QueuedRequest, options: CallOptions = {}): Promise<ClientReply | undefined> {
+  private async submit<T>(
+    operation: string, bytes: number, context: ClientDiagnosticDetail, options: CallOptions,
+    prepare: () => (endpoint: DataEndpoint, budget: number, id: string) => Promise<T>,
+  ): Promise<T> {
     if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) throw new Error("request deadline must be positive");
-    // Decide before opening an operation. A failed operation is never retried
-    // on another owner: it may already have executed on the daemon.
-    const bulk = request.type === "transfer" && !request.transfer.response ||
-      request.type === "action" && request.envelope.name === "session.import";
-    if (this.dataChannelEnabled && this.bulkDial && bulk) {
-      const body = await this.prepareDataChannel();
-      if (body !== this) return body.submit(request, options);
-    }
-    const operation = operationName(request);
     const id = diagnosticId("op");
     const queuedAt = this.now();
-    const transfer = request.type === "transfer" ? request.transfer : undefined;
-    const serialized = JSON.stringify(transfer ? transfer.metadata : request);
-    const bytes = encoder.encode(serialized).byteLength + (transfer?.body.byteLength ?? 0);
     if (bytes > MAX_RPC_BODY_BYTES) {
       this.diagnostic("operation", {
         operation,
@@ -740,17 +735,15 @@ export class Client {
       });
       throw new ClientQueueFullError();
     }
-    return new Promise<ClientReply | undefined>((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       const pending: PendingCall = {
         id,
         operation,
         queuedAt,
-        // Keep the admitted JSON and its byte charge together. Callers may
-        // reuse their object while this request waits for an execution slot.
-        request: transfer ? { type: "transfer", transfer: { ...transfer, metadata: JSON.parse(serialized), body: Uint8Array.from(transfer.body) } }
-          : JSON.parse(serialized) as QueuedRequest,
+        context,
+        execute: prepare(),
         bytes,
-        resolve,
+        resolve: value => resolve(value as T),
         reject,
         queueTimer: null,
         deadline: options.timeoutMs === undefined ? undefined : queuedAt + options.timeoutMs,
@@ -795,14 +788,7 @@ export class Client {
     observe?: (observation: StreamObservation) => void,
   ): DataStream | Promise<unknown> {
     if ("timeline" in request) return this.followTimeline(request);
-    if ("body" in request) {
-      const json = request.response === "json";
-      return this.submit({ type: "transfer", transfer: request }, request).then(reply => {
-        if (!json) return;
-        if (reply?.type !== "action") throw new DataPlaneError("content response is missing");
-        return reply.data;
-      });
-    }
+    if ("body" in request) return this.transfer(request);
     const client = route === "bulk" && this.bulkClient?.state === "ready" ? this.bulkClient : this;
     const endpoint = route === "direct" && this.identity?.transport !== "loopback"
       ? this.rtcLink?.endpoint
@@ -818,6 +804,25 @@ export class Client {
     return endpoint.open({ ...request, version: DATA_PLANE_VERSION });
   }
 
+  private async transfer(request: FiniteTransfer): Promise<unknown> {
+    // Freeze queued input and transport metadata before handing over.
+    const { method, response, timeoutMs } = request;
+    const body = request.body;
+    const metadata = JSON.stringify(request.metadata);
+    const frozen = metadata === undefined ? undefined : JSON.parse(metadata);
+    const client = !response && this.dataChannelEnabled && this.bulkDial
+      ? await this.prepareDataChannel() : this;
+    return client.exchange(method, method, body, async (stream, bytes) => {
+      const value = await this.readExchangeBody(stream, bytes);
+      if (!value.byteLength) {
+        if (response) throw new DataPlaneError("content response is missing");
+        return;
+      }
+      if (!response) throw new DataPlaneError("upload returned an unexpected body");
+      return JSON.parse(decoder.decode(value));
+    }, { timeoutMs }, objectContext(frozen), frozen, encoder.encode(metadata).byteLength, true);
+  }
+
   private async followTimeline(request: TimelineStreamRequest): Promise<SessionSnapshot> {
     const { signal, timeline, onEvent, onResync, observeViews } = request;
     const { sessionId } = timeline;
@@ -831,7 +836,6 @@ export class Client {
       onEvent, onResync,
       resync: null, needsResync: false, initializing: true, retry: null, retryDelay: 250,
       query: { ...timeline, expandLastRound: timeline.expandLastRound ?? true },
-      id: ++this.liveId,
       stop: () => {
         this.subscriptions.delete(sessionId);
         signal?.removeEventListener("abort", subscription.stop);
@@ -859,10 +863,13 @@ export class Client {
     }
   }
 
-  private async readTimeline(subscription: Subscription): Promise<SessionSnapshot> {
-    const reply = await this.submit({ type: "live", payload: subscription.query, id: subscription.id });
-    if (reply?.type !== "history") throw new DataPlaneError("live history missing");
-    return reply.data;
+  private readTimeline(subscription: Subscription): Promise<SessionSnapshot> {
+    const { sessionId } = subscription.query;
+    const bytes = encoder.encode(JSON.stringify(subscription.query)).byteLength;
+    return this.submit("live", bytes, { sessionId }, {}, () => (endpoint, budget) => {
+      if (this.subscriptions.get(sessionId) !== subscription) throw new DOMException("Cancelled", "AbortError");
+      return this.openLive(endpoint, subscription, budget);
+    });
   }
 
   /** Warm the advertised data lane. Admission is best effort and globally bounded. */
@@ -1184,7 +1191,7 @@ export class Client {
     this.active.add(pending);
     const started = this.now();
     const context = {
-      ...diagnosticContext(pending.request),
+      ...pending.context,
       operation: pending.operation,
       requestId: pending.id,
       transport: this.transportFor(endpoint),
@@ -1195,10 +1202,11 @@ export class Client {
       phase: "start",
       queueMs: Math.round(started - pending.queuedAt),
     });
-    void this.rpc(endpoint, pending.request, pending.deadline === undefined ? undefined : Math.max(1, pending.deadline - started), pending.id)
-      .then((reply) => {
-        const pages = pending.operation === "session.page" && reply?.type === "scope"
-          ? reply.data.get("pages") as import("@genehub/proto").SessionPageResult[] | undefined : undefined;
+    const budget = pending.deadline === undefined ? this.options.requestTimeoutMs ?? 60_000
+      : Math.max(1, pending.deadline - started);
+    void (async () => pending.execute(endpoint, budget, pending.id))().then((reply) => {
+        const pages = pending.operation === "session.page" && reply instanceof Map
+          ? reply.get("pages") as import("@genehub/proto").SessionPageResult[] | undefined : undefined;
         this.diagnostic("operation", {
           ...context,
           phase: "finish",
@@ -1289,57 +1297,34 @@ export class Client {
     return snapshot;
   }
 
-  private async rpc(
-    endpoint: DataEndpoint,
-    request: QueuedRequest,
-    timeoutMs?: number,
-    requestId = diagnosticId("internal"),
-  ): Promise<ClientReply | undefined> {
-    const budget = timeoutMs ?? this.options.requestTimeoutMs ?? 60_000;
-    if (request.type === "live") {
-      const subscription = this.subscriptions.get(request.payload.sessionId);
-      if (subscription?.id !== request.id) throw new DOMException("Cancelled", "AbortError");
-      return this.openLive(endpoint, subscription, budget);
-    }
-    const view = request.type === "scope.read" ? request.payload : undefined;
-    const transfer = request.type === "transfer" ? request.transfer : undefined;
-    const body = request.type === "transfer" ? request.transfer.body
-      : encoder.encode(JSON.stringify(request.type === "action" ? request.envelope : request.payload));
-    const stream = endpoint.open({
-      version: DATA_PLANE_VERSION,
-      method: transfer?.method ?? (view ? "sync" : CALL_METHOD),
-      metadata: { ...asRecord(transfer?.metadata), diagnosticId: requestId, operation: operationName(request) },
-      bodyLength: body.byteLength,
-      timeoutMs: budget,
+  private exchange<T>(
+    method: string, operation: string, body: Uint8Array, read: (stream: DataStream, body: Uint8Array) => Promise<T>,
+    options: CallOptions, context: ClientDiagnosticDetail, metadata?: unknown, metadataBytes = 0, borrowBody = false,
+  ): Promise<T> {
+    return this.submit(operation, body.byteLength + metadataBytes, context, options, () => {
+      const payload = borrowBody ? Uint8Array.from(body) : body;
+      return (endpoint, budget, diagnosticId) => {
+        const stream = endpoint.open({
+          version: DATA_PLANE_VERSION, method, metadata: { ...asRecord(metadata), diagnosticId, operation },
+          bodyLength: payload.byteLength, timeoutMs: budget,
+        });
+        return withTimeout(read(stream, payload), budget, "the daemon did not answer the request before its deadline",
+          () => stream.reset(DataReset.Timeout));
+      };
     });
-    const operation = (async () => {
-      if (view) return { type: "scope" as const, data: await this.readSnapshot(stream, body, view.scope) };
-      if (body.byteLength > 0) await stream.write(body);
-      await stream.finish();
-      const head = await stream.responseHead;
-      if (head.error) throw new ProtocolError_(head.error);
-      if (head.status !== 200) {
-        throw new ProtocolError_({ code: "internal", message: `RPC failed (${head.status})` });
-      }
-      if (
-        typeof head.bodyLength === "number" &&
-        head.bodyLength > MAX_RPC_BODY_BYTES
-      ) {
-        stream.reset(DataReset.TooLarge);
-        throw new ClientRequestTooLargeError();
-      }
-      const value = await collectBody(stream.body(), MAX_RPC_BODY_BYTES);
-      if (!value.byteLength) return;
-      if (transfer?.response === "json") return { type: "action" as const, data: JSON.parse(decoder.decode(value)) };
-      if (transfer) throw new DataPlaneError("upload returned an unexpected body");
-      return decodeReply(value);
-    })();
-    return withTimeout(
-      operation,
-      budget,
-      "the daemon did not answer the request before its deadline",
-      () => stream.reset(DataReset.Timeout),
-    );
+  }
+
+  private async readExchangeBody(stream: DataStream, body: Uint8Array): Promise<Uint8Array> {
+    if (body.byteLength > 0) await stream.write(body);
+    await stream.finish();
+    const head = await stream.responseHead;
+    if (head.error) throw new ProtocolError_(head.error);
+    if (head.status !== 200) throw new ProtocolError_({ code: "internal", message: `RPC failed (${head.status})` });
+    if (typeof head.bodyLength === "number" && head.bodyLength > MAX_RPC_BODY_BYTES) {
+      stream.reset(DataReset.TooLarge);
+      throw new ClientRequestTooLargeError();
+    }
+    return collectBody(stream.body(), MAX_RPC_BODY_BYTES);
   }
 
   private async identityOn(endpoint: DataEndpoint, timeoutMs = 10_000): Promise<HelloResult> {
@@ -1389,7 +1374,7 @@ export class Client {
     endpoint: DataEndpoint,
     subscription: Subscription,
     budget: number,
-  ): Promise<Extract<ClientReply, { type: "history" }>> {
+  ): Promise<SessionSnapshot> {
     const query = subscription.query;
     const { sessionId } = query;
     this.closeLive(subscription);
@@ -1407,7 +1392,7 @@ export class Client {
     });
     subscription.streams = { updates: stream, history: snapshotStream };
     const current = () => subscription.streams?.updates === stream && !this.stopped;
-    const operation = async (): Promise<Extract<ClientReply, { type: "history" }>> => {
+    const operation = async (): Promise<SessionSnapshot> => {
       await stream.write(body);
       await stream.finish();
       const head = await stream.responseHead;
@@ -1427,7 +1412,7 @@ export class Client {
       setTimeout(() => {
         if (current()) void this.consumeLive(subscription, stream, baseRevision, snapshot.seq);
       }, 0);
-      return { type: "history", data: snapshot };
+      return snapshot;
     };
     try {
       return await withTimeout(operation(), budget, "live history timed out", () => stream.reset(DataReset.Timeout));
@@ -2195,33 +2180,12 @@ export function errorName(error: unknown): string {
   return "Error";
 }
 
-function scopeOperation(scope: string): string {
-  return scope.replace("-", ".");
-}
-
-function operationName(request: QueuedRequest): string {
-  if (request.type === "action") return request.envelope.name;
-  if (request.type === "transfer") return request.transfer.method;
-  return request.type === "scope.read" ? scopeOperation(request.payload.scope) : request.type;
-}
-
-function diagnosticContext(request: QueuedRequest): ClientDiagnosticDetail {
-  switch (request.type) {
-    case "action": {
-      const { workspaceId } = asRecord(request.envelope.args);
-      return typeof workspaceId === "string" ? { workspaceId } : {};
-    }
-    case "transfer":
-    case "scope.read": {
-      const { workspaceId, path } = asRecord(request.type === "transfer" ? request.transfer.metadata : request.payload.query);
-      return {
-        workspaceId: typeof workspaceId === "string" ? workspaceId : null,
-        path: typeof path === "string" ? path : null,
-      };
-    }
-    case "live":
-      return { sessionId: request.payload.sessionId };
-  }
+function objectContext(value: unknown): ClientDiagnosticDetail {
+  const { workspaceId, path } = asRecord(value);
+  return {
+    workspaceId: typeof workspaceId === "string" ? workspaceId : null,
+    path: typeof path === "string" ? path : null,
+  };
 }
 
 function validLocalServerProof(value: LocalServerProof, now: number): boolean {
