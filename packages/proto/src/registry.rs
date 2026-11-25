@@ -1,12 +1,5 @@
 //! Wire names and dispatch modes owned by the sync protocol.
 
-#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq, serde::Serialize)]
-pub enum ObservedSessionView {
-    Drafts,
-    Annotations,
-    LatestRound,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum ViewMode {
     FileTree,
@@ -14,7 +7,7 @@ pub enum ViewMode {
     Directory,
     NativeRead,
     NativeWatch,
-    SessionWatch(ObservedSessionView),
+    SessionWatch,
     Processes,
 }
 
@@ -71,10 +64,10 @@ macro_rules! native_sync_views {
             "round.trunk.read" => (TrunksQuery, round_trunks, "trunks", true; &[("", &["/summary/index"])]);
             "session.importList" => (ImportQuery, session_import_candidates, "listing", true; &[("sources", &["/agentId"])]);
             "workspace.sessionCounts" => (WorkspaceQuery, session_counts, "counts", false);
-            "session.drafts" => (SessionQuery, (session drafts) => Vec<SessionDraft>, "drafts", true, SessionWatch: Drafts; &[("", &["/id"])]);
-            "session.previewAnnotations.get" => (SessionQuery, (session preview_annotations) => PreviewReviewDraft, "review", true, SessionWatch: Annotations; &[("annotations", &["/id"])]);
+            "session.drafts" => (SessionQuery, (session drafts) => Vec<SessionDraft>, "drafts", true, SessionWatch: session; &[("", &["/id"])]);
+            "session.previewAnnotations.get" => (SessionQuery, (session preview_annotations) => PreviewReviewDraft, "review", true, SessionWatch: session; &[("annotations", &["/id"])]);
             "round.trunk.list" => (RoundLayerQuery, round_layer, "layer", true; &[("trunks", &["/index"])]);
-            "round.latest" => (SessionQuery, (session observed_latest_round) => Option<$crate::RoundLayer>, "layer", true, SessionWatch: LatestRound; &[("trunks", &["/index"])]);
+            "round.latest" => (SessionQuery, (session observed_latest_round) => Option<$crate::RoundLayer>, "layer", true, SessionWatch: session; &[("trunks", &["/index"])]);
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);
@@ -96,8 +89,8 @@ macro_rules! native_mode {
     () => {
         NativeRead
     };
-    (SessionWatch: $view:ident) => {
-        SessionWatch(ObservedSessionView::$view)
+    (SessionWatch: session) => {
+        SessionWatch
     };
     ($mode:ident: $($source:ident).+) => {
         $mode

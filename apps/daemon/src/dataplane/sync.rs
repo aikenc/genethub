@@ -338,13 +338,13 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             if !valid { return invalid_view(stream, "invalid cached read set").await; }
             Some(Source::Fixed(state.sessions.summary_source()))
         }
-        (_, ViewMode::SessionWatch(view), true) => {
+        (_, ViewMode::SessionWatch, true) => {
             let Ok(query) = serde_json::from_value::<genehub_proto::SessionQuery>(
                 request.query.clone().unwrap_or_default(),
             ) else {
                 return invalid_view(stream, "invalid view query").await;
             };
-            match state.sessions.observe_view(&query.session_id, view).await {
+            match state.sessions.session_source(&query.session_id).await {
                 Ok(source) => Some(Source::Session(source)),
                 Err(error) => {
                     return send_error(stream, 404, ErrorCode::NotFound, error.to_string()).await
@@ -360,7 +360,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                     .expect("a registered watch supplies its source"),
             ))
         }
-        (Some(_), _, false) | (None, ViewMode::NativeRead | ViewMode::SessionWatch(_), false) => {
+        (Some(_), _, false) | (None, ViewMode::NativeRead | ViewMode::SessionWatch, false) => {
             None
         }
         (None, ViewMode::Processes, false) if request.known.is_none() => None,

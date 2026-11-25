@@ -26,6 +26,7 @@ use genehub_proto::{
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use crate::dataplane::live::{LiveFeed, LiveReader};
+use crate::dataplane::sync::Projection;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock};
 
 use super::context_seed::{
@@ -44,7 +45,6 @@ use crate::adapter::registry::Registry;
 use crate::adapter::usage::{self as token_usage};
 use crate::adapter::{AgentSession, PersistHandle, PromptInput, ProviderMap, SessionConfig};
 use crate::diagnostics::Diagnostics;
-use genehub_proto::registry::ObservedSessionView;
 
 #[path = "activity.rs"]
 mod activity;
@@ -163,60 +163,9 @@ impl LlmRounds {
     }
 }
 
-#[derive(Default)]
-struct SessionProjections(
-    std::sync::Mutex<
-        std::collections::HashMap<
-            ObservedSessionView,
-            std::sync::Weak<crate::dataplane::sync::Projection>,
-        >,
-    >,
-);
-
-impl SessionProjections {
-    fn observe(&self, view: ObservedSessionView) -> Arc<crate::dataplane::sync::Projection> {
-        let mut views = self.0.lock().expect("session projections");
-        if let Some(current) = views.get(&view).and_then(std::sync::Weak::upgrade) {
-            return current;
-        }
-        let source = Arc::new(crate::dataplane::sync::Projection::default());
-        views.insert(view, Arc::downgrade(&source));
-        source
-    }
-
-    fn changed(&self, event: &SessionEvent) {
-        if matches!(
-            event,
-            SessionEvent::TurnStarted { .. }
-                | SessionEvent::TurnCompleted { .. }
-                | SessionEvent::TurnFailed { .. }
-                | SessionEvent::TurnCanceled { .. }
-                | SessionEvent::Item {
-                    item: TimelineItem::UserMessage { .. } | TimelineItem::AssistantMessage { .. }
-                        | TimelineItem::Reasoning { .. } | TimelineItem::ToolCall { .. },
-                    ..
-                }
-        ) {
-            self.invalidate(ObservedSessionView::LatestRound);
-        }
-    }
-
-    fn invalidate(&self, view: ObservedSessionView) {
-        if let Some(source) = self
-            .0
-            .lock()
-            .expect("session projections")
-            .get(&view)
-            .and_then(std::sync::Weak::upgrade)
-        {
-            source.invalidate();
-        }
-    }
-}
-
 /// One live session.
 struct Live {
-    projections: SessionProjections,
+    projection: Arc<Projection>,
     /// The sole execution claim. Round identity is archival and may span many
     /// of these claims. This lock never covers a call into an agent.
     execution: Mutex<Option<Execution>>,
@@ -2796,12 +2745,8 @@ impl SessionManager {
         Ok(trunk)
     }
 
-    pub(crate) async fn observe_view(
-        &self,
-        session_id: &str,
-        view: ObservedSessionView,
-    ) -> Result<Arc<crate::dataplane::sync::Projection>> {
-        Ok(self.live(session_id).await?.projections.observe(view))
+    pub(crate) async fn session_source(&self, session_id: &str) -> Result<Arc<Projection>> {
+        Ok(self.live(session_id).await?.projection.clone())
     }
 
     pub(crate) async fn observed_latest_round(
@@ -3773,16 +3718,15 @@ impl SessionManager {
             }
         }
         let live = self.live(session_id).await?;
-        {
-            let mut meta = live.meta.lock().await;
+        let mut meta = live.meta.lock().await;
+        live.projection.commit(|| {
             let mut next = meta.clone();
             next.drafts = drafts;
             next.updated_at_ms = now_ms();
             self.store.save_meta(&next)?;
             *meta = next;
-        }
-        live.projections.invalidate(ObservedSessionView::Drafts);
-        Ok(())
+            Ok(())
+        })
     }
 
     pub async fn preview_annotations(
@@ -3846,7 +3790,7 @@ impl SessionManager {
         let mut stored = super::preview_review::load(&dir)?;
         let (changed, released) = apply(&meta, &dir, &mut stored)?;
         if changed {
-            super::preview_review::save(&dir, &stored)?;
+            live.projection.commit(|| super::preview_review::save(&dir, &stored))?;
             for relative in released {
                 let path = dir.join(relative);
                 if let Err(error) = std::fs::remove_file(&path) {
@@ -3854,8 +3798,6 @@ impl SessionManager {
                         "could not remove an unused preview annotation image");
                 }
             }
-            drop(meta);
-            live.projections.invalidate(ObservedSessionView::Annotations);
         }
         Ok(())
     }
@@ -5411,7 +5353,7 @@ impl Live {
             .is_some_and(|c| !c.completed);
         let retired = meta.execution_retired;
         Live {
-            projections: SessionProjections::default(),
+            projection: Default::default(),
             execution: Mutex::new(None),
             next_execution: AtomicU64::new(1),
             inbox_lock: Mutex::new(()),
@@ -5523,7 +5465,20 @@ impl Live {
         }).is_ok() {
             self.store.note_activity(&workspace_id, &session_id, visible_activity);
         }
-        self.projections.changed(&event);
+        if matches!(
+            &event,
+            SessionEvent::TurnStarted { .. }
+                | SessionEvent::TurnCompleted { .. }
+                | SessionEvent::TurnFailed { .. }
+                | SessionEvent::TurnCanceled { .. }
+                | SessionEvent::Item {
+                    item: TimelineItem::UserMessage { .. } | TimelineItem::AssistantMessage { .. }
+                        | TimelineItem::Reasoning { .. } | TimelineItem::ToolCall { .. },
+                    ..
+                }
+        ) {
+            self.projection.invalidate();
+        }
         self.events.emit(session_id, event);
     }
 

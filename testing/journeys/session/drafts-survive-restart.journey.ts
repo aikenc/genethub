@@ -20,9 +20,19 @@ defineJourney(
       { id: "draft-1", text: "继续完善第一段", attachments: [] },
       { id: "draft-2", text: "补充验收说明", attachments: [] },
     ];
+    const watchedDrafts = first.client.watchScope("session.drafts", { query: { sessionId } });
+    const latestRound = first.client.watchScope("round.latest", { query: { sessionId } });
+    const stopDrafts = watchedDrafts.subscribe(() => {});
+    const stopRound = latestRound.subscribe(() => {});
     try {
+      await Promise.all([watchedDrafts.ready(), latestRound.ready()]);
+      t.assertions.assert(watchedDrafts.snapshot()?.length === 0, "new session has a cached draft");
+      t.assertions.assert(latestRound.snapshot() === null, "new session has a cached round");
       const saved = await act(first.client, "session.drafts.replace", { sessionId, drafts });
       t.assertions.assert(saved === null, "draft replacement was not acknowledged");
+      await t.tools.waitUntil(() => watchedDrafts.snapshot()?.length === drafts.length, 10_000);
+      await latestRound.refresh();
+      t.assertions.assert(latestRound.snapshot() === null, "draft write entered the round scope");
       const rows = await first.client.readScope<SessionDraft[]>("session.drafts", { sessionId });
       t.assertions.assert(rows.length === 2, "draft view did not expose two drafts");
       const listed = await readAllSessions(first.client, first.workspaceId, false);
@@ -31,6 +41,8 @@ defineJourney(
         "session list did not project the draft count",
       );
     } finally {
+      stopRound();
+      stopDrafts();
       first.client.close();
       first.daemon.stop();
       await first.mock.stop();
