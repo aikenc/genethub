@@ -2407,38 +2407,22 @@ impl SessionManager {
         Ok(built.context)
     }
 
-    /// Every round of the session, folded, straight from what `chat.jsonl`
-    /// already put in memory. Touches no round directory: a session with four
-    /// rounds and a session with four hundred cost the same here.
-    async fn round_views(&self, live: &Arc<Live>) -> Vec<RoundView> {
-        let active = live.active_round.lock().await.clone();
-        let mut views: Vec<_> = live.rounds.lock().await.window(None).rev()
-            .map(RoundView::from_record).collect();
-        if let Some(round) = active.filter(|round| round.outcome.is_none()) {
-            let open_trunks = round.closed_trunks.len() as u32
-                + u32::from(!live.open_trunk_items.lock().await.is_empty());
-            match views
-                .iter_mut()
-                .find(|view| view.summary.round_id == round.round_id)
-            {
-                Some(view) => {
+    /// Read round identities from the confirmed ledger and overlay the active count.
+    async fn round_views(&self, live: &Live) -> Vec<RoundView> {
+        let has_open_trunk = !live.open_trunk_items.lock().await.is_empty();
+        let mut views = {
+            let active = live.active_round.lock().await;
+            let running = active.as_ref().filter(|round| round.outcome.is_none());
+            // Opening and recovery install the round record before admitting it as active.
+            live.rounds.lock().await.ordered().map(|record| {
+                let mut view = RoundView::from_record(record);
+                if let Some(round) = running.filter(|round| round.round_id == record.round_id) {
                     view.summary.outcome = RoundLayerOutcome::Running;
-                    view.summary.trunk_count = open_trunks;
+                    view.summary.trunk_count = round.closed_trunks.len() as u32 + u32::from(has_open_trunk);
                 }
-                None => views.push(RoundView {
-                    source: None,
-                    ord: round.ord,
-                    summary: RoundSummary {
-                        round_id: round.round_id,
-                        user_item_id: round.user_item_id,
-                        started_at_ms: round.started_at_ms,
-                        ended_at_ms: 0,
-                        outcome: RoundLayerOutcome::Running,
-                        trunk_count: open_trunks,
-                    },
-                }),
-            }
-        }
+                view
+            }).collect::<Vec<_>>()
+        };
         // A fork owns its new rounds, while its inherited narrative refers to
         // immutable completed turns in its ancestry. Resolve those rounds from
         // their actual storage owner; never widen access beyond captured turns.
@@ -2696,16 +2680,21 @@ impl SessionManager {
         }
         let live = self.live(session_id).await?;
         let views = self.round_views(&live).await;
+        let mut indexes = HashMap::new();
         let mut trunks = Vec::with_capacity(refs.len());
         for locator in refs {
-            let view = views
-                .iter()
-                .find(|view| view.summary.round_id == locator.round_id)
-                .ok_or_else(|| anyhow!("no such round: {}", locator.round_id))?;
-            let (index, open) = self.trunk_index(&live, view).await?;
-            let summary = index.iter()
-                .find(|summary| summary.index == locator.trunk_index)
+            let (view, index, open) = match indexes.entry(&locator.round_id) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let view = views.iter().find(|view| view.summary.round_id == locator.round_id)
+                        .ok_or_else(|| anyhow!("no such round: {}", locator.round_id))?;
+                    let (index, open) = self.trunk_index(&live, view).await?;
+                    entry.insert((view, index, open))
+                }
+            };
+            let summary = index.iter().find(|summary| summary.index == locator.trunk_index)
                 .ok_or_else(|| anyhow!("no such trunk: {}", locator.trunk_index))?;
+            let open = open.as_ref().filter(|body| body.summary.index == summary.index).cloned();
             trunks.push(self.build_round_trunk(&live, view, summary, open).await?);
         }
         Ok(trunks)
