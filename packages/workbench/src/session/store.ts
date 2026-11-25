@@ -1260,13 +1260,11 @@ return create<WorkbenchState>((set, get) => ({
       const payload = forward
         ? text.trim() ? `${forward.capsule}\n\n${text.trim()}` : forward.capsule
         : text.trim();
-      const uploaded = await uploadDraftAttachments(get, client, sessionId, videoFiles, files);
-      if (!uploaded) return false;
-      const savedAttachments = [...(forward?.attachments ?? []), ...attachments, ...uploaded];
-      if (!payload && savedAttachments.length === 0) return false;
-      const source = require_(client);
-      const draft = savedDraft(payload, savedAttachments, forward);
-      await source.act("session.drafts.edit", { sessionId, operation: "save", draft, nameSession: false });
+      const saved = await commitComposerDraft(get, client, sessionId, videoFiles, files, uploaded => {
+        const savedAttachments = [...(forward?.attachments ?? []), ...attachments, ...uploaded];
+        if (payload || savedAttachments.length) return savedDraft(payload, savedAttachments, forward);
+      });
+      if (!saved) return false;
       if (forward && get().client === client && get().forwardDraft === forward) await get().setForwardDraft(null);
       return true;
     } catch (error) {
@@ -1293,17 +1291,9 @@ return create<WorkbenchState>((set, get) => ({
   async updateSessionDraft({ version, ...draft }, videoFiles = [], files = []) {
     const { activeSessionId: sessionId, client } = get();
     if (!sessionId) return false;
-    try {
-      const uploaded = await uploadDraftAttachments(get, client, sessionId, videoFiles, files);
-      if (!uploaded) return false;
-      const nextDraft = uploaded.length > 0 ? { ...draft, attachments: [...draft.attachments, ...uploaded] } : draft;
-      const source = require_(client);
-      await source.act("session.drafts.edit", { sessionId, operation: "save", draft: nextDraft, version, nameSession: false });
-      return true;
-    } catch (error) {
-      reportError(set, error);
-      return false;
-    }
+    return await asked(set, () => commitComposerDraft(get, client, sessionId, videoFiles, files,
+      uploaded => uploaded.length ? { ...draft, attachments: [...draft.attachments, ...uploaded] } : draft,
+      version)) ?? false;
   },
 
   setCompletionNotice(notice) {
@@ -2402,13 +2392,18 @@ function videoExtension(mime: string): string {
   }
 }
 
-async function uploadDraftAttachments(
+async function commitComposerDraft(
   get: () => WorkbenchState, client: Client | null, sessionId: string, videos: File[], files: File[],
-): Promise<Attachment[] | null> {
-  const attachments = await uploadChatAttachments(client, sessionId, videos, "video");
-  if (get().client !== client) return null;
-  attachments.push(...await uploadChatAttachments(client, sessionId, files, "file"));
-  return get().client === client ? attachments : null;
+  form: (uploaded: Attachment[]) => SessionDraft | undefined, version?: string,
+): Promise<boolean> {
+  const uploaded = await uploadChatAttachments(client, sessionId, videos, "video");
+  if (get().client !== client) return false;
+  uploaded.push(...await uploadChatAttachments(client, sessionId, files, "file"));
+  if (get().client !== client) return false;
+  const draft = form(uploaded);
+  if (!draft) return false;
+  await require_(client).act("session.drafts.edit", { sessionId, operation: "save", draft, version, nameSession: false });
+  return true;
 }
 
 /** The upload target is the authenticated client that accepted the action. */
