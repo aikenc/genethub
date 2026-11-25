@@ -50,6 +50,15 @@ struct ArtifactDescriptor {
     size: u64,
 }
 
+impl ArtifactDescriptor {
+    fn verify_transport_bytes(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() as u64 != self.size || sha256_hex(bytes) != self.sha256 {
+            bail!("downloaded artifact does not match the signed manifest");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ArtifactSource {
@@ -313,11 +322,7 @@ fn apply_manifest(manifest: ComponentManifest) -> Result<()> {
     // signed file — so transport corruption is caught before the envelope is
     // even parsed. The envelope's own sha256/size cover the component inside
     // it, a different scale, and the signature binds the two together.
-    if sha256_hex(&bytes) != manifest.artifact.sha256
-        || bytes.len() as u64 != manifest.artifact.size
-    {
-        bail!("downloaded artifact does not match the signed manifest");
-    }
+    manifest.artifact.verify_transport_bytes(&bytes)?;
     let signed = SignedArtifact::from_single_file(&bytes).map_err(|error| anyhow!("{error}"))?;
     if signed.envelope.release_version() != manifest.release_version
         || signed.envelope.app_abi_hash() != manifest.app_abi_hash
@@ -634,6 +639,44 @@ mod tests {
                 "accepted {value:?}"
             );
         }
+    }
+
+    #[test]
+    fn only_the_exact_transport_bytes_reach_signed_artifact_verification() {
+        let bytes = b"signed component transport fixture";
+        let mut descriptor = ArtifactDescriptor {
+            size: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+            sources: Vec::new(),
+        };
+        descriptor.verify_transport_bytes(bytes).unwrap();
+        assert!(descriptor.verify_transport_bytes(&bytes[..bytes.len() - 1]).is_err());
+        descriptor.sha256 = "0".repeat(64);
+        assert!(descriptor.verify_transport_bytes(bytes).is_err());
+        descriptor.sha256.clear();
+        assert!(descriptor.verify_transport_bytes(bytes).is_err());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn interrupted_artifact_response_is_rejected_before_staging() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() != 0 && line != "\r\n" {
+                line.clear();
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nshort").unwrap();
+        });
+        let result = get_bytes(&format!("http://{addr}/verified-component"), 1024);
+        server.join().unwrap();
+        assert!(result.is_err());
     }
 
     #[test]

@@ -1275,7 +1275,7 @@ async fn apply_update(state: &Shared, _: &crate::authz::Principal, (): ()) -> Re
 }
 
 async fn dismiss_update(state: &Shared, _: &crate::authz::Principal, (): ()) -> Result<(), ProtocolError> {
-    state.updates.dismiss();
+    state.update_sync.invalidate();
     Ok(())
 }
 

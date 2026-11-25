@@ -60,8 +60,7 @@ pub struct AppState {
     /// The rendezvous relay this machine waits at, if any. Set alongside the
     /// link and for the same reason.
     pub remote: std::sync::OnceLock<SharedRemote>,
-    /// How far the installer fetch has got, when one was asked for.
-    pub updates: crate::updates::Downloader,
+    pub(crate) update_sync: crate::dataplane::sync::Projection,
     /// Terminal output for every connected client.
     ///
     /// Set from outside because it is created with the listener, after this
@@ -206,7 +205,6 @@ impl AppState {
 
         let processes = sessions.processes();
         let terminals = Terminals::new();
-        let updates_dir = paths.updates_dir();
 
         let state = Arc::new(AppState {
             logical_connections: Arc::new(crate::dataplane::logical_registry::Registry::default()),
@@ -234,7 +232,7 @@ impl AppState {
             link: std::sync::OnceLock::new(),
             static_preview: Default::default(),
             remote: std::sync::OnceLock::new(),
-            updates: crate::updates::Downloader::new(updates_dir),
+            update_sync: Default::default(),
             models: RwLock::new(std::collections::HashMap::new()),
             shutdown: Arc::new(tokio::sync::Notify::new()),
             reload: Arc::new(tokio::sync::Notify::new()),
@@ -345,6 +343,11 @@ impl AppState {
             .iter()
             .map(|(id, provider)| provider_info(id, provider, None))
             .collect()
+    }
+
+    pub(crate) fn update_download_state(&self) -> genehub_proto::UpdateDownload {
+        // The Host owns signed component application. App discovery has no installer task.
+        genehub_proto::UpdateDownload::Idle
     }
 
     pub async fn settings(&self) -> Settings {
