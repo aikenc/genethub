@@ -40,7 +40,7 @@ pub(crate) struct ObjectRows<K, S, V> {
     order: BTreeMap<u64, K>,
     sorted: BTreeMap<S, K>,
     removals: VecDeque<(u64, K)>,
-    watchers: HashMap<K, Weak<Projection>>,
+    watchers: HashMap<K, Weak<tokio::sync::watch::Sender<u64>>>,
     floor: u64,
 }
 
@@ -98,19 +98,19 @@ impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
         self.latest.get(key).map(|(_, sort, _)| sort)
     }
 
-    pub(crate) fn source(&mut self, key: K) -> Arc<Projection> {
-        if let Some(source) = self.watchers.get(&key).and_then(Weak::upgrade) {
-            return source;
+    pub(crate) fn source(&mut self, key: K) -> Projection {
+        if let Some(invalidation) = self.watchers.get(&key).and_then(Weak::upgrade) {
+            return Projection { invalidation };
         }
         self.watchers.retain(|_, source| source.strong_count() > 0);
-        let source = Arc::new(Projection::default());
-        self.watchers.insert(key, Arc::downgrade(&source));
+        let source = Projection::default();
+        self.watchers.insert(key, Arc::downgrade(&source.invalidation));
         source
     }
 
     fn publish(&self, key: &K) {
-        if let Some(source) = self.watchers.get(key).and_then(Weak::upgrade) {
-            source.invalidate();
+        if let Some(invalidation) = self.watchers.get(key).and_then(Weak::upgrade) {
+            Projection { invalidation }.invalidate();
         }
     }
 
@@ -290,9 +290,15 @@ mod tests {
     fn failed_persistence_leaves_both_confirmed_projections_unchanged() {
         let mut rows = ObjectRows::default();
         let source = rows.source("session");
+        let remaining = source.clone();
+        drop(source);
+        let source = rows.source("session");
+        let unrelated = rows.source("another-session");
         let directory = Projection::default();
         directory.commit_confirmed(|| Ok("old"), |title| rows.put("session", 1, title)).unwrap();
         assert_eq!((source.revision(), directory.revision()), (1, 1));
+        assert_eq!(remaining.revision(), 1);
+        assert_eq!(unrelated.revision(), 0);
 
         let failed = directory.commit_confirmed(|| Err(anyhow!("disk full")), |title| rows.put("session", 2, title));
         assert!(failed.is_err());

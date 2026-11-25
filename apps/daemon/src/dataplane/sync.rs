@@ -88,9 +88,9 @@ pub(crate) fn before_page<T>(
 pub(super) type Objects = BTreeMap<String, Value>;
 
 /// Version and change stream for one source of durable or runtime objects.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Projection {
-    invalidation: Arc<watch::Sender<u64>>,
+    pub(super) invalidation: Arc<watch::Sender<u64>>,
 }
 
 impl Projection {
@@ -245,22 +245,6 @@ async fn invalid_view(stream: &mut ServerStream, message: impl Into<String>) -> 
     send_error(stream, 400, ErrorCode::BadRequest, message).await
 }
 
-enum Source<'a> {
-    Fixed(&'a Projection),
-    Session(Arc<Projection>),
-    Workspace(Arc<super::workspace_views::ObservedView>),
-}
-
-impl Source<'_> {
-    fn projection(&self) -> &Projection {
-        match self {
-            Self::Fixed(source) => source,
-            Self::Session(source) => source,
-            Self::Workspace(view) => &view.source,
-        }
-    }
-}
-
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     use genehub_proto::registry::{view_registration, ViewMode};
 
@@ -308,6 +292,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         };
         return invalid_view(stream, message).await;
     }
+    // The workspace lease owns the native filesystem observation for this stream.
+    let mut _workspace_lease = None;
     let source = match (&workspace, view.mode, request.watch) {
         (Some(super::workspace_views::View::FileTree { depth, .. }), _, true)
             if *depth != Some(1) =>
@@ -315,7 +301,11 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             return invalid_view(stream, "invalid workspace observation scope").await
         }
         (Some(scope), _, true) => match state.workspace_views.observe(state, scope.clone()).await {
-            Ok(Some(source)) => Some(Source::Workspace(source)),
+            Ok(Some(lease)) => {
+                let source = lease.source.clone();
+                _workspace_lease = Some(lease);
+                Some(source)
+            }
             Ok(None) => {
                 return send_error(
                     stream,
@@ -332,7 +322,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 known.len() <= 16_096 && known.iter().all(|(key, version)| key.len() <= 900 && version.len() <= 66)
             });
             if !valid { return invalid_view(stream, "invalid cached read set").await; }
-            Some(Source::Fixed(state.sessions.summary_source()))
+            Some(state.sessions.summary_source().clone())
         }
         (_, ViewMode::SessionWatch, true) => {
             let Ok(query) = serde_json::from_value::<genehub_proto::SessionQuery>(
@@ -341,7 +331,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 return invalid_view(stream, "invalid view query").await;
             };
             match state.sessions.session_source(&query.session_id).await {
-                Ok(source) => Some(Source::Session(source)),
+                Ok(source) => Some(source),
                 Err(error) => {
                     return send_error(stream, 404, ErrorCode::NotFound, error.to_string()).await
                 }
@@ -351,10 +341,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             if request.query.is_none()
                 && (mode == ViewMode::NativeWatch || mode == ViewMode::Processes && watch) =>
         {
-            Some(Source::Fixed(
-                crate::router::views::registered_projection(state, &request.scope)
-                    .expect("a registered watch supplies its source"),
-            ))
+            Some(crate::router::views::registered_projection(state, &request.scope)
+                .expect("a registered watch supplies its source").clone())
         }
         (Some(_), _, false) | (None, ViewMode::NativeRead | ViewMode::SessionWatch, false) => {
             None
@@ -373,7 +361,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 .await
         }
     };
-    let source = source.as_ref().map(Source::projection);
+    let source = source.as_ref();
     let _observation = source.filter(|_| view.mode == ViewMode::Processes).map(|source| {
         if request.known.is_some() || source.invalidation.receiver_count() == 0 {
             source.invalidate();

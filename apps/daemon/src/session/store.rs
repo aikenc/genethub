@@ -1476,7 +1476,7 @@ pub struct Store {
     /// synchronize only with scans of the same physical sessions directory.
     sweep: Arc<tokio::sync::Mutex<()>>,
     page_catalog: Arc<std::sync::Mutex<PageCatalog>>,
-    pub(super) summary_source: Arc<crate::dataplane::sync::Projection>,
+    pub(super) summary_source: crate::dataplane::sync::Projection,
 }
 
 impl Store {
@@ -2183,7 +2183,7 @@ impl Store {
         self.page_catalog.lock().ok()?.objects.get(key).cloned()
     }
 
-    pub(super) fn metadata_source(&self, key: CatalogSessionRef) -> Arc<crate::dataplane::sync::Projection> {
+    pub(super) fn metadata_source(&self, key: CatalogSessionRef) -> crate::dataplane::sync::Projection {
         self.page_catalog.lock().unwrap_or_else(|e| e.into_inner()).objects.source(key)
     }
 

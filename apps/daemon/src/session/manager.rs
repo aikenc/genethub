@@ -195,7 +195,7 @@ impl LiveMeta {
 }
 
 struct Live {
-    projection: Arc<Projection>,
+    projection: Projection,
     /// The sole execution claim. Round identity is archival and may span many
     /// of these claims. This lock never covers a call into an agent.
     execution: Mutex<Option<Execution>>,
@@ -2554,7 +2554,7 @@ impl SessionManager {
         Ok(trunk)
     }
 
-    pub(crate) async fn session_source(&self, session_id: &str) -> Result<Arc<Projection>> {
+    pub(crate) async fn session_source(&self, session_id: &str) -> Result<Projection> {
         Ok(self.live(session_id).await?.projection.clone())
     }
 
