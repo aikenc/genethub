@@ -3954,18 +3954,19 @@ mod project_home_tests {
         assert!(store.publish_catalog(
             revision, 0, observed.iter().cloned().map(|home| (home, write, None)), Some(registered.clone()),
         ).unwrap());
-        let catalog = store.catalog().unwrap();
-        let indexed: Vec<_> = catalog
-            .files
-            .values()
-            .filter_map(|entry| entry.meta.as_ref().map(|meta| meta.id.as_str()))
-            .collect();
-        assert_eq!(indexed, ["s_new"]);
-        assert!(catalog
-            .homes
-            .values()
-            .any(|home| home.seen.sessions.contains(OsStr::new("s_new"))));
-        drop(catalog);
+        {
+            let catalog = store.catalog().unwrap();
+            let indexed: Vec<_> = catalog
+                .files
+                .values()
+                .filter_map(|entry| entry.meta.as_ref().map(|meta| meta.id.as_str()))
+                .collect();
+            assert_eq!(indexed, ["s_new"]);
+            assert!(catalog
+                .homes
+                .values()
+                .any(|home| home.seen.sessions.contains(OsStr::new("s_new"))));
+        }
 
         let observed = store.fresh_metadata_scan(None).await.unwrap();
         let seen = store.catalog().unwrap().homes[&observed[0].sessions].observation_revision;

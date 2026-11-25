@@ -78,12 +78,13 @@ macro_rules! handlers {
                 },)+
                 _ => unreachable!("native views use the same registration for lookup and dispatch"),
             };
-            let mut result = result.map_err(|error| ProtocolError {
-                code: ErrorCode::Internal, message: error.to_string(),
-            })?;
+            let mut result = result.map_err(|error| protocol_failure(error.into()))?;
             let mut objects = genehub_proto::session_views::project_rows(&mut result, rows);
             if let Some(revision) = observed {
-                objects.insert("catalog.revision".into(), Value::from(revision));
+                let summary = serde_json::from_value(result.get("summary").unwrap_or(&result).clone())
+                    .map_err(|error| protocol_failure(error.into()))?;
+                let row = crate::session::manager::summary_row(summary).map_err(protocol_failure)?;
+                objects.insert("catalog.revision".into(), serde_json::json!([revision, row.version]));
             }
             objects.insert(key.into(), result);
             Ok(objects)
@@ -93,10 +94,7 @@ macro_rules! handlers {
 genehub_proto::native_sync_views!(handlers);
 
 pub(crate) fn reply_body(reply: impl serde::Serialize) -> Result<Vec<u8>, ProtocolError> {
-    serde_json::to_vec(&reply).map_err(|error| ProtocolError {
-        code: ErrorCode::Internal,
-        message: error.to_string(),
-    })
+    serde_json::to_vec(&reply).map_err(|error| protocol_failure(error.into()))
 }
 
 pub(crate) fn action_body<T: serde::Serialize>(data: T) -> Result<Vec<u8>, ProtocolError> {

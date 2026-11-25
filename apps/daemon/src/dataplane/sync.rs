@@ -5,7 +5,6 @@ use std::sync::{Arc, Weak};
 use anyhow::Result;
 use genehub_proto::{ErrorCode, ExchangeResponseHead, SyncBatch, SyncOp, SyncRead};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Mutex};
 
 use super::endpoint::{send_error, PeerServices, ServerStream};
@@ -159,7 +158,7 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     fn new(objects: Objects) -> Result<Self> {
-        let version = format!("{:x}", Sha256::digest(serde_json::to_vec(&objects)?));
+        let version = super::object_versions::object_version(&objects)?;
         Ok(Self { objects, version })
     }
 

@@ -15,7 +15,9 @@ export function fixtureTimeline(
     return read(sessionId, request).then(({ snapshot }) => {
       if (!snapshot) return snapshot;
       if (!catalogSourceSnapshot(this)) publishCatalogFixture(this, {});
-      return { ...(snapshot as TimelineSnapshot), source: this.identity?.daemonInstanceId, observation: 1 };
+      return { ...(snapshot as TimelineSnapshot), source: this.identity?.daemonInstanceId, observation: confirmationFixture(1) };
     });
   };
 }
+
+export const confirmationFixture = (revision: number) => [revision, `${"a".repeat(64)}:0`] as const;

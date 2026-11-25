@@ -594,7 +594,7 @@ fn lean_summary(summary: &mut SessionSummary) {
     }
 }
 
-fn summary_row(summary: SessionSummary) -> Result<genehub_proto::CatalogSessionRow> {
+pub(crate) fn summary_row(summary: SessionSummary) -> Result<genehub_proto::CatalogSessionRow> {
     let active = summary_is_active(&summary);
     let mut stable = summary.clone();
     stable.last_activity_at_ms = None;

@@ -1,7 +1,7 @@
 import { confirmRoundPage, historyFor, publishHistory } from "../protocol/scopes";
 import { publishCatalogFixture, setWorkbenchFixture } from "../fixtures/agent-inventory";
 import type { TimelineSnapshot, TimelineUpdate } from "../protocol/client";
-import { fixtureTimeline } from "../fixtures/timeline";
+import { confirmationFixture, fixtureTimeline } from "../fixtures/timeline";
 import { normalizeAgentPreferences, resolveTagRoute } from "./capability-preferences";
 import { fixtureAgentInventory, publishWorkspaceFixture, setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
 import { fixtureSessionPage } from "../protocol/fake-socket";
@@ -70,7 +70,7 @@ function stubClient(summary = SESSION) {
   return {
     client,
     fire: (event: TimelineUpdate) => onEvent?.(event),
-    publishSummary: (patch: Partial<SessionSummary>) => onSummary?.({ ...summary, ...patch }, false, new Map([["catalog.revision", ++observation]])),
+    publishSummary: (patch: Partial<SessionSummary>) => onSummary?.({ ...summary, ...patch }, false, new Map([["catalog.revision", confirmationFixture(++observation)]])),
   };
 }
 
@@ -2973,7 +2973,7 @@ describe("a reconnect the daemon could not fill in", () => {
        */
       resyncSayingNothingWasMissed: (nextSummary: SessionSummary, items: SessionSnapshot["items"] = []) =>
         resync?.(
-          { seq: 7, items, pendingPermissions: [], summary: nextSummary, observation: 2 } as TimelineSnapshot,
+          { seq: 7, items, pendingPermissions: [], summary: nextSummary, observation: confirmationFixture(2) } as TimelineSnapshot,
         ),
     };
   }
@@ -3035,7 +3035,7 @@ describe("a reconnect the daemon could not fill in", () => {
     setWorkbenchFixture({ client, sessions: [previous] });
 
     await useWorkbench.getState().selectSession(SESSION.id);
-    watches!(current, false, new Map([["catalog.revision", 2]]));
+    watches!(current, false, new Map([["catalog.revision", confirmationFixture(2)]]));
     repair!(initial);
     expect(readSessions(useWorkbench.getState())[0]).toBe(current);
     expect(readSessions(useWorkbench.getState())[0]?.agentId).toBe("current");
