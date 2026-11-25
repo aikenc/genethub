@@ -7,7 +7,7 @@ pub mod exec;
 pub mod file_read;
 pub mod frame;
 pub mod handshake;
-mod live;
+pub(crate) mod live;
 pub mod preview;
 mod pty;
 pub mod rtc;

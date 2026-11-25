@@ -94,7 +94,7 @@
       "description": "daemon 各业务族的状态投影、变化发现与恢复",
       "main": 28967,
       "adopted": 29138,
-      "ceiling": 28165,
+      "ceiling": 28136,
       "target": 22000
     },
     "lines.workbench-state": {
@@ -192,7 +192,7 @@
       "description": "架构清单：会话目录专用路径（handle_directory、catalog_sync、CatalogPublication、followCatalog 等）和时间线序号重放（SequencedEvent、since_seq 等）的名字在产品代码中的出现次数。v9 §3.1",
       "main": 95,
       "adopted": 96,
-      "ceiling": 19,
+      "ceiling": 17,
       "target": 0
     },
     "arch.forbiddenFiles": {
@@ -213,7 +213,7 @@
       "description": "daemon 状态族（session/workspace/devices/hooks 等）自建的 broadcast 通道类型与构造次数。状态变化只经对象存储的变化流发布",
       "main": 19,
       "adopted": 11,
-      "ceiling": 4,
+      "ceiling": 1,
       "target": 0
     }
   },

@@ -16,7 +16,7 @@ use genehub_proto::{
     Attachment, BlobOverview, BlobPayload, BlobRef, Catalog, ForkMethod, ForkTarget, ForkTransfer,
     HistoryCoverage, ImportContinuation, InputOrigin, ItemDelta, PermissionOptionKind,
     PermissionOutcome, PermissionRequest, PermissionRequestKind, ProbeState, RetrievalCapability,
-    RoundLayer, RoundLayerOutcome, RoundSummary, RoundTrunk, SequencedEvent, SessionAgentTarget,
+    RoundLayer, RoundLayerOutcome, RoundSummary, RoundTrunk, SessionAgentTarget,
     SessionArtifactBundle, SessionArtifactFile, SessionArtifactUpload, SessionContext,
     SessionEvent, SessionImportCandidate, SessionImportListing, SessionImportSource,
     SessionInspection, SessionLineage, SessionMetaPatch, SessionNarrativePage, SessionReadSource,
@@ -25,6 +25,7 @@ use genehub_proto::{
 };
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
+use crate::dataplane::live::{LiveFeed, LiveReader};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock};
 
 use super::context_seed::{
@@ -52,7 +53,6 @@ mod inbox;
 #[path = "managed_update.rs"]
 mod managed_update;
 
-const BROADCAST_CAPACITY: usize = 1024;
 const IMPORT_CANDIDATE_TTL_MS: i64 = 10 * 60 * 1000;
 /// Upper bound for one `*.batchGet` call. Abuse control, not a security
 /// boundary: keeps a single request from turning into an unbounded scan.
@@ -185,23 +185,20 @@ impl SessionProjections {
     }
 
     fn changed(&self, event: &SessionEvent) {
-        use ObservedSessionView::LatestRound;
-        let view = match event {
+        if matches!(
+            event,
             SessionEvent::TurnStarted { .. }
-            | SessionEvent::TurnCompleted { .. }
-            | SessionEvent::TurnFailed { .. }
-            | SessionEvent::TurnCanceled { .. } => LatestRound,
-            SessionEvent::Item {
-                item:
-                    TimelineItem::UserMessage { .. }
-                    | TimelineItem::AssistantMessage { .. }
-                    | TimelineItem::Reasoning { .. }
-                    | TimelineItem::ToolCall { .. },
-                ..
-            } => LatestRound,
-            _ => return,
-        };
-        self.invalidate(view);
+                | SessionEvent::TurnCompleted { .. }
+                | SessionEvent::TurnFailed { .. }
+                | SessionEvent::TurnCanceled { .. }
+                | SessionEvent::Item {
+                    item: TimelineItem::UserMessage { .. } | TimelineItem::AssistantMessage { .. }
+                        | TimelineItem::Reasoning { .. } | TimelineItem::ToolCall { .. },
+                    ..
+                }
+        ) {
+            self.invalidate(ObservedSessionView::LatestRound);
+        }
     }
 
     fn invalidate(&self, view: ObservedSessionView) {
@@ -256,7 +253,6 @@ struct Live {
     /// with the trunk's items.
     blob_refs: Mutex<HashMap<String, BlobRef>>,
     blob_hints: Mutex<HashMap<String, rounds::BlobSearchHint>>,
-    seq: AtomicU64,
     /// When this session last published anything.
     ///
     /// Reported to clients while a turn is running, and only then, so that a
@@ -266,8 +262,7 @@ struct Live {
     last_activity_ms: AtomicI64,
     /// When activity was last reported to the change log.
     activity_noted_ms: AtomicI64,
-    publish_order: std::sync::Mutex<()>,
-    events: broadcast::Sender<SequencedEvent>,
+    events: LiveFeed,
     /// Shared rather than owned so a caller can take a handle to the agent and
     /// let go of the lock before awaiting it. Everything that reaches an agent
     /// crosses a process boundary, and holding this across one of those awaits
@@ -2947,9 +2942,7 @@ impl SessionManager {
         Ok(payloads)
     }
 
-    pub(crate) async fn open_live(
-        &self, session_id: &str,
-    ) -> Result<broadcast::Receiver<SequencedEvent>> {
+    pub(crate) async fn open_live(&self, session_id: &str) -> Result<LiveReader> {
         Ok(self.live(session_id).await?.events.subscribe())
     }
 
@@ -5433,7 +5426,6 @@ impl Live {
     }
 
     fn new(meta: SessionMeta, store: Store) -> Self {
-        let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
         let pending = meta.pending_permission.clone();
         let queued = meta
             .human_continuation
@@ -5464,11 +5456,9 @@ impl Live {
             inherited_rounds: Mutex::new(None),
             blob_refs: Mutex::new(HashMap::new()),
             blob_hints: Mutex::new(HashMap::new()),
-            seq: AtomicU64::new(0),
             last_activity_ms: AtomicI64::new(0),
             activity_noted_ms: AtomicI64::new(0),
-            publish_order: Default::default(),
-            events,
+            events: LiveFeed::default(),
             agent: Mutex::new(None),
             additional_system_prompt: Mutex::new(None),
             reminded_skills: Mutex::new(HashSet::new()),
@@ -5519,7 +5509,7 @@ impl Live {
         Ok(SessionSnapshot {
             summary,
             items: self.items.lock().await.clone(),
-            seq: self.seq.load(Ordering::SeqCst),
+            seq: self.events.revision(),
             pending_permissions,
             rounds: None,
             expanded_round: None,
@@ -5530,26 +5520,17 @@ impl Live {
     }
 
     /// Order transient updates on the live connection.
-    async fn publish(&self, event: SessionEvent) -> SequencedEvent {
+    async fn publish(&self, event: SessionEvent) {
         // Every kind of event counts, deltas included: the question this
         // answers is "is anything still coming out of it", not "has it made
         // progress", which nobody outside the agent can judge.
         let now = now_ms();
-        self.last_activity_ms.store(now, Ordering::SeqCst);
+        self.last_activity_ms.fetch_max(now, Ordering::SeqCst);
         let (session_id, workspace_id) = {
             let meta = self.meta.lock().await;
             (meta.id.clone(), meta.workspace_id.clone())
         };
-        let noted = self.activity_noted_ms.load(Ordering::Relaxed);
-        if now - noted >= ACTIVITY_NOTED_EVERY_MS
-            && self
-                .activity_noted_ms
-                .compare_exchange(noted, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            self.store.note_activity(&workspace_id, &session_id);
-        }
-        if matches!(
+        let visible_activity = matches!(
             &event,
             SessionEvent::SessionStatusChanged { .. }
                 | SessionEvent::TurnStarted { .. }
@@ -5558,21 +5539,14 @@ impl Live {
                 | SessionEvent::TurnCanceled { .. }
                 | SessionEvent::PermissionRequested { .. }
                 | SessionEvent::PermissionResolved { .. }
-        ) {
-            self.store.mark_catalog_dirty(&workspace_id, &session_id);
+        );
+        if self.activity_noted_ms.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+            (visible_activity || now - previous >= ACTIVITY_NOTED_EVERY_MS).then_some(now.max(previous))
+        }).is_ok() {
+            self.store.note_activity(&workspace_id, &session_id, visible_activity);
         }
-        let _order = self.publish_order.lock().expect("session publication order");
-        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let sequenced = SequencedEvent {
-            seq,
-            session_id,
-            event,
-        };
-        // A send error only means nobody is listening, which is normal when a
-        // task runs with every client disconnected.
-        let _ = self.events.send(sequenced.clone());
-        self.projections.changed(&sequenced.event);
-        sequenced
+        self.projections.changed(&event);
+        self.events.emit(session_id, event);
     }
 
     /// Opens or continues a round for a fresh `session.send`.
@@ -10786,14 +10760,10 @@ mod tests {
     #[tokio::test]
     async fn sequence_numbers_are_dense_and_start_at_one() {
         let (live, _store_dir) = live_session(meta());
+        let mut events = live.events.subscribe();
         for index in 1..=3 {
-            let event = live
-                .publish(SessionEvent::TurnStarted {
-                    turn_id: "t".into(),
-                    started_at_ms: 1,
-                })
-                .await;
-            assert_eq!(event.seq, index);
+            live.publish(SessionEvent::TurnStarted { turn_id: "t".into(), started_at_ms: 1 }).await;
+            assert_eq!(events.recv().await.unwrap().seq, index);
         }
     }
 
@@ -11453,7 +11423,7 @@ mod tests {
         .await;
 
         let mut events = live.events.subscribe();
-        assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        assert!(matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         live.publish(SessionEvent::TurnStarted {
             turn_id: "current".into(),
             started_at_ms: 2,
@@ -11465,8 +11435,8 @@ mod tests {
     #[tokio::test]
     async fn usage_rides_along_on_turn_completion() {
         let (live, _store_dir) = live_session(meta());
-        let event = live
-            .publish(SessionEvent::TurnCompleted {
+        let mut events = live.events.subscribe();
+        live.publish(SessionEvent::TurnCompleted {
                 turn_id: "t".into(),
                 usage: Usage {
                     input_tokens: 10,
@@ -11475,7 +11445,7 @@ mod tests {
                 fork_checkpoint: None,
             })
             .await;
-        match event.event {
+        match &events.recv().await.unwrap().event {
             SessionEvent::TurnCompleted { usage, .. } => assert_eq!(usage.input_tokens, 10),
             other => panic!("unexpected {other:?}"),
         }
@@ -11518,7 +11488,7 @@ mod tests {
         }
         let mut wire = Vec::new();
         loop {
-            let event = seen.recv().await.expect("the pump is running").event;
+            let event = seen.recv().await.expect("the pump is running").event.clone();
             let ended = matches!(event, SessionEvent::TurnCompleted { .. });
             wire.push(event);
             if ended {
@@ -12128,7 +12098,7 @@ mod tests {
         let live = sessions.live("s1").await.unwrap();
         // Match the production adapter buffer: pagination tests deliberately
         // send more than 64 events and are not overflow tests.
-        let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (events, _) = broadcast::channel(1024);
         let turn_ids = Arc::new(AtomicU64::new(0));
         *live.agent.lock().await = Some(Arc::new(FakeSession::sharing(
             events.clone(),
@@ -12165,7 +12135,7 @@ mod tests {
     }
 
     /// The session states a call published, including a failed handover.
-    fn statuses(seen: &mut broadcast::Receiver<SequencedEvent>) -> Vec<SessionStatus> {
+    fn statuses(seen: &mut LiveReader) -> Vec<SessionStatus> {
         let mut out = Vec::new();
         while let Ok(event) = seen.try_recv() {
             match event.event {
@@ -12196,7 +12166,7 @@ mod tests {
 
         let mut published = Vec::new();
         while let Ok(event) = seen.try_recv() {
-            published.push(event.event);
+            published.push(event.event.clone());
         }
         let busy = published
             .iter()
@@ -13845,7 +13815,7 @@ mod tests {
 
         let turn_summary_stats;
         loop {
-            let event = seen.recv().await.unwrap().event;
+            let event = seen.recv().await.unwrap().event.clone();
             if let SessionEvent::Item {
                 item: TimelineItem::TurnSummary { stats, .. },
                 ..

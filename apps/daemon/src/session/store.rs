@@ -2320,19 +2320,16 @@ impl Store {
         errors
     }
 
-    pub(super) fn mark_catalog_dirty(&self, workspace: &str, session: &str) {
-        self.note_activity(workspace, session);
-        self.summary_source.invalidate();
-    }
-
-    /// A running session published something. Only change cursors care: the
-    /// catalog itself does not change, so nothing is woken.
-    pub(super) fn note_activity(&self, workspace: &str, session: &str) {
+    /// Track activity and wake the directory only for visible state changes.
+    pub(super) fn note_activity(&self, workspace: &str, session: &str, visible: bool) {
         if let Ok(mut cache) = self.page_catalog.lock() {
             cache.changes.touch(genehub_proto::CatalogSessionRef {
                 workspace_id: workspace.into(),
                 id: session.into(),
             });
+        }
+        if visible {
+            self.summary_source.invalidate();
         }
     }
 
@@ -4649,7 +4646,7 @@ mod project_home_tests {
         store
             .save_meta(&titled("s_b", "edited", root.path()))
             .unwrap();
-        store.mark_catalog_dirty("w1", "s_c");
+        store.note_activity("w1", "s_c", true);
         store.delete("w1", "s_a").unwrap();
         let next = store
             .catalog_changes(&scope, Some((&quiet.token, quiet.seq)), 50)
