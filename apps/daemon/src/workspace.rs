@@ -542,15 +542,7 @@ impl Workspaces {
         if stale.is_empty() {
             return Ok(0);
         }
-        let mut next = config.clone();
-        for saved in &mut next.workspaces {
-            if stale.contains(&saved.id) {
-                saved.removed = true;
-            }
-        }
-        next.agent_spaces
-            .retain(|space| !stale.contains(&space.workspace_id));
-        self.commit_removal(&mut entries, &mut config, next, &stale)?;
+        self.commit_removal(&mut entries, &mut config, &stale, true)?;
         Ok(stale.len())
     }
 
@@ -1313,58 +1305,54 @@ impl Workspaces {
         for folder in &mut candidate.folders {
             folder.root_handle = next.ensure_workspace_root(&folder.root);
         }
-        if let Some(existing) = existing_project(&entries, &candidate).cloned() {
+        let catalog_changed = if let Some(existing) = existing_project(&entries, &candidate) {
             anyhow::ensure!(
                 restore_removed || !existing.removed,
                 "workspace was removed during discovery"
             );
-            let mut updated = candidate;
-            updated.id = existing.id.clone();
-            // The label belongs to the durable project identity, not whichever
-            // folder/workspace-file view most recently opened it. In particular,
-            // switching views must not erase a name the user chose; however,
-            // an explicit name or `agent-space.genet.json` `name` is the Space's
-            // declared name and updates any earlier placeholder (like "expert").
-            updated.name = explicit_or_descriptor_name.unwrap_or_else(|| existing.name.clone());
-            updated.removed = false;
-            if updated == existing {
-                return Ok(self.describe_with_space(&existing, &config));
+            candidate.id = existing.id.clone();
+            // The project label survives switching between a folder and a
+            // .code-workspace view. A declared Space name can replace it.
+            candidate.name = explicit_or_descriptor_name.unwrap_or_else(|| existing.name.clone());
+            candidate.removed = false;
+            if &candidate == existing {
+                return Ok(self.describe_with_space(existing, &config));
             }
+            existing.removed
+                || existing.name != candidate.name
+                || existing.is_git_repo != candidate.is_git_repo
+        } else {
+            next.workspaces.push(candidate.clone());
+            true
+        };
+        self.commit_project(&mut entries, &mut config, next, candidate, catalog_changed)
+    }
 
-            // Refreshing the roots of a project it already knows is not a catalogue change: the identity is
-            // unchanged, so clients do not need to re-list their workspaces.
-            let catalog_changed = existing.removed
-                || existing.name != updated.name
-                || existing.is_git_repo != updated.is_git_repo;
-            let saved = next
-                .workspaces
-                .iter_mut()
-                .find(|entry| entry.id == existing.id)
-                .ok_or_else(|| anyhow!("workspace {} is missing from config", existing.id))?;
-            *saved = updated.clone();
-            if catalog_changed {
-                next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
-            }
+    fn commit_project(
+        &self,
+        entries: &mut HashMap<String, WorkspaceEntry>,
+        config: &mut Config,
+        mut next: Config,
+        entry: WorkspaceEntry,
+        catalog_changed: bool,
+    ) -> Result<WorkspaceInfo> {
+        let saved = next
+            .workspaces
+            .iter_mut()
+            .find(|saved| saved.id == entry.id)
+            .ok_or_else(|| anyhow!("workspace {} is missing from config", entry.id))?;
+        *saved = entry.clone();
+        if catalog_changed {
+            next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
+        }
+        self.projection.commit(|| {
             next.save(&self.config_path)?;
             *config = next;
-            attach_project_home(&self.homes, &updated);
-            entries.insert(updated.id.clone(), updated.clone());
-            self.projection.invalidate();
-            return Ok(self.describe_with_space(&updated, &config));
-        }
-
-        let entry = candidate;
-        next.workspaces.push(entry.clone());
-        next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
-        // Publish to memory only after the durable snapshot exists. Otherwise
-        // the background Hub sync could upload a revision that restart loses.
-        next.save(&self.config_path)?;
-        *config = next;
-        attach_project_home(&self.homes, &entry);
-        entries.insert(entry.id.clone(), entry.clone());
-        self.projection.invalidate();
-
-        Ok(self.describe_with_space(&entry, &config))
+            attach_project_home(&self.homes, &entry);
+            entries.insert(entry.id.clone(), entry.clone());
+            Ok(())
+        })?;
+        Ok(self.describe_with_space(&entry, config))
     }
 
     /// The saved workspace file is the source of folder membership. Serialize
@@ -1429,28 +1417,16 @@ impl Workspaces {
         for folder in &mut updated.folders {
             folder.root_handle = next.ensure_workspace_root(&folder.root);
         }
-        *next
-            .workspaces
-            .iter_mut()
-            .find(|entry| entry.id == id)
-            .ok_or_else(|| anyhow!("workspace missing from config"))? = updated.clone();
-        if updated != existing {
-            next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
-        }
+        let catalog_changed = updated != existing;
         if body != original {
             replace_workspace_file(path, &original, &body)?;
         }
-        if let Err(error) = next.save(&self.config_path) {
-            if body != original {
-                replace_workspace_file(path, &body, &original)
-                    .context("registry save failed; workspace file rollback also failed")?;
-            }
-            return Err(error);
+        let committed = self.commit_project(&mut entries, &mut config, next, updated, catalog_changed);
+        if committed.is_err() && body != original {
+            replace_workspace_file(path, &body, &original)
+                .context("registry save failed; workspace file rollback also failed")?;
         }
-        *config = next;
-        entries.insert(id.to_owned(), updated.clone());
-        self.projection.invalidate();
-        Ok(self.describe_with_space(&updated, &config))
+        committed
     }
 
     /// Snapshot the active registration subtree before checking session activity.
@@ -1474,24 +1450,30 @@ impl Workspaces {
             if planned != checked {
                 anyhow::bail!("project membership changed; refresh and retry removal");
             }
-            let mut next = config.clone();
-            for id in &planned {
-                let saved = next
-                    .workspaces
-                    .iter_mut()
-                    .find(|entry| entry.id == *id)
-                    .ok_or_else(|| anyhow!("workspace {id} is missing from config"))?;
-                saved.removed = true;
-            }
-            self.commit_removal(&mut entries, &mut config, next, &planned)?;
+            self.commit_removal(&mut entries, &mut config, &planned, false)?;
         }
         Ok(planned)
     }
 
     fn commit_removal(
-        &self, entries: &mut HashMap<String, WorkspaceEntry>, config: &mut Config,
-        mut next: Config, removed: &[String],
+        &self,
+        entries: &mut HashMap<String, WorkspaceEntry>,
+        config: &mut Config,
+        removed: &[String],
+        discard_registrations: bool,
     ) -> Result<()> {
+        let mut next = config.clone();
+        for id in removed {
+            let saved = next
+                .workspaces
+                .iter_mut()
+                .find(|entry| entry.id == *id)
+                .ok_or_else(|| anyhow!("workspace {id} is missing from config"))?;
+            saved.removed = true;
+        }
+        if discard_registrations {
+            next.agent_spaces.retain(|space| !removed.contains(&space.workspace_id));
+        }
         next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
         self.projection.commit(|| {
             next.save(&self.config_path)?;
@@ -1587,20 +1569,8 @@ impl Workspaces {
         updated.name = name;
 
         let mut config = self.config.write().await;
-        let mut next = config.clone();
-        let saved = next
-            .workspaces
-            .iter_mut()
-            .find(|entry| entry.id == id)
-            .ok_or_else(|| anyhow!("workspace {id} is missing from config"))?;
-        saved.name = updated.name.clone();
-        next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
-        next.save(&self.config_path)?;
-        *config = next;
-        entries.insert(id.to_string(), updated.clone());
-        self.projection.invalidate();
-
-        Ok(self.describe_with_space(&updated, &config))
+        let next = config.clone();
+        self.commit_project(&mut entries, &mut config, next, updated, true)
     }
 
     /// One directory is one project. A leftover folder entry and a
@@ -1640,22 +1610,9 @@ impl Workspaces {
         }
 
         let mut config = self.config.write().await;
-        let mut next = config.clone();
-        for id in extras {
-            if let Some(entry) = entries.get_mut(&id) {
-                entry.removed = true;
-            }
-            if let Some(saved) = next.workspaces.iter_mut().find(|entry| entry.id == id) {
-                saved.removed = true;
-            }
-            self.homes.detach(&id);
+        if let Err(error) = self.commit_removal(entries, &mut config, &extras, false) {
+            tracing::warn!(%error, "could not reconcile duplicate workspace registrations");
         }
-        next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
-        if next.save(&self.config_path).is_err() {
-            return;
-        }
-        *config = next;
-        self.projection.invalidate();
     }
 }
 
@@ -3089,13 +3046,19 @@ mod tests {
             ],
             ..Config::default()
         }));
-        let spaces = Workspaces::new(
-            config,
-            dir.path().join("config.json"),
-            WorkspaceHomes::default(),
-        );
+        let config_path = dir.path().join("config.json");
+        let spaces = Workspaces::new(config.clone(), config_path.clone(), WorkspaceHomes::default());
+        let changes = spaces.projection.subscribe();
+        crate::config::fail_next_private_save(&config_path);
         spaces.load().await;
+        assert_eq!(spaces.list().await.len(), 2);
+        assert!(spaces.homes.root("w_folderaaaaaaaa").is_ok());
+        assert_eq!(config.read().await.workspace_catalog_revision, 0);
+        assert!(!changes.has_changed().unwrap());
 
+        spaces.load().await;
+        assert!(spaces.homes.root("w_folderaaaaaaaa").is_err());
+        assert!(changes.has_changed().unwrap());
         let listed = spaces.list().await;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "w_filebbbbbbbbbb");
