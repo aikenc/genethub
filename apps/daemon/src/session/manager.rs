@@ -6541,18 +6541,11 @@ async fn pump_events(
         }
 
         activity::observe(&live, &event).await;
-        if let SessionEvent::TurnProgress { turn_id, usage } = &event {
-            token_usage::merge_progress(live_usage.entry(turn_id.clone()).or_default(), usage);
-            if let Some(merged) = live_usage.get(turn_id) {
-                live.llm_rounds
-                    .lock()
-                    .await
-                    .observe(turn_id, merged.llm_rounds as u32);
-                event = SessionEvent::TurnProgress {
-                    turn_id: turn_id.clone(),
-                    usage: merged.clone(),
-                };
-            }
+        if let SessionEvent::TurnProgress { turn_id, usage } = &mut event {
+            let merged = live_usage.entry(turn_id.clone()).or_default();
+            token_usage::merge_progress(merged, usage);
+            live.llm_rounds.lock().await.observe(turn_id, merged.llm_rounds as u32);
+            *usage = merged.clone();
         }
         let tool_progress =
             token_usage::record_tool_output(&event, &mut live_usage, &mut counted_tools);
@@ -6615,104 +6608,81 @@ async fn pump_events(
             }
         }
 
-        match &event {
-            SessionEvent::TurnStarted { .. } => {
-                diagnostics.record("agent", "turn", "started", None)
+        let terminal = match &mut event {
+            SessionEvent::TurnStarted { turn_id, started_at_ms } => {
+                diagnostics.record("agent", "turn", "started", None);
+                if *started_at_ms <= 0 {
+                    *started_at_ms = now_ms();
+                }
+                let mut meta = live.meta.lock().await;
+                turns.entry(turn_id.clone())
+                    .and_modify(|turn| turn.started_at_ms = *started_at_ms)
+                    .or_insert_with(|| TrackedTurn {
+                        started_at_ms: *started_at_ms,
+                        tools: HashSet::new(),
+                        agent_id: meta.agent_id.clone(),
+                        model_id: meta.model_id.clone(),
+                    });
+                meta.open_turn = Some(OpenTurnMarker {
+                    turn_id: turn_id.clone(),
+                    agent_id: meta.agent_id.clone(),
+                    model_id: meta.model_id.clone(),
+                    started_at_ms: *started_at_ms,
+                    first_event_at_ms: None,
+                });
+                if let Err(error) = meta.save(&live.store) {
+                    tracing::warn!("could not record the open turn {turn_id}: {error}");
+                }
+                false
             }
-            SessionEvent::TurnCompleted { .. } => diagnostics.record("agent", "turn", "ok", None),
+            SessionEvent::TurnCompleted { .. } => {
+                diagnostics.record("agent", "turn", "ok", None);
+                true
+            }
             SessionEvent::TurnFailed { error, .. } => {
-                diagnostics.record("agent", "turn", "error", Some(turn_error_code(error.code)))
+                diagnostics.record("agent", "turn", "error", Some(turn_error_code(error.code)));
+                true
             }
             SessionEvent::TurnCanceled { .. } => {
-                diagnostics.record("agent", "turn", "canceled", None)
+                diagnostics.record("agent", "turn", "canceled", None);
+                true
             }
-            _ => {}
-        }
-
-        if let SessionEvent::TurnStarted {
-            turn_id,
-            started_at_ms,
-        } = &mut event
-        {
-            if *started_at_ms <= 0 {
-                *started_at_ms = now_ms();
-            }
-            let (agent_id, model_id) = {
-                let meta = live.meta.lock().await;
-                (meta.agent_id.clone(), meta.model_id.clone())
-            };
-            turns
-                .entry(turn_id.clone())
-                .and_modify(|turn| turn.started_at_ms = *started_at_ms)
-                .or_insert_with(|| TrackedTurn {
-                    started_at_ms: *started_at_ms,
-                    tools: HashSet::new(),
-                    agent_id,
-                    model_id,
-                });
-            // Nothing has been produced yet, and that is the point: a turn
-            // that never answers used to leave no trace at all.
+            _ => false,
+        };
+        let responds = matches!(
+            event,
+            SessionEvent::Item { .. } | SessionEvent::ItemDelta { .. } | SessionEvent::TurnProgress { .. }
+        );
+        // Preserve when the first response and the terminal arrived beside
+        // the conversation. Subsequent updates leave the durable marker alone.
+        if let Some(turn_id) = event_turn_id(&event).filter(|_| terminal || responds) {
             let mut meta = live.meta.lock().await;
-            meta.open_turn = Some(OpenTurnMarker {
-                turn_id: turn_id.clone(),
-                agent_id: meta.agent_id.clone(),
-                model_id: meta.model_id.clone(),
-                started_at_ms: *started_at_ms,
-                first_event_at_ms: None,
-            });
-            if let Err(error) = meta.save(&live.store) {
-                tracing::warn!("could not record the open turn {turn_id}: {error}");
-            }
-        }
-
-        // The first thing the agent says about this turn, whenever that is,
-        // and the turn's ending: both belong beside the conversation, not only
-        // in a log that a later rotation can take away.
-        if let Some(turn_id) = event_turn_id(&event) {
-            let ended = matches!(
-                &event,
-                SessionEvent::TurnCompleted { .. }
-                    | SessionEvent::TurnFailed { .. }
-                    | SessionEvent::TurnCanceled { .. }
-            );
-            let response = matches!(
-                &event,
-                SessionEvent::Item { .. }
-                    | SessionEvent::ItemDelta { .. }
-                    | SessionEvent::TurnProgress { .. }
-            );
-            let mut meta = live.meta.lock().await;
-            let mut changed = false;
-            if let Some(open) = meta
-                .open_turn
-                .as_mut()
-                .filter(|open| open.turn_id == turn_id)
-            {
-                if ended {
+            if meta.open_turn.as_ref().is_some_and(|open| open.turn_id == turn_id
+                && (terminal || open.first_event_at_ms.is_none())) {
+                if terminal {
                     meta.open_turn = None;
-                    changed = true;
-                } else if response && open.first_event_at_ms.is_none() {
+                } else if let Some(open) = meta.open_turn.as_mut() {
                     open.first_event_at_ms = Some(now_ms());
-                    changed = true;
                 }
-            }
-            if changed {
                 if let Err(error) = meta.save(&live.store) {
                     tracing::warn!("could not update the open turn {turn_id}: {error}");
                 }
             }
         }
         if let SessionEvent::Item { turn_id, item } = &event {
-            let (agent_id, model_id) = {
-                let meta = live.meta.lock().await;
-                (meta.agent_id.clone(), meta.model_id.clone())
+            use std::collections::hash_map::Entry;
+            let entry = match turns.entry(turn_id.clone()) {
+                Entry::Occupied(tracked) => tracked.into_mut(),
+                Entry::Vacant(entry) => {
+                    let meta = live.meta.lock().await;
+                    entry.insert(TrackedTurn {
+                        started_at_ms: now_ms(),
+                        tools: HashSet::new(),
+                        agent_id: meta.agent_id.clone(),
+                        model_id: meta.model_id.clone(),
+                    })
+                }
             };
-            let entry = turns.entry(turn_id.clone()).or_insert_with(|| TrackedTurn {
-                started_at_ms: now_ms(),
-                tools: HashSet::new(),
-                agent_id,
-                model_id,
-            });
             collect_tool_ids(item, &mut entry.tools);
         }
 
@@ -6788,16 +6758,7 @@ async fn pump_events(
             }
             _ => {}
         }
-        if matches!(
-            event,
-            SessionEvent::TurnCompleted { .. }
-                | SessionEvent::TurnFailed { .. }
-                | SessionEvent::TurnCanceled { .. }
-                | SessionEvent::Item {
-                    item: TimelineItem::Compaction { .. },
-                    ..
-                }
-        ) {
+        if terminal || matches!(event, SessionEvent::Item { item: TimelineItem::Compaction { .. }, .. }) {
             // A compaction persists and releases its closing trunk immediately.
             // Its blob references must already be durable, just as at turn end.
             flush_blob_writer(&blob_sender).await;
@@ -6895,7 +6856,7 @@ async fn pump_events(
         let consultation = owner
             .as_ref()
             .is_some_and(|execution| execution.consultation);
-        if !consultation && live.meta.lock().await.pending_permission.is_some() {
+        if terminal && !consultation && live.meta.lock().await.pending_permission.is_some() {
             event = match event {
                 SessionEvent::TurnCompleted { turn_id, .. }
                 | SessionEvent::TurnFailed { turn_id, .. } => {
@@ -6904,12 +6865,6 @@ async fn pump_events(
                 other => other,
             };
         }
-        let terminal = matches!(
-            event,
-            SessionEvent::TurnCompleted { .. }
-                | SessionEvent::TurnFailed { .. }
-                | SessionEvent::TurnCanceled { .. }
-        );
         if terminal {
             let cumulative = live.llm_rounds.lock().await.cumulative();
             let last_item = live.open_trunk_items.lock().await.last().cloned();
