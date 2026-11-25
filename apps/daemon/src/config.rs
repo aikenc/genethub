@@ -302,6 +302,19 @@ pub(crate) struct LegacyPipeSpaceEntry {
 }
 
 impl Config {
+    pub(crate) fn commit(
+        &mut self,
+        path: &Path,
+        next: Self,
+        source: &crate::dataplane::sync::Projection,
+        after: impl FnOnce(),
+    ) -> Result<()> {
+        source.commit_confirmed(|| next.save(path).map(|()| next), |saved| {
+            *self = saved;
+            after();
+        })
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
             Ok(raw) => {

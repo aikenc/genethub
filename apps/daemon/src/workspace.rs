@@ -859,14 +859,7 @@ impl Workspaces {
     }
 
     pub async fn get(&self, id: &str) -> Result<WorkspaceEntry> {
-        let entry = self
-            .entries
-            .read()
-            .await
-            .get(id)
-            .filter(|entry| !entry.removed)
-            .cloned()
-            .ok_or_else(|| anyhow!("no such workspace: {id}"))?;
+        let entry = registered_entry(&*self.entries.read().await, id)?.clone();
         hydrate_entry(entry, &self.config.read().await.workspace_roots)
     }
 
@@ -879,11 +872,7 @@ impl Workspaces {
     /// The project DCG entry, refusing a child Space as the entry point.
     pub async fn project_entry(&self, id: &str) -> Result<WorkspaceEntry> {
         let entries = self.entries.read().await;
-        let entry = entries
-            .get(id)
-            .filter(|entry| !entry.removed)
-            .cloned()
-            .ok_or_else(|| anyhow!("no such workspace: {id}"))?;
+        let entry = registered_entry(&entries, id)?.clone();
         let config = self.config.read().await;
         if let Some(space) = config
             .agent_spaces
@@ -940,10 +929,7 @@ impl Workspaces {
             }
         }
         guarded?;
-        let entry = entries
-            .get(workspace_id)
-            .filter(|entry| !entry.removed)
-            .ok_or_else(|| anyhow!("no such workspace: {workspace_id}"))?;
+        let entry = registered_entry(&entries, workspace_id)?;
         let current = existing_or_unregistered(&config, workspace_id);
         if current.revision != expected_revision {
             anyhow::bail!(
@@ -975,9 +961,7 @@ impl Workspaces {
                 next.agent_space_receipts.pop_front();
             }
         }
-        next.save(&self.config_path)?;
-        *config = next;
-        self.projection.invalidate();
+        config.commit(&self.config_path, next, &self.projection, || {})?;
         Ok(workspace)
     }
 
@@ -1302,13 +1286,10 @@ impl Workspaces {
         if catalog_changed {
             next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
         }
-        self.projection.commit_confirmed(|| {
-            next.save(&self.config_path)?;
-            *config = next;
+        config.commit(&self.config_path, next, &self.projection, || {
             attach_project_home(&self.homes, &entry);
             entries.insert(entry.id.clone(), entry.clone());
-            Ok(())
-        }, |_| {})?;
+        })?;
         Ok(self.describe_with_space(&entry, config))
     }
 
@@ -1318,11 +1299,7 @@ impl Workspaces {
         let root = crate::guest_paths::guest_path(requested).canonicalize()?;
         anyhow::ensure!(root.is_dir(), "the new root must be a directory");
         let mut entries = self.entries.write().await;
-        let existing = entries
-            .get(id)
-            .filter(|entry| !entry.removed)
-            .cloned()
-            .ok_or_else(|| anyhow!("no such workspace: {id}"))?;
+        let existing = registered_entry(&entries, id)?.clone();
         let path = existing
             .workspace_file
             .as_ref()
@@ -1432,17 +1409,14 @@ impl Workspaces {
             next.agent_spaces.retain(|space| !removed.contains(&space.workspace_id));
         }
         next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
-        self.projection.commit_confirmed(|| {
-            next.save(&self.config_path)?;
-            *config = next;
+        config.commit(&self.config_path, next, &self.projection, || {
             for id in removed {
                 if let Some(entry) = entries.get_mut(id) {
                     entry.removed = true;
                 }
                 self.homes.detach(id);
             }
-            Ok(())
-        }, |_| {})
+        })
     }
 
     /// Records, durably and before anything is stopped, that the user
@@ -1512,12 +1486,7 @@ impl Workspaces {
         }
 
         let mut entries = self.entries.write().await;
-        let entry = entries
-            .get(id)
-            .ok_or_else(|| anyhow!("no such workspace: {id}"))?;
-        if entry.removed {
-            return Err(anyhow!("no such workspace: {id}"));
-        }
+        let entry = registered_entry(&entries, id)?;
         if entry.name == name {
             let config = self.config.read().await;
             return Ok(self.describe_with_space(entry, &config));
@@ -1571,6 +1540,11 @@ impl Workspaces {
             tracing::warn!(%error, "could not reconcile duplicate workspace registrations");
         }
     }
+}
+
+fn registered_entry<'a>(entries: &'a HashMap<String, WorkspaceEntry>, id: &str) -> Result<&'a WorkspaceEntry> {
+    entries.get(id).filter(|entry| !entry.removed)
+        .ok_or_else(|| anyhow!("no such workspace: {id}"))
 }
 
 fn removal_ids(

@@ -180,10 +180,7 @@ pub async fn configure(
         .checked_add(1)
         .ok_or_else(|| anyhow!("file access revision exhausted"))?;
     let receipt = info(&next);
-    state.workspaces.projection.commit_confirmed(
-        || next.save(&state.paths.config_file()).map(|()| next),
-        |saved| *config = saved,
-    )?;
+    config.commit(&state.paths.config_file(), next, &state.workspaces.projection, || {})?;
     Ok(receipt)
 }
 

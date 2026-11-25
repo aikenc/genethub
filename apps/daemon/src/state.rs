@@ -378,13 +378,15 @@ impl AppState {
         let mut current = self.config.write().await;
         let mut next = current.clone();
         update(&mut next)?;
-        next.save(&self.paths.config_file())?;
-        *current = next;
-        self.settings_sync.invalidate();
-        if agents_changed {
-            self.registry.projection.view.invalidate();
-        }
-        Ok(())
+        self.commit_settings(&mut current, next, agents_changed)
+    }
+
+    pub(crate) fn commit_settings(&self, current: &mut Config, next: Config, agents_changed: bool) -> Result<()> {
+        current.commit(&self.paths.config_file(), next, &self.settings_sync, || {
+            if agents_changed {
+                self.registry.projection.view.invalidate();
+            }
+        })
     }
 
     pub async fn set_agent_preferences(
