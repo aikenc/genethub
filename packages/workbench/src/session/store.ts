@@ -1294,59 +1294,32 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     const state = get();
     const preferences = preferencesFor(state);
     const tags = normalizeGroupedTags(filterTags, preferences).slice(0, 4);
-    const runtimeValues = definedRuntimeValues(target.runtimeValues);
-    const exact: SessionAgentTarget = { ...target, runtimeValues };
-    const remembered = withRuntimePreference(
-      withSelectedTags(preferences, tags),
-      target.agentId,
-      {
-        effortId: target.effortId,
-        fast: target.fast,
-        modeId: target.modeId,
-        runtimeValues,
-      },
-    );
+    const runtime = runtimeFields(target);
+    const { agentId, effortId, modeId, fast } = target;
+    const exact = { ...target, runtimeValues: runtime.runtimeValues };
+    const remembered = withRuntimePreference(withSelectedTags(preferences, tags), agentId,
+      { effortId, fast, modeId, runtimeValues: runtime.runtimeValues });
     if (state.draft) {
-      onDraft(get, set, {
-        tags,
-        agentId: target.agentId,
-        modelId: target.modelId ?? null,
-        modeId: target.modeId ?? null,
-        effortId: target.effortId ?? null,
-        fast: target.fast ?? null,
-        runtimeValues,
-      });
+      onDraft(get, set, { tags, agentId: target.agentId, ...runtime });
       await get().setAgentPreferences(remembered);
       return;
     }
     const sessionId = state.activeSessionId;
     if (!sessionId) return;
-    const session = readSessions(state).find((entry) => entry.id === sessionId);
-    if (
-      session &&
-      session.agentId === target.agentId &&
-      (target.modelId != null || session.modelId == null)
-    ) {
-      // Same Agent on a live session: the daemon retargets model, mode,
-      // effort and runtime axes without rebinding the Agent-native context,
-      // so these are safe while a turn runs and land on the next turn. A
-      // cross-Agent pick — or clearing a model the session still has — has to
-      // keep waiting for the turn to finish, which is the switchAgent path.
-      if (target.modelId != null && target.modelId !== session.modelId) {
-        await get().setModel(target.modelId);
+    const session = readSessions(state).find(entry => entry.id === sessionId);
+    if (session?.agentId === target.agentId && (target.modelId != null || session.modelId == null)) {
+      // Native controls still run in order. Save the complete machine preference once.
+      const current = () => activeStore().getState().client === state.client && get().activeSessionId === sessionId;
+      for (const key of ["modelId", "modeId", "effortId"] as const) {
+        const value = target[key];
+        if (!current()) return;
+        if (value != null && value !== session[key]) await configureRuntime(get, set, key, value, false);
       }
-      if (target.modeId != null && target.modeId !== session.modeId) {
-        await get().setMode(target.modeId);
+      for (const [axisId, valueId] of Object.entries(runtime.runtimeValues)) {
+        if (!current()) return;
+        if (session.runtimeValues?.[axisId] !== valueId) await configureAxis(get, set, axisId, valueId, false);
       }
-      if (target.effortId != null && target.effortId !== session.effortId) {
-        await get().setEffort(target.effortId);
-      }
-      for (const [axisId, valueId] of Object.entries(runtimeValues)) {
-        if (session.runtimeValues?.[axisId] !== valueId) {
-          await get().setRuntimeAxis(axisId, valueId);
-        }
-      }
-      await get().setAgentPreferences(remembered);
+      if (current()) await get().setAgentPreferences(remembered);
       return;
     }
     const summary = await asked(set, () =>
@@ -1395,23 +1368,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
   setEffort: effortId => configureRuntime(get, set, "effortId", effortId),
   setFast: fast => configureRuntime(get, set, "fast", fast),
 
-  async setRuntimeAxis(axisId, valueId) {
-    const { activeSessionId: sessionId, draft } = get();
-    const change = { runtimeValues: { [axisId]: valueId } };
-    if (!sessionId) {
-      if (!draft) return;
-      onDraft(get, set, { runtimeValues: { ...draft.runtimeValues, ...change.runtimeValues } });
-    } else if (!await switchRuntime<string | undefined>(get, set, { sessionId, axisId, valueId }, {
-      value: valueId,
-      read: timeline => timeline.runtimeValues[axisId],
-      write: (timeline, value) => ({
-        runtimeValues: value === undefined
-          ? omit(timeline.runtimeValues, axisId)
-          : { ...timeline.runtimeValues, [axisId]: value },
-      }),
-    })) return;
-    await rememberMachineRuntime(get, change);
-  },
+  setRuntimeAxis: (axisId, valueId) => configureAxis(get, set, axisId, valueId),
 
   async renameSession(sessionId, title) {
     title = title.trim();
@@ -2095,7 +2052,7 @@ function onDraft(get: () => WorkbenchState, set: Setter, change: Partial<Draft>)
  * write. A refusal restores the previous value while this choice is still current.
  */
 async function configureRuntime<K extends "modelId" | "modeId" | "effortId" | "fast">(
-  get: () => WorkbenchState, set: Setter, key: K, value: TimelineState[K],
+  get: () => WorkbenchState, set: Setter, key: K, value: TimelineState[K], remember = true,
 ): Promise<void> {
   const { activeSessionId: sessionId } = get();
   const change = { [key]: value };
@@ -2105,7 +2062,27 @@ async function configureRuntime<K extends "modelId" | "modeId" | "effortId" | "f
     read: timeline => timeline[key],
     write: (_timeline, next) => ({ [key]: next }),
   })) return;
-  if (key !== "modelId") await rememberMachineRuntime(get, change);
+  if (remember && key !== "modelId") await rememberMachineRuntime(get, change);
+}
+
+async function configureAxis(
+  get: () => WorkbenchState, set: Setter, axisId: string, valueId: string, remember = true,
+): Promise<void> {
+  const { activeSessionId: sessionId, draft } = get();
+  const change = { runtimeValues: { [axisId]: valueId } };
+  if (!sessionId) {
+    if (!draft) return;
+    onDraft(get, set, { runtimeValues: { ...draft.runtimeValues, ...change.runtimeValues } });
+  } else if (!await switchRuntime<string | undefined>(get, set, { sessionId, axisId, valueId }, {
+    value: valueId,
+    read: timeline => timeline.runtimeValues[axisId],
+    write: (timeline, value) => ({
+      runtimeValues: value === undefined
+        ? omit(timeline.runtimeValues, axisId)
+        : { ...timeline.runtimeValues, [axisId]: value },
+    }),
+  })) return;
+  if (remember) await rememberMachineRuntime(get, change);
 }
 
 async function switchRuntime<T>(

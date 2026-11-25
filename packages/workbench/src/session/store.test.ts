@@ -2010,15 +2010,38 @@ describe("machine-global model selection", () => {
       { sessionId: "s1", effortId: "high" },
       { sessionId: "s1", axisId: "verbosity", valueId: "brief" },
     ]);
-    const preferencesWrite = [...calls]
-      .filter((request) => request.type === "settings.setAgentPreferences")
-      .at(-1)?.payload as AgentSelectionPreferences;
-    expect(preferencesWrite.selectedTags).toEqual(["Pro"]);
+    const preferencesWrites = calls.filter(request => request.type === "settings.setAgentPreferences");
+    expect(preferencesWrites).toHaveLength(1);
+    expect(preferencesWrites[0]?.payload).toMatchObject({ selectedTags: ["Pro"] });
     expect(timelineOf(useWorkbench.getState())).toMatchObject({
       modelId: "gpt-5.7",
       effortId: "high",
       runtimeValues: { verbosity: "brief" },
     });
+  });
+
+  it("stops applying one model pick when the user switches to another session", async () => {
+    let accept!: () => void;
+    const paused = new Promise<null>(resolve => { accept = () => resolve(null); });
+    const act = vi.fn(() => paused);
+    const client = { act } as unknown as Client;
+    setAgentFixtureState({
+      agents: [codex],
+      client,
+      sessions: [{ ...SESSION, agentId: "codex", modelId: "gpt-5.6-sol", effortId: "medium" }],
+      activeSessionId: SESSION.id,
+      activeWorkspaceId: "w1",
+      draft: null,
+    });
+
+    const choosing = useWorkbench.getState().setAgentTarget({
+      agentId: "codex", modelId: "gpt-5.7", effortId: "high", runtimeValues: {},
+    }, ["Pro"]);
+    expect(act).toHaveBeenCalledWith("session.configure", { sessionId: SESSION.id, modelId: "gpt-5.7" });
+    useWorkbench.setState({ activeSessionId: "s-other" });
+    accept();
+    await choosing;
+    expect(act).toHaveBeenCalledTimes(1);
   });
 
   it("migrates an existing non-image conversation before its next image", async () => {
