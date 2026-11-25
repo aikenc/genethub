@@ -444,6 +444,7 @@ impl Workspaces {
             })
             .collect();
         let mut directories = discovery.observed_descriptors;
+        let marker_revision = self.projection.revision();
         let mut terminations = HashMap::new();
         let now = std::time::Instant::now();
         for (_, root, dir) in &projects {
@@ -462,14 +463,7 @@ impl Workspaces {
             .lock()
             .expect("never poisoned")
             .retain(|dir, _| directories.contains(dir));
-        let fresh: HashSet<PathBuf> = {
-            let known = self.terminations.lock().expect("never poisoned");
-            terminations
-                .keys()
-                .filter(|root| !known.contains_key(*root))
-                .cloned()
-                .collect()
-        };
+        let fresh = self.confirm_termination_scan(marker_revision, terminations);
         if !fresh.is_empty() {
             let config = self.config.read().await;
             report.terminated = projects
@@ -478,7 +472,6 @@ impl Workspaces {
                 .filter(|id| lineage(&config, id).iter().any(|(_, root)| fresh.contains(root)))
                 .collect();
         }
-        *self.terminations.lock().expect("never poisoned") = terminations;
         *self.scanned_at.lock().expect("never poisoned") = Some(tokio::time::Instant::now());
         if started.elapsed().as_secs() >= 1 {
             tracing::warn!(
@@ -490,6 +483,16 @@ impl Workspaces {
             );
         }
         report
+    }
+
+    fn confirm_termination_scan(&self, revision: u64, observed: HashMap<PathBuf, i64>) -> HashSet<PathBuf> {
+        let mut known = self.terminations.lock().expect("never poisoned");
+        if self.projection.revision() != revision {
+            return HashSet::new();
+        }
+        let fresh = observed.keys().filter(|root| !known.contains_key(*root)).cloned().collect();
+        *known = observed;
+        fresh
     }
 
     /// Retires Spaces under `spaces_root` whose directory has been removed
@@ -743,9 +746,10 @@ impl Workspaces {
 
     pub async fn list(&self) -> Vec<WorkspaceInfo> {
         let config = self.config.read().await;
+        let terminations = self.terminations.lock().expect("never poisoned").clone();
         let mut out: Vec<WorkspaceInfo> = config.workspaces.iter()
             .filter(|entry| !entry.removed)
-            .map(|entry| self.describe_with_space(entry, &config))
+            .map(|entry| self.project_workspace(entry, &config, Some(&terminations)))
             .collect();
         drop(config);
         let descriptors = self.descriptors.lock().expect("never poisoned");
@@ -926,36 +930,23 @@ impl Workspaces {
     }
 
     fn describe_with_space(&self, entry: &WorkspaceEntry, config: &Config) -> WorkspaceInfo {
-        let mut info = self.describe_project(entry, config);
-        let preview_entries = read_preview_entries(entry);
-        info.preview_entries = (!preview_entries.is_empty()).then_some(preview_entries);
-        info
+        self.project_workspace(entry, config, None)
     }
 
-    fn describe_project(&self, entry: &WorkspaceEntry, config: &Config) -> WorkspaceInfo {
-        self.describe_project_with_terminations(
-            entry,
-            config,
-            &self.terminations.lock().expect("never poisoned"),
-        )
-    }
-
-    fn describe_project_with_terminations(
-        &self,
-        entry: &WorkspaceEntry,
-        config: &Config,
-        terminations: &HashMap<PathBuf, i64>,
+    fn project_workspace(
+        &self, entry: &WorkspaceEntry, config: &Config, terminations: Option<&HashMap<PathBuf, i64>>,
     ) -> WorkspaceInfo {
         let mut info = describe(entry);
-        let builtin_root = self
-            .config_path
-            .parent()
-            .map(|root| root.join("spaces").join("admin"));
-        info.builtin = builtin_root
-            .filter(|root| *root == entry.root)
+        info.builtin = self.config_path.parent()
+            .filter(|root| root.join("spaces").join("admin") == entry.root)
             .map(|_| true);
         apply_agent_space(&mut info, config);
-        apply_termination(&mut info, config, terminations);
+        match terminations {
+            Some(markers) => apply_termination(&mut info, config, markers),
+            None => apply_termination(&mut info, config, &self.terminations.lock().expect("never poisoned")),
+        }
+        let preview_entries = read_preview_entries(entry);
+        info.preview_entries = (!preview_entries.is_empty()).then_some(preview_entries);
         info
     }
 
@@ -980,12 +971,13 @@ impl Workspaces {
         ) {
             anyhow::bail!("this AgentSpace does not mount an enabled executor component");
         }
+        let terminations = self.terminations.lock().expect("never poisoned").clone();
         Ok(
             crate::agent_space::schedulable_children(&config.agent_spaces, executor_workspace_id)
                 .into_iter()
                 .filter_map(|space| {
                     registered_entry(&config, &space.workspace_id).ok()
-                        .map(|entry| self.describe_with_space(entry, &config))
+                        .map(|entry| self.project_workspace(entry, &config, Some(&terminations)))
                 })
                 .collect(),
         )
@@ -1395,17 +1387,18 @@ impl Workspaces {
                 anyhow::bail!("项目目录 {} 不存在；直接从列表移除即可。", root.display());
             }
         }
-        let marked = read_termination(root);
-        let at = terminated.then(|| marked.unwrap_or_else(crate::session::store::now_ms));
-        if marked != at {
-            write_termination(root, at)?;
-        }
         let mut terminations = self.terminations.lock().expect("never poisoned");
-        match at {
-            Some(at) => terminations.insert(root.clone(), at),
-            None => terminations.remove(root),
-        };
-        self.projection.invalidate();
+        self.projection.commit_confirmed(|| {
+            let marked = read_termination(root);
+            let at = terminated.then(|| marked.unwrap_or_else(crate::session::store::now_ms));
+            if marked != at { write_termination(root, at)?; }
+            Ok(at)
+        }, |at| {
+            match at {
+                Some(at) => terminations.insert(root.clone(), at),
+                None => terminations.remove(root),
+            };
+        })?;
         Ok(planned)
     }
 
@@ -3620,6 +3613,25 @@ mod tests {
         }
         assert_eq!(channel.terminated_by(&seen.id).await, None);
         assert!(!project_root.join(".genethub/terminated.json").exists());
+    }
+
+    #[tokio::test]
+    async fn an_old_marker_scan_cannot_undo_a_confirmed_termination_or_resume() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let workspaces = workspaces(data.path()).await;
+        let project = workspaces.open(&root, None).await.unwrap();
+
+        let before_stop = workspaces.projection.revision();
+        workspaces.set_terminated(&project.id, true).await.unwrap();
+        assert!(workspaces.confirm_termination_scan(before_stop, HashMap::new()).is_empty());
+        let at = workspaces.list().await[0].terminated_at_ms.unwrap();
+
+        let before_resume = workspaces.projection.revision();
+        workspaces.set_terminated(&project.id, false).await.unwrap();
+        assert!(workspaces.confirm_termination_scan(before_resume, HashMap::from([(root, at)])).is_empty());
+        assert_eq!(workspaces.list().await[0].terminated_at_ms, None);
     }
 
     #[tokio::test]
