@@ -1839,28 +1839,16 @@ impl Store {
     /// says what wrote it" cannot be forgotten at one of the dozen places a
     /// session is touched.
     pub fn save_meta(&self, meta: &SessionMeta) -> Result<()> {
+        self.save_meta_checked(meta, || Ok(()))
+    }
+
+    fn save_meta_checked(&self, meta: &SessionMeta, validate: impl FnOnce() -> Result<()>) -> Result<()> {
         let path = self.meta_path(&meta.workspace_id, &meta.id)?;
         self.prepare_write(
             &meta.workspace_id,
             &meta.id,
             path.parent().expect("meta.json always has a parent"),
         )?;
-        if meta.history_only {
-            let raw = match fs::read(&path) {
-                Ok(raw) => Some(raw),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
-            };
-            if let Some(raw) = raw {
-                if serde_json::from_slice::<MetaHeader>(&raw)?.legacy_execution() {
-                    let backup = path.with_file_name(format!(
-                        "meta.legacy-workflow-{}.json",
-                        uuid::Uuid::new_v4().simple()
-                    ));
-                    crate::config::save_private(&backup, &raw)?;
-                }
-            }
-        }
         let mut stamped = meta.clone();
         stamped.format = SESSION_FORMAT;
         let key = self.homes.project_key(&meta.workspace_id)?;
@@ -1871,8 +1859,15 @@ impl Store {
             .find(|(_, dir)| path.parent().and_then(Path::parent) == Some(dir.as_path()))
             .and_then(|(projects, _)| Self::metadata_owner(&projects, &key));
         let mut cache = self.catalog()?;
+        self.ensure_not_deleted(&meta.workspace_id, &meta.id)?;
         self.summary_source.commit_confirmed(
-            || crate::config::save_private(&path, &body),
+            || {
+                validate()?;
+                if meta.history_only {
+                    self.preserve_legacy_meta(&path)?;
+                }
+                crate::config::save_private(&path, &body)
+            },
             |_| {
                 if let Some(owner) = owner {
                     stamped.workspace_id = owner;
@@ -1890,6 +1885,19 @@ impl Store {
                 }
             },
         )
+    }
+
+    fn preserve_legacy_meta(&self, path: &Path) -> Result<()> {
+        let raw = match fs::read(path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if serde_json::from_slice::<MetaHeader>(&raw)?.legacy_execution() {
+            let name = format!("meta.legacy-workflow-{}.json", uuid::Uuid::new_v4().simple());
+            crate::config::save_private(&path.with_file_name(name), &raw)?;
+        }
+        Ok(())
     }
 
     pub fn load_meta(&self, workspace_id: &str, session_id: &str) -> Result<SessionMeta> {
@@ -2011,45 +2019,25 @@ impl Store {
         Ok(counts)
     }
 
-    fn invalidate_page_catalog(&self) {
-        if let Ok(mut cache) = self.page_catalog.lock() {
-            cache.generation = cache.generation.wrapping_add(1);
-            cache.checked_at = None;
-        }
-    }
-
-    fn forget_catalog_session(&self, workspace: &str, session: &str) {
-        let Ok(dir) = self.raw_session_dir(workspace, session) else {
-            return;
-        };
-        let path = dir.join("meta.json");
-        if let Ok(mut cache) = self.page_catalog.lock() {
-            cache.write_revision = cache.write_revision.wrapping_add(1);
-            let changed = cache.write_revision;
-            // A cold read that started before deletion must not put the row
-            // back. The next reconciliation drops this empty cache entry.
-            cache.install_confirmed(
-                path.clone(),
-                CatalogFile {
-                    stamp: None,
-                    meta: None,
-                    changed,
-                },
-            );
-            if let Some(watch) = cache.files.get_mut(&path).and_then(|file| file.watch.as_mut()) {
-                watch.hurry(std::time::Instant::now());
+    fn commit_deleted(&self, directory: &Path, durably_delete: impl FnOnce() -> Result<()>) -> Result<()> {
+        let path = directory.join("meta.json");
+        let mut catalog = self.catalog()?;
+        self.summary_source.commit_confirmed(durably_delete, |_| {
+            catalog.generation = catalog.generation.wrapping_add(1);
+            catalog.checked_at = None;
+            catalog.write_revision = catalog.write_revision.wrapping_add(1);
+            let changed = catalog.write_revision;
+            // Fence observations made before the durable deletion until the next sweep.
+            catalog.install_confirmed(path.clone(), CatalogFile { stamp: None, meta: None, changed });
+            let now = std::time::Instant::now();
+            if let Some(watch) = catalog.files.get_mut(&path).and_then(|file| file.watch.as_mut()) {
+                watch.hurry(now);
             }
-            if let Some(home) = path
-                .parent()
-                .and_then(Path::parent)
-                .and_then(|sessions| cache.homes.get_mut(sessions))
-            {
-                let now = std::time::Instant::now();
+            if let Some(home) = directory.parent().and_then(|sessions| catalog.homes.get_mut(sessions)) {
                 home.tombstones.hurry(now);
                 home.metadata_due = Some(now);
             }
-        }
-        self.summary_source.invalidate();
+        })
     }
 
     async fn check_catalog_scope(&self, workspace: Option<&str>) -> Result<()> {
@@ -3325,17 +3313,15 @@ impl Store {
     /// Missing files are not an error: this is also the cleanup path for a
     /// session that never got as far as being written.
     pub fn delete(&self, workspace_id: &str, session_id: &str) -> Result<()> {
-        self.invalidate_page_catalog();
         let dir = self.raw_session_dir(workspace_id, session_id)?;
         let tombstone = self.tombstone_path(workspace_id, session_id)?;
         if tombstone.exists() {
-            self.forget_catalog_session(workspace_id, session_id);
+            self.commit_deleted(&dir, || Ok(()))?;
             self.reap_tombstoned_session(workspace_id, session_id, &dir);
             return Ok(());
         }
         if !dir.exists() {
-            self.forget_catalog_session(workspace_id, session_id);
-            return Ok(());
+            return self.commit_deleted(&dir, || Ok(()));
         }
         let home = self.homes.home_dir(workspace_id)?;
         self.establish_home(&home)?;
@@ -3353,9 +3339,8 @@ impl Store {
             "sessionId": session_id,
             "deletedAtMs": now_ms(),
         });
-        crate::config::save_private(&tombstone, serde_json::to_vec_pretty(&marker)?.as_slice())?;
-        self.invalidate_page_catalog();
-        self.forget_catalog_session(workspace_id, session_id);
+        let body = serde_json::to_vec_pretty(&marker)?;
+        self.commit_deleted(&dir, || crate::config::save_private(&tombstone, &body))?;
         tracing::info!(
             event = "session_tombstoned",
             workspace = %workspace_id,
@@ -3658,7 +3643,11 @@ impl Store {
             };
             let mut next = meta.clone();
             if apply_catalog_title_repair(&mut next, chat) {
-                self.save_meta(&next)?;
+                self.save_meta_checked(&next, || {
+                    let current = self.load_meta(&meta.workspace_id, &meta.id)?;
+                    anyhow::ensure!(current == *meta, "session metadata changed during title repair");
+                    Ok(())
+                })?;
                 *meta = next;
             }
             Ok::<_, anyhow::Error>(())
@@ -3805,10 +3794,13 @@ mod project_home_tests {
         let registered: HashSet<_> = observed.iter().map(|home| home.sessions.clone()).collect();
 
         store.save_meta(&meta("s_new", "w1", root.path())).unwrap();
-        store.forget_catalog_session("w1", "s_remove");
-
-        assert!(store.publish_catalog(
+        store.delete("w1", "s_remove").unwrap();
+        assert!(!store.publish_catalog(
             revision, 0, observed.iter().cloned().map(|home| (home, write, None)), Some(registered.clone()),
+        ).unwrap());
+        let generation = store.catalog().unwrap().generation;
+        assert!(store.publish_catalog(
+            revision, generation, observed.iter().cloned().map(|home| (home, write, None)), Some(registered.clone()),
         ).unwrap());
         {
             let catalog = store.catalog().unwrap();
@@ -3831,9 +3823,29 @@ mod project_home_tests {
         write_elsewhere(root.path(), &updated, None);
         store.reconcile_observation(Some("w1")).await.unwrap();
         assert!(store.publish_catalog(
-            revision, 0, observed.iter().cloned().map(|home| (home, write, Some(seen))), Some(registered),
+            revision, generation, observed.iter().cloned().map(|home| (home, write, Some(seen))), Some(registered),
         ).unwrap());
         assert_eq!(store.confirmed_metadata(&updated.catalog_ref()).unwrap().title, updated.title);
+    }
+
+    #[test]
+    fn a_failed_tombstone_save_keeps_the_confirmed_row_and_version() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        let store = Store::new(homes);
+        let meta = meta("s1", "w1", root.path());
+        store.save_meta(&meta).unwrap();
+        let source = &store.summary_source;
+        let revision = source.revision();
+        let directory = store.raw_session_dir("w1", "s1").unwrap();
+        let marker = store.tombstone_path("w1", "s1").unwrap();
+        std::fs::create_dir_all(&marker).unwrap();
+
+        assert!(store.commit_deleted(&directory, || crate::config::save_private(&marker, b"{}")).is_err());
+        assert_eq!(source.revision(), revision);
+        assert_eq!(store.confirmed_metadata(&meta.catalog_ref()).as_deref(), Some(&meta));
+        assert!(directory.join("meta.json").exists());
     }
 
     #[tokio::test]
@@ -3980,12 +3992,23 @@ mod project_home_tests {
             )
             .unwrap();
 
+        let mut stale = session.clone();
         store.repair_catalog_noise_title(&mut session, None);
         assert_eq!(session.title.as_deref(), Some("genet-beta 更新到最新"));
         assert_eq!(session.updated_at_ms, 1, "a title repair is not activity");
         let loaded = store.load_meta("w1", "s1").unwrap();
         assert_eq!(loaded.title.as_deref(), Some("genet-beta 更新到最新"));
         assert_eq!(loaded.updated_at_ms, 1);
+
+        session.title = Some("User's concurrent rename".into());
+        session.title_locked = true;
+        session.description = Some("Keep edited fields".into());
+        store.save_meta(&session).unwrap();
+        let revision = store.summary_source.revision();
+        store.repair_catalog_noise_title(&mut stale, None);
+        assert_eq!(stale.title.as_deref(), Some("Skill Selection Guidance"));
+        assert_eq!(store.load_meta("w1", "s1").unwrap(), session);
+        assert_eq!(store.summary_source.revision(), revision);
     }
 
     #[test]
