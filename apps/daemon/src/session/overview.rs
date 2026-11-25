@@ -216,6 +216,59 @@ pub fn condense_item(item: &TimelineItem) -> TimelineItem {
     }
 }
 
+/// The persisted input and output used by both overviews and trunk search.
+pub(super) fn tool_text(detail: &ToolCallDetail) -> (ToolKind, String, String) {
+    match detail {
+        ToolCallDetail::Overview { tool_kind, input, output, .. } => (*tool_kind, input.clone(), output.clone()),
+        ToolCallDetail::Shell {
+            command, output, ..
+        } => (
+            ToolKind::Shell,
+            command.clone(),
+            output.clone(),
+        ),
+        ToolCallDetail::Read { path, content, .. } => {
+            (ToolKind::Read, path.clone(), content.clone())
+        }
+        ToolCallDetail::Write { path, content } => (
+            ToolKind::Write,
+            path.clone(),
+            content.clone(),
+        ),
+        ToolCallDetail::Edit { path, diff } => {
+            (ToolKind::Edit, path.clone(), diff.clone())
+        }
+        ToolCallDetail::Search { query, matches } => {
+            let output = matches
+                .iter()
+                .map(|found| {
+                    let line = found
+                        .line
+                        .map(|line| format!(":{line}"))
+                        .unwrap_or_default();
+                    format!("{}{line} {}", found.path, found.preview)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (ToolKind::Search, query.clone(), output)
+        }
+        ToolCallDetail::Fetch { url, summary } => {
+            (ToolKind::Fetch, url.clone(), summary.clone())
+        }
+        ToolCallDetail::Plan { markdown } => (
+            ToolKind::Plan,
+            markdown.clone(),
+            String::new(),
+        ),
+        ToolCallDetail::SubAgent { prompt, .. } => (ToolKind::SubAgent, prompt.clone(), String::new()),
+        ToolCallDetail::Unknown { raw } => (
+            ToolKind::Other,
+            if raw.is_null() { String::new() } else { raw.to_string() },
+            String::new(),
+        ),
+    }
+}
+
 /// Converts every adapter-specific tool shape into the only shape sessions retain.
 fn condense_detail(detail: &ToolCallDetail, fallback_name: Option<&str>) -> ToolCallDetail {
     let (kind, provided, input, output) = match detail {
@@ -238,49 +291,6 @@ fn condense_detail(detail: &ToolCallDetail, fallback_name: Option<&str>) -> Tool
             input.clone(),
             output.clone(),
         ),
-        ToolCallDetail::Shell {
-            command, output, ..
-        } => (
-            ToolKind::Shell,
-            String::new(),
-            command.clone(),
-            output.clone(),
-        ),
-        ToolCallDetail::Read { path, content, .. } => {
-            (ToolKind::Read, String::new(), path.clone(), content.clone())
-        }
-        ToolCallDetail::Write { path, content } => (
-            ToolKind::Write,
-            String::new(),
-            path.clone(),
-            content.clone(),
-        ),
-        ToolCallDetail::Edit { path, diff } => {
-            (ToolKind::Edit, String::new(), path.clone(), diff.clone())
-        }
-        ToolCallDetail::Search { query, matches } => {
-            let output = matches
-                .iter()
-                .map(|found| {
-                    let line = found
-                        .line
-                        .map(|line| format!(":{line}"))
-                        .unwrap_or_default();
-                    format!("{}{line} {}", found.path, found.preview)
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            (ToolKind::Search, String::new(), query.clone(), output)
-        }
-        ToolCallDetail::Fetch { url, summary } => {
-            (ToolKind::Fetch, String::new(), url.clone(), summary.clone())
-        }
-        ToolCallDetail::Plan { markdown } => (
-            ToolKind::Plan,
-            String::new(),
-            markdown.clone(),
-            String::new(),
-        ),
         ToolCallDetail::SubAgent {
             agent,
             prompt,
@@ -299,6 +309,10 @@ fn condense_detail(detail: &ToolCallDetail, fallback_name: Option<&str>) -> Tool
                 input,
                 output,
             )
+        }
+        _ => {
+            let (kind, input, output) = tool_text(detail);
+            (kind, String::new(), input, output)
         }
     };
     let fallback = fallback_name.unwrap_or_default();

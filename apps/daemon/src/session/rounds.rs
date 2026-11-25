@@ -714,40 +714,7 @@ pub fn blob_search_hint(item: &TimelineItem) -> Option<BlobSearchHint> {
             })
         }
         TimelineItem::ToolCall { detail, .. } => {
-            let (raw_input, raw_output): (String, String) = match detail {
-                ToolCallDetail::Overview { input, output, .. } => (input.clone(), output.clone()),
-                ToolCallDetail::Shell {
-                    command, output, ..
-                } => (command.clone(), output.clone()),
-                ToolCallDetail::Read { path, content, .. } => (path.clone(), content.clone()),
-                ToolCallDetail::Write { path, content } => (path.clone(), content.clone()),
-                ToolCallDetail::Edit { path, diff } => (path.clone(), diff.clone()),
-                ToolCallDetail::Search { query, matches } => (
-                    query.clone(),
-                    matches
-                        .iter()
-                        .map(|found| {
-                            let line = found
-                                .line
-                                .map(|line| format!(":{line}"))
-                                .unwrap_or_default();
-                            format!("{}{line} {}", found.path, found.preview)
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                ),
-                ToolCallDetail::Fetch { url, summary } => (url.clone(), summary.clone()),
-                ToolCallDetail::Plan { markdown } => (markdown.clone(), String::new()),
-                ToolCallDetail::SubAgent { prompt, .. } => (prompt.clone(), String::new()),
-                ToolCallDetail::Unknown { raw } => (
-                    if raw.is_null() {
-                        String::new()
-                    } else {
-                        raw.to_string()
-                    },
-                    String::new(),
-                ),
-            };
+            let (_, raw_input, raw_output) = overview::tool_text(detail);
             let clean_input = smart_clip_input(&raw_input, 160);
             let clean_input = (!clean_input.is_empty()).then_some(clean_input);
             let clean_output = tail_excerpt_output(&raw_output);
