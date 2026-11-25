@@ -29,8 +29,7 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
-    BlobKind, BlobOverview, BlobPayload, BlobRef, CatalogScopeError, CatalogSessionRef,
-    HistoryCoverage, ImageThumb,
+    BlobOverview, BlobPayload, BlobRef, CatalogScopeError, CatalogSessionRef, HistoryCoverage,
     ImportContinuation, PermissionRequest, RoundBatch, RoundBatchSummary, RoundTrunk,
     RoundTrunkSummary, SessionImportOrigin, SessionLineage, SessionStatus, SessionSummary,
     TimelineItem, UnsupportedFormat,
@@ -576,50 +575,20 @@ enum ChatRow {
 enum TrunkRow {
     #[serde(rename_all = "camelCase")]
     Batch {
-        index: u32,
-        first_item_id: String,
-        blob_count: u32,
-        text: String,
+        #[serde(flatten)]
+        summary: RoundBatchSummary,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         round_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         monologue: Option<String>,
-        /// Compaction reason when the batch is a context-compaction marker.
-        /// Rows written before this field existed read as `None`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        marker: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        llm_rounds: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        started_at_ms: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        duration_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tool_duration_ms: Option<u64>,
     },
-    #[serde(rename_all = "camelCase")]
     Blob {
-        item_id: String,
-        kind: BlobKind,
-        overview: String,
+        #[serde(flatten)]
+        overview: BlobOverview,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        blob: Option<BlobRef>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        thumb: Option<ImageThumb>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        path: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        started_at_ms: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        duration_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tool_kind: Option<genehub_proto::ToolKind>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<genehub_proto::ToolStatus>,
     },
 }
 
@@ -3076,42 +3045,24 @@ impl Store {
                 body,
                 "{}",
                 serde_json::to_string(&TrunkRow::Batch {
-                    index: batch.summary.index,
-                    first_item_id: batch.summary.first_item_id.clone(),
-                    blob_count: batch.summary.blob_count,
-                    text: batch.summary.text.clone(),
+                    summary: batch.summary.clone(),
                     round_id: round_id.map(str::to_string),
                     monologue: batch.monologue.clone(),
-                    marker: batch.summary.marker.clone(),
-                    llm_rounds: batch.summary.llm_rounds,
-                    started_at_ms: batch.summary.started_at_ms,
-                    duration_ms: batch.summary.duration_ms,
-                    tool_duration_ms: batch.summary.tool_duration_ms,
                 })?
             )?;
             for blob in &batch.blobs {
                 let hint = blob_search_hints.get(&blob.item_id);
-                let overview = hint
-                    .and_then(|h| h.overview.clone())
-                    .unwrap_or_else(|| blob.overview.clone());
-                let input = hint.and_then(|h| h.input.clone());
-                let output = hint.and_then(|h| h.output.clone());
+                let mut overview = blob.clone();
+                if let Some(text) = hint.and_then(|hint| hint.overview.as_ref()) {
+                    overview.overview.clone_from(text);
+                }
                 writeln!(
                     body,
                     "{}",
                     serde_json::to_string(&TrunkRow::Blob {
-                        item_id: blob.item_id.clone(),
-                        kind: blob.kind,
                         overview,
-                        input,
-                        output,
-                        blob: blob.blob.clone(),
-                        thumb: blob.thumb.clone(),
-                        path: blob.path.clone(),
-                        started_at_ms: blob.started_at_ms,
-                        duration_ms: blob.duration_ms,
-                        tool_kind: blob.tool_kind,
-                        status: blob.status,
+                        input: hint.and_then(|hint| hint.input.clone()),
+                        output: hint.and_then(|hint| hint.output.clone()),
                     })?
                 )?;
             }
@@ -3239,46 +3190,13 @@ impl Store {
             }
             match serde_json::from_str::<TrunkRow>(&line) {
                 Ok(TrunkRow::Batch {
-                    index,
-                    first_item_id,
-                    blob_count,
-                    text,
-                    round_id: _,
-                    monologue,
-                    marker,
-                    llm_rounds,
-                    started_at_ms,
-                    duration_ms,
-                    tool_duration_ms,
+                    summary, monologue, ..
                 }) => batches.push(RoundBatch {
-                    summary: RoundBatchSummary {
-                        index,
-                        first_item_id,
-                        blob_count,
-                        text,
-                        marker,
-                        llm_rounds,
-                        started_at_ms,
-                        duration_ms,
-                        tool_duration_ms,
-                    },
+                    summary,
                     monologue,
                     blobs: Vec::new(),
                 }),
-                Ok(TrunkRow::Blob {
-                    item_id,
-                    kind,
-                    overview,
-                    input: _,
-                    output: _,
-                    blob,
-                    thumb,
-                    path,
-                    started_at_ms,
-                    duration_ms,
-                    tool_kind,
-                    status,
-                }) => {
+                Ok(TrunkRow::Blob { overview, .. }) => {
                     // A blob row before any batch row means a truncated write.
                     // Attaching it to a synthetic batch keeps the content
                     // visible instead of silently dropping it.
@@ -3286,7 +3204,7 @@ impl Store {
                         batches.push(RoundBatch {
                             summary: RoundBatchSummary {
                                 index: 0,
-                                first_item_id: item_id.clone(),
+                                first_item_id: overview.item_id.clone(),
                                 blob_count: 0,
                                 text: String::new(),
                                 marker: None,
@@ -3299,22 +3217,7 @@ impl Store {
                             blobs: Vec::new(),
                         });
                     }
-                    batches
-                        .last_mut()
-                        .expect("just ensured non-empty")
-                        .blobs
-                        .push(BlobOverview {
-                            item_id,
-                            kind,
-                            overview,
-                            blob,
-                            thumb,
-                            path,
-                            started_at_ms,
-                            duration_ms,
-                            tool_kind,
-                            status,
-                        });
+                    batches.last_mut().expect("just ensured non-empty").blobs.push(overview);
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -3814,6 +3717,32 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod project_home_tests {
     use super::*;
+
+    #[test]
+    fn the_trunk_row_codec_preserves_the_existing_flat_disk_fields() {
+        let rows = [
+            serde_json::json!({
+                "t": "batch", "index": 1, "firstItemId": "item", "blobCount": 1,
+                "text": "short", "roundId": "round", "monologue": "long",
+                "marker": "compact", "llmRounds": 2, "startedAtMs": 10,
+                "durationMs": 11, "toolDurationMs": 12
+            }),
+            serde_json::json!({
+                "t": "blob", "itemId": "item", "kind": "image", "overview": "preview",
+                "input": "hint", "output": "tail", "path": "project/image.png",
+                "startedAtMs": 10, "durationMs": 11
+            }),
+            serde_json::json!({
+                "t": "batch", "index": 0, "firstItemId": "old", "blobCount": 0,
+                "text": ""
+            }),
+        ];
+        for row in rows {
+            let decoded: TrunkRow = serde_json::from_value(row.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), row);
+        }
+    }
+
 
     fn meta(id: &str, workspace_id: &str, cwd: &Path) -> SessionMeta {
         SessionMeta {
