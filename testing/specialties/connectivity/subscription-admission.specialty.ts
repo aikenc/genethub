@@ -36,32 +36,38 @@ defineSpecialty({
     });
     // Keep setup below the public client's pending-call bound. No Agent task
     // is started: rename events independently prove the consumer is installed.
-    for (let offset = 0; offset < 527; offset += 32) {
-      sessions.push(...await Promise.all(Array.from({ length: Math.min(32, 527 - offset) }, () =>
+    for (let offset = 0; offset < 320; offset += 32) {
+      sessions.push(...await Promise.all(Array.from({ length: Math.min(32, 320 - offset) }, () =>
         t.flows.main.createAgentSession(client, {
           workspaceId: opened.workspaceId, agentId: "admission-agent", modelId: null,
         }))));
     }
     const owner = client.logicalConnectionId;
-    const accepted = sessions.slice(0, 511);
-    for (let offset = 0; offset < accepted.length; offset += 32) {
-      await Promise.all(accepted.slice(offset, offset + 32).map(subscribe));
+    // One carrier admits at most 256 exchanges. Each new timeline needs a
+    // temporary history exchange in addition to its retained live exchange.
+    const accepted = sessions.slice(0, 224);
+    for (let offset = 0; offset < accepted.length; offset += 16) {
+      await Promise.all(accepted.slice(offset, offset + 16).map(subscribe));
     }
-    const candidates = sessions.slice(511);
-    const attempts = await Promise.allSettled(candidates.map(subscribe));
     const refused: string[] = [];
-    attempts.forEach((result, index) => {
-      if (result.status === "fulfilled") accepted.push(candidates[index]!);
-      else {
-        t.assertions.assert(result.reason instanceof ProtocolError_ && result.reason.detail.code === "conflict",
-          `subscription refusal lost its typed conflict: ${String(result.reason)}`);
-        refused.push(candidates[index]!);
-      }
-    });
-    t.assertions.assert(refused.length > 0, "the workload did not reach the subscription boundary");
-    for (let offset = 0; offset < accepted.length; offset += 32) {
-      await Promise.all(accepted.slice(offset, offset + 32).map(id =>
-        act(client, "session.updateMeta", { sessionId: id, title: marker })));
+    for (let offset = accepted.length; offset < sessions.length; offset += 16) {
+      const candidates = sessions.slice(offset, offset + 16);
+      const attempts = await Promise.allSettled(candidates.map(subscribe));
+      attempts.forEach((result, index) => {
+        if (result.status === "fulfilled") accepted.push(candidates[index]!);
+        else {
+          t.assertions.assert(result.reason instanceof ProtocolError_ && result.reason.detail.code === "conflict",
+            `subscription refusal lost its typed conflict: ${String(result.reason)}`);
+          refused.push(candidates[index]!);
+        }
+      });
+    }
+    t.assertions.assert(accepted.length === 255 && refused.length > 0,
+      `expected 255 retained streams and capacity refusals, got ${accepted.length} and ${refused.length}`);
+    // The last slot is for finite operations. Every retained feed must
+    // continue receiving the data from such operations at capacity.
+    for (const sessionId of accepted) {
+      await act(client, "session.updateMeta", { sessionId, title: marker });
     }
     await t.tools.waitUntil(() => accepted.every(id => seen.has(id)), 15_000);
     await client.unsubscribe(accepted[0]!);

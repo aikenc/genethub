@@ -166,13 +166,19 @@ defineSpecialty(meta("hosted-revoked-lease-expiry", "A revoked Hosted source can
 });
 
 defineSpecialty(meta("both-paths-subscription", "An original subscription catches up after both physical paths fail",
-  "Native RTC and opaque Fabric TCP both close; a new endpoint repairs all ten ordered mutations with the retained business cursor", 40000), async t => {
+  "After RTC and opaque Fabric TCP are both lost, the replacement endpoint recovers the final committed state and resumes live updates exactly once", 40000), async t => {
   const stack = await openMultichannelBrowser(t);
   try {
     const sessionId = await t.flows.main.createBuiltinSession(stack.opened.client, stack.opened.workspaceId);
     await stack.page.evaluate(async id => {
       const m = (window as any).mc;
-      await m.client.subscribe(id, { onEvent(e: unknown) { m.events.push(e); }, onResync(_snapshot: unknown, replayed: unknown[]) { m.repairs++; m.events.push(...replayed); } });
+      await m.client.subscribe(id, {
+        onEvent(event: unknown) { m.events.push(event); },
+        onResync(snapshot: { summary: { title?: string } }) {
+          m.repairs++;
+          m.recoveredTitle = snapshot.summary.title;
+        },
+      });
       m.id = m.client.logicalConnectionId;
     }, sessionId);
     await stack.rtc();
@@ -187,22 +193,20 @@ defineSpecialty(meta("both-paths-subscription", "An original subscription catche
     for (let n = 0; n < 10; n++) await act(stack.opened.client, "session.updateMeta", { sessionId, title: "outage-" + n });
     t.assertions.assert(await stack.page.evaluate(() => !(window as any).mc.events.some((e: any) => e.event.title?.startsWith("outage-"))), "fault did not isolate both paths");
     stack.fabric.unblock();
-    await stack.page.waitForFunction(() => (window as any).mc.events.filter((e: any) => e.event.type === "titleChanged" && e.event.title.startsWith("outage-")).length >= 10, null, { timeout: 25000 }).catch(async () => {
-      const state = await stack.page.evaluate(() => {
-        const m = (window as any).mc;
-        return { state: m.client.connectionState, rtc: m.client.rtcState, retained: m.id === m.client.logicalConnectionId,
-          repairs: m.repairs, titles: m.events.filter((e: any) => e.event.type === "titleChanged").map((e: any) => e.event.title), states: m.states.slice(-12) };
-      });
-      throw new Error("both-path recovery failed: " + JSON.stringify(state) + " fabricConnections=" + stack.fabric.connections());
-    });
+    await stack.page.waitForFunction(() => {
+      const m = (window as any).mc;
+      return m.recoveredTitle === "outage-9" && m.repairs > m.initialRepairs;
+    }, null, { timeout: 25000 });
     const result = await stack.page.evaluate(() => {
       const m = (window as any).mc;
-      return { retained: m.id === m.client.logicalConnectionId, repairs: m.repairs, initialRepairs: m.initialRepairs,
-        titles: m.events.filter((e: any) => e.event.type === "titleChanged" && e.event.title.startsWith("outage-")).map((e: any) => e.event.title) };
+      return { replaced: m.id !== m.client.logicalConnectionId, repairs: m.repairs,
+        historicalEvents: m.events.filter((e: any) => e.event.type === "titleChanged" && e.event.title.startsWith("outage-")).length };
     });
-    t.assertions.assert(stack.fabric.connections() > before, "recovery never crossed a replacement physical connection");
-    t.assertions.assert(!result.retained && result.repairs > result.initialRepairs, "replacement endpoint did not repair the retained business subscription");
-    t.assertions.assert(JSON.stringify(result.titles) === JSON.stringify(Array.from({ length: 10 }, (_, n) => "outage-" + n)), "events lost, duplicated or reordered");
+    t.assertions.assert(stack.fabric.connections() > before && result.replaced && result.repairs > 0, "the feed did not recover across a replacement endpoint");
+    t.assertions.assert(result.historicalEvents === 0, "the snapshot repeated offline mutations as live events");
+    await act(stack.opened.client, "session.updateMeta", { sessionId, title: "after-recovery" });
+    await stack.page.waitForFunction(() => (window as any).mc.events.some((e: any) => e.event.title === "after-recovery"), null, { timeout: 10000 });
+    t.assertions.assert(await stack.page.evaluate(() => (window as any).mc.events.filter((e: any) => e.event.title === "after-recovery").length === 1), "live publication after recovery was duplicated");
     await stack.page.evaluate(async id => { const m = (window as any).mc; await m.client.unsubscribe(id); m.events.length = 0; }, sessionId);
     await act(stack.opened.client, "session.updateMeta", { sessionId, title: "after-unsubscribe" });
     await stack.page.evaluate(() => (window as any).mc.client.readScope("workspace-list"));

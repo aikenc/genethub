@@ -411,9 +411,13 @@ export class DataEndpoint {
     return false;
   }
 
+  hasStreamCapacity(count: number): boolean {
+    return this.streams.size + count <= (this.options.maxActiveStreams ?? 256);
+  }
+
   open(head: ExchangeRequestHead): DataStream {
     if (this.state_ !== "open") throw new DataPlaneError("data endpoint is closed");
-    if (this.streams.size >= (this.options.maxActiveStreams ?? 256)) {
+    if (!this.hasStreamCapacity(1)) {
       throw new DataPlaneError("too many logical streams are active");
     }
     const canonicalHead = requestHeadOf(head);
@@ -533,7 +537,7 @@ export class DataEndpoint {
       if (this.streams.has(frame.streamId) || !this.isRemoteStreamId(frame.streamId)) {
         throw new DataPlaneError("peer reused or forged a logical stream id");
       }
-      if (this.streams.size >= (this.options.maxActiveStreams ?? 256)) {
+      if (!this.hasStreamCapacity(1)) {
         void this.sendRaw({
           kind: DataKind.Reset,
           streamId: frame.streamId,

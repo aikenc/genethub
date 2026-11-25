@@ -24,6 +24,7 @@ import {
   DataEndpoint,
   DataPlaneError,
   DataReset,
+  DataStreamResetError,
   openFabricDataLink,
   WebSocketRecordCarrier,
   binaryMessage,
@@ -877,7 +878,7 @@ export class Client {
       if (this.subscriptions.get(sessionId) === subscription) this.subscriptions.delete(sessionId);
       throw new Error(`unexpected reply to subscribe: ${reply?.type ?? "none"}`);
     }
-    this.acceptCheckpoint(subscription, reply.data);
+    this.acceptSnapshot(subscription, reply.data.snapshot);
     subscription.initializing = false;
     // Let the caller install the initial snapshot before delivering a repair.
     if (subscription.needsResync) this.retrySubscription(sessionId, subscription, 0);
@@ -1308,6 +1309,20 @@ export class Client {
     if (pending) throw new DataPlaneError("incomplete sync publication");
   }
 
+  private async readSnapshot(stream: DataStream, body: Uint8Array, scope: string) {
+    const snapshot = new Map<string, unknown>();
+    let complete = false;
+    const maximum = isBulkRead(scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
+    for await (const { batch } of this.readSync(stream, body, maximum)) {
+      if (complete) throw new DataPlaneError("multiple publications in a one-shot state view");
+      if (batch.baseVersion != null) throw new DataPlaneError("sync snapshot did not provide a base");
+      applySyncPart(snapshot, batch);
+      complete = batch.complete;
+    }
+    if (!complete) throw new DataPlaneError("incomplete sync snapshot");
+    return snapshot;
+  }
+
   private async rpc(
     endpoint: DataEndpoint,
     request: QueuedRequest,
@@ -1332,19 +1347,7 @@ export class Client {
       timeoutMs: budget,
     });
     const operation = (async () => {
-      if (view) {
-        const snapshot = new Map<string, unknown>();
-        let complete = false;
-        const maximum = isBulkRead(view.scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
-        for await (const { batch } of this.readSync(stream, body, maximum)) {
-          if (complete) throw new DataPlaneError("multiple publications in a one-shot state view");
-          if (batch.baseVersion != null) throw new DataPlaneError("sync snapshot did not provide a base");
-          applySyncPart(snapshot, batch);
-          complete = batch.complete;
-        }
-        if (!complete) throw new DataPlaneError("incomplete sync snapshot");
-        return { type: "scope" as const, data: snapshot };
-      }
+      if (view) return { type: "scope" as const, data: await this.readSnapshot(stream, body, view.scope) };
       if (body.byteLength > 0) await stream.write(body);
       await stream.finish();
       const head = await stream.responseHead;
@@ -1422,9 +1425,17 @@ export class Client {
   ): Promise<Extract<ClientReply, { type: "subscribed" }>> {
     const { sessionId } = query;
     this.closeLive(sessionId);
+    const full = () => new ProtocolError_({ code: "conflict", message: "live stream capacity reached" });
+    if (!endpoint.hasStreamCapacity(2)) throw full();
     const body = encoder.encode(JSON.stringify({ sessionId } satisfies LiveOpen));
     const stream = endpoint.open({
       version: DATA_PLANE_VERSION, method: "live", metadata: null, bodyLength: body.byteLength,
+    });
+    // Claim both slots before yielding. The sync body waits for live
+    // admission so history cannot miss an update between the two opens.
+    const history = encoder.encode(JSON.stringify({ scope: "session.history", query }));
+    const snapshotStream = endpoint.open({
+      version: DATA_PLANE_VERSION, method: "sync", metadata: null, bodyLength: history.byteLength, timeoutMs: budget,
     });
     this.liveStreams.set(sessionId, stream);
     const current = () => this.liveStreams.get(sessionId) === stream && !this.stopped;
@@ -1436,15 +1447,12 @@ export class Client {
       if (head.status !== 200 || asRecord(head.metadata).codec !== "json-u32be") {
         throw new DataPlaneError("invalid live response");
       }
-      const view = await this.rpc(endpoint, {
-        type: "scope.read", payload: { scope: "session.history", query, known: null, watch: false },
-      }, budget);
-      if (!current() || view?.type !== "scope") throw new DataPlaneError("live history read failed");
-      const snapshot = scopeValue("session.history", view.data) as SessionSnapshot;
-      const messages = readMessages(stream.body(), MAX_SYNC_MESSAGE_BYTES);
+      const objects = await this.readSnapshot(snapshotStream, history, "session.history");
+      if (!current()) throw new DataPlaneError("live stream replaced during history read");
+      const snapshot = scopeValue("session.history", objects) as SessionSnapshot;
       // Let the caller install the synchronized history before live updates.
       setTimeout(() => {
-        if (current()) void this.consumeLive(sessionId, stream, messages);
+        if (current()) void this.consumeLive(sessionId, stream);
       }, 0);
       return { type: "subscribed", data: { snapshot, replayed: [], reset: true } };
     };
@@ -1452,17 +1460,14 @@ export class Client {
       return await withTimeout(operation(), budget, "live history timed out", () => stream.reset(DataReset.Timeout));
     } catch (error) {
       if (this.liveStreams.get(sessionId) === stream) this.closeLive(sessionId);
-      throw error;
+      snapshotStream.reset(DataReset.Cancelled);
+      throw error instanceof DataStreamResetError && error.code === DataReset.Refused ? full() : error;
     }
   }
 
-  private async consumeLive(
-    sessionId: string,
-    stream: DataStream,
-    messages: AsyncGenerator<Uint8Array>,
-  ): Promise<void> {
+  private async consumeLive(sessionId: string, stream: DataStream): Promise<void> {
     try {
-      for await (const bytes of messages) {
+      for await (const bytes of readMessages(stream.body(), MAX_SYNC_MESSAGE_BYTES)) {
         if (this.liveStreams.get(sessionId) !== stream || this.stopped) return;
         const event = JSON.parse(decoder.decode(bytes)) as SequencedEvent;
         if (event.sessionId !== sessionId) throw new DataPlaneError("invalid live event");
@@ -1518,7 +1523,7 @@ export class Client {
           subscription.needsResync = true;
           return;
         }
-        this.acceptCheckpoint(subscription, reply.data);
+        this.acceptSnapshot(subscription, reply.data.snapshot);
         subscription.retryDelay = 250;
         this.callListener(() =>
           subscription.onResync(reply.data.snapshot, reply.data.replayed, reply.data.reset),
@@ -1534,16 +1539,9 @@ export class Client {
     }
   }
 
-  private acceptCheckpoint(subscription: Subscription, data: { snapshot: unknown; replayed: SequencedEvent[]; reset: boolean }): void {
-    const seq = (data.snapshot as { seq?: number } | null)?.seq;
-    // A daemon restart restarts its sequence. The snapshot is the boundary,
-    // including when it moves backwards; replay alone cannot describe it.
-    if (typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0) {
-      subscription.seq = seq;
-    } else {
-      if (data.reset) subscription.seq = 0;
-      for (const event of data.replayed) subscription.seq = Math.max(subscription.seq, event.seq);
-    }
+  private acceptSnapshot(subscription: Subscription, snapshot: SessionSnapshot): void {
+    const seq = snapshot?.seq;
+    subscription.seq = Number.isSafeInteger(seq) && seq >= 0 ? seq : 0;
   }
 
   private retrySubscription(sessionId: string, subscription: Subscription, delay = subscription.retryDelay): void {

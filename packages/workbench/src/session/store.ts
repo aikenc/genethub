@@ -537,6 +537,13 @@ function timelineOf(state: WorkbenchState, sessionId: string): TimelineState {
   return state.sessionTimelines[sessionId] ?? emptyTimeline();
 }
 
+function timelineUpdate(state: WorkbenchState, sessionId: string, timeline: TimelineState) {
+  return {
+    sessionTimelines: { ...state.sessionTimelines, [sessionId]: timeline },
+    ...(state.activeSessionId === sessionId ? { timeline } : {}),
+  };
+}
+
 function patchTimeline(
   sessionId: string,
   set: (updater: (state: WorkbenchState) => Partial<WorkbenchState>) => void,
@@ -544,11 +551,7 @@ function patchTimeline(
 ): void {
   set((state) => {
     const current = timelineOf(state, sessionId);
-    const timeline = { ...current, ...patch(current) };
-    return {
-      sessionTimelines: { ...state.sessionTimelines, [sessionId]: timeline },
-      ...(state.activeSessionId === sessionId ? { timeline } : {}),
-    };
+    return timelineUpdate(state, sessionId, { ...current, ...patch(current) });
   });
 }
 
@@ -1116,16 +1119,7 @@ return create<WorkbenchState>((set, get) => ({
         if (endsATurn(event.event.type) && readAgents(get().client).some((agent) => !canStartAgent(agent))) {
           void get().refreshAgents();
         }
-        set((state) => {
-          const timeline = applySequenced(
-            state.sessionTimelines[sessionId] ?? emptyTimeline(),
-            event,
-          );
-          return {
-            sessionTimelines: { ...state.sessionTimelines, [sessionId]: timeline },
-            ...(state.activeSessionId === sessionId ? { timeline } : {}),
-          };
-        });
+        set((state) => timelineUpdate(state, sessionId, applySequenced(timelineOf(state, sessionId), event)));
         },
         onResync: (resnapshot) => {
           if (!ownsSelection()) return;
@@ -1133,10 +1127,7 @@ return create<WorkbenchState>((set, get) => ({
           const previous = timelineOf(get(), sessionId);
           const timeline = fromSnapshot(snapshot, previous.pending, previous);
           adoptSnapshotStatus(sessionId, snapshot, set);
-          set((state) => ({
-            sessionTimelines: { ...state.sessionTimelines, [sessionId]: timeline },
-            ...(state.activeSessionId === sessionId ? { timeline } : {}),
-          }));
+          set((state) => timelineUpdate(state, sessionId, timeline));
         },
       },
       { expandLastRound: shouldExpandLastRound(summary), recentRounds: 10 },
@@ -1173,8 +1164,7 @@ return create<WorkbenchState>((set, get) => ({
       return {
         subscriptionOwner: client,
         subscribedSessionIds: mine.includes(sessionId) ? mine : [...mine, sessionId],
-        sessionTimelines: { ...state.sessionTimelines, [sessionId]: timeline },
-        ...(state.activeSessionId === sessionId ? { timeline } : {}),
+        ...timelineUpdate(state, sessionId, timeline),
       };
     });
   },
