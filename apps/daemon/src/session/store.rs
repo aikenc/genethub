@@ -1037,7 +1037,7 @@ struct HomeSweep {
     listing: crate::fs_stamp::Watch,
     tombstones: crate::fs_stamp::Watch,
     metadata_due: Option<std::time::Instant>,
-    validated: Option<std::time::Instant>,
+    validated: Option<(u64, std::time::Instant)>,
 }
 
 /// One home's share of a sweep pass, decided under the catalog lock.
@@ -1074,7 +1074,6 @@ struct HomeLooked {
     sessions: PathBuf,
     scopes: Vec<String>,
     seen: HomeSeen,
-    names: std::collections::BTreeSet<OsString>,
     listing_changed: bool,
     listing_error: Option<String>,
     /// A deleted session's files are still waiting for their writer.
@@ -1231,7 +1230,7 @@ impl PageCatalog {
         &mut self,
         home: HomeLooked,
         write_revision: u64,
-        validated: bool,
+        scoped_revision: Option<u64>,
         now: std::time::Instant,
     ) {
         use crate::fs_stamp::Watch;
@@ -1241,7 +1240,6 @@ impl PageCatalog {
             sessions,
             scopes,
             mut seen,
-            names,
             listing_changed,
             listing_error,
             reap_pending,
@@ -1253,13 +1251,6 @@ impl PageCatalog {
             .homes
             .get(&sessions)
             .is_none_or(|known| known.seen.owners != seen.owners);
-        if fresh && listing_error.is_none() {
-            let orphaned: Vec<_> = self.home_files(&sessions)
-                .filter(|(_, name, file)| !names.contains(*name)
-                    && file.file.as_ref().is_none_or(|file| file.changed <= write_revision))
-                .map(|(path, _, _)| path.clone()).collect();
-            for path in orphaned { self.drop_path(&path); }
-        }
         if fresh && listing_error.is_some() {
             // A partial listing cannot establish the new owners' complete
             // view. Keep the next sweep eligible for fresh reconciliation.
@@ -1309,8 +1300,8 @@ impl PageCatalog {
         }
         entry.seen = seen;
         entry.observation_revision = observation_revision;
-        if validated {
-            entry.validated = Some(now);
+        if let Some(revision) = scoped_revision {
+            entry.validated = Some((revision, now));
         }
         match listing_error {
             Some(error) => {
@@ -2005,14 +1996,10 @@ impl Store {
     }
 
     async fn check_catalog_scope(&self, workspace: Option<&str>) -> Result<()> {
-        if let Some(id) = workspace {
-            self.homes.root(id)?;
+        match workspace {
+            Some(id) => self.reconcile_observation(Some(id)).await,
+            None => self.ensure_catalog().await,
         }
-        self.ensure_catalog().await?;
-        if let Some(id) = workspace {
-            self.reconcile_observation(Some(id)).await?;
-        }
-        Ok(())
     }
 
     pub(super) async fn metadata_window(
@@ -2211,7 +2198,7 @@ impl Store {
                 let reusable = match directory {
                     Some(ref directory) => cache.homes.get(directory)
                         .and_then(|home| home.validated)
-                        .is_some_and(|at| at.elapsed() < SCOPE_REUSE),
+                        .is_some_and(|(observed, at)| observed == revision && at.elapsed() < SCOPE_REUSE),
                     None => cache.initialized && cache.homes_revision == revision
                         && cache.checked_at.is_some_and(|at| at.elapsed() < CATALOG_SWEEP_EVERY),
                 };
@@ -2252,7 +2239,7 @@ impl Store {
         let now = std::time::Instant::now();
         for (home, write_revision, observed) in observations {
             if cache.homes.get(&home.sessions).map(|home| home.observation_revision) == observed {
-                cache.apply_home(home, write_revision, registered.is_none(), now);
+                cache.apply_home(home, write_revision, registered.is_none().then_some(revision), now);
             }
         }
         if let Some(registered) = registered {
@@ -2293,7 +2280,7 @@ impl Store {
                 // Avoid allocating a mutex and timed span for them. A due home
                 // still acquires its physical lock and replans after waiting;
                 // final generation/registry fences also cover skipped homes.
-                if cache.initialized && cache.homes.get(&sessions).is_some_and(|home| {
+                if cache.homes.get(&sessions).is_some_and(|home| {
                     home.seen.owns(&projects)
                         && !home.listing.due(started)
                         && !home.tombstones.due(started)
@@ -2336,11 +2323,11 @@ impl Store {
                 let plan = if let Some(home) = cache
                     .homes
                     .get(&sessions)
-                    .filter(|home| (cache.initialized || force) && home.seen.owns(&projects))
+                    .filter(|home| home.seen.owns(&projects))
                 {
                     // Another reader of this home may have refreshed it while
                     // this request was waiting for the same directory.
-                    if force && home.validated.is_some_and(|at| at.elapsed() < SCOPE_REUSE) {
+                    if force && home.validated.is_some_and(|(observed, at)| observed == revision && at.elapsed() < SCOPE_REUSE) {
                         continue;
                     }
                     let mut names = std::collections::BTreeSet::new();
@@ -2370,7 +2357,10 @@ impl Store {
                         entries,
                     }
                 } else {
-                    HomePlan::fresh(sessions, projects)
+                    let mut plan = HomePlan::fresh(sessions, projects);
+                    plan.names = cache.home_files(&plan.sessions)
+                        .map(|(_, id, _)| id.to_os_string()).collect();
+                    plan
                 };
                 let observation_revision = cache
                     .homes
@@ -2561,7 +2551,6 @@ impl Store {
             sessions: plan.sessions,
             scopes,
             seen,
-            names,
             listing_changed,
             listing_error,
             reap_pending,
@@ -3770,6 +3759,46 @@ mod project_home_tests {
             revision, generation, observed.iter().cloned().map(|home| (home, write, Some(seen))), Some(registered),
         ).unwrap());
         assert_eq!(store.confirmed_metadata(&updated.catalog_ref()).unwrap().title, updated.title);
+    }
+
+    #[tokio::test]
+    async fn a_cold_project_page_does_not_scan_another_home() {
+        let first = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach("w1", first.path());
+        homes.attach("w2", other.path());
+        let owned = titled("s_first", "first", first.path());
+        let unrelated = titled("s_other", "other", other.path());
+        write_elsewhere(first.path(), &owned, None);
+        write_elsewhere(other.path(), &unrelated, None);
+        let store = Store::new(homes);
+
+        assert_eq!(store.metadata_window(Some("w1"), true, None, 10).await.unwrap()[0].id, owned.id);
+        assert!(store.confirmed_metadata(&unrelated.catalog_ref()).is_none());
+        assert_eq!(store.metadata_window(None, true, None, 10).await.unwrap().len(), 2);
+        assert!(store.catalog().unwrap().initialized);
+    }
+
+    #[tokio::test]
+    async fn a_new_owner_cut_reports_disappeared_physical_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach("w1", root.path());
+        let store = Store::new(homes.clone());
+        let gone = titled("s_gone", "gone", root.path());
+        let keep = titled("s_keep", "keep", root.path());
+        write_elsewhere(root.path(), &gone, None);
+        write_elsewhere(root.path(), &keep, None);
+        store.reconcile_catalog().await.unwrap();
+        assert!(store.confirmed_metadata(&gone.catalog_ref()).is_some());
+
+        let path = store.session_dir("w1", &gone.id).unwrap();
+        fs::rename(path, root.path().join("session.moved")).unwrap();
+        homes.attach_project("w2", "second", root.path());
+        store.reconcile_catalog().await.unwrap();
+        assert!(store.confirmed_metadata(&gone.catalog_ref()).is_none());
+        assert!(store.confirmed_metadata(&keep.catalog_ref()).is_some());
     }
 
     #[test]
