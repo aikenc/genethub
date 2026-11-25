@@ -57,9 +57,11 @@ CLI 是协议的通用客户端，详见[提案](proposals/cli-generic-client-20
 | `protocol.entryPoints` | 命名入口（范围 + 动作）变多 | 同一事务的动作合并；同一对象的不同读法改为同一范围的查询参数 |
 | `arch.forbiddenSymbols` | 专用目录或时间线重放的名字还在 | 按第 8 节把该路径改到通用存储、视图或轮次节点上，删除旧名字所在的代码；不得改名 |
 | `arch.forbiddenFiles` | 须删除的专用文件还在 | 文件里的能力并入通用存储或对象缓存后删除整个文件 |
+| `daemon.stateBroadcasts` | daemon 状态族自建 `broadcast` 通道 | 状态变化改由对象存储的变化流发布；执行控制信号（取消、终止）用该资源自己的 `watch`，不得用广播扇出状态 |
+| 焦点规则 | 本提交改了产品代码，但焦点指标没有一个下降 | 见第 9 节 |
 | `arch.clientDataMethods` | `Client` 还有专用数据方法 | 读改 `readScope`/`watchScope`，写改 `act`，字节流改 `stream(kind, …)`，然后删除该方法 |
 
-指标降下来后，运行 `python3 scripts/sync-simplicity-gate.py ratchet` 把上限压到新值，并把预算文件和代码放进同一提交。上限只降不升。提交前暂存完整候选，然后依次运行 `python3 scripts/sync-simplicity-gate.test.py` 和 `python3 scripts/sync-simplicity-gate.py check --rev INDEX --verify-adopted`。两条命令都通过后才能提交。门禁失败时，下一个提交只能用于恢复门禁。
+每个提交都必须运行 `python3 scripts/sync-simplicity-gate.py ratchet`，把上限压到实测值，预算文件与代码放进同一提交；`check` 发现任何上限高于实测值即失败（不留回涨余地）。提交前写好提交信息到文件，暂存完整候选，然后依次运行 `python3 scripts/sync-simplicity-gate.test.py` 和 `python3 scripts/sync-simplicity-gate.py check --rev INDEX --verify-adopted --message-file <提交信息>`。两条命令都通过后才能提交。门禁失败时，下一个提交只能用于恢复门禁。
 
 ## 6. 评审问题
 
@@ -107,3 +109,13 @@ CLI 是协议的通用客户端，详见[提案](proposals/cli-generic-client-20
 - 新建第二个对象存储、第二套缓存或第二种恢复手段；
 - 在 `Client` 上增加数据方法，或让 `call()` 继续接收旧请求形状；
 - 为保留专用路径，把它描述成“业务行为”或“性能优化”而不附实测数据。
+
+## 9. 焦点规则（daemon 状态模型完成前有效）
+
+在 `lines.daemon-state`、`daemon.stateBroadcasts`、`arch.forbiddenSymbols`、`arch.forbiddenFiles`、`arch.clientDataMethods` 全部达到目标之前，`check` 对每个提交执行：
+
+1. 这五项任何一项比父提交高，失败。
+2. 提交改动了产品代码（`apps/`、`packages/`、`wit/`），但五项没有一项比父提交低，失败。只改测试、文档或脚本的提交不受此条约束。
+3. 唯一例外：提交信息带 `Focus-Exempt: <具体原因>`，且产品代码净增不超过 20 行。仅用于修复用户可见故障或门禁本身，不得用于继续迁移其他族。
+
+含义：daemon 状态层（会话存储、会话管理器、工作区、设备、hooks）和时间线是当前唯一的工作面。工作台和 CLI 的配套改动要与 daemon 改动放在同一提交里。

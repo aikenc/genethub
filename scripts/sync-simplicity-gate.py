@@ -20,7 +20,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BUDGET = ROOT / "docs/proposals/sync-simplicity-budget.json"
+BUDGET_PATH = "docs/proposals/sync-simplicity-budget.json"
+BUDGET = ROOT / BUDGET_PATH
 GUIDE = "docs/sync-framework-guide.md"
 
 _spec = importlib.util.spec_from_file_location("sync_kernel_ledger", Path(__file__).with_name("sync-kernel-ledger.py"))
@@ -77,13 +78,28 @@ ZERO_TARGETS = {
     # State model (v9 §3.1, landing §9.7): no special directory/timeline path,
     # no per-scope sync handler, and the Workbench client has one data API.
     "arch.forbiddenSymbols", "arch.forbiddenFiles", "arch.clientDataMethods",
+    # Daemon state modules may not fan out state through their own broadcast
+    # channels; changes reach consumers through the object store only.
+    "daemon.stateBroadcasts",
 }
+# 2026-11-25 (u_0092ea678b1143129c7d9b0241c67ae7, u_9c169ce9d31f4b2fab648f5d72d73015):
+# until the daemon state model is done, every commit that touches product code
+# must move at least one of these toward its target, and none may go up.
+FOCUS_METRICS = (
+    "lines.daemon-state", "daemon.stateBroadcasts", "arch.forbiddenSymbols",
+    "arch.forbiddenFiles", "arch.clientDataMethods",
+)
+FOCUS_EXEMPT = re.compile(r"^Focus-Exempt: (\S.*)$", re.M)
+FOCUS_EXEMPT_GROWTH = 20
+STATE_BROADCAST = re.compile(r"\bbroadcast::(?:channel|Sender|Receiver)\b")
 # Metrics added after ADOPTED start from this commit; `--verify-adopted`
 # re-measures it the same way.
 DEPTH_BASELINE = "690a87b03ec3d120397b9261e9ddbffbb70a2579"
 DEPTH_VALUES = {"protocol.entryPoints": 106, "workbench.requestLiterals": 81, "daemon.cursorCodecs": 5}
 ARCH_BASELINE = "f144246416d457392cc3482a55b7a52a3dd1459f"
-ARCH_VALUES = {"arch.forbiddenSymbols": 97, "arch.forbiddenFiles": 5, "arch.clientDataMethods": 15}
+ARCH_VALUES = {"arch.forbiddenSymbols": 96, "arch.forbiddenFiles": 5, "arch.clientDataMethods": 15}
+FOCUS_BASELINE = "e49c816fd0caee76740cea95ed88a1cfcb4c65d7"
+FOCUS_VALUES = {"daemon.stateBroadcasts": 11}
 # Architecture manifest. Names of the special paths v9 §3.1 removes; any
 # whole-word occurrence in product code counts. Renaming them to dodge the list
 # is a review rejection, see docs/sync-framework-guide.md §8.
@@ -96,6 +112,11 @@ FORBIDDEN_SYMBOLS = (
     "SequencedEvent", "since_seq", "sinceSeq", "subscribe_window",
 )
 FORBIDDEN_WORDS = re.compile(r"\b(?:" + "|".join(FORBIDDEN_SYMBOLS) + r")\b")
+# The published CLI keeps `--since-seq` (schema baseline d3ac1303) as a resume
+# hint; its alias row is the one declaration allowed to carry the field name.
+FORBIDDEN_ALLOWED = {
+    "apps/daemon/src/cli_front/generic.rs": re.compile(r'\bsinceSeq: \w+ = "--since-seq"'),
+}
 FORBIDDEN_FILES = (
     "apps/daemon/src/session/catalog.rs",
     "packages/workbench/src/protocol/summary-directory.ts",
@@ -204,7 +225,10 @@ def count_structure(path, text, family, metrics):
         metrics["registry.scopeDispatchArms"] += len(SCOPE_ARM.findall(text))
     if path.startswith("apps/daemon/src/") and path not in CURSOR_FRAMEWORK:
         metrics["daemon.cursorCodecs"] += len(CURSOR_DEF.findall(text))
-    metrics["arch.forbiddenSymbols"] += len(FORBIDDEN_WORDS.findall(text))
+    allowed = FORBIDDEN_ALLOWED.get(path)
+    metrics["arch.forbiddenSymbols"] += len(FORBIDDEN_WORDS.findall(allowed.sub("", text) if allowed else text))
+    if family == "daemon-state":
+        metrics["daemon.stateBroadcasts"] += len(STATE_BROADCAST.findall(text))
     if path in FORBIDDEN_FILES:
         metrics["arch.forbiddenFiles"] += 1
     if path == CLIENT_FILE:
@@ -258,9 +282,14 @@ def measure(revision, families):
     return metrics
 
 
-def read_blob(revision, path):
+def read_blob_bytes(revision, path):
     result = subprocess.run(["git", "show", f"{revision}:{path}"], capture_output=True, cwd=ROOT)
-    return result.stdout.decode() if result.returncode == 0 else None
+    return result.stdout if result.returncode == 0 else None
+
+
+def read_blob(revision, path):
+    blob = read_blob_bytes(revision, path)
+    return blob.decode() if blob is not None else None
 
 
 def verify_schema_baseline(raw):
@@ -304,9 +333,8 @@ def test_reductions(before, after, message):
             for language, previous in before.items() if after[language] < previous]
 
 
-def test_retention(revision, parents, staged):
+def test_retention(revision, parents, message):
     counts = test_counts(ledger.blobs(revision))
-    message = "" if staged else ledger.git("show", "-s", "--format=%B", revision).decode()
     errors = [error for parent in parents
               for error in test_reductions(test_counts(ledger.blobs(parent)), counts, message)]
     return {"ok": not errors, "counts": counts, "findings": errors}
@@ -334,7 +362,7 @@ def schema_guard(revision, run):
 
 
 def baseline_values():
-    return {**ADOPTED_VALUES, **DEPTH_VALUES, **ARCH_VALUES}
+    return {**ADOPTED_VALUES, **DEPTH_VALUES, **ARCH_VALUES, **FOCUS_VALUES}
 
 
 def validate_budget(budget, adopted_measured=None):
@@ -420,6 +448,44 @@ def evaluate(budget, measured, mode):
     return rows
 
 
+def unratcheted(budget, measured):
+    """Every commit lowers its ceilings to what it achieved; headroom is how code grows back."""
+    return [name for name in METRICS if name not in GROWTH_ALLOWED
+            and measured[name] < budget["metrics"][name]["ceiling"]]
+
+
+def focus_findings(budget, before, after, product_changed, message):
+    """Per-commit focus rule; `before` is the parent's measurement."""
+    if all(before[name] <= budget["metrics"][name]["target"] for name in FOCUS_METRICS):
+        return []
+    findings = [f"{name} went up {before[name]} -> {after[name]}"
+                for name in FOCUS_METRICS if after[name] > before[name]]
+    if not product_changed or any(after[name] < before[name] for name in FOCUS_METRICS):
+        return findings
+    exempt = FOCUS_EXEMPT.search(message or "")
+    growth = after["lines.product"] - before["lines.product"]
+    if exempt and growth <= FOCUS_EXEMPT_GROWTH:
+        return findings
+    return findings + [
+        "product code changed but no focus metric went down "
+        f"({', '.join(FOCUS_METRICS)}); move the daemon state model forward in this commit, "
+        f"or add 'Focus-Exempt: <reason>' for a fix that grows lines.product by at most {FOCUS_EXEMPT_GROWTH}"]
+
+
+def product_changed(parent, revision):
+    names = ledger.git("diff", "--name-only", "--no-renames", "-z", parent, revision,
+                       "--", *sorted(ledger.PRODUCT_ROOTS))
+    for item in names.split(b"\0"):
+        if not item:
+            continue
+        path = item.decode()
+        before = ledger.production_lines(path, read_blob_bytes(parent, path) or b"") or []
+        after = ledger.production_lines(path, read_blob_bytes(revision, path) or b"") or []
+        if before != after:
+            return True
+    return False
+
+
 def resolve(revision):
     """A commit, or INDEX for the staged tree so a candidate can be checked before commit."""
     if revision == "INDEX":
@@ -431,12 +497,16 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=["check", "complete", "measure", "ratchet"])
     parser.add_argument("--rev", default="HEAD", help="commit to measure, or INDEX for the staged tree")
+    parser.add_argument("--message-file", help="commit message for --rev INDEX (Focus-Exempt, Test-Replaced)")
     parser.add_argument("--verify-adopted", action="store_true",
                         help="also re-measure the adopted commit and compare with ADOPTED_VALUES")
     args = parser.parse_args(argv)
     os.chdir(ROOT)
-    budget = json.loads(BUDGET.read_text())
     revision = resolve(args.rev)
+    raw_budget = BUDGET.read_text() if args.mode == "measure" else read_blob(revision, BUDGET_PATH)
+    if raw_budget is None:
+        parser.error(f"budget missing from {args.rev}: {BUDGET_PATH}")
+    budget = json.loads(raw_budget)
     measured = measure(revision, budget["families"])
     if args.mode == "measure":
         print(json.dumps({"revision": revision, "metrics": measured}, indent=2))
@@ -446,7 +516,7 @@ def main(argv):
     parents = [resolve("HEAD")] if staged else ledger.git("show", "-s", "--format=%P", revision).decode().split()
     if not errors:
         for parent in parents:
-            previous = read_blob(parent, "docs/proposals/sync-simplicity-budget.json")
+            previous = read_blob(parent, BUDGET_PATH)
             errors.extend(validate_ratchet(budget, json.loads(previous) if previous else None, parent))
     notes = []
     has_adopted = subprocess.run(["git", "cat-file", "-e", ADOPTED + "^{commit}"], cwd=ROOT).returncode == 0
@@ -462,6 +532,9 @@ def main(argv):
         arch = measure(ARCH_BASELINE, budget["families"])
         errors += [f"{name}: ARCH_VALUES {ARCH_VALUES[name]} != measured {arch[name]}"
                    for name in ARCH_VALUES if arch[name] != ARCH_VALUES[name]]
+        focus = measure(FOCUS_BASELINE, budget["families"])
+        errors += [f"{name}: FOCUS_VALUES {FOCUS_VALUES[name]} != measured {focus[name]}"
+                   for name in FOCUS_VALUES if focus[name] != FOCUS_VALUES[name]]
     if args.mode == "ratchet":
         if errors:
             print(json.dumps({"ok": False, "budgetErrors": errors}, indent=2, ensure_ascii=False))
@@ -476,7 +549,21 @@ def main(argv):
         return 0
     rows = evaluate(budget, measured, args.mode)
     failed = [row for row in rows if not row["ok"]]
-    test_guard = test_retention(revision, parents, staged)
+    message = (Path(args.message_file).read_text() if args.message_file else "") if staged \
+        else ledger.git("show", "-s", "--format=%B", revision).decode()
+    test_guard = test_retention(revision, parents, message)
+    if args.mode == "check":
+        stale = unratcheted(budget, measured)
+        if stale:
+            errors.append("ceilings not ratcheted to the measured values: " + ", ".join(stale)
+                          + "; run `sync-simplicity-gate.py ratchet` and stage the budget")
+        for parent in parents:
+            gate = read_blob(parent, "scripts/sync-simplicity-gate.py") or ""
+            if "FOCUS_METRICS" not in gate:
+                continue  # the commit that introduces the rule is not judged by it
+            before = measure(parent, budget["families"])
+            errors.extend(focus_findings(budget, before, measured,
+                                         product_changed(parent, revision), message))
     schema = schema_guard(revision, run=args.mode == "complete" and not failed and not errors)
     safeguards = {"cliSchema": schema, "testRetention": test_guard}
     protected = all(row["ok"] is not False for row in safeguards.values())

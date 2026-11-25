@@ -417,12 +417,12 @@ actions! {
 
 | 类型 | 入口 | 作用 |
 | --- | --- | --- |
-| 堵：CI 回退门 | `python3 scripts/sync-simplicity-gate.test.py` 与 `python3 scripts/sync-simplicity-gate.py check --verify-adopted` | 23 项指标任何一项高于当前上限即失败，`schema` 基线与测试数量一并核对。上限只能用 `ratchet` 下调，预算文件不能上调、删项或加例外；目标只能在登记于 `TARGET_REVISIONS` 的修订提交里上调（脚本自带负例测试）。新增的三项（`protocol.entryPoints`、`workbench.requestLiterals`、`daemon.cursorCodecs`）以 `690a87b0` 为起点，架构清单三项（`arch.*`）以 `f1442464` 为起点，`--verify-adopted` 复测 |
+| 堵：CI 回退门 | `python3 scripts/sync-simplicity-gate.test.py` 与 `python3 scripts/sync-simplicity-gate.py check --verify-adopted` | 24 项指标任何一项高于当前上限即失败，任何上限高于实测值（未 ratchet）也失败；daemon 状态模型完成前执行焦点规则（引导第 9 节）；`schema` 基线与测试数量一并核对。上限只能用 `ratchet` 下调，预算文件不能上调、删项或加例外；目标只能在登记于 `TARGET_REVISIONS` 的修订提交里上调（脚本自带负例测试）。新增的三项（`protocol.entryPoints`、`workbench.requestLiterals`、`daemon.cursorCodecs`）以 `690a87b0` 为起点，架构清单三项（`arch.*`）以 `f1442464` 为起点，`--verify-adopted` 复测 |
 | 堵：收尾门 | `scripts/sync-kernel-completion.mjs` 的 `S-simplicity`、`S-single-definition`、`S-generic-cli` | 以 `complete` 模式判定，全部指标达到目标才通过；未达标时报告列出差额与引导链接 |
 | 疏：开发引导 | [同步框架开发引导](../sync-framework-guide.md) | 新增视图、动作、CLI 命令各只有一条做法；**第 7 节给出把现有模块整族收进框架的固定步骤和禁止项**；每个门禁指标对应具体修法；评审问题 |
 | 疏：演练 | `S-guide` | 在新框架上按引导真实新增一个视图和一个持久动作，以回执证明框架覆盖完整 |
 
-落地会话按门禁收尾：每完成一族迁移，同一提交删除旧实现、运行 `ratchet` 下调上限，并在任务记录里附 `check` 报告。门禁失败时，下一个提交只能用于恢复门禁。整案以 `sync-kernel-completion.mjs` 退出码 0 为完成条件，不以测试全绿或阶段描述代替。
+落地会话按门禁收尾：每个提交删除旧实现、运行 `ratchet` 下调上限，并在任务记录里附 `check` 报告。2026-11-25 起（Human 消息 `u_0092ea678b1143129c7d9b0241c67ae7`、`u_9c169ce9d31f4b2fab648f5d72d73015`），daemon 状态模型（第 9.7 节）是唯一工作面，焦点规则见引导第 9 节；新增指标 `daemon.stateBroadcasts`（11 → 0）。门禁失败时，下一个提交只能用于恢复门禁。整案以 `sync-kernel-completion.mjs` 退出码 0 为完成条件，不以测试全绿或阶段描述代替。
 
 ### 9.7 状态模型收口（v9 §3.1）
 

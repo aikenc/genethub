@@ -191,8 +191,8 @@
     "arch.forbiddenSymbols": {
       "description": "架构清单：会话目录专用路径（handle_directory、catalog_sync、CatalogPublication、followCatalog 等）和时间线序号重放（SequencedEvent、since_seq 等）的名字在产品代码中的出现次数。v9 §3.1",
       "main": 95,
-      "adopted": 97,
-      "ceiling": 43,
+      "adopted": 96,
+      "ceiling": 42,
       "target": 0
     },
     "arch.forbiddenFiles": {
@@ -207,6 +207,13 @@
       "main": 17,
       "adopted": 15,
       "ceiling": 2,
+      "target": 0
+    },
+    "daemon.stateBroadcasts": {
+      "description": "daemon 状态族（session/workspace/devices/hooks 等）自建的 broadcast 通道类型与构造次数。状态变化只经对象存储的变化流发布",
+      "main": 19,
+      "adopted": 11,
+      "ceiling": 11,
       "target": 0
     }
   },

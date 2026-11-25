@@ -25,7 +25,8 @@ const requiredChecksByStage = {
 // Items judged by the simplicity gate rather than by test runs.
 const simplicityItems = {
   "S-simplicity": ["lines.product", "lines.all", "lines.generated", "lines.cli-front", "lines.protocol",
-    "lines.daemon-sync", "lines.daemon-state", "lines.workbench-state", "workbench.stateTimers"],
+    "lines.daemon-sync", "lines.daemon-state", "lines.workbench-state", "workbench.stateTimers",
+    "daemon.stateBroadcasts"],
   "S-single-definition": ["protocol.replyVariants", "registry.handwrittenTables",
     "registry.scopeDispatchArms", "workbench.scopeWrappers", "workbench.requestLiterals",
     "protocol.entryPoints", "arch.forbiddenSymbols", "arch.forbiddenFiles", "arch.clientDataMethods"],

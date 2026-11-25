@@ -113,6 +113,11 @@ class BudgetCannotBeLoosened(unittest.TestCase):
                 b["metrics"][metric]["target"] = 1
             self.assertTrue(any("must be 0" in e for e in mutated(change)), metric)
 
+    def test_state_broadcast_target_stays_zero(self):
+        def change(b):
+            b["metrics"]["daemon.stateBroadcasts"]["target"] = 1
+        self.assertTrue(any("must be 0" in e for e in mutated(change)))
+
     def test_new_metric_may_be_introduced_but_then_only_ratchets(self):
         previous = copy.deepcopy(BUDGET)
         del previous["metrics"]["daemon.cursorCodecs"]
@@ -189,11 +194,21 @@ class StructureIsCounted(unittest.TestCase):
         self.assertEqual(m["arch.forbiddenSymbols"], 2)
         self.assertEqual(self.metrics("apps/daemon/src/session/catalog.rs", "", "daemon-state")["arch.forbiddenFiles"], 1)
 
+    def test_published_cli_alias_may_keep_since_seq(self):
+        text = '        sinceSeq: Count = "--since-seq" @ ["type" => x],\n        let since_seq = 1;\n'
+        self.assertEqual(self.metrics("apps/daemon/src/cli_front/generic.rs", text, "cli-front")["arch.forbiddenSymbols"], 1)
+        self.assertEqual(self.metrics("apps/daemon/src/cli_front/converse.rs", text, "cli-front")["arch.forbiddenSymbols"], 2)
+
     def test_client_data_methods(self):
         text = ("export class Client {\n  constructor(o) {}\n  connect(): void {}\n  readScope(s) {}\n"
                 "  async call(r) {}\n  followCatalog<T>(h) {}\n  private pump() {}\n  watchScope(s) {}\n}\n")
         self.assertEqual(gate.client_data_methods(text), 2)
         self.assertEqual(self.metrics(gate.CLIENT_FILE, text, "workbench-state")["arch.clientDataMethods"], 2)
+
+    def test_state_broadcasts_count_only_daemon_state(self):
+        text = "events: broadcast::Sender<E>,\nlet (tx, _) = broadcast::channel(8);\nuse tokio::sync::broadcast;\n"
+        self.assertEqual(self.metrics("apps/daemon/src/devices.rs", text, "daemon-state")["daemon.stateBroadcasts"], 2)
+        self.assertEqual(self.metrics("apps/daemon/src/adapter/mod.rs", text, None)["daemon.stateBroadcasts"], 0)
 
     def test_request_literals_only_count_request_names(self):
         files = {
@@ -224,6 +239,52 @@ class Evaluation(unittest.TestCase):
         done["registry.handwrittenTables"] = 1
         self.assertFalse(all(row["ok"] for row in gate.evaluate(BUDGET, done, "complete")))
 
+
+
+class Focus(unittest.TestCase):
+    def state(self, **values):
+        row = {name: BUDGET["metrics"][name]["target"] + 10 for name in gate.FOCUS_METRICS}
+        row["lines.product"] = 1000
+        row.update(values)
+        return row
+
+    def test_product_change_must_advance_a_focus_metric(self):
+        before = self.state()
+        same = dict(before)
+        self.assertTrue(any("no focus metric went down" in f
+                            for f in gate.focus_findings(BUDGET, before, same, True, "")))
+        moved = dict(before, **{"daemon.stateBroadcasts": before["daemon.stateBroadcasts"] - 1})
+        self.assertEqual(gate.focus_findings(BUDGET, before, moved, True, ""), [])
+
+    def test_tests_or_docs_only_commit_is_not_judged(self):
+        before = self.state()
+        self.assertEqual(gate.focus_findings(BUDGET, before, dict(before), False, ""), [])
+
+    def test_focus_metric_may_not_rise_even_with_progress_elsewhere(self):
+        before = self.state()
+        after = dict(before, **{"arch.forbiddenSymbols": before["arch.forbiddenSymbols"] + 1,
+                                "lines.daemon-state": before["lines.daemon-state"] - 50})
+        self.assertTrue(any("went up" in f for f in gate.focus_findings(BUDGET, before, after, True, "")))
+
+    def test_exemption_is_bounded(self):
+        before = self.state()
+        small = dict(before, **{"lines.product": before["lines.product"] + gate.FOCUS_EXEMPT_GROWTH})
+        big = dict(before, **{"lines.product": before["lines.product"] + gate.FOCUS_EXEMPT_GROWTH + 1})
+        message = "Fix\n\nFocus-Exempt: crash in preview feedback\n"
+        self.assertEqual(gate.focus_findings(BUDGET, before, small, True, message), [])
+        self.assertTrue(gate.focus_findings(BUDGET, before, big, True, message))
+        self.assertTrue(gate.focus_findings(BUDGET, before, small, True, "Focus-Exempt:\n"))
+
+    def test_rule_ends_when_focus_targets_are_met(self):
+        done = {name: BUDGET["metrics"][name]["target"] for name in gate.FOCUS_METRICS}
+        done["lines.product"] = 1000
+        self.assertEqual(gate.focus_findings(BUDGET, done, dict(done), True, ""), [])
+
+    def test_unratcheted_headroom_is_reported(self):
+        measured = {name: BUDGET["metrics"][name]["ceiling"] for name in gate.METRICS}
+        self.assertEqual(gate.unratcheted(BUDGET, measured), [])
+        measured["lines.cli-front"] -= 1
+        self.assertEqual(gate.unratcheted(BUDGET, measured), ["lines.cli-front"])
 
 if __name__ == "__main__":
     unittest.main()
