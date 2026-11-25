@@ -214,11 +214,19 @@ describe("the logical peer connection", () => {
       const first = open("s1", controller.signal);
       await waitFor(() => socket.sent.some(r => r.type === "live"));
       controller.abort();
-      open("s1");
-      open("s2");
+      const replacement = open("s1");
+      const independent = open("s2");
       await expect(first).rejects.toBeDefined();
-      await waitFor(() => socket.sent.some(r => r.type === "live" && r.payload?.sessionId === "s2"));
-      await waitFor(() => socket.sent.filter(r => r.type === "live" && r.payload?.sessionId === "s1").length === 2);
+      const requests = (id: string) => socket.sent.filter(row => row.type === "live" && row.payload?.sessionId === id);
+      await waitFor(() => requests("s1").length === 2 && requests("s2").length === 1);
+      for (const sessionId of ["s1", "s2"]) {
+        socket.reply(requests(sessionId).at(-1)!.id, {
+          type: "history",
+          data: { seq: 4, items: [], summary: { id: sessionId } } as never,
+        });
+      }
+      await expect(replacement).resolves.toMatchObject({ summary: { id: "s1" } });
+      await expect(independent).resolves.toMatchObject({ summary: { id: "s2" } });
     } finally {
       client.close();
       await Promise.allSettled(pending);

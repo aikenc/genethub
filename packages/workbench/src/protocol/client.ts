@@ -241,20 +241,19 @@ type ScopeWatch = {
   watch?: SyncWatch;
 };
 
-interface Recovery {
-  resync: Promise<void> | null;
-  needsResync: boolean;
-  initializing: boolean;
-  retry: ReturnType<typeof setTimeout> | null;
-  retryDelay: number;
-}
 type SyncPart = { batch: SyncBatch; bytes: number; first: boolean };
 type SyncWatch = {
   ready: Promise<void>;
   refresh(): Promise<void>;
   stop(): void;
 };
-interface Subscription extends Recovery {
+interface Subscription {
+  resync: Promise<void> | null;
+  needsResync: boolean;
+  initializing: boolean;
+  retry: ReturnType<typeof setTimeout> | null;
+  retryDelay: number;
+  streams?: { updates: DataStream; history: DataStream };
   seq: number;
   onEvent(event: SequencedEvent): void;
   onResync(snapshot: SessionSnapshot): void;
@@ -322,7 +321,6 @@ export class Client {
   private pendingBytes = 0;
   private readonly subscriptions = new Map<string, Subscription>();
   private liveId = 0;
-  private readonly liveStreams = new Map<string, { updates: DataStream; history: DataStream }>();
   private readonly stateListeners = new Set<(state: ConnectionState) => void>();
   private readonly rtcListeners = new Set<(state: RtcState) => void>();
   private readonly scopes = new Map<string, ScopeWatch>();
@@ -777,7 +775,7 @@ export class Client {
       this.pendingBytes += bytes;
       const endpoint = this.state === "ready" ? this.requestEndpoint() : null;
       const epoch = endpoint ? this.epoch : null;
-      if (endpoint && epoch && this.canStartCall(pending)) {
+      if (endpoint && epoch) {
         this.startCall(pending, endpoint, epoch);
       } else {
         pending.queueTimer = setTimeout(() => {
@@ -856,7 +854,7 @@ export class Client {
         signal?.removeEventListener("abort", subscription.stop);
         if (subscription.retry !== null) clearTimeout(subscription.retry);
         subscription.stopViews?.();
-        this.closeLive(sessionId);
+        this.closeLive(subscription);
         this.diagnostic("operation", { operation: "live", phase: "stop", sessionId });
       },
     };
@@ -1317,10 +1315,9 @@ export class Client {
   ): Promise<ClientReply | undefined> {
     const budget = timeoutMs ?? this.options.requestTimeoutMs ?? 60_000;
     if (request.type === "live") {
-      if (this.subscriptions.get(request.payload.sessionId)?.id !== request.id) {
-        throw new DOMException("Cancelled", "AbortError");
-      }
-      return this.openLive(endpoint, request.payload, budget);
+      const subscription = this.subscriptions.get(request.payload.sessionId);
+      if (subscription?.id !== request.id) throw new DOMException("Cancelled", "AbortError");
+      return this.openLive(endpoint, subscription, budget);
     }
     const view = request.type === "scope.read" ? request.payload : undefined;
     const transfer = request.type === "transfer" ? request.transfer : undefined;
@@ -1399,20 +1396,21 @@ export class Client {
     );
   }
 
-  private closeLive(sessionId: string): void {
-    const streams = this.liveStreams.get(sessionId);
-    this.liveStreams.delete(sessionId);
+  private closeLive(subscription: Subscription): void {
+    const streams = subscription.streams;
+    subscription.streams = undefined;
     streams?.updates.reset(DataReset.Cancelled);
     streams?.history.reset(DataReset.Cancelled);
   }
 
   private async openLive(
     endpoint: DataEndpoint,
-    query: LiveQuery,
+    subscription: Subscription,
     budget: number,
   ): Promise<Extract<ClientReply, { type: "history" }>> {
+    const query = subscription.query;
     const { sessionId } = query;
-    this.closeLive(sessionId);
+    this.closeLive(subscription);
     const full = () => new ProtocolError_({ code: "conflict", message: "live stream capacity reached" });
     if (!endpoint.hasStreamCapacity(2)) throw full();
     const body = encoder.encode(JSON.stringify({ sessionId } satisfies LiveOpen));
@@ -1425,8 +1423,8 @@ export class Client {
     const snapshotStream = endpoint.open({
       version: DATA_PLANE_VERSION, method: "sync", metadata: null, bodyLength: history.byteLength, timeoutMs: budget,
     });
-    this.liveStreams.set(sessionId, { updates: stream, history: snapshotStream });
-    const current = () => this.liveStreams.get(sessionId)?.updates === stream && !this.stopped;
+    subscription.streams = { updates: stream, history: snapshotStream };
+    const current = () => subscription.streams?.updates === stream && !this.stopped;
     const operation = async (): Promise<Extract<ClientReply, { type: "history" }>> => {
       await stream.write(body);
       await stream.finish();
@@ -1440,45 +1438,42 @@ export class Client {
       const snapshot = scopeValue("session.history", objects) as SessionSnapshot;
       // Let the caller install the synchronized history before live updates.
       setTimeout(() => {
-        if (current()) void this.consumeLive(sessionId, stream);
+        if (current()) void this.consumeLive(subscription, stream);
       }, 0);
       return { type: "history", data: snapshot };
     };
     try {
       return await withTimeout(operation(), budget, "live history timed out", () => stream.reset(DataReset.Timeout));
     } catch (error) {
-      if (this.liveStreams.get(sessionId)?.updates === stream) this.closeLive(sessionId);
+      if (subscription.streams?.updates === stream) this.closeLive(subscription);
       throw error instanceof DataStreamResetError && error.code === DataReset.Refused ? full() : error;
     }
   }
 
-  private async consumeLive(sessionId: string, stream: DataStream): Promise<void> {
+  private async consumeLive(subscription: Subscription, stream: DataStream): Promise<void> {
+    const { sessionId } = subscription.query;
+    const current = () => subscription.streams?.updates === stream && !this.stopped;
     try {
       for await (const bytes of readMessages(stream.body(), MAX_SYNC_MESSAGE_BYTES)) {
-        if (this.liveStreams.get(sessionId)?.updates !== stream || this.stopped) return;
+        if (!current()) return;
         const event = JSON.parse(decoder.decode(bytes)) as SequencedEvent;
         if (event.sessionId !== sessionId) throw new DataPlaneError("invalid live event");
-        this.receiveSessionEvent(sessionId, event);
+        if (event.seq <= subscription.seq) continue;
+        if (subscription.initializing || subscription.resync || subscription.needsResync || event.seq !== subscription.seq + 1) {
+          void this.fillGap(sessionId);
+          continue;
+        }
+        subscription.seq = event.seq;
+        this.callListener(() => subscription.onEvent(event));
       }
     } catch (error) {
-      if (this.liveStreams.get(sessionId)?.updates === stream && !this.stopped) this.report(error);
+      if (current()) this.report(error);
     } finally {
-      if (this.liveStreams.get(sessionId)?.updates === stream) {
-        this.closeLive(sessionId);
+      if (subscription.streams?.updates === stream) {
+        this.closeLive(subscription);
         if (!this.stopped && this.state === "ready") void this.fillGap(sessionId);
       }
     }
-  }
-
-  private receiveSessionEvent(sessionId: string, event: SequencedEvent): void {
-    const subscription = this.subscriptions.get(sessionId);
-    if (!subscription || event.seq <= subscription.seq) return;
-    if (subscription.initializing || subscription.resync || subscription.needsResync || event.seq !== subscription.seq + 1) {
-      void this.fillGap(sessionId);
-      return;
-    }
-    subscription.seq = event.seq;
-    this.callListener(() => subscription.onEvent(event));
   }
 
   private async resubscribe(): Promise<void> {
@@ -1523,48 +1518,20 @@ export class Client {
   }
 
   private retrySubscription(sessionId: string, subscription: Subscription, delay = subscription.retryDelay): void {
-    this.retryRecovery(subscription, () => this.subscriptions.get(sessionId) === subscription,
-      () => {void this.fillGap(sessionId);}, delay);
-  }
-
-  private retryRecovery(subscription: Recovery, current: () => boolean, repair: () => void, delay = subscription.retryDelay): void {
+    const current = () => this.subscriptions.get(sessionId) === subscription;
     if (this.stopped || !current() || subscription.retry !== null) return;
     subscription.retry = setTimeout(() => {
       subscription.retry = null;
-      if (current()) repair();
+      if (current()) void this.fillGap(sessionId);
     }, delay);
     subscription.retryDelay = Math.min(5_000, subscription.retryDelay * 2);
-  }
-
-  private canStartCall(pending: PendingCall): boolean {
-    const request = pending.request;
-
-    if (request.type === "live") {
-      const sessionId = request.payload.sessionId;
-      const sameSession = (other: PendingCall) => {
-        const next = other.request;
-        return next.type === "live" && next.payload.sessionId === sessionId;
-      };
-      // These RPCs change one server-side consumer. Await its previous reply
-      // before canceling or replacing it; independent streams can otherwise
-      // register an old subscription after its cancellation has completed.
-      if ([...this.active].some(sameSession)) return false;
-      for (const queued of this.queue) {
-        if (queued === pending) break;
-        if (sameSession(queued)) return false;
-      }
-    }
-    return true;
   }
 
   private flushQueue(epoch: symbol): void {
     while (this.queue.length && this.state === "ready" && this.epoch === epoch) {
       const endpoint = this.requestEndpoint();
       if (!endpoint) return;
-      const index = this.queue.findIndex(pending => this.canStartCall(pending));
-      if (index < 0) return;
-      const [pending] = this.queue.splice(index, 1);
-      this.startCall(pending!, endpoint, epoch);
+      this.startCall(this.queue.shift()!, endpoint, epoch);
     }
   }
 
