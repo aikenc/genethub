@@ -861,25 +861,6 @@ impl Workspaces {
         hydrate_entry(entry, &self.config.read().await.workspace_roots)
     }
 
-    /// Resolves a Workspace that may own a project DCG.
-    ///
-    /// Unregistered folders remain accepted for V1 migration. Once an
-    /// AgentSpace registration exists, only a project root is an entry: which
-    /// components it mounts is deliberately irrelevant to this decision, so a
-    /// Space that both manages the project and executes nodes still qualifies.
-    /// The project DCG entry, refusing a child Space as the entry point.
-    pub async fn project_entry(&self, id: &str) -> Result<WorkspaceEntry> {
-        let entries = self.entries.read().await;
-        let entry = registered_entry(&entries, id)?.clone();
-        let config = self.config.read().await;
-        let has_parent = config.agent_spaces.iter().find(|space| space.workspace_id == id)
-            .and_then(|space| space.parent_workspace_id.as_ref()).is_some();
-        if has_parent {
-            anyhow::bail!("子 AgentSpace 不能作为项目 DCG 入口；请回到项目根 AgentSpace");
-        }
-        hydrate_entry(entry, &config.workspace_roots)
-    }
-
     /// The current registration, or a revision-zero placeholder for a folder
     /// that has never been registered. Callers compare `revision` before they
     /// act, so "not registered yet" and "registered at revision 1" have to be
@@ -2599,7 +2580,7 @@ mod tests {
         assert_eq!(first.id, second.id, "the same folder is one workspace");
         assert_eq!(first.name, "project");
         assert_eq!(spaces.list().await.len(), 1);
-        assert_eq!(spaces.project_entry(&first.id).await.unwrap().id, first.id);
+        assert_eq!(spaces.project_root(&first.id).await.unwrap(), first.id);
     }
 
     #[tokio::test]
@@ -3543,14 +3524,15 @@ mod tests {
         );
 
         assert_eq!(
-            spaces.project_entry(&project).await.unwrap().id,
+            spaces.project_root(&project).await.unwrap(),
             project,
-            "a project root owns its DCG"
+            "the project root resolves to itself"
         );
-        let error = spaces.project_entry(&executor).await.unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("子 AgentSpace 不能作为项目 DCG 入口"));
+        assert_eq!(
+            spaces.project_root(&executor).await.unwrap(),
+            project,
+            "a child resolves through its owning project"
+        );
     }
 
     #[tokio::test]
@@ -3578,9 +3560,9 @@ mod tests {
 
         assert_eq!(info.agent_space.as_ref().unwrap().components.len(), 2);
         assert_eq!(
-            spaces.project_entry(&project).await.unwrap().id,
+            spaces.project_root(&project).await.unwrap(),
             project,
-            "mounting the executor component does not cost a project root its DCG"
+            "mounting the executor component preserves project ownership"
         );
     }
 
