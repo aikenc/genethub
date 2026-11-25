@@ -162,20 +162,12 @@ impl Snapshot {
         Ok(Self { objects, version })
     }
 
-    fn batch(&self, base: Option<&Self>, known: Option<&str>) -> SyncBatch {
+    fn confirm(&self, base: Option<&Self>, known: Option<&str>) -> (bool, Vec<SyncOp>) {
         let reset = base.is_none() && known != Some(self.version.as_str());
-        let ops = if reset || base.is_some_and(|previous| previous.version != self.version) {
-            object_changes(base.map(|view| &view.objects), &self.objects)
-        } else {
-            Vec::new()
-        };
-        SyncBatch {
-            complete: true,
-            version: self.version.clone(),
-            base_version: base.map(|view| view.version.clone()),
-            reset,
-            ops,
-        }
+        let ops = if reset || base.is_some_and(|old| old.version != self.version) {
+            object_changes(base.map(|old| &old.objects), &self.objects, None, Value::eq, Value::clone)
+        } else { Vec::new() };
+        (reset, ops)
     }
 }
 
@@ -203,32 +195,35 @@ impl Selection {
         self.unconfirmed.insert(key);
     }
 
-    fn apply(self, known: &mut BTreeMap<String, String>) -> Vec<SyncOp> {
-        let mut ops = Vec::new();
-        known.retain(|key, _| {
-            let remains = self.rows.contains_key(key) || self.unconfirmed.contains(key);
-            if !remains {
-                ops.push(SyncOp::Remove { key: key.clone() });
-            }
-            remains
-        });
-        for (key, (version, value)) in self.rows {
-            if known.get(&key) != Some(&version) {
-                ops.push(SyncOp::Put { key: key.clone(), value });
-                known.insert(key, version);
+    fn apply(mut self, known: &mut BTreeMap<String, String>) -> Vec<SyncOp> {
+        let ops = object_changes(Some(known), &self.rows, Some(&self.unconfirmed),
+            |version, row| version == &row.0, |row| row.1.clone());
+        for operation in &ops {
+            match operation {
+                SyncOp::Put { key, .. } => {
+                    let (version, _) = self.rows.remove(key).expect("changed row");
+                    known.insert(key.clone(), version);
+                }
+                SyncOp::Remove { key } => { known.remove(key); }
             }
         }
         ops
     }
 }
 
-fn object_changes(previous: Option<&Objects>, current: &Objects) -> Vec<SyncOp> {
+fn object_changes<Old, New>(
+    previous: Option<&BTreeMap<String, Old>>,
+    current: &BTreeMap<String, New>,
+    unconfirmed: Option<&BTreeSet<String>>,
+    same: impl Fn(&Old, &New) -> bool,
+    value: impl Fn(&New) -> Value,
+) -> Vec<SyncOp> {
     let removals = previous.into_iter().flat_map(BTreeMap::keys)
-        .filter(|key| !current.contains_key(*key))
+        .filter(|key| !current.contains_key(*key) && !unconfirmed.is_some_and(|keys| keys.contains(*key)))
         .map(|key| SyncOp::Remove { key: key.clone() });
     let updates = current.iter()
-        .filter(|(key, value)| previous.and_then(|old| old.get(*key)) != Some(*value))
-        .map(|(key, value)| SyncOp::Put { key: key.clone(), value: value.clone() });
+        .filter(|(key, row)| !previous.and_then(|old| old.get(*key)).is_some_and(|old| same(old, row)))
+        .map(|(key, row)| SyncOp::Put { key: key.clone(), value: value(row) });
     removals.chain(updates).collect()
 }
 
@@ -445,23 +440,20 @@ where
             if initial { return send_revoked(stream).await; }
             break;
         }
-        let batch = match projected {
-            Projected::Snapshot(snapshot) => {
-                let batch = snapshot.batch(last.as_deref(), request.known.as_deref());
-                last = Some(snapshot);
-                batch
+        let (version, reset, ops) = match projected {
+            Projected::Snapshot(next) => {
+                let (reset, ops) = next.confirm(last.as_deref(), request.known.as_deref());
+                let version = next.version.clone();
+                last = Some(next);
+                (version, reset, ops)
             }
             Projected::Selection(selection) => {
                 cursor = Some(selection.cursor);
-                SyncBatch {
-                    ops: selection.apply(Arc::make_mut(&mut known)),
-                    version: revision.to_string(),
-                    base_version: published_version.clone(),
-                    complete: true,
-                    reset: initial && request.known_items.is_none(),
-                }
+                let ops = selection.apply(Arc::make_mut(&mut known));
+                (revision.to_string(), initial && request.known_items.is_none(), ops)
             }
         };
+        let batch = confirmed_batch(version, published_version.clone(), reset, ops);
         if initial || !batch.ops.is_empty() {
             // An oversized change starts a fresh snapshot on the same carrier.
             // A slow observer never holds a publisher's queue.
@@ -484,6 +476,10 @@ where
         }
     }
     stream.finish().await
+}
+
+fn confirmed_batch(version: String, base_version: Option<String>, reset: bool, ops: Vec<SyncOp>) -> SyncBatch {
+    SyncBatch { version, base_version, reset, ops, complete: true }
 }
 
 async fn publish(
@@ -607,7 +603,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(after.batch(Some(&before), None).ops.as_slice(), [SyncOp::Put { key, value }]
+            matches!(after.confirm(Some(&before), None).1.as_slice(), [SyncOp::Put { key, value }]
             if key == "device" && value["connected"] == true)
         );
 
@@ -636,7 +632,8 @@ mod tests {
     fn object_updates_replace_the_value_against_the_last_confirmed_version() {
         let old = Snapshot::new(Objects::from([("small".into(), json!({"status": "pending", "obsolete": true}))])).unwrap();
         let new = Snapshot::new(Objects::from([("small".into(), json!({"status": "done"}))])).unwrap();
-        let batch = new.batch(Some(&old), None);
+        let (reset, ops) = new.confirm(Some(&old), None);
+        let batch = confirmed_batch(new.version.clone(), Some(old.version.clone()), reset, ops);
         assert_eq!(batch.base_version.as_deref(), Some(old.version.as_str()));
         assert_eq!(batch.ops, [SyncOp::Put { key: "small".into(), value: json!({"status": "done"}) }]);
     }
@@ -644,9 +641,11 @@ mod tests {
     #[test]
     fn reconnect_confirms_known_version_and_replaces_unknown_version() {
         let snapshot = Snapshot::new(Objects::from([("small".into(), json!({"status": "done"}))])).unwrap();
-        let known = snapshot.batch(None, Some(&snapshot.version));
+        let (reset, ops) = snapshot.confirm(None, Some(&snapshot.version));
+        let known = confirmed_batch(snapshot.version.clone(), None, reset, ops);
         assert!(known.complete && !known.reset && known.ops.is_empty());
-        let unknown = snapshot.batch(None, Some("different"));
+        let (reset, ops) = snapshot.confirm(None, Some("different"));
+        let unknown = confirmed_batch(snapshot.version.clone(), None, reset, ops);
         assert!(unknown.complete && unknown.reset && unknown.base_version.is_none());
         assert_eq!(unknown.ops.len(), 1);
     }
