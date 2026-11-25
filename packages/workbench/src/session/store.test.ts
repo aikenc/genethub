@@ -10,7 +10,7 @@ import { Client } from "../protocol/client";
 import { ConnectionOutcomeUnknownError } from "../protocol/client";
 import { setLandingIntent } from "../location/landing";
 import { resolveComposerPhase } from "./Composer";
-import { agentPreferencesOf, readAgents, readWorkspaces, useWorkbench } from "./store";
+import { agentPreferencesOf, readAgents, readWorkspaces, timelineOf, useWorkbench } from "./store";
 import { emptyTimeline } from "./timeline";
 
 
@@ -91,7 +91,6 @@ beforeEach(() => {
     preferenceEdit: null,
     // Fresh, not carried over: a test that leaves a message pending must not
     // hand it to the next one.
-    timeline: emptyTimeline(),
     sessionTimelines: {},
     tabLimit: 16,
   });
@@ -442,7 +441,7 @@ describe("a message that has been sent and not yet confirmed", () => {
 
       call: submit,
     } as unknown as Client;
-    const pending = () => useWorkbench.getState().timeline.inputOutbox ?? [];
+    const pending = () => timelineOf(useWorkbench.getState()).inputOutbox ?? [];
     return {
       client, pending,
       calls,
@@ -474,8 +473,8 @@ describe("a message that has been sent and not yet confirmed", () => {
       },
     } as unknown as TimelineUpdate);
     expect(pending()).toHaveLength(0);
-    expect(useWorkbench.getState().timeline.items).toHaveLength(1);
-    expect(useWorkbench.getState().timeline.status).toBe("running");
+    expect(timelineOf(useWorkbench.getState()).items).toHaveLength(1);
+    expect(timelineOf(useWorkbench.getState()).status).toBe("running");
 
     sends()[0]!.settle.resolve({ type: "ok" });
     await inFlight;
@@ -493,7 +492,7 @@ describe("a message that has been sent and not yet confirmed", () => {
     await inFlight;
 
     expect(pending()).toHaveLength(0);
-    expect(useWorkbench.getState().timeline.status).toBe("idle");
+    expect(timelineOf(useWorkbench.getState()).status).toBe("idle");
   });
 
   it("parks the placeholder on a draft before the session exists", () => {
@@ -513,8 +512,8 @@ describe("a message that has been sent and not yet confirmed", () => {
 
     void useWorkbench.getState().send("新开一场");
 
-    expect(useWorkbench.getState().timeline.pending?.text).toBe("新开一场");
-    expect(useWorkbench.getState().timeline.pending?.error).toBeNull();
+    expect(timelineOf(useWorkbench.getState()).pending?.text).toBe("新开一场");
+    expect(timelineOf(useWorkbench.getState()).pending?.error).toBeNull();
   });
 
   it("gives independent queued messages distinct durable identifiers", async () => {
@@ -542,7 +541,7 @@ describe("a message that has been sent and not yet confirmed", () => {
     sends()[0]!.settle.reject(new Error("cursor-agent is not installed"));
     await inFlight;
 
-    const failed = useWorkbench.getState().timeline.inputOutbox?.[0];
+    const failed = timelineOf(useWorkbench.getState()).inputOutbox?.[0];
     expect(failed?.text).toBe("启动 Cursor 试试");
     expect(failed?.error).toBe("cursor-agent is not installed");
     expect(useWorkbench.getState().notice).toBe("cursor-agent is not installed");
@@ -566,7 +565,7 @@ describe("a message that has been sent and not yet confirmed", () => {
 
     // The prompt may well have been taken. Calling this a failure would put a
     // second bubble next to the real one as soon as the replay lands.
-    const pending = useWorkbench.getState().timeline.inputOutbox?.[0];
+    const pending = timelineOf(useWorkbench.getState()).inputOutbox?.[0];
     expect(pending?.text).toBe("提交一下");
     expect(pending?.error).toContain("待核对");
   });
@@ -579,15 +578,15 @@ describe("a message that has been sent and not yet confirmed", () => {
     await handedOver();
     sends()[0]!.settle.reject(new Error("nope"));
     await failed;
-    expect(useWorkbench.getState().timeline.inputOutbox?.[0]?.error).toBe("nope");
+    expect(timelineOf(useWorkbench.getState()).inputOutbox?.[0]?.error).toBe("nope");
 
     // Typing something else instead of retrying used to be swallowed by the
     // in-flight guard, which counted a failure as a message still on its way.
     const second = useWorkbench.getState().send("第二次");
     await handedOver();
     expect(sends()).toHaveLength(2);
-    expect(useWorkbench.getState().timeline.inputOutbox?.[1]?.text).toBe("第二次");
-    expect(useWorkbench.getState().timeline.inputOutbox?.[1]?.error).toBeNull();
+    expect(timelineOf(useWorkbench.getState()).inputOutbox?.[1]?.text).toBe("第二次");
+    expect(timelineOf(useWorkbench.getState()).inputOutbox?.[1]?.error).toBeNull();
     sends()[1]!.settle.resolve({ type: "ok" });
     await second;
   });
@@ -619,7 +618,7 @@ describe("a message that has been sent and not yet confirmed", () => {
       text: "开个新会话说这句",
       attachments: [],
     });
-    expect(useWorkbench.getState().timeline.pending).toBeNull();
+    expect(timelineOf(useWorkbench.getState()).pending).toBeNull();
   });
 
   it("preserves the input and attachments until a failed admission is reconciled", async () => {
@@ -633,7 +632,7 @@ describe("a message that has been sent and not yet confirmed", () => {
     sends()[0]!.settle.reject(new Error("nope"));
     await inFlight;
 
-    const message = useWorkbench.getState().timeline.inputOutbox?.[0];
+    const message = timelineOf(useWorkbench.getState()).inputOutbox?.[0];
     useWorkbench.getState().editPending(message?.messageId);
 
     expect(useWorkbench.getState().notice).toContain("尚未确认");
@@ -797,7 +796,7 @@ describe("Human interaction acknowledgement", () => {
     const answering = useWorkbench
       .getState()
       .answerPermission({ outcome: "selected", optionId: "yes" });
-    expect(useWorkbench.getState().timeline.permissionProgress).toEqual({
+    expect(timelineOf(useWorkbench.getState()).permissionProgress).toEqual({
       requestId: "plan-1",
       stage: "submitting",
       message: "正在提交计划确认…",
@@ -812,7 +811,7 @@ describe("Human interaction acknowledgement", () => {
         outcome: { outcome: "selected", optionId: "yes" },
       },
     });
-    expect(useWorkbench.getState().timeline.permissionProgress?.message).toBe(
+    expect(timelineOf(useWorkbench.getState()).permissionProgress?.message).toBe(
       "计划确认已保存，等待 Agent 恢复执行。",
     );
 
@@ -889,7 +888,7 @@ describe("opening a session that belongs to another project", () => {
     await openingFirst;
 
     expect(useWorkbench.getState().activeSessionId).toBe("s2");
-    expect(useWorkbench.getState().timeline.items).toEqual([
+    expect(timelineOf(useWorkbench.getState()).items).toEqual([
       { type: "assistantMessage", id: "a-s2", text: "second" },
     ]);
   });
@@ -1399,11 +1398,11 @@ describe("switching a runtime axis mid-conversation", () => {
     const { release } = held();
 
     const sent = useWorkbench.getState().setEffort("high");
-    expect(useWorkbench.getState().timeline.effortId).toBe("high");
+    expect(timelineOf(useWorkbench.getState()).effortId).toBe("high");
 
     release();
     await sent;
-    expect(useWorkbench.getState().timeline.effortId).toBe("high");
+    expect(timelineOf(useWorkbench.getState()).effortId).toBe("high");
   });
 
   it("puts the old one back when the machine refuses", async () => {
@@ -1414,12 +1413,12 @@ describe("switching a runtime axis mid-conversation", () => {
       client,
       sessions: [SESSION],
       activeSessionId: "s1",
-      timeline: { ...emptyTimeline(), modeId: "read-only" },
+      sessionTimelines: { s1: { ...emptyTimeline(), modeId: "read-only" } },
     });
 
     await useWorkbench.getState().setMode("full-access");
 
-    expect(useWorkbench.getState().timeline.modeId).toBe("read-only");
+    expect(timelineOf(useWorkbench.getState()).modeId).toBe("read-only");
     expect(useWorkbench.getState().notice).toBe("agent rejected the mode");
   });
 
@@ -1443,7 +1442,7 @@ describe("switching a runtime axis mid-conversation", () => {
     outcomes[1]!(null);
     await second;
 
-    expect(useWorkbench.getState().timeline.effortId).toBe("high");
+    expect(timelineOf(useWorkbench.getState()).effortId).toBe("high");
   });
 
   it("ignores a delayed refusal after switching to another source", async () => {
@@ -1454,8 +1453,26 @@ describe("switching a runtime axis mid-conversation", () => {
     useWorkbench.setState({ client: {} as Client, notice: null });
     refuse(new Error("first daemon refused"));
     await changing;
-    expect(useWorkbench.getState().timeline.effortId).toBe("high");
+    expect(timelineOf(useWorkbench.getState()).effortId).toBe("high");
     expect(useWorkbench.getState().notice).toBeNull();
+  });
+
+  it("rolls back a refused runtime change in its original warm tab", async () => {
+    let reject!: (error: Error) => void;
+    const response = new Promise((_, fail) => { reject = fail; });
+    const client = { act: () => response } as unknown as Client;
+    useWorkbench.setState({
+      client,
+      activeSessionId: "s1",
+      sessionTimelines: { s1: { ...emptyTimeline(), modeId: "read-only" } },
+    });
+    const change = useWorkbench.getState().setMode("full-access");
+    expect(timelineOf(useWorkbench.getState()).modeId).toBe("full-access");
+    useWorkbench.setState({ activeSessionId: "s2" });
+    reject(new Error("mode refused"));
+    await change;
+    expect(timelineOf(useWorkbench.getState()).modeId).toBeNull();
+    expect(timelineOf(useWorkbench.getState(), "s1").modeId).toBe("read-only");
   });
 
   it("switches a generic runtime axis optimistically with opaque ids", async () => {
@@ -1471,7 +1488,7 @@ describe("switching a runtime axis mid-conversation", () => {
 
     await useWorkbench.getState().setRuntimeAxis("fast", "max");
 
-    expect(useWorkbench.getState().timeline.runtimeValues).toEqual({ fast: "max" });
+    expect(timelineOf(useWorkbench.getState()).runtimeValues).toEqual({ fast: "max" });
     expect(calls).toContainEqual({
       type: "session.configure",
       payload: { sessionId: "s1", axisId: "fast", valueId: "max" },
@@ -1904,7 +1921,7 @@ describe("machine-global model selection", () => {
       .filter((request) => request.type === "settings.setAgentPreferences")
       .at(-1)?.payload as AgentSelectionPreferences;
     expect(preferencesWrite.selectedTags).toEqual(["Pro"]);
-    expect(useWorkbench.getState().timeline).toMatchObject({
+    expect(timelineOf(useWorkbench.getState())).toMatchObject({
       modelId: "gpt-5.7",
       effortId: "high",
       runtimeValues: { verbosity: "brief" },
@@ -2167,20 +2184,19 @@ describe("asking the machine about rounds", () => {
     useWorkbench.setState({
       client,
       activeSessionId: "s1",
-      timeline,
       sessionTimelines: { s1: timeline },
     });
 
     const loadOlder = useWorkbench.getState().loadOlderTrunks;
     await Promise.all([loadOlder("r1"), loadOlder("r1")]);
-    expect(useWorkbench.getState().timeline.roundLayers.r1?.trunks.map(({ index }) => index)).toEqual([0, 1, 2]);
+    expect(timelineOf(useWorkbench.getState()).roundLayers.r1?.trunks.map(({ index }) => index)).toEqual([0, 1, 2]);
 
     await useWorkbench.getState().loadRound("latest");
 
-    expect(useWorkbench.getState().timeline.roundLayers.r1?.trunks.map(({ index }) => index)).toEqual(
+    expect(timelineOf(useWorkbench.getState()).roundLayers.r1?.trunks.map(({ index }) => index)).toEqual(
       [0, 1, 2, 3],
     );
-    expect(useWorkbench.getState().timeline.roundLayers.r1?.nextCursor).toBeUndefined();
+    expect(timelineOf(useWorkbench.getState()).roundLayers.r1?.nextCursor).toBeUndefined();
   });
 
   it("keeps the open trunk body when a live summary changes", async () => {
@@ -2225,14 +2241,13 @@ describe("asking the machine about rounds", () => {
     useWorkbench.setState({
       client,
       activeSessionId: "s1",
-      timeline,
       sessionTimelines: { s1: timeline },
     });
 
     await useWorkbench.getState().loadRound("latest");
 
-    expect(useWorkbench.getState().timeline.roundLayers.r1?.trunks[0]).toEqual(nextSummary);
-    expect(useWorkbench.getState().timeline.roundTrunks["r1:0"]).toEqual(detail);
+    expect(timelineOf(useWorkbench.getState()).roundLayers.r1?.trunks[0]).toEqual(nextSummary);
+    expect(timelineOf(useWorkbench.getState()).roundTrunks["r1:0"]).toEqual(detail);
   });
 
   it("keeps the open trunk body when a running round settles", async () => {
@@ -2265,14 +2280,13 @@ describe("asking the machine about rounds", () => {
     useWorkbench.setState({
       client,
       activeSessionId: "s1",
-      timeline,
       sessionTimelines: { s1: timeline },
     });
 
     await useWorkbench.getState().loadRound("latest");
 
-    expect(useWorkbench.getState().timeline.roundLayers.r1?.round.outcome).toBe("completed");
-    expect(useWorkbench.getState().timeline.roundTrunks["r1:0"]).toEqual(detail);
+    expect(timelineOf(useWorkbench.getState()).roundLayers.r1?.round.outcome).toBe("completed");
+    expect(timelineOf(useWorkbench.getState()).roundTrunks["r1:0"]).toEqual(detail);
   });
 
   it("seeds the expanded trunk into roundTrunks so the last gallery can hoist", async () => {
@@ -2314,13 +2328,12 @@ describe("asking the machine about rounds", () => {
     useWorkbench.setState({
       client,
       activeSessionId: "s1",
-      timeline: emptyTimeline(),
       sessionTimelines: { s1: emptyTimeline() },
     });
 
     await useWorkbench.getState().loadRound("r1");
 
-    expect(useWorkbench.getState().timeline.roundTrunks["r1:0"]).toEqual(expanded);
+    expect(timelineOf(useWorkbench.getState()).roundTrunks["r1:0"]).toEqual(expanded);
   });
 
   function counting() {
@@ -2862,9 +2875,9 @@ describe("a reconnect the daemon could not fill in", () => {
   function composerPhase(sessionId: string) {
     const state = useWorkbench.getState();
     return resolveComposerPhase({
-      pending: state.timeline.pending,
-      timelineStatus: state.timeline.status,
-      activeTurn: state.timeline.activeTurn,
+      pending: timelineOf(state).pending,
+      timelineStatus: timelineOf(state).status,
+      activeTurn: timelineOf(state).activeTurn,
       sessionStatus: state.sessions.find((session) => session.id === sessionId)?.status,
     });
   }

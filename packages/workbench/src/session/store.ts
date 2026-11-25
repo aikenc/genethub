@@ -250,7 +250,6 @@ interface WorkbenchState {
   rightPanel: RightPanel;
   /** Default Preview surface; null when closed. New-tab Preview is opt-in only. */
   previewFloat: PreviewFloatTarget | null;
-  timeline: TimelineState;
   /**
    * Warm snapshots for every chat tab still in the strip. Switching back to a
    * warm tab must not throw its rendered history away and ask the daemon to
@@ -517,19 +516,18 @@ interface WorkbenchState {
  * switching back to a warm tab would show the previous session's rounds until
  * a refresh that a warm tab deliberately never makes.
  */
-function timelineOf(state: WorkbenchState, sessionId: string): TimelineState {
-  return state.sessionTimelines[sessionId] ?? emptyTimeline();
+const idleTimeline = emptyTimeline();
+
+export function timelineOf(state: WorkbenchState, sessionId = state.activeSessionId): TimelineState {
+  return state.sessionTimelines[sessionId ?? DRAFT_TAB] ?? idleTimeline;
 }
 
-function timelineUpdate(state: WorkbenchState, sessionId: string, timeline: TimelineState) {
-  return {
-    sessionTimelines: { ...state.sessionTimelines, [sessionId]: timeline },
-    ...(state.activeSessionId === sessionId ? { timeline } : {}),
-  };
+function timelineUpdate(state: WorkbenchState, sessionId: string | null, timeline: TimelineState) {
+  return { sessionTimelines: { ...state.sessionTimelines, [sessionId ?? DRAFT_TAB]: timeline } };
 }
 
 function patchTimeline(
-  sessionId: string,
+  sessionId: string | null,
   set: (updater: (state: WorkbenchState) => Partial<WorkbenchState>) => void,
   patch: (timeline: TimelineState) => Partial<TimelineState>,
 ): void {
@@ -649,7 +647,6 @@ return create<WorkbenchState>((set, get) => ({
   activeTabId: null,
   rightPanel: null,
   previewFloat: null,
-  timeline: emptyTimeline(),
   sessionTimelines: {},
   tabLimit: 16,
   notice: null,
@@ -680,7 +677,7 @@ return create<WorkbenchState>((set, get) => ({
     connectionLossNotice = null;
     set({ client, connection: client.connectionState, notice: null,
       activeWorkspaceId: null, activeSessionId: null, draft: null,
-      tabs: [], activeTabId: null, timeline: emptyTimeline(), sessionTimelines: {},
+      tabs: [], activeTabId: null, sessionTimelines: {},
       rightPanel: null, previewFloat: null, forwardDraft: null,
       preferenceEdit: null, claim: null,
       update: null, appUpdate: null, updating: false, appUpdating: false,
@@ -698,7 +695,7 @@ return create<WorkbenchState>((set, get) => ({
       if (connection === "closed" && client.failure) {
         const denied = ["unauthorized", "unauthenticated", "forbidden"].includes(client.failure.code);
         set({ notice: client.failure.message, ...(denied ? { sessions: [], activeSessionId: null,
-          activeWorkspaceId: null, draft: null, tabs: [], activeTabId: null, timeline: emptyTimeline(),
+          activeWorkspaceId: null, draft: null, tabs: [], activeTabId: null,
           sessionTimelines: {}, previewFloat: null } : {}) });
       }
       // A reconnect on its own is routine and worth no words. One the far side
@@ -854,8 +851,9 @@ return create<WorkbenchState>((set, get) => ({
         draft: state.draft && removedIds.has(state.draft.workspaceId) ? null : state.draft,
         tabs,
         activeTabId,
-        timeline: removedWasActive ? emptyTimeline() : state.timeline,
-        sessionTimelines: omitMany(state.sessionTimelines, [...removedSessionIds]),
+        sessionTimelines: omitMany(
+          state.sessionTimelines, removedWasActive ? [DRAFT_TAB, ...removedSessionIds] : [...removedSessionIds],
+        ),
       };
     });
     if (removedWasActive && nextWorkspaceId) {
@@ -941,7 +939,7 @@ return create<WorkbenchState>((set, get) => ({
           },
         ];
     const limited = limitTabs(opened, DRAFT_TAB, state.tabLimit, state.sessions);
-    const evictedSessionIds = tabSessionIds(limited.evicted);
+    const evictedSessionIds = tabTimelineKeys(limited.evicted);
     set({
       draft: {
         localId,
@@ -960,9 +958,8 @@ return create<WorkbenchState>((set, get) => ({
       forwardDraft: recalledForward(forwardKey(state, localId)),
       addressScope:
         options?.addressScope ?? (state.addressScope === "machine" ? "machine" : "workspace"),
-      timeline: emptyTimeline(),
       tabs: limited.tabs,
-      sessionTimelines: omitMany(state.sessionTimelines, evictedSessionIds),
+      sessionTimelines: omitMany(state.sessionTimelines, [DRAFT_TAB, ...evictedSessionIds]),
       activeTabId: DRAFT_TAB,
     });
     discardSubscriptions(state.client, limited.evicted);
@@ -1013,9 +1010,8 @@ return create<WorkbenchState>((set, get) => ({
         // would go on showing the project the user just navigated away from.
         activeWorkspaceId: summary?.workspaceId ?? state.activeWorkspaceId,
         addressScope: "session",
-        timeline: state.sessionTimelines[sessionId] ?? emptyTimeline(),
         tabs: limited.tabs,
-        sessionTimelines: omitMany(state.sessionTimelines, tabSessionIds(limited.evicted)),
+        sessionTimelines: omitMany(state.sessionTimelines, [DRAFT_TAB, ...tabTimelineKeys(limited.evicted)]),
         activeTabId: tabId,
       };
     });
@@ -1102,10 +1098,10 @@ return create<WorkbenchState>((set, get) => ({
   async loadHistory() {
     const sessionId = get().activeSessionId;
     const client = get().client;
-    const beforeItemId = get().timeline.historyBefore;
+    const beforeItemId = timelineOf(get(), sessionId).historyBefore;
     if (!sessionId || !client || !beforeItemId) return;
     const page = await client.readScope<SessionSnapshot>("session.history", { sessionId, recentRounds: 10, beforeItemId });
-    if (get().client !== client) return;
+    if (get().client !== client || timelineOf(get(), sessionId).historyBefore !== beforeItemId) return;
     if (!page.historyWindowed) throw new Error("此服务尚不支持历史窗口，请更新服务后重试。");
     patchTimeline(sessionId, set, timeline => ({
       items: insertHistoryPage(timeline.items, page.items, beforeItemId),
@@ -1213,7 +1209,7 @@ return create<WorkbenchState>((set, get) => ({
       discardSubscriptions(state.client, limited.evicted);
       return {
         tabs: limited.tabs,
-        sessionTimelines: omitMany(state.sessionTimelines, tabSessionIds(limited.evicted)),
+        sessionTimelines: omitMany(state.sessionTimelines, tabTimelineKeys(limited.evicted)),
       };
     });
   },
@@ -1242,7 +1238,7 @@ return create<WorkbenchState>((set, get) => ({
       discardSubscriptions(state.client, limited.evicted);
       return {
         tabs: limited.tabs,
-        sessionTimelines: omitMany(state.sessionTimelines, tabSessionIds(limited.evicted)),
+        sessionTimelines: omitMany(state.sessionTimelines, tabTimelineKeys(limited.evicted)),
         activeTabId: id,
       };
     });
@@ -1275,7 +1271,7 @@ return create<WorkbenchState>((set, get) => ({
     const fallback = next[Math.max(0, index - 1)] ?? next[0] ?? null;
     set({
       tabs: next,
-      sessionTimelines: omitMany(get().sessionTimelines, tabSessionIds([tabs[index]!])),
+      sessionTimelines: omitMany(get().sessionTimelines, tabTimelineKeys([tabs[index]!])),
       activeTabId: activeTabId === tabId ? (fallback?.id ?? null) : activeTabId,
     });
     if (wasActive && fallback?.kind === "chat" && fallback.sessionId) {
@@ -1292,7 +1288,7 @@ return create<WorkbenchState>((set, get) => ({
       return {
         tabLimit: bounded,
         tabs: limited.tabs,
-        sessionTimelines: omitMany(state.sessionTimelines, tabSessionIds(limited.evicted)),
+        sessionTimelines: omitMany(state.sessionTimelines, tabTimelineKeys(limited.evicted)),
       };
     });
     discardSubscriptions(get().client, evicted);
@@ -1660,12 +1656,9 @@ return create<WorkbenchState>((set, get) => ({
       });
       return;
     }
-    const before = get().timeline.runtimeValues[axisId];
-    set((state) => ({
-      timeline: {
-        ...state.timeline,
-        runtimeValues: { ...state.timeline.runtimeValues, [axisId]: valueId },
-      },
+    const before = timelineOf(get(), sessionId).runtimeValues[axisId];
+    patchTimeline(sessionId, set, timeline => ({
+      runtimeValues: { ...timeline.runtimeValues, [axisId]: valueId },
     }));
     try {
       await require_(client).act("session.configure", { sessionId, axisId, valueId });
@@ -1676,14 +1669,12 @@ return create<WorkbenchState>((set, get) => ({
     } catch (error) {
       const state = get();
       if (state.client !== client) return;
-      if (
-        state.activeSessionId === sessionId &&
-        state.timeline.runtimeValues[axisId] === valueId
-      ) {
-        const runtimeValues = { ...state.timeline.runtimeValues };
+      const current = state.sessionTimelines[sessionId];
+      if (current?.runtimeValues[axisId] === valueId) {
+        const runtimeValues = { ...current.runtimeValues };
         if (before === undefined) delete runtimeValues[axisId];
         else runtimeValues[axisId] = before;
-        set({ timeline: { ...state.timeline, runtimeValues } });
+        patchTimeline(sessionId, set, () => ({ runtimeValues }));
       }
       reportError(set, error);
     }
@@ -1709,7 +1700,7 @@ return create<WorkbenchState>((set, get) => ({
       tabs: state.tabs.filter((tab) => tab.id !== tabId),
       sessionTimelines: omit(state.sessionTimelines, sessionId),
       activeTabId: state.activeTabId === tabId ? null : state.activeTabId,
-      ...(wasOpen ? { activeSessionId: null, timeline: emptyTimeline() } : {}),
+      ...(wasOpen ? { activeSessionId: null } : {}),
     }));
     if (selectedSessionLoad?.client === client && selectedSessionLoad.sessionId === sessionId) {
       releaseSelection();
@@ -1871,7 +1862,7 @@ return create<WorkbenchState>((set, get) => ({
 
   async answerPermission(outcome) {
     const sessionId = get().activeSessionId;
-    const request = get().timeline.pendingPermission;
+    const request = timelineOf(get(), sessionId).pendingPermission;
     if (!sessionId || !request) return;
     patchTimeline(sessionId, set, () => ({
       permissionProgress: {
@@ -2000,7 +1991,7 @@ function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchS
   if (row.state === "denied") {
     get().pauseSessionBody();
     set({sessions:[],activitySessions:[],catalog:null,sessionObservations:{},
-      activeSessionId:null,activeWorkspaceId:null,timeline:emptyTimeline(),sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
+      activeSessionId:null,activeWorkspaceId:null,sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
       draft:null,forwardDraft:null,preferenceEdit:null,
       hiddenAgentRequests: client.watchScope("agent-requests").snapshot()?.map(request => agentRequestKey(request.agentId, request.id)) ?? []});
     return;
@@ -2212,16 +2203,21 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
   if (!client || !machine) { set({ notice: "连接恢复后再发送。", restoreDraft: restore }); return false; }
   const { activeSessionId: origin, draft } = get();
   const draftId = draft?.localId;
-  if (!origin && get().timeline.pending) { set({ restoreDraft: restore }); return false; }
+  if (!origin && timelineOf(get(), null).pending) { set({ restoreDraft: restore }); return false; }
   // A Session can receive a new independent request while its squad works.
   // Do not silently bind arbitrary chat to the sole existing task. Explicit
   // task references and retries retain the target captured at admission.
   const input: PendingMessage = retry ?? { messageId: `u_${crypto.randomUUID().replaceAll("-", "")}`, text, attachments, videoFiles: pendingVideos.length > 0 ? pendingVideos : undefined, files: pendingFiles.length > 0 ? pendingFiles : undefined, sentAtMs: Date.now(), error: null };
-  if (!origin) set(state => ({ timeline: { ...state.timeline, pending: input } }));
+  if (!origin) patchTimeline(null, set, () => ({ pending: input }));
   const sessionId = origin ?? await start(get, set, input);
   if (get().client !== client) return false;
   if (!sessionId) {
-    set(state => state.timeline.pending === input ? { restoreDraft: restore, timeline: { ...state.timeline, pending: null } } : {});
+    set(state => {
+      const draft = timelineOf(state, null);
+      return !state.activeSessionId && draft.pending === input
+        ? { restoreDraft: restore, ...timelineUpdate(state, null, { ...draft, pending: null }) }
+        : {};
+    });
     return false;
   }
   if (!origin && draftId) forgetDraftIdentity(machine, draftId);
@@ -2325,10 +2321,7 @@ async function start(
     // timeline puts Send back until this function patches pending afterwards.
     ...(pending
       ? {
-          sessionTimelines: {
-            ...current.sessionTimelines,
-            [created.id]: { ...(current.sessionTimelines[created.id] ?? emptyTimeline()), pending },
-          },
+          ...timelineUpdate(current, created.id, { ...timelineOf(current, created.id), pending }),
         }
       : {}),
   }));
@@ -2394,16 +2387,13 @@ function adoptRoutedSession(summary: SessionSummary, set: Setter): void {
     sessions: current.sessions.map((session) =>
       session.id === summary.id ? summary : session,
     ),
-    timeline:
-      current.activeSessionId === summary.id
-        ? {
-            ...current.timeline,
-            modelId: summary.modelId ?? null,
-            modeId: summary.modeId ?? null,
-            effortId: summary.effortId ?? null,
-            runtimeValues: definedRuntimeValues(summary.runtimeValues),
-          }
-        : current.timeline,
+    ...(current.activeSessionId === summary.id ? timelineUpdate(current, summary.id, {
+      ...timelineOf(current, summary.id),
+      modelId: summary.modelId ?? null,
+      modeId: summary.modeId ?? null,
+      effortId: summary.effortId ?? null,
+      runtimeValues: definedRuntimeValues(summary.runtimeValues),
+    }) : {}),
   }));
 }
 
@@ -2441,7 +2431,7 @@ async function configureRuntime<K extends "modeId" | "effortId" | "fast">(
     const payload = {sessionId, ...change} as import("../protocol/client").ActionArgs<"session.configure">;
     const applied = await switched(get, set, sessionId, key, value, () =>
       require_(get().client).act("session.configure", payload));
-    if (!applied || get().activeSessionId !== sessionId || get().timeline[key] !== value) return;
+    if (!applied || get().activeSessionId !== sessionId || timelineOf(get(), sessionId)[key] !== value) return;
   }
   await rememberMachineRuntime(get, change);
 }
@@ -2451,20 +2441,20 @@ async function switched<T extends "modelId" | "modeId" | "effortId" | "fast">(
   set: Setter,
   sessionId: string,
   axis: T,
-  value: WorkbenchState["timeline"][T],
+  value: TimelineState[T],
   run: () => Promise<unknown>,
 ): Promise<boolean> {
-  const { client, timeline } = get();
-  const before = timeline[axis];
-  set((state) => ({ timeline: { ...state.timeline, [axis]: value } }));
+  const client = get().client;
+  const before = timelineOf(get(), sessionId)[axis];
+  patchTimeline(sessionId, set, () => ({ [axis]: value }));
   try {
     await run();
     return get().client === client;
   } catch (error) {
     const state = get();
     if (state.client !== client) return false;
-    if (state.activeSessionId === sessionId && state.timeline[axis] === value) {
-      set({ timeline: { ...state.timeline, [axis]: before } });
+    if (state.sessionTimelines[sessionId]?.[axis] === value) {
+      patchTimeline(sessionId, set, () => ({ [axis]: before }));
     }
     reportError(set, error);
     return false;
@@ -2584,8 +2574,9 @@ function sessionIsRunning(tab: WorkbenchTab, sessions: SessionSummary[]): boolea
   return status === "running" || status === "waiting";
 }
 
-function tabSessionIds(tabs: WorkbenchTab[]): string[] {
-  return tabs.flatMap((tab) => (tab.sessionId ? [tab.sessionId] : []));
+function tabTimelineKeys(tabs: WorkbenchTab[]): string[] {
+  return tabs.map(tab => tab.sessionId ?? (tab.id === DRAFT_TAB ? DRAFT_TAB : undefined))
+    .filter((key): key is string => key !== undefined);
 }
 
 function omit<T>(record: Record<string, T>, key: string): Record<string, T> {

@@ -2210,12 +2210,10 @@ impl SessionManager {
                     .collect();
             }
         }
-        if expand_last_round == Some(true) {
-            if let Some(last) = views.last() {
-                snapshot.expanded_round = Some(Box::new(
-                    self.build_round_layer(&live, last, None, 20, true).await?,
-                ));
-            }
+        if let (Some(true), Some(last)) = (expand_last_round, views.last()) {
+            snapshot.expanded_round = Some(Box::new(
+                self.build_round_layer(&live, last, None, 20, true).await?,
+            ));
         }
         Ok(snapshot)
     }

@@ -48,7 +48,7 @@ import type {
 } from "../session/TimelineView";
 import type { ForkMachineOption } from "../session/ForkDialog";
 import type { MachineCatalog } from "../session/MachineCatalogPicker";
-import { agentPreferencesOf, catalogLoaded, readAgents, readWorkspaces, useAgentPreferences, useAgents, useWorkbench, useWorkspaces, workbenchForClient } from "../session/store";
+import { agentPreferencesOf, catalogLoaded, readAgents, readWorkspaces, timelineOf, useAgentPreferences, useAgents, useWorkbench, useWorkspaces, workbenchForClient } from "../session/store";
 import {
   mediaTagsForTimeline,
   normalizeTags,
@@ -257,6 +257,7 @@ export function App({
 
   useEffect(() => host.onTargetRequested?.(pickTarget), [host, pickTarget]);
   const workbench = useWorkbench();
+  const timeline = timelineOf(workbench);
   const sessionsLoaded = catalogLoaded(workbench.catalog);
   const workspaces = useWorkspaces();
   const agents = useAgents();
@@ -332,11 +333,11 @@ export function App({
   // asked about while this client is holding a message: a reconnect into a
   // running session has no pending message and still resolves to `running`.
   const durableInput = !!workbench.client?.identity && !session?.historyOnly;
-  const pending = workbench.timeline.pending;
+  const pending = timeline.pending;
   const phase = resolveComposerPhase({
     pending,
-    timelineStatus: workbench.timeline.status,
-    activeTurn: workbench.timeline.activeTurn,
+    timelineStatus: timeline.status,
+    activeTurn: timeline.activeTurn,
     sessionStatus: session?.status,
   });
   // A draft is a conversation with nothing in it yet, so the composer answers to
@@ -357,7 +358,7 @@ export function App({
   );
   const automaticMediaTags = normalizeTags([
     ...(session?.mediaTags ?? []),
-    ...mediaTagsForTimeline(workbench.timeline.items),
+    ...mediaTagsForTimeline(timeline.items),
   ]);
   const importedReadOnly = session?.imported?.continuation === "readOnly";
   const historyOnly = session?.historyOnly === true;
@@ -1075,7 +1076,7 @@ export function App({
                             key={`${deviceHandle ?? endpoint.label}:${session?.id ?? "empty"}`}
                             readingKey={`${deviceHandle ?? endpoint.label}:${session?.id ?? "empty"}`}
                             visible={section === "sessions" && (!sessionsOpen || window.innerWidth >= WORKBENCH_SPLIT_WIDTH)}
-                            state={workbench.timeline}
+                            state={timeline}
                             {...(forkController ? { forkController } : {})}
                             {...(forwardController ? { forwardController } : {})}
                             onForwardToNewSession={() => {
@@ -1085,7 +1086,7 @@ export function App({
                               openOverview(workspaceId);
                             }}
                             bottomInset={
-                              workbench.timeline.pendingPermission || workbench.timeline.permissionProgress ? 0 : composerHeight
+                              timeline.pendingPermission || timeline.permissionProgress ? 0 : composerHeight
                             }
                             onScrollBack={() => setComposerMinimized(true)}
                             onReturnToBottom={() => setComposerMinimized(false)}
@@ -1093,7 +1094,7 @@ export function App({
                         </div>
                       )}
                     </div>
-                    {workbench.timeline.pendingPermission && historyOnly ? (
+                    {timeline.pendingPermission && historyOnly ? (
                       <div className="z-20 shrink-0 px-4 pb-4 pt-2">
                         <div
                           role="status"
@@ -1104,18 +1105,18 @@ export function App({
                             className="ml-2 min-h-9 text-accent" onClick={() => void workbench.selectSession(interactionController.id)}>前往可交互会话</button>}
                         </div>
                       </div>
-                    ) : workbench.timeline.pendingPermission ? (
+                    ) : timeline.pendingPermission ? (
                       <div className="z-20 min-h-0 shrink overflow-y-auto px-4 pb-4 pt-2">
                         <div className="mx-auto max-w-chat">
-                          {workbench.timeline.pendingPermission.kind === "providerConfiguration" && session ? (
-                            <ProviderConfigurationCard key={`${session.id}:${workbench.timeline.pendingPermission.id}`}
-                              request={workbench.timeline.pendingPermission} sessionId={session.id} />
+                          {timeline.pendingPermission.kind === "providerConfiguration" && session ? (
+                            <ProviderConfigurationCard key={`${session.id}:${timeline.pendingPermission.id}`}
+                              request={timeline.pendingPermission} sessionId={session.id} />
                           ) : <PermissionCard
-                            request={workbench.timeline.pendingPermission}
+                            request={timeline.pendingPermission}
                             submitting={
-                              workbench.timeline.permissionProgress?.requestId ===
-                                workbench.timeline.pendingPermission.id &&
-                              workbench.timeline.permissionProgress.stage === "submitting"
+                              timeline.permissionProgress?.requestId ===
+                                timeline.pendingPermission.id &&
+                              timeline.permissionProgress.stage === "submitting"
                             }
                             onAnswer={(outcome) =>
                               void workbench.answerPermission(outcome)
@@ -1124,26 +1125,26 @@ export function App({
                         </div>
                       </div>
                     ) : null}
-                    {!workbench.timeline.pendingPermission &&
-                    workbench.timeline.permissionProgress ? (
+                    {!timeline.pendingPermission &&
+                    timeline.permissionProgress ? (
                       <div className="z-20 shrink-0 px-4 pb-2 pt-2">
                         <div
                           role="status"
                           className="mx-auto max-w-chat rounded-xl border border-accent/40 bg-raised px-3 py-2 text-sm text-fg"
                         >
-                          {workbench.timeline.permissionProgress.message}
+                          {timeline.permissionProgress.message}
                         </div>
                       </div>
                     ) : null}
                     {session && durableInput ? <InputDelivery session={session} /> : null}
-                    {session && durableInput && workbench.timeline.pendingPermission ? (
+                    {session && durableInput && timeline.pendingPermission ? (
                       <p className="shrink-0 px-4 pb-1 text-xs leading-5 text-muted" role="status">
                         输入框里发出去的是追问，不算回答；要回答请用上面的卡片。
                       </p>
                     ) : null}
-                    {(!workbench.timeline.pendingPermission || durableInput) && (!starting || overviewSurface === "sessions") ? (
+                    {(!timeline.pendingPermission || durableInput) && (!starting || overviewSurface === "sessions") ? (
                       <Composer
-                        layout={starting || workbench.timeline.pendingPermission || workbench.timeline.permissionProgress ? "inline" : "overlay"}
+                        layout={starting || timeline.pendingPermission || timeline.permissionProgress ? "inline" : "overlay"}
                         key={`${workbench.client?.identity?.machineId ?? endpoint.label}:${session?.id ?? draft?.localId ?? "empty"}`}
                         persistenceKey={`${workbench.client?.identity?.machineId ?? endpoint.label}:${session?.id ?? draft?.localId ?? "empty"}`}
                         phase={phase}
@@ -1163,17 +1164,17 @@ export function App({
                         tags={selectedTags}
                         mediaTags={automaticMediaTags}
                         agentId={agentId}
-                        modelId={workbench.timeline.modelId ?? session?.modelId ?? draft?.modelId ?? null}
-                        modeId={workbench.timeline.modeId ?? draft?.modeId ?? null}
+                        modelId={timeline.modelId ?? session?.modelId ?? draft?.modelId ?? null}
+                        modeId={timeline.modeId ?? draft?.modeId ?? null}
                         effortId={
-                          workbench.timeline.effortId ?? session?.effortId ?? draft?.effortId ?? null
+                          timeline.effortId ?? session?.effortId ?? draft?.effortId ?? null
                         }
                         fast={
-                          workbench.timeline.fast ?? draft?.fast ?? false
+                          timeline.fast ?? draft?.fast ?? false
                         }
                         runtimeValues={
                           workbench.activeSessionId
-                            ? workbench.timeline.runtimeValues
+                            ? timeline.runtimeValues
                             : (draft?.runtimeValues ?? {})
                         }
                         commands={currentAgent?.catalog.commands}

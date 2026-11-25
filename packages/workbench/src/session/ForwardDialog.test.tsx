@@ -16,7 +16,6 @@ import { ForwardDialog } from "./ForwardDialog";
 import type { CapsuleMessage, ForwardSource } from "./forwardCapsule";
 import type { MachineOption } from "./MachineCatalogPicker";
 import { useWorkbench } from "./store";
-import { emptyTimeline } from "./timeline";
 import type { ForwardController } from "./TimelineView";
 
 function agent(id: string, label: string): AgentInfo {
@@ -136,7 +135,6 @@ beforeEach(() => {
     notice: null,
     forwardDraft: null,
     completionNotice: null,
-    timeline: emptyTimeline(),
     sessionTimelines: {},
   });
 });

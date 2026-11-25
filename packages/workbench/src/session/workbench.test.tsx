@@ -99,7 +99,7 @@ afterEach(() => {
   useWorkbench.setState({
     client: null,
     preferenceEdit: null,
-    timeline: emptyTimeline(),
+    sessionTimelines: {},
     sessions: [],
     activeSessionId: null,
 
@@ -114,7 +114,9 @@ afterEach(() => {
 /** Puts one session's round layer on screen, the way a snapshot would. */
 function showRounds(state: TimelineState, layer: Partial<TimelineState>): TimelineState {
   const timeline = { ...state, ...layer };
-  useWorkbench.setState({ timeline });
+  useWorkbench.setState(current => ({
+    sessionTimelines: { ...current.sessionTimelines, [current.activeSessionId ?? "chat:draft"]: timeline },
+  }));
   return timeline;
 }
 

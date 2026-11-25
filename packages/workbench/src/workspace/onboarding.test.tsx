@@ -9,7 +9,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import type { Host } from "../host";
 import { Client } from "../protocol/client";
-import { readAgents, useWorkbench } from "../session/store";
+import { readAgents, timelineOf, useWorkbench } from "../session/store";
 
 
 vi.mock("../protocol/summary-directory", async (original) => {
@@ -791,18 +791,21 @@ describe("a stopped interaction", () => {
 
     act(() => {
       useWorkbench.setState((state) => ({
-        timeline: {
-          ...state.timeline,
-          status: "waiting",
-          pendingPermission: {
-            id: "plan-1",
-            kind: "planApproval",
-            title: "初始化 PM 项目",
-            detail: "创建 Executor、Coder、Reviewer 和 WorkflowManager。",
-            options: [
-              { id: "accept", label: "批准并继续", kind: "allowOnce" },
-              { id: "reject", label: "拒绝计划", kind: "reject" },
-            ],
+        sessionTimelines: {
+          ...state.sessionTimelines,
+          s1: {
+            ...timelineOf(state),
+            status: "waiting",
+            pendingPermission: {
+              id: "plan-1",
+              kind: "planApproval",
+              title: "初始化 PM 项目",
+              detail: "创建 Executor、Coder、Reviewer 和 WorkflowManager。",
+              options: [
+                { id: "accept", label: "批准并继续", kind: "allowOnce" },
+                { id: "reject", label: "拒绝计划", kind: "reject" },
+              ],
+            },
           },
         },
       }));
