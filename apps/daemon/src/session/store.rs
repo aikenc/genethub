@@ -1921,14 +1921,12 @@ impl Store {
         raw: &str,
         header: MetaHeader,
     ) -> Result<SessionMeta> {
+        if !header.project_key.is_empty()
+            && !self.homes.claims_project_key(workspace_id, &header.project_key)?
+        {
+            anyhow::bail!("session {session_id} belongs to another workspace");
+        }
         if header.format > SESSION_FORMAT {
-            if !header.project_key.is_empty()
-                && !self
-                    .homes
-                    .claims_project_key(workspace_id, &header.project_key)?
-            {
-                anyhow::bail!("session {session_id} belongs to another workspace");
-            }
             return Ok(SessionMeta::unopenable(
                 session_id.to_string(),
                 workspace_id.to_string(),
@@ -1963,13 +1961,6 @@ impl Store {
             meta.agent_pid = None;
         }
 
-        if !header.project_key.is_empty()
-            && !self
-                .homes
-                .claims_project_key(workspace_id, &header.project_key)?
-        {
-            anyhow::bail!("session {session_id} belongs to another workspace");
-        }
         meta.workspace_id = workspace_id.to_string();
         meta.format = header.format;
         Ok(meta)
@@ -2293,10 +2284,7 @@ impl Store {
     }
 
     pub(super) async fn ensure_catalog(&self) -> Result<()> {
-        let revision = self
-            .homes
-            .revision
-            .load(std::sync::atomic::Ordering::Acquire);
+        let revision = self.homes_revision();
         {
             let cache = self.catalog()?;
             // A presentation read uses the current projection. Expiry belongs
@@ -2319,10 +2307,7 @@ impl Store {
         })
         .await?;
         loop {
-            let revision = self
-                .homes
-                .revision
-                .load(std::sync::atomic::Ordering::Acquire);
+            let revision = self.homes_revision();
             let (generation, initialized) = {
                 let cache = self.catalog()?;
                 if cache.initialized
@@ -2359,10 +2344,7 @@ impl Store {
     /// [`SCOPE_REUSE`]. Unscoped reads are served from the index as it is.
     async fn validate_scope(&self, workspace: &str) -> Result<()> {
         loop {
-            let revision = self
-                .homes
-                .revision
-                .load(std::sync::atomic::Ordering::Acquire);
+            let revision = self.homes_revision();
             let sessions: Vec<PathBuf> = self
                 .homes
                 .session_dirs_for(Some(workspace))
@@ -2395,6 +2377,14 @@ impl Store {
         }
     }
 
+    fn homes_revision(&self) -> u64 {
+        self.homes.revision.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn catalog_generation_matches(&self, cache: &PageCatalog, revision: u64, generation: u64) -> bool {
+        cache.generation == generation && self.homes_revision() == revision
+    }
+
     async fn load_catalog(&self, revision: u64, generation: u64) -> Result<bool> {
         let write_revision = self.catalog()?
             .write_revision;
@@ -2409,12 +2399,7 @@ impl Store {
         )
         .await?;
         let mut cache = self.catalog()?;
-        if cache.generation != generation
-            || self
-                .homes
-                .revision
-                .load(std::sync::atomic::Ordering::Acquire)
-                != revision
+        if !self.catalog_generation_matches(&cache, revision, generation)
         {
             return Ok(false);
         }
@@ -2497,12 +2482,7 @@ impl Store {
             // its revision so a later scoped refresh wins at publication.
             let (plan, write_revision, observation_revision) = {
                 let cache = self.catalog()?;
-                if cache.generation != generation
-                    || self
-                        .homes
-                        .revision
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        != revision
+                if !self.catalog_generation_matches(&cache, revision, generation)
                 {
                     return Ok(false);
                 }
@@ -2583,12 +2563,7 @@ impl Store {
                 "session directory observation ready for publication"
             );
             let mut cache = self.catalog()?;
-            if cache.generation != generation
-                || self
-                    .homes
-                    .revision
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    != revision
+            if !self.catalog_generation_matches(&cache, revision, generation)
             {
                 return Ok(false);
             }
@@ -2599,12 +2574,7 @@ impl Store {
             }
         }
         let mut cache = self.catalog()?;
-        if cache.generation != generation
-            || self
-                .homes
-                .revision
-                .load(std::sync::atomic::Ordering::Acquire)
-                != revision
+        if !self.catalog_generation_matches(&cache, revision, generation)
         {
             return Ok(false);
         }

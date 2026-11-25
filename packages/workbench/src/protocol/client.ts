@@ -484,53 +484,16 @@ export class Client {
   }
 
   private runScope(scope: string, entry: ScopeWatch, options?: ScopeOptions): SyncWatch {
+    const operation = options?.operation ?? "sync.watch";
+    const unavailable = (error?: unknown) => {
+      entry.confirmed = false;
+      options?.onUnavailable?.(error);
+      if (!error) return;
+      if (!options?.onUnavailable) this.report(error);
+      const problem = error instanceof Error ? error.message : String(error);
+      for (const observer of entry.listeners) this.callListener(() => observer.error?.(problem));
+    };
     let known: string | null = null;
-    let cached = entry.cache.objects;
-    return this.watchBatches(
-      () => {
-        const knownItems = entry.cache.recoverObjects ? knownObjectVersions(entry.cache.objects) : undefined;
-        cached = knownItems
-          ? new Map([...entry.cache.objects].filter(([key]) => Object.hasOwn(knownItems, key)))
-          : entry.cache.objects;
-        return { scope, watch: true, known: knownItems ? null : known, query: options?.query, knownItems };
-      },
-      requestId => {
-        let staged = new Map<string, unknown>();
-        return (part, initial) => {
-          const {batch, first} = part;
-          confirmSyncBase(batch, initial, known, Boolean(entry.cache.recoverObjects));
-          if (first) staged = batch.reset ? new Map() : new Map(initial ? cached : entry.cache.objects);
-          applySyncPart(staged, batch);
-          const trace = options?.onPublication?.(part, initial, requestId);
-          if (trace) this.diagnostic("operation", trace);
-          if (batch.complete) {
-            entry.value = staged.has("error") ? undefined : scopeValue(scope, staged);
-            known = batch.version;
-            entry.cache.objects = staged;
-            entry.confirmed = true;
-            for (const observer of entry.listeners) this.notifyScope(observer, entry, initial);
-          }
-        };
-      },
-      error => {
-        entry.confirmed = false;
-        options?.onUnavailable?.(error);
-        if (error) {
-          if (!options?.onUnavailable) this.report(error);
-          const problem = error instanceof Error ? error.message : String(error);
-          for (const observer of entry.listeners) this.callListener(() => observer.error?.(problem));
-        }
-      },
-      options?.operation ?? "sync.watch",
-    );
-  }
-
-  private watchBatches(
-    read: () => SyncRead,
-    receive: (requestId: string) => (part: SyncPart, initial: boolean) => void,
-    unavailable: (error?: unknown) => void,
-    operation: string,
-  ): SyncWatch {
     let active: { stop(error: Error): void; pending: Promise<void> | null } | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let delay = 250;
@@ -566,17 +529,22 @@ export class Client {
       this.callListener(unavailable);
       if (active !== attempt) return;
       const run = async () => {
-        const request = read();
-        const body = encoder.encode(JSON.stringify(request));
+        const knownItems = entry.cache.recoverObjects ? knownObjectVersions(entry.cache.objects) : undefined;
+        const cached = knownItems
+          ? new Map([...entry.cache.objects].filter(([key]) => Object.hasOwn(knownItems, key)))
+          : entry.cache.objects;
+        const body = encoder.encode(JSON.stringify({
+          scope, watch: true, known: knownItems ? null : known, query: options?.query, knownItems,
+        } satisfies SyncRead));
         if (body.byteLength > MAX_SYNC_MESSAGE_BYTES) throw new ClientRequestTooLargeError();
         const stream = this.requireReadyEndpoint().open({
           version: DATA_PLANE_VERSION, method: "sync", metadata: { watch: true }, bodyLength: body.byteLength,
         });
         const cancel = () => stream.reset(DataReset.Cancelled);
         controller.signal.addEventListener("abort", cancel, { once: true });
-        const maximum = isBulkRead(request.scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
-        const apply = receive(requestId);
+        const maximum = isBulkRead(scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
         let initial = true;
+        let staged = new Map<string, unknown>();
         const expire = (reason: string) => {
           const error = new ClientRequestTimeoutError(reason);
           controller.abort(error);
@@ -595,11 +563,23 @@ export class Client {
             if (active !== attempt) return;
             controller.signal.throwIfAborted();
             if (initial) progress();
-            if (operation === "sync.watch") this.diagnostic("operation", {
-              operation: "sync.receive", phase: "finish", scope: request.scope, version: part.batch.version,
-              baseVersion: part.batch.baseVersion ?? null, complete: part.batch.complete, responseBytes: part.bytes,
+            const { batch, first, bytes } = part;
+            confirmSyncBase(batch, initial, known, Boolean(knownItems));
+            if (first) staged = batch.reset ? new Map() : new Map(initial ? cached : entry.cache.objects);
+            applySyncPart(staged, batch);
+            const trace = options?.onPublication?.(part, initial, requestId);
+            if (trace) this.diagnostic("operation", trace);
+            else if (operation === "sync.watch") this.diagnostic("operation", {
+              operation: "sync.receive", phase: "finish", scope, version: batch.version,
+              baseVersion: batch.baseVersion ?? null, complete: batch.complete, responseBytes: bytes,
             });
-            apply(part, initial);
+            if (batch.complete) {
+              entry.value = staged.has("error") ? undefined : scopeValue(scope, staged);
+              known = batch.version;
+              entry.cache.objects = staged;
+              entry.confirmed = true;
+              for (const observer of entry.listeners) this.notifyScope(observer, entry, initial);
+            }
             if (active !== attempt) return;
             if (initial && part.batch.complete) {
               initial = false;

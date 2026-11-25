@@ -173,7 +173,7 @@ impl Snapshot {
     fn batch(&self, base: Option<&Self>, known: Option<&str>) -> SyncBatch {
         let reset = base.is_none() && known != Some(self.version.as_str());
         let ops = if reset || base.is_some_and(|previous| previous.version != self.version) {
-            object_changes(base.map(|view| &view.objects), &self.objects, &self.objects, |_| false)
+            object_changes(base.map(|view| &view.objects), &self.objects)
         } else {
             Vec::new()
         };
@@ -191,21 +191,19 @@ impl Snapshot {
 /// the selection retain the receiver's last confirmed value.
 pub(crate) struct Selection {
     cursor: u64,
-    rows: Objects,
-    versions: BTreeMap<String, String>,
+    rows: BTreeMap<String, (String, Value)>,
     unconfirmed: BTreeSet<String>,
 }
 
 impl Selection {
     pub(crate) fn new(cursor: u64) -> Self {
-        Self { cursor, rows: Objects::new(), versions: BTreeMap::new(), unconfirmed: BTreeSet::new() }
+        Self { cursor, rows: BTreeMap::new(), unconfirmed: BTreeSet::new() }
     }
 
     pub(crate) fn put(
         &mut self, key: String, data: impl serde::Serialize, version: String,
     ) -> Result<()> {
-        self.rows.insert(key.clone(), serde_json::to_value(data)?);
-        self.versions.insert(key, version);
+        self.rows.insert(key, (version, serde_json::to_value(data)?));
         Ok(())
     }
 
@@ -214,24 +212,30 @@ impl Selection {
     }
 
     fn apply(self, known: &mut BTreeMap<String, String>) -> Vec<SyncOp> {
-        let ops = object_changes(Some(known), &self.versions, &self.rows, |key| self.unconfirmed.contains(key));
-        known.retain(|key, _| self.versions.contains_key(key) || self.unconfirmed.contains(key));
-        known.extend(self.versions);
+        let mut ops = Vec::new();
+        known.retain(|key, _| {
+            let remains = self.rows.contains_key(key) || self.unconfirmed.contains(key);
+            if !remains {
+                ops.push(SyncOp::Remove { key: key.clone() });
+            }
+            remains
+        });
+        for (key, (version, value)) in self.rows {
+            if known.get(&key) != Some(&version) {
+                ops.push(SyncOp::Put { key: key.clone(), value });
+                known.insert(key, version);
+            }
+        }
         ops
     }
 }
 
-fn object_changes<V: PartialEq>(
-    previous: Option<&BTreeMap<String, V>>,
-    current: &BTreeMap<String, V>,
-    rows: &Objects,
-    retain: impl Fn(&str) -> bool,
-) -> Vec<SyncOp> {
+fn object_changes(previous: Option<&Objects>, current: &Objects) -> Vec<SyncOp> {
     let removals = previous.into_iter().flat_map(BTreeMap::keys)
-        .filter(|key| !current.contains_key(*key) && !retain(key))
+        .filter(|key| !current.contains_key(*key))
         .map(|key| SyncOp::Remove { key: key.clone() });
-    let updates = rows.iter()
-        .filter(|(key, _)| previous.and_then(|old| old.get(*key)) != current.get(*key))
+    let updates = current.iter()
+        .filter(|(key, value)| previous.and_then(|old| old.get(*key)) != Some(*value))
         .map(|(key, value)| SyncOp::Put { key: key.clone(), value: value.clone() });
     removals.chain(updates).collect()
 }
@@ -282,6 +286,11 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     };
     let Some(view) = view_registration(&request.scope) else {
         return send_error(stream, 404, ErrorCode::NotFound, "unknown sync scope").await;
+    };
+    let maximum = if view.bulk_read() {
+        genehub_proto::MAX_SYNC_READ_BYTES
+    } else {
+        genehub_proto::MAX_SYNC_MESSAGE_BYTES
     };
     let state = &services.state;
     let caller = services.principal();
@@ -378,7 +387,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         }
     };
     let Some(source) = source else {
-        return read_snapshot(stream, services, &request, read().await).await;
+        return read_snapshot(stream, services, &request, maximum, read().await).await;
     };
     let source = source.projection();
     let _observation = (view.mode == ViewMode::Processes).then(|| {
@@ -392,7 +401,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         )
     });
     let (read, workspace, request) = (&read, &workspace, &request);
-    handle_projection(stream, services, source, request, |after, refs| async move {
+    handle_projection(stream, services, source, request, maximum, |after, refs| async move {
         if view.mode == ViewMode::Directory {
             return state.sessions.summary_selection(state, &refs, after, request.query.as_ref().and_then(Value::as_bool))
                 .await.map(Projected::Selection);
@@ -413,6 +422,7 @@ async fn read_snapshot(
     stream: &mut ServerStream,
     services: &PeerServices,
     request: &SyncRead,
+    maximum: usize,
     result: Result<Objects, genehub_proto::ProtocolError>,
 ) -> Result<()> {
     let objects = match result {
@@ -421,20 +431,10 @@ async fn read_snapshot(
     };
     let snapshot = Snapshot::new(objects)?;
     let batch = snapshot.batch(None, request.known.as_deref());
-    if publish(stream, services, &batch, snapshot_limit(request), true).await? {
+    if publish(stream, services, &batch, maximum, true).await? {
         stream.finish().await?;
     }
     Ok(())
-}
-
-fn snapshot_limit(request: &SyncRead) -> usize {
-    if genehub_proto::registry::view_registration(&request.scope)
-        .is_some_and(genehub_proto::registry::ViewRegistration::bulk_read)
-    {
-        genehub_proto::MAX_SYNC_READ_BYTES
-    } else {
-        genehub_proto::MAX_SYNC_MESSAGE_BYTES
-    }
 }
 
 async fn handle_projection<F>(
@@ -442,13 +442,13 @@ async fn handle_projection<F>(
     services: &PeerServices,
     source: &Projection,
     request: &SyncRead,
+    maximum: usize,
     read: impl Fn(Option<u64>, Arc<BTreeMap<String, String>>) -> F,
 ) -> Result<()>
 where
     F: Future<Output = Result<Projected>>,
 {
     let mut changes = source.subscribe();
-    let maximum = snapshot_limit(request);
     let mut last = None;
     let mut cursor = None;
     let mut known = Arc::new(request.known_items.clone().unwrap_or_default());
