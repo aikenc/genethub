@@ -113,23 +113,18 @@ describe("the session timeline", () => {
     expect(state.items).toEqual([]);
   });
 
-  /**
-   * The chips draw themselves from this state, so an announced choice has to land
-   * here — a pick that changed nothing visible is what "the dropdown will not let
-   * me select anything" actually looked like.
-   */
-  it("takes up the model, mode and thinking level the daemon announces", () => {
-    const state = run([
-      { type: "modelChanged", modelId: "deepseek/v4" },
-      { type: "modeChanged", modeId: "plan" },
-      { type: "effortChanged", effortId: "xhigh" },
-      { type: "runtimeAxisChanged", axisId: "fast", valueId: "max" },
-    ]);
-
-    expect(state.modelId).toBe("deepseek/v4");
-    expect(state.modeId).toBe("plan");
-    expect(state.effortId).toBe("xhigh");
-    expect(state.runtimeValues).toEqual({ fast: "max" });
+  it("takes up the model, mode and thinking level from the confirmed summary", () => {
+    const summary: SessionSnapshot["summary"] = {
+      id: "s1", workspaceId: "w1", agentId: "a1", status: "idle",
+      createdAtMs: 1, updatedAtMs: 1, archived: false,
+      modelId: "deepseek/v4", modeId: "plan", effortId: "xhigh", fast: true,
+      runtimeValues: { speed: "max" },
+    };
+    const state = fromSnapshot({ summary, seq: 0, items: [], pendingPermissions: [] });
+    expect(state).toMatchObject({
+      modelId: "deepseek/v4", modeId: "plan", effortId: "xhigh", fast: true,
+      runtimeValues: { speed: "max" },
+    });
   });
 
   it("snapshots activeTurnModelId at turn start and preserves it across in-flight model changes", () => {

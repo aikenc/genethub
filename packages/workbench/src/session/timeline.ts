@@ -310,21 +310,9 @@ export function apply(state: TimelineState, event: SessionEvent): TimelineState 
       return { ...state, modelId: event.modelId };
 
     case "modeChanged":
-      return { ...state, modeId: event.modeId };
-
     case "effortChanged":
-      return { ...state, effortId: event.effortId };
-
     case "fastChanged":
-      return { ...state, fast: event.fast };
-
     case "runtimeAxisChanged":
-      return {
-        ...state,
-        runtimeValues: { ...state.runtimeValues, [event.axisId]: event.valueId },
-      };
-    // Not part of the timeline itself; the session list and its tab title
-    // are what change, handled by the store where it has access to them.
     case "titleChanged":
       return state;
 

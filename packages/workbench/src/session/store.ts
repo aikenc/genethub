@@ -2392,19 +2392,8 @@ function onDraft(get: () => WorkbenchState, set: Setter, change: Partial<Draft>)
 }
 
 /**
- * Moves one runtime axis on screen now, and tells the machine after.
- *
- * These three used to show the new value only once the daemon echoed it back,
- * which is a relay hop, an RPC and — for an ACP agent — a round trip into the
- * CLI's own process. Picking a thinking level felt like it had been sent
- * somewhere, because it had: the radio a finger was already on stayed on the
- * old choice for as long as that took.
- *
- * Nothing is lost by leading: the daemon owns the value, and its
- * `modelChanged` / `modeChanged` / `effortChanged` event overwrites this the
- * moment it lands. Only a refusal has to be undone, and only if this session is
- * still the one on screen and still showing the value we put there — a later
- * pick, or an event, has already answered the question this one asked.
+ * Show a choice immediately. The session summary confirms it after the durable
+ * write. A refusal restores the previous value while this choice is still current.
  */
 async function configureRuntime<K extends "modeId" | "effortId" | "fast">(
   get: () => WorkbenchState, set: Setter, key: K, value: TimelineState[K],

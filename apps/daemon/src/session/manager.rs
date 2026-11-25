@@ -3202,18 +3202,15 @@ impl SessionManager {
         // the seed was cut for the model the switch named, and a recorded
         // default would stop it matching.
         if !self.has_pending_migration_seed(&meta)? {
-            let pinned = {
-                let mut shared = live.meta.lock().await;
-                if pin_default_model(&mut shared, &offered) {
-                    shared.save(&self.store)?;
-                    meta.model_id = shared.model_id.clone();
-                    shared.model_id.clone()
-                } else {
-                    None
+            let mut shared = live.meta.lock().await;
+            let mut next = shared.clone();
+            if pin_default_model(&mut next, &offered) {
+                meta.model_id = next.model_id.clone();
+                live.commit_meta(&mut shared, next)?;
+                drop(shared);
+                if let Some(model_id) = meta.model_id.clone() {
+                    live.publish(SessionEvent::ModelChanged { model_id }).await;
                 }
-            };
-            if let Some(model_id) = pinned {
-                live.publish(SessionEvent::ModelChanged { model_id }).await;
             }
         }
         if !adapter.owns_runtime_selection() && normalize_runtime_selection(&mut meta, &offered) {
@@ -3831,22 +3828,12 @@ impl SessionManager {
                     .as_deref()
                     .or(offered().default_model.as_deref())
                     .and_then(|id| offered().models.iter().find(|model| model.id == id));
-                if let Some(model) = model {
-                    listed(
-                        "effort level",
-                        &effort_id,
-                        model.efforts.iter().map(String::as_str),
-                    )?;
-                } else {
-                    listed(
-                        "effort level",
-                        &effort_id,
-                        offered()
-                            .models
-                            .iter()
-                            .flat_map(|model| model.efforts.iter().map(String::as_str)),
-                    )?;
-                }
+                let models = model.map(std::slice::from_ref).unwrap_or(&offered().models);
+                listed(
+                    "effort level",
+                    &effort_id,
+                    models.iter().flat_map(|model| model.efforts.iter().map(String::as_str)),
+                )?;
                 if let Some(agent) = &agent {
                     agent.set_effort(&effort_id).await?;
                 }
@@ -3916,7 +3903,9 @@ impl SessionManager {
             next.updated_at_ms = now_ms();
         })
         .await?;
-        live.publish(event).await;
+        if matches!(event, SessionEvent::ModelChanged { .. }) {
+            live.publish(event).await;
+        }
         Ok(())
     }
 
@@ -7168,8 +7157,18 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
         | SessionEvent::EffortChanged { .. }
         | SessionEvent::FastChanged { .. }
         | SessionEvent::RuntimeAxisChanged { .. } => {
-            let mut meta = live.meta.lock().await;
-            apply_runtime_event(&mut meta, &event);
+            let mut current = live.meta.lock().await;
+            let mut next = current.clone();
+            apply_runtime_event(&mut next, &event);
+            if next != **current {
+                if let Err(error) = live.commit_meta(&mut current, next) {
+                    tracing::warn!(%error, "failed to persist Agent runtime selection");
+                    return None;
+                }
+            }
+            if !matches!(event, SessionEvent::ModelChanged { .. }) {
+                return None;
+            }
         }
         // The mutation writes metadata before publishing. Subscribers use this
         // event as invalidation and read the committed metadata.
