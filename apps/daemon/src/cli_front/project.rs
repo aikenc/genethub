@@ -1,21 +1,5 @@
 use super::{output::CliFailure, query, rpc::Rpc};
 use serde_json::json;
-async fn session_project(
-    state: &crate::state::Shared,
-    summary: &genehub_proto::SessionSummary,
-) -> Result<String, CliFailure> {
-    state
-        .workspaces
-        .project_root(&summary.workspace_id)
-        .await
-        .map_err(|error| {
-            CliFailure::business(
-                "projectBindingUnavailable",
-                format!("无法解析所属项目：{error:#}"),
-                None,
-            )
-        })
-}
 
 pub(super) async fn resolve_workspace(
     rpc: &Rpc,
@@ -32,14 +16,14 @@ pub(super) async fn resolve_workspace(
     {
         let state = super::local_state()
             .map_err(|message| CliFailure::business("projectBindingUnavailable", message, None))?;
-        let summary = state.sessions.metadata_summary(&session_id).await.map_err(|error| {
-            CliFailure::business(
-                "projectBindingUnavailable",
-                format!("无法读取当前会话：{error:#}"),
-                None,
-            )
-        })?;
-        return session_project(&state, &summary).await;
+        let workspace = state.sessions.workspace_of(&session_id).await
+            .and_then(|id| id.ok_or_else(|| crate::session::manager::SessionMissing(session_id).into()))
+            .map_err(|error| CliFailure::business(
+                "projectBindingUnavailable", format!("无法读取当前会话：{error:#}"), None,
+            ))?;
+        return state.workspaces.project_root(&workspace).await.map_err(|error| {
+            CliFailure::business("projectBindingUnavailable", format!("无法解析所属项目：{error:#}"), None)
+        });
     }
     let cwd = super::caller_cwd();
     let known = query::list_workspaces(rpc).await?;

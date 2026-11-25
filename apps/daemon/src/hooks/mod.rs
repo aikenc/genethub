@@ -750,15 +750,6 @@ fn hooks_dir(project_root: &Path) -> PathBuf {
     project_root.join(".genethub").join("hooks")
 }
 
-/// Reads hook files and their persisted run records from `<project>/.genethub/hooks/`.
-pub fn list_on_disk(workspace_id: &str, project_root: &Path) -> HookList {
-    let directory = hooks_dir(project_root);
-    let runs = read_status_file(&directory);
-    build_hook_list(workspace_id, &directory, |id| {
-        runs.get(id).cloned().unwrap_or_default()
-    })
-}
-
 fn build_hook_list(
     workspace_id: &str,
     directory: &Path,

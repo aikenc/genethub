@@ -56,18 +56,8 @@ async fn list(
 ) -> Result<serde_json::Value, CliFailure> {
     let rpc = query::connect_selected(selection).await?;
     let workspace_id = resolve_workspace(&rpc, workspace).await?;
-    let list = if let Ok(state) = super::local_state() {
-        let entry = state
-            .workspaces
-            .get(&workspace_id)
-            .await
-            .map_err(|_| CliFailure::target_not_found("workspace", &workspace_id))?;
-        state
-            .hooks
-            .list(&workspace_id, std::path::Path::new(&entry.root))
-    } else {
-        let info = query::require_workspace(&rpc, &workspace_id).await?;
-        crate::hooks::list_on_disk(&info.id, std::path::Path::new(&info.root))
-    };
-    Ok(json!(list))
+    let state = super::local_state().map_err(CliFailure::daemon_unavailable)?;
+    let entry = state.workspaces.get(&workspace_id).await
+        .map_err(|_| CliFailure::target_not_found("workspace", &workspace_id))?;
+    Ok(json!(state.hooks.list(&workspace_id, &entry.root)))
 }
