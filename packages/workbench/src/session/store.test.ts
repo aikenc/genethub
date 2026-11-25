@@ -2012,18 +2012,24 @@ describe("renaming and deleting a conversation", () => {
   }
 
   it("shows the name the machine stored, in the list and on the tab", async () => {
-    const { client } = answering((type) =>
-      type === "session.updateMeta" ? { ...SESSION, title: "发布收尾" } : undefined,
-    );
-    useWorkbench.setState({
-      client,
-      tabs: [{ id: "chat:s1", kind: "chat", title: "新会话", sessionId: "s1" }],
-    });
+    const { client, publishSummary } = stubClient();
+    let reply!: (summary: SessionSummary) => void;
+    client.act = vi.fn(() => new Promise<SessionSummary>(resolve => { reply = resolve; })) as Client["act"];
+    useWorkbench.setState({ client });
+    await useWorkbench.getState().selectSession("s1");
 
-    await useWorkbench.getState().renameSession("s1", "  发布收尾  ");
-
+    const rename = useWorkbench.getState().renameSession("s1", "  发布收尾  ");
+    expect(client.act).toHaveBeenCalledWith("session.updateMeta", { sessionId: "s1", title: "发布收尾" });
+    expect(readSessions(useWorkbench.getState())[0]?.title).toBeUndefined();
+    publishSummary({ title: "发布收尾" });
     expect(readSessions(useWorkbench.getState())[0]?.title).toBe("发布收尾");
     expect(useWorkbench.getState().tabs[0]?.title).toBe("发布收尾");
+
+    publishSummary({ title: "已由另一端更新" });
+    reply({ ...SESSION, title: "发布收尾" });
+    expect(await rename).toBe(true);
+    expect(readSessions(useWorkbench.getState())[0]?.title).toBe("已由另一端更新");
+    expect(useWorkbench.getState().tabs[0]?.title).toBe("已由另一端更新");
   });
 
   it("names an untitled session when a forward is parked, before anything is sent", async () => {

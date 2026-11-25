@@ -2341,15 +2341,8 @@ async function updateSessionSummary(
 ): Promise<boolean> {
   const client = require_(get().client);
   const reply = await asked(set, () => client.act("session.updateMeta", patch));
-  if (!reply || reply.id !== patch.sessionId || get().client !== client ||
-      (patch.archived !== undefined && reply.archived !== patch.archived)) return false;
-  const summary = {
-    ...reply,
-    ...(patch.title ? { title: reply.title ?? patch.title } : {}),
-    ...(patch.add || patch.remove ? { labels: reply.labels ?? [] } : {}),
-  };
-  adoptSessionSummary(patch.sessionId, summary, set);
-  return true;
+  return Boolean(reply?.id === patch.sessionId && get().client === client &&
+    (patch.archived === undefined || reply.archived === patch.archived));
 }
 
 function adoptSessionSummary(sessionId: string, summary: SessionSummary, set: Setter, complete = false): void {
