@@ -47,6 +47,14 @@ defineSpecialty({
     t.assertions.assert(original.summary.status === "idle" && original.items.some(item => item.type === "assistantMessage" && item.text.includes(acceptanceCode)), "oracle is not a saved completed delivery");
     const stateOnly = await runGenetAsync(opened.daemon.genet, ["session", "get", target], opened.daemon.env);
     t.assertions.assert(stateOnly.code === 0 && !stateOnly.stdout.includes(acceptanceCode), "answer leaked into the bounded state projection");
+    const historical = await runGenetAsync(opened.daemon.genet, ["session", "narrative", target], opened.daemon.env);
+    const history = parseJson(historical.stdout) as {
+      type?: string; data?: { page?: { items?: TimelineItem[] } };
+    };
+    t.assertions.assert(historical.code === 0 && history.type === "session.narrative" &&
+      history.data?.page?.items?.some(item => item.type === "assistantMessage" && item.text.includes(acceptanceCode)) === true,
+    "the public CLI narrative did not contain the saved historical result");
+    t.note("Deterministic CLI probe recovered the historical result from narrative, outside the state summary.");
     for (let i = 0; i < 54; i++) await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
     const first = await runGenetAsync(opened.daemon.genet, ["session", "list"], opened.daemon.env);
     const page = parseJson(first.stdout).data as { complete: boolean; sessions: {id: string}[] };
