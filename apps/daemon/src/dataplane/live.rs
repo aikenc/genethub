@@ -1,31 +1,63 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use genehub_proto::{ErrorCode, ExchangeResponseHead, LiveOpen, SessionEvent};
+use genehub_proto::{ErrorCode, ExchangeResponseHead, ItemDelta, LiveOpen, SessionEvent};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 use super::endpoint::{send_error, send_protocol_error, PeerServices, ServerStream};
 use crate::authz::StreamMethod;
 
-pub(crate) type LiveReader = mpsc::Receiver<Arc<SessionEvent>>;
+type EventQueue = Arc<Mutex<VecDeque<Arc<SessionEvent>>>>;
+
+pub struct LiveReader {
+    queue: EventQueue,
+    ready: watch::Receiver<()>,
+}
+
+impl LiveReader {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.ready.has_changed().is_err()
+    }
+
+    pub(crate) fn try_recv(&mut self) -> Option<Arc<SessionEvent>> {
+        self.queue.lock().expect("live reader").pop_front()
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<Arc<SessionEvent>> {
+        loop {
+            if let Some(event) = self.try_recv() {
+                return Some(event);
+            }
+            if self.ready.changed().await.is_err() {
+                return self.try_recv();
+            }
+        }
+    }
+}
 
 /// Both adapter input and admitted live streams use bounded ordered readers.
 #[derive(Clone)]
 pub(crate) struct LiveFeed {
     capacity: usize,
+    coalesce: bool,
     state: Arc<Mutex<FeedState>>,
 }
 
 #[derive(Default)]
 struct FeedState {
     revision: u64,
-    readers: Vec<mpsc::Sender<Arc<SessionEvent>>>,
+    readers: Vec<(EventQueue, watch::Sender<()>)>,
 }
 
 impl LiveFeed {
     pub(crate) fn new(capacity: usize) -> Self {
-        Self { capacity, state: Default::default() }
+        Self { capacity, coalesce: false, state: Default::default() }
+    }
+
+    pub(crate) fn adapter(capacity: usize) -> Self {
+        Self { coalesce: true, ..Self::new(capacity) }
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -33,26 +65,70 @@ impl LiveFeed {
     }
 
     pub(crate) fn subscribe(&self) -> (u64, LiveReader) {
-        let (writer, reader) = mpsc::channel(self.capacity);
+        let queue = EventQueue::default();
+        let (writer, ready) = watch::channel(());
         let mut state = self.state.lock().expect("live feed");
-        state.readers.retain(|reader| !reader.is_closed());
-        state.readers.push(writer);
-        (state.revision, reader)
+        state.readers.retain(|(_, reader)| !reader.is_closed());
+        state.readers.push((queue.clone(), writer));
+        (state.revision, LiveReader { queue, ready })
     }
 
     pub(crate) fn send(&self, event: SessionEvent) -> Option<()> {
         let mut state = self.state.lock().expect("live feed");
         state.revision += 1;
-        if !state.readers.is_empty() {
-            let update = Arc::new(event);
-            state.readers.retain(|reader| reader.try_send(update.clone()).is_ok());
+        if state.readers.is_empty() {
+            return None;
         }
+        let update = Arc::new(event);
+        state.readers.retain(|(queue, reader)| {
+            if reader.is_closed() {
+                return false;
+            }
+            let mut queue = queue.lock().expect("live reader");
+            // Batch only raw input. Every admitted wire record advances its cut once.
+            if self.coalesce
+                && queue.len() >= self.capacity / 2
+                && queue.back_mut().is_some_and(|tail| merge_text(tail, &update))
+            {
+                return true;
+            }
+            if queue.len() == self.capacity {
+                return false;
+            }
+            let was_empty = queue.is_empty();
+            queue.push_back(update.clone());
+            if was_empty {
+                reader.send_replace(());
+            }
+            true
+        });
         (!state.readers.is_empty()).then_some(())
     }
 
     pub(crate) fn close(&self) {
         self.state.lock().expect("live feed").readers.clear();
     }
+}
+
+fn merge_text(previous: &mut Arc<SessionEvent>, update: &SessionEvent) -> bool {
+    let SessionEvent::ItemDelta {
+        turn_id, item_id, delta: ItemDelta::Text { delta },
+    } = update else {
+        return false;
+    };
+    let SessionEvent::ItemDelta {
+        turn_id: previous_turn, item_id: previous_item, delta: ItemDelta::Text { delta: text },
+    } = previous.as_ref() else {
+        return false;
+    };
+    if previous_turn != turn_id || previous_item != item_id || text.len() + delta.len() > 16 * 1024 {
+        return false;
+    }
+    if let SessionEvent::ItemDelta { delta: ItemDelta::Text { delta: text }, .. } = Arc::make_mut(previous) {
+        text.push_str(delta);
+        return true;
+    }
+    false
 }
 
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
@@ -116,6 +192,43 @@ mod tests {
         }
         assert!(stalled.is_closed());
         assert_eq!(feed.revision(), 1025);
-        assert!(matches!(feed.subscribe().1.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(feed.subscribe().1.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn adapter_batches_a_text_burst_without_reordering_the_terminal() {
+        let feed = LiveFeed::adapter(32);
+        let (_, mut reader) = feed.subscribe();
+        let mut expected = String::new();
+        for index in 0..4000 {
+            let delta = format!("f{index} ");
+            expected.push_str(&delta);
+            assert!(feed
+                .send(SessionEvent::ItemDelta {
+                    turn_id: "turn".into(),
+                    item_id: "assistant".into(),
+                    delta: ItemDelta::Text { delta },
+                })
+                .is_some());
+        }
+        let barrier = SessionEvent::TurnCanceled { turn_id: "turn".into() };
+        assert!(feed.send(barrier.clone()).is_some());
+        feed.close();
+        let mut actual = String::new();
+        loop {
+            let event = reader.recv().await.unwrap();
+            match event.as_ref() {
+                SessionEvent::ItemDelta { delta: ItemDelta::Text { delta }, .. } => {
+                    assert!(delta.len() <= 16 * 1024);
+                    actual.push_str(delta);
+                }
+                event => {
+                    assert_eq!(*event, barrier);
+                    break;
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+        assert!(reader.recv().await.is_none());
     }
 }

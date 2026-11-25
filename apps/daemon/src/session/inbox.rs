@@ -439,8 +439,7 @@ impl SessionManager {
                             message,
                         },
                     };
-                    apply(&task_live, &event).await;
-                    task_live.publish(event).await;
+                    task_live.apply_update(event).await;
                     if let Err(error) = flush_turn(&task_live, &state.sessions.store).await {
                         tracing::error!(%error, "persisting input error");
                     }

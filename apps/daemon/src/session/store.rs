@@ -1490,6 +1490,21 @@ impl Store {
         self.page_catalog.lock().map_err(|_| anyhow!("page catalog poisoned"))
     }
 
+    pub(super) fn published_summary(
+        &self,
+        meta: &SessionMeta,
+        status: SessionStatus,
+        activity: Option<i64>,
+        pending: Option<&[PermissionRequest]>,
+    ) -> SessionSummary {
+        let mut summary = meta.summary_with_activity(status, activity);
+        summary.coordination = self.coordination(&meta.workspace_id, &meta.id);
+        if let Some(pending) = pending {
+            summary.interaction_summary = Some(interaction_summary(pending));
+        }
+        summary
+    }
+
     pub(super) fn coordination(
         &self,
         workspace_id: &str,

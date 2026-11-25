@@ -1555,15 +1555,12 @@ impl SessionManager {
     /// Read the existing metadata/state projection without opening chat history.
     pub async fn metadata_summary(&self, session_id: &str) -> Result<SessionSummary> {
         let live = self.sessions.read().await.get(session_id).cloned();
-        let meta = match live {
+        let meta = match &live {
             Some(live) => live.meta.lock().await.clone(),
-            None => self
-                .store
-                .find_meta(session_id)
-                .await?
+            None => self.store.find_meta(session_id).await?
                 .ok_or_else(|| SessionMissing(session_id.to_string()))?,
         };
-        Ok(self.project_meta(&meta).await)
+        Ok(self.project_summary(&meta, live.as_deref()).await)
     }
 
     pub async fn summary(&self, session_id: &str) -> Result<SessionSummary> {
@@ -1845,14 +1842,11 @@ impl SessionManager {
             }
             None => (SessionStatus::Idle, None),
         };
-        let mut summary = meta.summary_with_activity(status, activity);
-        summary.coordination = self.store.coordination(&meta.workspace_id, &meta.id);
-        if let Some(live) = live {
-            summary.interaction_summary = Some(super::store::interaction_summary(
-                live.pending_permissions.lock().await.iter(),
-            ));
-        }
-        summary
+        let pending = match live {
+            Some(live) => Some(live.pending_permissions.lock().await),
+            None => None,
+        };
+        self.store.published_summary(meta, status, activity, pending.as_deref().map(Vec::as_slice))
     }
 
     /// `session.changes`: rows that changed in `workspace_ids` after `since`,
@@ -2354,17 +2348,7 @@ impl SessionManager {
         let encoded = serde_json::to_vec(&(items.as_slice(), rounds.as_slice()))?;
         let digest = format!("sha256:{:x}", Sha256::digest(&encoded));
         let through_round_id = boundary.map(|index| views[index].round_id.clone());
-        let coverage = meta
-            .imported
-            .as_ref()
-            .and_then(|imported| imported.coverage.clone())
-            .unwrap_or_else(|| HistoryCoverage {
-                source_item_count: Some(u64::try_from(items.len()).unwrap_or(u64::MAX)),
-                retained_item_count: u64::try_from(items.len()).unwrap_or(u64::MAX),
-                omitted_item_count: 0,
-                retrieval: RetrievalCapability::Genehub,
-                reason: None,
-            });
+        let coverage = coverage_for_meta(&meta, items.len());
         Ok(SessionReadView {
             meta,
             items,
@@ -2387,10 +2371,7 @@ impl SessionManager {
         let view = self.read_view(session_id, through_round_id).await?;
         let live = self.live(session_id).await?;
         let status = *live.status.lock().await;
-        let mut summary = view
-            .meta
-            .summary_with_activity(status, live.activity_of(status));
-        summary.coordination = self.store.coordination(&summary.workspace_id, &summary.id);
+        let summary = self.store.published_summary(&view.meta, status, live.activity_of(status), None);
         Ok(SessionInspection {
             summary,
             source: view.source,
@@ -3488,8 +3469,7 @@ impl SessionManager {
                         ),
                     },
                 };
-                apply(live, &notice).await;
-                live.publish(notice).await;
+                live.apply_update(notice).await;
                 session
             }
             Err(error) => {
@@ -4214,8 +4194,7 @@ impl SessionManager {
                 request_id: request_id.into(),
                 outcome,
             };
-            apply(&live, &resolved).await;
-            live.publish(resolved).await;
+            live.apply_update(resolved).await;
             if live.execution.lock().await.is_none() {
                 *live.status.lock().await = SessionStatus::Waiting;
                 live.publish(SessionEvent::SessionStatusChanged {
@@ -4272,8 +4251,7 @@ impl SessionManager {
             request_id: request_id.to_string(),
             outcome,
         };
-        apply(&live, &resolved).await;
-        live.publish(resolved).await;
+        live.apply_update(resolved).await;
         if *live.status.lock().await == SessionStatus::Idle {
             live.publish(SessionEvent::SessionStatusChanged {
                 status: SessionStatus::Idle,
@@ -4326,8 +4304,7 @@ impl SessionManager {
                 turn_id: String::new(),
                 item,
             };
-            apply(live, &event).await;
-            live.publish(event).await;
+            live.apply_update(event).await;
         }
         Ok(())
     }
@@ -4611,8 +4588,7 @@ impl SessionManager {
                     ),
                 },
             };
-            apply(live, &event).await;
-            live.publish(event).await;
+            live.apply_update(event).await;
             if let Err(save_error) = flush_turn(live, &self.store).await {
                 tracing::error!(%save_error, "could not persist continuation failure");
             }
@@ -5225,8 +5201,7 @@ impl Live {
                     ),
                 },
             };
-            apply(self, &notice).await;
-            self.publish(notice).await;
+            self.apply_update(notice).await;
             *self.status.lock().await = SessionStatus::Failed;
             self.publish(SessionEvent::SessionStatusChanged {
                 status: SessionStatus::Failed,
@@ -5257,8 +5232,7 @@ impl Live {
                 }
             }
         }
-        apply(self, &event).await;
-        self.publish(event).await;
+        self.apply_update(event).await;
         if consultation && !self.pending_permissions.lock().await.is_empty() && !closed {
             self.round_blocked().await;
             *self.status.lock().await = SessionStatus::Waiting;
@@ -5354,13 +5328,9 @@ impl Live {
     async fn snapshot_fields(&self) -> SessionSnapshot {
         let status = *self.status.lock().await;
         let pending_permissions = self.pending_permissions.lock().await.clone();
-        let mut summary = self
-            .meta
-            .lock()
-            .await
-            .summary_with_activity(status, self.activity_of(status));
-        summary.coordination = self.store.coordination(&summary.workspace_id, &summary.id);
-        summary.interaction_summary = Some(super::store::interaction_summary(&pending_permissions));
+        let summary = self.store.published_summary(
+            &*self.meta.lock().await, status, self.activity_of(status), Some(&pending_permissions),
+        );
         SessionSnapshot {
             summary,
             items: Vec::new(),
@@ -5371,6 +5341,12 @@ impl Live {
             history_before: None,
             history_windowed: None,
             history_excerpt_ids: None,
+        }
+    }
+
+    async fn apply_update(&self, event: SessionEvent) {
+        if let Some(update) = apply(self, event).await {
+            self.publish(update).await;
         }
     }
 
@@ -6370,8 +6346,7 @@ async fn cancel_open_tools(live: &Arc<Live>) {
                 images: Vec::new(),
             },
         };
-        apply(live, &event).await;
-        live.publish(event).await;
+        live.apply_update(event).await;
     }
 }
 
@@ -6445,8 +6420,7 @@ async fn cancel_human_continuation(live: &Arc<Live>, store: &Store) -> Result<()
             request_id: request.id,
             outcome: PermissionOutcome::Canceled,
         };
-        apply(live, &event).await;
-        live.publish(event).await;
+        live.apply_update(event).await;
     }
     Ok(())
 }
@@ -6514,15 +6488,36 @@ fn flush_reasoning_blobs(
     }
 }
 
-fn preserve_tool_blob(sender: &mpsc::UnboundedSender<BlobWrite>, item: &TimelineItem) {
-    let TimelineItem::ToolCall { id, .. } = item else {
-        return;
-    };
+async fn preserve_tool_blob(
+    live: &Live, sender: &mpsc::UnboundedSender<BlobWrite>, item: &TimelineItem,
+) {
+    let id = item.id();
+    if let Some(hint) = rounds::blob_search_hint(item) {
+        live.blob_hints.lock().await.insert(id.into(), hint);
+    }
     if let Ok(value) = serde_json::to_value(item) {
-        let _ = sender.send(BlobWrite::Put {
-            item_id: id.clone(),
-            value,
-        });
+        let _ = sender.send(BlobWrite::Put { item_id: id.into(), value });
+    }
+}
+
+fn apply_item_delta(item: &mut TimelineItem, delta: &ItemDelta) {
+    match delta {
+        ItemDelta::Text { delta } => {
+            item.append_text(delta);
+        }
+        ItemDelta::ToolStatus { status, detail, images } => {
+            if let TimelineItem::ToolCall {
+                status: current, detail: prior_detail, images: prior_images, ..
+            } = item {
+                *current = *status;
+                if let Some(detail) = detail {
+                    *prior_detail = detail.clone();
+                }
+                if !images.is_empty() {
+                    *prior_images = images.clone();
+                }
+            }
+        }
     }
 }
 
@@ -6964,46 +6959,16 @@ async fn pump_events(
                 ..
             } => {
                 raw_tools.insert(id.clone(), item.clone());
-                if let Some(hint) = rounds::blob_search_hint(item) {
-                    live.blob_hints.lock().await.insert(id.clone(), hint);
-                }
-                preserve_tool_blob(&blob_sender, item);
+                preserve_tool_blob(&live, &blob_sender, item).await;
             }
             SessionEvent::ItemDelta {
-                item_id,
-                delta:
-                    ItemDelta::ToolStatus {
-                        status,
-                        detail,
-                        images,
-                    },
-                ..
+                item_id, delta: delta @ ItemDelta::ToolStatus { status, .. }, ..
             } => {
                 if let Some(item) = raw_tools.get_mut(item_id) {
-                    if let TimelineItem::ToolCall {
-                        status: raw_status,
-                        detail: raw_detail,
-                        images: raw_images,
-                        ..
-                    } = item
-                    {
-                        *raw_status = *status;
-                        if let Some(detail) = detail {
-                            *raw_detail = detail.clone();
-                        }
-                        if !images.is_empty() {
-                            *raw_images = images.clone();
-                        }
-                    }
-                    if let Some(hint) = rounds::blob_search_hint(item) {
-                        live.blob_hints.lock().await.insert(item_id.clone(), hint);
-                    }
-                    preserve_tool_blob(&blob_sender, item);
+                    apply_item_delta(item, delta);
+                    preserve_tool_blob(&live, &blob_sender, item).await;
                 }
-                if matches!(
-                    status,
-                    ToolStatus::Ok | ToolStatus::Error | ToolStatus::Canceled
-                ) {
+                if TimelineItem::is_terminal_tool(*status) {
                     raw_tools.remove(item_id);
                 }
             }
@@ -7142,21 +7107,6 @@ async fn pump_events(
             publish_turn_summary(&live, &event, &mut turns, &mut live_usage).await;
         }
 
-        let publish_title = match &event {
-            SessionEvent::TitleChanged { title } => agent_title_would_apply(&live, title).await,
-            _ => true,
-        };
-
-        if let SessionEvent::Item { item, .. } = &mut event {
-            let previous = live.items.lock().await.get(item.id()).cloned();
-            // Merge before both apply and publish so the store, the trunk
-            // builder and every live subscriber see the completed card rather
-            // than a bare status update blanking it.
-            item.merge_tool_update(previous.as_ref());
-            item.inherit_and_stamp_tool_times(previous.as_ref(), now_ms());
-            item.inherit_and_stamp_received_at(previous.as_ref(), now_ms());
-        }
-
         // A consultation stays open across the events of its turn. Retiring on
         // the first of them (turnStarted) drops the rest, including the
         // terminal, so the Session CLI is never closed and the pause never
@@ -7192,14 +7142,10 @@ async fn pump_events(
                 tracing::error!(%error, "could not commit execution completion");
             }
         } else {
-            apply(&live, &event).await;
-            if publish_title {
-                live.publish(event).await;
-            }
+            live.apply_update(event).await;
         }
         if let Some(progress) = tool_progress {
-            apply(&live, &progress).await;
-            live.publish(progress).await;
+            live.apply_update(progress).await;
         }
 
         drop(owner);
@@ -7265,8 +7211,7 @@ async fn publish_turn_summary(
                 stats,
             },
         };
-        apply(live, &summary).await;
-        live.publish(summary).await;
+        live.apply_update(summary).await;
     }
 }
 
@@ -7373,36 +7318,17 @@ fn turn_summary<'a>(
     })
 }
 
-/// Whether an Agent-extracted title should replace the current name.
-///
-/// Locked names (the user typed them) stay put. Empty or identical titles
-/// are no-ops so a `title: null` / whitespace update cannot blank the
-/// sidebar, and a repeated extraction does not spam `titleChanged`.
-async fn agent_title_would_apply(live: &Live, title: &str) -> bool {
-    let Some(title) = normalize_session_title(title) else {
-        return false;
-    };
-    if is_catalog_noise_title(&title) {
-        return false;
-    }
-    let meta = live.meta.lock().await;
-    !meta.title_locked
-        && meta.title.as_deref() != Some(title.as_str())
-        && agent_title_fits_current(meta.title.as_deref(), &title)
-}
-
 /// Applies an event to the in-memory timeline.
-async fn apply(live: &Live, event: &SessionEvent) {
-    match event {
+async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
+    match &mut event {
         SessionEvent::Item { item, .. } => {
             let mut items = live.items.lock().await;
-            let mut next = item.clone();
             let previous = items.get(item.id());
-            next.merge_tool_update(previous);
+            item.merge_tool_update(previous);
             let observed_at = now_ms();
-            next.inherit_and_stamp_tool_times(previous, observed_at);
-            next.inherit_and_stamp_received_at(previous, observed_at);
-            items.append(next.id().into(), next);
+            item.inherit_and_stamp_tool_times(previous, observed_at);
+            item.inherit_and_stamp_received_at(previous, observed_at);
+            items.append(item.id().into(), item.clone());
             // Dropped explicitly, not just left to fall out of scope at the
             // end of this match arm: `record_round_item` can re-lock
             // `live.items` itself (`resolve_monologue_text`), and
@@ -7421,34 +7347,11 @@ async fn apply(live: &Live, event: &SessionEvent) {
         SessionEvent::ItemDelta { item_id, delta, .. } => {
             let mut items = live.items.lock().await;
             let Some(item) = items.edit(item_id) else {
-                return;
+                return Some(event);
             };
-            match delta {
-                ItemDelta::Text { delta } => {
-                    item.append_text(delta);
-                }
-                ItemDelta::ToolStatus {
-                    status,
-                    detail,
-                    images,
-                } => {
-                    if let TimelineItem::ToolCall {
-                        status: current,
-                        detail: current_detail,
-                        images: current_images,
-                        ..
-                    } = item
-                    {
-                        *current = *status;
-                        if let Some(detail) = detail {
-                            *current_detail = detail.clone();
-                        }
-                        if !images.is_empty() {
-                            *current_images = images.clone();
-                        }
-                    }
-                    item.stamp_tool_times(now_ms());
-                }
+            apply_item_delta(item, delta);
+            if matches!(delta, ItemDelta::ToolStatus { .. }) {
+                item.stamp_tool_times(now_ms());
             }
             // Released before the write, which locks `items` itself to read
             // the narrative back: `tokio::sync::Mutex` is not reentrant.
@@ -7553,16 +7456,14 @@ async fn apply(live: &Live, event: &SessionEvent) {
             *live.status.lock().await = *status;
         }
         SessionEvent::TitleChanged { title } => {
-            let Some(title) = normalize_session_title(title) else {
-                return;
-            };
+            let title = normalize_session_title(title)?;
             let mut meta = live.meta.lock().await;
             if meta.title_locked
                 || meta.title.as_deref() == Some(title.as_str())
                 || is_catalog_noise_title(&title)
                 || !agent_title_fits_current(meta.title.as_deref(), &title)
             {
-                return;
+                return None;
             }
             meta.title = Some(title);
             meta.updated_at_ms = now_ms();
@@ -7571,6 +7472,7 @@ async fn apply(live: &Live, event: &SessionEvent) {
             }
         }
     }
+    Some(event)
 }
 
 /// Retire the producer before releasing the execution claim when its reader ends.
@@ -10036,9 +9938,9 @@ mod tests {
             title: Some("Fix the login redirect".into()),
             ..meta()
         });
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::TitleChanged {
+            SessionEvent::TitleChanged {
                 title: "  修复登录跳转  ".into(),
             },
         )
@@ -10064,9 +9966,9 @@ mod tests {
             title: Some("genet-beta 更新到最新".into()),
             ..meta()
         });
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::TitleChanged {
+            SessionEvent::TitleChanged {
                 title: "Skill Selection Guidance".into(),
             },
         )
@@ -10125,9 +10027,9 @@ mod tests {
             title: Some("生成三张风景画，简笔风".into()),
             ..meta()
         });
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::TitleChanged {
+            SessionEvent::TitleChanged {
                 title: "Sketchy Scenery Creator".into(),
             },
         )
@@ -10155,9 +10057,9 @@ mod tests {
             .unwrap();
         let live = sessions.live("s1").await.unwrap();
 
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::TitleChanged {
+            SessionEvent::TitleChanged {
                 title: "Agent 想改的名字".into(),
             },
         )
@@ -10342,17 +10244,17 @@ mod tests {
     #[tokio::test]
     async fn an_item_is_upserted_rather_than_duplicated() {
         let (live, _store_dir) = live_session(meta());
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::Item {
+            SessionEvent::Item {
                 turn_id: "t".into(),
                 item: item("a", ""),
             },
         )
         .await;
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::Item {
+            SessionEvent::Item {
                 turn_id: "t".into(),
                 item: item("a", "final"),
             },
@@ -10381,9 +10283,9 @@ mod tests {
         // update only carries status and rawOutput. The update must not blank
         // the card the initial event filled in.
         let (live, _store_dir) = live_session(meta());
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::Item {
+            SessionEvent::Item {
                 turn_id: "t".into(),
                 item: TimelineItem::ToolCall {
                     id: "call-1".into(),
@@ -10401,9 +10303,9 @@ mod tests {
             },
         )
         .await;
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::Item {
+            SessionEvent::Item {
                 turn_id: "t".into(),
                 item: TimelineItem::ToolCall {
                     id: "call-1".into(),
@@ -10444,18 +10346,18 @@ mod tests {
     #[tokio::test]
     async fn text_deltas_accumulate_onto_the_open_item() {
         let (live, _store_dir) = live_session(meta());
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::Item {
+            SessionEvent::Item {
                 turn_id: "t".into(),
                 item: item("a", ""),
             },
         )
         .await;
         for delta in ["he", "llo"] {
-            apply(
+            let _ = apply(
                 &live,
-                &SessionEvent::ItemDelta {
+                SessionEvent::ItemDelta {
                     turn_id: "t".into(),
                     item_id: "a".into(),
                     delta: ItemDelta::Text {
@@ -10483,9 +10385,9 @@ mod tests {
     #[tokio::test]
     async fn a_delta_for_an_unknown_item_is_dropped_not_invented() {
         let (live, _store_dir) = live_session(meta());
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::ItemDelta {
+            SessionEvent::ItemDelta {
                 turn_id: "t".into(),
                 item_id: "ghost".into(),
                 delta: ItemDelta::Text { delta: "x".into() },
@@ -10498,9 +10400,9 @@ mod tests {
     #[tokio::test]
     async fn tool_status_deltas_update_status_and_detail_in_place() {
         let (live, _store_dir) = live_session(meta());
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::Item {
+            SessionEvent::Item {
                 turn_id: "t".into(),
                 item: TimelineItem::ToolCall {
                     id: "c".into(),
@@ -10518,9 +10420,9 @@ mod tests {
             },
         )
         .await;
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::ItemDelta {
+            SessionEvent::ItemDelta {
                 turn_id: "t".into(),
                 item_id: "c".into(),
                 delta: ItemDelta::ToolStatus {
@@ -10564,9 +10466,9 @@ mod tests {
             options: vec![],
             questions: None,
         };
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::PermissionRequested {
+            SessionEvent::PermissionRequested {
                 request: request.clone(),
             },
         )
@@ -10574,9 +10476,9 @@ mod tests {
         assert_eq!(live.snapshot().await.unwrap().pending_permissions.len(), 1);
         assert_eq!(*live.status.lock().await, SessionStatus::Waiting);
 
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::PermissionResolved {
+            SessionEvent::PermissionResolved {
                 request_id: "p1".into(),
                 outcome: PermissionOutcome::Canceled,
             },
@@ -10647,9 +10549,9 @@ mod tests {
     async fn a_new_interaction_replaces_a_stale_one() {
         let (live, _store_dir) = live_session(meta());
         for id in ["p1", "p2"] {
-            apply(
+            let _ = apply(
                 &live,
-                &SessionEvent::PermissionRequested {
+                SessionEvent::PermissionRequested {
                     request: PermissionRequest {
                         id: id.into(),
                         kind: PermissionRequestKind::Permission,
@@ -10664,9 +10566,9 @@ mod tests {
             .await;
         }
 
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::PermissionResolved {
+            SessionEvent::PermissionResolved {
                 request_id: "p1".into(),
                 outcome: PermissionOutcome::Canceled,
             },
@@ -11154,9 +11056,9 @@ mod tests {
     #[tokio::test]
     async fn a_failed_turn_stays_visible_as_failed_but_remains_retryable() {
         let (live, _store_dir) = live_session(meta());
-        apply(
+        let _ = apply(
             &live,
-            &SessionEvent::TurnFailed {
+            SessionEvent::TurnFailed {
                 turn_id: "t".into(),
                 error: TurnError {
                     code: TurnErrorCode::RateLimited,
@@ -11189,7 +11091,7 @@ mod tests {
                 item: item("a", "answer"),
             },
         ] {
-            apply(&live, &event).await;
+            let _ = apply(&live, event).await;
         }
         flush_turn(&live, &store).await.unwrap();
 
@@ -11209,7 +11111,7 @@ mod tests {
 
         let (base, mut events) = live.events.subscribe();
         assert_eq!(base, 1);
-        assert!(matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(events.try_recv().is_none());
         live.publish(SessionEvent::TurnStarted {
             turn_id: "current".into(),
             started_at_ms: 2,
@@ -11929,7 +11831,7 @@ mod tests {
     /// The session states a call published, including a failed handover.
     fn statuses(seen: &mut LiveReader) -> Vec<SessionStatus> {
         let mut out = Vec::new();
-        while let Ok(event) = seen.try_recv() {
+        while let Some(event) = seen.try_recv() {
             match event.as_ref() {
                 SessionEvent::SessionStatusChanged { status } => out.push(*status),
                 SessionEvent::TurnFailed { .. } => out.push(SessionStatus::Failed),
@@ -11957,7 +11859,7 @@ mod tests {
             .expect("accepted");
 
         let mut published = Vec::new();
-        while let Ok(event) = seen.try_recv() {
+        while let Some(event) = seen.try_recv() {
             published.push(event.as_ref().clone());
         }
         let busy = published

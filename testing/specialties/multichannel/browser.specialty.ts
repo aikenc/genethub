@@ -466,7 +466,7 @@ defineSpecialty({
 
 for (const path of ["fabric", "rtc"] as const) defineSpecialty({
   ...meta(`event-flood-${path}`, `A ${path} browser learns the terminal outcome after 4000 real Agent events`,
-    "The original browser subscription converges through a terminal event or declared resync; its logical connection survives and public session.get reports idle", 45000),
+    "The original browser subscription settles, its logical connection survives, and history contains every text fragment in order", 45000),
   tags: ["multichannel", "network-risk-v2", "event-flood", `event-flood-${path}`],
 }, async t => {
   const agent = registerControlledAgent(t.env, { profile: "flood-events", id: `browser-flood-${path}`, floods: 4000 });
@@ -488,12 +488,17 @@ for (const path of ["fabric", "rtc"] as const) defineSpecialty({
     await t.flows.main.sendPrompt(stack.opened.client, sessionId, "say a lot");
     await stack.page.waitForFunction(() => (window as any).mc.floodSettled, null, { timeout: 60000 });
     const result = await stack.page.evaluate(async id => {
-      const m = (window as any).mc, reply = await m.client.readScope("session.history", { sessionId: id });
+      const m = (window as any).mc, reply: SessionSnapshot = await m.client.readScope("session.history", { sessionId: id });
+      const messages = reply?.items.filter(item => item.type === "assistantMessage") ?? [];
+      const expected = Array.from({ length: 4000 }, (_, index) => "f" + index + " ").join("");
       return { idle: Boolean(reply?.summary?.id) && reply.summary.status === "idle",
+        completeText: messages.length === 1 && messages[0]?.text === expected,
+        bytes: messages.reduce((total, item) => total + new TextEncoder().encode(item.text).length, 0),
         same: m.client.logicalConnectionId === m.id, states: m.states, events: m.events.length, repairs: m.repairs, diagnostics: m.diagnostics };
     }, sessionId);
     t.assertions.assert(readControlledAgentJournal(agent).some(e => e.event === "answered" && e.floods === 4000), "Agent did not emit the required flood");
     t.assertions.assert(result.idle && result.same && !result.states.includes("reconnecting"), "legal event burst broke the original browser connection: " + JSON.stringify(result));
+    t.assertions.assert(result.completeText, "burst lost, duplicated, or reordered assistant text: " + JSON.stringify(result));
     t.note(JSON.stringify({ path, ...result }));
   } finally { await stack.stop(); }
 });

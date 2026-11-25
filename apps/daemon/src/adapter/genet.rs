@@ -320,7 +320,7 @@ impl AgentAdapter for GenetAdapter {
             .with_context(|| format!("configuring {describe}"))?;
 
         let child = Arc::new(Mutex::new(Some(child)));
-        let events = LiveFeed::new(EVENT_CAPACITY);
+        let events = LiveFeed::adapter(EVENT_CAPACITY);
         let turn = Arc::new(Mutex::new(TurnState::default()));
 
         // stderr is kept as well as drained: a full pipe would block the process,
@@ -1681,7 +1681,7 @@ mod tests {
 
     fn drain(rx: &mut LiveReader) -> Vec<SessionEvent> {
         let mut out = Vec::new();
-        while let Ok(event) = rx.try_recv() {
+        while let Some(event) = rx.try_recv() {
             if matches!(event.as_ref(), SessionEvent::TurnProgress { .. }) {
                 continue;
             }
@@ -2105,7 +2105,7 @@ mod tests {
         );
         translate_frame(&update(json!({"type": "thinking_start"})), &mut state, &tx);
         // `drain` drops progress, and the order of progress is what is tested.
-        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().map(Arc::unwrap_or_clone)).collect();
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().map(Arc::unwrap_or_clone)).collect();
         assert!(matches!(
             &events[0],
             SessionEvent::TurnProgress { usage, .. } if usage.llm_rounds == 1

@@ -1292,7 +1292,7 @@ impl AgentHost {
             "controllerToken": config.controller_token,
             "resume": config.resume.as_ref().map(|handle| handle.value.clone()),
         });
-        let events = LiveFeed::new(EVENT_CAPACITY);
+        let events = LiveFeed::adapter(EVENT_CAPACITY);
         let link = Arc::new(SessionLink {
             id: config.session_id.clone(),
             config: std::sync::Mutex::new(wire.clone()),
