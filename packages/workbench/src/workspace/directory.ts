@@ -3,7 +3,7 @@ import type { Target } from "../protocol/target";
 import type { Client, ClientOptions } from "../protocol/client";
 import { accessDenied, withDeadline, type MachineConnections, type MachineSource } from "../protocol/machine-connections";
 import { MachineScopeSet, sourceError as classify, sourceReady as machineReady, type ScopeSource, type SourceStatus, type SourceState } from "../protocol/machine-scopes";
-import { confirmedPageSources, readPages, readSessionPage, readSessionPages, sessionObject } from "../protocol/scopes";
+import { catalogSources, readPages, readSessionPage, readSessionPages, sessionObject } from "../protocol/scopes";
 export { sessionObject } from "../protocol/scopes";
 import { forgetScope, identifyScopeCache, reconcileScopeObject, onScopeCachesCleared, persistScope, restoreScope, scopeCacheEpoch, scopeCacheKey, type ScopeCache, type ScopeObjects } from "../protocol/scope-cache";
 
@@ -28,25 +28,16 @@ export interface SummaryDirectory {
   complete: boolean;
   checked: number;
 }
-// References/listeners only: the directory remains the sole row owner. The
-// body store reads this view instead of running another summary synchronizer.
-interface CatalogSource {
-  current: MachineSummary;
-  confirm(summary: SessionSummary, revision: number, version: string): boolean;
-  includeArchived?: boolean;
-}
-const clientSources = new WeakMap<Client, CatalogSource>();
-export const bindCatalogSource = (client: Client, source: CatalogSource) => clientSources.set(client, source);
 const sourceReaders = new WeakMap<Client, Set<(row: MachineSummary) => void>>();
-export const catalogSourceSnapshot = (client: Client | null) => client && clientSources.get(client)?.current;
+export const catalogSourceSnapshot = (client: Client | null) => client && catalogSources.get(client)?.current;
 export function confirmSessionObservation(client: Client, summary: SessionSummary, observation: unknown) {
   if (Array.isArray(observation) && Number.isSafeInteger(observation[0]) && observation[0] >= 0
       && typeof observation[1] === "string" && /^[0-9a-f]{64}:[01]$/.test(observation[1])) {
-    return clientSources.get(client)?.confirm(summary, observation[0], observation[1]);
+    return catalogSources.get(client)?.confirm?.(summary, observation[0], observation[1]);
   }
 }
 export function notifyCatalogSource(client: Client, row: MachineSummary, failed?: () => void) {
-  const source = clientSources.get(client);
+  const source = catalogSources.get(client);
   if (source) source.current = row;
   for (const read of sourceReaders.get(client) ?? []) try { read(row); } catch { failed?.(); }
 }
@@ -70,11 +61,11 @@ export function readCatalogSource(client: Client): Promise<MachineSummary> {
 export async function readWorkspaceHistory(client: Client, workspaceId: string, complete: boolean, signal: AbortSignal) {
   await readCatalogSource(client);
   signal.throwIfAborted();
-  const source = clientSources.get(client);
+  const source = catalogSources.get(client);
   if (!source) throw new Error("目录连接尚未恢复。");
   const archived = source.includeArchived;
   if (archived === undefined) return;
-  const wanted = () => !signal.aborted && clientSources.get(client) === source;
+  const wanted = () => !signal.aborted && catalogSources.get(client) === source;
   for await (const _page of readPages(cursor => readSessionPage(client,
     { workspaceId, cursor, limit: complete ? 100 : 10 }, archived, wanted))) {
     if (!complete || !wanted()) return;
@@ -214,8 +205,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
     }
   }
   protected unbound(client: Client): void {
-    clientSources.delete(client);
-    confirmedPageSources.delete(client);
+    catalogSources.delete(client);
   }
   protected freeze(row: SourceRow, refreshing = false): void {
     row.generation = Symbol();
@@ -283,12 +273,12 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
 
   protected observe(row: SourceRow, client: Client) {
     const target = row.target, cache = cacheOf(row);
-    confirmedPageSources.set(client, {
-      cache, fence: () => this.canPublish(row) && row.watch?.client === client ? row.generation : false,
-      accepted: () => { row.dirty = true; this.emit(); },
-    });
-    bindCatalogSource(client, {
+    catalogSources.set(client, {
       current: summaryOf(row),
+      pages: {
+        cache, fence: () => this.canPublish(row) && row.watch?.client === client ? row.generation : false,
+        accepted: () => { row.dirty = true; this.emit(); },
+      },
       confirm: (summary, revision, version) => {
         if (!this.canPublish(row) || row.watch?.client !== client ||
             cache.instance !== client.identity?.daemonInstanceId || revision < Number(cache.version ?? 0)) return false;

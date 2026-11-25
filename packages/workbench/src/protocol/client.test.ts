@@ -23,7 +23,7 @@ import {
 } from "./fake-socket";
 import { applySyncPart, confirmSyncBase } from "./sync";
 import { reconcileScopeObject, type ScopeCache } from "./scope-cache";
-import { confirmedPageSources, readSessionPage, sessionObject } from "./scopes";
+import { catalogSources, readSessionPage, sessionObject } from "./scopes";
 
 describe("directory state updates", () => {
   it("replaces a whole row only against the immediately preceding version", () => {
@@ -234,7 +234,7 @@ describe("the logical peer connection", () => {
     const generation = Symbol();
     let active = true;
     const accepted = vi.fn();
-    confirmedPageSources.set(client, { cache, fence: () => active && generation, accepted });
+    catalogSources.set(client, { pages: { cache, fence: () => active && generation, accepted } });
     const requests = () => socket.sent.filter(message => message.type === "session.page");
     const reply = (rows: unknown[], notModified = false) => socket.replyScope(socket.lastOf("session.page").id,
       new Map([["pages", [{ rows, notModified, workspaceId: "w", catalogRevision: 8, etag: "page" }]]]));
@@ -254,13 +254,13 @@ describe("the logical peer connection", () => {
       const rejection = expect(revoked).rejects.toMatchObject({ name: "AbortError" });
       await waitFor(() => requests().length === 3);
       active = false;
-      confirmedPageSources.delete(client);
+      catalogSources.delete(client);
       reply([old]);
       await rejection;
       expect(cache.objects.get(key)).toBe(confirmed);
       expect(accepted).toHaveBeenCalledTimes(2);
     } finally {
-      confirmedPageSources.delete(client);
+      catalogSources.delete(client);
       client.close();
     }
   });

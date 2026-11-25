@@ -1,5 +1,6 @@
 import type { BlobPayload, BlobRef, CatalogSessionRow, RoundLayer, RoundSummary, RoundTrunk, SessionPageRequest, SessionPageResult, SessionSummary, TrunkLocator } from "@genehub/proto";
 import type { RegisteredViews } from "@genehub/proto/sync-types";
+import type { MachineSummary } from "../workspace/directory";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { readBlobs, type ActionArgs, type Client, type RegisteredAction } from "./client";
 import { reconcileScopeObject, sourceRecords, type ScopeCache } from "./scope-cache";
@@ -166,14 +167,20 @@ export async function* readPages<Page extends { nextCursor?: string | null }>(re
 export const sessionObject = (workspace: string, session: string) => JSON.stringify(["session", workspace, session]);
 
 type PageSource = { cache: ScopeCache; fence(): symbol | false | undefined; accepted(): void };
-/** Directory leases bind the same cache to finite readers. */
-export const confirmedPageSources = new WeakMap<Client, PageSource>();
+/** A lease exposes directory observation and finite pages from one source. */
+export interface CatalogSource {
+  current?: MachineSummary;
+  confirm?(summary: SessionSummary, revision: number, version: string): boolean;
+  includeArchived?: boolean;
+  pages?: PageSource;
+}
+export const catalogSources = new WeakMap<Client, CatalogSource>();
 
 /** Read bounded pages and publish their members through the source's object cache. */
 export async function readSessionPages(
   client: Client, requests: SessionPageRequest[], includeArchived: boolean, wanted = () => true,
 ) {
-  const source = confirmedPageSources.get(client), cache = source?.cache;
+  const binding = catalogSources.get(client), source = binding?.pages, cache = source?.cache;
   for (let attempt = 0; attempt < 3; attempt++) {
     const generation = source?.fence(), version = cache?.version;
     if (generation === false || !wanted()) throw new DOMException("Cancelled", "AbortError");
@@ -192,7 +199,7 @@ export async function readSessionPages(
     )) {
       throw new Error("目标机器没有返回所需的会话页。");
     }
-    const current = source && confirmedPageSources.get(client) !== source ? false : source?.fence();
+    const current = binding && catalogSources.get(client) !== binding ? false : source?.fence();
     if (current === false || !wanted()) throw new DOMException("Cancelled", "AbortError");
     if (!cache || !source) return pages;
     if (generation !== current || version !== cache.version ||

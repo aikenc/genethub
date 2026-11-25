@@ -68,7 +68,6 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   const mounted = useRef(false), initialized = useRef(false), lock = useRef(false), refreshLock = useRef(false);
   // A request made during a refresh runs once afterwards instead of being dropped.
   const pendingRefresh = useRef<boolean | null>(null);
-  const navigation = useRef(0);
   const navigationController = useRef<AbortController>();
   const refresh = useCallback(async (force = false) => {
     if (!mounted.current) return;
@@ -87,7 +86,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   useEffect(() => {
     mounted.current = true; initialized.current = false;
     const stop = sharedDirectory.subscribe(value => {if (mounted.current) setDirectory(value);});
-    return () => { mounted.current = false; navigation.current++; navigationController.current?.abort(); stop(); };
+    return () => { mounted.current = false; navigationController.current?.abort(); stop(); };
   }, [sharedDirectory]);
   useEffect(() => {
     if ((!client?.identity && connection !== "closed") || initialized.current) return;
@@ -148,10 +147,9 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     if (lock.current) return;
     navigationController.current?.abort();
     const controller = new AbortController(); navigationController.current = controller;
-    const generation = ++navigation.current;
     setError("");
     try { await onOpen(row.target, sessionId, workspaceId, controller.signal); }
-    catch (e) { if (mounted.current && !controller.signal.aborted && generation === navigation.current) setError(e instanceof Error ? e.message : String(e)); }
+    catch (e) { if (mounted.current && !controller.signal.aborted) setError(e instanceof Error ? e.message : String(e)); }
   };
   const q = query.trim().toLocaleLowerCase(), narrowed = Boolean(q || filter !== "all");
   const matches = (row: MachineSummary, s: SessionSummary) => {
@@ -175,7 +173,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
       const searchFields = { name: workspace.name, root: workspace.root,
         memberNames: children.map(child => child.name),
         sessionTexts: allSessions.map(s => `${s.title} ${s.description ?? ""}`) };
-      return {row,workspace,key,children:visibleChildren,allChildren:children,allSessions,searchFields,
+      return {row,workspace,key,children:visibleChildren,allChildren:children,allSessions,searchFields,frontAt:projectFrontTime(front),
         partial:children.some(child => !child.workspace || !child.row?.activityComplete) || !row.activityComplete,
         stale:Boolean(row.cached) || !fresh(row) || children.some(child => !child.row || child.row.cached || !fresh(child.row)),
         machineCount:new Set([row.target.id,...children.map(child => child.row?.target.id ?? child.key)]).size,
@@ -187,7 +185,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   if (rankCache.current.version !== catalogVersion) rankCache.current = { version: catalogVersion, times: {} };
   for (const g of groups) {
     if (rankCache.current.times[g.key] === undefined) {
-      rankCache.current.times[g.key] = projectFrontTime(g.allSessions.filter(s => s.workspaceId === g.workspace.id));
+      rankCache.current.times[g.key] = g.frontAt;
     }
   }
   const times = rankCache.current.times;

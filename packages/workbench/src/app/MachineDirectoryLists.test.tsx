@@ -71,8 +71,8 @@ beforeEach(() => {
 
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
-function renderList(section: "sessions" | "projects") {
-  return render(<MachineDirectoryLists connections={connections} directory={directory}
+function renderList(section: "sessions" | "projects", source = directory) {
+  return render(<MachineDirectoryLists connections={connections} directory={source}
     endpoint={host} section={section} open hidden={false}
     onOpen={onOpen} onNewSession={onNewSession} onAddProject={onAddProject} />);
 }
@@ -93,6 +93,26 @@ it("takes published activity for directory rows and the observed state for selec
 });
 
 describe("project rows", () => {
+  it("ranks a project by its own source when a remote member has the same workspace ID", () => {
+    const front = { ...root, agentSpace: { members: [{ machineId: "m2", workspaceId: root.id, name: "remote" }] } } as WorkspaceInfo;
+    const timestamp = (id: string, workspaceId: string, atMs: number): SessionSummary => ({
+      ...session(id, workspaceId, id), updatedAtMs: atMs, messagePreview: { itemId: id, text: id, atMs },
+    });
+    const local = { ...row, workspaces: [front, plain], sessions: [teamSession, timestamp("s_newer", plain.id, 4_000)] };
+    const remote = { ...row, target: { ...row.target, id: "m2", deviceHandle: "m2", label: "远程" },
+      workspaces: [workspace(root.id, "remote")], sessions: [timestamp("s_remote", root.id, 20_000)] };
+    renderList("projects", {
+      ...directory,
+      subscribe: listener => {
+        listener({ sources: [local, remote], checked: 2, complete: true });
+        return () => {};
+      },
+    } as MachineSummaryDirectory);
+    expect(screen.getAllByRole("region", { name: /^项目 (XWorld-hy|dev-ui)$/ }).map(item => item.getAttribute("aria-label")))
+      .toEqual(["项目 dev-ui", "项目 XWorld-hy"]);
+  });
+
+
   it("has no per-row overflow menu or separate right-side arrow; the row itself opens the project", async () => {
     renderList("projects");
     const project = screen.getByRole("region", {name: "项目 XWorld-hy"});

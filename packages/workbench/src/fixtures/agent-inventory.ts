@@ -1,6 +1,7 @@
+import { catalogSources } from "../protocol/scopes";
 import type { AgentInfo, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Client } from "../protocol/client";
-import { bindCatalogSource, catalogSourceSnapshot, notifyCatalogSource, sessionObject, type MachineSummary } from "../workspace/directory";
+import { catalogSourceSnapshot, notifyCatalogSource, sessionObject, type MachineSummary } from "../workspace/directory";
 import { hasCurrentWork } from "../session/attention";
 import { useWorkbench } from "../session/store";
 
@@ -73,7 +74,7 @@ export function publishCatalogFixture(
   if (updates.sessions && !updates.activeSessionKeys) {
     row.activeSessionKeys = new Set(updates.sessions.filter(session => hasCurrentWork(session, updates.sessions)).map(session => sessionObject(session.workspaceId, session.id)));
   }
-  bindCatalogSource(client, {
+  catalogSources.set(client, {
     current: row,
     confirm(summary, revision) {
       const previous = catalogSourceSnapshot(client) ?? row;
