@@ -5,7 +5,7 @@ import {
   IMAGE_TAG,
   VIDEO_TAG,
   availableAgentTags,
-  mediaInputSupport,
+  configuredMediaInputSupport,
   inferredModelProfile,
   normalizeAgentPreferences,
   normalizeGroupedTags,
@@ -318,13 +318,15 @@ describe("machine-global Agent tag routing", () => {
         defaultModel: "opaque",
       },
     });
-    expect(mediaInputSupport(external, "opaque")).toEqual({ image: false, video: false });
-    const configured = withModelProfile(normalizeAgentPreferences(undefined, [external]), {
+    const defaults = normalizeAgentPreferences(undefined, [external]);
+    expect(configuredMediaInputSupport(defaults, external.id, "opaque")).toEqual({ image: false, video: false });
+    const configured = withModelProfile(defaults, {
       agentId: "third-party",
       modelId: "opaque",
       tags: ["Flash", IMAGE_TAG],
       cost: "medium",
     });
+    expect(configuredMediaInputSupport(configured, external.id, "opaque")).toEqual({ image: true, video: false });
     expect(resolveTagRoute(configured, ["Flash", IMAGE_TAG], [external])?.agent.id).toBe(
       "third-party",
     );

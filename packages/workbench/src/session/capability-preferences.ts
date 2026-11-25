@@ -423,22 +423,6 @@ export function tagMediaInputSupport(
   };
 }
 
-/** Unknown third-party modality declarations remain unsupported. */
-export function mediaInputSupport(
-  agent: AgentInfo | null | undefined,
-  modelId?: string | null,
-): MediaInputSupport {
-  if (!agent?.capabilities?.attachments) return { image: false, video: false };
-  const model = modelId
-    ? agent.catalog.models.find((candidate) => candidate.id === modelId)
-    : agent.catalog.models.find((candidate) => candidate.id === agent.catalog.defaultModel) ??
-      agent.catalog.models[0];
-  return {
-    image: model?.inputModalities?.includes("image") ?? false,
-    video: model?.inputModalities?.includes("video") ?? false,
-  };
-}
-
 export function configuredMediaInputSupport(
   preferences: AgentSelectionPreferences,
   agentId: string | null | undefined,
