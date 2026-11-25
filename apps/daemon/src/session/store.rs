@@ -1451,15 +1451,11 @@ impl PageCatalog {
         errors
     }
 
-    fn check_scope(&self, workspace: Option<&str>, strict: bool) -> Result<()> {
-        if strict {
-            if let Some((_, reason)) = self
-                .errors
-                .values()
-                .find(|(scopes, _)| workspace.is_none_or(|id| scopes.iter().any(|s| s == id)))
-            {
-                anyhow::bail!("{reason}");
-            }
+    fn check_scope(&self, workspace: Option<&str>) -> Result<()> {
+        if let Some((_, reason)) = self.errors.values()
+            .find(|(scopes, _)| workspace.is_none_or(|id| scopes.iter().any(|s| s == id)))
+        {
+            anyhow::bail!("{reason}");
         }
         Ok(())
     }
@@ -2060,17 +2056,17 @@ impl Store {
     ) -> Result<Vec<Arc<SessionMeta>>> {
         self.check_catalog_scope(workspace).await?;
         let cache = self.catalog()?;
-        cache.check_scope(workspace, true)?;
+        cache.check_scope(workspace)?;
         Ok(cache.metadata_rows(workspace, include_archived, before)
             .take(limit).cloned().collect())
     }
 
-    pub(super) async fn activity_metadata(
+    async fn with_activity<T>(
         &self,
         workspace: Option<&str>,
         live: Vec<CatalogSessionRef>,
-        strict: bool,
-    ) -> Result<Vec<Arc<SessionMeta>>> {
+        select: impl FnOnce(&PageCatalog, HashSet<CatalogSessionRef>) -> Result<T>,
+    ) -> Result<T> {
         self.check_catalog_scope(workspace).await?;
         // The existing projection cache observes each home once. No history
         // row is projected just to discover which sessions have obligations.
@@ -2087,7 +2083,6 @@ impl Store {
             })
             .collect();
         let cache = self.catalog()?;
-        cache.check_scope(workspace, strict)?;
         let mut keys = cache.pending.clone();
         keys.extend(live);
         for (owners, ids) in coordination {
@@ -2105,18 +2100,19 @@ impl Store {
                     .map(|meta| meta.catalog_ref()));
             }
         }
-        let mut rows: Vec<_> = keys.iter()
-            .filter(|key| workspace.is_none_or(|id| id == key.workspace_id))
-            .filter_map(|key| cache.objects.get(key).cloned())
-            .collect();
-        rows.sort_by(|a, b| {
-            (b.updated_at_ms, &b.id, &b.workspace_id).cmp(&(
-                a.updated_at_ms,
-                &a.id,
-                &a.workspace_id,
-            ))
-        });
-        Ok(rows)
+        keys.retain(|key| workspace.is_none_or(|id| id == key.workspace_id) && cache.objects.get(key).is_some());
+        select(&cache, keys)
+    }
+
+    pub(super) async fn activity_metadata(
+        &self, workspace: Option<&str>, live: Vec<CatalogSessionRef>,
+    ) -> Result<Vec<Arc<SessionMeta>>> {
+        self.with_activity(workspace, live, |cache, keys| {
+            cache.check_scope(workspace)?;
+            let mut keys: Vec<_> = keys.iter().map(|key| (cache.objects.sort_key(key).unwrap(), key)).collect();
+            keys.sort_unstable_by_key(|(order, _)| std::cmp::Reverse(*order));
+            Ok(keys.into_iter().map(|(_, key)| cache.objects.get(key).unwrap().clone()).collect())
+        }).await
     }
 
     pub(super) fn writes_session(&self, workspace_id: &str, session_id: &str) -> bool {
@@ -2188,27 +2184,28 @@ impl Store {
     }
 
     /// Head membership, changed rows and uncertain scopes describe one cut.
-    pub(super) fn confirmed_window(
+    pub(super) async fn confirmed_window(
         &self, after: Option<u64>, known: Vec<(String, CatalogSessionRef, bool)>,
-        mut wanted: HashSet<CatalogSessionRef>, history: Option<bool>, limit: usize,
+        live: Vec<CatalogSessionRef>, history: Option<bool>, limit: usize,
         references: &BTreeMap<String, String>,
     ) -> Result<DirectoryCut> {
-        let cache = self.catalog()?;
-        let errors = cache.scope_errors();
-        let mut head = Vec::new();
-        if let Some(include_archived) = history.filter(|_| errors.is_empty()) {
-            head.extend(cache.metadata_rows(None, include_archived, None).take(limit + 1).cloned());
-            for meta in head.iter().take(limit) {
-                let key = serde_json::to_string(&["session", &meta.workspace_id, &meta.id])?;
-                if !references.contains_key(&key) {
-                    wanted.insert(meta.catalog_ref());
+        self.with_activity(None, live, |cache, mut wanted| {
+            let errors = cache.scope_errors();
+            let mut head = Vec::new();
+            if let Some(include_archived) = history.filter(|_| errors.is_empty()) {
+                head.extend(cache.metadata_rows(None, include_archived, None).take(limit + 1).cloned());
+                for meta in head.iter().take(limit) {
+                    let key = serde_json::to_string(&["session", &meta.workspace_id, &meta.id])?;
+                    if !references.contains_key(&key) {
+                        wanted.insert(meta.catalog_ref());
+                    }
                 }
             }
-        }
-        let rows = cache.objects.observe_window(after, known, wanted, |key| {
-            errors.iter().any(|error| error.workspace_id.as_ref().is_none_or(|id| id == &key.workspace_id))
-        });
-        Ok((rows, head, errors))
+            let rows = cache.objects.observe_window(after, known, wanted, |key| {
+                errors.iter().any(|error| error.workspace_id.as_ref().is_none_or(|id| id == &key.workspace_id))
+            });
+            Ok((rows, head, errors))
+        }).await
     }
 
     pub(super) async fn ensure_catalog(&self) -> Result<()> {

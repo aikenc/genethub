@@ -1911,11 +1911,7 @@ impl SessionManager {
         .await
     }
 
-    async fn activity_metadata(
-        &self,
-        workspace: Option<&str>,
-        strict: bool,
-    ) -> Result<Vec<Arc<SessionMeta>>> {
+    async fn running_sessions(&self) -> Vec<genehub_proto::CatalogSessionRef> {
         let lives: Vec<_> = self.sessions.read().await.values().cloned().collect();
         let mut ids = Vec::new();
         for live in lives {
@@ -1927,7 +1923,7 @@ impl SessionManager {
                 ids.push(live.meta.lock().await.catalog_ref());
             }
         }
-        self.store.activity_metadata(workspace, ids, strict).await
+        ids
     }
 
     pub(crate) fn summary_source(&self) -> &crate::dataplane::sync::Projection {
@@ -1949,8 +1945,6 @@ impl SessionManager {
     ) -> Result<crate::dataplane::sync::Selection> {
         use genehub_proto::CatalogSessionRef;
         use crate::dataplane::sync::Selection;
-        let activity = self.activity_metadata(None, false).await?;
-        let wanted = activity.iter().map(|meta| meta.catalog_ref()).collect();
         let mut known = Vec::new();
         for (raw, version) in keys {
             let parts: Vec<String> = serde_json::from_str(raw)?;
@@ -1966,7 +1960,7 @@ impl SessionManager {
         }
         const HEAD_LIMIT: usize = 100;
         let (rows, mut head, errors) =
-            self.store.confirmed_window(after, known, wanted, history, HEAD_LIMIT, keys)?;
+            self.store.confirmed_window(after, known, self.running_sessions().await, history, HEAD_LIMIT, keys).await?;
         let mut selected = Selection::new(rows.revision);
         for key in rows.retained { selected.retain(key); }
         if let Some(include_archived) = history {
@@ -2024,7 +2018,7 @@ impl SessionManager {
         let limit = request.limit as usize;
         let metadata = crate::diagnostics::read::observe("page_metadata", workspace, None, async {
             if active_only {
-                self.activity_metadata(workspace, true).await
+                self.store.activity_metadata(workspace, self.running_sessions().await).await
             } else {
                 self.store
                     .metadata_window(
@@ -9433,7 +9427,7 @@ mod tests {
         *live.status.lock().await = SessionStatus::Running;
         sessions.sessions.write().await.insert(copy.id.clone(), live);
 
-        let active = sessions.activity_metadata(None, true).await.unwrap();
+        let active = sessions.store.activity_metadata(None, sessions.running_sessions().await).await.unwrap();
         assert_eq!(active.iter().map(|meta| meta.workspace_id.as_str()).collect::<Vec<_>>(), ["w1"]);
         assert_eq!(sessions.project_meta(&copy).await.status, SessionStatus::Idle);
     }
