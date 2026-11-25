@@ -22,7 +22,6 @@ enum Query {
     Schema { command: Option<String> },
     Context,
     Capabilities,
-    WorkspaceShow { workspace_id: String },
     SessionList(SessionListArguments),
 }
 
@@ -75,13 +74,6 @@ fn parse(args: &[String]) -> Result<Query, CliFailure> {
         [command, rest @ ..] if command == "schema" => parse_schema(rest),
         [command] if command == "context" => Ok(Query::Context),
         [command] if command == "capabilities" => Ok(Query::Capabilities),
-        [command, verb, id]
-            if command == "workspace" && verb == "show" && !id.trim().is_empty() =>
-        {
-            Ok(Query::WorkspaceShow {
-                workspace_id: id.clone(),
-            })
-        }
         [command, verb, rest @ ..] if command == "session" && verb == "list" => {
             parse_session_list(rest)
         }
@@ -193,11 +185,6 @@ async fn execute(
                 "sessionId":authority["sessionId"], "providerOperations":authority["providerOperations"]});
             value["authority"] = authority;
             Ok(("context", value))
-        }
-        Query::WorkspaceShow { workspace_id } => {
-            let rpc = connect_selected(selection).await?;
-            let workspace = require_workspace(&rpc, &workspace_id).await?;
-            Ok(("workspace.show", json!({"workspace": workspace})))
         }
         Query::SessionList(args) => session_list(args, selection)
             .await
@@ -955,12 +942,11 @@ mod tests {
             workspace_list.parse_alias("workspace.list", &[]).unwrap(),
             json!({})
         );
-        assert_eq!(
-            parse(&words(&["workspace", "show", "w_1"])).unwrap(),
-            Query::WorkspaceShow {
-                workspace_id: "w_1".into()
-            }
-        );
+        let workspace_show = command_metadata("workspace.show").unwrap();
+        assert_eq!(workspace_show.alias_target(), Some("workspace-list"));
+        for id in ["w_1", "--exact-id"] {
+            assert_eq!(workspace_show.parse_alias("workspace.show", &words(&[id])).unwrap(), json!({"workspaceId": id}));
+        }
         for (argv, action, args) in [
             (
                 &["workspace", "remove", "w_1", "--terminate"][..],
@@ -1213,8 +1199,13 @@ mod tests {
 
     #[test]
     fn missing_and_extra_arguments_have_the_same_stable_error_code() {
+        let command = command_metadata("workspace.show").unwrap();
+        for words in [&[][..], &words(&["w_1", "extra"])[..]] {
+            let failure = command.parse_alias("workspace.show", words).unwrap_err();
+            assert_eq!(failure.code, "invalidArgs");
+            assert_eq!(failure.message, "use genet schema to find the command and accepted arguments");
+        }
         for args in [
-            words(&["workspace", "show"]),
             words(&["workspace", "list", "extra"]),
             words(&["workspace", "terminate"]),
             words(&["workspace", "remove", "w_1", "--force"]),

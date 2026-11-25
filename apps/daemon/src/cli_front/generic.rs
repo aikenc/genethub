@@ -500,6 +500,10 @@ async fn read_alias(
     field: &str,
     args: Value,
 ) -> Result<Value, CliFailure> {
+    if command == "workspace.show" {
+        let workspace = query::require_workspace(rpc, args["workspaceId"].as_str().expect("required workspace id")).await?;
+        return Ok(json!({"workspace": workspace}));
+    }
     if command == "agent.show" {
         let id = &args["agentId"];
         let agent = agent_row(rpc, id).await?;
@@ -586,6 +590,13 @@ fn nonempty(args: Value) -> Option<Value> {
 
 impl CommandMetadata {
     pub(super) fn parse_alias(&self, name: &str, words: &[String]) -> Result<Value, CliFailure> {
+        if name == "workspace.show" {
+            // This verb historically consumes one literal ID, including flag-shaped IDs.
+            return match words {
+                [id] if !id.trim().is_empty() => Ok(json!({"workspaceId": id})),
+                _ => Err(CliFailure::invalid_args("use genet schema to find the command and accepted arguments")),
+            };
+        }
         if name == "session.ask"
             && words
                 .first()
@@ -960,7 +971,7 @@ commands! {
         hubUrl: Text = "--hub", name: Text = "--name", wait: Flag = "--wait"
     }, [];
     "workspace.list" (Routable, Read) => "genet workspace list", {}, [] reads "workspace-list" => ("workspaces");
-    "workspace.show" (Routable, Read) => "genet workspace show <id>", { workspaceId: Text }, [ workspaceId ];
+    "workspace.show" (Routable, Read) => "genet workspace show <id>", { workspaceId: Text }, [ workspaceId ] reads "workspace-list" => ("workspace");
     "workspace.remove" (LocalOnly, Write) => "genet workspace remove <id> [--terminate]", {
         workspaceId: WorkspaceHandle,
         stop: Flag = "--terminate" as terminate @ ["description" => "--terminate; first terminate running or waiting sessions, as workspace.terminate does"],

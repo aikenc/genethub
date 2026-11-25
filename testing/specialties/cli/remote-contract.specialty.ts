@@ -233,6 +233,13 @@ check("workspace-aliases", "Workspace aliases preserve positional arguments, out
   if (here.workspace.id !== id || JSON.stringify(here) !== JSON.stringify(paired)) {
     throw new Error("workspace registration alias changed source or output");
   }
+  const show = ["workspace", "show", id];
+  const [localShow, pairedShow] = await Promise.all([local(show), cli([...show, "--machine", machine])]);
+  const shown = parseJson(localShow.stdout) as unknown as Reply;
+  if (localShow.code !== 0 || pairedShow.code !== localShow.code || localShow.stdout !== pairedShow.stdout ||
+      localShow.stderr !== pairedShow.stderr || shown.type !== "workspace.show" || shown.data.workspace.id !== id) {
+    throw new Error("workspace show no longer exposes the same confirmed fact through both CLI paths");
+  }
 
   const extra = path.join(root, "extra-root");
   const primary = path.join(root, "primary");
