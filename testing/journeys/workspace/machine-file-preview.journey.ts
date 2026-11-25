@@ -61,8 +61,8 @@ defineJourney({
         });
         t.assertions.assert(configured === null, "manual directory was not configured");
         await t.tools.waitUntil(() => watched.snapshot()?.additionalDirectories.includes(extra) === true, 10_000);
-        await directory.refresh();
-        t.assertions.assert(directory.snapshot()?.has(workspaceKey), "policy update displaced the associated workspace snapshot");
+        const currentDirectory = await client.readScope("directory", true);
+        t.assertions.assert(currentDirectory.has(workspaceKey), "policy update displaced the associated workspace snapshot");
       } finally { stop(); }
       let conflict = false;
       try { await act(client, "fileAccess.configure", {expectedRevision: before.revision, additionalDirectories: []}); }
