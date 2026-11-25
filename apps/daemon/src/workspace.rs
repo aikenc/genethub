@@ -403,8 +403,7 @@ impl Workspaces {
             }
             let mut links: Vec<(String, Option<String>)> = Vec::new();
             for root in &discovery.roots {
-                clean &= Box::pin(self.scan_tree(root, None, &mut links, &mut report, &mut budget))
-                    .await;
+                clean &= self.scan_tree(root, None, &mut links, &mut report, &mut budget, false).await;
             }
             if !links.is_empty() {
                 match self.register_scanned_parents(&links).await {
@@ -449,7 +448,10 @@ impl Workspaces {
         for project in &projects {
             budget.checkpoint().await;
             if directories.insert(Self::descriptor_dir(project).to_path_buf()) {
-                self.refresh_descriptor(project, now, force);
+                crate::space_descriptor::observe_descriptor(
+                    &mut self.descriptors.lock().expect("never poisoned"),
+                    Self::descriptor_dir(project), now, force, false,
+                );
             }
             let root = PathBuf::from(&project.root);
             if let Some(at) = read_termination(&root) {
@@ -544,9 +546,10 @@ impl Workspaces {
         links: &mut Vec<(String, Option<String>)>,
         report: &mut ScanReport,
         budget: &mut crate::blocking::WorkBudget,
+        restore_removed: bool,
     ) -> bool {
         budget.checkpoint().await;
-        let id = match self.scanned_workspace(found, report).await {
+        let id = match self.scanned_workspace(found, report, restore_removed).await {
             Scanned::Id(id) => id,
             Scanned::Removed => return true,
             Scanned::Failed => return false,
@@ -558,7 +561,9 @@ impl Workspaces {
         }
         let mut clean = true;
         for child in &found.children {
-            clean &= Box::pin(self.scan_tree(child, Some(&id), links, report, budget)).await;
+            clean &=
+                Box::pin(self.scan_tree(child, Some(&id), links, report, budget, restore_removed))
+                    .await;
         }
         clean
     }
@@ -567,16 +572,24 @@ impl Workspaces {
         &self,
         found: &crate::space_descriptor::Found,
         report: &mut ScanReport,
+        restore_removed: bool,
     ) -> Scanned {
         let Ok(source) = crate::guest_paths::guest_path(&found.dir).canonicalize() else {
             return Scanned::Failed;
         };
+        let name = found.descriptor.name.clone();
+        if restore_removed && source != found.dir {
+            return self
+                .open(&source, name)
+                .await
+                .map_or(Scanned::Failed, |info| Scanned::Id(info.id));
+        }
         let known = self
             .entries
             .read()
             .await
             .values()
-            .filter(|entry| project_directory(entry) == source)
+            .filter(|entry| !restore_removed && project_directory(entry) == source)
             .min_by_key(|entry| {
                 (
                     entry.removed,
@@ -588,14 +601,14 @@ impl Workspaces {
         if known.as_ref().is_some_and(|entry| entry.removed) {
             return Scanned::Removed;
         }
-        let candidate = directory_workspace_from_descriptor(
+        let candidate = directory_workspace(
             source,
-            found.descriptor.name.clone(),
-            Some(&found.descriptor),
+            name.clone(),
+            &found.descriptor.folders,
             known.as_ref(),
         )
         .await;
-        {
+        if !restore_removed {
             let entries = self.entries.read().await;
             if let Some(existing) = existing_project(&entries, &candidate) {
                 // The descriptor's folders and name are read again on every scan, so editing them takes effect without
@@ -621,10 +634,7 @@ impl Workspaces {
                 }
             }
         }
-        match self
-            .register_candidate(candidate, found.descriptor.name.clone(), false)
-            .await
-        {
+        match self.register_candidate(candidate, name, restore_removed).await {
             Ok(info) => {
                 report.opened += 1;
                 Scanned::Id(info.id)
@@ -796,16 +806,6 @@ impl Workspaces {
         })
         .and_then(Path::parent)
         .unwrap_or(root)
-    }
-
-    fn refresh_descriptor(&self, info: &WorkspaceInfo, now: std::time::Instant, force: bool) {
-        crate::space_descriptor::observe_descriptor(
-            &mut self.descriptors.lock().expect("never poisoned"),
-            Self::descriptor_dir(info),
-            now,
-            force,
-            false,
-        );
     }
 
     fn apply_descriptor(info: &mut WorkspaceInfo, descriptors: &DescriptorCache) {
@@ -1137,39 +1137,35 @@ impl Workspaces {
     /// and links those child Spaces too so its Squad is immediately complete.
     pub async fn open_with_children(&self, root: &Path) -> Result<WorkspaceInfo> {
         let info = self.open(root, None).await?;
-        let dir = Path::new(&info.root);
-        if let Ok(Some(found)) = crate::space_descriptor::discover_root(dir).await {
-            if !found.children.is_empty() {
-                let mut links = vec![(info.id.clone(), None)];
-                self.open_child_tree(&found.children, &info.id, &mut links)
-                    .await;
-                let _ = self.register_scanned_parents(&links).await;
-                let entries = self.entries.read().await;
-                let config = self.config.read().await;
-                if let Some(entry) = entries.get(&info.id) {
-                    return Ok(self.describe_with_space(entry, &config));
-                }
-            }
+        let children = crate::space_descriptor::discover_children(
+            Self::descriptor_dir(&info),
+            &self.descriptors,
+        )
+        .await;
+        if children.is_empty() {
+            return Ok(info);
         }
-        Ok(info)
-    }
-
-    async fn open_child_tree(
-        &self,
-        children: &[crate::space_descriptor::Found],
-        parent_id: &str,
-        links: &mut Vec<(String, Option<String>)>,
-    ) {
+        let mut links = vec![(info.id.clone(), None)];
         let mut budget = crate::blocking::WorkBudget::new();
-        for child in children {
-            budget.checkpoint().await;
-            if let Ok(opened) = self.open(&child.dir, child.descriptor.name.clone()).await {
-                links.push((opened.id.clone(), Some(parent_id.to_string())));
-                if !child.children.is_empty() {
-                    Box::pin(self.open_child_tree(&child.children, &opened.id, links)).await;
-                }
-            }
+        let mut report = ScanReport::default();
+        for child in &children {
+            self.scan_tree(
+                child,
+                Some(&info.id),
+                &mut links,
+                &mut report,
+                &mut budget,
+                true,
+            )
+            .await;
         }
+        let _ = self.register_scanned_parents(&links).await;
+        let entries = self.entries.read().await;
+        let config = self.config.read().await;
+        Ok(entries
+            .get(&info.id)
+            .map(|entry| self.describe_with_space(entry, &config))
+            .unwrap_or(info))
     }
 
     /// Registers a root, or returns the existing entry if it is already known.
@@ -1185,27 +1181,36 @@ impl Workspaces {
         let source = root
             .canonicalize()
             .with_context(|| format!("no such folder or workspace file: {}", root.display()))?;
-        let explicit_or_descriptor_name = name.clone().or_else(|| {
-            let dir = if source.is_dir() {
-                Some(source.as_path())
-            } else if source.is_file() && is_space_descriptor_file(&source) {
-                source.parent()
-            } else {
-                None
-            };
-            dir.and_then(|dir| crate::space_descriptor::read(dir).ok().flatten())
-                .and_then(|descriptor| descriptor.name)
-        });
-        let candidate = if source.is_dir() {
-            directory_workspace(source, name).await
-        } else if source.is_file() && is_space_descriptor_file(&source) {
-            let dir = source
+        let directory = if source.is_dir() {
+            Some(source.as_path())
+        } else {
+            source
                 .parent()
-                .ok_or_else(|| anyhow!("descriptor file has no parent directory"))?
-                .to_path_buf();
-            directory_workspace(dir, name).await
+                .filter(|_| source.is_file() && is_space_descriptor_file(&source))
+        };
+        let (candidate, name) = if let Some(dir) = directory {
+            let descriptor = crate::space_descriptor::observe_descriptor(
+                &mut self.descriptors.lock().expect("never poisoned"),
+                dir,
+                std::time::Instant::now(),
+                true,
+                false,
+            )
+            .clone();
+            let (name, folders) = match descriptor {
+                Ok(Some(value)) => (name.or(value.name), value.folders),
+                Ok(None) => (name, Vec::new()),
+                // Malformed metadata does not discard usable folder declarations.
+                Err(_) => (
+                    name,
+                    crate::space_descriptor::declared_folders(dir).unwrap_or_default(),
+                ),
+            };
+            let candidate =
+                directory_workspace(dir.to_path_buf(), name.clone(), &folders, None).await;
+            (candidate, name)
         } else if source.is_file() && is_workspace_file(&source) && name.is_none() {
-            code_workspace(&source)?
+            (code_workspace(&source)?, None)
         } else {
             return Err(anyhow!(
                 "{} is neither a directory nor a .code-workspace file",
@@ -1213,11 +1218,17 @@ impl Workspaces {
             ));
         };
 
-        let mut info = self
-            .register_candidate(candidate, explicit_or_descriptor_name, true)
-            .await?;
-        self.refresh_descriptor(&info, std::time::Instant::now(), true);
-        Self::apply_descriptor(&mut info, &self.descriptors.lock().expect("never poisoned"));
+        let mut info = self.register_candidate(candidate, name, true).await?;
+        {
+            let mut cache = self.descriptors.lock().expect("never poisoned");
+            let dir = Self::descriptor_dir(&info);
+            if directory != Some(dir) {
+                crate::space_descriptor::observe_descriptor(
+                    &mut cache, dir, std::time::Instant::now(), true, false,
+                );
+            }
+            Self::apply_descriptor(&mut info, &cache);
+        }
         apply_termination(
             &mut info,
             &*self.config.read().await,
@@ -1807,33 +1818,15 @@ fn describe(entry: &WorkspaceEntry) -> WorkspaceInfo {
 /// descriptor replaces a `.code-workspace` file, which keeps working for projects that have no such descriptor),
 /// otherwise the directory itself. An entry this machine cannot use (a URI, a missing directory, one already
 /// listed) is dropped rather than refusing the Space; with none left the directory alone is the project.
-async fn directory_workspace(dir: PathBuf, name: Option<String>) -> WorkspaceEntry {
-    let descriptor = crate::space_descriptor::read(&dir).ok().flatten();
-    if descriptor.is_none() {
-        if let Some(folders) = crate::space_descriptor::declared_folders(&dir) {
-            if let Some(entry) = descriptor_workspace(&dir, name.clone(), &folders, None).await {
-                return entry;
-            }
-        }
-    }
-    directory_workspace_from_descriptor(dir, name, descriptor.as_ref(), None).await
-}
-
-async fn directory_workspace_from_descriptor(
+async fn directory_workspace(
     dir: PathBuf,
     name: Option<String>,
-    descriptor: Option<&crate::space_descriptor::Descriptor>,
+    declared: &[serde_json::Value],
     known: Option<&WorkspaceEntry>,
 ) -> WorkspaceEntry {
-    let name = name.or_else(|| descriptor.and_then(|descriptor| descriptor.name.clone()));
-    if let Some(descriptor) = descriptor {
-        if let Some(entry) =
-            descriptor_workspace(&dir, name.clone(), &descriptor.folders, known).await
-        {
-            return entry;
-        }
-    }
-    folder_workspace(dir, name)
+    descriptor_workspace(&dir, name.clone(), declared, known)
+        .await
+        .unwrap_or_else(|| folder_workspace(dir, name))
 }
 
 async fn descriptor_workspace(
@@ -2477,6 +2470,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opening_a_descriptor_registers_its_children_from_the_project_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let code = project.join("code");
+        let child = project.join("spaces").join("member");
+        std::fs::create_dir_all(&code).unwrap();
+        std::fs::create_dir_all(&child).unwrap();
+        let descriptor = project.join(crate::space_descriptor::FILE);
+        std::fs::write(
+            &descriptor,
+            r#"{"name":"parent","folders":[{"path":"code"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            child.join(crate::space_descriptor::FILE),
+            r#"{"name":"member"}"#,
+        )
+        .unwrap();
+        let spaces = workspaces(dir.path()).await;
+
+        let parent = spaces.open_with_children(&descriptor).await.unwrap();
+        assert_eq!(parent.name, "parent");
+        assert_eq!(PathBuf::from(&parent.root), code.canonicalize().unwrap());
+        let all = spaces.list().await;
+        let member = all
+            .iter()
+            .find(|workspace| workspace.name == "member")
+            .unwrap();
+        assert_eq!(
+            member
+                .agent_space
+                .as_ref()
+                .unwrap()
+                .parent_workspace_id
+                .as_deref(),
+            Some(parent.id.as_str())
+        );
+    }
+
+    #[tokio::test]
     async fn missing_descriptor_stays_cold_until_the_file_changes() {
         let dir = tempfile::tempdir().unwrap();
         let spaces = workspaces(dir.path()).await;
@@ -2485,8 +2518,13 @@ mod tests {
         let info = spaces.open(&root, None).await.unwrap();
         let root = PathBuf::from(&info.root);
         let file = root.join(crate::space_descriptor::FILE);
+        let observe = |now| {
+            crate::space_descriptor::observe_descriptor(
+                &mut spaces.descriptors.lock().unwrap(), &root, now, false, false,
+            );
+        };
         let now = std::time::Instant::now() + DISCOVERY_CADENCE.cold;
-        spaces.refresh_descriptor(&info, now, false);
+        observe(now);
         {
             let views = spaces.descriptors.lock().unwrap();
             assert_eq!(views[&root].watch.next_due(), now + DISCOVERY_CADENCE.cold);
@@ -2494,7 +2532,7 @@ mod tests {
 
         std::fs::write(&file, "broken descriptor").unwrap();
         let now = now + DISCOVERY_CADENCE.cold;
-        spaces.refresh_descriptor(&info, now, false);
+        observe(now);
         {
             let views = spaces.descriptors.lock().unwrap();
             assert!(views[&root].parsed.is_err());
@@ -2502,7 +2540,7 @@ mod tests {
         }
 
         std::fs::remove_file(&file).unwrap();
-        spaces.refresh_descriptor(&info, now + DISCOVERY_CADENCE.hot, false);
+        observe(now + DISCOVERY_CADENCE.hot);
         let views = spaces.descriptors.lock().unwrap();
         assert_eq!(views[&root].parsed, Ok(None));
     }

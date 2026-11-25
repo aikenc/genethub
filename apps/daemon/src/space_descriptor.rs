@@ -237,27 +237,29 @@ pub struct Discovery {
     pub(crate) observed_descriptors: HashSet<PathBuf>,
 }
 
-/// Reads `dir` as a Space root and discovers any child Spaces nested under
-/// `dir/spaces/*` (up to `MAX_NESTING`). Returns `Ok(None)` when `dir` has no
-/// `agent-space.genet.json`.
-pub async fn discover_root(dir: &Path) -> Result<Option<Found>, String> {
-    let Some(descriptor) = read(dir)? else {
-        return Ok(None);
-    };
+/// Discover children of an explicitly opened project using its confirmed
+/// descriptor and the same observations used by background discovery.
+pub(crate) async fn discover_children(
+    dir: &Path,
+    descriptors: &Mutex<DescriptorCache>,
+) -> Vec<Found> {
+    if !descriptors
+        .lock()
+        .expect("never poisoned")
+        .get(dir)
+        .is_some_and(|entry| matches!(entry.parsed, Ok(Some(_))))
+    {
+        return Vec::new();
+    }
     let mut problems = Vec::new();
     let mut budget = crate::blocking::WorkBudget::new();
     let mut cache = DiscoveryCache::default();
-    let descriptors = Mutex::default();
-    let mut pass = Pass::new(&mut cache, &descriptors, true);
+    let mut pass = Pass::new(&mut cache, descriptors, true);
     let children = children_of(&mut pass, dir, 1, &mut problems, &mut budget).await;
-    for problem in &problems {
+    for problem in problems {
         tracing::warn!(%problem, "a child Space descriptor cannot be used");
     }
-    Ok(Some(Found {
-        dir: dir.to_path_buf(),
-        descriptor,
-        children,
-    }))
+    children
 }
 
 /// Every root Space under `spaces_root`, and the Spaces nested in each.
