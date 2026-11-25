@@ -1,5 +1,4 @@
-import { forkSession } from "../../framework/drivers/client.ts";
-import { act } from "../../framework/drivers/client.ts";
+import { act, forkSession } from "../../framework/drivers/client.ts";
 import { readFileSync } from "node:fs";
 import { readTrunk, daemonEndpoint, defineSpecialty, registerScriptedCodex } from "../../framework/public.ts";
 
@@ -22,6 +21,7 @@ defineSpecialty({
   ]));
   const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   let reader = await t.flows.main.openSecondClient(opened);
+  let stopSummary = () => {};
   try {
     await t.flows.branches.waitForAgent(opened.client, "codex", t.flows.branches.agentReady, { timeoutMs: 60_000, what: "ready on the app-server double" });
     const created = await act(opened.client, "session.create", {
@@ -45,7 +45,10 @@ defineSpecialty({
     const sessionId = fork.id;
     const rounds = await reader.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, limit: 100, cursor: null, throughRoundId: null });
     if (!Array.isArray(rounds?.rounds) || rounds.rounds.length !== count) throw new Error("incomplete inherited rounds");
-    const events = await t.flows.main.attachEventLog(opened.client, sessionId);
+    let observedTitle: string | null | undefined;
+    const summary = reader.watchScope("session.summary", { query: { sessionId } });
+    stopSummary = summary.subscribe(row => { observedTitle = row?.title; });
+    await summary.ready();
     const pid = daemonEndpoint(opened.daemon).localServerProof.pid;
     const readChars = () => process.platform === "linux"
       ? Number(/^rchar:\s*(\d+)/m.exec(readFileSync(`/proc/${pid}/io`, "utf8"))?.[1] ?? NaN) : null;
@@ -66,13 +69,14 @@ defineSpecialty({
     if (before !== null && after !== null) t.assertions.assert(after - before < 12 * 1024 * 1024,
       `warm history reads amplified disk input: ${after - before} bytes`);
     t.assertions.assert(elapsed < 15_000, `history traffic took ${elapsed}ms`);
-    await t.tools.waitUntil(() => events.some((e) => JSON.stringify(e.raw).includes("responsive-49")), 2000);
+    await t.tools.waitUntil(() => observedTitle === "responsive-49", 2000);
     t.assertions.assert(reader.connectionState === "ready" && opened.client.connectionState === "ready", "load disrupted connection");
     reader.close(); reader = await t.flows.main.openSecondClient(opened, "reconnected-history");
     const again = await readTrunk(reader, sessionId, rounds.rounds[0]!.roundId, 0);
     t.assertions.assert(Array.isArray(again?.batches), "reconnected reader lost process access");
     t.note(`25 inherited rounds, 50 detail reads and title updates: ${elapsed}ms; input bytes=${before !== null && after !== null ? after - before : "OS counter unavailable"}; subscribed final title observed; reconnect passed`);
   } finally {
+    stopSummary();
     reader.close(); opened.client.close(); opened.daemon.stop(); await opened.mock.stop();
   }
 });

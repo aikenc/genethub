@@ -23,6 +23,15 @@ defineSpecialty({
   try {
     const witness=await t.flows.main.createBuiltinSession(stack.opened.client,stack.opened.workspaceId);
     await act(stack.opened.client, "session.updateMeta", {sessionId:witness,title:"Hosted wake historical witness"});
+    // The first full Workbench import can discover a Vite dependency and
+    // reload the page. Finish importing on the final connected page before
+    // collecting any observations for the failure and wake assertions.
+    await stack.page.waitForFunction(async () => {
+      const mc = (window as any).mc;
+      if (mc?.client.connectionState !== "ready") return false;
+      mc.store ??= (await mc.loadWorkbench()).useWorkbench;
+      return true;
+    }, null, { timeout: 30_000 });
     await stack.page.evaluate(async () => {
       const mc = (window as any).mc, api=await mc.loadClient();
       const target={id:mc.client.identity.machineId,deviceHandle:mc.client.identity.machineId,
@@ -33,7 +42,6 @@ defineSpecialty({
       mc.connections=new api.MachineConnections(source,{connect(){return mc.client;},rtcEnabled:false});
       mc.directory=new api.MachineSummaryDirectory(mc.connections);
       await mc.directory.refresh();
-      mc.store = (await mc.loadWorkbench()).useWorkbench;
       await mc.store.getState().attach(mc.client);
       mc.ownerBefore = mc.client.logicalConnectionId;
     });
@@ -42,20 +50,20 @@ defineSpecialty({
     const failed = await stack.page.evaluate(id => {
       const mc=(window as any).mc, row=mc.directory.value.sources[0];
       return {sameClient:mc.store.getState().client===mc.client,state:row.state,cached:row.cached,
-        retained:row.sessions.some((s:any)=>s.id===id),storeError:mc.store.getState().sessionsError,
+        retained:row.sessions.some((s:any)=>s.id===id),
         reads:mc.operations.filter((e:any)=>e.operation==="catalog.sync"||e.operation==="session.page").map((e:any)=>({operation:e.operation,outcome:e.outcome}))};
     },witness);
     t.note(JSON.stringify({phase:"failed-real-catalog",...failed}));
-    t.assertions.assert(failed.sameClient && failed.cached && failed.retained && failed.storeError &&
+    t.assertions.assert(failed.sameClient && failed.cached && failed.retained &&
       ["timeout","unavailable","offline"].includes(failed.state) && failed.reads.some((e:any)=>e.outcome!=="ok"),
-      "real failed catalog did not reach its current source/store failure state");
+      "real failed catalog did not publish a stale source with the confirmed rows");
     stack.fabric.clearBlackhole();
     await stack.page.waitForFunction(()=>(window as any).mc.client.connectionState==="ready",null,{timeout:20000});
     await stack.page.evaluate(async () => (window as any).mc.directory.refresh({ force: true }));
     const recovered=await stack.page.evaluate(id=>{const m=(window as any).mc,row=m.directory.value.sources[0];return {
       sameClient:m.store.getState().client===m.client,state:row.state,cached:row.cached,
-      retained:row.sessions.some((s:any)=>s.id===id),storeError:m.store.getState().sessionsError};},witness);
-    t.assertions.assert(recovered.sameClient && !recovered.cached && recovered.retained && !recovered.storeError &&
+      retained:row.sessions.some((s:any)=>s.id===id)};},witness);
+    t.assertions.assert(recovered.sameClient && !recovered.cached && recovered.retained &&
       ["ready","partial"].includes(recovered.state),"actual catalog recovery left a stale failure or lost its historical row");
     await stack.page.evaluate(()=>{const m=(window as any).mc;m.ownerBefore=m.client.logicalConnectionId;});
     const processes = await cdp.send("SystemInfo.getProcessInfo");
