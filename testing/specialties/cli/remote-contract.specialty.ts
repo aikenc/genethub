@@ -137,9 +137,12 @@ check("background-replay","Remote Agent works after CLI exits and settled rounds
      resumed.stdout.includes("second unwatched answer")||!resumed.stdout.includes("third resumed answer")||
      rows.at(-1)?.data.status!=="completed")throw new Error("resume did not make the transition from settled history to live updates");
   const history=await cli(["session","narrative",session,"--machine",machine,"--through-round",boundary]);
-  const page=(parseJson(history.stdout) as unknown as Reply).data;
-  const texts=(page.items as {text?:string}[]).map(item=>item.text);
-  if(history.code!==0||texts.filter(text=>text==="second unwatched answer").length!==1||
+  const narrative=parseJson(history.stdout) as unknown as Reply;
+  if(history.code!==0||narrative.type!=="session.narrative"||!Array.isArray(narrative.data?.page?.items)){
+    throw new Error(`bounded narrative failed: ${narrative.error?.code??narrative.type}`);
+  }
+  const texts=(narrative.data.page.items as {text?:string}[]).map(item=>item.text);
+  if(texts.filter(text=>text==="second unwatched answer").length!==1||
      texts.includes("third resumed answer"))throw new Error("bounded history did not recover the missed answer exactly once");
   const zero=await cli(["session","send",session,"Fourth answer","--machine",machine,"--since-seq","0"]);
   const zeroRows=records(zero.stdout);
