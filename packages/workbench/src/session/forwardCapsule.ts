@@ -163,22 +163,6 @@ export function forwardedSessionTitle(text: string): string | null {
   return forwardedFromNames(names);
 }
 
-/**
- * Splits a user message into the leading capsule and whatever the sender
- * wrote after it. The composer prepends the capsule, so anything following
- * the closing tag is the user's own text and must render normally.
- */
-export function splitForwardEnvelope(
-  text: string,
-): { capsule: string; rest: string; info: ForwardEnvelopeInfo } | null {
-  const info = parseForwardEnvelope(text);
-  if (!info) return null;
-  const closing = text.indexOf("</genehub-chat-history>");
-  if (closing === -1) return { capsule: text, rest: "", info };
-  const end = closing + "</genehub-chat-history>".length;
-  return { capsule: text.slice(0, end), rest: text.slice(end).trim(), info };
-}
-
 const FORWARD_OPEN = "<genehub-chat-history>";
 const FORWARD_CLOSE = "</genehub-chat-history>";
 

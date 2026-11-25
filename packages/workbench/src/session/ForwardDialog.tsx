@@ -251,35 +251,23 @@ export function ForwardDialog({
     if (!built || !valid) return;
     if (onSourceMachine) {
       // Same machine: park the capsule on a composer, reviewed before sending.
+      const sessionId = destination === "new" ? null : targetSessionId;
+      if (destination === "existing" && !sessionId) return;
       if (destination === "new") {
         if (!route) return;
         newSession(workspaceId, route.agent.id, { tags, target: routeTarget(route) });
-        setForwardDraft({
-          sessionId: null,
-          capsule: built.text,
-          itemCount: built.stats.selectedCount,
-          estimatedTokens: built.estimatedTokens,
-          sourceSessionId: stableSource.sessionId,
-          sourceTitle: stableSource.sessionTitle,
-          ...(built.imageAttachments.length > 0
-            ? { attachments: built.imageAttachments }
-            : {}),
-        });
-        onNewSession?.();
-      } else if (targetSessionId) {
-        setForwardDraft({
-          sessionId: targetSessionId,
-          capsule: built.text,
-          itemCount: built.stats.selectedCount,
-          estimatedTokens: built.estimatedTokens,
-          sourceSessionId: stableSource.sessionId,
-          sourceTitle: stableSource.sessionTitle,
-          ...(built.imageAttachments.length > 0
-            ? { attachments: built.imageAttachments }
-            : {}),
-        });
-        void selectSession(targetSessionId);
       }
+      setForwardDraft({
+        sessionId,
+        capsule: built.text,
+        itemCount: built.stats.selectedCount,
+        estimatedTokens: built.estimatedTokens,
+        sourceSessionId: stableSource.sessionId,
+        sourceTitle: stableSource.sessionTitle,
+        ...(built.imageAttachments.length > 0 ? { attachments: built.imageAttachments } : {}),
+      });
+      if (sessionId) void selectSession(sessionId);
+      else onNewSession?.();
       (onConfirmed ?? onClose)();
       return;
     }
