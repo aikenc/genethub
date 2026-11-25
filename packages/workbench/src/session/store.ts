@@ -64,8 +64,7 @@ import {
 import {
   apply,
   emptyTimeline,
-  mergeHistoryItems,
-  insertHistoryPage,
+  confirmNarrative,
   fromSnapshot,
   runtimeFields,
   type PendingMessage,
@@ -1023,10 +1022,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     if (!sessionId || !client) return;
     const reply = await client.readScope<SessionNarrativePage>("session.narrative", { sessionId, itemId });
     if (get().client !== client || !Array.isArray(reply?.items)) return;
-    patchTimeline(sessionId, set, timeline => ({
-      items: mergeHistoryItems(timeline.items, reply.items),
-      historyExcerptIds: timeline.historyExcerptIds?.filter(id => id !== itemId),
-    }));
+    patchTimeline(sessionId, set, timeline => confirmNarrative(timeline, reply));
   },
 
   async loadHistory() {
@@ -1039,9 +1035,8 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     if (!page.historyWindowed) throw new Error("此服务尚不支持历史窗口，请更新服务后重试。");
     confirmHistoryRounds(client, sessionId, page.rounds ?? [], "earlier");
     patchTimeline(sessionId, set, timeline => ({
-      items: insertHistoryPage(timeline.items, page.items, beforeItemId),
+      ...confirmNarrative(timeline, page, true, beforeItemId),
       historyBefore: page.historyBefore ?? null,
-      historyExcerptIds: [...new Set([...(page.historyExcerptIds ?? []).filter(id => !timeline.items.some(item => item.id === id) || timeline.historyExcerptIds?.includes(id)), ...(timeline.historyExcerptIds ?? [])])],
     }));
   },
 

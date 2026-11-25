@@ -5,7 +5,7 @@ import type { TimelineEvent } from "../protocol/client";
 import { describe, expect, it } from "vitest";
 
 import { idleTimelineScroll, showsReturnToBottom, trackTimelineScroll } from "./TimelineView";
-import { apply, assistantText, emptyTimeline, fromSnapshot } from "./timeline";
+import { apply, assistantText, confirmNarrative, emptyTimeline, fromSnapshot } from "./timeline";
 
 function run(events: TimelineEvent[]) {
   return events.reduce(apply, emptyTimeline());
@@ -361,6 +361,28 @@ describe("the session timeline", () => {
     expect(installed.historyExcerptIds).toEqual(["only-earlier", "new-excerpt"]);
     expect(installed.historyBefore).toBe("earlier");
     expect(installed.inputOutbox?.map(input => input.messageId)).toEqual(["pending"]);
+  });
+
+  it("confirms an earlier page in its gap without replacing full live bodies", () => {
+    const live = bubble("live", "already confirmed");
+    const previous = {
+      ...emptyTimeline(),
+      items: [bubble("old", "excerpt"), live, bubble("anchor", "current")],
+      historyExcerptIds: ["old"],
+    };
+    const full = bubble("old", "full old body");
+    const partial = bubble("middle", "first 2 KB");
+    const earlier = confirmNarrative(previous, {
+      items: [full, partial, bubble("live", "earlier reply")],
+      historyExcerptIds: ["middle", "live"],
+    }, true, "anchor");
+
+    expect(earlier.items).toEqual([full, partial, live, previous.items[2]]);
+    expect(earlier.items[2]).toBe(live);
+    expect(earlier.historyExcerptIds).toEqual(["middle"]);
+    expect(confirmNarrative({ ...previous, ...earlier }, {
+      items: [bubble("middle", "full middle body")],
+    }).historyExcerptIds).toEqual([]);
   });
 
   it("keeps process cards already on screen when a reset snapshot has no expanded round", () => {
