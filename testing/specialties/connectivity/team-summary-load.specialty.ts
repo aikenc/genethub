@@ -7,7 +7,7 @@ import { openScaleFleet } from "../../framework/flows/branches/scale-fleet.ts";
 
 defineSpecialty({
   id:"specialty.team-summary.ten-machines-two-hundred-members",title:"The real summary directory reads 200 members through at most four shared control-only owners during full body traffic",
-  oracle:"Ten actual native sources and 200 once-only SDK tasks retain exact member identities; three refreshes use the directory topic plus at most one visible history page per newly connected source, reuse ready-source directories without rotating live subscriptions after the first refresh, keep at most four sockets, label evicted sources as cached rather than current, never subscribe to bodies, and keep two history reads active at most",
+  oracle:"Ten actual native sources and 200 once-only SDK tasks retain exact member identities; three refreshes confirm one directory snapshot per source, bound separate history paging, reuse live subscriptions without rotating sources after the first refresh, keep at most four sockets, label evicted sources as cached, never subscribe to bodies, and admit at most two initial directory reads or two history reads concurrently",
   catches:["one owner or query per member", "summary view accidentally loads bodies", "fresh connections on every refresh exhaust admission", "successful sources hide missing members"],
   tags:["sync-kernel-gate", "team-summary","team-scale"],llm:{default:"none"},stages:["fleet","load","summary"],
   resources:{environments:1,cpu:12,memoryMb:16384,io:2,browser:0,pool:"exclusive"},expectedDurationMs:180000,timeoutMs:360000,
@@ -16,7 +16,8 @@ defineSpecialty({
   const fleet=await t.stage("fleet",()=>openScaleFleet(t,10,20,true,{nodeChannels:2,bothLegs:true}));
   let sockets=0,gets=0,lists=0,workspaces=0,subscribes=0,peak=0,liveSockets=0,peakSockets=0,peakClosingSockets=0;
   const sourceSockets = new Set<WebSocket>();
-  const active=new Set<string>();
+  const directoryReads = new Set<string>(), pageReads = new Set<string>();
+  let snapshots = 0, peakPages = 0;
   const targets:Target[]=fleet.nodes.map((n,i)=>({id:String(i),deviceHandle:n.opened.client.identity!.machineId,label:`Team ${i}`,kind:"remote",online:true}));
   const endpoints=await Promise.all(fleet.nodes.map(async n=>{const r=await n.opened.client.readScope<import("@genehub/proto").DeviceInventory>("devices");if(!Array.isArray(r?.devices)||!r.remote.channels?.[0])throw new Error("primary node missing");const u=new URL(r.remote.channels[0].url);u.host=new URL(fleet.relay.origin).host;return {url:fleet.link.urlFor(u.toString())};}));
   // Derive a fresh paired authority through the public invitation path for
@@ -24,12 +25,27 @@ defineSpecialty({
   const credentials=await Promise.all(fleet.nodes.map(async n=>{const p=await t.flows.main.pairDevice(n.opened.client,n.opened.daemon,"summary-viewer");p.client.close();return p.credential;}));
   const directory=new MachineSummaryDirectory({targets:async()=>targets,openTarget:async id=>({url:endpoints[Number(id)]!.url,via:"relay",label:targets[Number(id)]!.label,credential:credentials[Number(id)]})},{
     socketFactory:u=>{sockets++;const ws=new WebSocket(u);sourceSockets.add(ws);ws.on("open",()=>{liveSockets++;peakClosingSockets=Math.max(peakClosingSockets,liveSockets);peakSockets=Math.max(peakSockets,[...sourceSockets].filter(socket=>socket.readyState===WebSocket.OPEN).length);});ws.on("close",()=>{liveSockets--;sourceSockets.delete(ws);});return ws as unknown as WebSocketLike;},
-    onDiagnostic(e){
-      if(e.kind!=="operation")return;const op=e.detail.operation,phase=e.detail.phase,key=String(e.detail.connectionAttemptId);
-      if(op==="session.history"&&phase==="finish")gets++;if(op==="live"&&phase==="finish")subscribes++;
-      if(op!=="session.page"&&op!=="workspace.list")return;
-      if(phase==="start"){active.add(key);peak=Math.max(peak,active.size);}
-      if(phase==="finish"){if(op==="session.page")lists++;else workspaces++;active.delete(key);}
+    onDiagnostic(event) {
+      if (event.kind !== "operation") return;
+      const { operation, phase, requestId, outcome } = event.detail;
+      if (operation === "session.history" && phase === "finish") gets++;
+      if (operation === "live" && phase === "finish") subscribes++;
+      if (operation === "workspace.list" && phase === "finish") workspaces++;
+      if (typeof requestId !== "string") return;
+      if (operation === "catalog.sync") {
+        if (phase === "start") {
+          directoryReads.add(requestId);
+          peak = Math.max(peak, directoryReads.size);
+        }
+        if (phase === "finish" && directoryReads.delete(requestId) && outcome === "ok") snapshots++;
+      }
+      if (operation === "session.page") {
+        if (phase === "start") {
+          pageReads.add(requestId);
+          peakPages = Math.max(peakPages, pageReads.size);
+        }
+        if (phase === "finish" && pageReads.delete(requestId)) lists++;
+      }
     },
   });
   const expected=new Set(fleet.nodes.flatMap(n=>n.sessions));
@@ -59,12 +75,15 @@ defineSpecialty({
     await t.tools.waitUntil(()=>completed.size===200,30000);
     let exactBodies=0;const expectedBody=Array.from({length:200},(_,i)=>`f${i} `).join("");
     await Promise.all(fleet.nodes.map(async n=>{for(const id of n.sessions){const r=await n.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:id, recentRounds:1 });if(Boolean(r?.summary?.id)){const text=r.items.filter(v=>v.type==="assistantMessage").map(v=>v.type==="assistantMessage"?v.text:"").join("");if(createHash("sha256").update(text).digest("hex")===createHash("sha256").update(expectedBody).digest("hex"))exactBodies++;}}}));
-    t.note(JSON.stringify({bodyEvents,repairs,bodyCompletions:completed.size,exactBodies,nativeSources:10,members:200,refreshes:3,sockets,socketsAfter,peakSockets,peakClosingSockets,sessionPages:lists,workspaceLists:workspaces,summaryBodyGets:gets,summarySubscriptions:subscribes,maxConcurrentSources:peak,refreshMs:times.map(Math.round),firstReadyMs:firstReadyMs.map(Math.round),sourceCounts:fleet.nodes.map(n=>({prompt:readControlledAgentJournal(n.agent).filter(e=>e.event==="prompt").length,answered:readControlledAgentJournal(n.agent).filter(e=>e.event==="answered").length}))}));
+    t.note(JSON.stringify({bodyEvents,repairs,bodyCompletions:completed.size,exactBodies,nativeSources:10,members:200,refreshes:3,sockets,socketsAfter,peakSockets,peakClosingSockets,directorySnapshots:snapshots,peakDirectoryReads:peak,sessionPages:lists,peakPageReads:peakPages,workspaceLists:workspaces,summaryBodyGets:gets,summarySubscriptions:subscribes,refreshMs:times.map(Math.round),firstReadyMs:firstReadyMs.map(Math.round),sourceCounts:fleet.nodes.map(n=>({prompt:readControlledAgentJournal(n.agent).filter(e=>e.event==="prompt").length,answered:readControlledAgentJournal(n.agent).filter(e=>e.event==="answered").length}))}));
     t.assertions.assert(exactBodies===200&&completed.size===200,"summary pressure lost a source body or completion");
     // Once every source has been read, background refreshes keep the live
     // subscriptions instead of rotating sources through the budget.
     t.assertions.assert(socketsAfter[2]!-socketsAfter[0]!<=4,"background refreshes rotated live subscriptions through the connection budget");
-    t.assertions.assert(sockets<=30&&peakSockets<=4&&peakClosingSockets<=8&&lists>=10&&lists<=30&&workspaces===0&&gets===0&&subscribes===0&&peak>0&&peak<=2,"summary connection/query/subscription budget failed");
+    t.assertions.assert(snapshots === targets.length && peak > 0 && peak <= 2, "initial directory snapshot count or admission bound failed");
+    t.assertions.assert(sockets <= 30 && peakSockets <= 4 && peakClosingSockets <= 8 &&
+      lists <= 30 && peakPages <= 2 && workspaces === 0 && gets === 0 && subscribes === 0,
+      "summary connection/query/subscription budget failed");
     // Four retained owners intentionally trade cold handshake cost for a fixed
     // mobile/desktop budget. User access is gated by first source readiness,
     // not by the last of ten sources finishing. Both deadlines remain asserted.
