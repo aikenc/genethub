@@ -1,8 +1,8 @@
 import type { SessionSummary } from "@genehub/proto";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import { SessionListItem } from "./SessionPicker";
+import { SessionPicker } from "./SessionPicker";
 
 describe("historical sessions and team tree", () => {
   it("keeps retired execution history readable in the session picker", () => {
@@ -18,16 +18,14 @@ describe("historical sessions and team tree", () => {
       historyOnly: true,
     };
 
-    render(
-      <SessionListItem
-        session={session}
-        selected={false}
-        onSelect={vi.fn()}
-      />,
-    );
+    const onSelect = vi.fn();
+    render(<SessionPicker sessions={[session]} workspaces={[]} selectedId={null}
+      onSelect={onSelect} emptyHint="无会话" />);
 
-    expect(screen.getByRole("option", { name: /修复按钮/ })).toBeInTheDocument();
-    expect(screen.getByText(/历史/)).toBeInTheDocument();
+    const historical = screen.getByRole("option", { name: /修复按钮/ });
+    expect(within(historical).getByText(/只读/)).toBeInTheDocument();
+    fireEvent.click(historical);
+    expect(onSelect).toHaveBeenCalledWith(session.id);
   });
 
   it("shows the AgentSpace breadcrumb when a session is picked across the tree", () => {
@@ -41,24 +39,18 @@ describe("historical sessions and team tree", () => {
       updatedAtMs: 2,
       archived: false,
     };
-    render(
-      <SessionListItem
-        session={session}
-        workspace={{
-          id: "w_coder",
-          name: "Coder",
-          root: "/project/spaces/coder",
-          isGitRepo: true,
-          folders: [],
-        }}
-        workspaceLabel="小游戏 / Executor / Coder"
-        selected={false}
-        onSelect={vi.fn()}
-      />,
-    );
+    const spaces = [
+      { id: "w_project", name: "小游戏", root: "/project", isGitRepo: true, folders: [] },
+      { id: "w_executor", name: "Executor", root: "/project/spaces/executor", isGitRepo: true, folders: [],
+        agentSpace: { parentWorkspaceId: "w_project", revision: 1, lifecycle: "persistent", components: [], guidance: [] } },
+      { id: "w_coder", name: "Coder", root: "/project/spaces/coder", isGitRepo: true, folders: [],
+        agentSpace: { parentWorkspaceId: "w_executor", revision: 1, lifecycle: "persistent", components: [], guidance: [] } },
+    ];
+    render(<SessionPicker sessions={[session]} workspaces={spaces} selectedId={session.id}
+      onSelect={vi.fn()} emptyHint="无会话" />);
 
-    expect(screen.getByTitle("小游戏 / Executor / Coder")).toHaveTextContent(
-      "小游戏 / Executor / Coder",
-    );
+    const row = screen.getByRole("option", { name: /实现玩法/ });
+    expect(row).toHaveAttribute("aria-selected", "true");
+    expect(within(row).getByText(/小游戏 \/ Executor \/ Coder/)).toBeInTheDocument();
   });
 });
