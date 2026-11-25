@@ -213,7 +213,7 @@
       "description": "daemon 状态族（session/workspace/devices/hooks 等）自建的 broadcast 通道类型与构造次数。状态变化只经对象存储的变化流发布",
       "main": 19,
       "adopted": 11,
-      "ceiling": 8,
+      "ceiling": 5,
       "target": 0
     }
   },

@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::state::Shared;
@@ -101,6 +102,8 @@ struct Registered {
 #[serde(rename_all = "camelCase")]
 struct Run {
     #[serde(skip)]
+    stop: Option<watch::Sender<bool>>,
+    #[serde(skip)]
     queued: bool,
     #[serde(default)]
     running: bool,
@@ -120,6 +123,14 @@ struct Run {
     consecutive_failures: u32,
     #[serde(default)]
     last_error: Option<String>,
+}
+
+impl Run {
+    fn release(&mut self) {
+        self.running = false;
+        self.queued = false;
+        self.stop = None;
+    }
 }
 
 /// The first run is immediate. Subsequent runs default to a full interval
@@ -147,8 +158,6 @@ pub struct Hooks {
     registered: Mutex<HashMap<(String, PathBuf), Registered>>,
     limit: Arc<tokio::sync::Semaphore>,
     active_paths: Arc<Mutex<HashSet<PathBuf>>>,
-    /// Projects the user just terminated; a running hook of one is ended.
-    terminated: tokio::sync::broadcast::Sender<String>,
 }
 
 impl Hooks {
@@ -159,15 +168,16 @@ impl Hooks {
             registered: Mutex::new(HashMap::new()),
             limit: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
             active_paths: Arc::new(Mutex::new(HashSet::new())),
-            terminated: tokio::sync::broadcast::channel(256).0,
         })
     }
 
     /// Ends the hooks these projects are running now. Called after the
     /// termination is recorded, which stops any later run from starting.
     pub fn stop(&self, workspace_ids: &[String]) {
-        for id in workspace_ids {
-            let _ = self.terminated.send(id.clone());
+        for ((workspace, _), run) in self.runs.lock().expect("never poisoned").iter() {
+            if let Some(stop) = run.stop.as_ref().filter(|_| workspace_ids.contains(workspace)) {
+                stop.send_replace(true);
+            }
         }
     }
 
@@ -219,24 +229,24 @@ impl Hooks {
                 break;
             };
             let key = (workspace_id.to_string(), id.clone());
-            {
+            let stop = {
                 let mut runs = self.runs.lock().expect("never poisoned");
                 let run = runs.entry(key.clone()).or_default();
                 if !due(now, run, &spec) {
                     continue;
                 }
+                let (signal, stop) = watch::channel(false);
+                run.stop = Some(signal);
                 run.running = true;
                 run.queued = true;
-            }
+                stop
+            };
             let hooks = self.clone();
             let root = project_root.to_path_buf();
             let python = python.map(Path::to_path_buf);
             let state = state.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                // Listening first means a termination is either seen by the
-                // check below or delivered to the run.
-                let terminated = hooks.terminated.subscribe();
                 // Scheduling can yield after the roster was read. Check the
                 // current registration immediately before the command starts.
                 let registered = match state.upgrade() {
@@ -250,11 +260,11 @@ impl Hooks {
                     }
                     None => false,
                 };
-                if !registered {
+                if !registered || *stop.borrow() {
                     hooks.runs.lock().expect("never poisoned").remove(&key);
                     return;
                 }
-                hooks.run(key, id, root, python, terminated).await;
+                hooks.run(key, id, root, python, stop).await;
             });
         }
     }
@@ -347,7 +357,7 @@ impl Hooks {
         id: String,
         project_root: PathBuf,
         python: Option<PathBuf>,
-        mut terminated: tokio::sync::broadcast::Receiver<String>,
+        mut stop: watch::Receiver<bool>,
     ) {
         // The task may have yielded after tick_project. Revalidate membership
         // and the current file before acquiring project execution ownership.
@@ -362,7 +372,7 @@ impl Hooks {
             });
         let Some(spec) = current else {
             if let Some(run) = self.runs.lock().expect("never poisoned").get_mut(&key) {
-                run.running = false;
+                run.release();
             }
             return;
         };
@@ -373,7 +383,7 @@ impl Hooks {
             Ok(root) => hooks_dir(&root),
             Err(error) => {
                 if let Some(run) = self.runs.lock().expect("never poisoned").get_mut(&key) {
-                    run.running = false;
+                    run.release();
                     run.last_error = Some(format!("project directory is unavailable: {error}"));
                 }
                 return;
@@ -387,7 +397,7 @@ impl Hooks {
             .insert(path.clone())
         {
             if let Some(run) = self.runs.lock().expect("never poisoned").get_mut(&key) {
-                run.running = false;
+                run.release();
             }
             return;
         }
@@ -457,8 +467,7 @@ impl Hooks {
                 let mut runs = self.runs.lock().expect("never poisoned");
                 let record_outcome = recovered_completion || outcome.is_err();
                 if let Some(run) = runs.get_mut(&key) {
-                    run.running = false;
-                    run.queued = false;
+                    run.release();
                     if recovered_completion {
                         if let Some(shared) = read_status_file(&directory).get(&id) {
                             run.runs = run.runs.max(shared.runs);
@@ -503,28 +512,19 @@ impl Hooks {
             }
             write_status_file(&key.0, &project_root, &runs);
         }
-        let workspace_id = key.0.clone();
-        let ended = async move {
-            use tokio::sync::broadcast::error::RecvError;
-            loop {
-                match terminated.recv().await {
-                    Ok(id) if id == workspace_id => return,
-                    Err(RecvError::Closed) => std::future::pending::<()>().await,
-                    _ => {}
-                }
-            }
-        };
-        // Dropping the run drops its process group, which kills the tree.
+        // A stop remains recorded even if it arrives before the task is polled.
+        // Dropping execution also drops its process group.
         let outcome = tokio::select! {
+            biased;
+            _ = stop.wait_for(|requested| *requested) => Outcome::failed("ended because the user terminated the project".into()),
             outcome = self.execute(&id, &spec, &project_root, python.as_deref()) => outcome,
-            () = ended => Outcome::failed("ended because the user terminated the project".into()),
         };
         let finished = Instant::now();
         let mut runs = self.runs.lock().expect("never poisoned");
         let Some(run) = runs.get_mut(&key) else {
             return;
         };
-        run.running = false;
+        run.release();
         run.runs += 1;
         run.last_finished = Some(finished);
         run.last_exit_code = outcome.exit_code;
@@ -953,6 +953,26 @@ mod tests {
             .iter()
             .map(|entry| matches!(entry, file::Entry::Valid { spec, .. } if spec.enabled))
             .collect()
+    }
+
+    #[test]
+    fn project_stop_reaches_queued_runs_and_preserves_other_projects() {
+        let hooks = Hooks::new(None);
+        let mut readers = Vec::new();
+        for workspace in ["one", "two", "one"] {
+            let (signal, stop) = watch::channel(false);
+            let key = (workspace.into(), readers.len().to_string());
+            hooks.runs.lock().unwrap().insert(
+                key,
+                Run { stop: Some(signal), queued: true, running: true, ..Run::default() },
+            );
+            readers.push(stop);
+        }
+
+        hooks.stop(&["one".into()]);
+        assert!(*readers[0].borrow());
+        assert!(!*readers[1].borrow());
+        assert!(*readers[2].borrow());
     }
 
     #[test]
