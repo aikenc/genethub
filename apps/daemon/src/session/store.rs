@@ -2475,14 +2475,15 @@ impl Store {
                             let due =
                                 force || cache.watches.get(&path).is_none_or(|w| w.due(started));
                             due.then(|| {
-                                let file = cache.files.get(&path);
-                                let stamp = file.and_then(|f| f.stamp);
-                                // This daemon's write holds the session writer
-                                // lock, so its stamp needs no settling.
-                                let trusted =
-                                    file.is_some_and(|f| f.changed > 0 && f.error.is_none());
-                                let failed = file.is_some_and(|f| f.error.is_some());
-                                (id.clone(), stamp, trusted && !failed)
+                                // Retry failed reads even when the stat stamp
+                                // is unchanged. Local writes need no settling.
+                                let file =
+                                    cache.files.get(&path).filter(|file| file.error.is_none());
+                                (
+                                    id.clone(),
+                                    file.and_then(|f| f.stamp),
+                                    file.is_some_and(|f| f.changed > 0),
+                                )
                             })
                         })
                         .collect();
@@ -2729,13 +2730,17 @@ impl Store {
                 let _work = crate::diagnostics::work::FileScope::new(
                     crate::diagnostics::work::FileWork::CatalogEntry,
                 );
-                MetadataStamp::read(&path)
+                fs::metadata(&path).map(|meta| MetadataStamp::of(&meta))
             };
-            if stamp.is_none() {
+            if stamp
+                .as_ref()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
                 looked.push((path, None, Look::Missing));
                 continue;
             }
-            if stamp == prior && (trusted || settled(prior.as_ref())) {
+            let stamp = stamp.ok();
+            if stamp.is_some() && stamp == prior && (trusted || settled(prior.as_ref())) {
                 looked.push((path, stamp, Look::Same));
                 continue;
             }
@@ -2771,19 +2776,8 @@ impl Store {
         path: &Path,
         stamp: Option<MetadataStamp>,
     ) -> Option<CatalogFile> {
-        let raw = match fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(e) => {
-                return Some(CatalogFile {
-                    stamp,
-                    meta: None,
-                    error: Some(format!("reading session metadata: {e}")),
-                    changed: 0,
-                })
-            }
-        };
         let parsed = (|| -> Result<Option<SessionMeta>> {
+            let raw = fs::read_to_string(path).context("reading session metadata")?;
             let header: MetaHeader =
                 serde_json::from_str(&raw).context("parsing session metadata header")?;
             let Some(owner) = Self::metadata_owner(projects, &header.project_key) else {
@@ -2793,19 +2787,22 @@ impl Store {
                 .context("parsing session metadata")
                 .map(Some)
         })();
-        Some(match parsed {
-            Ok(meta) => CatalogFile {
-                stamp,
-                meta: meta.map(Arc::new),
-                error: None,
-                changed: 0,
-            },
-            Err(error) => CatalogFile {
-                stamp,
-                meta: None,
-                error: Some(format!("{error:#}")),
-                changed: 0,
-            },
+        let (meta, error) = match parsed {
+            Ok(meta) => (meta.map(Arc::new), None),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return None
+            }
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
+        Some(CatalogFile {
+            stamp,
+            meta,
+            error,
+            changed: 0,
         })
     }
 
@@ -4344,6 +4341,42 @@ mod project_home_tests {
             title_of(&store, Some("w1"), "s_cold").await.as_deref(),
             Some("bb")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_metadata_preserves_the_last_confirmed_catalog_row() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach("w1", root.path());
+        let store = Store::new(homes);
+        let item = titled("s_unreadable", "confirmed", root.path());
+        write_elsewhere(root.path(), &item, hour_ago());
+        store.reconcile_catalog().await.unwrap();
+
+        let path = store.meta_path("w1", &item.id).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink("meta.json", &path).unwrap();
+        store.forget_validation();
+        assert!(store
+            .metadata_window(Some("w1"), true, None, 10)
+            .await
+            .is_err());
+        {
+            let catalog = store.page_catalog.lock().unwrap();
+            assert!(catalog.objects.get(&item.catalog_ref()).is_some());
+            assert!(catalog.errors.contains_key(&path));
+        }
+
+        write_elsewhere(root.path(), &item, hour_ago());
+        store.forget_validation();
+        let rows = store
+            .metadata_window(Some("w1"), true, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(store.catalog_scope_errors().is_empty());
     }
 
     #[tokio::test]
