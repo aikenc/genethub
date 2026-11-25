@@ -73,6 +73,43 @@ fn input_digest(
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
+/// A reserved receipt only becomes queued after its durable body is verified.
+fn recover_reserved(inbox: &mut SessionInbox, chat: &ChatLog) -> Result<bool> {
+    let mut waiting: HashMap<_, _> = inbox
+        .entries
+        .iter_mut()
+        .filter(|entry| entry.state == "receiving")
+        .map(|entry| (entry.message_id.clone(), entry))
+        .collect();
+    let mut changed = false;
+    for item in &chat.items {
+        if waiting.is_empty() {
+            break;
+        }
+        let Some(entry) = waiting.remove(item.id()) else {
+            continue;
+        };
+        let TimelineItem::UserMessage {
+            text,
+            attachments,
+            origin,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        let origin = origin.as_ref();
+        let digest = input_digest(text, attachments, &entry.task_run_id, &entry.source, origin)?;
+        anyhow::ensure!(
+            digest == entry.digest,
+            "accepted input body does not match its reserved receipt"
+        );
+        entry.state = "queued".into();
+        changed = true;
+    }
+    Ok(changed)
+}
+
 /// A new Human message after a failed turn is a decision to move on, not an
 /// implicit retry of every Human input from the rejected provider request.
 fn retire_failed_human_inputs(inbox: &mut SessionInbox) {
@@ -141,16 +178,10 @@ impl SessionManager {
         // A retry of an input an older daemon accepted before attribution
         // existed: same body, recorded then as the Human's. It is the same
         // message, so its original receipt stays valid.
-        let legacy_digest = match origin {
-            Some(_) => Some(input_digest(
-                &text,
-                &attachments,
-                &task_run_id,
-                "user",
-                None,
-            )?),
-            None => None,
-        };
+        let legacy_digest = origin
+            .as_ref()
+            .map(|_| input_digest(&text, &attachments, &task_run_id, "user", None))
+            .transpose()?;
         let live = self.live(session_id).await?;
         let workspace_id = live.meta.lock().await.workspace_id.clone();
         self.refuse_if_terminated(&workspace_id).await?;
@@ -159,18 +190,13 @@ impl SessionManager {
             bail!("the session is closing");
         }
         if let Some(existing) = live.items.lock().await.get(&message_id) {
-            let same = |origin: Option<InputOrigin>| -> Result<bool> {
-                let expected = TimelineItem::UserMessage {
-                    id: message_id.clone(),
-                    text: text.clone(),
-                    attachments: attachments.clone(),
-                    origin,
-                };
-                Ok(serde_json::to_value(existing)? == serde_json::to_value(expected)?)
-            };
-            if !(same(origin.clone())? || legacy_digest.is_some() && same(None)?) {
-                bail!("messageId collides with an existing chat item");
-            }
+            anyhow::ensure!(
+                matches!(existing, TimelineItem::UserMessage {
+                    id, text: candidate, attachments: files, origin: sender,
+                } if id == &message_id && candidate == &text && files == &attachments
+                    && (sender == &origin || legacy_digest.is_some() && sender.is_none())),
+                "messageId collides with an existing chat item"
+            );
         }
         {
             let mut meta = live.meta.lock().await;
@@ -316,18 +342,18 @@ impl SessionManager {
                 let chat = self.store.load_chat(&meta.workspace_id, &meta.id)?;
                 let mut current = live.meta.lock().await;
                 let mut next = current.clone();
+                let mut changed = recover_reserved(&mut next.inbox, &chat)?;
                 for entry in &mut next.inbox.entries {
-                    if entry.state == "receiving"
-                        && chat.items.iter().any(|item| item.id() == entry.message_id)
-                    {
-                        entry.state = "queued".into();
-                    }
                     if entry.state == "sent" && entry.turn_id.as_ref().is_some_and(|turn_id| chat.items.iter().any(|item|
                         matches!(item, TimelineItem::TurnSummary { stats, .. } if &stats.turn_id == turn_id && stats.outcome == TurnOutcome::Completed))) {
                         entry.state = "handled".into();
+                        changed = true;
                     }
                 }
-                live.commit_meta(&mut current, next)
+                if changed {
+                    live.commit_meta(&mut current, next)?;
+                }
+                Ok(())
             }
             .await;
             if let Err(error) = recovered {
@@ -552,33 +578,7 @@ impl SessionManager {
             {
                 let chat = self.store.load_chat(&meta.workspace_id, &meta.id)?;
                 let mut next = meta.clone();
-                let mut changed = false;
-                for entry in &mut next.inbox.entries {
-                    if entry.state != "receiving" {
-                        continue;
-                    }
-                    if let Some(TimelineItem::UserMessage {
-                        text,
-                        attachments,
-                        origin,
-                        ..
-                    }) = chat.items.iter().find(|item| item.id() == entry.message_id)
-                    {
-                        let digest = input_digest(
-                            text,
-                            attachments,
-                            &entry.task_run_id,
-                            &entry.source,
-                            origin.as_ref(),
-                        )?;
-                        if digest != entry.digest {
-                            bail!("accepted input body does not match its reserved receipt");
-                        }
-                        entry.state = "queued".into();
-                        changed = true;
-                    }
-                }
-                if changed {
+                if recover_reserved(&mut next.inbox, &chat)? {
                     live.commit_meta(&mut meta, next)?;
                 }
             }
@@ -856,6 +856,32 @@ mod tests {
             state: "queued".into(),
             turn_id: None,
         }
+    }
+
+    #[test]
+    fn a_reserved_receipt_requires_the_matching_durable_input() {
+        let mut pending = entry("m_input", "user");
+        pending.state = "receiving".into();
+        pending.digest = input_digest("expected", &[], &None, "user", None).unwrap();
+        let mut inbox = SessionInbox {
+            entries: vec![pending],
+            ..Default::default()
+        };
+        let mut chat = ChatLog::default();
+        assert!(!recover_reserved(&mut inbox, &chat).unwrap());
+        chat.items.push(TimelineItem::UserMessage {
+            id: "m_input".into(),
+            text: "different".into(),
+            attachments: Vec::new(),
+            origin: None,
+        });
+        assert!(recover_reserved(&mut inbox, &chat).is_err());
+        assert_eq!(inbox.entries[0].state, "receiving");
+        if let TimelineItem::UserMessage { text, .. } = &mut chat.items[0] {
+            *text = "expected".into();
+        }
+        assert!(recover_reserved(&mut inbox, &chat).unwrap());
+        assert_eq!(inbox.entries[0].state, "queued");
     }
 
     /// The property lanes exist for: a person's new requirement and a script's
