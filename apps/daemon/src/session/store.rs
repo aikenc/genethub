@@ -29,10 +29,10 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
-    BlobKind, BlobOverview, BlobPayload, BlobRef, HistoryCoverage, ImageThumb, ImportContinuation,
-    PermissionRequest, RoundBatch, RoundBatchSummary, RoundTrunk, RoundTrunkSummary,
-    SessionImportOrigin, SessionLineage, SessionStatus, SessionSummary, TimelineItem,
-    UnsupportedFormat,
+    BlobKind, BlobOverview, BlobPayload, BlobRef, CatalogSessionRef, HistoryCoverage, ImageThumb,
+    ImportContinuation, PermissionRequest, RoundBatch, RoundBatchSummary, RoundTrunk,
+    RoundTrunkSummary, SessionImportOrigin, SessionLineage, SessionStatus, SessionSummary,
+    TimelineItem, UnsupportedFormat,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,6 +40,7 @@ use sha2::{Digest, Sha256};
 
 use super::rounds::{self, RoundRecord};
 use crate::adapter::PersistHandle;
+use crate::dataplane::object_versions::{continuation, ChangePage, ObjectVersions};
 
 #[derive(Debug)]
 pub struct SessionWriteContended {
@@ -364,6 +365,13 @@ pub(super) fn interaction_summary<'a>(
 }
 
 impl SessionMeta {
+    pub(super) fn catalog_ref(&self) -> CatalogSessionRef {
+        CatalogSessionRef {
+            workspace_id: self.workspace_id.clone(),
+            id: self.id.clone(),
+        }
+    }
+
     pub(super) fn initial(
         id: String,
         workspace_id: String,
@@ -1003,52 +1011,7 @@ struct PageCatalog {
     /// Serialize observations of one physical directory, including aliases.
     /// Weak entries retain no idle project locks.
     home_sweeps: HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>,
-    changes: ChangeLog,
-}
-
-/// Which sessions changed and in what order, so a caller holding a cursor
-/// reads only those instead of listing its scope again.
-#[derive(Default)]
-struct ChangeLog {
-    /// Names this daemon's sequence; a cursor from another one starts over.
-    token: String,
-    seq: u64,
-    last: HashMap<genehub_proto::CatalogSessionRef, u64>,
-    removed: std::collections::VecDeque<(u64, genehub_proto::CatalogSessionRef)>,
-    /// Removals at or below this were forgotten, so an older cursor starts over.
-    floor: u64,
-}
-
-/// Removals kept for cursors that have not caught up yet.
-const REMOVALS_KEPT: usize = 4096;
-
-impl ChangeLog {
-    fn touch(&mut self, session: genehub_proto::CatalogSessionRef) {
-        self.seq += 1;
-        self.last.insert(session, self.seq);
-    }
-
-    fn remove(&mut self, session: genehub_proto::CatalogSessionRef) {
-        self.seq += 1;
-        self.last.remove(&session);
-        self.removed.push_back((self.seq, session));
-        while self.removed.len() > REMOVALS_KEPT {
-            if let Some((seq, _)) = self.removed.pop_front() {
-                self.floor = seq;
-            }
-        }
-    }
-}
-
-/// What changed in a set of projects since a cursor.
-pub(super) struct CatalogChanges {
-    pub changed: Vec<SessionMeta>,
-    pub removed: Vec<genehub_proto::CatalogSessionRef>,
-    pub token: String,
-    pub seq: u64,
-    pub complete: bool,
-    /// The cursor could not be continued; `changed` is the whole scope.
-    pub reset: bool,
+    changes: ObjectVersions<CatalogSessionRef>,
 }
 
 /// Directory catalogs are swept, not walked: each pass looks only at paths
@@ -1458,11 +1421,7 @@ impl PageCatalog {
         };
         if replacement.is_none_or(|next| next.id != old.id || next.workspace_id != old.workspace_id)
         {
-            let session = genehub_proto::CatalogSessionRef {
-                workspace_id: old.workspace_id.clone(),
-                id: old.id.clone(),
-            };
-            self.changes.remove(session);
+            self.changes.remove(old.catalog_ref());
         }
         self.order
             .remove(&(old.updated_at_ms, old.id.clone(), old.workspace_id.clone()));
@@ -1481,11 +1440,7 @@ impl PageCatalog {
     fn put(&mut self, path: PathBuf, file: CatalogFile) {
         self.unindex(&path, file.meta.as_deref());
         if let Some(meta) = &file.meta {
-            let session = genehub_proto::CatalogSessionRef {
-                workspace_id: meta.workspace_id.clone(),
-                id: meta.id.clone(),
-            };
-            self.changes.touch(session);
+            self.changes.touch(meta.catalog_ref());
             self.order.insert(
                 (
                     meta.updated_at_ms,
@@ -2212,38 +2167,18 @@ impl Store {
             .map_err(|_| anyhow!("page catalog poisoned"))?;
         cache.check_scope(workspace, strict)?;
         let mut paths = cache.pending.clone();
-        for id in live_ids {
-            if let Some(found) = cache.by_id.get(id) {
-                paths.extend(found.iter().cloned());
-            }
-        }
+        let by_id = |id: &String| cache.by_id.get(id).into_iter().flatten();
+        paths.extend(live_ids.iter().flat_map(by_id).cloned());
         for (owners, ids) in coordination {
-            match ids {
-                Some(ids) => {
-                    for id in ids {
-                        if let Some(found) = cache.by_id.get(&id) {
-                            paths.extend(
-                                found
-                                    .iter()
-                                    .filter(|p| {
-                                        cache.metadata(p).is_some_and(|m| owners.contains(&m.workspace_id))
-                                    })
-                                    .cloned(),
-                            );
-                        }
-                    }
-                }
-                // An unavailable declared coordinator makes its scope unknown,
-                // including sessions absent from its previous projection.
-                None => paths.extend(
-                    cache
-                        .order
-                        .values()
-                        .filter(|p| {
-                            cache.metadata(p).is_some_and(|m| owners.contains(&m.workspace_id))
-                        })
-                        .cloned(),
-                ),
+            let owned = |path: &&PathBuf| {
+                cache.metadata(path).is_some_and(|meta| owners.contains(&meta.workspace_id))
+            };
+            if let Some(ids) = ids {
+                let owned_paths = ids.iter().flat_map(by_id).filter(owned);
+                paths.extend(owned_paths.cloned());
+            } else {
+                // An unavailable coordinator makes its entire scope unknown.
+                paths.extend(cache.order.values().filter(owned).cloned());
             }
         }
         let mut rows: Vec<_> = paths
@@ -2340,83 +2275,21 @@ impl Store {
     pub(super) async fn catalog_changes(
         &self,
         workspaces: &HashSet<String>,
-        since: Option<(&str, u64)>,
+        since: Option<&str>,
         limit: usize,
-    ) -> Result<CatalogChanges> {
+    ) -> Result<ChangePage<CatalogSessionRef, SessionMeta>> {
+        let since = since.map(continuation).transpose()?;
         self.ensure_catalog().await?;
-        let mut cache = self
-            .page_catalog
-            .lock()
-            .map_err(|_| anyhow!("page catalog poisoned"))?;
-        if cache.changes.token.is_empty() {
-            cache.changes.token = uuid::Uuid::new_v4().simple().to_string();
-        }
-        let log = &cache.changes;
-        let continued = since.filter(|(token, seq)| {
-            *token == log.token && *seq <= log.seq && (*seq == 0 || *seq >= log.floor)
-        });
-        let after = continued.map_or(0, |(_, seq)| seq);
-        let mut due: Vec<(u64, &genehub_proto::CatalogSessionRef)> = log
-            .last
-            .iter()
-            .filter(|(session, seq)| **seq > after && workspaces.contains(&session.workspace_id))
-            .map(|(session, seq)| (*seq, session))
-            .collect();
-        due.sort_unstable_by_key(|(seq, _)| *seq);
-        let complete = due.len() <= limit;
-        due.truncate(limit);
-        let upto = if complete {
-            log.seq
-        } else {
-            due.last().map_or(log.seq, |(seq, _)| *seq)
-        };
-        let mut changed = Vec::with_capacity(due.len());
-        let mut listed = HashSet::new();
-        for (_, session) in &due {
-            if let Some(meta) = cache.session(&session.id, &session.workspace_id) {
-                listed.insert(*session);
-                changed.push((**meta).clone());
-            }
-        }
-        let removed = if after == 0 {
-            Vec::new()
-        } else {
-            log.removed
-                .iter()
-                .filter(|(seq, session)| {
-                    *seq > after
-                        && *seq <= upto
-                        && workspaces.contains(&session.workspace_id)
-                        && !listed.contains(session)
-                })
-                .map(|(_, session)| session.clone())
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect()
-        };
-        Ok(CatalogChanges {
-            changed,
-            removed,
-            token: log.token.clone(),
-            seq: upto,
-            complete,
-            reset: since.is_some_and(|(_, seq)| seq > 0) && continued.is_none(),
-        })
+        let cache = self.page_catalog.lock().map_err(|_| anyhow!("page catalog poisoned"))?;
+        let visible = |key: &CatalogSessionRef| workspaces.contains(&key.workspace_id);
+        let load = |key: &CatalogSessionRef| cache.session(&key.id, &key.workspace_id).map(|meta| (**meta).clone());
+        Ok(cache.changes.page(since, limit, visible, load))
     }
 
     pub(super) fn metadata_changes_since(
         &self, after: Option<u64>,
-    ) -> (u64, Option<HashSet<genehub_proto::CatalogSessionRef>>) {
-        let cache = self.page_catalog.lock().unwrap_or_else(|e| e.into_inner());
-        let changes = &cache.changes;
-        let touched = after.filter(|revision| *revision >= changes.floor).map(|after| {
-            changes.last.iter().map(|(key, seq)| (key, *seq))
-                .chain(changes.removed.iter().map(|(seq, key)| (key, *seq)))
-                .filter(|(_, seq)| *seq > after)
-                .map(|(key, _)| key.clone())
-                .collect()
-        });
-        (changes.seq, touched)
+    ) -> (u64, Option<HashSet<CatalogSessionRef>>) {
+        self.page_catalog.lock().unwrap_or_else(|e| e.into_inner()).changes.touched(after)
     }
 
     pub(super) fn catalog_metadata_keys(
@@ -4597,7 +4470,7 @@ mod project_home_tests {
         assert_eq!(listing_due(), before);
     }
 
-    fn ids(changes: &CatalogChanges) -> Vec<&str> {
+    fn ids(changes: &ChangePage<CatalogSessionRef, SessionMeta>) -> Vec<&str> {
         changes
             .changed
             .iter()
@@ -4628,7 +4501,7 @@ mod project_home_tests {
         assert_eq!(first.changed.len(), 2);
         assert!(!first.complete && !first.reset);
         let rest = store
-            .catalog_changes(&scope, Some((&first.token, first.seq)), 2)
+            .catalog_changes(&scope, Some(&first.cursor), 2)
             .await
             .unwrap();
         assert!(rest.complete);
@@ -4637,11 +4510,11 @@ mod project_home_tests {
         assert_eq!(all, ["s_a", "s_b", "s_c"], "pages cover the scope once");
 
         let quiet = store
-            .catalog_changes(&scope, Some((&rest.token, rest.seq)), 50)
+            .catalog_changes(&scope, Some(&rest.cursor), 50)
             .await
             .unwrap();
         assert!(quiet.changed.is_empty() && quiet.removed.is_empty());
-        assert_eq!(quiet.seq, rest.seq);
+        assert_eq!(quiet.cursor, rest.cursor);
 
         store
             .save_meta(&titled("s_b", "edited", root.path()))
@@ -4649,7 +4522,7 @@ mod project_home_tests {
         store.note_activity("w1", "s_c", true);
         store.delete("w1", "s_a").unwrap();
         let next = store
-            .catalog_changes(&scope, Some((&quiet.token, quiet.seq)), 50)
+            .catalog_changes(&scope, Some(&quiet.cursor), 50)
             .await
             .unwrap();
         assert_eq!(ids(&next), ["s_b", "s_c"]);
@@ -4663,7 +4536,7 @@ mod project_home_tests {
         );
 
         let foreign = store
-            .catalog_changes(&scope, Some(("another-daemon", 3)), 50)
+            .catalog_changes(&scope, Some("another-daemon:3"), 50)
             .await
             .unwrap();
         assert!(foreign.reset && foreign.removed.is_empty());

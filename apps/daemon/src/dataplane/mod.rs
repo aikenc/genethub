@@ -8,6 +8,7 @@ pub mod file_read;
 pub mod frame;
 pub mod handshake;
 pub(crate) mod live;
+pub(crate) mod object_versions;
 pub mod preview;
 mod pty;
 pub mod rtc;

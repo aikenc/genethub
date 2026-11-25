@@ -1898,13 +1898,6 @@ impl SessionManager {
         lean: bool,
         limit: u32,
     ) -> Result<genehub_proto::SessionChangesResult> {
-        let since = since
-            .map(|raw| {
-                raw.split_once(':')
-                    .and_then(|(token, seq)| Some((token, seq.parse::<u64>().ok()?)))
-                    .ok_or_else(|| anyhow::anyhow!("invalid session changes cursor"))
-            })
-            .transpose()?;
         let workspaces: HashSet<String> = workspace_ids.iter().cloned().collect();
         let changes = self
             .store
@@ -1928,10 +1921,7 @@ impl SessionManager {
             };
             if meta.archived && !include_archived {
                 if !changes.reset {
-                    removed.push(genehub_proto::CatalogSessionRef {
-                        workspace_id: meta.workspace_id.clone(),
-                        id: meta.id.clone(),
-                    });
+                    removed.push(meta.catalog_ref());
                 }
                 continue;
             }
@@ -1944,7 +1934,7 @@ impl SessionManager {
         Ok(genehub_proto::SessionChangesResult {
             sessions,
             removed,
-            cursor: format!("{}:{}", changes.token, changes.seq),
+            cursor: changes.cursor,
             complete: changes.complete,
             reset: changes.reset,
         })
@@ -2011,22 +2001,21 @@ impl SessionManager {
         use crate::dataplane::sync::Selection;
         self.store.ensure_catalog().await?;
         let (cursor, changed) = self.store.metadata_changes_since(after);
-        let mut candidates = self.activity_metadata(None, false).await?.into_iter().map(|meta| {
-            CatalogSessionRef { workspace_id: meta.workspace_id, id: meta.id }
-        }).collect::<HashSet<_>>();
+        let mut candidates: HashSet<_> = self.activity_metadata(None, false).await?
+            .iter().map(SessionMeta::catalog_ref).collect();
         let mut known = std::collections::BTreeMap::new();
         for (raw, version) in keys {
             let parts: Vec<String> = serde_json::from_str(raw)?;
-            match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-                ["session", workspace_id, id] if id.len() <= 200 && workspace_id.len() <= 200 => {
-                    let key = CatalogSessionRef { workspace_id: (*workspace_id).into(), id: (*id).into() };
+            match parts.as_slice() {
+                [kind, workspace_id, id] if kind == "session" && id.len() <= 200 && workspace_id.len() <= 200 => {
+                    let key = CatalogSessionRef { workspace_id: workspace_id.clone(), id: id.clone() };
                     if version.ends_with(":1") || changed.as_ref().is_none_or(|changed| changed.contains(&key)) {
                         candidates.insert(key.clone());
                     }
                     known.insert(raw, key);
                 }
-                ["workspace", id] if id.len() <= 200 => {}
-                ["errors" | "page"] => {}
+                [kind, id] if kind == "workspace" && id.len() <= 200 => {}
+                [kind] if kind == "errors" || kind == "page" => {}
                 _ => anyhow::bail!("invalid directory cache reference"),
             }
         }
@@ -2040,7 +2029,7 @@ impl SessionManager {
                 let more = rows.len() > 100;
                 rows.truncate(100);
                 for meta in &rows {
-                    let key = CatalogSessionRef { workspace_id: meta.workspace_id.clone(), id: meta.id.clone() };
+                    let key = meta.catalog_ref();
                     let raw = serde_json::to_string(&["session", &key.workspace_id, &key.id])?;
                     if !keys.contains_key(&raw) {
                         candidates.insert(key.clone());
@@ -2059,7 +2048,7 @@ impl SessionManager {
         let mut budget = crate::blocking::WorkBudget::new();
         for meta in self.store.catalog_metadata_keys(&candidates) {
             budget.checkpoint().await;
-            let row = CatalogSessionRef { workspace_id: meta.workspace_id.clone(), id: meta.id.clone() };
+            let row = meta.catalog_ref();
             let summary = if head.contains(&row) {
                 self.project_list_row(&mut (*meta).clone()).await
             } else {
@@ -2080,7 +2069,7 @@ impl SessionManager {
             if !candidates.contains(&key) || errors.iter().any(|error| {
                 error.workspace_id.as_ref().is_none_or(|id| id == &key.workspace_id)
             }) {
-                selected.retain(raw.clone());
+                selected.retain(raw.to_owned());
             }
         }
         let workspaces = state.workspaces.summary_objects(&state.sync_objects).await?;
@@ -2152,15 +2141,10 @@ impl SessionManager {
                     selected.push((meta, summary));
                 }
             }
-            let digest = format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(
-                    &selected
-                        .iter()
-                        .map(|(m, _)| (&m.id, &m.workspace_id, m.updated_at_ms))
-                        .collect::<Vec<_>>()
-                )?)
-            );
+            let digest = digest(&selected
+                .iter()
+                .map(|(m, _)| (&m.id, &m.workspace_id, m.updated_at_ms))
+                .collect::<Vec<_>>())?;
             if cursor
                 .as_ref()
                 .is_some_and(|c| c.activity_revision.as_deref() != Some(digest.as_str()))
@@ -2221,18 +2205,12 @@ impl SessionManager {
             .iter()
             .map(|s| Ok((s.id.clone(), summary_etag(s)?)))
             .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-        let etag = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&(
-                &request.workspace_id,
-                include_archived,
-                &next_cursor,
-                sessions
-                    .iter()
-                    .map(|s| (&s.id, &catalog_etags[&s.id]))
-                    .collect::<Vec<_>>()
-            ))?)
-        );
+        let etag = digest(&(
+            &request.workspace_id,
+            include_archived,
+            &next_cursor,
+            sessions.iter().map(|s| (&s.id, &catalog_etags[&s.id])).collect::<Vec<_>>(),
+        ))?;
         let not_modified = request.if_none_match.as_ref() == Some(&etag);
         if not_modified {
             sessions.clear();
