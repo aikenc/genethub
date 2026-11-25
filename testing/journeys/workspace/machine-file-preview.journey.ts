@@ -45,23 +45,32 @@ defineJourney({
     const external = path.join(extra, "outside.txt"), secret = path.join(similar, "secret.txt");
     await writeFile(external, "manual bytes"); await writeFile(secret, "not shared");
     await denied(external); await denied(secret);
-    const before = await directories();
-    const watched = client.watchScope("file-access");
-    const stop = watched.subscribe(() => {});
+    const directory = client.watchScope("directory", { query: true });
+    const workspaceKey = JSON.stringify(["workspace", opened.workspaceId]);
+    const stopDirectory = directory.subscribe(() => {});
     try {
-      await watched.ready();
-      const configured = await act(client, "fileAccess.configure", {
-        expectedRevision: before.revision, additionalDirectories: [extra],
-      });
-      t.assertions.assert(configured === null, "manual directory was not configured");
-      await t.tools.waitUntil(() => watched.snapshot()?.additionalDirectories.includes(extra) === true, 10_000);
-    } finally { stop(); }
+      await directory.ready();
+      t.assertions.assert(directory.snapshot()?.has(workspaceKey), "workspace directory did not produce its own object");
+      const before = await directories();
+      const watched = client.watchScope("file-access");
+      const stop = watched.subscribe(() => {});
+      try {
+        await watched.ready();
+        const configured = await act(client, "fileAccess.configure", {
+          expectedRevision: before.revision, additionalDirectories: [extra],
+        });
+        t.assertions.assert(configured === null, "manual directory was not configured");
+        await t.tools.waitUntil(() => watched.snapshot()?.additionalDirectories.includes(extra) === true, 10_000);
+        await directory.refresh();
+        t.assertions.assert(directory.snapshot()?.has(workspaceKey), "policy update displaced the associated workspace snapshot");
+      } finally { stop(); }
+      let conflict = false;
+      try { await act(client, "fileAccess.configure", {expectedRevision: before.revision, additionalDirectories: []}); }
+      catch (error) { conflict = error instanceof ProtocolError_ && error.detail.code === "conflict"; }
+      t.assertions.assert(conflict && (await directories()).additionalDirectories.includes(extra), "stale CAS changed policy");
+    } finally { stopDirectory(); }
     t.assertions.assert(new TextDecoder().decode((await read(external)).bytes) === "manual bytes", "manual directory did not authorize its file");
     await denied(secret);
-    let conflict = false;
-    try { await act(client, "fileAccess.configure", {expectedRevision: before.revision, additionalDirectories: []}); }
-    catch (error) { conflict = error instanceof ProtocolError_ && error.detail.code === "conflict"; }
-    t.assertions.assert(conflict && (await directories()).additionalDirectories.includes(extra), "stale CAS changed policy");
 
     // The WASI product must keep the capability boundary, not merely pass a
     // native helper test while its deployed guest opens an ambient path.

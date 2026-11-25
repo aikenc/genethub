@@ -120,18 +120,18 @@ type SourceEntry = (Weak<watch::Sender<u64>>, SourceSnapshot);
 /// invalidation, and a retired source is evicted at the next insertion.
 #[derive(Default)]
 pub(crate) struct ObjectStore {
-    sources: std::sync::Mutex<BTreeMap<usize, SourceEntry>>,
+    sources: std::sync::Mutex<BTreeMap<(usize, &'static str), SourceEntry>>,
 }
 
 impl ObjectStore {
     pub(crate) async fn snapshot(
         &self,
-        source: &Projection,
+        (source, scope): (&Projection, &'static str),
         read: impl Future<Output = Result<Objects>>,
     ) -> Result<Arc<Snapshot>> {
-        // The registry holds a weak pointer, so its address remains unique
-        // until this source is evicted, even after the source itself is dropped.
-        let id = Arc::as_ptr(&source.invalidation) as usize;
+        // A weak pointer preserves source identity until eviction. Different
+        // scopes can observe the same source revision with different objects.
+        let id = (Arc::as_ptr(&source.invalidation) as usize, scope);
         let entry = {
             let mut sources = self.sources.lock().expect("sync object store lock");
             if let Some((_, entry)) = sources.get(&id) {
@@ -397,7 +397,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             return state.sessions.summary_selection(state, &refs, after, request.query.as_ref().and_then(Value::as_bool))
                 .await.map(Projected::Selection);
         }
-        state.sync_objects.snapshot(source, async {
+        state.sync_objects.snapshot((source, view.scope), async {
             match read().await {
                 Ok(objects) => Ok(objects),
                 Err(error) if workspace.is_some() => Ok(Objects::from([(
@@ -614,20 +614,20 @@ mod tests {
                 json!({"connected": false}),
             )]))
         };
-        let before = store.snapshot(&first, rows()).await.unwrap();
+        let before = store.snapshot((&first, "devices"), rows()).await.unwrap();
         let again = store
-            .snapshot(&first, async {
+            .snapshot((&first, "devices"), async {
                 panic!("a current version needs no data read")
             })
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&before, &again));
 
-        let independent = store.snapshot(&second, rows()).await.unwrap();
+        let independent = store.snapshot((&second, "devices"), rows()).await.unwrap();
         assert!(!Arc::ptr_eq(&before, &independent));
         first.invalidate();
         let after = store
-            .snapshot(&first, async {
+            .snapshot((&first, "devices"), async {
                 Ok(Objects::from([(
                     "device".into(),
                     json!({"connected": true}),
@@ -643,10 +643,22 @@ mod tests {
         let retired = Arc::as_ptr(&first.invalidation) as usize;
         drop(first);
         store
-            .snapshot(&Projection::default(), rows())
+            .snapshot((&Projection::default(), "devices"), rows())
             .await
             .unwrap();
-        assert!(!store.sources.lock().unwrap().contains_key(&retired));
+        assert!(!store.sources.lock().unwrap().keys().any(|(source, _)| *source == retired));
+    }
+
+    #[tokio::test]
+    async fn views_on_one_source_never_share_their_cached_objects() {
+        let store = ObjectStore::default();
+        let source = Projection::default();
+        for key in ["file-access", "directory", "file-access", "directory"] {
+            let snapshot = store.snapshot((&source, key), async {
+                Ok(Objects::from([(key.into(), Value::String(key.into()))]))
+            }).await.unwrap();
+            assert_eq!(snapshot.objects, Objects::from([(key.into(), Value::String(key.into()))]));
+        }
     }
 
     #[test]

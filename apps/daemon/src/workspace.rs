@@ -771,7 +771,7 @@ impl Workspaces {
     pub(crate) async fn summary_objects(
         &self, cache: &crate::dataplane::sync::ObjectStore,
     ) -> Result<Arc<crate::dataplane::sync::Snapshot>> {
-        cache.snapshot(&self.projection, async {
+        cache.snapshot((&self.projection, "directory.workspaces"), async {
             let mut objects = std::collections::BTreeMap::new();
             for workspace in self.list().await {
                 let key = serde_json::to_string(&["workspace", &workspace.id])?;
