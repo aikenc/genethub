@@ -83,8 +83,8 @@ pub struct WorkspaceCatalog {
 }
 
 pub struct Workspaces {
-    entries: RwLock<HashMap<String, WorkspaceEntry>>,
     config_path: PathBuf,
+    /// The committed project records and their root handles share this owner.
     config: Arc<RwLock<Config>>,
     /// Sessions live inside their workspace, so the session store cannot find
     /// anything until it is told where each workspace is. Registration happens
@@ -346,7 +346,6 @@ struct CodeWorkspaceFolder {
 impl Workspaces {
     pub fn new(config: Arc<RwLock<Config>>, config_path: PathBuf, homes: WorkspaceHomes) -> Self {
         Workspaces {
-            entries: RwLock::new(HashMap::new()),
             config_path,
             config,
             homes,
@@ -433,10 +432,11 @@ impl Workspaces {
         }
         *self.discovery.lock().expect("never poisoned") = discovered;
         let projects: Vec<_> = self
-            .entries
+            .config
             .read()
             .await
-            .values()
+            .workspaces
+            .iter()
             .filter(|entry| !entry.removed)
             .map(|entry| {
                 let dir = Self::workspace_descriptor_dir(&entry.root, entry.workspace_file.as_deref());
@@ -501,10 +501,11 @@ impl Workspaces {
             return Ok(0);
         };
         let candidates: Vec<_> = self
-            .entries
+            .config
             .read()
             .await
-            .values()
+            .workspaces
+            .iter()
             .filter(|entry| !entry.removed && entry.root.starts_with(&canonical_root))
             .map(|entry| (entry.id.clone(), entry.root.clone()))
             .collect();
@@ -516,13 +517,11 @@ impl Workspaces {
                 missing.push((id, root));
             }
         }
-        let mut entries = self.entries.write().await;
         let mut config = self.config.write().await;
         let stale: Vec<String> = missing
             .into_iter()
             .filter_map(|(id, root)| {
-                entries
-                    .get(&id)
+                workspace_entry(&config, &id)
                     .is_some_and(|entry| !entry.removed && entry.root == root && !root.exists())
                     .then_some(id)
             })
@@ -530,7 +529,7 @@ impl Workspaces {
         if stale.is_empty() {
             return Ok(0);
         }
-        self.commit_removal(&mut entries, &mut config, &stale, true)?;
+        self.commit_removal(&mut config, &stale, true)?;
         Ok(stale.len())
     }
 
@@ -581,10 +580,11 @@ impl Workspaces {
                 .map_or(Scanned::Failed, |info| Scanned::Id(info.id));
         }
         let known = self
-            .entries
+            .config
             .read()
             .await
-            .values()
+            .workspaces
+            .iter()
             .filter(|entry| !restore_removed && project_directory(entry) == source)
             .min_by_key(|entry| {
                 (
@@ -605,8 +605,8 @@ impl Workspaces {
         )
         .await;
         if !restore_removed {
-            let entries = self.entries.read().await;
-            if let Some(existing) = existing_project(&entries, &candidate) {
+            let config = self.config.read().await;
+            if let Some(existing) = existing_project(&config.workspaces, &candidate) {
                 // The descriptor's folders and name are read again on every scan, so editing them takes effect without
                 // reopening by hand. A project registered another way (a plain folder, a `.code-workspace`)
                 // whose directory declares no folders is left as it is.
@@ -685,9 +685,9 @@ impl Workspaces {
         let Ok(source) = crate::guest_paths::guest_path(dir).canonicalize() else {
             return false;
         };
-        let entries = self.entries.read().await;
+        let config = self.config.read().await;
         let candidate = folder_workspace(source, None);
-        existing_project(&entries, &candidate).is_some_and(|entry| entry.removed)
+        existing_project(&config.workspaces, &candidate).is_some_and(|entry| entry.removed)
     }
 
     /// Where a session in this project starts when nothing says otherwise: the
@@ -698,8 +698,12 @@ impl Workspaces {
     }
 
     pub async fn load(&self) {
-        let mut entries = self.entries.write().await;
-        let config = self.config.read().await;
+        let mut config = self.config.write().await;
+        let mut ids = HashSet::new();
+        // Preserve the last saved registration if an old file repeats an ID.
+        config.workspaces.reverse();
+        config.workspaces.retain(|entry| ids.insert(entry.id.clone()));
+        config.workspaces.reverse();
         for entry in &config.workspaces {
             debug_assert!(!entry.folders.is_empty());
             debug_assert!(entry.folders.iter().all(|folder| {
@@ -710,10 +714,8 @@ impl Workspaces {
             if !entry.removed {
                 attach_project_home(&self.homes, entry);
             }
-            entries.insert(entry.id.clone(), entry.clone());
         }
-        drop(config);
-        self.collapse_same_directory_projects(&mut entries).await;
+        self.collapse_same_directory_projects(&mut config);
     }
 
     /// Gives a machine that has never been used somewhere to work.
@@ -727,7 +729,7 @@ impl Workspaces {
     /// Only ever runs on an empty registry, so a user who opened their own
     /// projects never sees it appear.
     pub async fn ensure_default(&self, root: &Path) -> Result<WorkspaceInfo> {
-        if let Some(existing) = self.entries.read().await.values().next() {
+        if let Some(existing) = self.config.read().await.workspaces.first() {
             // A user who deliberately removed their last project should come
             // back to an empty registry, not find a new default folder created
             // behind their back. The retained entry is enough to distinguish
@@ -740,15 +742,12 @@ impl Workspaces {
     }
 
     pub async fn list(&self) -> Vec<WorkspaceInfo> {
-        let entries = self.entries.read().await;
         let config = self.config.read().await;
-        let mut out: Vec<WorkspaceInfo> = entries
-            .values()
+        let mut out: Vec<WorkspaceInfo> = config.workspaces.iter()
             .filter(|entry| !entry.removed)
             .map(|entry| self.describe_with_space(entry, &config))
             .collect();
         drop(config);
-        drop(entries);
         let descriptors = self.descriptors.lock().expect("never poisoned");
         for info in &mut out {
             Self::apply_descriptor(info, &descriptors);
@@ -774,11 +773,9 @@ impl Workspaces {
 
     /// The timer only needs identity and whether the project may run.
     pub(crate) async fn hook_roster(&self) -> Vec<(String, PathBuf)> {
-        let entries = self.entries.read().await;
         let config = self.config.read().await;
         let terminations = self.terminations.lock().expect("never poisoned");
-        entries
-            .values()
+        config.workspaces.iter()
             .filter(|entry| {
                 !entry.removed
                     && (terminations.is_empty()
@@ -835,9 +832,8 @@ impl Workspaces {
 
     /// A stable, path-free snapshot suitable for account-wide discovery.
     pub async fn catalog(&self) -> WorkspaceCatalog {
-        let entries = self.entries.read().await;
-        let mut workspaces: Vec<CatalogWorkspace> = entries
-            .values()
+        let config = self.config.read().await;
+        let mut workspaces: Vec<CatalogWorkspace> = config.workspaces.iter()
             .filter(|entry| !entry.removed)
             .map(|entry| CatalogWorkspace {
                 local_workspace_id: entry.id.clone(),
@@ -846,9 +842,6 @@ impl Workspaces {
             })
             .collect();
         workspaces.sort_by(|a, b| a.local_workspace_id.cmp(&b.local_workspace_id));
-        // Mutations take the entries lock before the config lock. Keep the same
-        // order here so a rename and a background upload cannot deadlock.
-        let config = self.config.read().await;
         WorkspaceCatalog {
             generation: config.workspace_catalog_generation.clone(),
             revision: config.workspace_catalog_revision,
@@ -857,8 +850,8 @@ impl Workspaces {
     }
 
     pub async fn get(&self, id: &str) -> Result<WorkspaceEntry> {
-        let entry = registered_entry(&*self.entries.read().await, id)?.clone();
-        hydrate_entry(entry, &self.config.read().await.workspace_roots)
+        let config = self.config.read().await;
+        hydrate_entry(registered_entry(&config, id)?.clone(), &config.workspace_roots)
     }
 
     /// The current registration, or a revision-zero placeholder for a folder
@@ -896,7 +889,6 @@ impl Workspaces {
             }
         }
         let guarded = guard.await;
-        let entries = self.entries.read().await;
         let mut config = self.config.write().await;
         if let Some(action) = &action {
             if let Some(receipt) = action.receipt(&config, workspace_id)? {
@@ -904,7 +896,7 @@ impl Workspaces {
             }
         }
         guarded?;
-        let entry = registered_entry(&entries, workspace_id)?;
+        let entry = registered_entry(&config, workspace_id)?;
         let current = existing_or_unregistered(&config, workspace_id);
         if current.revision != expected_revision {
             anyhow::bail!(
@@ -977,7 +969,6 @@ impl Workspaces {
         &self,
         executor_workspace_id: &str,
     ) -> Result<Vec<WorkspaceInfo>> {
-        let entries = self.entries.read().await;
         let config = self.config.read().await;
         let executor = config
             .agent_spaces
@@ -994,9 +985,7 @@ impl Workspaces {
             crate::agent_space::schedulable_children(&config.agent_spaces, executor_workspace_id)
                 .into_iter()
                 .filter_map(|space| {
-                    entries
-                        .get(&space.workspace_id)
-                        .filter(|entry| !entry.removed)
+                    registered_entry(&config, &space.workspace_id).ok()
                         .map(|entry| self.describe_with_space(entry, &config))
                 })
                 .collect(),
@@ -1112,10 +1101,8 @@ impl Workspaces {
             .await;
         }
         let _ = self.register_scanned_parents(&links).await;
-        let entries = self.entries.read().await;
         let config = self.config.read().await;
-        Ok(entries
-            .get(&info.id)
+        Ok(workspace_entry(&config, &info.id)
             .map(|entry| self.describe_with_space(entry, &config))
             .unwrap_or(info))
     }
@@ -1207,14 +1194,13 @@ impl Workspaces {
         // not to whichever folder happens to be listed first and not to the
         // file path as a third identity. Opening that directory and opening
         // the file are the same project.
-        let mut entries = self.entries.write().await;
         let mut config = self.config.write().await;
         let mut next = config.clone();
         let mut candidate = candidate;
         for folder in &mut candidate.folders {
             folder.root_handle = next.ensure_workspace_root(&folder.root);
         }
-        let catalog_changed = if let Some(existing) = existing_project(&entries, &candidate) {
+        let catalog_changed = if let Some(existing) = existing_project(&config.workspaces, &candidate) {
             anyhow::ensure!(
                 restore_removed || !existing.removed,
                 "workspace was removed during discovery"
@@ -1231,32 +1217,28 @@ impl Workspaces {
                 || existing.name != candidate.name
                 || existing.is_git_repo != candidate.is_git_repo
         } else {
-            next.workspaces.push(candidate.clone());
             true
         };
-        self.commit_project(&mut entries, &mut config, next, candidate, catalog_changed)
+        self.commit_project(&mut config, next, candidate, catalog_changed)
     }
 
     fn commit_project(
         &self,
-        entries: &mut HashMap<String, WorkspaceEntry>,
         config: &mut Config,
         mut next: Config,
         entry: WorkspaceEntry,
         catalog_changed: bool,
     ) -> Result<WorkspaceInfo> {
-        let saved = next
-            .workspaces
-            .iter_mut()
-            .find(|saved| saved.id == entry.id)
-            .ok_or_else(|| anyhow!("workspace {} is missing from config", entry.id))?;
-        *saved = entry.clone();
+        if let Some(saved) = next.workspaces.iter_mut().find(|saved| saved.id == entry.id) {
+            *saved = entry.clone();
+        } else {
+            next.workspaces.push(entry.clone());
+        }
         if catalog_changed {
             next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
         }
         config.commit(&self.config_path, next, &self.projection, || {
             attach_project_home(&self.homes, &entry);
-            entries.insert(entry.id.clone(), entry.clone());
         })?;
         Ok(self.describe_with_space(&entry, config))
     }
@@ -1266,8 +1248,8 @@ impl Workspaces {
     pub async fn add_root(&self, id: &str, requested: &Path) -> Result<WorkspaceInfo> {
         let root = crate::guest_paths::guest_path(requested).canonicalize()?;
         anyhow::ensure!(root.is_dir(), "the new root must be a directory");
-        let mut entries = self.entries.write().await;
-        let existing = registered_entry(&entries, id)?.clone();
+        let mut config = self.config.write().await;
+        let existing = registered_entry(&config, id)?.clone();
         let path = existing
             .workspace_file
             .as_ref()
@@ -1314,7 +1296,6 @@ impl Workspaces {
         let mut updated = parse_code_workspace(path, &body)?;
         updated.id = existing.id.clone();
         updated.name = existing.name.clone();
-        let mut config = self.config.write().await;
         let mut next = config.clone();
         for folder in &mut updated.folders {
             folder.root_handle = next.ensure_workspace_root(&folder.root);
@@ -1323,7 +1304,7 @@ impl Workspaces {
         if body != original {
             replace_workspace_file(path, &original, &body)?;
         }
-        let committed = self.commit_project(&mut entries, &mut config, next, updated, catalog_changed);
+        let committed = self.commit_project(&mut config, next, updated, catalog_changed);
         if committed.is_err() && body != original {
             replace_workspace_file(path, &body, &original)
                 .context("registry save failed; workspace file rollback also failed")?;
@@ -1333,33 +1314,28 @@ impl Workspaces {
 
     /// Snapshot the active registration subtree before checking session activity.
     pub async fn removal_plan(&self, id: &str) -> Result<Vec<String>> {
-        let entries = self.entries.read().await;
         let config = self.config.read().await;
-        removal_ids(&entries, &config, id, false)
+        removal_ids(&config, id, false)
     }
 
     /// Commit an activity-checked subtree in one durable config write. A changed
     /// tree must be checked again; never silently remove a newly added member.
     /// On retry, report the retired branch without including reopened members.
     pub async fn remove_planned(&self, id: &str, checked: &[String]) -> Result<Vec<String>> {
-        let mut entries = self.entries.write().await;
         let mut config = self.config.write().await;
-        let planned = removal_ids(&entries, &config, id, true)?;
-        if planned
-            .iter()
-            .any(|id| entries.get(id).is_some_and(|entry| !entry.removed))
+        let planned = removal_ids(&config, id, true)?;
+        if planned.iter().any(|id| registered_entry(&config, id).is_ok())
         {
             if planned != checked {
                 anyhow::bail!("project membership changed; refresh and retry removal");
             }
-            self.commit_removal(&mut entries, &mut config, &planned, false)?;
+            self.commit_removal(&mut config, &planned, false)?;
         }
         Ok(planned)
     }
 
     fn commit_removal(
         &self,
-        entries: &mut HashMap<String, WorkspaceEntry>,
         config: &mut Config,
         removed: &[String],
         discard_registrations: bool,
@@ -1379,9 +1355,6 @@ impl Workspaces {
         next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
         config.commit(&self.config_path, next, &self.projection, || {
             for id in removed {
-                if let Some(entry) = entries.get_mut(id) {
-                    entry.removed = true;
-                }
                 self.homes.detach(id);
             }
         })
@@ -1392,15 +1365,12 @@ impl Workspaces {
     /// [`lineage`]. Returns the registered subtree it covers.
     pub async fn set_terminated(&self, id: &str, terminated: bool) -> Result<Vec<String>> {
         let (planned, line, ancestor) = {
-            let entries = self.entries.read().await;
             let config = self.config.read().await;
-            let planned = removal_ids(&entries, &config, id, false)?;
+            let planned = removal_ids(&config, id, false)?;
             let line = lineage(&config, id);
             let ancestor = terminated_by(line.get(1..).unwrap_or_default(), read_termination).map(
                 |(by, _)| {
-                    let name = entries
-                        .get(&by)
-                        .map_or(by.clone(), |entry| entry.name.clone());
+                    let name = workspace_entry(&config, &by).map_or(by.clone(), |entry| entry.name.clone());
                     (by, name)
                 },
             );
@@ -1453,79 +1423,66 @@ impl Workspaces {
             return Err(anyhow!("workspace name cannot be empty"));
         }
 
-        let mut entries = self.entries.write().await;
-        let entry = registered_entry(&entries, id)?;
+        let mut config = self.config.write().await;
+        let entry = registered_entry(&config, id)?;
         if entry.name == name {
-            let config = self.config.read().await;
             return Ok(self.describe_with_space(entry, &config));
         }
         let mut updated = entry.clone();
         updated.name = name;
 
-        let mut config = self.config.write().await;
         let next = config.clone();
-        self.commit_project(&mut entries, &mut config, next, updated, true)
+        self.commit_project(&mut config, next, updated, true)
     }
 
     /// One directory is one project. A leftover folder entry and a
     /// `.code-workspace` file that lives in that folder used to be two ids;
     /// keep the file entry (it already has the richer view) and tombstone the
     /// rest so the sidebar stops listing the same project twice.
-    async fn collapse_same_directory_projects(
-        &self,
-        entries: &mut HashMap<String, WorkspaceEntry>,
-    ) {
-        let mut groups: HashMap<PathBuf, Vec<String>> = HashMap::new();
-        for entry in entries.values().filter(|entry| !entry.removed) {
+    fn collapse_same_directory_projects(&self, config: &mut Config) {
+        let mut groups: HashMap<PathBuf, Vec<&WorkspaceEntry>> = HashMap::new();
+        for entry in config.workspaces.iter().filter(|entry| !entry.removed) {
             groups
                 .entry(project_directory(entry))
                 .or_default()
-                .push(entry.id.clone());
+                .push(entry);
         }
         let extras: Vec<String> = groups
             .into_values()
             .filter(|ids| ids.len() > 1)
-            .flat_map(|mut ids| {
-                ids.sort();
-                let keep = ids
-                    .iter()
-                    .find(|id| {
-                        entries
-                            .get(*id)
-                            .is_some_and(|entry| entry.workspace_file.is_some())
-                    })
-                    .cloned()
-                    .unwrap_or_else(|| ids[0].clone());
-                ids.into_iter().filter(move |id| id != &keep)
+            .flat_map(|mut projects| {
+                projects.sort_by_key(|entry| (entry.workspace_file.is_none(), entry.id.as_str()));
+                projects.into_iter().skip(1).map(|entry| entry.id.clone())
             })
             .collect();
         if extras.is_empty() {
             return;
         }
 
-        let mut config = self.config.write().await;
-        if let Err(error) = self.commit_removal(entries, &mut config, &extras, false) {
+        if let Err(error) = self.commit_removal(config, &extras, false) {
             tracing::warn!(%error, "could not reconcile duplicate workspace registrations");
         }
     }
 }
 
-fn registered_entry<'a>(entries: &'a HashMap<String, WorkspaceEntry>, id: &str) -> Result<&'a WorkspaceEntry> {
-    entries.get(id).filter(|entry| !entry.removed)
+fn workspace_entry<'a>(config: &'a Config, id: &str) -> Option<&'a WorkspaceEntry> {
+    config.workspaces.iter().find(|entry| entry.id == id)
+}
+
+fn registered_entry<'a>(config: &'a Config, id: &str) -> Result<&'a WorkspaceEntry> {
+    workspace_entry(config, id).filter(|entry| !entry.removed)
         .ok_or_else(|| anyhow!("no such workspace: {id}"))
 }
 
 fn removal_ids(
-    entries: &HashMap<String, WorkspaceEntry>,
     config: &Config,
     id: &str,
     include_removed: bool,
 ) -> Result<Vec<String>> {
-    let root = entries
-        .get(id)
-        .ok_or_else(|| anyhow!("no such workspace: {id}"))?;
+    let root = workspace_entry(config, id).ok_or_else(|| anyhow!("no such workspace: {id}"))?;
     let mut ids = BTreeSet::from([id.to_owned()]);
     if !root.removed || include_removed {
+        let retired: HashMap<_, _> = config.workspaces.iter().map(|entry| (entry.id.as_str(), entry.removed)).collect();
         loop {
             let previous = ids.len();
             for space in &config.agent_spaces {
@@ -1533,9 +1490,7 @@ fn removal_ids(
                     .parent_workspace_id
                     .as_ref()
                     .is_some_and(|parent| ids.contains(parent))
-                    && entries
-                        .get(&space.workspace_id)
-                        .is_some_and(|child| child.removed == root.removed)
+                    && retired.get(space.workspace_id.as_str()) == Some(&root.removed)
                 {
                     ids.insert(space.workspace_id.clone());
                 }
@@ -1555,7 +1510,7 @@ pub(crate) fn lineage(config: &Config, id: &str) -> Vec<(String, PathBuf)> {
     let mut lineage = Vec::new();
     let mut current = id;
     while lineage.len() <= config.agent_spaces.len() {
-        let Some(entry) = config.workspaces.iter().find(|entry| entry.id == current) else {
+        let Some(entry) = workspace_entry(config, current) else {
             break;
         };
         if !lineage.is_empty() && entry.removed {
@@ -2139,11 +2094,10 @@ fn attach_project_home(homes: &WorkspaceHomes, entry: &WorkspaceEntry) {
 }
 
 fn existing_project<'a>(
-    entries: &'a HashMap<String, WorkspaceEntry>,
+    entries: &'a [WorkspaceEntry],
     candidate: &WorkspaceEntry,
 ) -> Option<&'a WorkspaceEntry> {
-    entries
-        .values()
+    entries.iter()
         .filter(|entry| same_project_source(entry, candidate))
         .min_by_key(|entry| {
             (
@@ -2634,6 +2588,20 @@ mod tests {
         assert!(spaces.list().await.is_empty());
         assert!(config.read().await.workspaces.is_empty());
         assert_eq!(spaces.catalog().await.revision, 0);
+
+        let observer = Workspaces::new(config, spaces.config_path.clone(), spaces.homes.clone());
+        let opened = spaces.open(&project, Some("saved".into())).await.unwrap();
+        assert_eq!(observer.catalog().await.revision, 1);
+        assert_eq!(observer.get(&opened.id).await.unwrap().name, "saved");
+
+        crate::config::fail_next_private_save(&spaces.config_path);
+        assert!(spaces.rename(&opened.id, "unsaved").await.is_err());
+        assert_eq!(observer.catalog().await.revision, 1);
+        assert_eq!(observer.list().await[0].name, "saved");
+
+        spaces.rename(&opened.id, "confirmed").await.unwrap();
+        assert_eq!(observer.catalog().await.revision, 2);
+        assert_eq!(observer.get(&opened.id).await.unwrap().name, "confirmed");
     }
 
     #[tokio::test]
