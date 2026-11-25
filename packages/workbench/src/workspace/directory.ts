@@ -4,14 +4,12 @@ import type { Client, ClientOptions } from "../protocol/client";
 import { accessDenied, type MachineConnections, type MachineSource } from "../protocol/machine-connections";
 import { MachineScopeSet, sourceError as classify, sourceReady as machineReady, type ScopeSource, type SourceStatus, type SourceState } from "../protocol/machine-scopes";
 import { readPages, readSessionPages } from "../protocol/scopes";
-import { forgetScope, onScopeCachesCleared, persistScope, restoreScope, scopeCacheEpoch, scopeCacheKey, type ScopeCache, type ScopeObjects } from "../protocol/scope-cache";
+import { forgetScope, identifyScopeCache, newerConfirmedObject, onScopeCachesCleared, persistScope, restoreScope, scopeCacheEpoch, scopeCacheKey, type ScopeCache, type ScopeObjects } from "../protocol/scope-cache";
 
 export type SummarySource = MachineSource;
 export type SummaryState = SourceState;
 export interface MachineSummary extends SourceStatus {
   catalogRevision?: number;
-  catalogGeneration?: number;
-  daemonInstanceId?: string;
   catalogErrors?: CatalogScopeError[];
   version?: string;
   nextCursor?: string | null;
@@ -81,10 +79,11 @@ export async function readWorkspaceHistory(client: Client, workspaceId: string, 
 
 interface SourceRow extends MachineSummary, ScopeSource {
   cache?: ScopeCache;
+  generation?: symbol;
   dirty?: boolean;
 }
 
-function summaryOf({ cache: _cache, watch: _watch, retry: _retry, attempted: _attempted, hydrated: _hydrated, dirty: _dirty, ...row }: SourceRow): MachineSummary {
+function summaryOf({ cache: _cache, generation: _generation, watch: _watch, retry: _retry, attempted: _attempted, hydrated: _hydrated, dirty: _dirty, ...row }: SourceRow): MachineSummary {
   return row;
 }
 export const sessionObject = (workspace: string, session: string) => JSON.stringify(["session", workspace, session]);
@@ -205,7 +204,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
   }
   protected unbound(client: Client): void { clientSources.delete(client); }
   protected freeze(row: SourceRow, refreshing = false): void {
-    row.catalogGeneration = (row.catalogGeneration ?? 0) + 1;
+    row.generation = Symbol();
     row.refreshing = refreshing;
     row.cached = Boolean(row.updatedAt);
     this.unconfirm(row);
@@ -276,7 +275,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
       current: summaryOf(row),
       confirm: (summary, revision, version) => {
         if (!this.canPublish(row) || row.watch?.client !== client ||
-            row.daemonInstanceId !== client.identity?.daemonInstanceId || revision < (row.catalogRevision ?? 0)) return false;
+            cache.instance !== client.identity?.daemonInstanceId || revision < Number(cache.version ?? 0)) return false;
         const key = sessionObject(summary.workspaceId, summary.id);
         const observed = cache.observed ??= new Map();
         if (revision <= (observed.get(key)?.revision ?? -1)) return false;
@@ -291,11 +290,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
       history: (id, complete, signal) => this.history(row, client, id, complete, signal),
     });
     const updateIdentity = () => {
-      if (row.daemonInstanceId && row.daemonInstanceId !== client.identity?.daemonInstanceId) {
-        row.nextCursor = null;
-        cache.confirmedReads = cache.observed = undefined;
-      }
-      row.daemonInstanceId = client.identity?.daemonInstanceId;
+      if (identifyScopeCache(cache, client.identity?.daemonInstanceId)) row.nextCursor = null;
       row.version = client.identity?.daemonVersion;
     };
     updateIdentity();
@@ -310,7 +305,6 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
           if (op.op === "put" && !matchesObject(op.key, op.value)) throw new Error("invalid summary object identity");
         }
         if (first) {
-          updateIdentity();
           previousPage = cache.objects.get(pageObject);
           removedWorkspaces = false;
         }
@@ -332,6 +326,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
           this.emit();
           return;
         }
+        updateIdentity();
         this.freeze(row, !error && client.connectionState === "ready");
         if (error && client.connectionState === "ready") row.state=classify(error);
         this.emit();
@@ -339,7 +334,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
     });
     const stop = scope.subscribe((objects, initial) => {
       if (!this.canPublish(row) || row.watch?.client !== client) return;
-      if (initial) row.catalogGeneration = (row.catalogGeneration ?? 0) + 1;
+      if (initial) row.generation = Symbol();
       row.catalogRevision = revision;
       const page = objects.get(pageObject);
       if (initial || row.nextCursor === (previousPage ?? null)) {
@@ -369,8 +364,8 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
     for (let attempt = 0; attempt < 3; attempt++) {
       const row = this.source(target);
       if (!row || !this.canPublish(row) || !wanted()) throw new DOMException("Cancelled", "AbortError");
-      const generation = row.catalogGeneration, revision = row.catalogRevision;
       const cache = cacheOf(row);
+      const generation = row.generation, version = cache.version;
       const views = requests.map(({ workspaceId, cursor, limit }) => {
         const key = JSON.stringify([workspaceId, cursor, limit, this.catalog.includeArchived ?? false]);
         const cached = cache.confirmedReads?.[key];
@@ -382,8 +377,8 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
         return view ? { ...request, ifNoneMatch: view.version } : request;
       }), this.catalog.includeArchived ?? false);
       if (!this.canPublish(row) || !wanted()) throw new DOMException("Cancelled", "AbortError");
-      if (generation !== row.catalogGeneration || revision !== row.catalogRevision ||
-          pages.some(page => !page.error && (page.catalogRevision ?? -1) < (revision ?? 0))) continue;
+      if (generation !== row.generation || version !== cache.version ||
+          pages.some(page => !page.error && (page.catalogRevision ?? -1) < Number(version ?? 0))) continue;
 
       const objects = new Map(cache.objects);
       const confirmedReads = { ...cache.confirmedReads };
@@ -391,10 +386,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
         if (page.error) continue;
         const keys = page.rows.map(item => {
           const key = sessionObject(item.summary.workspaceId, item.summary.id);
-          if ((cache.observed?.get(key)?.revision ?? 0) <= (page.catalogRevision ?? 0)) {
-            objects.set(key, item);
-            cache.observed?.delete(key);
-          }
+          objects.set(key, newerConfirmedObject(cache, key, page.catalogRevision ?? 0) ?? item);
           return key;
         });
         const { key, known } = views[index]!;

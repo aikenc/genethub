@@ -5,9 +5,26 @@ export type ScopeObjects = ReadonlyMap<string, unknown>;
 
 export interface ScopeCache {
   objects: ScopeObjects;
+  instance?: string;
+  version?: string;
   recoverObjects?: boolean;
   observed?: Map<string, { revision: number; at: number }>;
   confirmedReads?: Record<string, { version: string; keys: string[] }>;
+}
+
+export function identifyScopeCache(cache: ScopeCache, instance?: string): boolean {
+  if (!instance || cache.instance === instance) return false;
+  const replaced = cache.instance !== undefined;
+  cache.instance = instance;
+  if (replaced) cache.version = cache.observed = cache.confirmedReads = undefined;
+  return replaced;
+}
+
+export function newerConfirmedObject(cache: ScopeCache, key: string, revision: number) {
+  const observed = cache.observed?.get(key);
+  const retained = observed && observed.revision > revision ? cache.objects.get(key) : undefined;
+  if (retained === undefined) cache.observed?.delete(key);
+  return retained;
 }
 
 export function sourceRecords<T>(initial: T) {

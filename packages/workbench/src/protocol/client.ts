@@ -1,4 +1,4 @@
-import { cachedRecovery, type ScopeCache } from "./scope-cache";
+import { cachedRecovery, identifyScopeCache, newerConfirmedObject, type ScopeCache } from "./scope-cache";
 import type {
   BlobPayload,
   BlobRead,
@@ -496,8 +496,6 @@ export class Client {
       const problem = error instanceof Error ? error.message : String(error);
       for (const observer of entry.listeners) this.callListener(() => observer.error?.(problem));
     };
-    let known: string | null = null;
-    let instance: string | undefined;
     let active: { stop(error: Error): void; pending: Promise<void> | null } | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let delay = 250;
@@ -533,13 +531,8 @@ export class Client {
       this.callListener(unavailable);
       if (active !== attempt) return;
       const run = async () => {
-        const current = this.identity?.daemonInstanceId;
-        if (instance !== undefined && instance !== current) {
-          known = null;
-          entry.cache.observed = undefined;
-          entry.cache.confirmedReads = undefined;
-        }
-        instance = current;
+        identifyScopeCache(entry.cache, this.identity?.daemonInstanceId);
+        const known = entry.cache.version ?? null;
         const recovery = entry.cache.recoverObjects ? cachedRecovery(entry.cache.objects) : undefined;
         const knownItems = recovery?.known, cached = recovery?.retained ?? entry.cache.objects;
         const body = encoder.encode(JSON.stringify({
@@ -579,14 +572,12 @@ export class Client {
               baseVersion: batch.baseVersion ?? null, complete: batch.complete, responseBytes: bytes,
             });
             if (confirmed) {
-              const observed = entry.cache.observed;
-              for (const [key, hint] of observed ?? []) {
-                const value = entry.cache.objects.get(key);
-                if (hint.revision > Number(batch.version) && value !== undefined) confirmed.set(key, value);
-                else observed?.delete(key);
+              for (const key of entry.cache.observed?.keys() ?? []) {
+                const value = newerConfirmedObject(entry.cache, key, Number(batch.version));
+                if (value !== undefined) confirmed.set(key, value);
               }
               entry.value = confirmed.has("error") ? undefined : scopeValue(scope, confirmed);
-              known = batch.version;
+              entry.cache.version = batch.version;
               entry.cache.objects = confirmed;
               entry.confirmed = true;
               for (const observer of entry.listeners) this.notifyScope(observer, entry, initial);
