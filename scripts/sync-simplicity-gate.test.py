@@ -346,6 +346,44 @@ async fn handle() {
         measured["lines.daemon-state"] += 1
         self.assertTrue(any(not row["ok"] for row in gate.evaluate(BUDGET, measured, "check")))
 
+    def test_metadata_writer_can_delegate_directly_to_the_checked_commit(self):
+        store = b"""
+fn save_meta() {
+    self.save_meta_checked(meta, || Ok(()))
+}
+fn save_meta_checked() {
+    self.summary_source.commit_confirmed()?;
+}
+fn apply_home() {
+    install_confirmed();
+}
+"""
+        self.assertTrue(self.audit(**{gate.SESSION_STORE: store})["session-metadata"]["ok"])
+
+    def test_metadata_delegation_cannot_hide_an_independent_publisher(self):
+        store = b"""
+fn save_meta() {
+    self.save_meta_checked(meta, || Ok(()))
+}
+fn save_meta_checked() {
+    self.summary_source.commit_confirmed()?;
+}
+fn apply_home() {
+    install_confirmed();
+}
+"""
+        reintroduced = b"self.summary_source.invalidate();"
+        entry, checked = store.split(b"fn save_meta_checked()")
+        for alternate in (
+            entry.replace(b"    self.save_meta_checked", b"    " + reintroduced + b"\n    self.save_meta_checked")
+                + b"fn save_meta_checked()" + checked,
+            store.replace(b"self.summary_source.commit_confirmed()?;", reintroduced),
+            store.replace(b"    self.summary_source.commit_confirmed()?;", b"    " + reintroduced
+                          + b"\n    self.summary_source.commit_confirmed()?;"),
+        ):
+            with self.subTest(alternate=alternate):
+                self.assertFalse(self.audit(**{gate.SESSION_STORE: alternate})["session-metadata"]["ok"])
+
     def test_reintroduced_directory_publisher_fails_review(self):
         after = self.audit(**{gate.SESSION_STORE: b"""
 fn save_meta() {

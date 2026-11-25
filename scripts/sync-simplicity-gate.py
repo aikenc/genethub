@@ -483,6 +483,8 @@ def ownership_report(read_source):
     details = body(SESSION_MANAGER, "metadata_summary")
     changes = body(SESSION_MANAGER, "changes")
     writer = body(SESSION_STORE, "save_meta")
+    if re.fullmatch(r"\s*self\.save_meta_checked\(meta,\s*\|\|\s*Ok\(\(\)\)\)\s*", writer):
+        writer = body(SESSION_STORE, "save_meta_checked")
     reconcile = body(SESSION_STORE, "apply_home")
     commit = body(OBJECT_STORE, "commit_confirmed")
     workbench = production(WORKBENCH_STATE)
