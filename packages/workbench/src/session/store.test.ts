@@ -1,8 +1,9 @@
+import type { TimelineUpdate } from "../protocol/client";
 import { fixtureTimeline } from "../fixtures/timeline";
 import { normalizeAgentPreferences, resolveTagRoute } from "./capability-preferences";
 import { fixtureAgentInventory, publishWorkspaceFixture, setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
 import { fixtureSessionPage } from "../protocol/fake-socket";
-import type { AgentInfo, AgentSelectionPreferences, SequencedEvent, SessionSnapshot, SessionSummary, WorkspaceInfo } from "@genehub/proto";
+import type { AgentInfo, AgentSelectionPreferences, SessionSnapshot, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Client } from "../protocol/client";
@@ -35,7 +36,7 @@ const SESSION: SessionSummary = {
 };
 
 function stubClient() {
-  let onEvent: ((event: SequencedEvent) => void) | null = null;
+  let onEvent: ((event: TimelineUpdate) => void) | null = null;
   let onSummary: ((summary: SessionSummary) => void) | undefined;
   const client = {
     watchScope: (scope: string) => ({
@@ -64,7 +65,7 @@ function stubClient() {
   fixtureAgentInventory(client);
   return {
     client,
-    fire: (event: SequencedEvent) => onEvent?.(event),
+    fire: (event: TimelineUpdate) => onEvent?.(event),
     publishSummary: (patch: Partial<SessionSummary>) => onSummary?.({ ...SESSION, ...patch }),
   };
 }
@@ -415,7 +416,7 @@ describe("a message that has been sent and not yet confirmed", () => {
   const handedOver = () => new Promise((resolve) => setTimeout(resolve, 0));
 
   function sendingClient() {
-    let onEvent: ((event: SequencedEvent) => void) | null = null;
+    let onEvent: ((event: TimelineUpdate) => void) | null = null;
     const calls: { request: { type: string; payload?: { text?: string; messageId?: string } }; settle: ReturnType<typeof deferred<unknown>> }[] = [];
     const submit = (request: { type: string; payload?: { text?: string; messageId?: string } }) => {
       const settle = deferred<unknown>();
@@ -428,7 +429,7 @@ describe("a message that has been sent and not yet confirmed", () => {
       act(type: string, payload: { text?: string; messageId?: string }) { return submit({ type, payload }); },
       stream: fixtureTimeline(async (
         _sessionId: string,
-        handlers: { onEvent: (event: SequencedEvent) => void },
+        handlers: { onEvent: (event: TimelineUpdate) => void },
       ) => {
         onEvent = handlers.onEvent;
         return {
@@ -445,7 +446,7 @@ describe("a message that has been sent and not yet confirmed", () => {
       client, pending,
       calls,
       sends: () => calls.filter((call) => call.request.type === "session.send"),
-      fire: (event: SequencedEvent) => onEvent?.(event),
+      fire: (event: TimelineUpdate) => onEvent?.(event),
     };
   }
 
@@ -470,7 +471,7 @@ describe("a message that has been sent and not yet confirmed", () => {
         turnId: "t1",
         item: { type: "userMessage", id: sends()[0]!.request.payload!.messageId, text: "重构存储层", attachments: [] },
       },
-    } as unknown as SequencedEvent);
+    } as unknown as TimelineUpdate);
     expect(pending()).toHaveLength(0);
     expect(useWorkbench.getState().timeline.items).toHaveLength(1);
     expect(useWorkbench.getState().timeline.status).toBe("running");
@@ -854,12 +855,12 @@ describe("opening a session that belongs to another project", () => {
     const second: SessionSummary = { ...SESSION, id: "s2" };
     let releaseFirst!: (value: {
       snapshot: unknown;
-      replayed: SequencedEvent[];
+      replayed: TimelineUpdate[];
       reset: boolean;
     }) => void;
     const first = new Promise<{
       snapshot: unknown;
-      replayed: SequencedEvent[];
+      replayed: TimelineUpdate[];
       reset: boolean;
     }>((resolve) => {
       releaseFirst = resolve;
@@ -2368,15 +2369,15 @@ describe("asking the machine about rounds", () => {
   });
 
   it("owes one more read after a burst, not one per event in it", async () => {
-    let onEvent: ((event: SequencedEvent) => void) | null = null;
-    const fire = (event: SequencedEvent) => onEvent?.(event);
+    let onEvent: ((event: TimelineUpdate) => void) | null = null;
+    const fire = (event: TimelineUpdate) => onEvent?.(event);
     let asked = 0;
     const held: (() => void)[] = [];
     let holding = true;
     const client = {
       stream: fixtureTimeline(async (
         _sessionId: string,
-        handlers: { onEvent: (event: SequencedEvent) => void },
+        handlers: { onEvent: (event: TimelineUpdate) => void },
       ) => {
         onEvent = handlers.onEvent;
         return {
@@ -2407,7 +2408,7 @@ describe("asking the machine about rounds", () => {
             turnId: "t1",
             item: { type: "toolCall", id: `tool${seq}`, name: "shell", status: "ok" },
           },
-        } as unknown as SequencedEvent);
+        } as unknown as TimelineUpdate);
         await vi.advanceTimersByTimeAsync(300);
       }
 
@@ -2869,7 +2870,7 @@ describe("a reconnect the daemon could not fill in", () => {
       stream: fixtureTimeline(async (
         _sessionId: string,
         handlers: {
-          onEvent: (event: SequencedEvent) => void;
+          onEvent: (event: TimelineUpdate) => void;
           onResync: (snapshot: SessionSnapshot) => void;
         },
       ) => {

@@ -4,7 +4,8 @@ import { act } from "../../framework/drivers/client.ts";
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { SequencedEvent, SessionRoundPage, SessionSnapshot } from "@genehub/proto";
+import type { SessionRoundPage, SessionSnapshot } from "@genehub/proto";
+import type { TimelineUpdate } from "@genehub/workbench/client";
 import { defineSpecialty, readAllSessions, readBlob, readTrunk, type CaseContext } from "../../framework/public.ts";
 
 type Client = Awaited<ReturnType<CaseContext["flows"]["main"]["openSecondClient"]>>;
@@ -34,7 +35,7 @@ for(const profile of profiles)defineSpecialty({
   // Use the durable snapshot for recovery and track each live update once.
   const observe=async(client:Client,session:string)=>{
     const events:Entry["events"]=[], seen=new Map<number,string>();
-    const append=(event:SequencedEvent)=>{
+    const append=(event:TimelineUpdate)=>{
       const encoded=JSON.stringify(event), previous=seen.get(event.seq);
       t.assertions.assert(previous===undefined||previous===encoded,"a live update changed an observed sequence");
       if(previous!==undefined)return;

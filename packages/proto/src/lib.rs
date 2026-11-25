@@ -298,26 +298,16 @@ mod tests {
 
     #[test]
     fn session_events_survive_a_round_trip() {
-        round_trip(SequencedEvent {
-            seq: 7,
-            session_id: "s".into(),
-            event: SessionEvent::ItemDelta {
-                turn_id: "t".into(),
-                item_id: "i".into(),
-                delta: ItemDelta::Text {
-                    delta: "chunk".into(),
-                },
-            },
+        round_trip(SessionEvent::ItemDelta {
+            turn_id: "t".into(),
+            item_id: "i".into(),
+            delta: ItemDelta::Text { delta: "chunk".into() },
         });
-        round_trip(SequencedEvent {
-            seq: 8,
-            session_id: "s".into(),
-            event: SessionEvent::TurnFailed {
-                turn_id: "t".into(),
-                error: TurnError {
-                    code: TurnErrorCode::MissingCredentials,
-                    message: "no api key configured".into(),
-                },
+        round_trip(SessionEvent::TurnFailed {
+            turn_id: "t".into(),
+            error: TurnError {
+                code: TurnErrorCode::MissingCredentials,
+                message: "no api key configured".into(),
             },
         });
     }

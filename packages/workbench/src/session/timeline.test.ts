@@ -2,7 +2,7 @@ import type { SessionEvent, SessionSnapshot, TimelineItem } from "@genehub/proto
 import { describe, expect, it } from "vitest";
 
 import { idleTimelineScroll, showsReturnToBottom, trackTimelineScroll } from "./TimelineView";
-import { apply, applySequenced, assistantText, emptyTimeline, fromSnapshot } from "./timeline";
+import { apply, assistantText, emptyTimeline, fromSnapshot } from "./timeline";
 
 function run(events: SessionEvent[]) {
   return events.reduce(apply, emptyTimeline());
@@ -340,7 +340,6 @@ describe("the session timeline", () => {
     // durable fact the composer needs in order to keep showing Stop.
     expect(state.activeTurn).toBeNull();
     expect(state.status).toBe("waiting");
-    expect(state.seq).toBe(42);
   });
 
   it("keeps process cards already on screen when a reset snapshot has no expanded round", () => {
@@ -402,23 +401,6 @@ describe("the session timeline", () => {
     expect(state.roundTrunks["r1:0"]?.summary.title).toBe("在做");
     expect(state.blobs.blob1?.value).toEqual({ text: "kept" });
     expect(state.items).toHaveLength(1);
-  });
-
-  it("refuses to go backwards when a replayed event is older than what it has", () => {
-    let state = emptyTimeline();
-    state = applySequenced(state, {
-      seq: 5,
-      sessionId: "s1",
-      event: { type: "item", turnId: "t1", item: bubble("a1", "newer") },
-    });
-    state = applySequenced(state, {
-      seq: 3,
-      sessionId: "s1",
-      event: { type: "item", turnId: "t1", item: bubble("a2", "older") },
-    });
-
-    expect(state.items.map((item) => item.id)).toEqual(["a1"]);
-    expect(state.seq).toBe(5);
   });
 
   it("keeps the first tool start when a completed replacement restamps now", () => {

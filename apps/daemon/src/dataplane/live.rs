@@ -1,38 +1,37 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use genehub_proto::{ErrorCode, ExchangeResponseHead, LiveOpen, SequencedEvent, SessionEvent};
+use genehub_proto::{ErrorCode, ExchangeResponseHead, LiveOpen, SessionEvent};
 use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::endpoint::{send_error, send_protocol_error, PeerServices, ServerStream};
 use crate::authz::StreamMethod;
 
-type Update = Arc<SequencedEvent>;
-pub(crate) type LiveReader = mpsc::Receiver<Update>;
+pub(crate) type LiveReader = mpsc::Receiver<Arc<SessionEvent>>;
 
 /// Live updates share one payload, and readers with full queues detach.
 #[derive(Default)]
-pub(crate) struct LiveFeed(Mutex<(u64, Vec<mpsc::Sender<Update>>)>);
+pub(crate) struct LiveFeed(Mutex<(u64, Vec<mpsc::Sender<Arc<SessionEvent>>>)>);
 
 impl LiveFeed {
     pub(crate) fn revision(&self) -> u64 {
         self.0.lock().expect("live feed").0
     }
 
-    pub(crate) fn subscribe(&self) -> LiveReader {
+    pub(crate) fn subscribe(&self) -> (u64, LiveReader) {
         let (writer, reader) = mpsc::channel(1024);
         let mut state = self.0.lock().expect("live feed");
         state.1.retain(|reader| !reader.is_closed());
         state.1.push(writer);
-        reader
+        (state.0, reader)
     }
 
-    pub(crate) fn emit(&self, session_id: String, event: SessionEvent) {
+    pub(crate) fn emit(&self, event: SessionEvent) {
         let mut state = self.0.lock().expect("live feed");
         state.0 += 1;
         if !state.1.is_empty() {
-            let update = Arc::new(SequencedEvent { seq: state.0, session_id, event });
+            let update = Arc::new(event);
             state.1.retain(|reader| reader.try_send(update.clone()).is_ok());
         }
     }
@@ -46,7 +45,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             return send_error(stream, 400, ErrorCode::BadRequest, "invalid live scope").await
         }
     };
-    let mut receiver = match services.state.sessions.open_live(&open.session_id).await {
+    let (base, mut receiver) = match services.state.sessions.open_live(&open.session_id).await {
         Ok(events) => events,
         Err(error) => {
             return send_protocol_error(stream, crate::router::protocol_failure(error)).await
@@ -67,7 +66,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     stream
         .respond(&ExchangeResponseHead {
             status: 200,
-            metadata: json!({"codec": "json-u32be"}),
+            metadata: json!({"codec": "json-u32be", "baseRevision": base, "sessionId": open.session_id}),
             body_length: None,
             error: None,
         })
@@ -89,14 +88,16 @@ mod tests {
     #[test]
     fn a_full_reader_is_detached_without_delaying_other_receivers() {
         let feed = LiveFeed::default();
-        let stalled = feed.subscribe();
-        let mut current = feed.subscribe();
+        let (base, stalled) = feed.subscribe();
+        let (_, mut current) = feed.subscribe();
+        assert_eq!(base, 0);
         for index in 1..=1025 {
-            feed.emit("s1".into(), SessionEvent::TitleChanged { title: index.to_string() });
-            assert_eq!(current.try_recv().unwrap().seq, index);
+            let event = SessionEvent::TitleChanged { title: index.to_string() };
+            feed.emit(event.clone());
+            assert_eq!(*current.try_recv().unwrap(), event);
         }
         assert!(stalled.is_closed());
         assert_eq!(feed.revision(), 1025);
-        assert!(matches!(feed.subscribe().try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(feed.subscribe().1.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     }
 }

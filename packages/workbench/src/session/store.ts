@@ -17,8 +17,8 @@ import type {
   RoundLayer,
   RoundTrunk,
   TrunkLocator,
-  SequencedEvent,
   SessionSnapshot,
+  SessionEvent,
   SessionNarrativePage,
   SessionImportListing,
   SessionDraft,
@@ -64,7 +64,7 @@ import {
 } from "./capability-preferences";
 import { forwardedFromNames } from "./forwardCapsule";
 import {
-  applySequenced,
+  apply,
   emptyTimeline,
   mergeHistoryItems,
   insertHistoryPage,
@@ -555,7 +555,7 @@ function patchTimeline(
   });
 }
 
-function endsATurn(type: SequencedEvent["event"]["type"]): boolean {
+function endsATurn(type: SessionEvent["type"]): boolean {
   return type === "turnCompleted" || type === "turnFailed" || type === "turnCanceled";
 }
 
@@ -1125,7 +1125,7 @@ return create<WorkbenchState>((set, get) => ({
         if (endsATurn(event.event.type) && readAgents(get().client).some((agent) => !canStartAgent(agent))) {
           void get().refreshAgents();
         }
-        set((state) => timelineUpdate(state, sessionId, applySequenced(timelineOf(state, sessionId), event)));
+        set((state) => timelineUpdate(state, sessionId, apply(timelineOf(state, sessionId), event.event)));
       },
       onResync: (snapshot) => {
         if (!ownsSelection()) return;

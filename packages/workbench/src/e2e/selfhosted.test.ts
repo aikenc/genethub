@@ -13,7 +13,7 @@ import type { PairedMachine } from "../devices/machines";
 import { Client, type WebSocketLike } from "../protocol/client";
 import { assetPreviewUrl, parseAssetPreviewPath } from "../preview/url";
 import {
-  applySequenced,
+  apply,
   assistantText,
   emptyTimeline,
 } from "../session/timeline";
@@ -247,7 +247,7 @@ describe.skipIf(
     await guest.stream({ method: "live", timeline: { sessionId },
       onEvent: (event) => {
         if (event.event.type === "itemDelta") deltas += 1;
-        timeline = applySequenced(timeline, event);
+        timeline = apply(timeline, event.event);
       },
       onResync: () => {},
     });

@@ -1501,14 +1501,6 @@ export type RuntimeAxisValue = { id: string, label: string, description?: string
 export type SearchMatch = { path: string, line?: number, preview: string, };
 
 /**
- * A sequenced event as delivered to clients.
- *
- * The sequence number is what makes gap-free reconnect possible: clients send
- * back the last `seq` they saw and the daemon replays from there.
- */
-export type SequencedEvent = { seq: number, sessionId: string, event: SessionEvent, };
-
-/**
  * One complete runtime destination for changing the Agent behind an existing
  * GeneHub Session. Unlike a Fork target it cannot change workspace identity:
  * the conversation stays put while its Agent-native context is reconstructed.

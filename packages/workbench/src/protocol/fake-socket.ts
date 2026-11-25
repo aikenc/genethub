@@ -6,7 +6,7 @@ import type {
   FileNode,
   PeerHello,
   ProtocolError,
-  SequencedEvent,
+  SessionEvent,
   SyncRead,
 } from "@genehub/proto";
 
@@ -158,14 +158,16 @@ export class FakeSocket implements WebSocketLike {
   }
 
   /** Answers an RPC captured by `lastOf`. */
-  reply(id: string, payload: ClientReply | undefined): void {
+  reply(id: string, payload: ClientReply | undefined, baseRevision?: number): void {
     const stream = this.streams.get(id);
     if (stream?.requestHead.method === "live" && payload?.type === "history") {
-      const source = [...this.live.values()].find(open => open.stream === stream);
-      if (!source) throw new Error("the client has not opened the session stream");
+      const [sessionId, source] = [...this.live].find(([, open]) => open.stream === stream) ?? [];
+      if (!source || !sessionId) throw new Error("the client has not opened the session stream");
       this.streams.delete(id);
       source.history = new Map([["snapshot", payload.data]]);
-      source.pending = stream.respond({ status: 200, metadata: { codec: "json-u32be" } });
+      source.pending = stream.respond({ status: 200, metadata: {
+        codec: "json-u32be", sessionId, baseRevision: baseRevision ?? payload.data.seq,
+      } });
       this.background(source.pending);
       return;
     }
@@ -213,7 +215,7 @@ export class FakeSocket implements WebSocketLike {
   }
 
   /** Pushes an event on the encrypted stream for this session. */
-  event(sessionId: string, event: SequencedEvent): void {
+  event(sessionId: string, event: SessionEvent): void {
     const source = this.live.get(sessionId);
     if (!source) throw new Error("the client has not opened the session stream");
     source.pending = source.pending.then(() => source.stream.write(lengthFrame(event)));

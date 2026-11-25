@@ -21,7 +21,7 @@ import { WebSocket } from "ws";
 
 import { Client, type WebSocketLike } from "../protocol/client";
 import {
-  applySequenced,
+  apply,
   assistantText,
   emptyTimeline,
   fromSnapshot,
@@ -175,7 +175,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       let timeline = emptyTimeline();
       const snapshot = await client.stream({ method: "live", timeline: { sessionId: session.id },
         onEvent: (event) => {
-          timeline = applySequenced(timeline, event);
+          timeline = apply(timeline, event.event);
         },
         onResync: () => {},
       });
@@ -220,7 +220,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       let timeline = emptyTimeline();
       await client.stream({ method: "live", timeline: { sessionId: session.id },
         onEvent: (event) => {
-          timeline = applySequenced(timeline, event);
+          timeline = apply(timeline, event.event);
         },
         onResync: () => {},
       });

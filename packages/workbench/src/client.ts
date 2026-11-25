@@ -30,6 +30,7 @@ export type {
   ProtocolDial,
   RtcState,
   TimelineStreamRequest,
+  TimelineUpdate,
   WebSocketLike,
 } from "./protocol/client";
 export type { DataStream } from "./dataplane";

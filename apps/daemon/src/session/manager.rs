@@ -2860,7 +2860,7 @@ impl SessionManager {
         Ok(payloads)
     }
 
-    pub(crate) async fn open_live(&self, session_id: &str) -> Result<LiveReader> {
+    pub(crate) async fn open_live(&self, session_id: &str) -> Result<(u64, LiveReader)> {
         Ok(self.live(session_id).await?.events.subscribe())
     }
 
@@ -5466,7 +5466,7 @@ impl Live {
         if !matches!(&event, SessionEvent::ItemDelta { .. } | SessionEvent::TurnProgress { .. }) {
             self.projection.invalidate();
         }
-        self.events.emit(session_id, event);
+        self.events.emit(event);
     }
 
     /// Opens or continues a round for a fresh `session.send`.
@@ -10655,10 +10655,11 @@ mod tests {
     #[tokio::test]
     async fn sequence_numbers_are_dense_and_start_at_one() {
         let (live, _store_dir) = live_session(meta());
-        let mut events = live.events.subscribe();
+        let (_, mut events) = live.events.subscribe();
         for index in 1..=3 {
             live.publish(SessionEvent::TurnStarted { turn_id: "t".into(), started_at_ms: 1 }).await;
-            assert_eq!(events.recv().await.unwrap().seq, index);
+            assert!(matches!(*events.recv().await.unwrap(), SessionEvent::TurnStarted { .. }));
+            assert_eq!(live.events.revision(), index);
         }
     }
 
@@ -11317,20 +11318,22 @@ mod tests {
         })
         .await;
 
-        let mut events = live.events.subscribe();
+        let (base, mut events) = live.events.subscribe();
+        assert_eq!(base, 1);
         assert!(matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         live.publish(SessionEvent::TurnStarted {
             turn_id: "current".into(),
             started_at_ms: 2,
         })
         .await;
-        assert_eq!(events.recv().await.unwrap().seq, 2);
+        assert!(matches!(&*events.recv().await.unwrap(), SessionEvent::TurnStarted { turn_id, .. } if turn_id == "current"));
+        assert_eq!(live.events.revision(), 2);
     }
 
     #[tokio::test]
     async fn usage_rides_along_on_turn_completion() {
         let (live, _store_dir) = live_session(meta());
-        let mut events = live.events.subscribe();
+        let (_, mut events) = live.events.subscribe();
         live.publish(SessionEvent::TurnCompleted {
                 turn_id: "t".into(),
                 usage: Usage {
@@ -11340,7 +11343,7 @@ mod tests {
                 fork_checkpoint: None,
             })
             .await;
-        match &events.recv().await.unwrap().event {
+        match &*events.recv().await.unwrap() {
             SessionEvent::TurnCompleted { usage, .. } => assert_eq!(usage.input_tokens, 10),
             other => panic!("unexpected {other:?}"),
         }
@@ -11370,7 +11373,7 @@ mod tests {
         execution.ready.send_replace(true);
         *live.execution.lock().await = Some(execution);
         let (agent_events, _) = broadcast::channel(64);
-        let mut seen = live.events.subscribe();
+        let (_, mut seen) = live.events.subscribe();
         let pump = tokio::spawn(pump_events(
             live.clone(),
             agent_events.subscribe(),
@@ -11383,7 +11386,7 @@ mod tests {
         }
         let mut wire = Vec::new();
         loop {
-            let event = seen.recv().await.expect("the pump is running").event.clone();
+            let event = seen.recv().await.expect("the pump is running").as_ref().clone();
             let ended = matches!(event, SessionEvent::TurnCompleted { .. });
             wire.push(event);
             if ended {
@@ -11767,7 +11770,7 @@ mod tests {
         runtime.block_on(async {
             let (live, _store_dir) = live_session(meta());
 
-            let mut events = live.events.subscribe();
+            let (_, mut events) = live.events.subscribe();
             let mut publishers = Vec::new();
             for n in 0..256 {
                 let live = live.clone();
@@ -11783,9 +11786,14 @@ mod tests {
                 publisher.await.expect("a publisher panicked");
             }
 
-            for expected in 1..=256 {
-                assert_eq!(events.try_recv().expect("live update missing").seq, expected);
-            }
+            let updates: HashSet<_> = (0..256).map(|_| {
+                match events.try_recv().expect("live update missing").as_ref() {
+                    SessionEvent::TurnProgress { turn_id, .. } => turn_id.clone(),
+                    other => panic!("unexpected update {other:?}"),
+                }
+            }).collect();
+            assert_eq!(updates.len(), 256);
+            assert_eq!(live.events.revision(), 256);
         });
     }
 
@@ -12033,8 +12041,8 @@ mod tests {
     fn statuses(seen: &mut LiveReader) -> Vec<SessionStatus> {
         let mut out = Vec::new();
         while let Ok(event) = seen.try_recv() {
-            match event.event {
-                SessionEvent::SessionStatusChanged { status } => out.push(status),
+            match event.as_ref() {
+                SessionEvent::SessionStatusChanged { status } => out.push(*status),
                 SessionEvent::TurnFailed { .. } => out.push(SessionStatus::Failed),
                 _ => {}
             }
@@ -12052,7 +12060,7 @@ mod tests {
         let (sessions, _events, _) = wired(dir.path()).await;
         let providers = ProviderMap::new();
         let live = sessions.live("s1").await.unwrap();
-        let mut seen = live.events.subscribe();
+        let (_, mut seen) = live.events.subscribe();
 
         sessions
             .send("s1", "hello".into(), vec![], &providers, None, None)
@@ -12061,7 +12069,7 @@ mod tests {
 
         let mut published = Vec::new();
         while let Ok(event) = seen.try_recv() {
-            published.push(event.event.clone());
+            published.push(event.as_ref().clone());
         }
         let busy = published
             .iter()
@@ -12101,7 +12109,7 @@ mod tests {
         let providers = ProviderMap::new();
         let live = sessions.live("s1").await.unwrap();
         *live.agent.lock().await = Some(Arc::new(FakeSession::refusing(events.clone())));
-        let mut seen = live.events.subscribe();
+        let (_, mut seen) = live.events.subscribe();
 
         sessions
             .send("s1", "hello".into(), vec![], &providers, None, None)
@@ -13593,7 +13601,7 @@ mod tests {
         execution.ready.send_replace(true);
         *live.execution.lock().await = Some(execution);
         let (agent_events, _) = broadcast::channel(64);
-        let mut seen = live.events.subscribe();
+        let (_, mut seen) = live.events.subscribe();
         let diagnostics = Arc::new(Diagnostics::new());
         let pump = tokio::spawn(pump_events(
             live,
@@ -13620,7 +13628,7 @@ mod tests {
             .unwrap();
         loop {
             if matches!(
-                seen.recv().await.unwrap().event,
+                *seen.recv().await.unwrap(),
                 SessionEvent::TurnFailed { .. }
             ) {
                 break;
@@ -13664,7 +13672,7 @@ mod tests {
         *live.execution.lock().await = Some(execution);
 
         let (agent_events, _) = broadcast::channel(64);
-        let mut seen = live.events.subscribe();
+        let (_, mut seen) = live.events.subscribe();
         let diagnostics = Arc::new(Diagnostics::new());
 
         let pump = tokio::spawn(pump_events(
@@ -13686,7 +13694,7 @@ mod tests {
         // Wait until pump_events has processed TurnStarted
         loop {
             if matches!(
-                seen.recv().await.unwrap().event,
+                *seen.recv().await.unwrap(),
                 SessionEvent::TurnStarted { .. }
             ) {
                 break;
@@ -13710,7 +13718,7 @@ mod tests {
 
         let turn_summary_stats;
         loop {
-            let event = seen.recv().await.unwrap().event.clone();
+            let event = seen.recv().await.unwrap().as_ref().clone();
             if let SessionEvent::Item {
                 item: TimelineItem::TurnSummary { stats, .. },
                 ..

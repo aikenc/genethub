@@ -422,17 +422,3 @@ pub enum SessionStatus {
     Failed,
     Closed,
 }
-
-/// A sequenced event as delivered to clients.
-///
-/// The sequence number is what makes gap-free reconnect possible: clients send
-/// back the last `seq` they saw and the daemon replays from there.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SequencedEvent {
-    #[ts(type = "number")]
-    pub seq: u64,
-    pub session_id: String,
-    pub event: SessionEvent,
-}

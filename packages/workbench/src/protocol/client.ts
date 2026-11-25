@@ -12,7 +12,7 @@ import type {
   PeerWelcome,
   ProtocolError,
   NativeAction,
-  SequencedEvent,
+  SessionEvent,
   SyncRead,
   SyncBatch,
 } from "@genehub/proto";
@@ -254,14 +254,15 @@ interface Subscription {
   retry: ReturnType<typeof setTimeout> | null;
   retryDelay: number;
   streams?: { updates: DataStream; history: DataStream };
-  seq: number;
-  onEvent(event: SequencedEvent): void;
+  onEvent(event: TimelineUpdate): void;
   onResync(snapshot: SessionSnapshot): void;
   stopViews?: () => void;
   query: LiveQuery;
   id: number;
   stop(): void;
 }
+
+export type TimelineUpdate = { seq: number; sessionId: string; event: SessionEvent };
 
 type LiveQuery = LiveOpen & { expandLastRound: boolean; recentRounds?: number };
 
@@ -847,7 +848,7 @@ export class Client {
     signal?.throwIfAborted();
     this.subscriptions.get(sessionId)?.stop();
     const subscription: Subscription = {
-      seq: 0, onEvent, onResync,
+      onEvent, onResync,
       resync: null, needsResync: false, initializing: true, retry: null, retryDelay: 250,
       query: { ...timeline, expandLastRound: timeline.expandLastRound ?? true },
       id: ++this.liveId,
@@ -868,7 +869,6 @@ export class Client {
       if (this.subscriptions.get(sessionId) !== subscription || connection !== this.connectionEpoch) {
         throw new DataPlaneError("live stream admission was superseded");
       }
-      this.acceptSnapshot(subscription, snapshot);
       subscription.initializing = false;
       if (subscription.needsResync) this.retrySubscription(sessionId, subscription, 0);
       subscription.stopViews = observeViews?.(this);
@@ -1432,15 +1432,20 @@ export class Client {
       await stream.finish();
       const head = await stream.responseHead;
       if (head.error) throw new ProtocolError_(head.error);
-      if (head.status !== 200 || asRecord(head.metadata).codec !== "json-u32be") {
+      const { codec, sessionId: owner, baseRevision } = asRecord(head.metadata);
+      if (head.status !== 200 || codec !== "json-u32be" || owner !== sessionId ||
+          typeof baseRevision !== "number" || !Number.isSafeInteger(baseRevision) || baseRevision < 0) {
         throw new DataPlaneError("invalid live response");
       }
       const objects = await this.readSnapshot(snapshotStream, history, "session.history");
       if (!current()) throw new DataPlaneError("live stream replaced during history read");
       const snapshot = scopeValue("session.history", objects) as SessionSnapshot;
+      if (!Number.isSafeInteger(snapshot.seq) || snapshot.seq < baseRevision) {
+        throw new DataPlaneError("invalid live history revision");
+      }
       // Let the caller install the synchronized history before live updates.
       setTimeout(() => {
-        if (current()) void this.consumeLive(subscription, stream);
+        if (current()) void this.consumeLive(subscription, stream, baseRevision, snapshot.seq);
       }, 0);
       return { type: "history", data: snapshot };
     };
@@ -1452,21 +1457,18 @@ export class Client {
     }
   }
 
-  private async consumeLive(subscription: Subscription, stream: DataStream): Promise<void> {
+  private async consumeLive(
+    subscription: Subscription, stream: DataStream, revision: number, snapshotRevision: number,
+  ): Promise<void> {
     const { sessionId } = subscription.query;
     const current = () => subscription.streams?.updates === stream && !this.stopped;
     try {
       for await (const bytes of readMessages(stream.body(), MAX_SYNC_MESSAGE_BYTES)) {
         if (!current()) return;
-        const event = JSON.parse(decoder.decode(bytes)) as SequencedEvent;
-        if (event.sessionId !== sessionId) throw new DataPlaneError("invalid live event");
-        if (event.seq <= subscription.seq) continue;
-        if (subscription.initializing || subscription.resync || subscription.needsResync || event.seq !== subscription.seq + 1) {
-          void this.fillGap(sessionId);
-          continue;
-        }
-        subscription.seq = event.seq;
-        this.callListener(() => subscription.onEvent(event));
+        const event = JSON.parse(decoder.decode(bytes)) as SessionEvent;
+        if (typeof event?.type !== "string") throw new DataPlaneError("invalid live update");
+        const seq = ++revision;
+        if (seq > snapshotRevision) this.callListener(() => subscription.onEvent({ seq, sessionId, event }));
       }
     } catch (error) {
       if (current()) this.report(error);
@@ -1500,7 +1502,6 @@ export class Client {
           subscription.needsResync = true;
           return;
         }
-        this.acceptSnapshot(subscription, snapshot);
         subscription.retryDelay = 250;
         this.callListener(() => subscription.onResync(snapshot));
       }
@@ -1512,11 +1513,6 @@ export class Client {
       if (subscription.resync === repair) subscription.resync = null;
       if (subscription.needsResync) this.retrySubscription(sessionId, subscription);
     }
-  }
-
-  private acceptSnapshot(subscription: Subscription, snapshot: SessionSnapshot): void {
-    const seq = snapshot?.seq;
-    subscription.seq = Number.isSafeInteger(seq) && seq >= 0 ? seq : 0;
   }
 
   private retrySubscription(sessionId: string, subscription: Subscription, delay = subscription.retryDelay): void {

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use genehub_proto::{
     PermissionOptionKind, PermissionOutcome, PermissionRequest, PermissionRequestKind,
-    SequencedEvent, SessionEvent, SessionMetaPatch, SessionSnapshot, SessionSummary, TurnError,
+    SessionEvent, SessionMetaPatch, SessionSnapshot, SessionSummary, TurnError,
 };
 use serde_json::{json, Value};
 
@@ -630,12 +630,15 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
     // starts and finishes between the two calls would otherwise be invisible.
     let mut live = None;
     if run.awaits_turn() {
-        let frames = rpc
+        let (base, frames) = rpc
             .follow_live(genehub_proto::LiveOpen { session_id: session.id.clone() })
             .await
             .map_err(query::rpc_error)?;
         let snapshot = session_snapshot(rpc, &session.id).await?;
         let seq = snapshot.seq;
+        if seq < base {
+            return Err(CliFailure::business("connectionUnavailable", "invalid live history revision", None));
+        }
         opened(&session, &snapshot, run.session_id.is_some());
         if let Some(hint) = run.resume_hint {
             // There can be one running round. Find the latest settled
@@ -656,7 +659,7 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
                 }),
             );
         }
-        live = Some((frames, seq));
+        live = Some((frames, base, seq));
     } else if !run.prepare_only {
         emit(
             if run.session_id.is_some() {
@@ -712,7 +715,7 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
     )
     .await?;
 
-    let Some((mut frames, seq)) = live else {
+    let Some((mut frames, base, seq)) = live else {
         emit(
             "session.result",
             json!({"sessionId": session.id, "messageId": run.message_id, "status": if run.message_id.is_some() { "accepted" } else { "running" }, "waited": false}),
@@ -725,6 +728,7 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
         &session.id,
         run.auto_approve,
         run.timeout,
+        base,
         seq,
     )
     .await;
@@ -871,14 +875,15 @@ async fn pump(
     session_id: &str,
     auto_approve: bool,
     timeout: Option<u64>,
-    mut seq: u64,
+    mut revision: u64,
+    snapshot_revision: u64,
 ) -> Outcome {
     let mut interrupts = 0u8;
     let deadline =
         timeout.map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds));
     loop {
         let event = tokio::select! {
-            event = frames.next::<genehub_proto::SequencedEvent>() => event,
+            event = frames.next::<SessionEvent>() => event,
             _ = wait_interrupt() => {
                 interrupts += 1;
                 // The session runs in the daemon, so quitting here would leave
@@ -896,15 +901,15 @@ async fn pump(
             _ = expire(deadline) => return Outcome::TimedOut,
         };
         let event = match event {
-            Ok(Some(event)) if event.session_id == session_id => event,
+            Ok(Some(event)) => event,
             _ => return Outcome::Disconnected,
         };
-        if event.seq <= seq {
+        revision += 1;
+        if revision <= snapshot_revision {
             continue;
         }
-        seq = event.seq;
-        emit_event(&event);
-        match &event.event {
+        emit("session.event", json!({"seq": revision, "sessionId": session_id, "event": event}));
+        match &event {
             SessionEvent::TurnCompleted { turn_id, .. } => {
                 return Outcome::Completed {
                     turn_id: turn_id.clone(),
@@ -1026,13 +1031,6 @@ async fn wait_interrupt() {
         // the guest has no signal stream of its own.
         std::future::pending::<()>().await;
     }
-}
-
-fn emit_event(event: &SequencedEvent) {
-    emit(
-        "session.event",
-        json!({"seq": event.seq, "sessionId": event.session_id, "event": event.event}),
-    );
 }
 
 fn emit(kind: &str, data: Value) {

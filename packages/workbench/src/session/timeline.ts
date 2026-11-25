@@ -5,7 +5,6 @@ import type {
   RoundLayer,
   RoundSummary,
   RoundTrunk,
-  SequencedEvent,
   SessionEvent,
   SessionSnapshot,
   SessionStatus,
@@ -67,7 +66,6 @@ export interface TimelineState {
   effortId: string | null;
   fast: boolean | null;
   runtimeValues: Record<string, string>;
-  seq: number;
   /** Every round of this session, in order, unexpanded. */
   rounds: RoundSummary[];
   historyBefore?: string | null;
@@ -98,7 +96,6 @@ export function emptyTimeline(): TimelineState {
     effortId: null,
     fast: null,
     runtimeValues: {},
-    seq: 0,
     rounds: [],
     roundLayers: {},
     roundTrunks: {},
@@ -158,7 +155,6 @@ export function fromSnapshot(
         (entry): entry is [string, string] => entry[1] !== undefined,
       ),
     ),
-    seq: snapshot.seq,
     rounds: snapshot.historyWindowed && previous
       ? [...new Map([...previous.rounds, ...rounds.rounds].map(round => [round.roundId, round])).values()].sort((a,b) => a.startedAtMs - b.startedAtMs)
       : rounds.rounds,
@@ -348,11 +344,6 @@ function permissionResolutionMessage(
   if (option?.kind === "reject") return "已拒绝；Agent 正在安全结束本次任务。";
   if (request.kind === "planApproval") return "计划确认已保存，等待 Agent 恢复执行。";
   return "授权已接受，Agent 正在继续执行。";
-}
-
-export function applySequenced(state: TimelineState, event: SequencedEvent): TimelineState {
-  if (event.seq <= state.seq) return state;
-  return { ...apply(state, event.event), seq: event.seq };
 }
 
 function earlierMs(left?: number, right?: number): number | undefined {

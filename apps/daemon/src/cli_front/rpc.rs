@@ -249,7 +249,7 @@ impl Rpc {
     pub(super) async fn follow_live(
         &self,
         open: LiveOpen,
-    ) -> Result<JsonFrames, RpcError> {
+    ) -> Result<(u64, JsonFrames), RpcError> {
         if !self.live_allowed {
             return Err(RpcError::Transport(
                 "a shared connection carries no event stream; connect a dedicated one".into(),
@@ -259,10 +259,12 @@ impl Rpc {
             .map_err(|error| RpcError::Transport(format!("encode live scope: {error}")))?;
         tokio::time::timeout(CALL_TIMEOUT, async {
             let (head, stream) = self.open_exchange(LIVE_METHOD, Value::Null, body).await?;
-            if head.metadata["codec"] != "json-u32be" {
-                return Err(RpcError::Transport("invalid live response codec".into()));
+            if head.metadata["codec"] != "json-u32be" || head.metadata["sessionId"] != open.session_id {
+                return Err(RpcError::Transport("invalid live response".into()));
             }
-            Ok(JsonFrames::new(stream))
+            let base = head.metadata["baseRevision"].as_u64()
+                .ok_or_else(|| RpcError::Transport("missing live base revision".into()))?;
+            Ok((base, JsonFrames::new(stream)))
         })
         .await
         .map_err(|_| RpcError::Transport("timed out opening live updates".into()))?

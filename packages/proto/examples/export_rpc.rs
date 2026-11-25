@@ -116,7 +116,6 @@ fn main() -> Result<(), ts_rs::ExportError> {
     PreviewReviewDraft::export_all_to(dir)?;
     SessionEvent::export_all_to(dir)?;
     SessionStatus::export_all_to(dir)?;
-    SequencedEvent::export_all_to(dir)?;
     ProtocolIdentity::export_all_to(dir)?;
     SessionArtifactFile::export_all_to(dir)?;
     SessionArtifactUpload::export_all_to(dir)?;

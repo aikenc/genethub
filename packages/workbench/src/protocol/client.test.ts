@@ -1,6 +1,6 @@
 import { AssetPreviewError_, fetchPreview } from "./asset-preview";
 import { setTimeout as yieldToIO } from "node:timers/promises";
-import type { SequencedEvent } from "@genehub/proto";
+import type { TimelineUpdate } from "./client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -728,7 +728,7 @@ describe("RPC exchanges are independent logical streams", () => {
 describe("events, Preview and RTC use the same endpoint abstraction", () => {
   it("delivers encrypted live updates once after a synchronized snapshot", async () => {
     const { client, socket } = await connected();
-    const seen: SequencedEvent[] = [];
+    const seen: TimelineUpdate[] = [];
     const subscribing = client.stream({
       method: "live", timeline: { sessionId: "s1" },
       onEvent: (event) => seen.push(event),
@@ -739,9 +739,9 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
     socket.reply(socket.lastOf("live").id, {
       type: "history",
       data: snapshot as never,
-    });
+    }, snapshot.seq - 1);
     await expect(subscribing).resolves.toMatchObject(snapshot);
-    const event: SequencedEvent = {
+    const event: TimelineUpdate = {
       seq: 5,
       sessionId: "s1",
       event: {
@@ -750,10 +750,26 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
         item: { type: "assistantMessage", id: "a1", text: "hello" },
       },
     };
-    socket.event("s1", { ...event, seq: snapshot.seq });
-    socket.event("s1", event);
+    socket.event("s1", { type: "turnStarted", turnId: "settled", startedAtMs: 1 });
+    socket.event("s1", event.event);
     await waitFor(() => seen.length === 1);
     expect(seen).toEqual([event]);
+    client.close();
+  });
+
+  it("rejects history older than the live stream's admission revision", async () => {
+    const { client, socket } = await connected();
+    const opening = client.stream({
+      method: "live", timeline: { sessionId: "s1" },
+      onEvent: () => { throw new Error("the unconfirmed live stream delivered an update"); },
+      onResync: () => {},
+    });
+    const rejected = expect(opening).rejects.toThrow("invalid live history revision");
+    await waitFor(() => socket.sent.some((message) => message.type === "live"));
+    socket.reply(socket.lastOf("live").id, {
+      type: "history", data: { seq: 4, items: [], summary: { id: "s1" } } as never,
+    }, 5);
+    await rejected;
     client.close();
   });
 
