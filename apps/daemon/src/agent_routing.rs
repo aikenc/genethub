@@ -646,7 +646,7 @@ pub(crate) async fn route_session(
     // `session.route` opts the conversation into this router; media then adds
     // mandatory tags only inside that routed conversation.
     if selected_tags.is_none() && !routing_enabled {
-        let summary = state.sessions.summary(session_id).await?;
+        let summary = state.sessions.metadata_summary(session_id).await?;
         if summary.history_only != Some(true) {
             let resolved_model =
                 ensure_concrete_route_allowed(state, &summary.agent_id, summary.model_id.clone())
@@ -679,7 +679,7 @@ pub(crate) async fn route_session(
                             &providers,
                         )
                         .await?;
-                    return state.sessions.summary(session_id).await;
+                    return state.sessions.metadata_summary(session_id).await;
                 }
             }
         }

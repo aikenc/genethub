@@ -354,7 +354,7 @@ pub(crate) async fn execute(
         valid_id(&id),
         "actionId must be a stable identifier of at most 96 characters"
     );
-    let summary = state.sessions.summary(session_id).await?;
+    let summary = state.sessions.metadata_summary(session_id).await?;
     ensure!(
         summary.history_only != Some(true),
         "retired execution history cannot configure providers; fork to continue"

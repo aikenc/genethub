@@ -805,28 +805,26 @@ impl SessionManager {
     /// Authenticates a local Agent CLI as exactly one durable Session. The
     /// proof becomes invalid when the Session no longer exists or is unreadable.
     pub async fn authenticate_controller(&self, session_id: &str, token: &str) -> bool {
-        if !matches!(self.summary(session_id).await, Ok(summary) if summary.history_only != Some(true))
-        {
-            return false;
-        }
         let Ok(presented) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token) else {
             return false;
         };
-        let Ok(mut mac) = <Hmac<Sha256> as Mac>::new_from_slice(self.controller_secret.as_bytes())
-        else {
+        if self.controller_mac(session_id).verify_slice(&presented).is_err() {
             return false;
-        };
-        mac.update(b"genehub.session-controller.v1\0");
-        mac.update(session_id.as_bytes());
-        mac.verify_slice(&presented).is_ok()
+        }
+        matches!(self.live(session_id).await, Ok(live) if !live.meta.lock().await.history_only)
     }
 
     fn controller_token(&self, session_id: &str) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(self.controller_mac(session_id).finalize().into_bytes())
+    }
+
+    fn controller_mac(&self, session_id: &str) -> Hmac<Sha256> {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.controller_secret.as_bytes())
             .expect("HMAC accepts every secret length");
         mac.update(b"genehub.session-controller.v1\0");
         mac.update(session_id.as_bytes());
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+        mac
     }
 
     pub async fn fork(
@@ -1563,12 +1561,6 @@ impl SessionManager {
                 .ok_or_else(|| SessionMissing(session_id.to_string()))?,
         };
         Ok(self.project_summary(&meta, live.as_deref()).await)
-    }
-
-    pub async fn summary(&self, session_id: &str) -> Result<SessionSummary> {
-        let live = self.live(session_id).await?;
-        let meta = live.meta.lock().await.clone();
-        Ok(self.project_summary(&meta, Some(&live)).await)
     }
 
     /// Process ownership needs metadata, never a conversation rehydration.
@@ -7843,7 +7835,7 @@ mod tests {
             .replace_drafts("s1", vec![draft.clone()])
             .await
             .unwrap();
-        assert_eq!(sessions.summary("s1").await.unwrap().draft_count, Some(1));
+        assert_eq!(sessions.metadata_summary("s1").await.unwrap().draft_count, Some(1));
 
         let restarted = manager(workspace.path());
         assert_eq!(restarted.drafts("s1").await.unwrap(), vec![draft.clone()]);
@@ -8050,12 +8042,14 @@ mod tests {
         sessions.store.save_meta(&meta()).unwrap();
 
         let token = sessions.controller_token("s1");
-        assert!(sessions.authenticate_controller("s1", &token).await);
-        assert!(!sessions.authenticate_controller("missing", &token).await);
         assert!(!sessions.authenticate_controller("s1", "not-a-proof").await);
+        assert!(!sessions.authenticate_controller("s1", &sessions.controller_token("missing")).await);
+        assert!(sessions.sessions.read().await.is_empty());
+        assert!(!sessions.authenticate_controller("missing", &token).await);
+        assert!(sessions.authenticate_controller("s1", &token).await);
 
         let restarted = manager(workspace.path());
-        assert!(restarted.summary("s1").await.is_ok());
+        assert!(restarted.metadata_summary("s1").await.is_ok());
         assert!(
             !restarted.authenticate_controller("s1", &token).await,
             "controller proof must not become durable project authority"
@@ -9814,7 +9808,7 @@ mod tests {
             .await
             .is_err());
         assert_eq!(
-            sessions.summary("s1").await.unwrap().labels,
+            sessions.metadata_summary("s1").await.unwrap().labels,
             words(&["pm", "评审", "4090"]),
             "a refused change must leave the labels untouched"
         );

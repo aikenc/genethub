@@ -203,7 +203,7 @@ async fn fork_session(
         };
         let routing = Some((routing_tags, media_tags));
         if let Some((session, turn)) = local {
-            if state.sessions.summary(session).await?.workspace_id == workspace_id {
+            if state.sessions.metadata_summary(session).await?.workspace_id == workspace_id {
                 target.workspace_id = None;
                 return state
                     .sessions
@@ -735,7 +735,7 @@ async fn send_session_input(
     if text.trim().is_empty() && attachments.is_empty() {
         return rejected(ErrorCode::BadRequest, "there is nothing to send");
     }
-    if matches!(state.sessions.summary(&session_id).await, Ok(summary) if summary.history_only == Some(true)) {
+    if matches!(state.sessions.metadata_summary(&session_id).await, Ok(summary) if summary.history_only == Some(true)) {
         return rejected(ErrorCode::BadRequest, "this is retired execution history; fork to continue");
     }
     // A stored file may only name this session's own upload. This also
@@ -884,7 +884,7 @@ async fn configure_session_runtime(
 ) -> Result<Option<genehub_proto::SessionSummary>, ProtocolError> {
     let genehub_proto::SessionRuntimeArgs { session_id, change } = args;
     if let genehub_proto::SessionRuntimeChange::Model { model_id } = &change {
-        let summary = state.sessions.summary(&session_id).await.map_err(protocol_failure)?;
+        let summary = state.sessions.metadata_summary(&session_id).await.map_err(protocol_failure)?;
         let owner = crate::agent_routing::agent_offering_model(state, model_id, &summary.agent_id).await;
         if let Some(agent_id) = owner.filter(|owner| owner != &summary.agent_id) {
             return switch_agent(state, &session_id, SessionAgentTarget {

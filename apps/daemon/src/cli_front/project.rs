@@ -32,7 +32,7 @@ pub(super) async fn resolve_workspace(
     {
         let state = super::local_state()
             .map_err(|message| CliFailure::business("projectBindingUnavailable", message, None))?;
-        let summary = state.sessions.summary(&session_id).await.map_err(|error| {
+        let summary = state.sessions.metadata_summary(&session_id).await.map_err(|error| {
             CliFailure::business(
                 "projectBindingUnavailable",
                 format!("无法读取当前会话：{error:#}"),
