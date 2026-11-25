@@ -74,31 +74,20 @@ pub fn absolute(raw: &str) -> Result<PathBuf> {
 }
 
 fn relative_to(path: &Path, root: &Path) -> Option<PathBuf> {
-    let normalized_root = absolute(&display(root)).ok()?;
-    let root = normalized_root.as_path();
-    let path_parts: Vec<_> = path.components().collect();
-    let root_parts: Vec<_> = root.components().collect();
-    if root_parts.len() >= path_parts.len() {
-        return None;
-    }
+    let root = absolute(&display(root)).ok()?;
+    let mut remainder = path.components().peekable();
     let windows = crate::guest_paths::windows_host();
-    if !root_parts.iter().zip(&path_parts).all(|(a, b)| {
+    if !root.components().all(|expected| remainder.next().is_some_and(|actual| {
         if windows {
-            a.as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+            expected.as_os_str().to_string_lossy().eq_ignore_ascii_case(&actual.as_os_str().to_string_lossy())
         } else {
-            a == b
+            expected == actual
         }
-    }) {
+    })) {
         return None;
     }
-    Some(
-        path_parts[root_parts.len()..]
-            .iter()
-            .map(|c| c.as_os_str())
-            .collect(),
-    )
+    remainder.peek()?;
+    Some(remainder.map(|component| component.as_os_str()).collect())
 }
 
 pub fn info(config: &Config) -> FileAccessInfo {
@@ -193,43 +182,31 @@ pub async fn resolve(
 ) -> Result<ResolvedWorkspacePath> {
     let path = absolute(raw)?;
     let config = state.config.read().await;
-    let mut candidates = Vec::new();
-    for workspace in config
-        .workspaces
-        .iter()
-        .filter(|w| !w.removed && scope.is_none_or(|id| w.id == id))
-    {
-        for folder in &workspace.folders {
-            if let Some(relative) = relative_to(&path, &folder.root) {
-                if relative.starts_with(std::path::Path::new(".genethub").join("sessions")) {
-                    continue;
-                }
-                candidates.push(ResolvedWorkspacePath {
-                    root: folder.root.clone(),
-                    absolute: path.clone(),
-                    relative,
-                    root_handle: folder.root_handle.clone(),
-                });
-            }
-        }
-    }
-    if scope.is_none() {
-        for root in &config.file_access.additional_directories {
-            if let Some(relative) = relative_to(&path, root) {
-                candidates.push(ResolvedWorkspacePath {
-                    root: root.clone(),
-                    absolute: path.clone(),
-                    relative,
-                    root_handle: String::new(),
-                });
-            }
-        }
-    }
-    candidates.sort_by_key(|r| std::cmp::Reverse(r.root.components().count()));
-    candidates
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("file is outside the accessible directories"))
+    resolve_registered(&config, path, scope)
+}
+
+fn resolve_registered(config: &Config, path: PathBuf, scope: Option<&str>) -> Result<ResolvedWorkspacePath> {
+    let registered = config.workspaces.iter()
+        .filter(|workspace| !workspace.removed && scope.is_none_or(|id| workspace.id == id))
+        .flat_map(|workspace| workspace.folders.iter().map(|folder| (&folder.root, Some(&folder.root_handle))));
+    let additional = config.file_access.additional_directories.iter()
+        .filter(|_| scope.is_none())
+        .map(|root| (root, None));
+    let private_history = Path::new(".genethub").join("sessions");
+    let (root, handle, relative) = registered.chain(additional)
+        .filter_map(|(root, handle)| {
+            let relative = relative_to(&path, root)?;
+            (handle.is_none() || !relative.starts_with(&private_history)).then_some((root, handle, relative))
+        })
+        // The nearest root wins, with the first registration preserved on ties.
+        .min_by_key(|(root, _, _)| std::cmp::Reverse(root.components().count()))
+        .ok_or_else(|| anyhow!("file is outside the accessible directories"))?;
+    Ok(ResolvedWorkspacePath {
+        root: root.clone(),
+        absolute: path,
+        relative,
+        root_handle: handle.cloned().unwrap_or_default(),
+    })
 }
 
 pub struct AuthorizedFile {
@@ -334,5 +311,34 @@ impl AuthorizedFile {
         }
         authorize(state, access, &self.source).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn file_resolution_prefers_a_registered_root_on_ties_and_keeps_history_private() {
+        use super::*;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let nested = root.join("nested");
+        let workspace = serde_json::from_value(serde_json::json!({
+            "id": "w", "name": "workspace", "root": root, "folders": [
+                { "name": "root", "root": root, "rootHandle": "outer" },
+                { "name": "nested", "root": nested, "rootHandle": "inner" },
+            ],
+        })).unwrap();
+        let mut config = Config { workspaces: vec![workspace], ..Default::default() };
+        config.file_access.additional_directories = vec![nested.clone()];
+        let selected = resolve_registered(&config, nested.join("visible.txt"), None).unwrap();
+        assert_eq!(selected.root_handle, "inner");
+        assert_eq!(selected.relative, Path::new("visible.txt"));
+        assert!(resolve_registered(&config, root.to_path_buf(), Some("w")).is_err());
+        assert!(resolve_registered(&config, root.join(".genethub/sessions/s/meta.json"), None).is_err());
+        config.workspaces[0].removed = true;
+        assert!(resolve_registered(&config, nested.join("visible.txt"), Some("w")).is_err());
+        assert!(resolve_registered(&config, nested.join("visible.txt"), None).unwrap().root_handle.is_empty());
     }
 }
