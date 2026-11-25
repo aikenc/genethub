@@ -703,6 +703,12 @@ struct WorkspaceHome {
     aliases: Vec<String>,
 }
 
+impl WorkspaceHome {
+    fn claims(&self, project_key: &str) -> bool {
+        self.project_key == project_key || self.aliases.iter().any(|alias| alias == project_key)
+    }
+}
+
 /// Which directory on disk belongs to each workspace id.
 ///
 /// A conversation is about a body of code, so it is kept with that code rather
@@ -768,39 +774,24 @@ impl WorkspaceHomes {
         }
     }
 
+    fn read_workspace<T>(&self, id: &str, read: impl FnOnce(&WorkspaceHome) -> T) -> Result<T> {
+        let homes = self.homes.read().map_err(|_| anyhow!("the workspace registry is poisoned"))?;
+        homes.workspaces.get(id).map(read)
+            .ok_or_else(|| anyhow!("no such workspace: {id}"))
+    }
+
     /// Where a workspace lives on disk.
     pub fn root(&self, workspace_id: &str) -> Result<PathBuf> {
-        let homes = self
-            .homes
-            .read()
-            .map_err(|_| anyhow!("the workspace registry is poisoned"))?;
-        homes
-            .workspaces
-            .get(workspace_id)
-            .map(|home| home.root.clone())
-            .ok_or_else(|| anyhow!("no such workspace: {workspace_id}"))
+        self.read_workspace(workspace_id, |home| home.root.clone())
     }
 
     fn project_key(&self, workspace_id: &str) -> Result<String> {
-        let homes = self
-            .homes
-            .read()
-            .map_err(|_| anyhow!("the workspace registry is poisoned"))?;
-        homes
-            .workspaces
-            .get(workspace_id)
-            .map(|home| home.project_key.clone())
-            .ok_or_else(|| anyhow!("no such workspace: {workspace_id}"))
+        self.read_workspace(workspace_id, |home| home.project_key.clone())
     }
 
     fn claims_project_key(&self, workspace_id: &str, project_key: &str) -> Result<bool> {
-        let homes = self
-            .homes
-            .read()
-            .map_err(|_| anyhow!("the workspace registry is poisoned"))?;
-        Ok(homes.workspaces.get(workspace_id).is_some_and(|home| {
-            home.project_key == project_key || home.aliases.iter().any(|alias| alias == project_key)
-        }))
+        let homes = self.homes.read().map_err(|_| anyhow!("the workspace registry is poisoned"))?;
+        Ok(homes.workspaces.get(workspace_id).is_some_and(|home| home.claims(project_key)))
     }
 
     fn home_dir(&self, workspace_id: &str) -> Result<PathBuf> {
@@ -855,53 +846,56 @@ impl WorkspaceHomes {
         })
     }
 
-    fn claim_compatibility(&self, workspace_id: &str, home_dir: &Path) -> Result<()> {
-        let mut homes = self
-            .homes
-            .write()
-            .map_err(|_| anyhow!("the workspace registry is poisoned"))?;
-        let root = homes
-            .workspaces
-            .get(workspace_id)
-            .map(|home| home.root.clone())
+    fn with_home(
+        &self,
+        workspace_id: &str,
+        edit: impl FnOnce(&mut Home) -> Result<()>,
+    ) -> Result<()> {
+        let mut homes = self.homes.write().map_err(|_| anyhow!("the workspace registry is poisoned"))?;
+        let Homes { workspaces, roots } = &mut *homes;
+        let workspace = workspaces.get(workspace_id)
             .ok_or_else(|| anyhow!("no such workspace: {workspace_id}"))?;
-        let home = homes
-            .roots
-            .get_mut(&root)
+        let home = roots.get_mut(&workspace.root)
             .ok_or_else(|| anyhow!("workspace {workspace_id} has no session home"))?;
-        if home.compatibility.is_some() {
-            return Ok(());
-        }
-        let path = home_dir.join(LEGACY_OWNER_LOCK);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        match crate::fs_lock::try_lock_shared(&file, &path) {
-            Ok(()) => {}
-            Err(error) if crate::lifecycle::lock_contended(&error) => {
-                let holder = fs::read_to_string(home_dir.join(LEGACY_OWNER_NAME))
-                    .ok()
-                    .map(|text| text.trim().to_string())
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or_else(|| "an older GeneHub".to_string());
-                tracing::warn!(
-                    event = "legacy_workspace_writer_contended",
-                    workspace = %workspace_id,
-                    %holder,
-                    "an older GeneHub is holding the workspace-wide session lock"
-                );
-                return Err(anyhow!(
-                    "{holder} uses the older workspace-wide session lock; close or upgrade it before writing here"
-                ));
+        edit(home)
+    }
+
+    fn claim_compatibility(&self, workspace_id: &str, home_dir: &Path) -> Result<()> {
+        self.with_home(workspace_id, |home| {
+            if home.compatibility.is_some() {
+                return Ok(());
             }
-            Err(error) => return Err(error).with_context(|| format!("locking {}", path.display())),
-        }
-        home.compatibility = Some(SessionLock { file, path });
-        Ok(())
+            let path = home_dir.join(LEGACY_OWNER_LOCK);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .with_context(|| format!("opening {}", path.display()))?;
+            match crate::fs_lock::try_lock_shared(&file, &path) {
+                Ok(()) => {}
+                Err(error) if crate::lifecycle::lock_contended(&error) => {
+                    let holder = fs::read_to_string(home_dir.join(LEGACY_OWNER_NAME))
+                        .ok()
+                        .map(|text| text.trim().to_string())
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or_else(|| "an older GeneHub".to_string());
+                    tracing::warn!(
+                        event = "legacy_workspace_writer_contended",
+                        workspace = %workspace_id,
+                        %holder,
+                        "an older GeneHub is holding the workspace-wide session lock"
+                    );
+                    return Err(anyhow!(
+                        "{holder} uses the older workspace-wide session lock; close or upgrade it before writing here"
+                    ));
+                }
+                Err(error) => return Err(error).with_context(|| format!("locking {}", path.display())),
+            }
+            home.compatibility = Some(SessionLock { file, path });
+            Ok(())
+        })
     }
 
     /// Takes one session's write lock, or names who is holding it.
@@ -917,74 +911,54 @@ impl WorkspaceHomes {
     /// starts working the moment the other build quits — no restart, no
     /// stale-lock cleanup, since the kernel drops it even on a crash.
     fn claim(&self, workspace_id: &str, session_id: &str, session_dir: &Path) -> Result<()> {
-        let mut homes = self
-            .homes
-            .write()
-            .map_err(|_| anyhow!("the workspace registry is poisoned"))?;
-        let root = homes
-            .workspaces
-            .get(workspace_id)
-            .map(|home| home.root.clone())
-            .ok_or_else(|| anyhow!("no such workspace: {workspace_id}"))?;
-        let home = homes
-            .roots
-            .get_mut(&root)
-            .ok_or_else(|| anyhow!("workspace {workspace_id} has no session home"))?;
-        if home.writers.contains_key(session_id) {
-            return Ok(());
-        }
-        let path = session_dir.join(WRITER_LOCK);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        match crate::fs_lock::try_lock_exclusive(&file, &path) {
-            Ok(()) => {}
-            Err(error) if crate::lifecycle::lock_contended(&error) => {
-                let holder = fs::read_to_string(session_dir.join(WRITER_NAME))
-                    .ok()
-                    .map(|text| text.trim().to_string())
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or_else(|| "another GeneHub".to_string());
-                tracing::warn!(
-                    event = "session_writer_contended",
-                    workspace = %workspace_id,
-                    session = %session_id,
-                    %holder,
-                    "another daemon is writing this session"
-                );
-                return Err(SessionWriteContended { holder }.into());
+        self.with_home(workspace_id, |home| {
+            if home.writers.contains_key(session_id) {
+                return Ok(());
             }
-            Err(error) => return Err(error).with_context(|| format!("locking {}", path.display())),
-        }
-        let stamp = format!(
-            "{} (pid {})\n",
-            crate::channel::PRODUCT,
-            crate::host_pid::current()
-        );
-        let _ = fs::write(session_dir.join(WRITER_NAME), stamp);
-        home.writers
-            .insert(session_id.to_string(), SessionLock { file, path });
-        Ok(())
+            let path = session_dir.join(WRITER_LOCK);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .with_context(|| format!("opening {}", path.display()))?;
+            match crate::fs_lock::try_lock_exclusive(&file, &path) {
+                Ok(()) => {}
+                Err(error) if crate::lifecycle::lock_contended(&error) => {
+                    let holder = fs::read_to_string(session_dir.join(WRITER_NAME))
+                        .ok()
+                        .map(|text| text.trim().to_string())
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or_else(|| "another GeneHub".to_string());
+                    tracing::warn!(
+                        event = "session_writer_contended",
+                        workspace = %workspace_id,
+                        session = %session_id,
+                        %holder,
+                        "another daemon is writing this session"
+                    );
+                    return Err(SessionWriteContended { holder }.into());
+                }
+                Err(error) => return Err(error).with_context(|| format!("locking {}", path.display())),
+            }
+            let stamp = format!(
+                "{} (pid {})\n",
+                crate::channel::PRODUCT,
+                crate::host_pid::current()
+            );
+            let _ = fs::write(session_dir.join(WRITER_NAME), stamp);
+            home.writers
+                .insert(session_id.to_string(), SessionLock { file, path });
+            Ok(())
+        })
     }
 
     fn release(&self, workspace_id: &str, session_id: &str) -> Result<()> {
-        let mut homes = self
-            .homes
-            .write()
-            .map_err(|_| anyhow!("the workspace registry is poisoned"))?;
-        let root = homes
-            .workspaces
-            .get(workspace_id)
-            .map(|home| home.root.clone())
-            .ok_or_else(|| anyhow!("no such workspace: {workspace_id}"))?;
-        if let Some(home) = homes.roots.get_mut(&root) {
+        self.with_home(workspace_id, |home| {
             home.writers.remove(session_id);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -2914,10 +2888,7 @@ impl Store {
         } else {
             workspaces
                 .iter()
-                .find(|(_, home)| {
-                    home.project_key == project_key
-                        || home.aliases.iter().any(|alias| alias == project_key)
-                })
+                .find(|(_, home)| home.claims(project_key))
                 .map(|(id, _)| id.clone())
         }
     }
