@@ -571,7 +571,7 @@ describe("what the user sees in a session", () => {
         turnId: "t1",
         item: { type: "userMessage", id: "u1", text: "检查项目", attachments: [] },
       }),
-      { rounds: [round], roundLayers: { r1: layer }, roundTrunks: { "r1:0": expanded } },
+      { rounds: [round], roundLayers: { r1: { round, trunks: layer.trunks } }, roundTrunks: { "r1:0": expanded } },
     );
 
     render(<TimelineView state={state} />);
@@ -646,7 +646,7 @@ describe("what the user sees in a session", () => {
         turnId: "t1",
         item: { type: "userMessage", id: "u1", text: "看看", attachments: [] },
       }),
-      { rounds: [round], roundLayers: { r1: layer }, roundTrunks: { "r1:0": expanded } },
+      { rounds: [round], roundLayers: { r1: { round, trunks: layer.trunks } }, roundTrunks: { "r1:0": expanded } },
     );
     setWorkspaceFixtureState({
       activeWorkspaceId: "ws1",
@@ -759,7 +759,7 @@ describe("what the user sees in a session", () => {
       ),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [trunkSummary], expandedTrunk: expanded } },
+        roundLayers: { r1: { round, trunks: [trunkSummary] } },
         roundTrunks: { "r1:0": expanded },
       },
     );
@@ -841,7 +841,7 @@ describe("what the user sees in a session", () => {
       ),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [trunkSummary], expandedTrunk: expanded } },
+        roundLayers: { r1: { round, trunks: [trunkSummary] } },
         roundTrunks: { "r1:0": expanded },
       },
     );
@@ -937,7 +937,7 @@ describe("what the user sees in a session", () => {
       ),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [trunkSummary], expandedTrunk: expanded } },
+        roundLayers: { r1: { round, trunks: [trunkSummary] } },
         roundTrunks: { "r1:0": expanded },
       },
     );
@@ -1010,7 +1010,7 @@ describe("what the user sees in a session", () => {
       {
         rounds: [round],
         roundLayers: {
-          r1: { round, trunks: [summary], expandedTrunk },
+          r1: { round, trunks: [summary] },
         },
         roundTrunks: { "r1:0": expandedTrunk },
         blobs: {
@@ -1128,7 +1128,7 @@ describe("what the user sees in a session", () => {
       }),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [summary], expandedTrunk } },
+        roundLayers: { r1: { round, trunks: [summary] } },
         roundTrunks: { "r1:0": expandedTrunk },
       },
     );
@@ -1199,7 +1199,7 @@ describe("what the user sees in a session", () => {
       }),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [summary], expandedTrunk } },
+        roundLayers: { r1: { round, trunks: [summary] } },
         roundTrunks: { "r1:0": expandedTrunk },
       },
     );

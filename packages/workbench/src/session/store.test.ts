@@ -2334,7 +2334,9 @@ describe("asking the machine about rounds", () => {
 
     await useWorkbench.getState().loadRound("r1");
 
-    expect(timelineOf(useWorkbench.getState()).roundTrunks["r1:0"]).toEqual(expanded);
+    const timeline = timelineOf(useWorkbench.getState());
+    expect(timeline.roundTrunks["r1:0"]).toEqual(expanded);
+    expect(timeline.roundLayers.r1).not.toHaveProperty("expandedTrunk");
   });
 
   function counting() {

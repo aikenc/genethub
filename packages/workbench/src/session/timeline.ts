@@ -74,7 +74,7 @@ export interface TimelineState {
   historyWindowed?: boolean;
   historyExcerptIds?: string[];
   /** The trunk index of each round opened so far, by round id. */
-  roundLayers: Record<string, RoundLayer>;
+  roundLayers: Record<string, Omit<RoundLayer, "expandedTrunk">>;
   /** Trunks pulled in full, by `roundId:trunkIndex`. */
   roundTrunks: Record<string, RoundTrunk>;
   /** Tool call and reasoning payloads pulled in full, by blob id. */
@@ -195,8 +195,11 @@ export function mergeRoundLayer(
   return {
     roundLayers: {
       ...timeline.roundLayers,
-      [id]: { ...layer, trunks: [...trunks.values()].sort((a,b) => a.index - b.index),
-        nextCursor: olderKept ? existing?.nextCursor : page.nextCursor },
+      [id]: {
+        round: layer.round,
+        trunks: [...trunks.values()].sort((a, b) => a.index - b.index),
+        nextCursor: olderKept ? existing?.nextCursor : page.nextCursor,
+      },
     },
     roundTrunks: expanded
       ? { ...timeline.roundTrunks, [`${id}:${expanded.summary.index}`]: expanded }

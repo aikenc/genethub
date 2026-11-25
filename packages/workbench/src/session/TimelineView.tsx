@@ -5,7 +5,6 @@ import type {
   RoundBatch,
   RoundBatchSummary,
   RoundSummary,
-  RoundTrunk,
   RoundTrunkSummary,
   SessionAgentTarget,
   SessionSummary,
@@ -426,9 +425,7 @@ export function TimelineView({
       const layer = timelineState.roundLayers[turn.round.roundId];
       if (!layer) return message;
       const trunks = layer.trunks.map((summary) => {
-        const detail =
-          timelineState.roundTrunks[`${turn.round!.roundId}:${summary.index}`] ??
-          (layer.expandedTrunk?.summary.index === summary.index ? layer.expandedTrunk : undefined);
+        const detail = timelineState.roundTrunks[`${turn.round!.roundId}:${summary.index}`];
         return detail ?? { summary, batches: [] };
       });
       const text = appendUnlinkedThumbs(message.text, inlineImagesFromTrunks(trunks));
@@ -1486,25 +1483,13 @@ function useRoundGallery(round: RoundSummary, finalSummaryText?: string): BlobOv
   const lastDetail = lastIndex === undefined ? undefined : roundTrunks[`${round.roundId}:${lastIndex}`];
 
   useEffect(() => {
-    if (round.outcome === "running" || lastIndex === undefined) return;
-    if (!lastDetail && layer?.expandedTrunk?.summary.index !== lastIndex) {
+    if (round.outcome !== "running" && lastIndex !== undefined && !lastDetail) {
       void loadTrunk(round.roundId, lastIndex).catch(() => undefined);
     }
-  }, [
-    layer?.expandedTrunk?.summary.index,
-    lastIndex,
-    loadTrunk,
-    round.outcome,
-    round.roundId,
-    lastDetail,
-  ]);
+  }, [lastIndex, loadTrunk, round.outcome, round.roundId, lastDetail]);
 
-  const trunks: RoundTrunk[] = (layer?.trunks ?? []).map((summary) => {
-    const detail =
-      roundTrunks[`${round.roundId}:${summary.index}`] ??
-      (layer?.expandedTrunk?.summary.index === summary.index ? layer.expandedTrunk : undefined);
-    return detail ?? { summary, batches: [] };
-  });
+  const trunks = (layer?.trunks ?? []).map(summary =>
+    roundTrunks[`${round.roundId}:${summary.index}`] ?? { summary, batches: [] });
   return finalGalleryFromTrunks(trunks, round.outcome, finalSummaryText);
 }
 
@@ -1686,9 +1671,7 @@ function RoundProgress({
     ) {
       return false;
     }
-    const detail =
-      roundTrunks[`${round.roundId}:${trunk.index}`] ??
-      (layer.expandedTrunk?.summary.index === trunk.index ? layer.expandedTrunk : undefined);
+    const detail = roundTrunks[`${round.roundId}:${trunk.index}`];
     if (!detail || hoisted.size === 0) return true;
     return visibleProcessBatches(detail.batches, finalSummaryText, hoisted).length > 0;
   });
