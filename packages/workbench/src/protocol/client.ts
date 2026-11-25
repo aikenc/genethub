@@ -1433,7 +1433,7 @@ export class Client {
     });
     // Claim both slots before yielding. The sync body waits for live
     // admission so history cannot miss an update between the two opens.
-    const history = encoder.encode(JSON.stringify({ scope: "session.history", query }));
+    const history = encoder.encode(JSON.stringify({ scope: "session.history", query, watch: false, known: null } satisfies SyncRead));
     const snapshotStream = endpoint.open({
       version: DATA_PLANE_VERSION, method: "sync", metadata: null, bodyLength: history.byteLength, timeoutMs: budget,
     });
