@@ -379,9 +379,6 @@ struct ActiveRound {
     /// One entry per adapter turn folded into this round, in the order they
     /// started. Never empty once the round exists.
     adapter_turn_ids: Vec<String>,
-    /// Not read outside tests yet — becomes the round's `startedAt` once
-    /// `RoundStats` (§8 step 6) exists to report it.
-    #[allow(dead_code)]
     started_at_ms: i64,
     /// Set while paused for an approval/guidance answer; folded into
     /// `blocked_ms` and cleared the moment the round resumes or ends.
@@ -407,10 +404,8 @@ struct ActiveRound {
     /// The cumulative round counter as of the last recorded trunk item — the
     /// next item's delta is measured from here.
     last_attributed_rounds: u32,
-    /// Trunks already closed, in order. Becomes `RoundRecord::trunk_summaries`
-    /// once the round settles (`close_current_trunk` folds in whatever was
-    /// still open, so nothing since the last boundary is lost).
-    closed_trunks: Vec<TrunkSummary>,
+    /// Next index; the on-disk index owns the closed trunk summaries.
+    next_trunk: u32,
 }
 
 /// One round resolved far enough to answer session-layer questions, without
@@ -544,13 +539,6 @@ impl ActiveRound {
         self.round_deltas.insert(item.id().to_string(), delta);
         self.current_trunk
             .push(item.id(), trunk_item, rounds::item_timing(item), delta)
-    }
-
-    /// Closes whatever trunk is still being built, if any, so a round that
-    /// settles mid-trunk still reports it. Idempotent: closing an
-    /// already-empty builder returns `None`.
-    fn close_current_trunk_pending(&mut self) -> Option<rounds::ClosedTrunk> {
-        self.current_trunk.close()
     }
 }
 
@@ -1534,11 +1522,7 @@ impl SessionManager {
                         current_trunk: TrunkBuilder::default(),
                         round_deltas: HashMap::new(),
                         last_attributed_rounds: 0,
-                        closed_trunks: self.store.load_trunk_index(
-                            &meta.workspace_id,
-                            &meta.id,
-                            record.ord,
-                        )?,
+                        next_trunk: self.store.load_trunk_index(&meta.workspace_id, &meta.id, record.ord)?.len() as u32,
                     })
                 })
                 .transpose()?
@@ -2410,7 +2394,7 @@ impl SessionManager {
                 let mut view = RoundView::from_record(record);
                 if let Some(round) = running.filter(|round| round.round_id == record.round_id) {
                     view.summary.outcome = RoundLayerOutcome::Running;
-                    view.summary.trunk_count = round.closed_trunks.len() as u32 + u32::from(has_open_trunk);
+                    view.summary.trunk_count = round.next_trunk + u32::from(has_open_trunk);
                 }
                 view
             }).collect::<Vec<_>>()
@@ -5152,7 +5136,7 @@ impl Live {
             return None;
         }
         drop(items);
-        let index = round.closed_trunks.len() as u32;
+        let index = round.next_trunk;
         let (round_deltas, blocked_intervals) = (round.round_deltas.clone(), round.blocked_intervals.clone());
         drop(active);
         let mut trunk = rounds::trunks_from_items_with_rounds(&projected, &round_deltas)
@@ -5210,16 +5194,17 @@ impl Live {
         };
         {
             let mut items = self.items.lock().await;
-            for id in ids {
-                if items.get(&id).is_some_and(store::is_work_item) {
-                    items.evict(&id);
+            for id in &ids {
+                if items.get(id).is_some_and(store::is_work_item) {
+                    items.evict(id);
                 }
             }
         }
-        // Publish the closed summary only after its items are no longer
-        // presented as an open trunk.
         if let Some(round) = self.active_round.lock().await.as_mut() {
-            round.closed_trunks.push(summary);
+            round.next_trunk += 1;
+            for id in ids {
+                round.round_deltas.remove(&id);
+            }
         }
     }
 
@@ -5368,7 +5353,7 @@ impl Live {
             match active.as_mut() {
                 Some(round) if round.outcome.is_none() => {
                     round.outcome = Some(RoundOutcome::Superseded);
-                    round.close_current_trunk_pending().is_some()
+                    round.current_trunk.close().is_some()
                 }
                 _ => false,
             }
@@ -5400,7 +5385,7 @@ impl Live {
             current_trunk: TrunkBuilder::default(),
             round_deltas: HashMap::new(),
             last_attributed_rounds: 0,
-            closed_trunks: Vec::new(),
+            next_trunk: 0,
         };
         // Recorded before the agent runs, so a daemon that dies mid-request
         // still leaves proof the request happened.
@@ -5434,7 +5419,7 @@ impl Live {
             adapter_turn_ids: round.adapter_turn_ids.clone(),
             blocked_ms: round.blocked_ms,
             synthesized: false,
-            trunk_count: round.closed_trunks.len() as u32,
+            trunk_count: round.next_trunk,
             user_preview,
         };
         let owner = self.meta.lock().await.catalog_ref();
@@ -5547,7 +5532,7 @@ impl Live {
                 round.blocked_intervals.push((since, now));
             }
             round.outcome = Some(outcome);
-            round.close_current_trunk_pending().is_some()
+            round.current_trunk.close().is_some()
         };
         if has_open_trunk {
             self.finish_trunk(Some(now_ms())).await;
