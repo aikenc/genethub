@@ -1020,6 +1020,7 @@ struct HomeSeen {
     listing: Option<MetadataStamp>,
     sessions: std::collections::BTreeSet<OsString>,
     tombstones: Option<MetadataStamp>,
+    tombstone_error: Option<String>,
     deleted: std::collections::BTreeSet<String>,
 }
 
@@ -1159,19 +1160,33 @@ impl SweepCounts {
     }
 }
 
-/// Session ids with a tombstone in `dir`.
-fn tombstone_names(dir: &Path) -> std::collections::BTreeSet<String> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Default::default();
+async fn read_names(
+    dir: &Path, budget: &mut crate::blocking::WorkBudget, counts: &mut SweepCounts,
+    diagnostics: bool,
+) -> (std::collections::BTreeSet<OsString>, Option<String>) {
+    let mut names = std::collections::BTreeSet::new();
+    let mut error = None;
+    let directory = {
+        let _work = diagnostics.then(|| crate::diagnostics::work::FileScope::new(
+            crate::diagnostics::work::FileWork::CatalogDirectory,
+        ));
+        fs::read_dir(dir)
     };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let id = name.strip_suffix(".json")?;
-            (!id.is_empty()).then(|| id.to_string())
-        })
-        .collect()
+    match directory {
+        Ok(directory) => for entry in directory {
+            counts.checkpoint(budget).await;
+            match entry {
+                Ok(entry) => {
+                    counts.entries += usize::from(diagnostics);
+                    names.insert(entry.file_name());
+                }
+                Err(problem) => error = Some(format!("reading directory entry: {problem}")),
+            }
+        },
+        Err(problem) if problem.kind() == std::io::ErrorKind::NotFound => {}
+        Err(problem) => error = Some(format!("reading directory: {problem}")),
+    }
+    (names, error)
 }
 
 type MetadataStamp = crate::fs_stamp::Stamp;
@@ -1643,7 +1658,7 @@ impl Store {
     }
 
     fn is_deleted(&self, workspace_id: &str, session_id: &str) -> Result<bool> {
-        Ok(self.tombstone_path(workspace_id, session_id)?.exists())
+        self.tombstone_path(workspace_id, session_id)?.try_exists().map_err(Into::into)
     }
 
     fn ensure_not_deleted(&self, workspace_id: &str, session_id: &str) -> Result<()> {
@@ -2469,11 +2484,21 @@ impl Store {
         if plan.tombstones {
             counts.stats += 1;
             let stamp = MetadataStamp::read(&tombstones_dir);
-            if fresh || stamp != seen.tombstones || !settled(seen.tombstones.as_ref()) {
+            if fresh || stamp != seen.tombstones || !settled(seen.tombstones.as_ref()) || seen.tombstone_error.is_some() {
                 counts.listings += 1;
-                seen.deleted = tombstone_names(&tombstones_dir);
+                let (names, error) = read_names(&tombstones_dir, budget, counts, false).await;
+                if error.is_none() {
+                    seen.deleted.clear();
+                    seen.tombstones = stamp;
+                }
+                seen.tombstone_error = error.map(|problem| format!("session tombstones: {problem}"));
+                seen.deleted.extend(names.iter().filter_map(|name| {
+                    let name = name.to_string_lossy();
+                    let id = name.strip_suffix(".json")?;
+                    (!id.is_empty()).then(|| id.to_owned())
+                }));
             }
-            seen.tombstones = stamp;
+            reap_pending = seen.tombstone_error.is_some();
             // Files of a deleted session wait for their writer; retry until
             // they are gone, on every pass that looks at tombstones.
             if let Some((workspace, _)) = plan.projects.first() {
@@ -2495,41 +2520,16 @@ impl Store {
                 }
             }
         }
-        let mut listing_error = None;
+        let mut listing_error = seen.tombstone_error.clone();
         let mut entries = plan.entries;
         let (listed, tombstones_looked) = (plan.list, plan.tombstones);
-        if plan.list {
+        if plan.list && listing_error.is_none() {
             counts.stats += 1;
             let stamp = MetadataStamp::read(&plan.sessions);
             if fresh || stamp != seen.listing || !settled(seen.listing.as_ref()) {
                 counts.listings += 1;
-                let directory = {
-                    let _work = crate::diagnostics::work::FileScope::new(
-                        crate::diagnostics::work::FileWork::CatalogDirectory,
-                    );
-                    fs::read_dir(&plan.sessions)
-                };
-                let mut listed = std::collections::BTreeSet::new();
-                match directory {
-                    Ok(directory) => {
-                        for entry in directory {
-                            counts.checkpoint(budget).await;
-                            match entry {
-                                Ok(entry) => {
-                                    counts.entries += 1;
-                                    listed.insert(entry.file_name());
-                                }
-                                Err(error) => {
-                                    listing_error = Some(format!("reading session entry: {error}"));
-                                }
-                            }
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        listing_error = Some(format!("reading session directory: {error}"));
-                    }
-                }
+                let (mut listed, error) = read_names(&plan.sessions, budget, counts, true).await;
+                listing_error = error;
                 if listing_error.is_some() {
                     // An incomplete listing supplies observations only for the
                     // names it did return. Retry without forgetting other rows.
@@ -2550,6 +2550,9 @@ impl Store {
                 entries.extend(added.into_iter().map(|id| (id, None, false)));
                 seen.sessions = listed;
             }
+        }
+        if seen.tombstone_error.is_some() {
+            entries.clear();
         }
         for (name, prior, trusted) in entries {
             counts.checkpoint(budget).await;
@@ -2717,11 +2720,8 @@ impl Store {
             let Some(home) = sessions.parent() else {
                 continue;
             };
-            if home
-                .join(TOMBSTONES_DIR)
-                .join(format!("{session_id}.json"))
-                .exists()
-            {
+            let tombstone = home.join(TOMBSTONES_DIR).join(format!("{session_id}.json"));
+            if tombstone.try_exists().unwrap_or(true) {
                 continue;
             }
             let path = sessions.join(session_id).join("meta.json");
@@ -4124,6 +4124,32 @@ mod project_home_tests {
             title_of(&store, Some("w1"), "s_cold").await.as_deref(),
             Some("bb")
         );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_tombstone_directory_cannot_admit_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach("w1", root.path());
+        let store = Store::new(homes.clone());
+        let before = titled("s1", "confirmed", root.path());
+        write_elsewhere(root.path(), &before, None);
+        store.reconcile_catalog().await.unwrap();
+
+        let tombstones = root.path().join(".genethub/tombstones");
+        fs::write(&tombstones, b"unreadable as a directory").unwrap();
+        let external = titled("s1", "awaiting confirmation", root.path());
+        write_elsewhere(root.path(), &external, None);
+        store.age_catalog();
+        assert!(store.metadata_window(Some("w1"), true, None, 10).await.is_err());
+        assert_eq!(store.confirmed_metadata(&before.catalog_ref()).unwrap().title, before.title);
+        let cold = Store::new(homes);
+        cold.reconcile_catalog().await.unwrap();
+        assert!(cold.confirmed_metadata(&before.catalog_ref()).is_none());
+
+        fs::remove_file(tombstones).unwrap();
+        store.age_catalog();
+        assert_eq!(title_of(&store, Some("w1"), "s1").await, external.title);
     }
 
     #[cfg(unix)]
