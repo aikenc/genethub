@@ -12,11 +12,9 @@ use sha2::{Digest, Sha256};
 const REMOVALS_KEPT: usize = 4096;
 
 pub(crate) fn object_version(value: &impl serde::Serialize) -> Result<String> {
-    let canonical = serde_json::to_value(value)?;
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&canonical)?)
-    ))
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &serde_json::to_value(value)?)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 impl Projection {

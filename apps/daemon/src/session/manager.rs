@@ -2260,15 +2260,14 @@ impl SessionManager {
         // user narrative item.
         let items: Vec<TimelineItem> = {
             let items = live.items.lock().await;
-            let end = boundary
-                .and_then(|index| views.get(index + 1))
-                .and_then(|next| next.summary.user_item_id.as_deref());
-            items.ordered().take_while(|item| end != Some(item.id()))
-                .filter(|item| !store::is_work_item(item)).cloned().collect()
+            let end = boundary.and_then(|index| views.get(index + 1))
+                .and_then(|next| items.sort_key(next.summary.user_item_id.as_deref()?)).copied();
+            items.window(end).rev().filter(|item| !store::is_work_item(item)).cloned().collect()
         };
 
-        let encoded = serde_json::to_vec(&(items.as_slice(), rounds.as_slice()))?;
-        let digest = format!("sha256:{:x}", Sha256::digest(&encoded));
+        let mut hasher = Sha256::new();
+        serde_json::to_writer(&mut hasher, &(&items, &rounds))?;
+        let digest = format!("sha256:{:x}", hasher.finalize());
         let through_round_id = boundary.map(|index| views[index].summary.round_id.clone());
         let coverage = coverage_for_meta(&meta, items.len());
         Ok(SessionReadView {
@@ -2413,55 +2412,50 @@ impl SessionManager {
             let mut cached = live.inherited_rounds.lock().await;
             if let Some(inherited) = cached.as_ref() {
                 views.extend(inherited.iter().cloned());
-                views.sort_by_key(|view| (view.summary.started_at_ms, view.ord));
-                return views;
-            }
-            let own_count = views.len();
-            let mut complete = true;
-            let captured: HashSet<String> = live
-                .items
-                .lock()
-                .await
-                .ordered()
-                .filter_map(|item| {
-                    if let TimelineItem::TurnSummary { stats, .. } = item {
-                        Some(stats.turn_id.clone())
-                    } else {
-                        None
+            } else {
+                let mut inherited = Vec::new();
+                let mut known: HashSet<String> = views.iter().map(|view| view.summary.round_id.clone()).collect();
+                let mut complete = true;
+                let captured: HashSet<String> = live
+                    .items
+                    .lock()
+                    .await
+                    .ordered()
+                    .filter_map(|item| {
+                        if let TimelineItem::TurnSummary { stats, .. } = item {
+                            Some(stats.turn_id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let mut visited = HashSet::from([session_id]);
+                while let Some(origin) = lineage {
+                    if !visited.insert(origin.source_session_id.clone()) {
+                        break;
                     }
-                })
-                .collect();
-            let mut visited = HashSet::from([session_id]);
-            while let Some(origin) = lineage {
-                if !visited.insert(origin.source_session_id.clone()) {
-                    break;
+                    let Some(parent) = self.store.find_meta_latest(&origin.source_session_id).await else {
+                        break;
+                    };
+                    let Ok(chat) = self.store.load_chat(&parent.workspace_id, &parent.id) else {
+                        complete = false;
+                        break;
+                    };
+                    inherited.extend(chat.rounds.iter()
+                        .filter(|record| record.outcome.is_some() && !record.adapter_turn_ids.is_empty()
+                            && record.adapter_turn_ids.iter().all(|id| captured.contains(id))
+                            && known.insert(record.round_id.clone()))
+                        .map(|record| {
+                            let mut view = RoundView::from_record(record);
+                            view.source = Some((parent.workspace_id.clone(), parent.id.clone()));
+                            view
+                        }));
+                    lineage = parent.lineage;
                 }
-                let Some(parent) = self.store.find_meta_latest(&origin.source_session_id).await else {
-                    break;
-                };
-                let Ok(chat) = self.store.load_chat(&parent.workspace_id, &parent.id) else {
-                    complete = false;
-                    break;
-                };
-                for record in chat.rounds {
-                    if record.adapter_turn_ids.is_empty()
-                        || !record
-                            .adapter_turn_ids
-                            .iter()
-                            .all(|id| captured.contains(id))
-                        || record.outcome.is_none()
-                        || views.iter().any(|view| view.summary.round_id == record.round_id)
-                    {
-                        continue;
-                    }
-                    let mut view = RoundView::from_record(&record);
-                    view.source = Some((parent.workspace_id.clone(), parent.id.clone()));
-                    views.push(view);
+                if complete {
+                    *cached = Some(inherited.clone());
                 }
-                lineage = parent.lineage;
-            }
-            if complete {
-                *cached = Some(views[own_count..].to_vec());
+                views.extend(inherited);
             }
         }
         views.sort_by_key(|view| (view.summary.started_at_ms, view.ord));
@@ -8512,6 +8506,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exact.items.len(), 1);
+        let narrative: Vec<_> = inherited.iter().filter(|item| !store::is_work_item(item)).collect();
+        let rounds = sessions.round_views(&source_live).await.into_iter().map(|view| view.summary).collect::<Vec<_>>();
+        let original = serde_json::to_vec(&(&narrative, &rounds)).unwrap();
+        assert_eq!(exact.source.digest, format!("sha256:{:x}", Sha256::digest(original)));
         let context = sessions
             .session_context(&source.id, None, Some(2_048))
             .await
