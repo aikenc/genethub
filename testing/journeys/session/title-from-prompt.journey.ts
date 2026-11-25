@@ -5,7 +5,7 @@ defineJourney(
   {
     id: "journey.session.title-from-prompt",
     title: "A session title comes from the first thing the user says",
-    oracle: "titleChanged event and session.get title match the prompt",
+    oracle: "the synced summary, live notification and saved title match the prompt",
     catches: ["daemon invented placeholder title"],
     tags: ["core", "session", "parity"],
     llm: { default: "mock" },
@@ -23,9 +23,17 @@ defineJourney(
       const before = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       const beforeTitle = before.summary.title;
       t.assertions.assert(!beforeTitle, `untitled session already named ${beforeTitle}`);
-      const events = await t.flows.main.attachEventLog(opened.client, sessionId);
-      await t.flows.main.sendPrompt(opened.client, sessionId, "Fix the login redirect");
-      await t.tools.waitUntil(() => events.some((item) => item.type === "titleChanged"), 20_000);
+      const summary = opened.client.watchScope("session.summary", { query: { sessionId } });
+      const stop = summary.subscribe(() => {});
+      try {
+        await summary.ready();
+        const events = await t.flows.main.attachEventLog(opened.client, sessionId);
+        await t.flows.main.sendPrompt(opened.client, sessionId, "Fix the login redirect");
+        await t.tools.waitUntil(() => summary.snapshot()?.title === "Fix the login redirect", 20_000);
+        await t.tools.waitUntil(() => events.some((item) => item.type === "titleChanged"), 20_000);
+      } finally {
+        stop();
+      }
       await act(opened.client, "session.interrupt", { sessionId });
       const after = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       const title = after.summary.title;

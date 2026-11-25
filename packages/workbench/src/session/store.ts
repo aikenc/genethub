@@ -1098,6 +1098,7 @@ return create<WorkbenchState>((set, get) => ({
     // Warm tabs retain their existing authorized state streams.
     if (warm) return;
 
+    let summaryConfirmed = false;
     const typedSnapshot = await client.stream({
       method: "live",
       timeline: { sessionId, expandLastRound: shouldExpandLastRound(summary), recentRounds: 10 },
@@ -1109,14 +1110,18 @@ return create<WorkbenchState>((set, get) => ({
         const stopRound = source.watchScope("round.latest", options).subscribe(layer => {
           if (ownsSelection() && layer) applyRoundLayer(sessionId, set, layer);
         });
-        return stopRound;
+        const stopSummary = source.watchScope("session.summary", options).subscribe(summary => {
+          if (!ownsSelection()) return;
+          summaryConfirmed = true;
+          adoptSessionSummary(sessionId, summary, set);
+        });
+        return () => {
+          stopRound();
+          stopSummary();
+        };
       },
       onEvent: (event) => {
         if (!ownsSelection()) return;
-        if (event.event.type === "titleChanged") {
-          applyTitle(sessionId, event.event.title, set);
-        }
-        applySessionStatus(sessionId, event.event, set);
         if (endsATurn(event.event.type) && readAgents(get().client).some((agent) => !canStartAgent(agent))) {
           void get().refreshAgents();
         }
@@ -1126,7 +1131,7 @@ return create<WorkbenchState>((set, get) => ({
         if (!ownsSelection()) return;
         const previous = timelineOf(get(), sessionId);
         const timeline = fromSnapshot(snapshot, previous.pending, previous);
-        adoptSnapshotStatus(sessionId, snapshot, set);
+        if (!summaryConfirmed) adoptSessionSummary(sessionId, snapshot.summary, set);
         set((state) => timelineUpdate(state, sessionId, timeline));
       },
     }).catch((error: unknown) => {
@@ -1148,7 +1153,7 @@ return create<WorkbenchState>((set, get) => ({
     // A slower subscription must not repaint whichever session the user opened
     // next. This is easy to hit when switching pages over a relay: both replies
     // are valid, but only the currently selected session owns the timeline.
-    adoptSnapshotStatus(sessionId, typedSnapshot, set);
+    if (!summaryConfirmed) adoptSessionSummary(sessionId, typedSnapshot.summary, set);
     set((state) => {
       // Whose subscriptions these are. A client that has been replaced takes its
       // subscriptions with it, so the list restarts from this one.
@@ -1799,7 +1804,13 @@ return create<WorkbenchState>((set, get) => ({
     if (!reply || reply.id !== sessionId || get().client !== client) return false;
     // From the reply rather than from what was typed: the daemon trims and
     // caps, and the sidebar should show the name that was actually stored.
-    applyTitle(sessionId, reply.title ?? wanted, set);
+    const stored = reply.title ?? wanted;
+    set(state => ({
+      sessions: state.sessions.map(session =>
+        session.id === sessionId ? { ...session, title: stored } : session),
+      tabs: state.tabs.map(tab =>
+        tab.sessionId === sessionId ? { ...tab, title: stored } : tab),
+    }));
     return true;
   },
 
@@ -2628,24 +2639,6 @@ function newest(sessions: SessionSummary[]): SessionSummary | null {
   );
 }
 
-/**
- * The daemon pushes `titleChanged` when a session gets a name: first from
- * the user's first message, then again if an Agent extracts a better one.
- * Without this the sidebar and the tab both keep showing the "新会话"
- * placeholder they were created with until something unrelated (switching
- * workspaces, reconnecting) happens to refetch `session.list`.
- */
-function applyTitle(sessionId: string, title: string, set: Setter): void {
-  set((state) => ({
-    sessions: state.sessions.map((session) =>
-      session.id === sessionId ? { ...session, title } : session,
-    ),
-    tabs: state.tabs.map((tab) =>
-      tab.sessionId === sessionId ? { ...tab, title } : tab,
-    ),
-  }));
-}
-
 function reconcileObservedActivity(previous: SessionSummary[], observed: SessionSummary[], sessions: SessionSummary[]): SessionSummary[] {
   if (!observed.length) return previous;
   const next = new Map(previous.map(session => [session.id,session]));
@@ -2656,90 +2649,21 @@ function reconcileObservedActivity(previous: SessionSummary[], observed: Session
   return [...next.values()];
 }
 
-function adoptSnapshotStatus(sessionId: string, snapshot: SessionSnapshot, set: Setter): void {
-  const status = snapshot?.summary?.status;
-  if (!status || snapshot.summary.id !== sessionId) return;
+function adoptSessionSummary(sessionId: string, summary: SessionSummary, set: Setter): void {
+  if (summary?.id !== sessionId) return;
   set((state) => {
     const sessions = state.sessions.some(session => session.id === sessionId)
-      ? state.sessions.map(session => session.id === sessionId ? { ...session, ...snapshot.summary } : session)
-      : [...state.sessions, snapshot.summary];
+      ? state.sessions.map(session => session.id === sessionId ? { ...session, ...summary } : session)
+      : [...state.sessions, summary];
     return {
       sessionObservations: { ...state.sessionObservations, [sessionId]: Date.now() },
       // A directory/deep link can select a session outside the loaded pages.
       // The authoritative snapshot must introduce its summary as well as update it.
       sessions,
-      activitySessions:reconcileObservedActivity(state.activitySessions,[snapshot.summary],sessions),
+      activitySessions:reconcileObservedActivity(state.activitySessions,[summary],sessions),
       tabs: state.tabs.map(tab => tab.kind === "chat" && tab.sessionId === sessionId
-        ? { ...tab, title: snapshot.summary.title || "新会话" } : tab),
-      ...(state.activeSessionId === sessionId ? { activeWorkspaceId: snapshot.summary.workspaceId } : {}),
-    };
-  });
-}
-
-function applySessionStatus(
-  sessionId: string,
-  event: import("@genehub/proto").SessionEvent,
-  set: Setter,
-): void {
-  if (event.type === "agentChanged") {
-    set((state) => ({
-      sessions: state.sessions.map((session) =>
-        session.id === sessionId
-          ? {
-              ...session,
-              agentId: event.agentId,
-              modelId: event.modelId,
-              modeId: event.modeId,
-              effortId: event.effortId,
-              fast: event.fast,
-              runtimeValues: event.runtimeValues,
-              routingTags: event.routingTags ?? session.routingTags,
-              mediaTags: event.mediaTags ?? session.mediaTags,
-            }
-          : session,
-      ),
-    }));
-    return;
-  }
-  if (event.type === "fastChanged") {
-    set((state) => ({
-      sessions: state.sessions.map((session) =>
-        session.id === sessionId ? { ...session, fast: event.fast } : session,
-      ),
-    }));
-    return;
-  }
-  const status =
-    event.type === "turnStarted"
-      ? "running"
-      : event.type === "permissionRequested"
-        ? "waiting"
-        : event.type === "turnFailed"
-          ? "failed"
-          : event.type === "turnCompleted" || event.type === "turnCanceled"
-            ? "idle"
-            : event.type === "sessionStatusChanged"
-              ? event.status
-              : null;
-  if (!status && event.type !== "permissionResolved") return;
-  set((state) => {
-    const sessions = state.sessions.map((session) => {
-      if (session.id !== sessionId) return session;
-      const interactionSummary = event.type === "permissionRequested"
-        ? { count: (session.interactionSummary?.count ?? 0) + Number(!session.interactionSummary?.requests.some(request => request.requestId === event.request.id)),
-            requests: [{ requestId: event.request.id, kind: event.request.kind, title: event.request.title.slice(0, 160) }, ...(session.interactionSummary?.requests.filter(request => request.requestId !== event.request.id) ?? [])].slice(0, 16) }
-        : event.type === "permissionResolved" && session.interactionSummary
-          ? { count: Math.max(0, session.interactionSummary.count - Number(session.interactionSummary.requests.some(request => request.requestId === event.requestId))),
-            requests: session.interactionSummary.requests.filter(request => request.requestId !== event.requestId) }
-          : session.interactionSummary;
-      const next = event.type === "permissionResolved" ? (session.status === "waiting" && !interactionSummary?.count ? "idle" : session.status)
-        : status === "idle" && interactionSummary?.count ? "waiting" : status ?? session.status;
-      return { ...session, status: next, interactionSummary };
-    });
-    return {
-      sessionObservations: { ...state.sessionObservations, [sessionId]: Date.now() },
-      sessions,
-      activitySessions:reconcileObservedActivity(state.activitySessions,sessions.filter(session => session.id === sessionId),sessions),
+        ? { ...tab, title: summary.title || "新会话" } : tab),
+      ...(state.activeSessionId === sessionId ? { activeWorkspaceId: summary.workspaceId } : {}),
     };
   });
 }

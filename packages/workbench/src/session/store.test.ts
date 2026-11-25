@@ -23,14 +23,6 @@ vi.mock("../protocol/summary-directory", async (original) => {
   };
 });
 
-/**
- * The daemon pushes `titleChanged` when a session is named: first from the
- * user's first message, then again if an Agent extracts a better title. A
- * client that ignores the push and only ever reads titles off
- * `session.list`/`session.create` shows "新会话" until something unrelated
- * causes a refetch — this is the bug the user reported as "标题没刷新".
- */
-
 const SESSION: SessionSummary = {
   id: "s1",
   workspaceId: "w1",
@@ -44,9 +36,18 @@ const SESSION: SessionSummary = {
 
 function stubClient() {
   let onEvent: ((event: SequencedEvent) => void) | null = null;
+  let onSummary: ((summary: SessionSummary) => void) | undefined;
   const client = {
-    stream: fixtureTimeline(async (_sessionId: string, handlers: { onEvent: (event: SequencedEvent) => void }) => {
+    watchScope: (scope: string) => ({
+      subscribe: (changed: (summary: SessionSummary) => void) => {
+        if (scope === "session.summary") onSummary = changed;
+        return () => { if (scope === "session.summary") onSummary = undefined; };
+      },
+    }),
+    stream: fixtureTimeline(async (_sessionId, handlers) => {
       onEvent = handlers.onEvent;
+      const stop = handlers.observeViews?.(client);
+      if (stop) handlers.signal?.addEventListener("abort", stop, { once: true });
       return {
         snapshot: {
           seq: 0,
@@ -61,7 +62,11 @@ function stubClient() {
 
   } as unknown as Client;
   fixtureAgentInventory(client);
-  return { client, fire: (event: SequencedEvent) => onEvent?.(event) };
+  return {
+    client,
+    fire: (event: SequencedEvent) => onEvent?.(event),
+    publishSummary: (patch: Partial<SessionSummary>) => onSummary?.({ ...SESSION, ...patch }),
+  };
 }
 
 beforeEach(() => {
@@ -185,11 +190,11 @@ describe("warm chat tabs", () => {
 
 describe("a session's title arriving after the first message", () => {
   it("repaints the sidebar entry and the tab without a refetch", async () => {
-    const { client, fire } = stubClient();
+    const { client, publishSummary } = stubClient();
     useWorkbench.setState({ client });
     await useWorkbench.getState().selectSession("s1");
 
-    fire({ seq: 1, sessionId: "s1", event: { type: "titleChanged", title: "Fix the login redirect" } });
+    publishSummary({ title: "Fix the login redirect" });
 
     expect(useWorkbench.getState().sessions.find((s) => s.id === "s1")?.title).toBe(
       "Fix the login redirect",
@@ -202,26 +207,26 @@ describe("a session's title arriving after the first message", () => {
   it("leaves other sessions' tabs alone", async () => {
     const other: SessionSummary = { ...SESSION, id: "s2" };
     useWorkbench.setState({ sessions: [SESSION, other] });
-    const { client, fire } = stubClient();
+    const { client, publishSummary } = stubClient();
     useWorkbench.setState({ client });
     await useWorkbench.getState().selectSession("s1");
     useWorkbench.setState((state) => ({
       tabs: [...state.tabs, { id: "chat:s2", kind: "chat" as const, title: "新会话", sessionId: "s2" }],
     }));
 
-    fire({ seq: 1, sessionId: "s1", event: { type: "titleChanged", title: "Fix the login redirect" } });
+    publishSummary({ title: "Fix the login redirect" });
 
     expect(useWorkbench.getState().sessions.find((s) => s.id === "s2")?.title).toBeUndefined();
     expect(useWorkbench.getState().tabs.find((t) => t.sessionId === "s2")?.title).toBe("新会话");
   });
 
   it("replaces a first-prompt title when the agent extracts a better one", async () => {
-    const { client, fire } = stubClient();
+    const { client, publishSummary } = stubClient();
     useWorkbench.setState({ client });
     await useWorkbench.getState().selectSession("s1");
 
-    fire({ seq: 1, sessionId: "s1", event: { type: "titleChanged", title: "Fix the login redirect" } });
-    fire({ seq: 2, sessionId: "s1", event: { type: "titleChanged", title: "修复登录跳转" } });
+    publishSummary({ title: "Fix the login redirect" });
+    publishSummary({ title: "修复登录跳转" });
 
     expect(useWorkbench.getState().sessions.find((s) => s.id === "s1")?.title).toBe("修复登录跳转");
     expect(useWorkbench.getState().tabs.find((t) => t.sessionId === "s1")?.title).toBe("修复登录跳转");
@@ -642,8 +647,8 @@ describe("a message that has been sent and not yet confirmed", () => {
 });
 
 describe("live session status in the sidebar", () => {
-  it("tracks turn events while preserving an unresolved Human request", async () => {
-    const { client, fire } = stubClient();
+  it("reflects the synchronized status while preserving an unresolved Human request", async () => {
+    const { client, fire, publishSummary } = stubClient();
     useWorkbench.setState({ client });
     await useWorkbench.getState().selectSession("s1");
 
@@ -652,6 +657,7 @@ describe("live session status in the sidebar", () => {
       sessionId: "s1",
       event: { type: "turnStarted", turnId: "t1", startedAtMs: 1 },
     });
+    publishSummary({ status: "running" });
     expect(useWorkbench.getState().sessions[0]?.status).toBe("running");
 
     fire({
@@ -662,6 +668,7 @@ describe("live session status in the sidebar", () => {
         request: { id: "p1", kind: "permission", title: "允许？", options: [] },
       },
     });
+    publishSummary({ status: "waiting" });
     expect(useWorkbench.getState().sessions[0]?.status).toBe("waiting");
 
     fire({
@@ -673,6 +680,7 @@ describe("live session status in the sidebar", () => {
         error: { code: "upstream", message: "boom" },
       },
     });
+    publishSummary({ status: "failed" });
     expect(useWorkbench.getState().sessions[0]?.status).toBe("failed");
 
     fire({
@@ -693,6 +701,7 @@ describe("live session status in the sidebar", () => {
         },
       },
     });
+    publishSummary({ status: "waiting" });
     expect(useWorkbench.getState().sessions[0]?.status).toBe("waiting");
   });
 

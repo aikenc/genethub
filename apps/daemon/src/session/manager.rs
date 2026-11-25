@@ -4817,8 +4817,11 @@ impl SessionManager {
                 || meta.description != next.description
             {
                 next.updated_at_ms = now_ms();
-                self.store.save_meta(&next)?;
-                *meta = next;
+                live.projection.commit(|| {
+                    self.store.save_meta(&next)?;
+                    *meta = next;
+                    Ok(())
+                })?;
             }
             meta.summary(*live.status.lock().await)
         };
@@ -5465,18 +5468,7 @@ impl Live {
         }).is_ok() {
             self.store.note_activity(&workspace_id, &session_id, visible_activity);
         }
-        if matches!(
-            &event,
-            SessionEvent::TurnStarted { .. }
-                | SessionEvent::TurnCompleted { .. }
-                | SessionEvent::TurnFailed { .. }
-                | SessionEvent::TurnCanceled { .. }
-                | SessionEvent::Item {
-                    item: TimelineItem::UserMessage { .. } | TimelineItem::AssistantMessage { .. }
-                        | TimelineItem::Reasoning { .. } | TimelineItem::ToolCall { .. },
-                    ..
-                }
-        ) {
+        if !matches!(&event, SessionEvent::ItemDelta { .. } | SessionEvent::TurnProgress { .. }) {
             self.projection.invalidate();
         }
         self.events.emit(session_id, event);

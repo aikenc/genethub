@@ -54,7 +54,7 @@ macro_rules! native_sync_views {
             "providers" => ((), (await configured_providers), "providers", false);
             "session.creationReceipt" => (SessionCreateArgs, session_creation_receipt, "receipt", false);
             "workspace-list" => ((), (await workspaces.list), "workspaces", false; &[("", &["/id"])]);
-            "session.summary" => (SessionQuery, (session metadata_summary), "summary", false);
+            "session.summary" => (SessionQuery, (session metadata_summary) => SessionSummary, "summary", false, SessionWatch: session);
             "session.history" => (SnapshotQuery, session_snapshot, "snapshot", true; &[("items", &["/id"]), ("rounds", &["/roundId"])]);
             "session.components" => (HistoryQuery, history_components, "components", true);
             "session.inspect" => (HistoryQuery, history_inspect, "inspection", true);

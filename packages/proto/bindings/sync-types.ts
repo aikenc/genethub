@@ -10,6 +10,7 @@ export interface RegisteredViews {
   "hub-status": { query: null; value: HubStatus };
   "settings": { query: null; value: Settings };
   "update": { query: null; value: UpdateDownload };
+  "session.summary": { query: SessionQuery; value: SessionSummary };
   "session.drafts": { query: SessionQuery; value: Array<SessionDraft> };
   "session.previewAnnotations.get": { query: SessionQuery; value: PreviewReviewDraft };
   "round.latest": { query: SessionQuery; value: RoundLayer | null };
