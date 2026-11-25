@@ -1,3 +1,4 @@
+import { createStore, type StoreApi } from "zustand/vanilla";
 import type { Target } from "./target";
 
 export type ScopeObjects = ReadonlyMap<string, unknown>;
@@ -6,6 +7,16 @@ export interface ScopeCache {
   objects: ScopeObjects;
   recoverObjects?: boolean;
   confirmedReads?: Record<string, { version: string; keys: string[] }>;
+}
+
+export function sourceRecords<T>(initial: T) {
+  const empty = createStore(() => initial);
+  const records = new WeakMap<object, StoreApi<T>>();
+  return (source: object | null) => {
+    if (!source) return empty;
+    if (!records.has(source)) records.set(source, createStore(() => initial));
+    return records.get(source)!;
+  };
 }
 
 export function cachedRecovery(objects: ScopeObjects) {

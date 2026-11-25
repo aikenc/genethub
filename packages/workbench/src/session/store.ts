@@ -1,5 +1,5 @@
 import type { ProviderOperationReceipt } from "@genehub/proto";
-import { savedInputReceipts, saveInputReceipt, rememberDraftIdentity, draftIdentities, forgetDraftIdentity, saveLocalValue, localValue, hasUnreadReply } from "./localConversation";
+import { savedInputReceipts, saveInputReceipt, rememberDraftIdentity, draftIdentities, forgetDraftIdentity, saveLocalValue, localValue } from "./localConversation";
 import type {
   AgentSpaceOperation,
   AgentInfo,
@@ -29,7 +29,7 @@ import type {
   WorkspaceInfo,
 } from "@genehub/proto";
 import { useCallback, useSyncExternalStore } from "react";
-import { create } from "zustand";
+import { create, useStore } from "zustand";
 
 import { takeLandingIntent, type LandingIntent } from "../location/landing";
 import {
@@ -41,12 +41,12 @@ import {
 } from "../location/locator";
 import type { AddressScope } from "../location/workbench";
 import type { ActionArgs, Client, ConnectionState } from "../protocol/client";
-import { readPages, readSessionPages, useScope } from "../protocol/scopes";
+import { historyFor, historyRecords, publishHistory, readBlobObjects, readPages, readSessionPages, readTrunkObjects, useScope } from "../protocol/scopes";
 import { catalogSourceSnapshot, observeCatalogSource, readCatalogSource, sessionObject, type MachineSummary } from "../workspace/directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
 import { uploadSessionArtifact } from "../preview/sessionArtifactUpload";
-import { ClientRequestTimeoutError, ConnectionOutcomeUnknownError, ProtocolError_, readBlobs } from "../protocol/client";
+import { ClientRequestTimeoutError, ConnectionOutcomeUnknownError, ProtocolError_ } from "../protocol/client";
 import { resolveFileMime, stagedFileName } from "./attachments";
 import { canStartAgent } from "../presentation/catalog/resolve";
 import {
@@ -405,10 +405,8 @@ interface WorkbenchState {
   archiveSession(sessionId: string, archived: boolean): Promise<boolean>;
   loadHistory(): Promise<void>;
   loadNarrativeItem(itemId: string): Promise<void>;
-  loadRound(roundId: string): Promise<void>;
-  loadOlderTrunks(roundId: string): Promise<void>;
+  loadRound(roundId: string, cursor?: string): Promise<void>;
   loadTrunk(roundId: string, trunkIndex: number): Promise<void>;
-  loadBlob(blob: BlobRef): Promise<void>;
   /** Gives a session the name the user typed, on the machine and here. */
   renameSession(sessionId: string, title: string): Promise<boolean>;
   /** Removes, then adds, labels in one daemon step; the stored set comes back. */
@@ -506,14 +504,7 @@ interface WorkbenchState {
   claimLink(): Promise<HubClaim | null>;
 }
 
-/**
- * One session's view, whether it is on screen or warm in a background tab.
- *
- * Round and blob state lives inside `TimelineState` rather than beside it, so
- * a warm tab keeps its expanded rounds along with its messages. Held apart,
- * switching back to a warm tab would show the previous session's rounds until
- * a refresh that a warm tab deliberately never makes.
- */
+// A warm tab retains its timeline index and selects bodies from the source cache.
 const idleTimeline = emptyTimeline();
 
 export function timelineOf(state: WorkbenchState, sessionId = state.activeSessionId): TimelineState {
@@ -526,7 +517,7 @@ function timelineUpdate(state: WorkbenchState, sessionId: string | null, timelin
 
 function patchTimeline(
   sessionId: string | null,
-  set: (updater: (state: WorkbenchState) => Partial<WorkbenchState>) => void,
+  set: Setter,
   patch: (timeline: TimelineState) => Partial<TimelineState>,
 ): void {
   set((state) => {
@@ -539,11 +530,6 @@ function endsATurn(type: SessionEvent["type"]): boolean {
   return type === "turnCompleted" || type === "turnFailed" || type === "turnCanceled";
 }
 
-function shouldExpandLastRound(summary: SessionSummary | undefined): boolean {
-  if (!summary || summary.status === "running" || summary.status === "waiting") return true;
-  return !summary.latestReply || hasUnreadReply(useWorkbench.getState().client?.identity?.machineId ?? "", summary);
-}
-
 /** The reconnect sentence this store put on screen, while it is still true. */
 let reconnectNotice: string | null = null;
 
@@ -554,9 +540,6 @@ let reconnectNotice: string | null = null;
  * exists, and leaving the banner up only teaches people to ignore banners.
  */
 let connectionLossNotice: string | null = null;
-
-// Only a successful list read on the same client resolves a list timeout.
-// Keep unrelated operation errors visible, including errors with similar text.
 
 /**
  * The message of an error that is a dropped connection speaking, or null for
@@ -583,23 +566,16 @@ function reportError(set: Setter, error: unknown): void {
 
 let roundReads: Promise<unknown> = Promise.resolve();
 
-/**
- * Runs round-layer reads one after another.
- *
- * Opening a session mounts one progress panel per round, and each asks for the
- * layer it does not have — so a long conversation fired a request per round in
- * a single tick. That buys nothing: a daemon answers one request per connection
- * at a time, so the replies arrive in the same order either way. What it costs
- * is the inbound queue on the far side, which is short by design and takes the
- * whole connection down with it when it fills.
- */
+// Serialise page and body reads so mounting old rounds cannot overflow the inbound queue.
 function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
   const next = roundReads.then(work, work);
   roundReads = next.catch(() => undefined);
   return next;
 }
 
-function applyRoundLayer(sessionId: string, set: Setter, layer: RoundLayer, before?: string): void {
+function applyRoundLayer(client: Client, sessionId: string, set: Setter, layer: RoundLayer, before?: string): void {
+  const trunk = before === undefined && layer.expandedTrunk;
+  if (trunk) publishHistory(client, sessionId, "trunks", { [`${layer.round.roundId}:${trunk.summary.index}`]: trunk });
   patchTimeline(sessionId, set, timeline => ({
     ...mergeRoundLayer(timeline, layer, before),
     ...(before === undefined ? { rounds: mergeRounds(timeline.rounds, [layer.round]) } : {}),
@@ -611,10 +587,8 @@ let attachedListeners: (() => void)[] = [];
 let selectedSessionLoad: { client: Client; sessionId: string; controller: AbortController; ready: boolean } | null = null;
 
 function discardSubscriptions(client: Client | null, tabs: WorkbenchTab[]): void {
-  const selection = selectedSessionLoad;
-  if (selection && selection.client === client && tabs.some(tab => tab.sessionId === selection.sessionId)) {
-    releaseSelection();
-  }
+  if (client) historyRecords(client).setState(state => omitMany(state, tabTimelineKeys(tabs)), true);
+  if (selectedSessionLoad?.client === client && tabs.some(tab => tab.sessionId === selectedSessionLoad?.sessionId)) releaseSelection();
 }
 
 function releaseSelection(): void {
@@ -661,6 +635,7 @@ return create<WorkbenchState>((set, get) => ({
     get().pauseSessionBody();
     for (const stop of attachedListeners) stop();
     attachedListeners = [];
+    historyRecords(client).setState({}, true);
     set({ client: null, connection: "connecting", preferenceEdit: null });
   },
   async attach(client) {
@@ -678,6 +653,7 @@ return create<WorkbenchState>((set, get) => ({
       hiddenAgentRequests: [], repairingAgentIds: [], agentConfig: null });
     attachedListeners.push(observeCatalogSource(client, row => {
       if (get().client !== client || row.state !== "denied") return;
+      historyRecords(client).setState({}, true);
       get().pauseSessionBody();
       set({ sessionReceipts: {}, activeSessionId: null, activeWorkspaceId: null, sessionTimelines: {},
         tabs: [], activeTabId: null, previewFloat: null, draft: null, forwardDraft: null, preferenceEdit: null,
@@ -692,6 +668,7 @@ return create<WorkbenchState>((set, get) => ({
       // it, instead of leaving a spinner and a guess about ports.
       if (connection === "closed" && client.failure) {
         const denied = ["unauthorized", "unauthenticated", "forbidden"].includes(client.failure.code);
+        if (denied) historyRecords(client).setState({}, true);
         set({ notice: client.failure.message, ...(denied ? { sessionReceipts: {}, activeSessionId: null,
           activeWorkspaceId: null, draft: null, tabs: [], activeTabId: null,
           sessionTimelines: {}, previewFloat: null } : {}) });
@@ -1044,14 +1021,14 @@ return create<WorkbenchState>((set, get) => ({
     };
     const typedSnapshot = await client.stream({
       method: "live",
-      timeline: { sessionId, expandLastRound: shouldExpandLastRound(summary), recentRounds: 10 },
+      timeline: { sessionId, recentRounds: 10 },
       signal: selection.controller.signal,
       observeViews: source => {
         const options = { query: { sessionId }, onError: (problem: string) => {
           if (ownsSelection()) reportError(set, problem);
         } };
         const stopRound = source.watchScope("round.latest", options).subscribe(layer => {
-          if (ownsSelection() && layer) applyRoundLayer(sessionId, set, layer);
+          if (ownsSelection() && layer) applyRoundLayer(client, sessionId, set, layer);
         });
         const stopSummary = source.watchScope("session.summary", options).subscribe(summary => {
           if (!ownsSelection()) return;
@@ -1107,23 +1084,15 @@ return create<WorkbenchState>((set, get) => ({
     }));
   },
 
-  async loadRound(roundId) {
+  async loadRound(roundId, cursor) {
     const { activeSessionId: sessionId, client } = get();
     if (!sessionId || !client) return;
     return oneAtATime(async () => {
-      if (get().client !== client || get().activeSessionId !== sessionId) return;
-      const layer = await client.readScope<RoundLayer>("round.trunk.list", { sessionId, roundId, limit: 20 });
-      if (get().client === client) applyRoundLayer(sessionId, set, layer);
+      if (get().client !== client || get().activeSessionId !== sessionId ||
+          (cursor && timelineOf(get(), sessionId).roundLayers[roundId]?.nextCursor !== cursor)) return;
+      const layer = await client.readScope<RoundLayer>("round.trunk.list", { sessionId, roundId, cursor, limit: 20 });
+      if (mayCacheHistory(get, client, sessionId) && (cursor === undefined || layer.round.roundId === roundId)) applyRoundLayer(client, sessionId, set, layer, cursor);
     });
-  },
-
-  async loadOlderTrunks(roundId) {
-    const { activeSessionId: sessionId, client } = get();
-    if (!sessionId || !client) return;
-    const cursor = timelineOf(get(), sessionId).roundLayers[roundId]?.nextCursor;
-    if (!cursor) return;
-    const older = await client.readScope<RoundLayer>("round.trunk.list", { sessionId, roundId, cursor, limit: 20 });
-    if (get().client === client && older.round.roundId === roundId) applyRoundLayer(sessionId, set, older, cursor);
   },
 
   async loadTrunk(roundId, trunkIndex) {
@@ -1131,16 +1100,9 @@ return create<WorkbenchState>((set, get) => ({
     if (!sessionId || !client) return;
     return oneAtATime(async () => {
       if (get().client !== client || get().activeSessionId !== sessionId ||
-          timelineOf(get(), sessionId).roundTrunks[`${roundId}:${trunkIndex}`]) return;
-      await readAndApplyTrunks(get, set, client, sessionId, [{ roundId, trunkIndex }]);
+          historyFor(client, sessionId).trunks[`${roundId}:${trunkIndex}`]) return;
+      await readTrunkObjects(client, sessionId, [{ roundId, trunkIndex }], () => mayCacheHistory(get, client, sessionId) && get().activeSessionId === sessionId);
     });
-  },
-
-  async loadBlob(blob) {
-    const sessionId = get().activeSessionId;
-    if (!sessionId) return;
-    if (timelineOf(get(), sessionId).blobs[blob.id]) return;
-    await get().fetchBlobPayloads(sessionId, [blob]);
   },
 
   restoreStrip(tokens) {
@@ -1474,21 +1436,13 @@ return create<WorkbenchState>((set, get) => ({
   async fetchTrunkDetails(sessionId, refs) {
     if (refs.length === 0) return [];
     const client = require_(get().client);
-    return await asked(set, () => readAndApplyTrunks(get, set, client, sessionId, refs)) ?? null;
+    return await asked(set, () => readTrunkObjects(client, sessionId, refs, () => mayCacheHistory(get, client, sessionId))) ?? null;
   },
 
   async fetchBlobPayloads(sessionId, refs) {
     if (refs.length === 0) return [];
     const client = require_(get().client);
-    const payloads = await asked(set, () => readBlobs(client, sessionId, refs));
-    if (get().client !== client || !payloads) return null;
-    patchTimeline(sessionId, set, (timeline) => ({
-      blobs: {
-        ...timeline.blobs,
-        ...Object.fromEntries(payloads.map((payload) => [payload.id, payload])),
-      },
-    }));
-    return payloads;
+    return await asked(set, () => readBlobObjects(client, sessionId, refs, () => mayCacheHistory(get, client, sessionId))) ?? null;
   },
 
   forkSession: (turnId, target) => openFork(get, set, turnId, { target }),
@@ -1681,6 +1635,7 @@ return create<WorkbenchState>((set, get) => ({
     const client = require_(get().client);
     const reply = await asked(set, () => client.act("session.delete", { sessionId }));
     if (reply !== null || get().client !== client) return false;
+    historyRecords(client).setState(state => omit(state, sessionId), true);
     const wasOpen = get().activeSessionId === sessionId;
     const tabId = `chat:${sessionId}`;
     set((state) => ({
@@ -2000,6 +1955,18 @@ export function readSessions(state: Pick<WorkbenchState, "client" | "sessionRece
   return view;
 }
 
+function mayCacheHistory(get: () => WorkbenchState, client: Client, id: string): boolean {
+  const state = get();
+  return state.client === client && state.connection !== "closed" && catalogSourceSnapshot(client)?.state !== "denied" &&
+    !Object.entries(state.sessionReceipts).some(([key, receipt]) => receipt.summary === null && key.endsWith(`,${JSON.stringify(id)}]`));
+}
+
+export function useHistoryObjects<T>(select: (objects: ReturnType<typeof historyFor>) => T): T {
+  const source = useWorkbench(state => state.client);
+  const id = useWorkbench(state => state.activeSessionId) ?? DRAFT_TAB;
+  return useStore(historyRecords(source), () => select(historyFor(source, id)));
+}
+
 export function useSessions(): SessionSummary[] {
   const source = useCatalog();
   return useWorkbench(state => readSessions(state, source));
@@ -2171,24 +2138,6 @@ async function openCreated(get: () => WorkbenchState, set: Setter, create: (clie
   set(state => ({ sessionReceipts: receiveSessions(state, [summary], "created") }));
   await get().selectSession(summary.id);
   return true;
-}
-
-async function readAndApplyTrunks(
-  get: () => WorkbenchState, set: Setter, client: Client, sessionId: string, refs: TrunkLocator[],
-): Promise<RoundTrunk[] | null> {
-  const trunks = await client.readScope<RoundTrunk[]>("round.trunk.read", { sessionId, refs });
-  if (get().client !== client) return null;
-  if (trunks.length !== refs.length || trunks.some((trunk, index) => trunk.summary.index !== refs[index]?.trunkIndex)) {
-    throw new Error("设备未返回完整的轮次记录");
-  }
-  patchTimeline(sessionId, set, timeline => {
-    const roundTrunks = { ...timeline.roundTrunks };
-    for (const [index, trunk] of trunks.entries()) {
-      roundTrunks[`${refs[index]!.roundId}:${trunk.summary.index}`] = trunk;
-    }
-    return { roundTrunks };
-  });
-  return trunks;
 }
 
 /**

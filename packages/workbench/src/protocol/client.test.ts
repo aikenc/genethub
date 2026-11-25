@@ -231,7 +231,7 @@ describe("the logical peer connection", () => {
     const pending: Promise<unknown>[] = [];
     const open = (sessionId: string, signal?: AbortSignal) => {
       const result = client.stream({
-        method: "live", timeline: { sessionId, expandLastRound: false, recentRounds: 1 },
+        method: "live", timeline: { sessionId, recentRounds: 1 },
         onEvent: () => {}, onResync: () => {}, signal,
       });
       void result.catch(() => {});

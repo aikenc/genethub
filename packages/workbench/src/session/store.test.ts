@@ -1,10 +1,11 @@
+import { historyFor, publishHistory } from "../protocol/scopes";
 import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import type { TimelineUpdate } from "../protocol/client";
 import { fixtureTimeline } from "../fixtures/timeline";
 import { normalizeAgentPreferences, resolveTagRoute } from "./capability-preferences";
 import { fixtureAgentInventory, publishWorkspaceFixture, setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
 import { fixtureSessionPage } from "../protocol/fake-socket";
-import type { AgentInfo, AgentSelectionPreferences, SessionSnapshot, SessionSummary, WorkspaceInfo } from "@genehub/proto";
+import type { AgentInfo, AgentSelectionPreferences, RoundTrunk, SessionSnapshot, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Client } from "../protocol/client";
@@ -2175,7 +2176,7 @@ describe("asking the machine about rounds", () => {
       ...emptyTimeline(),
       rounds: [round],
       roundLayers: {
-        r1: { round, trunks: [trunk(2)], nextCursor: "before:2" },
+        r1: { trunks: [trunk(2)], nextCursor: "before:2" },
       },
     };
     const client = {
@@ -2189,8 +2190,8 @@ describe("asking the machine about rounds", () => {
       sessionTimelines: { s1: timeline },
     });
 
-    const loadOlder = useWorkbench.getState().loadOlderTrunks;
-    await Promise.all([loadOlder("r1"), loadOlder("r1")]);
+    const loadOlder = () => useWorkbench.getState().loadRound("r1", "before:2");
+    await Promise.all([loadOlder(), loadOlder()]);
     expect(timelineOf(useWorkbench.getState()).roundLayers.r1?.trunks.map(({ index }) => index)).toEqual([0, 1, 2]);
 
     await useWorkbench.getState().loadRound("latest");
@@ -2234,8 +2235,7 @@ describe("asking the machine about rounds", () => {
     const timeline = {
       ...emptyTimeline(),
       rounds: [round],
-      roundLayers: { r1: { round, trunks: [summary] } },
-      roundTrunks: { "r1:0": detail },
+      roundLayers: { r1: { trunks: [summary] } },
     };
     const client = {
       readScope: async () => ({ round, trunks: [nextSummary] }),
@@ -2245,11 +2245,12 @@ describe("asking the machine about rounds", () => {
       activeSessionId: "s1",
       sessionTimelines: { s1: timeline },
     });
+    publishHistory(client, "s1", "trunks", { "r1:0": detail });
 
     await useWorkbench.getState().loadRound("latest");
 
     expect(timelineOf(useWorkbench.getState()).roundLayers.r1?.trunks[0]).toEqual(nextSummary);
-    expect(timelineOf(useWorkbench.getState()).roundTrunks["r1:0"]).toEqual(detail);
+    expect(historyFor(client, "s1").trunks["r1:0"]).toEqual(detail);
   });
 
   it("keeps the open trunk body when a running round settles", async () => {
@@ -2273,8 +2274,7 @@ describe("asking the machine about rounds", () => {
     const timeline = {
       ...emptyTimeline(),
       rounds: [running],
-      roundLayers: { r1: { round: running, trunks: [summary] } },
-      roundTrunks: { "r1:0": detail },
+      roundLayers: { r1: { trunks: [summary] } },
     };
     const client = {
       readScope: async () => ({ round: settled, trunks: [{ ...summary, durationMs: 8 }] }),
@@ -2284,14 +2284,15 @@ describe("asking the machine about rounds", () => {
       activeSessionId: "s1",
       sessionTimelines: { s1: timeline },
     });
+    publishHistory(client, "s1", "trunks", { "r1:0": detail });
 
     await useWorkbench.getState().loadRound("latest");
 
-    expect(timelineOf(useWorkbench.getState()).roundLayers.r1?.round.outcome).toBe("completed");
-    expect(timelineOf(useWorkbench.getState()).roundTrunks["r1:0"]).toEqual(detail);
+    expect(timelineOf(useWorkbench.getState()).rounds.find(round => round.roundId === "r1")?.outcome).toBe("completed");
+    expect(historyFor(client, "s1").trunks["r1:0"]).toEqual(detail);
   });
 
-  it("seeds the expanded trunk into roundTrunks so the last gallery can hoist", async () => {
+  it("publishes the expanded trunk once so the last gallery can hoist", async () => {
     const round = {
       roundId: "r1",
       userItemId: "u1",
@@ -2336,7 +2337,7 @@ describe("asking the machine about rounds", () => {
     await useWorkbench.getState().loadRound("r1");
 
     const timeline = timelineOf(useWorkbench.getState());
-    expect(timeline.roundTrunks["r1:0"]).toEqual(expanded);
+    expect(historyFor(client, "s1").trunks["r1:0"]).toEqual(expanded);
     expect(timeline.roundLayers.r1).not.toHaveProperty("expandedTrunk");
   });
 
@@ -2837,6 +2838,37 @@ describe("batch content reads", () => {
       .fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }]);
     expect(trunks).toHaveLength(1);
     expect(calls).toEqual(["round.trunk.read"]);
+  });
+
+  it("keeps a confirmed trunk when a slower fetch returns an older body", async () => {
+    let reply!: (value: RoundTrunk[]) => void;
+    const client = {
+      readScope: () => new Promise<RoundTrunk[]>(resolve => { reply = resolve; }),
+    } as unknown as Client;
+    useWorkbench.setState({ client, connection: "ready" });
+    const pending = useWorkbench.getState().fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }]);
+    const current = { summary: { index: 0, firstItemId: "i0", title: "confirmed", blobCount: 0, batches: [] }, batches: [] };
+    publishHistory(client, "s1", "trunks", { "r1:0": current });
+    reply([TRUNK]);
+
+    expect(await pending).toEqual([current]);
+    expect(historyFor(client, "s1").trunks["r1:0"]).toBe(current);
+  });
+
+  it("discards a late body when the session's source is replaced", async () => {
+    let reply!: (value: RoundTrunk[]) => void;
+    const client = {
+      readScope: () => new Promise<RoundTrunk[]>(resolve => { reply = resolve; }),
+    } as unknown as Client;
+    const next = {} as Client;
+    useWorkbench.setState({ client, connection: "ready" });
+    const pending = useWorkbench.getState().fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }]);
+    useWorkbench.setState({ client: next });
+    reply([TRUNK]);
+
+    expect(await pending).toBeNull();
+    expect(historyFor(client, "s1").trunks).toEqual({});
+    expect(historyFor(next, "s1").trunks).toEqual({});
   });
 
   it("reports a connection failure during the batch", async () => {

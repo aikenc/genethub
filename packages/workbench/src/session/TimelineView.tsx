@@ -64,7 +64,7 @@ import {
 } from "./roundGallery";
 import { buildSelectionCopy } from "./selectionCopy";
 import { localValue, saveLocalValue, markContentRead, type ReadingPosition } from "./localConversation";
-import { useSessions, readSessions, useAgentPreferences, useAgents, timelineOf, useWorkbench, useWorkspaces } from "./store";
+import { useHistoryObjects, useSessions, readSessions, useAgentPreferences, useAgents, timelineOf, useWorkbench, useWorkspaces } from "./store";
 import { resolveArtifactRef } from "../preview/resolveArtifactRef";
 import type { PendingMessage, TimelineState } from "./timeline";
 import { kindEmoji, kindLabel, ToolCallView } from "./ToolCall";
@@ -296,6 +296,7 @@ export function TimelineView({
     rounds: RoundSummary[];
   } | null>(null);
   const rounds = useWorkbench((workbench) => timelineOf(workbench).rounds);
+  const bodies = useHistoryObjects(objects => objects.trunks);
   const roundLayers = useWorkbench((workbench) => timelineOf(workbench).roundLayers);
   const activeSessionId = useWorkbench((workbench) => workbench.activeSessionId);
   const sessions = useSessions();
@@ -425,7 +426,7 @@ export function TimelineView({
       const layer = timelineState.roundLayers[turn.round.roundId];
       if (!layer) return message;
       const trunks = layer.trunks.map((summary) => {
-        const detail = timelineState.roundTrunks[`${turn.round!.roundId}:${summary.index}`];
+        const detail = bodies[`${turn.round!.roundId}:${summary.index}`];
         return detail ?? { summary, batches: [] };
       });
       const text = appendUnlinkedThumbs(message.text, inlineImagesFromTrunks(trunks));
@@ -1477,7 +1478,7 @@ function contextualizeTurns(
 
 function useRoundGallery(round: RoundSummary, finalSummaryText?: string): BlobOverview[] {
   const layer = useWorkbench((state) => timelineOf(state).roundLayers[round.roundId]);
-  const roundTrunks = useWorkbench((state) => timelineOf(state).roundTrunks);
+  const roundTrunks = useHistoryObjects(objects => objects.trunks);
   const loadTrunk = useWorkbench((state) => state.loadTrunk);
   const lastIndex = layer?.trunks.at(-1)?.index;
   const lastDetail = lastIndex === undefined ? undefined : roundTrunks[`${round.roundId}:${lastIndex}`];
@@ -1641,9 +1642,9 @@ function RoundProgress({
   turnStartedAtMs?: number;
 }) {
   const layer = useWorkbench((state) => timelineOf(state).roundLayers[round.roundId]);
-  const roundTrunks = useWorkbench((state) => timelineOf(state).roundTrunks);
+  const roundTrunks = useHistoryObjects(objects => objects.trunks);
   const loadRound = useWorkbench((state) => state.loadRound);
-  const loadOlder = useWorkbench((state) => state.loadOlderTrunks);
+
   const hoisted = hoistedImageIds(useRoundGallery(round, finalSummaryText));
 
   useEffect(() => {
@@ -1682,7 +1683,7 @@ function RoundProgress({
         <button
           type="button"
           className="w-full rounded-lg px-2 py-1 text-xs text-accent hover:bg-surface"
-          onClick={() => void loadOlder(round.roundId)}
+          onClick={() => void loadRound(round.roundId, layer.nextCursor ?? undefined)}
         >
           加载更早过程
         </button>
@@ -1754,9 +1755,7 @@ function TrunkCard({
   hoisted: ReadonlySet<string>;
   active: boolean;
 }) {
-  const detail = useWorkbench(
-    (state) => timelineOf(state).roundTrunks[`${round.roundId}:${summary.index}`],
-  );
+  const detail = useHistoryObjects(objects => objects.trunks[`${round.roundId}:${summary.index}`]);
   const loadTrunk = useWorkbench((state) => state.loadTrunk);
   const live = round.outcome === "running";
   const { open, toggle } = useCardOpen(active);
@@ -2043,10 +2042,8 @@ function BlobLine({ blob, testId }: { blob: BlobOverview; testId?: string }) {
 }
 
 function BlobRow({ blob }: { blob: BlobOverview }) {
-  const payload = useWorkbench((state) =>
-    blob.blob ? timelineOf(state).blobs[blob.blob.id] : undefined,
-  );
-  const loadBlob = useWorkbench((state) => state.loadBlob);
+  const payload = useHistoryObjects(objects => blob.blob && objects.blobs[blob.blob.id]);
+  const fetchBlobPayloads = useWorkbench((state) => state.fetchBlobPayloads);
   const [open, setOpen] = useState(false);
   return (
     <div className="rounded-md bg-bg" data-testid="blob-row">
@@ -2058,7 +2055,8 @@ function BlobRow({ blob }: { blob: BlobOverview }) {
         onClick={() => {
           const next = !open;
           setOpen(next);
-          if (next && blob.blob && !payload) void loadBlob(blob.blob);
+          const sessionId = useWorkbench.getState().activeSessionId;
+          if (next && blob.blob && !payload && sessionId) void fetchBlobPayloads(sessionId, [blob.blob]);
         }}
       >
         <BlobLine blob={blob} />

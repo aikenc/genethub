@@ -264,11 +264,11 @@ export type TimelineEvent = Exclude<SessionEvent, {
 }> & { turnModelId?: string | null };
 export type TimelineUpdate = { seq: number; sessionId: string; event: TimelineEvent };
 
-type LiveQuery = LiveOpen & { expandLastRound: boolean; recentRounds?: number };
+type LiveQuery = TimelineStreamRequest["timeline"] & { expandLastRound: false };
 
 export type TimelineStreamRequest = {
   method: "live";
-  timeline: LiveOpen & { expandLastRound?: boolean; recentRounds?: number };
+  timeline: LiveOpen & { recentRounds?: number };
   signal?: AbortSignal;
   observeViews?(source: Client): () => void;
 } & Pick<Subscription, "onEvent" | "onResync">;
@@ -836,7 +836,7 @@ export class Client {
     const subscription: Subscription = {
       onEvent, onResync,
       resync: null, needsResync: false, initializing: true, retry: null, retryDelay: 250,
-      query: { ...timeline, expandLastRound: timeline.expandLastRound ?? true },
+      query: { ...timeline, expandLastRound: false },
       stop: () => {
         this.subscriptions.delete(sessionId);
         signal?.removeEventListener("abort", subscription.stop);

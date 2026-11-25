@@ -1,3 +1,5 @@
+import { historyFor, publishHistory } from "../protocol/scopes";
+import type { Client } from "../protocol/client";
 import type { SessionSnapshot, TimelineItem } from "@genehub/proto";
 import type { TimelineEvent } from "../protocol/client";
 import { describe, expect, it } from "vitest";
@@ -341,26 +343,17 @@ describe("the session timeline", () => {
     const previous = emptyTimeline();
     previous.roundLayers = {
       r1: {
-        round: {
-          roundId: "r1",
-          userItemId: "u1",
-          startedAtMs: 1,
-          endedAtMs: 0,
-          outcome: "running",
-          trunkCount: 1,
-        },
         trunks: [{ index: 0, firstItemId: "a1", blobCount: 2, title: "在做", batches: [] }],
       },
     };
-    previous.roundTrunks = {
+    const client = {} as Client;
+    publishHistory(client, "s1", "trunks", {
       "r1:0": {
         summary: { index: 0, firstItemId: "a1", blobCount: 2, title: "在做", batches: [] },
         batches: [],
       },
-    };
-    previous.blobs = {
-      blob1: { id: "blob1", value: { text: "kept" } },
-    };
+    });
+    publishHistory(client, "s1", "blobs", { blob1: { id: "blob1", value: { text: "kept" } } });
 
     const state = fromSnapshot(
       {
@@ -393,8 +386,8 @@ describe("the session timeline", () => {
     );
 
     expect(state.roundLayers.r1?.trunks).toHaveLength(1);
-    expect(state.roundTrunks["r1:0"]?.summary.title).toBe("在做");
-    expect(state.blobs.blob1?.value).toEqual({ text: "kept" });
+    expect(historyFor(client, "s1").trunks["r1:0"]?.summary.title).toBe("在做");
+    expect(historyFor(client, "s1").blobs.blob1?.value).toEqual({ text: "kept" });
     expect(state.items).toHaveLength(1);
   });
 

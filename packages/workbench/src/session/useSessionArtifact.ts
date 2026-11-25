@@ -3,7 +3,7 @@ import { useCallback, useMemo } from "react";
 import type { MarkdownArtifactProps } from "./Markdown";
 import { inlineImagesFromTrunks } from "./roundGallery";
 import { loadSessionImage } from "./imagePreviewRequests";
-import { useSessions, readSessions, timelineOf, useWorkbench, useWorkspaces } from "./store";
+import { useHistoryObjects, useSessions, readSessions, useWorkbench, useWorkspaces } from "./store";
 
 /** Stable empty snapshot so zustand selectors do not infinite-loop on miss. */
 const NO_FOLDERS: MarkdownArtifactProps["folders"] = [];
@@ -22,7 +22,7 @@ export function useSessionArtifact(): MarkdownArtifactProps | null {
     );
   });
   const folders = useWorkspaces().find((entry) => entry.id === workspaceHandle)?.folders ?? NO_FOLDERS;
-  const roundTrunks = useWorkbench((state) => timelineOf(state).roundTrunks);
+  const roundTrunks = useHistoryObjects(objects => objects.trunks);
   const inlineImages = useMemo(
     () => inlineImagesFromTrunks(Object.values(roundTrunks)),
     [roundTrunks],

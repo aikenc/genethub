@@ -1,11 +1,9 @@
 import type { TimelineEvent } from "../protocol/client";
 import type {
   Attachment,
-  BlobPayload,
   PermissionRequest,
   RoundLayer,
   RoundSummary,
-  RoundTrunk,
   SessionEvent,
   SessionSnapshot,
   SessionSummary,
@@ -74,11 +72,7 @@ export interface TimelineState {
   historyWindowed?: boolean;
   historyExcerptIds?: string[];
   /** The trunk index of each round opened so far, by round id. */
-  roundLayers: Record<string, Omit<RoundLayer, "expandedTrunk">>;
-  /** Trunks pulled in full, by `roundId:trunkIndex`. */
-  roundTrunks: Record<string, RoundTrunk>;
-  /** Tool call and reasoning payloads pulled in full, by blob id. */
-  blobs: Record<string, BlobPayload>;
+  roundLayers: Record<string, Omit<RoundLayer, "expandedTrunk" | "round">>;
 }
 
 export function emptyTimeline(): TimelineState {
@@ -100,8 +94,6 @@ export function emptyTimeline(): TimelineState {
     runtimeValues: {},
     rounds: [],
     roundLayers: {},
-    roundTrunks: {},
-    blobs: {},
   };
 }
 
@@ -138,7 +130,7 @@ export function fromSnapshot(
   const excerptIds = new Set(snapshot.historyExcerptIds ?? []);
   const items = snapshot.items.map(item => excerptIds.has(item.id) && previousItems.has(item.id) && !previous?.historyExcerptIds?.includes(item.id) ? previousItems.get(item.id)! : item);
   const retainedExcerpts = [...new Set([...(previous?.historyExcerptIds ?? []).filter(id => !snapshot.items.some(item => item.id === id)), ...(snapshot.historyExcerptIds ?? []).filter(id => !previousItems.has(id) || previous?.historyExcerptIds?.includes(id))])];
-  const merged: TimelineState = {
+  return {
     ...emptyTimeline(),
     pending,
     inputOutbox: previous?.inputOutbox?.filter(input => !snapshot.items.some(item => item.id === input.messageId)),
@@ -164,12 +156,7 @@ export function fromSnapshot(
     ...runtime,
     rounds: snapshot.historyWindowed && previous ? mergeRounds(previous.rounds, rounds) : rounds,
     roundLayers: previous?.roundLayers ?? {},
-    roundTrunks: previous?.roundTrunks ?? {},
-    blobs: previous?.blobs ?? {},
   };
-  return snapshot.expandedRound
-    ? { ...merged, ...mergeRoundLayer(merged, snapshot.expandedRound) }
-    : merged;
 }
 
 export function mergeRounds(previous: RoundSummary[], observed: RoundSummary[]): RoundSummary[] {
@@ -181,29 +168,24 @@ export function mergeRounds(previous: RoundSummary[], observed: RoundSummary[]):
 /** Adopt one confirmed page without disturbing already-visible older trunks. */
 export function mergeRoundLayer(
   timeline: TimelineState, page: RoundLayer, before?: string,
-): Partial<Pick<TimelineState, "roundLayers" | "roundTrunks">> {
+): Partial<Pick<TimelineState, "roundLayers">> {
   const id = page.round.roundId;
   const existing = timeline.roundLayers[id];
   if (before !== undefined && existing?.nextCursor !== before) return {};
 
   const latest = before === undefined;
-  const layer = latest ? page : existing!;
-  const groups = latest ? [existing?.trunks ?? [], page.trunks] : [page.trunks, layer.trunks];
+  const previous = existing?.trunks ?? [];
+  const groups = latest ? [previous, page.trunks] : [page.trunks, previous];
   const trunks = new Map(groups.flat().map(trunk => [trunk.index, trunk]));
   const olderKept = latest && existing?.trunks[0] && existing.trunks[0].index < (page.trunks[0]?.index ?? 0);
-  const expanded = latest ? page.expandedTrunk : undefined;
   return {
     roundLayers: {
       ...timeline.roundLayers,
       [id]: {
-        round: layer.round,
         trunks: [...trunks.values()].sort((a, b) => a.index - b.index),
         nextCursor: olderKept ? existing?.nextCursor : page.nextCursor,
       },
     },
-    roundTrunks: expanded
-      ? { ...timeline.roundTrunks, [`${id}:${expanded.summary.index}`]: expanded }
-      : timeline.roundTrunks,
   };
 }
 

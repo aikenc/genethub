@@ -1,7 +1,8 @@
-import type { SessionPageRequest, SessionPageResult, SessionSummary } from "@genehub/proto";
+import type { BlobPayload, BlobRef, RoundTrunk, SessionPageRequest, SessionPageResult, SessionSummary, TrunkLocator } from "@genehub/proto";
 import type { RegisteredViews } from "@genehub/proto/sync-types";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
-import type { ActionArgs, Client, RegisteredAction } from "./client";
+import { readBlobs, type ActionArgs, type Client, type RegisteredAction } from "./client";
+import { sourceRecords } from "./scope-cache";
 
 type Scope = keyof RegisteredViews;
 
@@ -35,6 +36,44 @@ export async function act<Name extends RegisteredAction>(client: Client | null, 
 
 export function useAction<Name extends RegisteredAction>(client: Client | null, name: Name) {
   return useCallback((args: ActionArgs<Name>) => act(client, name, args), [client, name]);
+}
+
+type HistoryObjects = {
+  trunks: Record<string, RoundTrunk>;
+  blobs: Record<string, BlobPayload>;
+};
+const emptyHistory: HistoryObjects = { trunks: {}, blobs: {} };
+export const historyRecords = sourceRecords<Record<string, HistoryObjects>>({});
+export const historyFor = (client: Client | null, id: string) => historyRecords(client).getState()[id] ?? emptyHistory;
+
+export function publishHistory<K extends keyof HistoryObjects>(
+  client: Client, id: string, kind: K, objects: HistoryObjects[K],
+) {
+  const current = historyFor(client, id);
+  historyRecords(client).setState({ [id]: { ...current, [kind]: { ...current[kind], ...objects } } });
+}
+
+export async function readTrunkObjects(client: Client, id: string, refs: TrunkLocator[], current: () => boolean) {
+  const before = historyFor(client, id).trunks;
+  const read = await client.readScope<RoundTrunk[]>("round.trunk.read", { sessionId: id, refs });
+  if (!current()) return null;
+  if (!Array.isArray(read) || read.length !== refs.length || read.some((trunk, index) => trunk.summary.index !== refs[index]?.trunkIndex)) {
+    throw new Error("设备未返回完整的轮次记录");
+  }
+  const latest = historyFor(client, id).trunks;
+  const entries = read.map((trunk, index) => {
+    const key = `${refs[index]!.roundId}:${trunk.summary.index}`;
+    return [key, latest[key] !== before[key] ? latest[key] ?? trunk : trunk] as const;
+  });
+  publishHistory(client, id, "trunks", Object.fromEntries(entries));
+  return entries.map(([, trunk]) => trunk);
+}
+
+export async function readBlobObjects(client: Client, id: string, refs: BlobRef[], current: () => boolean) {
+  const read = await readBlobs(client, id, refs);
+  if (!current()) return null;
+  publishHistory(client, id, "blobs", Object.fromEntries(read.map(blob => [blob.id, blob])));
+  return read;
 }
 
 /** Advance opaque continuations without permitting a cycle. */

@@ -1,8 +1,10 @@
+import { historyFor, historyRecords } from "../protocol/scopes";
 import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import { setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
 import type {
   AgentInfo,
   AgentSelectionPreferences,
+  BlobPayload,
   RoundLayer,
   RoundTrunk,
   TimelineItem,
@@ -109,14 +111,25 @@ afterEach(() => {
     editPending,
     previewFloat: null,
   });
+  historyRecords(null).setState({}, true);
   localStorage.clear();
 });
 
 /** Puts one session's round layer on screen, the way a snapshot would. */
-function showRounds(state: TimelineState, layer: Partial<TimelineState>): TimelineState {
-  const timeline = { ...state, ...layer };
+function showRounds(state: TimelineState, layer: Partial<TimelineState> & {
+  roundTrunks?: Record<string, RoundTrunk>;
+  blobs?: Record<string, BlobPayload>;
+}): TimelineState {
+  const { roundTrunks, blobs, ...index } = layer;
+  const timeline = { ...state, ...index };
+  const { client, activeSessionId } = useWorkbench.getState();
+  const id = activeSessionId ?? "chat:draft";
+  const cached = historyFor(client, id);
+  if (roundTrunks || blobs) {
+    historyRecords(client).setState({ [id]: { trunks: roundTrunks ?? cached.trunks, blobs: blobs ?? cached.blobs } });
+  }
   useWorkbench.setState(current => ({
-    sessionTimelines: { ...current.sessionTimelines, [current.activeSessionId ?? "chat:draft"]: timeline },
+    sessionTimelines: { ...current.sessionTimelines, [id]: timeline },
   }));
   return timeline;
 }
@@ -299,7 +312,7 @@ describe("what the user sees in a session", () => {
     state = { ...state, activeTurn: "t2", activeTurnStartedAtMs: now - 5_000 };
     state = showRounds(state, {
       rounds: [round],
-      roundLayers: { r1: { round, trunks: [summary] } },
+      roundLayers: { r1: { trunks: [summary] } },
       roundTrunks: { "r1:0": { summary, batches: [] } },
     });
 
@@ -572,7 +585,7 @@ describe("what the user sees in a session", () => {
         turnId: "t1",
         item: { type: "userMessage", id: "u1", text: "检查项目", attachments: [] },
       }),
-      { rounds: [round], roundLayers: { r1: { round, trunks: layer.trunks } }, roundTrunks: { "r1:0": expanded } },
+      { rounds: [round], roundLayers: { r1: { trunks: layer.trunks } }, roundTrunks: { "r1:0": expanded } },
     );
 
     render(<TimelineView state={state} />);
@@ -641,14 +654,6 @@ describe("what the user sees in a session", () => {
       },
     };
     const expanded = layer.expandedTrunk as RoundTrunk;
-    const state = showRounds(
-      apply(emptyTimeline(), {
-        type: "item",
-        turnId: "t1",
-        item: { type: "userMessage", id: "u1", text: "看看", attachments: [] },
-      }),
-      { rounds: [round], roundLayers: { r1: { round, trunks: layer.trunks } }, roundTrunks: { "r1:0": expanded } },
-    );
     setWorkspaceFixtureState({
       activeWorkspaceId: "ws1",
       workspaces: [
@@ -663,6 +668,15 @@ describe("what the user sees in a session", () => {
       client: { identity: { machineId: "dev1" }, watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }) } as never,
     });
 
+
+    const state = showRounds(
+      apply(emptyTimeline(), {
+        type: "item",
+        turnId: "t1",
+        item: { type: "userMessage", id: "u1", text: "看看", attachments: [] },
+      }),
+      { rounds: [round], roundLayers: { r1: { trunks: layer.trunks } }, roundTrunks: { "r1:0": expanded } },
+    );
     render(<TimelineView state={state} />);
     expect(screen.getByTestId("round-image-batch")).toBeInTheDocument();
     expect(screen.queryByTestId("turn-body-gallery")).not.toBeInTheDocument();
@@ -760,7 +774,7 @@ describe("what the user sees in a session", () => {
       ),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [trunkSummary] } },
+        roundLayers: { r1: { trunks: [trunkSummary] } },
         roundTrunks: { "r1:0": expanded },
       },
     );
@@ -827,6 +841,21 @@ describe("what the user sees in a session", () => {
         },
       ],
     };
+    setWorkspaceFixtureState({
+      activeWorkspaceId: "ws1",
+      workspaces: [
+        {
+          id: "ws1",
+          machineId: "dev1",
+          name: "repo",
+          root: "/repo",
+          folders: [{ path: "/repo", name: "repo", root: "/repo", rootHandle: "r_repo" }],
+        } as never,
+      ],
+      client: { identity: { machineId: "dev1" }, watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }) } as never,
+    });
+
+
     const state = showRounds(
       apply(
         apply(emptyTimeline(), {
@@ -842,24 +871,10 @@ describe("what the user sees in a session", () => {
       ),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [trunkSummary] } },
+        roundLayers: { r1: { trunks: [trunkSummary] } },
         roundTrunks: { "r1:0": expanded },
       },
     );
-    setWorkspaceFixtureState({
-      activeWorkspaceId: "ws1",
-      workspaces: [
-        {
-          id: "ws1",
-          machineId: "dev1",
-          name: "repo",
-          root: "/repo",
-          folders: [{ path: "/repo", name: "repo", root: "/repo", rootHandle: "r_repo" }],
-        } as never,
-      ],
-      client: { identity: { machineId: "dev1" }, watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }) } as never,
-    });
-
     render(<TimelineView state={state} />);
     expect(screen.queryByTestId("round-image-batch")).not.toBeInTheDocument();
     const gallery = screen.getByTestId("turn-body-gallery");
@@ -938,7 +953,7 @@ describe("what the user sees in a session", () => {
       ),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [trunkSummary] } },
+        roundLayers: { r1: { trunks: [trunkSummary] } },
         roundTrunks: { "r1:0": expanded },
       },
     );
@@ -1011,7 +1026,7 @@ describe("what the user sees in a session", () => {
       {
         rounds: [round],
         roundLayers: {
-          r1: { round, trunks: [summary] },
+          r1: { trunks: [summary] },
         },
         roundTrunks: { "r1:0": expandedTrunk },
         blobs: {
@@ -1129,7 +1144,7 @@ describe("what the user sees in a session", () => {
       }),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [summary] } },
+        roundLayers: { r1: { trunks: [summary] } },
         roundTrunks: { "r1:0": expandedTrunk },
       },
     );
@@ -1200,7 +1215,7 @@ describe("what the user sees in a session", () => {
       }),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [summary] } },
+        roundLayers: { r1: { trunks: [summary] } },
         roundTrunks: { "r1:0": expandedTrunk },
       },
     );
@@ -1248,7 +1263,7 @@ describe("what the user sees in a session", () => {
       }),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [summary] } },
+        roundLayers: { r1: { trunks: [summary] } },
         roundTrunks: {},
       },
     );
@@ -1339,7 +1354,7 @@ describe("what the user sees in a session", () => {
       }),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [first, second] } },
+        roundLayers: { r1: { trunks: [first, second] } },
         roundTrunks: {},
       },
     );
@@ -1388,7 +1403,7 @@ describe("what the user sees in a session", () => {
         }),
         {
           rounds: [round],
-          roundLayers: { r1: { round, trunks: [summary] } },
+          roundLayers: { r1: { trunks: [summary] } },
           roundTrunks: {
             "r1:0": {
               summary,
@@ -1448,7 +1463,7 @@ describe("what the user sees in a session", () => {
       }),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [summary] } },
+        roundLayers: { r1: { trunks: [summary] } },
         roundTrunks: {
           "r1:0": {
             summary,
@@ -1506,7 +1521,7 @@ describe("what the user sees in a session", () => {
     });
     state = showRounds(state, {
       rounds: [round],
-      roundLayers: { r1: { round, trunks: [summary] } },
+      roundLayers: { r1: { trunks: [summary] } },
       roundTrunks: {
         "r1:0": {
           summary,
@@ -1573,7 +1588,7 @@ describe("what the user sees in a session", () => {
     });
     state = showRounds(state, {
       rounds: [round],
-      roundLayers: { r1: { round, trunks: [summary] } },
+      roundLayers: { r1: { trunks: [summary] } },
       roundTrunks: {
         "r1:0": {
           summary,
@@ -1616,7 +1631,7 @@ describe("what the user sees in a session", () => {
           turnId: "t1",
           item: { type: "userMessage", id: "u1", text: "审计", attachments: [] },
         }),
-        { rounds: [round], roundLayers: { r1: { round, trunks } } },
+        { rounds: [round], roundLayers: { r1: { trunks } } },
       );
 
     const view = render(<TimelineView state={running([first])} />);
@@ -1679,7 +1694,7 @@ describe("what the user sees in a session", () => {
       }),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [summary] } },
+        roundLayers: { r1: { trunks: [summary] } },
         roundTrunks: {
           "r1:0": {
             summary,
@@ -1733,7 +1748,7 @@ describe("what the user sees in a session", () => {
       }),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [summary] } },
+        roundLayers: { r1: { trunks: [summary] } },
         roundTrunks: {
           "r1:0": {
             summary,
@@ -1793,7 +1808,7 @@ describe("what the user sees in a session", () => {
       }),
       {
         rounds: [round],
-        roundLayers: { r1: { round, trunks: [summary] } },
+        roundLayers: { r1: { trunks: [summary] } },
         roundTrunks: {
           "r1:0": {
             summary,
@@ -1854,7 +1869,7 @@ describe("what the user sees in a session", () => {
         turnId: "t1",
         item: { type: "userMessage", id: "u1", text: "运行", attachments: [] },
       }),
-      { rounds: [round], roundLayers: { r1: { round, trunks: [summary] } } },
+      { rounds: [round], roundLayers: { r1: { trunks: [summary] } } },
     );
     const view = render(<TimelineView state={state} />);
     const trunk = screen.getByTestId("round-trunk");
@@ -1914,7 +1929,7 @@ describe("what the user sees in a session", () => {
     });
     state = showRounds(state, {
       rounds: [round],
-      roundLayers: { r1: { round, trunks: [summary] } },
+      roundLayers: { r1: { trunks: [summary] } },
       roundTrunks: {
         "r1:0": {
           summary,
@@ -2003,7 +2018,6 @@ describe("what the user sees in a session", () => {
       rounds: [staleRound],
       roundLayers: {
         r1: {
-          round: staleRound,
           trunks: [
             {
               index: 0,
