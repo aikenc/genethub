@@ -17,7 +17,7 @@ defineSpecialty({
   resources: { environments: 1, cpu: 1, memoryMb: 1024, io: 1, browser: 0 },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   surfaces: ["daemon", "workbench-client", "tcp", "genet-cli"],
-  productInterfaces: ["session.updateMeta", "session.summary", "session.page", "genet-cli"],
+  productInterfaces: ["session.updateMeta", "session.summary", "session.page", "session.drafts.edit", "session.drafts", "genet-cli"],
 }, async t => {
   const open = () => t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   let opened = await open();
@@ -124,6 +124,21 @@ defineSpecialty({
       t.assertions.assert(reconciled.summary.title === external.title && reconciled.version !== confirmed.version &&
         reconciled.version === observedVersion && await inspectTitle() === external.title,
         "CLI inspection, live detail and directory did not reconcile the same external value");
+      await act(opened.client, "session.drafts.edit", {
+        sessionId, operation: "save",
+        draft: { id: "confirmed-edit", text: "Initial draft", attachments: [] }, nameSession: false,
+      });
+      t.assertions.assert((await page()).summary.title === external.title,
+        "saving a draft restored the live copy's earlier title");
+      const withDraft = JSON.parse(readFileSync(meta, "utf8"));
+      withDraft.drafts[0].text = "Externally revised";
+      writeFileSync(meta + ".next", JSON.stringify(withDraft), { mode: 0o600 });
+      renameSync(meta + ".next", meta);
+      const drafts = () => opened.client.readScope("session.drafts", { sessionId });
+      await t.tools.waitUntil(async () => (await drafts())[0]?.text === "Externally revised", 20_000);
+      await act(opened.client, "session.updateMeta", { sessionId, archived: false });
+      t.assertions.assert(!(await page()).summary.archived && (await drafts())[0]?.text === "Externally revised",
+        "unarchiving restored the live copy's earlier draft");
     } finally {
       unsubscribe();
     }

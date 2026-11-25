@@ -187,6 +187,18 @@ impl std::ops::DerefMut for LiveMeta {
 }
 
 impl LiveMeta {
+    /// Preserve live execution fields while preparing an edit to durable user facts.
+    fn editing(&self, confirmed: &SessionMeta) -> SessionMeta {
+        let mut next = self.value.clone();
+        next.title.clone_from(&confirmed.title);
+        next.title_locked = confirmed.title_locked;
+        next.archived = confirmed.archived;
+        next.labels.clone_from(&confirmed.labels);
+        next.description.clone_from(&confirmed.description);
+        next.drafts.clone_from(&confirmed.drafts);
+        next
+    }
+
     fn save(&mut self, store: &Store) -> Result<()> {
         store.save_meta(&self.value)?;
         self.dirty = false;
@@ -3380,8 +3392,7 @@ impl SessionManager {
         let mut current = live.meta.lock().await;
         let confirmed = self.store.confirmed_metadata(&current.catalog_ref());
         let known = confirmed.as_deref().unwrap_or(&current);
-        let mut next = current.clone();
-        next.drafts.clone_from(&known.drafts);
+        let mut next = current.editing(known);
         match change {
             SessionDraftEdit::Save { draft, version, name_session } => {
                 ensure!(!draft.id.trim().is_empty(), "draft ids must be non-empty");
@@ -3394,15 +3405,12 @@ impl SessionManager {
                     if version.is_some() { return Err(DraftConflict.into()); }
                     ensure!(next.drafts.len() < 5, "每个会话最多保存 5 条草稿");
                     next.drafts.push(draft);
-                    if name_session {
-                        next.title.clone_from(&known.title);
-                        next.title_locked = known.title_locked;
-                        if known.title.is_none() || known.title == draft_title(&known.drafts) {
-                            if let Some(title) = draft_title(&next.drafts) {
-                                next.title = Some(title);
-                                next.title_locked = true;
-                            }
-                        }
+                    let forward_title = (name_session
+                        && (known.title.is_none() || known.title == draft_title(&known.drafts)))
+                        .then(|| draft_title(&next.drafts)).flatten();
+                    if let Some(title) = forward_title {
+                        next.title = Some(title);
+                        next.title_locked = true;
                     }
                 }
             }
@@ -4367,24 +4375,14 @@ impl SessionManager {
                 normalize_session_title(&title).ok_or_else(|| anyhow!("a session needs a name"))
             })
             .transpose()?;
-        let description = patch
-            .text
-            .map(|text| {
-                super::store::normalize_session_description(&text)
-                    .map_err(|error| anyhow!("invalid session description: {error}"))
-            })
-            .transpose()?;
+        let description = patch.text.as_deref().map(super::store::normalize_session_description)
+            .transpose().map_err(|error| anyhow!("invalid session description: {error}"))?;
         let live = self.live(session_id).await?;
-        let summary = {
+        Ok({
             let mut meta = live.meta.lock().await;
             let confirmed = self.store.confirmed_metadata(&meta.catalog_ref());
             let known = confirmed.as_deref().unwrap_or(&meta);
-            let mut next = meta.clone();
-            next.title = known.title.clone();
-            next.title_locked = known.title_locked;
-            next.archived = known.archived;
-            next.labels = known.labels.clone();
-            next.description = known.description.clone();
+            let mut next = meta.editing(known);
             if patch.add.is_some() || patch.remove.is_some() {
                 next.labels = super::store::apply_session_labels(
                     &next.labels,
@@ -4412,8 +4410,7 @@ impl SessionManager {
             } else {
                 known.summary(*live.status.lock().await)
             }
-        };
-        Ok(summary)
+        })
     }
 
     /// Erases a session: timeline, metadata and scratch space.
@@ -7537,6 +7534,38 @@ mod tests {
         let entries = restarted.store.load_meta("w1", "s1").unwrap().inbox.entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].source, "user");
+    }
+
+    #[tokio::test]
+    async fn editing_drafts_and_metadata_uses_the_same_confirmed_user_fields() {
+        let workspace = tempfile::tempdir().unwrap();
+        let sessions = manager(workspace.path());
+        sessions.store.save_meta(&meta()).unwrap();
+        let live = sessions.live("s1").await.unwrap();
+        assert_ne!(live.meta.lock().await.title.as_deref(), Some("Externally renamed"));
+
+        let mut saved = sessions.store.load_meta("w1", "s1").unwrap();
+        saved.title = Some("Externally renamed".into());
+        saved.title_locked = true;
+        sessions.store.save_meta(&saved).unwrap();
+        let draft = SessionDraft {
+            id: "draft-1".into(), text: "First draft".into(), attachments: vec![], forward: None,
+        };
+        sessions.edit_drafts("s1", SessionDraftEdit::Save {
+            draft, version: None, name_session: false,
+        }).await.unwrap();
+        let mut saved = sessions.store.load_meta("w1", "s1").unwrap();
+        assert_eq!(saved.title.as_deref(), Some("Externally renamed"));
+        assert!(saved.title_locked);
+
+        saved.drafts[0].text = "Externally revised".into();
+        sessions.store.save_meta(&saved).unwrap();
+        sessions.update_meta("s1", SessionMetaPatch {
+            archived: Some(true), ..Default::default()
+        }).await.unwrap();
+        let confirmed = sessions.store.load_meta("w1", "s1").unwrap();
+        assert_eq!(confirmed.drafts, saved.drafts);
+        assert!(confirmed.archived);
     }
 
     #[tokio::test]
