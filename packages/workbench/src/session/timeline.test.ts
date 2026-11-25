@@ -339,6 +339,30 @@ describe("the session timeline", () => {
     expect(state.status).toBe("waiting");
   });
 
+  it("keeps confirmed bodies and pending input across an overlapping history window", () => {
+    const complete = bubble("complete", "confirmed body");
+    const pending = { text: "input", attachments: [], sentAtMs: 1, error: null };
+    const previous = {
+      ...emptyTimeline(), historyWindowed: true, historyBefore: "earlier",
+      items: [bubble("only-earlier", "excerpt"), complete, bubble("expand", "excerpt")],
+      historyExcerptIds: ["only-earlier", "expand"],
+      inputOutbox: [{ ...pending, messageId: "echoed" }, { ...pending, messageId: "pending" }],
+    };
+    const page: SessionSnapshot = {
+      summary: { id: "s1", agentId: "claude", workspaceId: "w1", status: "idle", createdAtMs: 0, updatedAtMs: 1, archived: false },
+      seq: 3, pendingPermissions: [], historyWindowed: true, historyBefore: "current",
+      historyExcerptIds: ["complete", "new-excerpt"],
+      items: [bubble("complete", "abbreviated"), bubble("expand", "full text"), bubble("echoed", "input"), bubble("new-excerpt", "excerpt")],
+    };
+    const installed = fromSnapshot(page, null, previous);
+    expect(installed.items.map(item => item.id)).toEqual(["only-earlier", "complete", "expand", "echoed", "new-excerpt"]);
+    expect(installed.items[1]).toBe(complete);
+    expect(installed.items[2]).toEqual(bubble("expand", "full text"));
+    expect(installed.historyExcerptIds).toEqual(["only-earlier", "new-excerpt"]);
+    expect(installed.historyBefore).toBe("earlier");
+    expect(installed.inputOutbox?.map(input => input.messageId)).toEqual(["pending"]);
+  });
+
   it("keeps process cards already on screen when a reset snapshot has no expanded round", () => {
     const previous = emptyTimeline();
     const client = {} as Client;

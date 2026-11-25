@@ -84,7 +84,6 @@ export function publishCatalogFixture(
       notifyCatalogSource(client, { ...current, pointChecks: new Map(current.pointChecks).set(key, { revision, at: Date.now() }) });
       return true;
     },
-    history: async () => {},
   });
   notifyCatalogSource(client, row);
   return row;

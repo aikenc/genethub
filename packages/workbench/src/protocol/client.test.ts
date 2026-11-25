@@ -23,6 +23,7 @@ import {
 } from "./fake-socket";
 import { applySyncPart, confirmSyncBase } from "./sync";
 import { reconcileScopeObject, type ScopeCache } from "./scope-cache";
+import { confirmedPageSources, readSessionPage, sessionObject } from "./scopes";
 
 describe("directory state updates", () => {
   it("replaces a whole row only against the immediately preceding version", () => {
@@ -222,6 +223,46 @@ describe("the logical peer connection", () => {
     expect(cache.observed?.get(key)).toEqual({ revision: 8, at: 123 });
     expect(reconcileScopeObject(cache, key, 9, undefined)).toBeUndefined();
     expect(cache.observed?.has(key)).toBe(false);
+  });
+
+  it("admits finite reads and conditional replies through one authenticated row cache", async () => {
+    const { client, socket } = await connected();
+    const key = sessionObject("w", "s"), request = { workspaceId: "w", cursor: null, limit: 10 };
+    const confirmed = { summary: { id: "s", workspaceId: "w", title: "edited" }, active: false, version: "edit" };
+    const old = { ...confirmed, summary: { ...confirmed.summary, title: "old" } };
+    const cache: ScopeCache = { objects: new Map([[key, confirmed]]), version: "7", observed: new Map([[key, { revision: 8, at: 1 }]]) };
+    const generation = Symbol();
+    let active = true;
+    const accepted = vi.fn();
+    confirmedPageSources.set(client, { cache, fence: () => active && generation, accepted });
+    const requests = () => socket.sent.filter(message => message.type === "session.page");
+    const reply = (rows: unknown[], notModified = false) => socket.replyScope(socket.lastOf("session.page").id,
+      new Map([["pages", [{ rows, notModified, workspaceId: "w", catalogRevision: 8, etag: "page" }]]]));
+    try {
+      const initial = readSessionPage(client, request, false);
+      await waitFor(() => requests().length === 1);
+      reply([old]);
+      expect((await initial).rows[0]).toBe(confirmed);
+
+      const conditional = readSessionPage(client, request, false);
+      await waitFor(() => requests().length === 2);
+      expect(socket.lastOf("session.page").payload?.requests).toEqual([{ ...request, ifNoneMatch: "page" }]);
+      reply([], true);
+      expect((await conditional).rows[0]).toBe(confirmed);
+
+      const revoked = readSessionPage(client, request, false);
+      const rejection = expect(revoked).rejects.toMatchObject({ name: "AbortError" });
+      await waitFor(() => requests().length === 3);
+      active = false;
+      confirmedPageSources.delete(client);
+      reply([old]);
+      await rejection;
+      expect(cache.objects.get(key)).toBe(confirmed);
+      expect(accepted).toHaveBeenCalledTimes(2);
+    } finally {
+      confirmedPageSources.delete(client);
+      client.close();
+    }
   });
 
   it("does not expose a retired peer's cached settings", async () => {

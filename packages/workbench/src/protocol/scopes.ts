@@ -1,8 +1,8 @@
-import type { BlobPayload, BlobRef, RoundLayer, RoundSummary, RoundTrunk, SessionPageRequest, SessionPageResult, SessionSummary, TrunkLocator } from "@genehub/proto";
+import type { BlobPayload, BlobRef, CatalogSessionRow, RoundLayer, RoundSummary, RoundTrunk, SessionPageRequest, SessionPageResult, SessionSummary, TrunkLocator } from "@genehub/proto";
 import type { RegisteredViews } from "@genehub/proto/sync-types";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { readBlobs, type ActionArgs, type Client, type RegisteredAction } from "./client";
-import { sourceRecords } from "./scope-cache";
+import { reconcileScopeObject, sourceRecords, type ScopeCache } from "./scope-cache";
 
 type Scope = keyof RegisteredViews;
 
@@ -163,14 +163,68 @@ export async function* readPages<Page extends { nextCursor?: string | null }>(re
   } while (cursor);
 }
 
-/** A bounded group of pages from one authenticated source. */
-export async function readSessionPages(client: Client, requests: SessionPageRequest[], includeArchived: boolean) {
-  const pages = await client.readScope<SessionPageResult[]>("session.page", { requests, includeArchived }, { timeoutMs: 30_000 });
-  if (!Array.isArray(pages) || pages.length !== requests.length ||
-      pages.some((page, index) => page.workspaceId !== requests[index]!.workspaceId)) {
-    throw new Error("目标机器没有返回所需的会话页。");
+export const sessionObject = (workspace: string, session: string) => JSON.stringify(["session", workspace, session]);
+
+type PageSource = { cache: ScopeCache; fence(): symbol | false | undefined; accepted(): void };
+/** Directory leases bind the same cache to finite readers. */
+export const confirmedPageSources = new WeakMap<Client, PageSource>();
+
+/** Read bounded pages and publish their members through the source's object cache. */
+export async function readSessionPages(
+  client: Client, requests: SessionPageRequest[], includeArchived: boolean, wanted = () => true,
+) {
+  const source = confirmedPageSources.get(client), cache = source?.cache;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const generation = source?.fence(), version = cache?.version;
+    if (generation === false || !wanted()) throw new DOMException("Cancelled", "AbortError");
+    const views = requests.map(request => {
+      const key = JSON.stringify([request.workspaceId, request.cursor, request.limit, includeArchived, request.activeOnly ?? false]);
+      const cached = cache?.confirmedReads?.[key];
+      const known = cached?.keys.every(key => cache?.objects.has(key) &&
+        (cache.observed?.get(key)?.revision ?? 0) <= cached.revision) ? cached : undefined;
+      return { key, known, query: known ? { ...request, ifNoneMatch: known.version } : request };
+    });
+    const pages = await client.readScope<SessionPageResult[]>("session.page",
+      { requests: views.map(view => view.query), includeArchived }, { timeoutMs: 30_000 });
+    if (!Array.isArray(pages) || pages.length !== requests.length || pages.some((page, index) =>
+      page.workspaceId !== requests[index]!.workspaceId || !Array.isArray(page.rows) ||
+      page.workspaceId != null && page.rows.some(row => row.summary.workspaceId !== page.workspaceId)
+    )) {
+      throw new Error("目标机器没有返回所需的会话页。");
+    }
+    const current = source && confirmedPageSources.get(client) !== source ? false : source?.fence();
+    if (current === false || !wanted()) throw new DOMException("Cancelled", "AbortError");
+    if (!cache || !source) return pages;
+    if (generation !== current || version !== cache.version ||
+        pages.some(page => !page.error && (page.catalogRevision ?? -1) < Number(version ?? 0))) continue;
+    if (pages.some((page, index) => page.notModified && !views[index]?.known)) {
+      throw new Error("会话页缺少已确认的缓存。");
+    }
+
+    const objects = new Map(cache.objects), reads = cache.confirmedReads ??= {};
+    for (const [index, page] of pages.entries()) {
+      if (page.error) continue;
+      const revision = page.catalogRevision ?? 0, { key, known } = views[index]!;
+      const keys = page.notModified ? known!.keys : page.rows.map(item => {
+        const key = sessionObject(item.summary.workspaceId, item.summary.id);
+        const value = reconcileScopeObject(cache, key, revision, item, "page") as CatalogSessionRow;
+        objects.set(key, value);
+        return key;
+      });
+      page.rows = keys.map(key => objects.get(key) as CatalogSessionRow);
+      if (page.etag) reads[key] = { version: page.etag, revision, keys };
+    }
+    cache.objects = objects;
+    source.accepted();
+    return pages;
   }
-  return pages;
+  throw new Error("目录正在变化，请重试此页。");
+}
+
+export async function readSessionPage(client: Client, request: SessionPageRequest, archived: boolean, wanted?: () => boolean) {
+  const [page] = await readSessionPages(client, [request], archived, wanted);
+  if (!page || page.error) throw new Error(page?.error ?? "目标机器没有返回会话页。");
+  return page;
 }
 
 /** Used by the Forward target picker; its 500-row budget is explicit. */
@@ -192,9 +246,7 @@ async function scanPages(client: Client, workspaceId: string | null, limit: numb
   for await (const page of readPages(async cursor => {
     signal?.throwIfAborted();
     const limitPerRead = active ? 100 : Math.min(100, limit - history.length);
-    const [page] = await readSessionPages(client, [{ workspaceId, cursor, limit: limitPerRead, activeOnly: active }], active);
-    if (!page || page.error) throw new Error(page?.error ?? "目标机器没有返回会话页。");
-    return page;
+    return readSessionPage(client, { workspaceId, cursor, limit: limitPerRead, activeOnly: active }, active, () => !signal?.aborted);
   })) {
     if (active) {
       for (const { summary } of page.rows) activity.set(summary.id, summary);

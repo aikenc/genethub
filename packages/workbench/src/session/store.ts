@@ -236,7 +236,6 @@ interface WorkbenchState {
    */
   agentConfig: AgentConfigState | null;
   activeWorkspaceId: string | null;
-  includeArchived: boolean;
   activeSessionId: string | null;
   /** Set while an unstarted conversation is on screen. See `Draft`. */
   draft: Draft | null;
@@ -285,15 +284,7 @@ interface WorkbenchState {
    * a recovery key comes back once, so it exists only where it was minted.
    */
   claim: HubClaim | null;
-  /** Who this machine lets in from outside. Owned by the daemon, not by us. */
-  /**
-   * What each session's agent left running.
-   *
-   * Pushed by the daemon at the end of every turn, so this is a count that can
-   * sit on screen without anyone asking for it. Refetched when the panel opens
-   * and after anything is ended, because those are the moments a stale answer
-   * would be visible as a wrong one.
-   */
+  /** A pending preference edit, displayed until the settings scope confirms it. */
   preferenceEdit: AgentSelectionPreferences | null;
   /** The log being read, if the log tab has been opened. */
   log: LogTail | null;
@@ -318,10 +309,6 @@ interface WorkbenchState {
   pauseSessionBody(): void;
   /** Restore the focused body after its page becomes visible again. */
   resumeSessionBody(): void;
-  /** Refreshes AgentSpace composition, Parent tree, Pack and health facts. */
-  /** Refreshes daemon-owned session status for the sidebar. */
-  /** One more page for every project root that still has an older cursor. */
-
   openWorkspace(root: string): Promise<void>;
   selectWorkspace(workspaceId: string): Promise<void>;
   /** Changes a workspace's display name without moving its folders. */
@@ -602,7 +589,6 @@ return create<WorkbenchState>((set, get) => ({
   agentConfig: null,
   repairingAgentIds: [],
   ...clearedSessionContent,
-  includeArchived: false,
   addressScope: "machine",
   rightPanel: null,
   tabLimit: 16,

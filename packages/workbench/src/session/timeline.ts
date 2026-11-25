@@ -117,20 +117,23 @@ export function fromSnapshot(
   runtime = runtimeFields(snapshot.summary),
 ): TimelineState {
   const pendingPermission = snapshot.pendingPermissions?.[0] ?? null;
-  const previousItems = new Map(previous?.items.map(item => [item.id, item]));
-  const excerptIds = new Set(snapshot.historyExcerptIds ?? []);
-  const items = snapshot.items.map(item => excerptIds.has(item.id) && previousItems.has(item.id) && !previous?.historyExcerptIds?.includes(item.id) ? previousItems.get(item.id)! : item);
-  const retainedExcerpts = [...new Set([...(previous?.historyExcerptIds ?? []).filter(id => !snapshot.items.some(item => item.id === id)), ...(snapshot.historyExcerptIds ?? []).filter(id => !previousItems.has(id) || previous?.historyExcerptIds?.includes(id))])];
+  const priorExcerpts = new Set(previous?.historyExcerptIds);
+  const confirmedBodies = new Map(previous?.items.filter(item => !priorExcerpts.has(item.id)).map(item => [item.id, item]));
+  const pageExcerpts = new Set(snapshot.historyExcerptIds);
+  const incoming = new Set(snapshot.items.map(item => item.id));
+  const items = snapshot.items.map(item => pageExcerpts.has(item.id) ? confirmedBodies.get(item.id) ?? item : item);
+  for (const id of incoming) priorExcerpts.delete(id);
+  for (const id of pageExcerpts) if (!confirmedBodies.has(id)) priorExcerpts.add(id);
+  const retainWindow = snapshot.historyWindowed && previous;
   return {
     ...emptyTimeline(),
     pending,
-    inputOutbox: previous?.inputOutbox?.filter(input => !snapshot.items.some(item => item.id === input.messageId)),
-    items: snapshot.historyWindowed && previous
-      ? mergeHistoryItems(previous.items, items)
-      : items,
-    historyBefore: snapshot.historyWindowed && previous?.historyWindowed && snapshot.items.some(item => previousItems.has(item.id)) ? previous.historyBefore : snapshot.historyBefore,
+    inputOutbox: previous?.inputOutbox?.filter(input => !input.messageId || !incoming.has(input.messageId)),
+    items: retainWindow ? mergeHistoryItems(previous.items, items) : items,
+    historyBefore: retainWindow && previous.historyWindowed && previous.items.some(item => incoming.has(item.id))
+      ? previous.historyBefore : snapshot.historyBefore,
     historyWindowed: snapshot.historyWindowed,
-    historyExcerptIds: retainedExcerpts,
+    historyExcerptIds: [...priorExcerpts],
     // Old daemon snapshots may still say `running`; the durable interaction is
     // authoritative because there is deliberately no live turn behind it.
     status: pendingPermission && !snapshot.summary.inputSummary ? "waiting" : snapshot.summary.status,
@@ -343,7 +346,9 @@ export function assistantText(state: TimelineState): string {
 
 /** Earlier page first; live/current copies win on overlap. Stable IDs survive reconnects. */
 export function mergeHistoryItems(earlier: TimelineItem[], current: TimelineItem[]): TimelineItem[] {
-  return [...new Map([...earlier, ...current].map(item => [item.id, item])).values()];
+  const byId = new Map(earlier.map(item => [item.id, item]));
+  for (const item of current) byId.set(item.id, item);
+  return [...byId.values()];
 }
 
 /** Insert a previous page at its cursor, including a gap between two retained windows. */

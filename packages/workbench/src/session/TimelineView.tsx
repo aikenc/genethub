@@ -13,7 +13,7 @@ import type {
   TurnStats,
   Usage,
 } from "@genehub/proto";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { stringify as toYaml } from "yaml";
 
 import {
@@ -1329,7 +1329,7 @@ function processBlobsFromItems(items: TimelineItem[]): BlobOverview[] {
       overview: processRowOverview(item),
       startedAtMs,
       durationMs,
-      toolKind: item.detail.kind === "overview" ? item.detail.toolKind : toolKindFromDetail(item.detail),
+      toolKind: toolKindFromDetail(item.detail),
       status: item.status,
     };
   });
@@ -1520,6 +1520,37 @@ function TurnBodyGallery({
   );
 }
 
+function useDisplayClock(intervalMs?: number, startedAtMs?: number) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!intervalMs) return;
+    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
+    return () => window.clearInterval(timer);
+  }, [intervalMs, startedAtMs]);
+  return now;
+}
+
+function ProcessCard({ title, open, toggle, metrics, children }: {
+  title: string;
+  open: boolean;
+  toggle(): void;
+  metrics: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="overflow-hidden rounded-lg border border-line bg-bg" data-testid="round-trunk">
+      <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left"
+        aria-expanded={open} onClick={toggle}>
+        <span className="shrink-0" aria-hidden="true">🧭</span>
+        <span className={`${HEADER_TITLE_CLASS} text-sm font-medium`} title={title}>{title}</span>
+        {metrics}
+        <span className="shrink-0 text-xs text-accent" aria-hidden="true">{open ? "▴" : "▾"}</span>
+      </button>
+      {open && <div className="space-y-2 px-2 pb-2">{children}</div>}
+    </div>
+  );
+}
+
 function ProvisionalProcess({
   items,
   compactions = [],
@@ -1537,53 +1568,22 @@ function ProvisionalProcess({
   const title = provisionalProcessTitle(items, live);
   const { open, toggle } = useCardOpen(live);
   const summary = liveProcessSummary(items, blobs.length, usage, turnStartedAtMs);
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!live || turnStartedAtMs == null) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [live, turnStartedAtMs]);
+  const showElapsed = live && turnStartedAtMs != null;
+  const now = useDisplayClock(showElapsed ? 1_000 : undefined, turnStartedAtMs);
   return (
     <div className="space-y-2" data-testid="round-progress">
-      <div
-        className="overflow-hidden rounded-lg border border-line bg-bg"
-        data-testid="round-trunk"
-      >
-        <button
-          type="button"
-          className="flex w-full items-center gap-2 px-3 py-2 text-left"
-          aria-expanded={open}
-          onClick={toggle}
-        >
-          <span className="shrink-0" aria-hidden="true">
-            🧭
-          </span>
-          <span className={`${HEADER_TITLE_CLASS} text-sm font-medium`} title={title}>
-            {title}
-          </span>
-          {summary ? (
-            <SummaryMetrics summary={summary} live liveSpan />
-          ) : (
-            <span className="shrink-0 text-xs text-muted">{blobs.length} 项</span>
-          )}
-          {live && turnStartedAtMs != null ? (
-            <span className="shrink-0 text-xs text-muted">
-              耗时 {formatDuration(Math.max(0, now - turnStartedAtMs))}
-            </span>
-          ) : null}
-          <span className="shrink-0 text-xs text-accent" aria-hidden="true">
-            {open ? "▴" : "▾"}
-          </span>
-        </button>
-        {open ? (
-          <div className="space-y-2 px-2 pb-2">
-            {compactions.map((item) => (
-              <CompactionMarker key={item.id} reason={item.reason} />
-            ))}
-            <LiveTail blobs={blobs} />
-          </div>
-        ) : null}
-      </div>
+      <ProcessCard title={title} open={open} toggle={toggle} metrics={<>
+        {summary ? <SummaryMetrics summary={summary} live liveSpan /> :
+          <span className="shrink-0 text-xs text-muted">{blobs.length} 项</span>}
+        {showElapsed && <span className="shrink-0 text-xs text-muted">
+          耗时 {formatDuration(Math.max(0, now - turnStartedAtMs))}
+        </span>}
+      </>}>
+        {open && <>
+          {compactions.map((item) => <CompactionMarker key={item.id} reason={item.reason} />)}
+          <LiveTail blobs={blobs} />
+        </>}
+      </ProcessCard>
     </div>
   );
 }
@@ -1710,12 +1710,7 @@ function SummaryMetrics({
   live?: boolean;
   liveSpan?: boolean;
 }) {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!live || summary.startedAtMs == null) return;
-    const timer = window.setInterval(() => setNow(Date.now()), liveSpan ? 1_000 : 30_000);
-    return () => window.clearInterval(timer);
-  }, [live, liveSpan, summary.startedAtMs]);
+  const now = useDisplayClock(live && summary.startedAtMs != null ? (liveSpan ? 1_000 : 30_000) : undefined, summary.startedAtMs);
   if (summary.llmRounds == null && summary.startedAtMs == null) {
     return <span className="shrink-0 text-xs text-muted">{summary.blobCount} 项</span>;
   }
@@ -1774,50 +1769,25 @@ function TrunkCard({
   const liveBlobs = live ? (batches?.flatMap((batch) => batch.blobs) ?? []) : [];
 
   return (
-    <div className="overflow-hidden rounded-lg border border-line bg-bg" data-testid="round-trunk">
-      <button
-        type="button"
-        className="flex w-full items-center gap-2 px-3 py-2 text-left"
-        aria-expanded={open}
-        onClick={toggle}
-      >
-        <span className="shrink-0" aria-hidden="true">
-          🧭
-        </span>
-        <span className={`${HEADER_TITLE_CLASS} text-sm font-medium`} title={trunkTitle}>
-          {trunkTitle}
-        </span>
-        <SummaryMetrics summary={summary} live={live && active} />
-        <span className="shrink-0 text-xs text-accent" aria-hidden="true">
-          {open ? "▴" : "▾"}
-        </span>
-      </button>
-      {open ? (
-        <div className="space-y-2 px-2 pb-2">
-          {!detail ? <p className="px-2 py-1 text-xs text-muted">正在加载…</p> : null}
-          {flattenCompleted ? (
-            <BatchContent
-              batch={flattenCompleted}
-              monologue={monologueAfterTitle(flattenCompleted.monologue ?? "", trunkTitle)}
-            />
+    <ProcessCard title={trunkTitle} open={open} toggle={toggle}
+      metrics={<SummaryMetrics summary={summary} live={live && active} />}>
+      {open && <>
+        {!detail && <p className="px-2 py-1 text-xs text-muted">正在加载…</p>}
+        {flattenCompleted ? (
+          <BatchContent batch={flattenCompleted}
+            monologue={monologueAfterTitle(flattenCompleted.monologue ?? "", trunkTitle)} />
+        ) : batches?.map((batch) =>
+          batch.summary.marker ? (
+            <CompactionMarker key={batch.summary.firstItemId} reason={batch.summary.marker} />
+          ) : isImageOnlyBatch(batch) ? (
+            <ImageBatchCard key={batch.summary.index} batch={batch} />
           ) : (
-            batches?.map((batch) =>
-              batch.summary.marker ? (
-                <CompactionMarker
-                  key={batch.summary.firstItemId}
-                  reason={batch.summary.marker}
-                />
-              ) : isImageOnlyBatch(batch) ? (
-                <ImageBatchCard key={batch.summary.index} batch={batch} />
-              ) : (
-                <BatchCard key={batch.summary.index} batch={batch} />
-              ),
-            )
-          )}
-          {live && active ? <LiveTail blobs={liveBlobs} /> : null}
-        </div>
-      ) : null}
-    </div>
+            <BatchCard key={batch.summary.index} batch={batch} />
+          )
+        )}
+        {live && active && <LiveTail blobs={liveBlobs} />}
+      </>}
+    </ProcessCard>
   );
 }
 
@@ -2023,12 +1993,7 @@ function BlobTiming({ blob, now }: { blob: BlobOverview; now: number }) {
 function BlobLine({ blob, testId }: { blob: BlobOverview; testId?: string }) {
   const live =
     blob.kind === "toolCall" && blob.startedAtMs != null && blob.durationMs == null;
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (blob.startedAtMs == null) return;
-    const timer = window.setInterval(() => setNow(Date.now()), live ? 1_000 : 60_000);
-    return () => window.clearInterval(timer);
-  }, [blob.startedAtMs, live]);
+  const now = useDisplayClock(blob.startedAtMs != null ? (live ? 1_000 : 60_000) : undefined, blob.startedAtMs);
   return (
     <span className="flex min-w-0 flex-1 items-center gap-2" data-testid={testId}>
       <span className="shrink-0" role="img" aria-label={blobKindLabel(blob)}>
@@ -2291,13 +2256,8 @@ function TurnFooter({
   onSelect?: () => void;
 }) {
   const live = !stats;
-  const [now, setNow] = useState(Date.now());
+  const now = useDisplayClock(live ? 1_000 : 60_000);
   const [details, setDetails] = useState(false);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), live ? 1_000 : 60_000);
-    return () => window.clearInterval(timer);
-  }, [live]);
 
   const duration = stats?.durationMs ?? Math.max(0, now - (liveStartedAtMs ?? now));
   const usage = stats?.usage ?? liveUsage ?? (live ? EMPTY_USAGE : undefined);

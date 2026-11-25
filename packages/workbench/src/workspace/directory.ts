@@ -1,9 +1,10 @@
-import type { CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SessionPageRequest, SessionSummary, WorkspaceInfo } from "@genehub/proto";
+import type { CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Target } from "../protocol/target";
 import type { Client, ClientOptions } from "../protocol/client";
 import { accessDenied, withDeadline, type MachineConnections, type MachineSource } from "../protocol/machine-connections";
 import { MachineScopeSet, sourceError as classify, sourceReady as machineReady, type ScopeSource, type SourceStatus, type SourceState } from "../protocol/machine-scopes";
-import { readPages, readSessionPages } from "../protocol/scopes";
+import { confirmedPageSources, readPages, readSessionPage, readSessionPages, sessionObject } from "../protocol/scopes";
+export { sessionObject } from "../protocol/scopes";
 import { forgetScope, identifyScopeCache, reconcileScopeObject, onScopeCachesCleared, persistScope, restoreScope, scopeCacheEpoch, scopeCacheKey, type ScopeCache, type ScopeObjects } from "../protocol/scope-cache";
 
 export type SummarySource = MachineSource;
@@ -32,7 +33,7 @@ export interface SummaryDirectory {
 interface CatalogSource {
   current: MachineSummary;
   confirm(summary: SessionSummary, revision: number, version: string): boolean;
-  history(workspaceId: string, complete: boolean, signal: AbortSignal): Promise<void>;
+  includeArchived?: boolean;
 }
 const clientSources = new WeakMap<Client, CatalogSource>();
 export const bindCatalogSource = (client: Client, source: CatalogSource) => clientSources.set(client, source);
@@ -71,7 +72,13 @@ export async function readWorkspaceHistory(client: Client, workspaceId: string, 
   signal.throwIfAborted();
   const source = clientSources.get(client);
   if (!source) throw new Error("目录连接尚未恢复。");
-  await source.history(workspaceId, complete, signal);
+  const archived = source.includeArchived;
+  if (archived === undefined) return;
+  const wanted = () => !signal.aborted && clientSources.get(client) === source;
+  for await (const _page of readPages(cursor => readSessionPage(client,
+    { workspaceId, cursor, limit: complete ? 100 : 10 }, archived, wanted))) {
+    if (!complete || !wanted()) return;
+  }
 }
 
 type DirectoryViewFields = Pick<MachineSummary, "sessions" | "workspaces" | "activeSessionKeys" | "catalogErrors">;
@@ -85,7 +92,6 @@ interface SourceRow extends Omit<MachineSummary, keyof DirectoryViewFields | "po
 function summaryOf({ cache, generation: _generation, watch: _watch, retry: _retry, attempted: _attempted, hydrated: _hydrated, dirty: _dirty, ...row }: SourceRow): MachineSummary {
   return { ...row, ...directoryObjects(cache), pointChecks: cache?.observed };
 }
-export const sessionObject = (workspace: string, session: string) => JSON.stringify(["session", workspace, session]);
 export const pointCheckedAt = (source: MachineSummary | null, session: SessionSummary) =>
   source?.pointChecks?.get(sessionObject(session.workspaceId, session.id))?.at ?? 0;
 const workspaceObject = (workspace: string) => JSON.stringify(["workspace", workspace]);
@@ -207,7 +213,10 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
       Object.assign(row, { cached: true, activityComplete: false, updatedAt: cached.updatedAt });
     }
   }
-  protected unbound(client: Client): void { clientSources.delete(client); }
+  protected unbound(client: Client): void {
+    clientSources.delete(client);
+    confirmedPageSources.delete(client);
+  }
   protected freeze(row: SourceRow, refreshing = false): void {
     row.generation = Symbol();
     row.refreshing = refreshing;
@@ -250,32 +259,34 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
   }
 
   async workspacePage(target: Target, workspaceId: string, cursor: string | null = null) {
-    const page = await this.useSource(target, client => this.currentPage(target, client, workspaceId, cursor, 10));
-    this.emit();
-    return page;
+    const row = this.source(target);
+    if (!row) throw new DOMException("Cancelled", "AbortError");
+    return this.useSource(target, client => readSessionPage(client,
+      { workspaceId, cursor, limit: 10 }, this.archived, () => this.canPublish(row)));
   }
 
-  private async history(row: SourceRow, client: Client, workspaceId: string, complete: boolean, signal: AbortSignal) {
-    const wanted = () => !signal.aborted && row.watch?.client === client;
-    for await (const _page of readPages(cursor => this.currentPage(row.target, client, workspaceId, cursor, complete ? 100 : 10, wanted))) {
-      this.emit();
-      if (!complete || !wanted()) return;
-    }
-  }
+  private get archived() { return this.catalog.includeArchived ?? false; }
 
   /** Continue a source's history without redialing or re-reading earlier pages. */
   async loadMore(target: Target, signal?: AbortSignal): Promise<void> {
     const row = this.source(target);
     if (!row?.nextCursor || !this.canPublish(row)) return;
     const cursor = row.nextCursor;
-    const page = await this.useSource(target, client => this.currentPage(target,client,null,cursor,100), signal);
-    if (signal?.aborted || !this.canPublish(row) || row.nextCursor !== cursor) return;
+    const wanted = () => !signal?.aborted && this.canPublish(row);
+    const page = await this.useSource(target, client =>
+      readSessionPage(client, { workspaceId: null, cursor, limit: 100 }, this.archived, wanted), signal);
+    if (!wanted() || row.nextCursor !== cursor) return;
     row.nextCursor = page.nextCursor;
     row.state = page.nextCursor ? "partial" : "ready";
     this.emit();
   }
+
   protected observe(row: SourceRow, client: Client) {
     const target = row.target, cache = cacheOf(row);
+    confirmedPageSources.set(client, {
+      cache, fence: () => this.canPublish(row) && row.watch?.client === client ? row.generation : false,
+      accepted: () => { row.dirty = true; this.emit(); },
+    });
     bindCatalogSource(client, {
       current: summaryOf(row),
       confirm: (summary, revision, version) => {
@@ -292,7 +303,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
         this.emit();
         return true;
       },
-      history: (id, complete, signal) => this.history(row, client, id, complete, signal),
+      includeArchived: this.archived,
     });
     const updateIdentity = () => {
       if (identifyScopeCache(cache, client.identity?.daemonInstanceId)) row.nextCursor = null;
@@ -302,7 +313,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
     let removedWorkspaces = false;
     let revision = 0, previousPage: unknown;
     const scope = client.watchScope("directory", {
-      query: this.catalog.includeArchived ?? false,
+      query: this.archived,
       cache,
       operation: "catalog.sync",
       onPublication: ({batch, bytes, first}, initial, requestId) => {
@@ -359,55 +370,6 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
     return { stop, ready: scope.ready(), refresh: scope.refresh };
   }
 
-  private async currentPage(target: Target, client: Client, workspaceId: string | null, cursor: string | null, limit: number, wanted?: () => boolean) {
-    const [page] = await this.currentPages(target, client, [{ workspaceId, cursor, limit }], wanted);
-    if (!page || page.error) throw new Error(page?.error ?? "目标机器没有返回会话页。");
-    return page;
-  }
-
-  private async currentPages(target: Target, client: Client, requests: SessionPageRequest[], wanted: () => boolean = () => true) {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const row = this.source(target);
-      if (!row || !this.canPublish(row) || !wanted()) throw new DOMException("Cancelled", "AbortError");
-      const cache = cacheOf(row);
-      const generation = row.generation, version = cache.version;
-      const archived = this.catalog.includeArchived ?? false;
-      const views = requests.map(request => {
-        const key = JSON.stringify([request.workspaceId, request.cursor, request.limit, archived]);
-        const cached = cache.confirmedReads?.[key];
-        const known = cached?.keys.every(key => cache.objects.has(key) &&
-          (cache.observed?.get(key)?.revision ?? 0) <= cached.revision) ? cached : undefined;
-        return { key, known, query: known ? { ...request, ifNoneMatch: known.version } : request };
-      });
-      const pages = await readSessionPages(client, views.map(view => view.query), archived);
-      if (!this.canPublish(row) || !wanted()) throw new DOMException("Cancelled", "AbortError");
-      if (generation !== row.generation || version !== cache.version ||
-          pages.some(page => !page.error && (page.catalogRevision ?? -1) < Number(version ?? 0))) continue;
-
-      if (pages.some((page, index) => page.notModified && !views[index]?.known)) throw new Error("会话页缺少已确认的缓存。");
-      const objects = new Map(cache.objects);
-      const confirmedReads = { ...cache.confirmedReads };
-      for (const [index, page] of pages.entries()) {
-        if (page.error) continue;
-        const revision = page.catalogRevision ?? 0;
-        const keys = page.rows.map(item => {
-          const key = sessionObject(item.summary.workspaceId, item.summary.id);
-          objects.set(key, reconcileScopeObject(cache, key, revision, item, "page"));
-          return key;
-        });
-        const { key, known } = views[index]!;
-        if (page.etag) confirmedReads[key] = {
-          version: page.etag, revision, keys: page.notModified ? known!.keys : keys,
-        };
-      }
-      cache.objects = objects;
-      cache.confirmedReads = confirmedReads;
-      row.dirty = true;
-      return pages;
-    }
-    throw new Error("目录正在变化，请重试此页。");
-  }
-
   /** Load only previews needed by the project list. */
   private repairVisible(target: Target, client: Client): void {
     const row = this.source(target);
@@ -435,10 +397,9 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
       for (let offset = 0; offset < scopes.length && live(); offset += 10) {
         const group = scopes.slice(offset, offset + 10);
         try {
-          const pages = await this.currentPages(target, client, group.map(({ id }) => ({
+          const pages = await readSessionPages(client, group.map(({ id }) => ({
             workspaceId: id, cursor: null, limit: previewed.has(id) ? 10 : 5,
-          })), live);
-          if (live()) this.emit();
+          })), this.archived, live);
           if (pages.some(page => page.error)) this.diagnostic("summary.repair", "partial", target.deviceHandle ?? target.id);
         } catch (error) {
           if (accessDenied(error) || (error as Error)?.name === "AbortError") throw error;
