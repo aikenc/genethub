@@ -162,10 +162,9 @@ async fn run(rpc: &Rpc, ask: Ask, selection: &Selection) -> Result<i32, CliFailu
         env: ask.env.clone(),
         timeout_ms: ask.timeout_seconds.map(|seconds| seconds * 1_000),
     };
-    let mut running = rpc
-        .run_command(&request, stdin)
-        .await
-        .map_err(query::rpc_error)?;
+    let (_, stream) = rpc.open_exchange("shell.run", json!(&request), stdin)
+        .await.map_err(query::rpc_error)?;
+    let mut running = super::rpc::JsonFrames::new(stream);
 
     output::succeed(
         "shell.started",
@@ -177,7 +176,7 @@ async fn run(rpc: &Rpc, ask: Ask, selection: &Selection) -> Result<i32, CliFailu
     );
 
     let mut output = Budget::of(ask.max_output_bytes);
-    while let Ok(Some(frame)) = running.next().await {
+    while let Ok(Some(frame)) = running.next::<ShellFrame>().await {
         match frame {
             ShellFrame::Stdout { data } => output.take("stdout", data),
             ShellFrame::Stderr { data } => output.take("stderr", data),

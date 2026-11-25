@@ -639,7 +639,7 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
         if seq < base {
             return Err(CliFailure::business("connectionUnavailable", "invalid live history revision", None));
         }
-        opened(&session, &snapshot, run.session_id.is_some());
+        opened(&session, Some(&snapshot), run.session_id.is_some());
         if let Some(hint) = run.resume_hint {
             // There can be one running round. Find the latest settled
             // boundary so the recovered history never overlaps that round.
@@ -661,19 +661,7 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
         }
         live = Some((frames, base, seq));
     } else if !run.prepare_only {
-        emit(
-            if run.session_id.is_some() {
-                "session.attached"
-            } else {
-                "session.created"
-            },
-            json!({
-                "sessionId": session.id,
-                "workspaceId": session.workspace_id,
-                "agentId": session.agent_id,
-                "modelId": session.model_id,
-            }),
-        );
+        opened(&session, None, run.session_id.is_some());
     }
 
     if let Some(effort_id) = &run.effort_id {
@@ -740,23 +728,19 @@ fn caller_origin() -> Option<genehub_proto::InputOrigin> {
     })
 }
 
-fn opened(session: &SessionSummary, snapshot: &SessionSnapshot, attached: bool) {
-    emit(
-        if attached {
-            "session.attached"
-        } else {
-            "session.created"
-        },
-        json!({
-            "sessionId": session.id,
-            "workspaceId": session.workspace_id,
-            "agentId": session.agent_id,
-            "modelId": session.model_id,
-            "status": snapshot.summary.status,
-            "seq": snapshot.seq,
-            "pendingPermissions": snapshot.pending_permissions,
-        }),
-    );
+fn opened(session: &SessionSummary, snapshot: Option<&SessionSnapshot>, attached: bool) {
+    let mut data = json!({
+        "sessionId": session.id,
+        "workspaceId": session.workspace_id,
+        "agentId": session.agent_id,
+        "modelId": session.model_id,
+    });
+    if let Some(snapshot) = snapshot {
+        data["status"] = json!(snapshot.summary.status);
+        data["seq"] = json!(snapshot.seq);
+        data["pendingPermissions"] = json!(snapshot.pending_permissions);
+    }
+    emit(if attached { "session.attached" } else { "session.created" }, data);
 }
 
 async fn attach(

@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::dataplane::client::ClientEndpoint;
 use genehub_proto::{
     Call, HelloResult, HubClaimResult, HubStatus, HubTicket, LiveOpen, PeerAuth, PeerHello,
-    ProtocolError, ShellRunRequest, SyncBatch, SyncOp, SyncRead, LIVE_METHOD,
+    ProtocolError, SyncBatch, SyncOp, SyncRead, LIVE_METHOD,
 };
 use serde_json::{json, Value};
 
@@ -335,17 +335,6 @@ impl Rpc {
             .await
             .map_err(|_| RpcError::Transport(format!("timed out waiting for {method}")))?
     }
-
-    pub async fn run_command(
-        &self,
-        request: &ShellRunRequest,
-        stdin: Vec<u8>,
-    ) -> Result<JsonFrames, RpcError> {
-        let metadata = serde_json::to_value(request)
-            .map_err(|error| RpcError::Transport(format!("encode shell.run: {error}")))?;
-        let (_, stream) = self.open_exchange("shell.run", metadata, stdin).await?;
-        Ok(JsonFrames::new(stream))
-    }
 }
 
 pub(super) struct JsonFrames {
@@ -369,17 +358,9 @@ impl JsonFrames {
         &mut self,
     ) -> anyhow::Result<Option<T>> {
         loop {
-            if let Some(prefix) = self.buffer.get(..4) {
-                let size = u32::from_be_bytes(prefix.try_into()?) as usize;
-                anyhow::ensure!(
-                    (1..=3 * 1024 * 1024).contains(&size),
-                    "invalid JSON frame length"
-                );
-                if let Some(bytes) = self.buffer.get(4..4 + size) {
-                    let frame = serde_json::from_slice(bytes)?;
-                    self.buffer.drain(..4 + size);
-                    return Ok(Some(frame));
-                }
+            if let Some((frame, size)) = json_frame(&self.buffer, 3 * 1024 * 1024)? {
+                self.buffer.drain(..size);
+                return Ok(Some(frame));
             }
             let Some(chunk) = self.chunk().await? else {
                 anyhow::ensure!(self.buffer.is_empty(), "incomplete JSON frame");
@@ -680,18 +661,20 @@ fn check_status(head: &genehub_proto::ExchangeResponseHead) -> Result<(), RpcErr
     Ok(())
 }
 
+fn json_frame<T: serde::de::DeserializeOwned>(body: &[u8], limit: usize) -> anyhow::Result<Option<(T, usize)>> {
+    let Some((prefix, rest)) = body.split_at_checked(4) else { return Ok(None); };
+    let size = u32::from_be_bytes(prefix.try_into()?) as usize;
+    anyhow::ensure!((1..=limit).contains(&size), "invalid JSON frame length");
+    rest.get(..size).map(|payload| Ok((serde_json::from_slice(payload)?, size + 4))).transpose()
+}
+
 fn decode_sync_snapshot(mut body: &[u8]) -> anyhow::Result<HashMap<String, Value>> {
     let mut version = None;
     let mut objects = HashMap::new();
     loop {
-        let (prefix, rest) = body
-            .split_at_checked(4)
-            .ok_or_else(|| anyhow::anyhow!("missing sync length prefix"))?;
-        let size = u32::from_be_bytes(prefix.try_into()?) as usize;
-        let (payload, rest) = rest
-            .split_at_checked(size)
-            .ok_or_else(|| anyhow::anyhow!("truncated sync snapshot"))?;
-        let batch: SyncBatch = serde_json::from_slice(payload)?;
+        let Some((batch, size)) = json_frame::<SyncBatch>(body, genehub_proto::MAX_SYNC_READ_BYTES)? else {
+            anyhow::bail!(if body.len() < 4 { "missing sync length prefix" } else { "truncated sync snapshot" });
+        };
         anyhow::ensure!(
             batch.base_version.is_none() && version.as_ref().is_none_or(|v| v == &batch.version),
             "invalid sync snapshot"
@@ -703,7 +686,7 @@ fn decode_sync_snapshot(mut body: &[u8]) -> anyhow::Result<HashMap<String, Value
             };
             objects.insert(key, value);
         }
-        body = rest;
+        body = &body[size..];
         if batch.complete {
             anyhow::ensure!(body.is_empty(), "multiple sync snapshots");
             break;
