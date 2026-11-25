@@ -999,6 +999,7 @@ fn prune_home(homes: &mut Homes, root: &Path) {
 }
 
 type SummaryOrder = (i64, String, String);
+type CatalogObservation = (HomeLooked, u64, Option<u64>);
 type MetadataReads = crate::blocking::InFlightReads<(u64, Option<String>), Arc<Vec<HomeLooked>>>;
 
 // One rebuildable metadata table. Scope/order indexes contain references only;
@@ -2270,30 +2271,18 @@ impl Store {
         .await?;
         loop {
             let revision = self.homes_revision();
-            let (generation, initialized) = {
+            let generation = {
                 let cache = self.catalog()?;
-                if cache.initialized
-                    && cache.homes_revision == revision
-                    && cache
-                        .checked_at
-                        .is_some_and(|at| at.elapsed() < CATALOG_SWEEP_EVERY)
+                if cache.initialized && cache.homes_revision == revision
+                    && cache.checked_at.is_some_and(|at| at.elapsed() < CATALOG_SWEEP_EVERY)
                 {
                     return Ok(());
                 }
-                (cache.generation, cache.initialized)
+                cache.generation
             };
-            let applied = if initialized {
-                crate::diagnostics::read::observe(
-                    "catalog_global_refresh",
-                    None,
-                    None,
-                    self.sweep_catalog(None, revision, generation),
-                )
-                .await?
-            } else {
-                self.load_catalog(revision, generation).await?
-            };
-            if applied {
+            if crate::diagnostics::read::observe(
+                "catalog_global_refresh", None, None, self.sweep_catalog(None, revision, generation),
+            ).await? {
                 return Ok(());
             }
             // A registry/deletion fence changed during enumeration. Re-read
@@ -2347,31 +2336,32 @@ impl Store {
         cache.generation == generation && self.homes_revision() == revision
     }
 
-    async fn load_catalog(&self, revision: u64, generation: u64) -> Result<bool> {
-        let write_revision = self.catalog()?
-            .write_revision;
-        // Recovery always asks for a fresh durable observation. A cold
-        // presentation read may share that in-flight scan, never its old
-        // cached result, so boot does not walk every file twice.
-        let scan = crate::diagnostics::read::observe(
-            "catalog_initial_scan",
-            None,
-            None,
-            self.fresh_metadata_scan(None),
-        )
-        .await?;
+    fn publish_catalog(
+        &self,
+        revision: u64,
+        generation: u64,
+        observations: impl IntoIterator<Item = CatalogObservation>,
+        registered: Option<HashSet<PathBuf>>,
+    ) -> Result<bool> {
         let mut cache = self.catalog()?;
-        if !self.catalog_generation_matches(&cache, revision, generation)
-        {
+        if !self.catalog_generation_matches(&cache, revision, generation) {
             return Ok(false);
         }
         let now = std::time::Instant::now();
-        for home in scan.iter().cloned() {
-            cache.apply_home(home, write_revision, false, now);
+        for (home, write_revision, observed) in observations {
+            if cache.homes.get(&home.sessions).map(|home| home.observation_revision) == observed {
+                cache.apply_home(home, write_revision, registered.is_none(), now);
+            }
         }
-        cache.initialized = true;
-        cache.homes_revision = revision;
-        cache.checked_at = Some(now);
+        if let Some(registered) = registered {
+            let stale: Vec<_> = cache.homes.keys().filter(|path| !registered.contains(*path)).cloned().collect();
+            for path in stale {
+                cache.forget_home(&path);
+            }
+            cache.homes_revision = revision;
+            cache.checked_at = Some(now);
+            cache.initialized = true;
+        }
         Ok(true)
     }
 
@@ -2391,6 +2381,26 @@ impl Store {
             .iter()
             .map(|(_, sessions)| sessions.clone())
             .collect();
+        if scope.is_none() {
+            // Recovery and cold presentation can share an in-flight disk
+            // observation, while leaving an intervening scoped read in place.
+            let cold = {
+                let cache = self.catalog()?;
+                (!cache.initialized).then(|| (
+                    cache.write_revision,
+                    cache.homes.iter().map(|(path, home)| (path.clone(), home.observation_revision)).collect::<HashMap<_, _>>(),
+                ))
+            };
+            if let Some((write, observed)) = cold {
+                let homes = crate::diagnostics::read::observe(
+                    "catalog_initial_scan", None, None, self.fresh_metadata_scan(None),
+                ).await?;
+                return self.publish_catalog(revision, generation, homes.iter().cloned().map(|home| {
+                    let seen = observed.get(&home.sessions).copied();
+                    (home, write, seen)
+                }), Some(registered_dirs));
+            }
+        }
         let mut budget = crate::blocking::WorkBudget::new();
         let mut lock_wait = std::time::Duration::ZERO;
         let mut counts = SweepCounts::default();
@@ -2525,49 +2535,16 @@ impl Store {
                 observations = home.looked.len(),
                 "session directory observation ready for publication"
             );
-            let mut cache = self.catalog()?;
-            if !self.catalog_generation_matches(&cache, revision, generation)
-            {
+            let observation = (home, write_revision, observation_revision);
+            if scope.is_none() {
+                looked.push(observation);
+            } else if !self.publish_catalog(revision, generation, [observation], None)? {
                 return Ok(false);
             }
-            if scope.is_some() {
-                cache.apply_home(home, write_revision, true, std::time::Instant::now());
-            } else {
-                looked.push((home, write_revision, observation_revision));
-            }
         }
-        let mut cache = self.catalog()?;
-        if !self.catalog_generation_matches(&cache, revision, generation)
-        {
+        if !self.publish_catalog(revision, generation, looked, scope.is_none().then_some(registered_dirs))? {
             return Ok(false);
         }
-        let now = std::time::Instant::now();
-        // Keep global publication atomic, as before. A scoped refresh that
-        // completed after one of these observations must not be overwritten.
-        for (home, write_revision, observed) in looked {
-            if cache
-                .homes
-                .get(&home.sessions)
-                .map(|home| home.observation_revision)
-                == observed
-            {
-                cache.apply_home(home, write_revision, false, now);
-            }
-        }
-        if scope.is_none() {
-            let stale: Vec<PathBuf> = cache
-                .homes
-                .keys()
-                .filter(|sessions| !registered_dirs.contains(*sessions))
-                .cloned()
-                .collect();
-            for sessions in stale {
-                cache.forget_home(&sessions);
-            }
-            cache.homes_revision = revision;
-            cache.checked_at = Some(now);
-        }
-        drop(cache);
         let elapsed = started.elapsed();
         tracing::debug!(
             event = "session_catalog_swept",
@@ -4022,16 +3999,18 @@ mod project_home_tests {
         store
             .save_meta(&meta("s_remove", "w1", root.path()))
             .unwrap();
-        let revision = store.page_catalog.lock().unwrap().write_revision;
+        let revision = store.homes_revision();
+        let write = store.catalog().unwrap().write_revision;
         let observed = store.fresh_metadata_scan(None).await.unwrap();
+        let registered: HashSet<_> = observed.iter().map(|home| home.sessions.clone()).collect();
 
         store.save_meta(&meta("s_new", "w1", root.path())).unwrap();
         store.forget_catalog_session("w1", "s_remove");
 
-        let mut catalog = store.page_catalog.lock().unwrap();
-        for home in observed.iter().cloned() {
-            catalog.apply_home(home, revision, false, std::time::Instant::now());
-        }
+        assert!(store.publish_catalog(
+            revision, 0, observed.iter().cloned().map(|home| (home, write, None)), Some(registered.clone()),
+        ).unwrap());
+        let catalog = store.catalog().unwrap();
         let indexed: Vec<_> = catalog
             .files
             .values()
@@ -4042,6 +4021,18 @@ mod project_home_tests {
             .homes
             .values()
             .any(|home| home.seen.sessions.contains(OsStr::new("s_new"))));
+        drop(catalog);
+
+        let observed = store.fresh_metadata_scan(None).await.unwrap();
+        let seen = store.catalog().unwrap().homes[&observed[0].sessions].observation_revision;
+        let mut updated = meta("s_new", "w1", root.path());
+        updated.title = Some("scoped observation wins".into());
+        write_elsewhere(root.path(), &updated, None);
+        store.validate_scope("w1").await.unwrap();
+        assert!(store.publish_catalog(
+            revision, 0, observed.iter().cloned().map(|home| (home, write, Some(seen))), Some(registered),
+        ).unwrap());
+        assert_eq!(store.confirmed_metadata(&updated.catalog_ref()).unwrap().title, updated.title);
     }
 
     #[tokio::test]
