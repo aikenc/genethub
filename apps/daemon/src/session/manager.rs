@@ -2487,10 +2487,9 @@ impl SessionManager {
 
     /// Use the same open body for the index entry and later expansion.
     async fn trunk_index(
-        &self, live: &Arc<Live>, view: &RoundView,
+        &self, live: &Arc<Live>, view: &RoundView, (workspace, session): (&str, &str),
     ) -> Result<(Vec<TrunkSummary>, Option<RoundTrunk>)> {
-        let (workspace_id, session_id) = view.origin(live).await;
-        let mut summaries = self.store.load_trunk_index(&workspace_id, &session_id, view.ord)?;
+        let mut summaries = self.store.load_trunk_index(workspace, session, view.ord)?;
         let open = self.open_trunk(live, view).await;
         if let Some(trunk) = &open {
             let summary = &trunk.summary;
@@ -2548,14 +2547,15 @@ impl SessionManager {
         limit: u32,
         expand_last_trunk: bool,
     ) -> Result<RoundLayer> {
-        let (index, open) = self.trunk_index(live, view).await?;
+        let (workspace, session) = view.origin(live).await;
+        let owner = (workspace.as_str(), session.as_str());
+        let (index, open) = self.trunk_index(live, view, owner).await?;
         let mut round = view.summary.clone();
         round.trunk_count = index.len() as u32;
         let (trunks, next_cursor) = crate::dataplane::sync::before_page(index, cursor, limit)?;
-        let expanded_trunk = match expand_last_trunk.then(|| trunks.last()).flatten() {
-            Some(summary) => Some(self.build_round_trunk(live, view, summary, open).await?),
-            None => None,
-        };
+        let expanded_trunk = expand_last_trunk.then(|| trunks.last()).flatten()
+            .map(|summary| self.build_round_trunk(owner, view.ord, summary, open.as_ref()))
+            .transpose()?;
         Ok(RoundLayer {
             round,
             trunks,
@@ -2566,25 +2566,17 @@ impl SessionManager {
 
     /// One trunk's contents: a single small file, or memory when it is the
     /// trunk still being written.
-    async fn build_round_trunk(
-        &self,
-        live: &Arc<Live>,
-        view: &RoundView,
-        summary: &TrunkSummary,
-        open: Option<RoundTrunk>,
+    fn build_round_trunk(
+        &self, (workspace, session): (&str, &str), ord: u32,
+        summary: &TrunkSummary, open: Option<&RoundTrunk>,
     ) -> Result<RoundTrunk> {
-        let (workspace_id, session_id) = view.origin(live).await;
         let mut trunk = match open.filter(|open| open.summary.index == summary.index) {
-            Some(open) => open,
-            None => self.store.load_trunk(&workspace_id, &session_id, view.ord, summary)?,
+            Some(open) => open.clone(),
+            None => self.store.load_trunk(workspace, session, ord, summary)?,
         };
-        if let Ok(root) = self.store.workspace_root(&workspace_id) {
-            images::hydrate_produced_images(
-                &root,
-                &session_id,
-                |blob| self.store.get_blob(&workspace_id, &session_id, blob),
-                &mut trunk,
-            );
+        if let Ok(root) = self.store.workspace_root(workspace) {
+            images::hydrate_produced_images(&root, session,
+                |blob| self.store.get_blob(workspace, session, blob), &mut trunk);
         }
         Ok(trunk)
     }
@@ -2644,19 +2636,19 @@ impl SessionManager {
         let mut indexes = HashMap::new();
         let mut trunks = Vec::with_capacity(refs.len());
         for locator in refs {
-            let (view, index, open) = match indexes.entry(&locator.round_id) {
+            let (ord, owner, index, open) = match indexes.entry(&locator.round_id) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     let view = views.iter().find(|view| view.summary.round_id == locator.round_id)
                         .ok_or_else(|| anyhow!("no such round: {}", locator.round_id))?;
-                    let (index, open) = self.trunk_index(&live, view).await?;
-                    entry.insert((view, index, open))
+                    let (workspace, session) = view.origin(&live).await;
+                    let (index, open) = self.trunk_index(&live, view, (&workspace, &session)).await?;
+                    entry.insert((view.ord, (workspace, session), index, open))
                 }
             };
             let summary = index.iter().find(|summary| summary.index == locator.trunk_index)
                 .ok_or_else(|| anyhow!("no such trunk: {}", locator.trunk_index))?;
-            let open = open.as_ref().filter(|body| body.summary.index == summary.index).cloned();
-            trunks.push(self.build_round_trunk(&live, view, summary, open).await?);
+            trunks.push(self.build_round_trunk((&owner.0, &owner.1), *ord, summary, open.as_ref())?);
         }
         Ok(trunks)
     }
