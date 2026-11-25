@@ -47,7 +47,6 @@ import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
 import { uploadSessionArtifact } from "../preview/sessionArtifactUpload";
 import { ClientRequestTimeoutError, ConnectionOutcomeUnknownError, ProtocolError_, readBlobs } from "../protocol/client";
-import { hasCurrentWork } from "./attention";
 import { resolveFileMime, stagedFileName } from "./attachments";
 import { canStartAgent } from "../presentation/catalog/resolve";
 import {
@@ -231,7 +230,6 @@ interface WorkbenchState {
   agentConfig: AgentConfigState | null;
   activeWorkspaceId: string | null;
   sessions: SessionSummary[];
-  activeSessionKeys: ReadonlySet<string>;
   /** Local observations only; never use message timestamps as freshness. */
   sessionObservations: Record<string, number>;
   includeArchived: boolean;
@@ -636,7 +634,6 @@ return create<WorkbenchState>((set, get) => ({
   repairingAgentIds: [],
   activeWorkspaceId: null,
   sessions: [],
-  activeSessionKeys: new Set(),
   sessionObservations: {},
   includeArchived: false,
   activeSessionId: null,
@@ -681,7 +678,7 @@ return create<WorkbenchState>((set, get) => ({
       preferenceEdit: null, claim: null,
       update: null, appUpdate: null, updating: false, appUpdating: false,
       completionNotice: null,
-      sessions: [], activeSessionKeys: new Set(), sessionObservations: {},
+      sessions: [], sessionObservations: {},
       hiddenAgentRequests: [], repairingAgentIds: [], agentConfig: null });
     attachedListeners.push(observeCatalogSource(client, row => adoptCatalog(client, row, get, set)));
     let wasReady = false;
@@ -1925,12 +1922,13 @@ function preferencesFor(state: WorkbenchState) {
 
 const noWorkspaces: WorkspaceInfo[] = [];
 export const readWorkspaces = (client: Client | null) => catalogSourceSnapshot(client)?.workspaces ?? noWorkspaces;
-export function useCatalog(): MachineSummary | null {
+function useCatalogValue<T>(select: (client: Client | null) => T, empty: T): T {
   const client = useWorkbench(state => state.connection === "closed" ? null : state.client);
   const subscribe = useCallback((change: () => void) => client ? observeCatalogSource(client, change) : () => {}, [client]);
-  return useSyncExternalStore(subscribe, () => catalogSourceSnapshot(client) ?? null, () => null);
+  return useSyncExternalStore(subscribe, () => select(client), () => empty);
 }
-export const useWorkspaces = () => useCatalog()?.workspaces ?? noWorkspaces;
+export const useCatalog = () => useCatalogValue(client => catalogSourceSnapshot(client) ?? null, null);
+export const useWorkspaces = () => useCatalogValue(readWorkspaces, noWorkspaces);
 
 const noAgents: AgentInfo[] = [];
 
@@ -1987,7 +1985,7 @@ function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchS
   if (get().client !== client || row.catalogRevision === undefined && row.state !== "denied") return;
   if (row.state === "denied") {
     get().pauseSessionBody();
-    set({sessions:[],activeSessionKeys:new Set(),sessionObservations:{},
+    set({sessions:[],sessionObservations:{},
       activeSessionId:null,activeWorkspaceId:null,sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
       draft:null,forwardDraft:null,preferenceEdit:null,
       hiddenAgentRequests: client.watchScope("agent-requests").snapshot()?.map(request => agentRequestKey(request.agentId, request.id)) ?? []});
@@ -2002,8 +2000,7 @@ function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchS
       ? state.sessions.filter(s => (state.sessionObservations[sessionObject(s.workspaceId, s.id)] ?? 0) > checkedAt) : [];
     const sessions = [...new Map([...row.sessions, ...observed].map(s => [sessionObject(s.workspaceId, s.id), s])).values()];
     if (detail && !sessions.some(s => s.id === detail.id && s.workspaceId === detail.workspaceId)) sessions.push(detail);
-    return { sessions,
-      activeSessionKeys: reconcileObservedActivity(row.activeSessionKeys ?? new Set(), observed, sessions) };
+    return { sessions };
   });
 }
 
@@ -2462,17 +2459,6 @@ function newest(sessions: SessionSummary[]): SessionSummary | null {
   );
 }
 
-function reconcileObservedActivity(previous: ReadonlySet<string>, observed: SessionSummary[], sessions: SessionSummary[]) {
-  if (!observed.length) return previous;
-  const active = new Set(previous);
-  for (const session of observed) {
-    const key = sessionObject(session.workspaceId, session.id);
-    if (hasCurrentWork(session, sessions)) active.add(key);
-    else active.delete(key);
-  }
-  return active;
-}
-
 async function updateSessionSummary(
   get: () => WorkbenchState, set: Setter, patch: ActionArgs<"session.updateMeta">,
 ): Promise<boolean> {
@@ -2505,7 +2491,6 @@ function adoptSessionSummary(sessionId: string, summary: SessionSummary, set: Se
       // A directory/deep link can select a session outside the loaded pages.
       // The authoritative snapshot must introduce its summary as well as update it.
       sessions,
-      activeSessionKeys: reconcileObservedActivity(state.activeSessionKeys, [summary], sessions),
       tabs: state.tabs.map(tab => tab.kind === "chat" && tab.sessionId === sessionId
         ? { ...tab, title: summary.title || "新会话" } : tab),
       ...(state.activeSessionId === sessionId ? { activeWorkspaceId: summary.workspaceId } : {}),

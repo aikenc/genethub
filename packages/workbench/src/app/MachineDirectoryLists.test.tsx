@@ -1,10 +1,12 @@
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, render, renderHook, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MachineDirectoryLists } from "./MachineDirectoryLists";
-import type { MachineSummaryDirectory } from "../workspace/directory";
+import { bindCatalogSource, type MachineSummaryDirectory } from "../workspace/directory";
+import { useAgentActivities } from "../workspace/useAgentActivity";
+import type { Client } from "../protocol/client";
 import { useWorkbench } from "../session/store";
 
 /**
@@ -74,6 +76,21 @@ function renderList(section: "sessions" | "projects") {
     endpoint={host} section={section} open hidden={false}
     onOpen={onOpen} onNewSession={onNewSession} onAddProject={onAddProject} />);
 }
+
+it("takes published activity for directory rows and the observed state for selected details", () => {
+  const client = {} as Client;
+  const listed = { ...memberSession, status: "running" as const };
+  const detail = { ...teamSession, status: "running" as const };
+  bindCatalogSource(client, {
+    current: { ...row, catalogRevision: 1, sessions: [teamSession, listed] },
+    history: async () => {},
+  });
+  useWorkbench.setState({ client, sessions: [detail, listed] });
+
+  const { result } = renderHook(useAgentActivities);
+  expect(result.current.agents?.get("root")).toMatchObject({ running: true, ownRunning: true });
+  expect(result.current.agents?.has("actor")).toBe(false);
+});
 
 describe("project rows", () => {
   it("has no per-row overflow menu or separate right-side arrow; the row itself opens the project", async () => {
