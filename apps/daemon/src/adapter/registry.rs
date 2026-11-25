@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use genehub_proto::{AgentInfo, AgentRequestOutcome, AgentUserRequest, ProbeState};
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::RwLock;
 
 use super::genet::GenetAdapter;
 use super::script::host::{AgentHost, HostEnv};
@@ -25,6 +25,7 @@ use super::script::layout::{self, Layout};
 use super::script::runtime::Runtime;
 use super::script::{ScriptAdapter, SCRIPT_SETTLE_BUDGET};
 use super::{ImportCandidate, ImportedHistory, ProviderMap, SharedAdapter};
+use crate::dataplane::sync::Projection;
 
 /// How long one native adapter may take to answer `probe` + `catalog`.
 const NATIVE_DEADLINE: Duration = Duration::from_secs(10);
@@ -58,12 +59,12 @@ struct Script {
 }
 
 #[derive(Default)]
-pub(crate) struct RequestProjection {
-    pub(crate) view: crate::dataplane::sync::Projection,
+pub(crate) struct RegistryProjection {
+    pub(crate) view: Projection,
     order: std::sync::atomic::AtomicU64,
 }
 
-impl RequestProjection {
+impl RegistryProjection {
     pub(crate) fn next_order(&self) -> u64 {
         self.order
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -79,8 +80,7 @@ pub struct Registry {
     layout: Option<Layout>,
     runtime: Option<Arc<Runtime>>,
     env: HostEnv,
-    events: broadcast::Sender<()>,
-    pub(crate) request_sync: Arc<RequestProjection>,
+    pub(crate) projection: Arc<RegistryProjection>,
     warmed: std::sync::atomic::AtomicBool,
 }
 
@@ -93,7 +93,6 @@ impl Registry {
             tracing::warn!(%error, "could not materialize built-in script Agents");
         }
         let runtime = Arc::new(Runtime::new(layout.runtime_dir()));
-        let (events, _) = broadcast::channel(256);
         let registry = Registry {
             native: vec![Arc::new(GenetAdapter::discover())],
             native_cache: RwLock::new(BTreeMap::new()),
@@ -106,8 +105,7 @@ impl Registry {
                 front_door_cli,
                 providers: Default::default(),
             },
-            events,
-            request_sync: Default::default(),
+            projection: Default::default(),
             warmed: Default::default(),
         };
         for id in layout.ids() {
@@ -125,7 +123,6 @@ impl Registry {
     /// drive the session manager without anything installed.
     #[cfg(test)]
     pub(crate) fn of(adapters: Vec<SharedAdapter>) -> Self {
-        let (events, _) = broadcast::channel(16);
         Registry {
             native: adapters,
             native_cache: RwLock::new(BTreeMap::new()),
@@ -138,8 +135,7 @@ impl Registry {
                 front_door_cli: None,
                 providers: Default::default(),
             },
-            events,
-            request_sync: Default::default(),
+            projection: Default::default(),
             warmed: Default::default(),
         }
     }
@@ -157,8 +153,7 @@ impl Registry {
             layout,
             runtime,
             self.env.clone(),
-            self.events.clone(),
-            self.request_sync.clone(),
+            self.projection.clone(),
         );
         let adapter: SharedAdapter = Arc::new(ScriptAdapter::new(host.clone()));
         // Two reloads of a new id at once must not leave a second host (and
@@ -168,7 +163,7 @@ impl Registry {
             host: host.clone(),
             adapter,
         });
-        self.request_sync.view.invalidate();
+        self.projection.view.invalidate();
         Some(entry.host.clone())
     }
 
@@ -182,10 +177,6 @@ impl Registry {
         for host in self.hosts() {
             host.warm();
         }
-    }
-
-    pub fn subscribe(&self) -> broadcast::Receiver<()> {
-        self.events.subscribe()
     }
 
     /// The platform Python the installer recorded, in the daemon's own path

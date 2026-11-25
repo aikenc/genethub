@@ -84,7 +84,6 @@ pub struct Daemon {
     listener: tokio::task::JoinHandle<()>,
     session_deliveries: tokio::task::JoinHandle<()>,
     hook_timer: tokio::task::JoinHandle<()>,
-    agent_pushes: tokio::task::JoinHandle<()>,
     space_discovery: tokio::task::JoinHandle<()>,
     static_preview: Option<tokio::task::JoinHandle<()>>,
 }
@@ -141,7 +140,6 @@ impl Daemon {
             }
         });
         let hook_timer = tokio::spawn(hooks::run_timer(state.clone()));
-        let agent_pushes = tokio::spawn(push_agent_changes(state.clone()));
         let space_discovery = tokio::spawn({
             let state = state.clone();
             async move {
@@ -185,7 +183,6 @@ impl Daemon {
         Ok(Daemon {
             session_deliveries,
             hook_timer,
-            agent_pushes,
             space_discovery,
             static_preview,
             state,
@@ -222,8 +219,6 @@ impl Daemon {
         let _ = self.space_discovery.await;
         self.hook_timer.abort();
         let _ = self.hook_timer.await;
-        self.agent_pushes.abort();
-        let _ = self.agent_pushes.await;
         if let Some(supervisor) = self.static_preview {
             supervisor.abort();
             let _ = supervisor.await;
@@ -250,23 +245,5 @@ impl Daemon {
         }
         self.listener.abort();
         let _ = std::fs::remove_file(self.state.paths.endpoint_file());
-    }
-}
-
-/// Coalesces bursts of Agent metadata changes before rebuilding the view.
-async fn push_agent_changes(state: Shared) {
-    let mut events = state.registry.subscribe();
-    loop {
-        match events.recv().await {
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        while !matches!(
-            events.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty
-                | tokio::sync::broadcast::error::TryRecvError::Closed)
-        ) {}
-        state.agent_sync.invalidate();
     }
 }

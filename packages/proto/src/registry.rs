@@ -41,8 +41,8 @@ const VIEWS: &[ViewRegistration] = &[
 macro_rules! native_sync_views {
     ($register:ident) => {
         $register! {
-            "agents" => ((), agents => Vec<$crate::AgentInfo>, "agents", false, NativeWatch: agent_sync; &[("", &["/id"])]);
-            "agent-requests" => ((), (registry.requests) => Vec<$crate::AgentUserRequest>, "requests", false, NativeWatch: registry.request_sync.view @ true; &[("", &["/agentId", "/id"])]);
+            "agents" => ((), agents => Vec<$crate::AgentInfo>, "agents", false, NativeWatch: registry.projection.view; &[("", &["/id"])]);
+            "agent-requests" => ((), (registry.requests) => Vec<$crate::AgentUserRequest>, "requests", false, NativeWatch: registry.projection.view @ true; &[("", &["/agentId", "/id"])]);
             "devices" => ((), devices => DeviceInventory, "inventory", false, NativeWatch: devices.projection; &[("devices", &["/id"])]);
             "processes" => (Option<WorkspaceQuery>, processes => Vec<BackgroundProcess>, "processes", false, Processes: processes.projection; PROCESS_ROWS);
             "access" => ((), access, "access", false);

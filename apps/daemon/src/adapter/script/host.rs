@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::adapter::registry::RequestProjection;
+use crate::adapter::registry::RegistryProjection;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -115,7 +115,7 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn put_request(&mut self, source: &RequestProjection, request: AgentUserRequest) {
+    fn put_request(&mut self, source: &RegistryProjection, request: AgentUserRequest) {
         if let Some((_, current)) = self
             .requests
             .iter_mut()
@@ -182,8 +182,7 @@ pub struct AgentHost {
     layout: Layout,
     runtime: Arc<Runtime>,
     env: HostEnv,
-    events: broadcast::Sender<()>,
-    request_sync: Arc<RequestProjection>,
+    projection: Arc<RegistryProjection>,
     snapshot: std::sync::Mutex<Snapshot>,
     peer: std::sync::Mutex<Option<(u64, Arc<Peer>)>>,
     control: Mutex<()>,
@@ -205,16 +204,14 @@ impl AgentHost {
         layout: Layout,
         runtime: Arc<Runtime>,
         env: HostEnv,
-        events: broadcast::Sender<()>,
-        request_sync: Arc<RequestProjection>,
+        projection: Arc<RegistryProjection>,
     ) -> Arc<Self> {
         let host = Arc::new_cyclic(|me| AgentHost {
             id,
             layout,
             runtime,
             env,
-            events,
-            request_sync,
+            projection,
             snapshot: std::sync::Mutex::new(Snapshot::default()),
             peer: std::sync::Mutex::new(None),
             control: Mutex::new(()),
@@ -233,15 +230,6 @@ impl AgentHost {
 
     fn arc(&self) -> Option<Arc<AgentHost>> {
         self.me.upgrade()
-    }
-
-    fn changed(&self) {
-        let _ = self.events.send(());
-    }
-
-    fn requests_changed(&self) {
-        self.request_sync.view.invalidate();
-        self.changed();
     }
 
     fn pending_path(&self) -> std::path::PathBuf {
@@ -274,7 +262,7 @@ impl AgentHost {
                 snapshot.pending_load_failed = false;
                 for saved in actions.values() {
                     if !saved.claimed && saved.stopped {
-                        snapshot.put_request(&self.request_sync, saved.request.clone());
+                        snapshot.put_request(&self.projection, saved.request.clone());
                     }
                     snapshot.foreground_job = Some(saved.job.clone());
                     snapshot.job = Some(AgentJobInfo {
@@ -475,29 +463,11 @@ impl AgentHost {
         if self.settled() {
             return;
         }
-        let mut events = self.events.subscribe();
-        if self.ensure_running().await.is_err() {
-            return;
-        }
-        if self.settled() {
-            return;
-        }
-        let deadline = Instant::now() + budget;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return;
-            }
-            match tokio::time::timeout(remaining, events.recv()).await {
-                Ok(Ok(_)) => {
-                    if self.settled() {
-                        return;
-                    }
-                }
-                // The sender is gone or the budget ran out: callers read whatever is known, which is
-                // exactly what they did before this existed.
-                Ok(Err(_)) | Err(_) => return,
-            }
+        let mut changes = self.projection.view.subscribe();
+        if self.ensure_running().await.is_ok() {
+            let _ = tokio::time::timeout(budget, async {
+                while !self.settled() && changes.changed().await.is_ok() {}
+            }).await;
         }
     }
 
@@ -543,7 +513,7 @@ impl AgentHost {
         // handling of this one.
         self.stopping.store(false, Ordering::SeqCst);
         self.snapshot.lock().expect("never poisoned").starting = true;
-        self.changed();
+        self.projection.view.invalidate();
         let result = self.spawn_and_initialize(&host).await;
         {
             let mut snapshot = self.snapshot.lock().expect("never poisoned");
@@ -558,7 +528,7 @@ impl AgentHost {
                 Err(error) => snapshot.problem = Some(format!("{error:#}")),
             }
         }
-        self.changed();
+        self.projection.view.invalidate();
         if result.is_err() {
             self.record_crash();
         }
@@ -833,11 +803,11 @@ impl AgentHost {
         };
         self.process_gone(&why);
         if self.stopping.load(Ordering::SeqCst) {
-            self.changed();
+            self.projection.view.invalidate();
             return;
         }
         self.snapshot.lock().expect("never poisoned").problem = Some(why);
-        self.changed();
+        self.projection.view.invalidate();
         self.record_crash();
     }
 
@@ -881,7 +851,7 @@ impl AgentHost {
             count != snapshot.requests.len()
         };
         if removed {
-            self.requests_changed();
+            self.projection.view.invalidate();
         }
     }
 
@@ -942,13 +912,13 @@ impl AgentHost {
                 snapshot.state = None;
                 snapshot.resolved = None;
             }
-            self.changed();
+            self.projection.view.invalidate();
             return Ok(());
         };
         if let Err(error) = layout::read_manifest(&resolved.dir) {
             let message = format!("修改没有生效：{error:#}");
             self.snapshot.lock().expect("never poisoned").reload_error = Some(message.clone());
-            self.changed();
+            self.projection.view.invalidate();
             anyhow::bail!(message);
         }
         if self
@@ -1153,7 +1123,7 @@ impl AgentHost {
                     snapshot.pending_actions = actions;
                     snapshot.remove_request(request_id);
                     drop(snapshot);
-                    self.requests_changed();
+                    self.projection.view.invalidate();
                     self.on_job(&json!({ "job": job, "done": true, "phase": "canceled",
                         "message": "已取消旧版本待答事项；未恢复执行，已有外部结果不会撤回" }));
                     return Ok(());
@@ -1183,7 +1153,7 @@ impl AgentHost {
             }
         };
         if let Some(saved) = suspended {
-            self.requests_changed();
+            self.projection.view.invalidate();
             self.on_job(
                 &json!({ "job": saved.job, "phase": "resume", "message": "已受理，正在恢复执行" }),
             );
@@ -1207,7 +1177,7 @@ impl AgentHost {
         let Some(request) = request else {
             anyhow::bail!("这个请求已经结束了");
         };
-        self.requests_changed();
+        self.projection.view.invalidate();
         let delivered = self
             .call(
                 "request.answer",
@@ -1221,8 +1191,8 @@ impl AgentHost {
             self.snapshot
                 .lock()
                 .expect("never poisoned")
-                .put_request(&self.request_sync, request);
-            self.requests_changed();
+                .put_request(&self.projection, request);
+            self.projection.view.invalidate();
         }
         delivered.map(|_| ())
     }
@@ -1458,7 +1428,7 @@ impl AgentHost {
             "state" => {
                 let state = parse_state(&params);
                 self.snapshot.lock().expect("never poisoned").state = Some(state);
-                self.changed();
+                self.projection.view.invalidate();
             }
             "job.progress" => self.on_job(&params),
             "provider.request" => self.on_provider_request(params),
@@ -1516,7 +1486,7 @@ impl AgentHost {
                     .expect("never poisoned")
                     .remove_request(id);
                 if removed.is_some() {
-                    self.requests_changed();
+                    self.projection.view.invalidate();
                 }
             }
             "session.event" => self.on_session_event(params),
@@ -1610,7 +1580,7 @@ impl AgentHost {
                 }
             }
         }
-        self.changed();
+        self.projection.view.invalidate();
     }
 
     fn on_request_open(&self, params: Value) {
@@ -1641,9 +1611,9 @@ impl AgentHost {
                 .push("[daemon] 未答复的用户请求过多，已忽略新的请求".into());
             return;
         }
-        snapshot.put_request(&self.request_sync, request);
+        snapshot.put_request(&self.projection, request);
         drop(snapshot);
-        self.requests_changed();
+        self.projection.view.invalidate();
     }
 
     fn on_request_suspend(&self, mut params: Value, stopped: bool) -> Result<()> {
@@ -1724,7 +1694,7 @@ impl AgentHost {
             .map_err(|_| anyhow!("无法保存待答事项，未展示请求"))?;
         snapshot.pending_actions = actions;
         if stopped {
-            snapshot.put_request(&self.request_sync, saved.request.clone());
+            snapshot.put_request(&self.projection, saved.request.clone());
         }
         snapshot.foreground_job = Some(saved.job.clone());
         drop(snapshot);
@@ -1732,7 +1702,7 @@ impl AgentHost {
             "phase": if stopped { "waiting" } else { "stopping" },
             "message": if stopped { "已停止执行，等待用户答复" } else { "待答记录已保存，正在停止执行" } }));
         if stopped {
-            self.requests_changed();
+            self.projection.view.invalidate();
         }
         Ok(())
     }

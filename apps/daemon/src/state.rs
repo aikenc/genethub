@@ -31,7 +31,6 @@ pub struct AppState {
     machine_state_write: Mutex<()>,
     pub registry: Arc<Registry>,
     pub(crate) sync_objects: crate::dataplane::sync::ObjectStore,
-    pub(crate) agent_sync: crate::dataplane::sync::Projection,
     pub(crate) settings_sync: crate::dataplane::sync::Projection,
     pub(crate) hub_sync: crate::dataplane::sync::Projection,
     pub(crate) workspace_views: Arc<crate::dataplane::workspace_views::WorkspaceViews>,
@@ -217,7 +216,6 @@ impl AppState {
             machine_state_write: Mutex::new(()),
             registry,
             sync_objects: Default::default(),
-            agent_sync: Default::default(),
             settings_sync: Default::default(),
             hub_sync: Default::default(),
             workspace_views: Default::default(),
@@ -384,7 +382,7 @@ impl AppState {
         *current = next;
         self.settings_sync.invalidate();
         if agents_changed {
-            self.agent_sync.invalidate();
+            self.registry.projection.view.invalidate();
         }
         Ok(())
     }

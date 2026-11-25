@@ -556,7 +556,7 @@ fn agent_error(state: &Shared, agent_id: &str, error: anyhow::Error) -> Protocol
 
 async fn refresh_agents(state: &Shared, _: &crate::authz::Principal, (): ()) -> Result<(), ProtocolError> {
     state.registry.refresh(&state.providers().await).await;
-    state.agent_sync.invalidate();
+    state.registry.projection.view.invalidate();
     Ok(())
 }
 
@@ -567,7 +567,7 @@ async fn run_agent_action(
 ) -> Result<(), ProtocolError> {
     state.registry.run_action(&args.agent_id, &args.action_id).await
         .map_err(|error| agent_error(state, &args.agent_id, error))?;
-    state.agent_sync.invalidate();
+    state.registry.projection.view.invalidate();
     Ok(())
 }
 
@@ -583,7 +583,7 @@ async fn restart_agent(
         if args.reset { registry.reset(&id).await } else { registry.reload(&id).await }
     }).await.map_err(|error| ProtocolError {code: ErrorCode::Internal, message: error.to_string()})?
         .map_err(|error| agent_error(state, &args.agent_id, error))?;
-    state.agent_sync.invalidate();
+    state.registry.projection.view.invalidate();
     Ok(())
 }
 

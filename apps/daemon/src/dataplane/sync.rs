@@ -501,7 +501,7 @@ where
         if !request.watch || changes.changed().await.is_err() {
             break;
         }
-        let debounce = if request.scope == "round.latest" { 125 } else if cursor.is_some() { 100 } else { 0 };
+        let debounce = match request.scope.as_str() { "agents" => 150, "round.latest" => 125, _ if cursor.is_some() => 100, _ => 0 };
         if debounce != 0 {
             tokio::time::sleep(std::time::Duration::from_millis(debounce)).await;
         }
