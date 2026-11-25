@@ -3003,6 +3003,37 @@ impl Store {
     ) -> Result<()> {
         let dir = self.round_dir(workspace_id, session_id, ord)?;
         self.prepare_write(workspace_id, session_id, &dir)?;
+        // Prepare the index before touching the trunk's last confirmed body.
+        let index_path = dir.join("index.jsonl");
+        let mut value = serde_json::to_value(&trunk.summary)?;
+        if let (Some(round_id), Some(obj)) = (round_id, value.as_object_mut()) {
+            obj.insert(
+                "roundId".to_string(),
+                serde_json::Value::String(round_id.to_string()),
+            );
+        }
+        // Upsert by trunk index: an open trunk is rewritten by each periodic
+        // checkpoint, and appending would leave several rows naming the same
+        // file. The index is one small file per round.
+        let index = u64::from(trunk.summary.index);
+        let mut index_body = Vec::new();
+        let context = || format!("reading {} before rewriting it", index_path.display());
+        if let Some(file) = open_history_file(&index_path).with_context(context)? {
+            for line in BufReader::new(file).lines() {
+                let line = line.with_context(context)?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let same_index = serde_json::from_str::<serde_json::Value>(&line)
+                    .ok()
+                    .and_then(|row| row.get("index").and_then(serde_json::Value::as_u64))
+                    == Some(index);
+                if !same_index {
+                    writeln!(index_body, "{line}")?;
+                }
+            }
+        }
+        writeln!(index_body, "{}", serde_json::to_string(&value)?)?;
         let mut body = Vec::new();
         for batch in &trunk.batches {
             writeln!(
@@ -3033,62 +3064,7 @@ impl Store {
         }
         let path = self.trunk_path(workspace_id, session_id, ord, trunk.summary.index)?;
         crate::config::save_private(&path, &body)?;
-        self.append_trunk_summary(workspace_id, session_id, ord, round_id, &trunk.summary)
-    }
-
-    fn append_trunk_summary(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        ord: u32,
-        round_id: Option<&str>,
-        summary: &RoundTrunkSummary,
-    ) -> Result<()> {
-        let path = self.trunk_index_path(workspace_id, session_id, ord)?;
-        self.prepare_write(
-            workspace_id,
-            session_id,
-            path.parent().expect("index.jsonl always has a parent"),
-        )?;
-        let mut value = serde_json::to_value(summary)?;
-        if let (Some(round_id), Some(obj)) = (round_id, value.as_object_mut()) {
-            obj.insert(
-                "roundId".to_string(),
-                serde_json::Value::String(round_id.to_string()),
-            );
-        }
-        // Upsert by trunk index: an open trunk is rewritten by each periodic
-        // checkpoint, and appending would leave several rows naming the same
-        // file. The index is one small file per round.
-        let index = summary.index as u64;
-        let mut body = Vec::new();
-        match std::fs::read_to_string(&path) {
-            Ok(existing) => {
-                for line in existing.lines() {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let same_index = serde_json::from_str::<serde_json::Value>(line)
-                        .ok()
-                        .and_then(|row| row.get("index").and_then(serde_json::Value::as_u64))
-                        == Some(index);
-                    if !same_index {
-                        writeln!(body, "{line}")?;
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                // A readable index is the only copy of earlier trunks. Treating
-                // an I/O error as "empty" would overwrite them with nothing.
-                return Err(error)
-                    .with_context(|| format!("reading {} before rewriting it", path.display()));
-            }
-        }
-        writeln!(body, "{}", serde_json::to_string(&value)?)?;
-        // The trunk body is already fsynced; save_private fsyncs the index too.
-        crate::config::save_private(&path, &body)?;
-        Ok(())
+        crate::config::save_private(&index_path, &index_body)
     }
 
     /// One round's trunk index, last write per trunk index winning.
@@ -3710,6 +3686,38 @@ mod project_home_tests {
         let rows = store.load_trunk_index("w1", "s1", 0).unwrap();
         assert_eq!(rows.iter().map(|row| (row.index, row.title.as_str())).collect::<Vec<_>>(),
             [(1, "first"), (4, "last")]);
+    }
+
+    #[test]
+    fn unreadable_index_does_not_replace_the_last_confirmed_trunk_body() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        let store = Store::new(homes);
+        let mut trunk = RoundTrunk {
+            summary: serde_json::from_value(serde_json::json!({
+                "index": 4, "firstItemId": "body", "blobCount": 0, "title": "original"
+            })).unwrap(),
+            batches: Vec::new(),
+        };
+        let batch: RoundBatchSummary = serde_json::from_value(serde_json::json!({
+            "index": 0, "firstItemId": "body", "blobCount": 0, "text": "original"
+        })).unwrap();
+        trunk.batches.push(RoundBatch { summary: batch, monologue: None, blobs: Vec::new() });
+        store.write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &trunk).unwrap();
+        let path = store.trunk_path("w1", "s1", 0, trunk.summary.index).unwrap();
+        let body = fs::read(&path).unwrap();
+        let index = store.trunk_index_path("w1", "s1", 0).unwrap();
+        let previous = fs::read(&index).unwrap();
+
+        fs::write(&index, [0xff]).unwrap();
+        trunk.batches[0].summary.text = "new body".into();
+        assert!(store.write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &trunk).is_err());
+        assert_eq!(fs::read(path).unwrap(), body);
+
+        fs::write(index, previous).unwrap();
+        assert_eq!(store.load_trunk_index("w1", "s1", 0).unwrap()[0].title, trunk.summary.title);
+        assert_eq!(store.load_trunk("w1", "s1", 0, &trunk.summary).unwrap().batches[0].summary.text, "original");
     }
 
     fn meta(id: &str, workspace_id: &str, cwd: &Path) -> SessionMeta {
