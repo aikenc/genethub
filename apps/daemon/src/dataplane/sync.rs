@@ -379,11 +379,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 .await
         }
     };
-    let Some(source) = source else {
-        return read_snapshot(stream, services, &request, maximum, read().await).await;
-    };
-    let source = source.projection();
-    let _observation = (view.mode == ViewMode::Processes).then(|| {
+    let source = source.as_ref().map(Source::projection);
+    let _observation = source.filter(|_| view.mode == ViewMode::Processes).map(|source| {
         if request.known.is_some() || source.invalidation.receiver_count() == 0 {
             source.invalidate();
         }
@@ -393,68 +390,57 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             &state.paths.root.join("service-previews"),
         )
     });
-    let (read, workspace, request) = (&read, &workspace, &request);
+    let (read, request) = (&read, &request);
     handle_projection(stream, services, source, request, maximum, |after, refs| async move {
         if view.mode == ViewMode::Directory {
             return state.sessions.summary_selection(state, &refs, after, request.query.as_ref().and_then(Value::as_bool))
-                .await.map(Projected::Selection);
+                .await.map(Projected::Selection).map_err(crate::router::protocol_failure);
         }
-        state.sync_objects.snapshot((source, view.scope), async {
-            match read().await {
-                Ok(objects) => Ok(objects),
-                Err(error) if workspace.is_some() => Ok(Objects::from([(
-                    "error".into(), serde_json::to_value(error)?,
-                )])),
-                Err(error) => Err(anyhow::anyhow!(error.message)),
-            }
-        }).await.map(Projected::Snapshot)
+        let snapshot = if let Some(source) = source {
+            state.sync_objects.snapshot((source, view.scope), async {
+                match read().await {
+                    Ok(objects) => Ok(objects),
+                    Err(error) if matches!(view.mode, ViewMode::FileTree | ViewMode::Git) => {
+                        Ok(Objects::from([("error".into(), serde_json::to_value(error)?)]))
+                    }
+                    Err(error) => Err(anyhow::anyhow!(error.message)),
+                }
+            }).await
+        } else {
+            Snapshot::new(read().await?).map(Arc::new)
+        };
+        snapshot.map(Projected::Snapshot).map_err(crate::router::protocol_failure)
     }).await
-}
-
-async fn read_snapshot(
-    stream: &mut ServerStream,
-    services: &PeerServices,
-    request: &SyncRead,
-    maximum: usize,
-    result: Result<Objects, genehub_proto::ProtocolError>,
-) -> Result<()> {
-    let objects = match result {
-        Ok(objects) => objects,
-        Err(error) => return super::endpoint::send_protocol_error(stream, error).await,
-    };
-    let snapshot = Snapshot::new(objects)?;
-    let batch = snapshot.batch(None, request.known.as_deref());
-    if publish(stream, services, &batch, maximum, true).await? {
-        stream.finish().await?;
-    }
-    Ok(())
 }
 
 async fn handle_projection<F>(
     stream: &mut ServerStream,
     services: &PeerServices,
-    source: &Projection,
+    source: Option<&Projection>,
     request: &SyncRead,
     maximum: usize,
     read: impl Fn(Option<u64>, Arc<BTreeMap<String, String>>) -> F,
 ) -> Result<()>
 where
-    F: Future<Output = Result<Projected>>,
+    F: Future<Output = Result<Projected, genehub_proto::ProtocolError>>,
 {
-    let mut changes = source.subscribe();
+    let mut changes = source.map(Projection::subscribe);
     let mut last = None;
     let mut cursor = None;
     let mut known = Arc::new(request.known_items.clone().unwrap_or_default());
     let mut published_version = None;
     let mut initial = true;
     loop {
-        let revision = *changes.borrow_and_update();
+        let revision = changes.as_mut().map_or(0, |changes| *changes.borrow_and_update());
         let projected = match read(cursor, known.clone()).await {
             Ok(value) => value,
-            Err(error) if initial => {
-                return send_error(stream, 503, ErrorCode::Internal, error.to_string()).await;
+            Err(error) if source.is_none() => {
+                return super::endpoint::send_protocol_error(stream, error).await;
             }
-            Err(error) => return Err(error),
+            Err(error) if initial => {
+                return send_error(stream, 503, ErrorCode::Internal, error.message).await;
+            }
+            Err(error) => return Err(anyhow::anyhow!(error.message)),
         };
         if !may_publish(services) {
             if initial { return send_revoked(stream).await; }
@@ -491,9 +477,8 @@ where
             published_version = Some(batch.version);
         }
         initial = false;
-        if !request.watch || changes.changed().await.is_err() {
-            break;
-        }
+        let Some(changes) = changes.as_mut().filter(|_| request.watch) else { break; };
+        if changes.changed().await.is_err() { break; }
         let debounce = match request.scope.as_str() { "agents" => 150, "round.latest" => 125, _ if cursor.is_some() => 100, _ => 0 };
         if debounce != 0 {
             tokio::time::sleep(std::time::Duration::from_millis(debounce)).await;
