@@ -417,6 +417,13 @@ pub fn remote_connect_error(machine_id: &str, error: ConnectError) -> CliFailure
         details: Some(json!({"machineId": machine_id})),
         exit: super::EXIT_UNREACHABLE,
     };
+    let admission = |code, reason, message, retryable| CliFailure {
+        code,
+        message,
+        retryable,
+        details: Some(json!({"machineId": machine_id, "stage": "remoteAdmission", "reason": reason})),
+        exit: if retryable { super::EXIT_UNREACHABLE } else { super::EXIT_FAILED },
+    };
     match error {
         ConnectError::Rejected(ProtocolError {
             code: ErrorCode::WebProtocol,
@@ -430,20 +437,16 @@ pub fn remote_connect_error(machine_id: &str, error: ConnectError) -> CliFailure
         | ConnectError::Refused {
             reason: Refusal::Credential,
             message,
-        } => CliFailure {
-            code: "credentialRejected",
-            message: format!(
+        } => admission(
+            "credentialRejected", "credentialRejected",
+            format!(
                 "connection admission or authentication for {machine_id} was rejected ({message}); \
                  this does not prove device revocation. Hub enrollment and target connection \
                  authentication are separate; inspect the route and peer authentication failure \
                  before requesting re-pairing or changing authorization"
             ),
-            retryable: false,
-            details: Some(
-                json!({"machineId": machine_id, "stage": "remoteAdmission", "reason": "credentialRejected"}),
-            ),
-            exit: super::EXIT_FAILED,
-        },
+            false,
+        ),
         ConnectError::Rejected(error) => rpc_error(RpcError::Remote(error)),
         // Nothing was consumed finding out that nobody was home, which is
         // exactly why retrying is safe and why a brief absence should not be
@@ -455,35 +458,27 @@ pub fn remote_connect_error(machine_id: &str, error: ConnectError) -> CliFailure
         ConnectError::Refused {
             reason: Refusal::Revoked,
             message,
-        } => CliFailure {
-            code: "credentialRevoked",
-            message: format!(
+        } => admission(
+            "credentialRevoked", "revoked",
+            format!(
                 "the authority revoked the route or endpoint for {machine_id} ({message}); \
                  check the revocation with the machine owner. Re-pair only if device access \
                  was revoked and the user authorizes restoring it"
             ),
-            retryable: false,
-            details: Some(
-                json!({"machineId": machine_id, "stage": "remoteAdmission", "reason": "revoked"}),
-            ),
-            exit: super::EXIT_FAILED,
-        },
+            false,
+        ),
         ConnectError::Refused {
             reason: Refusal::Expired,
             message,
-        } => CliFailure {
-            code: "credentialExpired",
-            message: format!(
+        } => admission(
+            "credentialExpired", "expired",
+            format!(
                 "connection admission for {machine_id} expired ({message}); establish a new \
                  connection using the current identity and a fresh ticket. Do not reuse the \
                  expired ticket; expiry alone does not require device re-pairing"
             ),
-            retryable: true,
-            details: Some(
-                json!({"machineId": machine_id, "stage": "remoteAdmission", "reason": "expired"}),
-            ),
-            exit: super::EXIT_UNREACHABLE,
-        },
+            true,
+        ),
         ConnectError::Refused { message, .. } => unavailable(
             "relayUnavailable",
             format!("the relay in front of {machine_id} refused this call: {message}"),
@@ -501,30 +496,27 @@ pub fn remote_connect_error(machine_id: &str, error: ConnectError) -> CliFailure
 /// forgot to use it would run locally while claiming to run elsewhere, which is
 /// the one failure mode nobody would notice.
 pub async fn connect_selected(selection: &Selection) -> Result<std::sync::Arc<Rpc>, CliFailure> {
-    let Some(machine_id) = selection.machine.as_deref() else {
-        return Rpc::connect().await.map_err(connect_error);
-    };
-    // A machine paired directly with this installation wins. Its credential is
-    // this installation's own, so reaching it does not depend on a daemon
-    // running here or on a Hub being up.
-    if let Some(machine) = super::machines::lookup(machine_id)? {
-        return Rpc::connect_remote(&machine)
-            .await
-            .map_err(|error| remote_connect_error(machine_id, error));
-    }
-    super::hosted::shared(machine_id).await
+    connect_target(selection, false).await
 }
 
-/// The same choice for a command that follows the target's events. Those
-/// belong to one connection, so a hosted target gets one of its own.
 pub async fn connect_selected_dedicated(
     selection: &Selection,
 ) -> Result<std::sync::Arc<Rpc>, CliFailure> {
-    match selection.machine.as_deref() {
-        Some(machine_id) if super::machines::lookup(machine_id)?.is_none() => {
-            super::hosted::dedicated(machine_id).await
-        }
-        _ => connect_selected(selection).await,
+    connect_target(selection, true).await
+}
+
+async fn connect_target(selection: &Selection, dedicated: bool) -> Result<std::sync::Arc<Rpc>, CliFailure> {
+    let Some(machine_id) = selection.machine.as_deref() else {
+        return Rpc::connect().await.map_err(connect_error);
+    };
+    // Direct pairing supplies its own credential. Hosted live readers use
+    // a dedicated lease so a shared carrier stays available for other calls.
+    match super::machines::lookup(machine_id)? {
+        Some(machine) => Rpc::connect_remote(&machine)
+            .await
+            .map_err(|error| remote_connect_error(machine_id, error)),
+        None if dedicated => super::hosted::dedicated(machine_id).await,
+        None => super::hosted::shared(machine_id).await,
     }
 }
 
@@ -918,22 +910,22 @@ pub fn rpc_error(error: RpcError) -> CliFailure {
         // `agentTagInvalid: …`) at the front of the message. A script that has
         // to tell "no such route" from "the daemon broke" reads the code, not
         // the prose, so that name becomes the code.
-        RpcError::Remote(ProtocolError { code: _, message })
-            if routing_failure_name(&message).is_some() =>
-        {
-            let name = routing_failure_name(&message).unwrap_or("internal");
+        RpcError::Remote(ProtocolError { code, message }) => {
+            let name = match routing_failure_name(&message) {
+                Some(name) => name,
+                None => match code {
+                    ErrorCode::BadRequest => "invalidInput",
+                    ErrorCode::Unauthorized => "unauthenticated",
+                    ErrorCode::NotFound => "targetNotFound",
+                    ErrorCode::Conflict => "conflict",
+                    ErrorCode::Unsupported => "unsupportedCapability",
+                    ErrorCode::Forbidden => "forbidden",
+                    ErrorCode::Internal => "internal",
+                    ErrorCode::WebProtocol => return CliFailure::protocol(message),
+                },
+            };
             CliFailure::business(name, message, None)
         }
-        RpcError::Remote(ProtocolError { code, message }) => match code {
-            ErrorCode::BadRequest => CliFailure::business("invalidInput", message, None),
-            ErrorCode::Unauthorized => CliFailure::business("unauthenticated", message, None),
-            ErrorCode::NotFound => CliFailure::business("targetNotFound", message, None),
-            ErrorCode::Conflict => CliFailure::business("conflict", message, None),
-            ErrorCode::Unsupported => CliFailure::business("unsupportedCapability", message, None),
-            ErrorCode::Forbidden => CliFailure::business("forbidden", message, None),
-            ErrorCode::Internal => CliFailure::business("internal", message, None),
-            ErrorCode::WebProtocol => CliFailure::protocol(message),
-        },
     }
 }
 
