@@ -131,6 +131,14 @@ struct MetaHeader {
     updated_at_ms: i64,
     #[serde(default)]
     project_key: String,
+    managed: Option<serde::de::IgnoredAny>,
+    managed_system_prompt: Option<serde::de::IgnoredAny>,
+}
+
+impl MetaHeader {
+    fn legacy_execution(&self) -> bool {
+        self.managed.is_some() || self.managed_system_prompt.is_some()
+    }
 }
 
 /// Durable Human decision and delivery intent. Completion is acknowledged only
@@ -365,6 +373,17 @@ pub(super) fn interaction_summary<'a>(
 }
 
 impl SessionMeta {
+    fn clear_retired_execution(&mut self) {
+        if self.history_only {
+            self.inbox = Default::default();
+            self.persist = None;
+            self.pending_permission = None;
+            self.human_continuation = None;
+            self.open_turn = None;
+            self.agent_pid = None;
+        }
+    }
+
     pub(super) fn catalog_ref(&self) -> CatalogSessionRef {
         CatalogSessionRef {
             workspace_id: self.workspace_id.clone(),
@@ -1846,12 +1865,7 @@ impl Store {
                 Err(error) => return Err(error.into()),
             };
             if let Some(raw) = raw {
-                let original: Value = serde_json::from_slice(&raw)?;
-                if original.get("managed").is_some_and(|v| !v.is_null())
-                    || original
-                        .get("managedSystemPrompt")
-                        .is_some_and(|v| !v.is_null())
-                {
+                if serde_json::from_slice::<MetaHeader>(&raw)?.legacy_execution() {
                     let backup = path.with_file_name(format!(
                         "meta.legacy-workflow-{}.json",
                         uuid::Uuid::new_v4().simple()
@@ -1860,34 +1874,26 @@ impl Store {
                 }
             }
         }
-        let stamped = SessionMeta {
-            format: SESSION_FORMAT,
-            ..meta.clone()
-        };
-        let mut value = serde_json::to_value(stamped)?;
-        value["projectKey"] =
-            serde_json::Value::String(self.homes.project_key(&meta.workspace_id)?);
-        let raw = serde_json::to_string_pretty(&value)?;
-        crate::config::save_private(&path, raw.as_bytes())?;
-        // Reuse the same normalization/owner selection as an actual catalog
-        // read, including aliased project views and history-only records.
-        let normalized = (|| -> Result<SessionMeta> {
-            let dirs = self.homes.session_dirs_for(Some(&meta.workspace_id));
-            let projects = &dirs.first().context("session home disappeared")?.0;
-            let header: MetaHeader = serde_json::from_str(&raw)?;
-            let owner = Self::metadata_owner(projects, &header.project_key)
-                .context("session owner disappeared")?;
-            self.load_meta_from(&owner, &meta.id, &raw, header)
-        })();
+        let mut stamped = meta.clone();
+        stamped.format = SESSION_FORMAT;
+        let key = self.homes.project_key(&meta.workspace_id)?;
+        let mut value = serde_json::to_value(&stamped)?;
+        value["projectKey"] = Value::String(key.clone());
+        crate::config::save_private(&path, &serde_json::to_vec_pretty(&value)?)?;
+        let owner = self.homes.session_dirs_for(Some(&meta.workspace_id)).into_iter()
+            .find(|(_, dir)| path.parent().and_then(Path::parent) == Some(dir.as_path()))
+            .and_then(|(projects, _)| Self::metadata_owner(&projects, &key));
+        stamped.clear_retired_execution();
         if let Ok(mut cache) = self.page_catalog.lock() {
-            if let Ok(meta) = normalized {
+            if let Some(owner) = owner {
+                stamped.workspace_id = owner;
                 cache.write_revision = cache.write_revision.wrapping_add(1);
                 let changed = cache.write_revision;
                 cache.put(
                     path.clone(),
                     CatalogFile {
                         stamp: MetadataStamp::read(&path),
-                        meta: Some(Arc::new(meta)),
+                        meta: Some(Arc::new(stamped)),
                         error: None,
                         changed,
                     },
@@ -1936,12 +1942,7 @@ impl Store {
         let mut meta: SessionMeta = serde_json::from_str(raw)?;
         // A legacy execution binding is interpreted only by this disk reader.
         // No old prompt, native continuation or delivery obligation is executed.
-        let legacy: Value = serde_json::from_str(raw)?;
-        if legacy.get("managed").is_some_and(|v| !v.is_null())
-            || legacy
-                .get("managedSystemPrompt")
-                .is_some_and(|v| !v.is_null())
-        {
+        if header.legacy_execution() {
             meta.history_only = true;
             if !meta
                 .labels
@@ -1951,14 +1952,7 @@ impl Store {
                 meta.labels.push(SESSION_STARTED_LABEL.into());
             }
         }
-        if meta.history_only {
-            meta.inbox = Default::default();
-            meta.persist = None;
-            meta.pending_permission = None;
-            meta.human_continuation = None;
-            meta.open_turn = None;
-            meta.agent_pid = None;
-        }
+        meta.clear_retired_execution();
 
         meta.workspace_id = workspace_id.to_string();
         meta.format = header.format;
