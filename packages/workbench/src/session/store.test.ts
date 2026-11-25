@@ -191,6 +191,21 @@ describe("warm chat tabs", () => {
 
     expect(useWorkbench.getState().tabs.map((tab) => tab.id)).toEqual(["chat:s2", "chat:s3"]);
   });
+
+  it("restores a strip in address order and preserves existing tabs without guessing an ambiguous session", () => {
+    const first = { ...SESSION, id: "s_123456780001", title: "First" };
+    const second = { ...SESSION, id: "s_123456780002" };
+    const logs = { id: "logs", kind: "logs" as const, title: "My logs" };
+    setWorkbenchFixture({ client: stubClient().client, sessions: [first, second], tabs: [logs] });
+
+    useWorkbench.getState().restoreStrip(["settings", "s-12345678", first.id, "settings", "s-new", first.id]);
+
+    expect(useWorkbench.getState().tabs).toEqual([
+      { id: "settings", kind: "settings", title: expect.any(String) },
+      { id: `chat:${first.id}`, kind: "chat", title: "First", sessionId: first.id },
+      logs,
+    ]);
+  });
 });
 
 describe("a session's title arriving after the first message", () => {

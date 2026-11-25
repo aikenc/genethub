@@ -1064,53 +1064,27 @@ return create<WorkbenchState>((set, get) => ({
     if (tokens.length === 0) return;
     set((state) => {
       const existing = new Map(state.tabs.map((tab) => [tab.id, tab]));
-      const next: WorkbenchTab[] = [];
+      const next = new Map<string, WorkbenchTab>();
+      const sessions = readSessions(state);
+      const sessionIds = sessions.map(session => session.id);
       for (const raw of tokens) {
         const decoded = decodeTabToken(raw);
         if (!decoded) continue;
-        if (decoded.kind === "chat") {
-          if (decoded.sessionToken === NEW_SESSION_ID) {
-            const draft =
-              existing.get(DRAFT_TAB) ??
-              (state.draft
-                ? { id: DRAFT_TAB, kind: "chat" as const, title: "新会话" }
-                : null);
-            if (draft && !next.some((tab) => tab.id === draft.id)) next.push(draft);
-            continue;
-          }
-          const sessionId = expandLocator(
-            decoded.sessionToken ?? "",
-            readSessions(state).map((session) => session.id),
-          );
-          if (!sessionId) continue;
-          const id = `chat:${sessionId}`;
-          if (next.some((tab) => tab.id === id)) continue;
-          const prior = existing.get(id);
-          const session = readSessions(state).find((entry) => entry.id === sessionId);
-          next.push(
-            prior ?? {
-              id,
-              kind: "chat",
-              title: session?.title || "会话",
-              sessionId,
-            },
-          );
-          continue;
-        }
-        const id = decoded.kind;
-        if (next.some((tab) => tab.id === id)) continue;
-        next.push(
-          existing.get(id) ?? {
-            id,
-            kind: decoded.kind,
-            title: TAB_TITLES[decoded.kind] ?? decoded.kind,
-          },
-        );
+        const { kind, sessionToken } = decoded;
+        const isDraft = kind === "chat" && sessionToken === NEW_SESSION_ID;
+        const sessionId = kind === "chat" && !isDraft ? expandLocator(sessionToken ?? "", sessionIds) : null;
+        if (kind === "chat" && !isDraft && !sessionId) continue;
+        const id = isDraft ? DRAFT_TAB : sessionId ? `chat:${sessionId}` : kind;
+        if (next.has(id)) continue;
+        const prior = existing.get(id);
+        if (isDraft && !prior && !state.draft) continue;
+        const title = isDraft ? "新会话" : sessionId
+          ? sessions.find(session => session.id === sessionId)?.title || "会话"
+          : TAB_TITLES[kind] ?? kind;
+        next.set(id, prior ?? { id, kind, title, ...(sessionId ? { sessionId } : {}) });
       }
-      for (const tab of state.tabs) {
-        if (!next.some((entry) => entry.id === tab.id)) next.push(tab);
-      }
-      return retainTabs(state, next, state.activeTabId);
+      for (const tab of state.tabs) if (!next.has(tab.id)) next.set(tab.id, tab);
+      return retainTabs(state, [...next.values()], state.activeTabId);
     });
   },
 
@@ -2237,30 +2211,18 @@ function limitTabs(
   limit: number,
   sessions: SessionSummary[],
 ): { tabs: WorkbenchTab[]; evicted: WorkbenchTab[] } {
-  const kept = [...tabs];
-  const evicted: WorkbenchTab[] = [];
-  while (kept.length > limit) {
-    const candidates = kept.filter((tab) => tab.id !== activeTabId);
-    if (candidates.length === 0) break;
-    // Preserve a running conversation whenever another inactive tab can make
-    // room. A completed, least-recently-used chat is closed first.
-    const victim = [...candidates].sort((left, right) => {
-      const leftRunning = sessionIsRunning(left, sessions);
-      const rightRunning = sessionIsRunning(right, sessions);
-      if (leftRunning !== rightRunning) return leftRunning ? 1 : -1;
-      return (left.lastActivatedAt ?? 0) - (right.lastActivatedAt ?? 0);
-    })[0]!;
-    kept.splice(kept.indexOf(victim), 1);
-    evicted.push(victim);
-  }
-  return { tabs: kept, evicted };
-}
-
-function sessionIsRunning(tab: WorkbenchTab, sessions: SessionSummary[]): boolean {
-  const status = tab.sessionId
-    ? sessions.find((session) => session.id === tab.sessionId)?.status
-    : null;
-  return status === "running" || status === "waiting";
+  const excess = tabs.length - limit;
+  if (excess <= 0) return { tabs: [...tabs], evicted: [] };
+  const candidates = tabs.filter(tab => tab.id !== activeTabId).map(tab => {
+    const status = tab.sessionId ? sessions.find(session => session.id === tab.sessionId)?.status : undefined;
+    return { tab, running: status === "running" || status === "waiting" };
+  });
+  // Keep active execution visible whenever another inactive tab can make room.
+  candidates.sort((a, b) => Number(a.running) - Number(b.running) ||
+    (a.tab.lastActivatedAt ?? 0) - (b.tab.lastActivatedAt ?? 0));
+  const evicted = candidates.slice(0, excess).map(({ tab }) => tab);
+  const removed = new Set(evicted);
+  return { tabs: tabs.filter(tab => !removed.has(tab)), evicted };
 }
 
 function tabTimelineKeys(tabs: WorkbenchTab[]): string[] {
