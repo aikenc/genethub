@@ -227,11 +227,6 @@ struct Live {
     /// Captured ancestor rounds are immutable for this fork. Resolve once per
     /// loaded session, without retaining ancestor narrative or tool bodies.
     inherited_rounds: Mutex<Option<Vec<RoundView>>>,
-    /// Where each work item of the open trunk landed in the blob layer. Filled
-    /// by the blob writer, consumed when the trunk is written, then dropped
-    /// with the trunk's items.
-    blob_refs: Mutex<HashMap<String, BlobRef>>,
-    blob_hints: Mutex<HashMap<String, rounds::BlobSearchHint>>,
     /// When this session last published anything.
     ///
     /// Reported to clients while a turn is running, and only then, so that a
@@ -269,11 +264,7 @@ struct Live {
     open_turn_written_ms: AtomicI64,
     open_trunk_written_ms: AtomicI64,
     open_turn_dirty: AtomicBool,
-    /// Work item ids belonging to the trunk currently open, in order. Cleared
-    /// when that trunk is written out, so this stays bounded by a soft batch
-    /// boundary during tool-heavy work
-    /// however many adapter turns the round spans.
-    open_trunk_items: Mutex<Vec<String>>,
+    open_trunk: Mutex<OpenTrunk>,
     /// LLM request round counter feeding trunk pagination, mirrored from the
     /// pump's `TurnProgress` merge. The adapter's counter is cumulative within
     /// one turn only, but a round spans several turns (permission resumes,
@@ -465,6 +456,14 @@ impl RoundView {
             },
         }
     }
+}
+
+/// The open trunk's ordered items and the addresses and search hints they own.
+#[derive(Default)]
+struct OpenTrunk {
+    items: Vec<String>,
+    refs: HashMap<String, BlobRef>,
+    hints: HashMap<String, rounds::BlobSearchHint>,
 }
 
 type TimelineRows = ObjectRows<String, u64, TimelineItem>;
@@ -1087,13 +1086,12 @@ impl SessionManager {
         // Thumbnails and blob references cross; payloads never do. A produced
         // image's original stays in the source session's blob layer and is
         // drilled into through its ref while the source remains reachable.
-        let refs = source.blob_refs.lock().await;
+        let trunk = source.open_trunk.lock().await;
         let mut blob_appendix: Vec<BlobOverview> =
             selected.iter().flat_map(rounds::blob_overviews).collect();
         for row in &mut blob_appendix {
-            row.blob = refs.get(&row.item_id).cloned();
+            row.blob = trunk.refs.get(&row.item_id).cloned();
         }
-        drop(refs);
         Ok(ForkTransfer {
             source_session_id: session_id.to_string(),
             source_turn_id: turn_id.to_string(),
@@ -2390,7 +2388,7 @@ impl SessionManager {
 
     /// Read round identities from the confirmed ledger and overlay the active count.
     async fn round_views(&self, live: &Live) -> Vec<RoundView> {
-        let has_open_trunk = !live.open_trunk_items.lock().await.is_empty();
+        let has_open_trunk = !live.open_trunk.lock().await.items.is_empty();
         let mut views = {
             let active = live.active_round.lock().await;
             let running = active.as_ref().filter(|round| round.outcome.is_none());
@@ -2509,19 +2507,9 @@ impl SessionManager {
         if view.source.is_some() {
             return None;
         }
-        let index = {
-            let active = live.active_round.lock().await;
-            let round = active.as_ref()?;
-            // A terminal records its outcome before finish_trunk has completed.
-            // Keep that settling trunk readable until its items move to the
-            // closed index; otherwise list followed by get can transiently
-            // report "no such trunk" at the exact end of a turn.
-            if round.round_id != view.summary.round_id {
-                return None;
-            }
-            round.closed_trunks.len() as u32
-        };
-        live.build_open_trunk(index, None).await
+        // A terminal can record its outcome before its open items settle.
+        live.project_open_trunk(&view.summary.round_id, None, false)
+            .await.map(|(trunk, _)| trunk)
     }
 
     async fn build_round_layer(
@@ -5014,8 +5002,6 @@ impl Live {
             rounds: Mutex::default(),
             unsaved_rounds: Mutex::default(),
             inherited_rounds: Mutex::new(None),
-            blob_refs: Mutex::new(HashMap::new()),
-            blob_hints: Mutex::new(HashMap::new()),
             last_activity_ms: AtomicI64::new(0),
             activity_noted_ms: AtomicI64::new(0),
             events: LiveFeed::new(1024),
@@ -5030,7 +5016,7 @@ impl Live {
             open_turn_written_ms: AtomicI64::new(0),
             open_trunk_written_ms: AtomicI64::new(0),
             open_turn_dirty: AtomicBool::new(false),
-            open_trunk_items: Mutex::new(Vec::new()),
+            open_trunk: Default::default(),
             llm_rounds: Mutex::new(LlmRounds::default()),
             pump: Mutex::new(None),
             pump_stop: tokio::sync::watch::channel(false).0,
@@ -5129,95 +5115,40 @@ impl Live {
     /// the adapter re-sends a full `Item` event for it — this is also what
     /// keeps trunk boundaries from double-counting a re-sent item.
     async fn record_round_item(&self, item: &TimelineItem) {
-        {
-            let open = self.open_trunk_items.lock().await;
-            if open.iter().any(|id| id == item.id()) {
-                return;
-            }
-        }
-        let llm_rounds = self.llm_rounds.lock().await.cumulative();
-        let closed = {
-            let mut active = self.active_round.lock().await;
-            match active.as_mut() {
-                Some(round) if round.outcome.is_none() => round.record_trunk_item(item, llm_rounds),
-                _ => None,
-            }
-        };
-        if closed.is_some() && matches!(item, TimelineItem::Compaction { .. }) {
-            // Compaction closes AFTER its marker, unlike a size boundary.
-            self.open_trunk_items
-                .lock()
-                .await
-                .push(item.id().to_string());
-            self.finish_trunk(None).await;
+        if self.open_trunk.lock().await.items.iter().any(|id| id == item.id()) {
             return;
         }
-        if closed.is_some() {
-            // `push` closes the previous trunk before placing this item in the
-            // new one. Keep the trigger out of the old trunk's persisted id
-            // set, then retain it after that set has been drained.
+        let llm_rounds = self.llm_rounds.lock().await.cumulative();
+        let closed = self.active_round.lock().await.as_mut()
+            .filter(|round| round.outcome.is_none())
+            .and_then(|round| round.record_trunk_item(item, llm_rounds)).is_some();
+        // Size boundaries close before the trigger; a compaction closes after it.
+        let compaction = matches!(item, TimelineItem::Compaction { .. });
+        if closed && !compaction {
             self.finish_trunk(None).await;
         }
-        self.open_trunk_items
-            .lock()
-            .await
-            .push(item.id().to_string());
+        self.open_trunk.lock().await.items.push(item.id().to_string());
+        if closed && compaction {
+            self.finish_trunk(None).await;
+        }
     }
 
-    /// The trunk being built right now, assembled from the items still in
-    /// memory. `None` when nothing has been recorded into it yet.
-    async fn build_open_trunk(
-        &self,
-        index: u32,
-        finished_at_ms: Option<i64>,
-    ) -> Option<RoundTrunk> {
-        Some(
-            self.build_open_trunk_with_hints(index, finished_at_ms)
-                .await?
-                .0,
-        )
-    }
-
-    async fn build_open_trunk_with_hints(
-        &self,
-        index: u32,
-        finished_at_ms: Option<i64>,
+    async fn project_open_trunk(
+        &self, expected_round: &str, finished_at_ms: Option<i64>, include_hints: bool,
     ) -> Option<(RoundTrunk, HashMap<String, rounds::BlobSearchHint>)> {
-        let ids = self.open_trunk_items.lock().await.clone();
-        if ids.is_empty() {
+        let active = self.active_round.lock().await;
+        let round = active.as_ref().filter(|round| round.round_id == expected_round)?;
+        let items = self.items.lock().await;
+        let open = self.open_trunk.lock().await;
+        let projected: Vec<_> = open.items.iter().filter_map(|id| items.get(id).cloned()).collect();
+        if projected.is_empty() {
             return None;
         }
-        let items = {
-            let items = self.items.lock().await;
-            ids.iter()
-                .filter_map(|id| items.get(id).cloned())
-                .collect::<Vec<_>>()
-        };
-        let saved_hints = self.blob_hints.lock().await;
-        let hints: HashMap<String, rounds::BlobSearchHint> = items
-            .iter()
-            .filter_map(|item| {
-                let fallback = rounds::blob_search_hint(item);
-                let merged = match (saved_hints.get(item.id()), fallback) {
-                    (Some(saved), Some(fb)) => Some(rounds::BlobSearchHint {
-                        overview: saved.overview.clone().or(fb.overview),
-                        input: saved.input.clone().or(fb.input),
-                        output: saved.output.clone().or(fb.output),
-                    }),
-                    (Some(saved), None) => Some(saved.clone()),
-                    (None, Some(fb)) => Some(fb),
-                    (None, None) => None,
-                };
-                merged.map(|hint| (item.id().to_string(), hint))
-            })
-            .collect();
-        drop(saved_hints);
-        let (round_deltas, blocked_intervals) = {
-            let active = self.active_round.lock().await;
-            let round = active.as_ref()?;
-            (round.round_deltas.clone(), round.blocked_intervals.clone())
-        };
-        let mut trunk = rounds::trunks_from_items_with_rounds(&items, &round_deltas)
+        drop(items);
+        let index = round.closed_trunks.len() as u32;
+        let (round_deltas, blocked_intervals) = (round.round_deltas.clone(), round.blocked_intervals.clone());
+        drop(active);
+        let mut trunk = rounds::trunks_from_items_with_rounds(&projected, &round_deltas)
             .into_iter()
             .next()?;
         if let Some(finished_at_ms) = finished_at_ms {
@@ -5225,10 +5156,21 @@ impl Live {
         }
         rounds::exclude_blocked(&mut trunk, &blocked_intervals);
         trunk.summary.index = index;
-        let refs = self.blob_refs.lock().await;
-        for batch in &mut trunk.batches {
-            for blob in &mut batch.blobs {
-                blob.blob = refs.get(&blob.item_id).cloned();
+        for blob in trunk.batches.iter_mut().flat_map(|batch| &mut batch.blobs) {
+            blob.blob = open.refs.get(&blob.item_id).cloned();
+        }
+        let mut hints = HashMap::new();
+        if include_hints {
+            for item in &projected {
+                let mut hint = rounds::blob_search_hint(item).unwrap_or_default();
+                if let Some(saved) = open.hints.get(item.id()) {
+                    hint.overview = saved.overview.clone().or(hint.overview);
+                    hint.input = saved.input.clone().or(hint.input);
+                    hint.output = saved.output.clone().or(hint.output);
+                }
+                if hint.overview.is_some() || hint.input.is_some() || hint.output.is_some() {
+                    hints.insert(item.id().to_string(), hint);
+                }
             }
         }
         Some((trunk, hints))
@@ -5250,17 +5192,15 @@ impl Live {
             let session = self.meta.lock().await.id.clone();
             tracing::error!(index = summary.index, %session, %error, "could not write closed trunk");
         }
-        let ids: Vec<String> = std::mem::take(&mut *self.open_trunk_items.lock().await);
-        let mut refs = self.blob_refs.lock().await;
-        for id in &ids {
-            refs.remove(id);
-        }
-        drop(refs);
-        let mut hints = self.blob_hints.lock().await;
-        for id in &ids {
-            hints.remove(id);
-        }
-        drop(hints);
+        let ids = {
+            let mut open = self.open_trunk.lock().await;
+            let ids = std::mem::take(&mut open.items);
+            for id in &ids {
+                open.refs.remove(id);
+                open.hints.remove(id);
+            }
+            ids
+        };
         {
             let mut items = self.items.lock().await;
             for id in ids {
@@ -5347,18 +5287,12 @@ impl Live {
         &self,
         finished_at_ms: Option<i64>,
     ) -> Option<(genehub_proto::RoundTrunkSummary, Result<()>)> {
-        let (ord, round_id, index) = {
+        let (ord, round_id) = {
             let active = self.active_round.lock().await;
             let round = active.as_ref()?;
-            (
-                round.ord,
-                round.round_id.clone(),
-                round.closed_trunks.len() as u32,
-            )
+            (round.ord, round.round_id.clone())
         };
-        let (trunk, hints) = self
-            .build_open_trunk_with_hints(index, finished_at_ms)
-            .await?;
+        let (trunk, hints) = self.project_open_trunk(&round_id, finished_at_ms, true).await?;
         let key = self.meta.lock().await.catalog_ref();
         let written = self.store.write_trunk_for_round(
             &key.workspace_id,
@@ -5437,9 +5371,7 @@ impl Live {
             // terminal event can close the final LLM span at wall-clock now.
             self.finish_trunk(None).await;
         }
-        self.open_trunk_items.lock().await.clear();
-        self.blob_refs.lock().await.clear();
-        self.blob_hints.lock().await.clear();
+        *self.open_trunk.lock().await = OpenTrunk::default();
         self.llm_rounds.lock().await.clear();
 
         let superseded = self
@@ -5625,9 +5557,7 @@ impl Live {
         if has_open_trunk {
             self.finish_trunk(Some(now_ms())).await;
         }
-        self.open_trunk_items.lock().await.clear();
-        self.blob_refs.lock().await.clear();
-        self.blob_hints.lock().await.clear();
+        *self.open_trunk.lock().await = OpenTrunk::default();
         self.llm_rounds.lock().await.clear();
         self.active_round.lock().await.clone()
     }
@@ -6197,7 +6127,7 @@ async fn preserve_tool_blob(
 ) {
     let id = item.id();
     if let Some(hint) = rounds::blob_search_hint(item) {
-        live.blob_hints.lock().await.insert(id.into(), hint);
+        live.open_trunk.lock().await.hints.insert(id.into(), hint);
     }
     if let Ok(value) = serde_json::to_value(item) {
         let _ = sender.send(BlobWrite::Put { item_id: id.into(), value });
@@ -6287,7 +6217,7 @@ async fn pump_events(
                     let put = move || store.put_blob(&workspace_id, &session_id, value);
                     match crate::blocking::run(put).await.and_then(std::convert::identity) {
                         Ok(blob) => {
-                            blob_live.blob_refs.lock().await.insert(item_id, blob);
+                            blob_live.open_trunk.lock().await.refs.insert(item_id, blob);
                         }
                         Err(error) => tracing::warn!("could not preserve blob {item_id}: {error}"),
                     }
@@ -6566,55 +6496,31 @@ async fn pump_events(
             collect_tool_ids(item, &mut entry.tools);
         }
 
-        let updates_reasoning = match &event {
+        let reasoning = match &event {
             SessionEvent::Item {
-                item:
-                    TimelineItem::Reasoning {
-                        id,
-                        text,
-                        received_at_ms: None,
-                    },
+                item: TimelineItem::Reasoning { id, text, received_at_ms: None },
                 ..
             } => {
                 raw_thinking.insert(id.clone(), text.clone());
-                let shortened = overview::shorten(text, overview::TRUNK_REASONING_CHARS);
-                if !shortened.is_empty() {
-                    live.blob_hints.lock().await.insert(
-                        id.clone(),
-                        rounds::BlobSearchHint {
-                            overview: Some(shortened),
-                            input: None,
-                            output: None,
-                        },
-                    );
-                }
-                true
+                Some((id, text.as_str()))
             }
-            SessionEvent::ItemDelta {
-                item_id,
-                delta: ItemDelta::Text { delta },
-                ..
-            } if raw_thinking.contains_key(item_id) => {
-                let text = raw_thinking
-                    .get_mut(item_id)
-                    .expect("checked against the same map");
-                text.push_str(delta);
-                let shortened = overview::shorten(text, overview::TRUNK_REASONING_CHARS);
-                if !shortened.is_empty() {
-                    live.blob_hints.lock().await.insert(
-                        item_id.clone(),
-                        rounds::BlobSearchHint {
-                            overview: Some(shortened),
-                            input: None,
-                            output: None,
-                        },
-                    );
-                }
-                true
+            SessionEvent::ItemDelta { item_id, delta: ItemDelta::Text { delta }, .. } => {
+                raw_thinking.get_mut(item_id).map(|text| {
+                    text.push_str(delta);
+                    (item_id, text.as_str())
+                })
             }
-            _ => false,
+            _ => None,
         };
-        if !updates_reasoning {
+        if let Some((id, text)) = reasoning {
+            let shortened = overview::shorten(text, overview::TRUNK_REASONING_CHARS);
+            if !shortened.is_empty() {
+                live.open_trunk.lock().await.hints.insert(id.clone(), rounds::BlobSearchHint {
+                    overview: Some(shortened),
+                    ..Default::default()
+                });
+            }
+        } else {
             flush_reasoning_blobs(&blob_sender, &mut raw_thinking);
         }
         match &event {
@@ -6747,7 +6653,7 @@ async fn pump_events(
         }
         if terminal {
             let cumulative = live.llm_rounds.lock().await.cumulative();
-            let last_item = live.open_trunk_items.lock().await.last().cloned();
+            let last_item = live.open_trunk.lock().await.items.last().cloned();
             if let (Some(id), Some(round)) = (last_item, live.active_round.lock().await.as_mut()) {
                 let delta = cumulative.saturating_sub(round.last_attributed_rounds);
                 *round.round_deltas.entry(id).or_default() += delta;
@@ -8478,10 +8384,7 @@ mod tests {
             bytes: 48,
             at: "ab:0:48".into(),
         };
-        live.blob_refs
-            .lock()
-            .await
-            .insert("tool-1".to_string(), blob_ref.clone());
+        live.open_trunk.lock().await.refs.insert("tool-1".into(), blob_ref.clone());
 
         let transfer = source
             .fork_export(&summary.id, "source-turn")
@@ -11232,7 +11135,7 @@ mod tests {
             "the round is still the one the first message opened"
         );
         assert!(
-            live.open_trunk_items.lock().await.is_empty(),
+            live.open_trunk.lock().await.items.is_empty(),
             "a user message is narrative, not work: it never enters a trunk"
         );
     }
