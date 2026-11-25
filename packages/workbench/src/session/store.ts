@@ -29,7 +29,7 @@ import type {
   WorkspaceInfo,
 } from "@genehub/proto";
 import { useCallback, useSyncExternalStore } from "react";
-import { create, useStore } from "zustand";
+import { create, createStore, useStore, type StoreApi, type UseBoundStore } from "zustand";
 
 import { takeLandingIntent, type LandingIntent } from "../location/landing";
 import {
@@ -581,7 +581,7 @@ function releaseSelection(): void {
   current?.controller.abort();
 }
 
-return create<WorkbenchState>((set, get) => ({
+return createStore<WorkbenchState & { connectSource(client: Client): Promise<void> }>((set, get) => ({
   client: null,
   connection: "connecting",
   hiddenAgentRequests: [],
@@ -604,15 +604,15 @@ return create<WorkbenchState>((set, get) => ({
   updating: false,
   appUpdating: false,
 
-  detach(client) {
-    if (get().client !== client) return;
-    discardSource(client);
-    for (const stop of attachedListeners) stop();
-    attachedListeners = [];
-    set({ client: null, connection: "connecting", preferenceEdit: null });
-  },
-  async attach(client) {
-    if (get().client) get().detach(get().client!);
+  attach: attachMachine,
+  detach: detachMachine,
+  async connectSource(client) {
+    const previous = get().client;
+    if (previous) {
+      discardSource(previous);
+      for (const stop of attachedListeners) stop();
+      attachedListeners = [];
+    }
     recoveryNotices.delete(set);
     set({ client, connection: client.connectionState, notice: null,
       ...clearedSessionContent, rightPanel: null, claim: null,
@@ -689,7 +689,7 @@ return create<WorkbenchState>((set, get) => ({
       const initial = get();
       // Catalog hydration can finish after someone has already picked an expert.
       // Initial landing must not replace that explicit page with the newest session.
-      const mayLand = () => activeStore.getState().client === client && get().client === client &&
+      const mayLand = () => activeStore().getState().client === client && get().client === client &&
         get().draft === initial.draft && get().activeSessionId === initial.activeSessionId &&
         get().activeTabId === initial.activeTabId;
       const row = await readCatalogSource(client);
@@ -698,12 +698,12 @@ return create<WorkbenchState>((set, get) => ({
       const workspaceId = last && row.workspaces.some(entry => entry.id === last.workspaceId)
         ? last.workspaceId : row.workspaces[0].id;
       set({ activeWorkspaceId: workspaceId });
-      await land(get);
+      await land(get, set);
       // A saved conversation can open while Agents probe. An empty project
       // can open its draft when the registered inventory first becomes usable.
       if (mayLand()) landWhenAgentsReady = () => {
         landWhenAgentsReady = undefined;
-        if (mayLand()) void land(get).catch(unattended(client, get, set));
+        if (mayLand()) void land(get, set).catch(unattended(client, get, set));
       };
       if (landWhenAgentsReady && readAgents(get().client).some(canStartAgent)) landWhenAgentsReady();
     } catch (error) {
@@ -1445,7 +1445,7 @@ return create<WorkbenchState>((set, get) => ({
     }
     // Deleting what you were reading leaves a blank pane otherwise. `land`
     // picks the next conversation, or opens an empty one.
-    if (wasOpen) await land(get, sessionId);
+    if (wasOpen) await land(get, set, sessionId);
     return true;
   },
 
@@ -1629,29 +1629,44 @@ return create<WorkbenchState>((set, get) => ({
 // never redirects a delayed settings/file/session reply into another machine.
 type MachineStore = ReturnType<typeof createMachineStore>;
 const storesByClient = new WeakMap<Client, MachineStore>();
-let activeStore = createMachineStore();
-export const useWorkbench = create<WorkbenchState>(() => activeStore.getState());
-const publishWorkbench = useWorkbench.setState;
-let stopVisibleStore = () => {};
-function showStore(store: MachineStore): void {
-  stopVisibleStore();
-  activeStore = store;
-  const publish = (state: WorkbenchState) => publishWorkbench({ ...state, attach: attachMachine, detach: detachMachine }, true);
-  publish(store.getState());
-  stopVisibleStore = store.subscribe(publish);
-}
+const useVisibleMachine = create(createMachineStore);
+const activeStore = useVisibleMachine.getState;
+
+export const useWorkbench: UseBoundStore<StoreApi<WorkbenchState>> = Object.assign(
+  function useCurrentWorkbench<T = WorkbenchState>(select = (state: WorkbenchState) => state as unknown as T) {
+    return useStore(useVisibleMachine(), select);
+  },
+  {
+    getState: () => activeStore().getState(),
+    getInitialState: () => useVisibleMachine.getInitialState().getInitialState(),
+    setState: ((next: unknown, replace?: boolean) => {
+      (activeStore().setState as (next: unknown, replace?: boolean) => void)(next, replace);
+    }) as StoreApi<WorkbenchState>["setState"],
+    subscribe(listener: (state: WorkbenchState, previous: WorkbenchState) => void) {
+      let stop = activeStore().subscribe(listener);
+      const unselect = useVisibleMachine.subscribe((current, previous) => {
+        stop();
+        stop = current.subscribe(listener);
+        listener(current.getState(), previous.getState());
+      });
+      return () => { unselect(); stop(); };
+    },
+  },
+);
+
 async function attachMachine(client: Client): Promise<void> {
   let store = storesByClient.get(client);
   if (!store) { store = createMachineStore(); storesByClient.set(client, store); }
-  if (activeStore !== store) activeStore.getState().pauseSessionBody();
-  showStore(store);
-  if (store.getState().client !== client) await store.getInitialState().attach(client);
-
+  if (activeStore() !== store) {
+    activeStore().getState().pauseSessionBody();
+    useVisibleMachine.setState(store, true);
+  }
+  if (store.getState().client !== client) await store.getState().connectSource(client);
 }
+
 function detachMachine(client: Client): void {
-  const store = storesByClient.get(client);
-  store?.getState().pauseSessionBody();
-  if (activeStore.getState().client === client) showStore(createMachineStore());
+  storesByClient.get(client)?.getState().pauseSessionBody();
+  if (activeStore().getState().client === client) useVisibleMachine.setState(createMachineStore(), true);
 }
 export function agentPreferencesOf(state: WorkbenchState) {
   return state.preferenceEdit ?? state.client?.watchScope("settings").snapshot()?.agentPreferences;
@@ -1691,21 +1706,6 @@ export function useAgentPreferences() {
 export function workbenchForClient(client: Client): WorkbenchState | undefined {
   return storesByClient.get(client)?.getState();
 }
-function sourceNotice(get: () => WorkbenchState, message: string): void {
-  const client = get().client;
-  const store = client ? storesByClient.get(client) : activeStore;
-  store?.setState({ notice: message });
-}
-// Public store writes from UI components follow only the visible source. The
-// original hook subscription continues observing the mirrored source snapshot.
-useWorkbench.setState = ((next: unknown, replace?: boolean) => {
-  (activeStore.setState as (next: unknown, replace?: boolean) => void)(next, replace);
-}) as typeof useWorkbench.setState;
-const initialWorkbench = useWorkbench.getInitialState();
-useWorkbench.getInitialState = () => ({ ...initialWorkbench, attach: attachMachine, detach: detachMachine });
-showStore(activeStore);
-
-
 type Setter = (
   partial:
     | Partial<WorkbenchState>
@@ -1751,12 +1751,12 @@ export function useSessions(): SessionSummary[] {
  * when the address names one. The splash screen remains the one case nothing
  * here can act on: no model to run the turn with.
  */
-async function land(get: () => WorkbenchState, removed?: string): Promise<void> {
+async function land(get: () => WorkbenchState, set: Setter, removed?: string): Promise<void> {
   const intent = takeLandingIntent();
   if (intent) {
-    const applied = await applyLanding(get, intent);
+    const applied = await applyLanding(get, set, intent);
     if (applied === "superseded") return;
-    if (applied) { finishLanding(get, intent); return; }
+    if (applied) { finishLanding(get, set, intent); return; }
   }
   if (intent?.workspaceId) {
     const workspaceId = expandLocator(
@@ -1764,17 +1764,17 @@ async function land(get: () => WorkbenchState, removed?: string): Promise<void> 
       readWorkspaces(get().client).map((entry) => entry.id),
     );
     if (!workspaceId) {
-      sourceNotice(get, "这个地址对不上。");
+      set({ notice: "这个地址对不上。" });
     } else if (get().activeWorkspaceId !== workspaceId) {
       await get().selectWorkspace(workspaceId);
-      finishLanding(get, intent);
+      finishLanding(get, set, intent);
       return;
     }
   }
 
   const state = get();
   if (state.activeSessionId) {
-    finishLanding(get, intent);
+    finishLanding(get, set, intent);
     return;
   }
   const workspaceId = state.activeWorkspaceId;
@@ -1785,7 +1785,7 @@ async function land(get: () => WorkbenchState, removed?: string): Promise<void> 
   );
   if (latest) {
     await get().selectSession(latest.id);
-    finishLanding(get, intent);
+    finishLanding(get, set, intent);
     return;
   }
 
@@ -1800,11 +1800,11 @@ async function land(get: () => WorkbenchState, removed?: string): Promise<void> 
   // session on every first visit to a project, whether or not anything was ever
   // said in it.
   get().newSession(workspaceId, null, { addressScope: "machine" });
-  finishLanding(get, intent);
+  finishLanding(get, set, intent);
 }
 
 async function applyLanding(
-  get: () => WorkbenchState,
+  get: () => WorkbenchState, set: Setter,
   intent: LandingIntent,
 ): Promise<boolean | "superseded"> {
   if (intent.sessionId && intent.sessionId !== NEW_SESSION_ID) {
@@ -1832,7 +1832,7 @@ async function applyLanding(
       await get().selectSession(sessionId);
       return true;
     }
-    sourceNotice(get, "这个会话已经不在了。");
+    set({ notice: "这个会话已经不在了。" });
     return false;
   }
   if (intent.localDraftId && intent.localDraftWorkspaceId && get().client?.identity) {
@@ -1849,7 +1849,7 @@ async function applyLanding(
       )
     : currentWorkspace(get()) ?? get().activeWorkspaceId;
   if (intent.workspaceId && !workspaceId) {
-    sourceNotice(get, "这个地址对不上。");
+    set({ notice: "这个地址对不上。" });
     return false;
   }
   if (!workspaceId) return false;
@@ -1859,12 +1859,12 @@ async function applyLanding(
   return true;
 }
 
-function finishLanding(get: () => WorkbenchState, intent: LandingIntent | null): void {
+function finishLanding(get: () => WorkbenchState, set: Setter, intent: LandingIntent | null): void {
   if (intent?.tabs?.length) get().restoreStrip(intent.tabs);
-  openLandingPreview(get, intent);
+  openLandingPreview(get, set, intent);
 }
 
-function openLandingPreview(get: () => WorkbenchState, intent: LandingIntent | null): void {
+function openLandingPreview(get: () => WorkbenchState, set: Setter, intent: LandingIntent | null): void {
   if (!intent?.previewPath) return;
   const device = get().client?.identity?.machineId;
   const workspace = get().activeWorkspaceId ?? get().draft?.workspaceId;
@@ -1874,7 +1874,7 @@ function openLandingPreview(get: () => WorkbenchState, intent: LandingIntent | n
       ?.folders.map((folder) => folder.rootHandle) ?? [];
   const path = expandPreviewPath(intent.previewPath, roots);
   if (!path) {
-    sourceNotice(get, "这个地址对不上。");
+    set({ notice: "这个地址对不上。" });
     return;
   }
   get().openPreviewFloat({

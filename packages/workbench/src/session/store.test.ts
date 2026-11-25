@@ -12,7 +12,7 @@ import { Client } from "../protocol/client";
 import { ConnectionOutcomeUnknownError } from "../protocol/client";
 import { setLandingIntent } from "../location/landing";
 import { resolveComposerPhase } from "./Composer";
-import { readSessions, agentPreferencesOf, readAgents, readWorkspaces, timelineOf, useWorkbench } from "./store";
+import { readSessions, agentPreferencesOf, readAgents, readWorkspaces, timelineOf, useWorkbench, workbenchForClient } from "./store";
 import { emptyTimeline } from "./timeline";
 import { savedInputReceipts, saveInputReceipt } from "./localConversation";
 
@@ -97,6 +97,38 @@ beforeEach(() => {
     // hand it to the next one.
     sessionTimelines: {},
     tabLimit: 16,
+  });
+});
+
+describe("selected Workbench source", () => {
+  it("observes the owning store directly and ignores off-screen source updates", async () => {
+    const source = () => {
+      let onState: (state: Client["connectionState"]) => void = () => {};
+      const client = {
+        connectionState: "ready",
+        onStateChange: (listener: typeof onState) => { onState = listener; return () => {}; },
+        watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
+      } as unknown as Client;
+      return { client, update: (state: Client["connectionState"]) => onState(state) };
+    };
+    const first = source(), second = source(), visible = vi.fn();
+    const stop = useWorkbench.subscribe(visible);
+    try {
+      await useWorkbench.getState().attach(first.client);
+      expect(useWorkbench.getState()).toBe(workbenchForClient(first.client));
+      await useWorkbench.getState().attach(second.client);
+      expect(useWorkbench.getState()).toBe(workbenchForClient(second.client));
+      visible.mockClear();
+      first.update("reconnecting");
+      expect(workbenchForClient(first.client)?.connection).toBe("reconnecting");
+      expect(visible).not.toHaveBeenCalled();
+      second.update("reconnecting");
+      expect(visible).toHaveBeenCalledOnce();
+      expect(visible.mock.calls[0]?.[0]).toBe(useWorkbench.getState());
+    } finally {
+      stop();
+      useWorkbench.getState().detach(second.client);
+    }
   });
 });
 
