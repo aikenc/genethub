@@ -853,9 +853,9 @@ async fn configure_file_access(
     state: &Shared,
     _: &crate::authz::Principal,
     args: genehub_proto::FileAccessConfigureArgs,
-) -> Result<(), ProtocolError> {
+) -> Result<genehub_proto::FileAccessInfo, ProtocolError> {
     match crate::file_access::configure(state, &args.expected_revision, args.additional_directories).await {
-        Ok(()) => Ok(()),
+        Ok(receipt) => Ok(receipt),
         Err(error) if error.to_string().contains("revision conflict") => rejected(ErrorCode::Conflict, error.to_string()),
         Err(error) => rejected(ErrorCode::BadRequest, error.to_string()),
     }

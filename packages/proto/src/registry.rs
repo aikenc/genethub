@@ -129,7 +129,7 @@ macro_rules! native_sync_actions {
             "device.invite" => (DeviceInvite, Option<serde_json::Value>, device_invite, "", false => DeviceInvite);
             "device.claim" => (DeviceClaim, DeviceClaimArgs, device_claim, "", false => DeviceCredential);
             "device.revoke" => (DeviceRevoke, DeviceRevokeArgs, device_revoke, "", false => ());
-            "fileAccess.configure" => (FileAccessConfigure, FileAccessConfigureArgs, configure_file_access, "", true => ());
+            "fileAccess.configure" => (FileAccessConfigure, FileAccessConfigureArgs, configure_file_access, "", true => FileAccessInfo);
             "client.debug" => (ClientDebug, ClientDebugRequest, debug_client, "", false => ClientDebugValue);
             "access.request" => (AccessRequest, AccessRequestArgs, request_access, "", false => AccessSetupResult);
             "device.remote" => (DeviceRemote, DeviceRemoteChange, device_remote, "", false => ());

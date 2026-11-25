@@ -26,7 +26,7 @@ export interface RegisteredActionResults {
   "device.invite": DeviceInvite;
   "device.claim": DeviceCredential;
   "device.revoke": null;
-  "fileAccess.configure": null;
+  "fileAccess.configure": FileAccessInfo;
   "client.debug": ClientDebugValue;
   "access.request": AccessSetupResult;
   "device.remote": null;

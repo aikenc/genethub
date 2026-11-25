@@ -113,9 +113,7 @@ pub fn info(config: &Config) -> FileAccessInfo {
                     workspace_ids: Vec::new(),
                     additional: false,
                 });
-            if !entry.workspace_ids.contains(&workspace.id) {
-                entry.workspace_ids.push(workspace.id.clone());
-            }
+            entry.workspace_ids.push(workspace.id.clone());
         }
     }
     let additional_directories: Vec<_> = config
@@ -137,6 +135,7 @@ pub fn info(config: &Config) -> FileAccessInfo {
     let mut directories: Vec<_> = directories.into_values().collect();
     for entry in &mut directories {
         entry.workspace_ids.sort();
+        entry.workspace_ids.dedup();
     }
     let digest = Sha256::digest(
         serde_json::to_vec(&(config.file_access.revision, &directories))
@@ -153,7 +152,7 @@ pub async fn configure(
     state: &Shared,
     expected: &str,
     paths: Vec<String>,
-) -> Result<()> {
+) -> Result<FileAccessInfo> {
     if paths.len() > 256 {
         bail!("at most 256 additional directories");
     }
@@ -180,11 +179,12 @@ pub async fn configure(
         .revision
         .checked_add(1)
         .ok_or_else(|| anyhow!("file access revision exhausted"))?;
-    next.save(&state.paths.config_file())?;
-    *config = next;
-    drop(config);
-    state.workspaces.projection.invalidate();
-    Ok(())
+    let receipt = info(&next);
+    state.workspaces.projection.commit_confirmed(
+        || next.save(&state.paths.config_file()).map(|()| next),
+        |saved| *config = saved,
+    )?;
+    Ok(receipt)
 }
 
 /// Resolve a machine locator against the current catalogue. No disk search and

@@ -900,10 +900,6 @@ fn run_selection_schema(name: &str, mut schema: Value) -> Value {
     schema
 }
 
-pub(super) fn unexpected_type(expected: &str, name: &str) -> CliFailure {
-    CliFailure::protocol(format!("the daemon returned {name}, expected {expected}"))
-}
-
 /// The routing failures the router names at the front of its message.
 fn routing_failure_name(message: &str) -> Option<&'static str> {
     let (name, _) = message.split_once(": ")?;

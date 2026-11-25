@@ -59,7 +59,8 @@ defineJourney({
         const configured = await act(client, "fileAccess.configure", {
           expectedRevision: before.revision, additionalDirectories: [extra],
         });
-        t.assertions.assert(configured === null, "manual directory was not configured");
+        t.assertions.assert(configured.additionalDirectories.includes(extra) && configured.revision !== before.revision,
+          "manual directory was not confirmed by the committed policy");
         await t.tools.waitUntil(() => watched.snapshot()?.additionalDirectories.includes(extra) === true, 10_000);
         const currentDirectory = await client.readScope("directory", true);
         t.assertions.assert(currentDirectory.has(workspaceKey), "policy update displaced the associated workspace snapshot");
@@ -89,7 +90,14 @@ defineJourney({
     t.assertions.assert(origins?.additional && origins.workspaceIds.length === 2, "root sources were flattened or lost");
     await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: project.id});
     const current = await directories();
-    await act(client, "fileAccess.configure", {expectedRevision: current.revision, additionalDirectories: []});
+    const removed = await runGenetAsync(opened.daemon.genet,
+      ["file-access", "configure", "--expected-revision", current.revision], opened.daemon.env);
+    t.assertions.assert(removed.code === 0, "CLI reported failure after the policy write");
+    const committed = JSON.parse(removed.stdout) as { schema: string; type: string; data: FileAccessInfo };
+    t.assertions.assert(committed.schema === "genet.cli/v1" &&
+      committed.type === "file-access.configure" && committed.data.additionalDirectories.length === 0 &&
+      committed.data.revision !== current.revision && committed.data.revision === (await directories()).revision,
+      "CLI did not return the confirmed policy revision after its successful write");
     t.assertions.assert(new TextDecoder().decode((await read(external)).bytes) === "manual bytes", "removing two sources revoked the remaining project source");
     await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: second.id});
     await denied(external);
