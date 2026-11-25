@@ -40,7 +40,7 @@ import {
   NEW_SESSION_ID,
 } from "../location/locator";
 import type { AddressScope } from "../location/workbench";
-import type { Client, ConnectionState } from "../protocol/client";
+import type { ActionArgs, Client, ConnectionState } from "../protocol/client";
 import { readPages, readSessionPages, useScope } from "../protocol/scopes";
 import { catalogSourceSnapshot, observeCatalogSource, readCatalogSource, type MachineSummary } from "../protocol/summary-directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
@@ -1797,41 +1797,13 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   async renameSession(sessionId, title) {
-    const wanted = title.trim();
-    if (!wanted) return false;
-    const client = require_(get().client);
-    const reply = await asked(set, () => client.act("session.updateMeta", { sessionId, title: wanted }));
-    if (!reply || reply.id !== sessionId || get().client !== client) return false;
-    // From the reply rather than from what was typed: the daemon trims and
-    // caps, and the sidebar should show the name that was actually stored.
-    const stored = reply.title ?? wanted;
-    set(state => ({
-      sessions: state.sessions.map(session =>
-        session.id === sessionId ? { ...session, title: stored } : session),
-      tabs: state.tabs.map(tab =>
-        tab.sessionId === sessionId ? { ...tab, title: stored } : tab),
-    }));
-    return true;
+    title = title.trim();
+    return title ? updateSessionSummary(get, set, { sessionId, title }) : false;
   },
 
-  async labelSession(sessionId, { add = [], remove = [] }) {
-    const client = require_(get().client);
-    const reply = await asked(set, () => client.act("session.updateMeta", { sessionId, add, remove }));
-    if (!reply || reply.id !== sessionId || get().client !== client) return false;
-    const labels = reply.labels ?? [];
-    set((state) => ({
-      sessions: state.sessions.map((session) => (session.id === sessionId ? { ...session, labels } : session)),
-    }));
-    return true;
-  },
+  labelSession: (sessionId, { add = [], remove = [] }) => updateSessionSummary(get, set, { sessionId, add, remove }),
 
-  async archiveSession(sessionId, archived) {
-    const client = require_(get().client);
-    const reply = await asked(set, () => client.act("session.updateMeta", {sessionId, archived}));
-    if (!reply || reply.id !== sessionId || reply.archived !== archived || get().client !== client) return false;
-    set(state => ({sessions: upsertBy(state.sessions,reply,s => s.id), sessionObservations: {...state.sessionObservations,[sessionId]:Date.now()}}));
-    return true;
-  },
+  archiveSession: (sessionId, archived) => updateSessionSummary(get, set, { sessionId, archived }),
 
   async deleteSession(sessionId) {
     const client = require_(get().client);
@@ -2649,6 +2621,22 @@ function reconcileObservedActivity(previous: SessionSummary[], observed: Session
   return [...next.values()];
 }
 
+async function updateSessionSummary(
+  get: () => WorkbenchState, set: Setter, patch: ActionArgs<"session.updateMeta">,
+): Promise<boolean> {
+  const client = require_(get().client);
+  const reply = await asked(set, () => client.act("session.updateMeta", patch));
+  if (!reply || reply.id !== patch.sessionId || get().client !== client ||
+      (patch.archived !== undefined && reply.archived !== patch.archived)) return false;
+  const summary = {
+    ...reply,
+    ...(patch.title ? { title: reply.title ?? patch.title } : {}),
+    ...(patch.add || patch.remove ? { labels: reply.labels ?? [] } : {}),
+  };
+  adoptSessionSummary(patch.sessionId, summary, set);
+  return true;
+}
+
 function adoptSessionSummary(sessionId: string, summary: SessionSummary, set: Setter): void {
   if (summary?.id !== sessionId) return;
   set((state) => {
@@ -2717,14 +2705,6 @@ function omit<T>(record: Record<string, T>, key: string): Record<string, T> {
 
 function omitMany<T>(record: Record<string, T>, keys: string[]): Record<string, T> {
   return keys.reduce((remaining, key) => omit(remaining, key), record);
-}
-
-function upsertBy<T>(list: T[], item: T, key: (value: T) => string): T[] {
-  const index = list.findIndex((existing) => key(existing) === key(item));
-  if (index === -1) return [...list, item];
-  const next = list.slice();
-  next[index] = item;
-  return next;
 }
 
 /**

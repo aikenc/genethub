@@ -2924,6 +2924,20 @@ impl Store {
     /// every other conversation. Project keys and tombstones still decide
     /// whether a registered view can expose that directory.
     pub async fn find_meta(&self, session_id: &str) -> Result<Option<SessionMeta>> {
+        self.find_meta_at(session_id, false).await
+    }
+
+    /// Resolve mutations and inherited files against all registered homes.
+    /// A later copy of the same conversation may not be in the view yet.
+    pub(super) async fn find_meta_latest(&self, session_id: &str) -> Result<Option<SessionMeta>> {
+        self.find_meta_at(session_id, true).await
+    }
+
+    async fn find_meta_at(
+        &self,
+        session_id: &str,
+        full_scope: bool,
+    ) -> Result<Option<SessionMeta>> {
         if session_id.is_empty()
             || session_id.contains(['/', '\\'])
             || !matches!(
@@ -2932,6 +2946,10 @@ impl Store {
             )
         {
             return Ok(None);
+        }
+        let homes = self.homes.all_sessions_dirs();
+        if full_scope {
+            return self.find_meta_in(session_id, &homes, &[]).await;
         }
         // The index names the homes that held this ID when last looked at.
         // Read those files again, and walk every home only when none of them
@@ -2944,32 +2962,29 @@ impl Store {
             .and_then(|cache| cache.by_id.get(session_id).cloned())
             .unwrap_or_default();
         if !indexed.is_empty() {
-            let homes: Vec<_> = self
-                .homes
-                .all_sessions_dirs()
-                .into_iter()
-                .filter(|(_, sessions)| {
-                    indexed.iter().any(|path| {
-                        path.parent().and_then(Path::parent) == Some(sessions.as_path())
-                    })
-                })
-                .collect();
-            if let Some(found) = self.find_meta_in(session_id, homes).await? {
+            if let Some(found) = self.find_meta_in(session_id, &homes, &indexed).await? {
                 return Ok(Some(found));
             }
         }
-        self.find_meta_in(session_id, self.homes.all_sessions_dirs())
-            .await
+        self.find_meta_in(session_id, &homes, &[]).await
     }
 
     async fn find_meta_in(
         &self,
         session_id: &str,
-        homes: Vec<(Vec<(String, WorkspaceHome)>, PathBuf)>,
+        homes: &[(Vec<(String, WorkspaceHome)>, PathBuf)],
+        preferred: &[PathBuf],
     ) -> Result<Option<SessionMeta>> {
         let mut found: Option<SessionMeta> = None;
         let mut budget = crate::blocking::WorkBudget::new();
         for (workspaces, sessions) in homes {
+            if !preferred.is_empty()
+                && !preferred
+                    .iter()
+                    .any(|path| path.parent().and_then(Path::parent) == Some(sessions.as_path()))
+            {
+                continue;
+            }
             budget.checkpoint().await;
             let Some(home) = sessions.parent() else {
                 continue;
@@ -2981,30 +2996,20 @@ impl Store {
             {
                 continue;
             }
-            let Ok(raw) = fs::read_to_string(sessions.join(session_id).join("meta.json")) else {
+            let path = sessions.join(session_id).join("meta.json");
+            let Some(file) = self.read_catalog_file(workspaces, session_id, &path, None) else {
                 continue;
             };
-            let Ok(header) = serde_json::from_str::<MetaHeader>(&raw) else {
-                continue;
-            };
-            let Some(workspace_id) = Self::metadata_owner(&workspaces, &header.project_key) else {
-                continue;
-            };
-            let _ = self.establish_home(home);
-            match self.load_meta_from(&workspace_id, session_id, &raw, header) {
-                Ok(meta) if meta.id == session_id => {
-                    // A copied project may retain the same conversation ID.
-                    // Match the newest-first catalog's existing tie-breaking.
-                    if found
-                        .as_ref()
-                        .is_none_or(|known| meta.updated_at_ms > known.updated_at_ms)
-                    {
-                        found = Some(meta);
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(session = %session_id, %error, "skipping a session whose meta could not be read")
+            if let Some(error) = file.error {
+                tracing::warn!(session = %session_id, %error, "skipping a session whose meta could not be read");
+            }
+            if let Some(meta) = file.meta.filter(|meta| meta.id == session_id) {
+                let _ = self.establish_home(home);
+                if found
+                    .as_ref()
+                    .is_none_or(|known| meta.updated_at_ms > known.updated_at_ms)
+                {
+                    found = Some(Arc::unwrap_or_clone(meta));
                 }
             }
         }
@@ -4101,6 +4106,28 @@ mod project_home_tests {
             .homes
             .values()
             .any(|home| home.seen.sessions.contains(OsStr::new("s_new"))));
+    }
+
+    #[tokio::test]
+    async fn authoritative_lookup_finds_a_newer_copy_before_its_directory_is_indexed() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w_first", "folder", first.path());
+        homes.attach_project("w_second", "folder", second.path());
+        let store = Store::new(homes);
+        let mut original = meta("s_copy", "w_first", first.path());
+        original.updated_at_ms = 10;
+        store.save_meta(&original).unwrap();
+        store.ensure_catalog().await.unwrap();
+
+        let mut copy = meta("s_copy", "w_second", second.path());
+        copy.updated_at_ms = 20;
+        write_elsewhere(second.path(), &copy, None);
+
+        assert_eq!(store.find_meta("s_copy").await.unwrap().unwrap().workspace_id, "w_first");
+        assert_eq!(store.find_meta_latest("s_copy").await.unwrap().unwrap().workspace_id, "w_second");
+        assert!(store.find_meta_latest("../s_copy").await.unwrap().is_none());
     }
 
     #[tokio::test]

@@ -1204,10 +1204,9 @@ impl SessionManager {
         let expires_at_ms = now.saturating_add(IMPORT_CANDIDATE_TTL_MS);
         let duplicate_keys: HashSet<String> = self
             .store
-            .list_meta()
+            .list_meta_for(Some(workspace_id))
             .await?
             .into_iter()
-            .filter(|meta| meta.workspace_id == workspace_id)
             .filter_map(|meta| meta.imported.map(|imported| imported.source_key))
             .collect();
         let discovered = self.registry.import_candidates(&cwd, limit).await;
@@ -1306,12 +1305,8 @@ impl SessionManager {
         {
             anyhow::bail!("that import candidate expired; refresh the list");
         }
-        if self.store.list_meta().await?.into_iter().any(|meta| {
-            meta.workspace_id == workspace_id
-                && meta
-                    .imported
-                    .as_ref()
-                    .is_some_and(|imported| imported.source_key == candidate.source_key)
+        if self.store.list_meta_for(Some(workspace_id)).await?.iter().any(|meta| {
+            meta.imported.as_ref().is_some_and(|imported| imported.source_key == candidate.source_key)
         }) {
             anyhow::bail!("that Agent session has already been imported");
         }
@@ -2518,20 +2513,13 @@ impl SessionManager {
                     }
                 })
                 .collect();
-            let metas = match self.store.list_meta().await {
-                Ok(metas) => metas,
-                Err(_) => return views,
-            };
             let mut lineage = meta.lineage;
             let mut visited = HashSet::from([meta.id]);
             while let Some(origin) = lineage {
                 if !visited.insert(origin.source_session_id.clone()) {
                     break;
                 }
-                let Some(parent) = metas
-                    .iter()
-                    .find(|meta| meta.id == origin.source_session_id)
-                else {
+                let Ok(Some(parent)) = self.store.find_meta_latest(&origin.source_session_id).await else {
                     break;
                 };
                 let Ok(chat) = self.store.load_chat(&parent.workspace_id, &parent.id) else {
@@ -4701,10 +4689,8 @@ impl SessionManager {
             Some(live) => Some(live.meta.lock().await.workspace_id.clone()),
             None => self
                 .store
-                .list_meta()
+                .find_meta_latest(session_id)
                 .await?
-                .into_iter()
-                .find(|meta| meta.id == session_id)
                 .map(|meta| meta.workspace_id),
         };
         // Stopped before the files go. An agent still running would keep
