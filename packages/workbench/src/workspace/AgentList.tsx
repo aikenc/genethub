@@ -78,11 +78,7 @@ export function AgentList({
       <WorkspaceRow
         key={node.workspace.id}
         workspace={node.workspace}
-        workspaces={workspaces}
         breadcrumb={node.breadcrumb}
-        projectWorkspaceId={
-          tree.projectRootById[node.workspace.id] ?? node.workspace.id
-        }
         relationAnomaly={tree.anomalies.includes(node)}
         running={
           sessions.filter(
@@ -91,11 +87,8 @@ export function AgentList({
               ["running", "waiting"].includes(s.status),
           ).length
         }
-        shut
-        browse
         active={selectedId === node.workspace.id}
         deviceName={deviceName}
-        onToggle={() => onPick(node.workspace.id)}
         onPick={() => onPick(node.workspace.id)}
         onRename={(name) => void wb.renameWorkspace(node.workspace.id, name).catch(() => { /* Store already displays the request failure. */ })}
         onRemove={() => wb.removeWorkspace(node.workspace.id)}

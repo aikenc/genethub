@@ -3,7 +3,7 @@ import { ChevronDown, MoreHorizontal, Pin, Plus, Search } from "lucide-react";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Endpoint, Target } from "../host";
 import { MachineConnections } from "../protocol/machine-connections";
-import { MachineSummaryDirectory, type MachineSummary, type SummaryDirectory } from "../protocol/summary-directory";
+import { MachineSummaryDirectory, sessionObject, type MachineSummary, type SummaryDirectory } from "../protocol/summary-directory";
 import { changeWorkspaceLifecycle, useWorkbench, workbenchForClient } from "../session/store";
 import { hasUnreadReply, initializeReplyReads, useConversationLocalChanges } from "../session/localConversation";
 import { hasCurrentWork, matchesAttention } from "../session/attention";
@@ -133,9 +133,9 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     const ownSource = row.target.deviceHandle === client?.identity?.machineId;
     const updatedAt = row.updatedAt ? Date.parse(row.updatedAt) : 0;
     const observed = ownSource && row.state !== "denied" && (row.cached || row.refreshing || !fresh(row))
-      ? liveSessions.filter(session => (observations[session.id] ?? 0) > updatedAt) : [];
-    const sessions = [...new Map([...row.sessions, ...row.activeSessions ?? [], ...observed]
-      .map(session => [session.id, session])).values()];
+      ? liveSessions.filter(session => (observations[sessionObject(session.workspaceId, session.id)] ?? 0) > updatedAt) : [];
+    const active = row.sessions.filter(s => row.activeSessionKeys?.has(sessionObject(s.workspaceId, s.id)));
+    const sessions = [...new Map([...row.sessions, ...active, ...observed].map(s => [s.id, s])).values()];
     return { ...row, sessions };
   }), [directory, client, liveSessions, observations]);
   useEffect(() => { onSources?.(sources); }, [sources, onSources]);
@@ -277,7 +277,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     }
     if (mounted.current) {
       setSelection(new Set());
-      if (mounted.current) setError(`${succeeded} 项已${actionLabel(action)}${failures.length ? `；${failures.join("；")}` : ""}`);
+      setError(`${succeeded} 项已${actionLabel(action)}${failures.length ? `；${failures.join("；")}` : ""}`);
     }
   });
   const rowButton = (row: MachineSummary, session: SessionSummary) => {
@@ -290,7 +290,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     const pinned = sessionPinned(machineKey, session.id);
     const unread = hasUnreadReply(machineKey, session);
     const checkedAt = row.updatedAt ? Date.parse(row.updatedAt) : 0;
-    const bodyObservedAt = row.target.deviceHandle === client?.identity?.machineId ? observations[session.id] ?? 0 : 0;
+    const bodyObservedAt = row.target.deviceHandle === client?.identity?.machineId ? observations[sessionObject(session.workspaceId, session.id)] ?? 0 : 0;
     // Only a body read after this source's observation can resolve this row's
     // stale status. Other rows and the source failure retain their own state.
     const independentlyChecked = client?.connectionState === "ready"

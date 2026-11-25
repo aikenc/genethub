@@ -16,21 +16,13 @@ export function humanController(session: SessionSummary, _sessions: readonly Ses
 /** Only actual, accessible requests count as Human work. References to a
  * managed read-only worker are an obligation for its controller instead. */
 export function pendingOwners(session: SessionSummary, _sessions: readonly SessionSummary[] = []): SessionSummary[] {
-  const owners = new Map<string, SessionSummary>();
-  const add = (owner: SessionSummary | undefined) => {
-    if (owner && canHandleInteraction(owner) && (owner.interactionSummary?.count ?? 0) > 0) owners.set(owner.id, owner);
-  };
-  add(session);
-  return [...owners.values()];
+  return canHandleInteraction(session) && (session.interactionSummary?.count ?? 0) > 0 ? [session] : [];
 }
 
 /** A task reference and its member's row lead to one actual request owner. */
 export function pendingSessions(sources: readonly SessionSummary[], _sessions: readonly SessionSummary[]): SessionSummary[] {
-  const owners = new Map<string, SessionSummary>();
-  for (const source of sources) {
-    for (const owner of pendingOwners(source)) owners.set(owner.id, owner);
-  }
-  return [...owners.values()];
+  const owners = sources.flatMap(source => pendingOwners(source));
+  return [...new Map(owners.map(owner => [owner.id, owner])).values()];
 }
 
 export function sessionAttention(session: SessionSummary, sessions: readonly SessionSummary[] = []) {

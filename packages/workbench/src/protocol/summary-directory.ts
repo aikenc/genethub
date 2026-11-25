@@ -25,7 +25,7 @@ export interface MachineSummary {
   updatedAt: string | null;
   sessions: SessionSummary[];
   /** A complete current-work set; history paging is independent. */
-  activeSessions?: SessionSummary[];
+  activeSessionKeys?: ReadonlySet<string>;
   activityComplete?: boolean;
   workspaces: WorkspaceInfo[];
 }
@@ -94,7 +94,7 @@ interface SourceRow extends MachineSummary {
 function summaryOf({ cache: _cache, watch: _watch, retry: _retry, attempted: _attempted, hydrated: _hydrated, dirty: _dirty, ...row }: SourceRow): MachineSummary {
   return row;
 }
-const sessionObject = (workspace: string, session: string) => JSON.stringify(["session", workspace, session]);
+export const sessionObject = (workspace: string, session: string) => JSON.stringify(["session", workspace, session]);
 const workspaceObject = (workspace: string) => JSON.stringify(["workspace", workspace]);
 const errorsObject = JSON.stringify(["errors"]);
 const pageObject = JSON.stringify(["page"]);
@@ -142,7 +142,7 @@ function trimRows(row: CacheRows): CacheRows | null {
 
 function cacheRows(row: SourceRow): CacheRows {
   const recent = [...row.sessions].sort((a, b) => b.updatedAtMs - a.updatedAtMs).slice(0, 500);
-  const selected = new Set([...recent, ...(row.activeSessions ?? [])].map(s => sessionObject(s.workspaceId, s.id)));
+  const selected = new Set([...recent.map(s => sessionObject(s.workspaceId, s.id)), ...row.activeSessionKeys ?? []]);
   const keys = [...[...selected].slice(0, 12_000), ...row.workspaces.slice(0, 4096).map(w => workspaceObject(w.id))];
   const source = cacheOf(row).objects;
   const objects: CacheRows["objects"] = [];
@@ -154,19 +154,20 @@ function cacheRows(row: SourceRow): CacheRows {
 }
 
 function useObjects(row: SourceRow, objects: ScopeObjects): void {
-  const sessions: SessionSummary[] = [], active: SessionSummary[] = [], workspaces: WorkspaceInfo[] = [];
-  for (const value of objects.values()) {
+  const sessions: SessionSummary[] = [], workspaces: WorkspaceInfo[] = [];
+  const activeSessionKeys = new Set<string>();
+  for (const [key, value] of objects) {
     if (!value || typeof value !== "object") continue;
     if ("summary" in value) {
       const item = value as CatalogSessionRow;
       sessions.push(item.summary);
-      if (item.active) active.push(item.summary);
+      if (item.active) activeSessionKeys.add(key);
     } else if ("workspace" in value) {
       const item = value as CatalogWorkspaceRow;
       workspaces.push(item.workspace);
     }
   }
-  Object.assign(row, { sessions, activeSessions: active,
+  Object.assign(row, { sessions, activeSessionKeys,
     workspaces: workspaces.length === row.workspaces.length && workspaces.every((value, index) => value === row.workspaces[index]) ? row.workspaces : workspaces,
     catalogErrors: objects.get(errorsObject) ?? [],
   });
@@ -443,7 +444,7 @@ export class MachineSummaryDirectory {
     row.cache = undefined;
     row.dirty = false;
     void forgetScope(scopeCacheKey(this.cacheScope, row.target));
-    Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),sessions:[],activeSessions:[],activityComplete:false,workspaces:[],projectPages:undefined,updatedAt:null,nextCursor:null,version:undefined,catalogRevision:undefined,cached:false});
+    Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),sessions:[],activeSessionKeys:undefined,activityComplete:false,workspaces:[],projectPages:undefined,updatedAt:null,nextCursor:null,version:undefined,catalogRevision:undefined,cached:false});
     if (client) notifyCatalogSource(client, summaryOf(row), () => this.diagnostic("summary.reader", "failed"));
   }
   async workspacePage(target: Target, workspaceId: string, cursor: string | null = null) {

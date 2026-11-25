@@ -1,6 +1,6 @@
 import { AgentAvatar } from "./AgentAvatar";
 import { SessionActivityIcons } from "../shell/SessionStatusIcon";
-import { machineReady } from "../protocol/summary-directory";
+import { machineReady, sessionObject } from "../protocol/summary-directory";
 import { workspaceMembers } from "./members";
 import type { MachineSummary } from "../protocol/summary-directory";
 import type { Target } from "../host";
@@ -37,7 +37,7 @@ export function ExpertSquad({ workspace, onOpen, sources = [], onOpenRemote }: {
       {member.row && member.workspace ? <button type="button" aria-label={member.workspace.name} aria-description={member.machine} className="flex min-h-14 w-full items-center gap-3 rounded-lg px-2 py-2 text-left hover:bg-raised" onClick={() => onOpenRemote?.(member.row!.target,member.workspaceId)}>
         <AgentAvatar id={member.workspaceId} name={member.workspace.name} />
         <span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{member.workspace.name}</span><span className="block truncate text-xs text-muted">{member.machine}</span></span>
-        <SessionActivityIcons sessions={(member.row.activeSessions ?? member.row.sessions).filter(s => s.workspaceId === member.workspaceId)} partial={!member.row.activityComplete} stale={!machineReady(member.row)} />
+        <SessionActivityIcons sessions={member.row.sessions.filter(s => s.workspaceId === member.workspaceId && (member.row?.activeSessionKeys?.has(sessionObject(s.workspaceId, s.id)) ?? true))} partial={!member.row.activityComplete} stale={!machineReady(member.row)} />
       </button>
       : <p className="py-3 text-sm text-muted">{member.name} · {member.machine} · 尚未读取</p>}
     </div>)}

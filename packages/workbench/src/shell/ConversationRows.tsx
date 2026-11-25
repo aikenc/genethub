@@ -8,6 +8,7 @@ import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { markContentRead } from "../session/localConversation";
 import { sessionAttention } from "../session/attention";
 import { Hand, Loader2, Pin } from "lucide-react";
+import { sessionObject } from "../protocol/summary-directory";
 import { catalogUnavailable, useWorkbench } from "../session/store";
 import { sessionPinned, setSessionPinned, useSessionPreferences } from "../session/session-preferences";
 import { orderSessions, splitPinnedSessions } from "../session/session-order";
@@ -35,17 +36,13 @@ export function WorkspaceRow({
   breadcrumb,
   relationAnomaly,
   running,
-  shut,
   active,
   deviceName,
-  onToggle,
   onPick,
   onRename,
   onRemove,
   onTerminate,
-  onNewSession,
   children,
-  browse = false,
   pick = false,
   density = "auto",
   expanded,
@@ -53,7 +50,6 @@ export function WorkspaceRow({
   childCount = 0,
   actions = true,
 }: {
-  browse?: boolean;
   /** Same row identity as the project list, used only to choose a project. */
   pick?: boolean;
   density?: "auto" | "comfortable" | "compact";
@@ -62,21 +58,16 @@ export function WorkspaceRow({
   childCount?: number;
   actions?: boolean;
   workspace: WorkspaceInfo;
-  workspaces: WorkspaceInfo[];
   breadcrumb: string;
-  projectWorkspaceId: string;
   relationAnomaly: boolean;
   running: number;
-  shut: boolean;
   active: boolean;
   deviceName: string;
-  onToggle(): void;
   onPick(): void;
   onRename(name: string): void;
   onRemove(): Promise<void>;
   /** Absent when the machine cannot terminate projects. */
   onTerminate?(resume: boolean): Promise<unknown>;
-  onNewSession?(): void;
   children: ReactNode;
 }) {
   const environment = useContext(AgentDetailsEnvironment);
@@ -130,23 +121,6 @@ export function WorkspaceRow({
         <div
           className={`agent-row-body relative flex min-h-14 w-full items-center gap-1 rounded-md pr-1 text-sm ${active ? "bg-raised text-fg" : "text-fg"}`}
         >
-          {!browse && (
-            <button
-              type="button"
-              aria-label={
-                browse
-                  ? `进入 ${workspace.name}`
-                  : shut
-                    ? `展开 ${workspace.name}`
-                    : `折叠 ${workspace.name}`
-              }
-              aria-expanded={browse ? undefined : !shut}
-              className="flex h-10 w-8 shrink-0 items-center justify-center rounded text-faint hover:bg-sidebar-hover hover:text-fg md:h-auto md:w-auto md:px-1 md:py-1"
-              onClick={onToggle}
-            >
-              <span aria-hidden>{browse ? "›" : shut ? "▸" : "▾"}</span>
-            </button>
-          )}
           <button
             type="button"
             className="entity-main flex min-w-0 flex-1 items-center gap-3 py-2 text-left font-medium hover:text-fg"
@@ -170,7 +144,6 @@ export function WorkspaceRow({
             className="min-h-11 shrink-0 rounded-lg px-2 text-xs text-accent hover:bg-raised"
             onClick={() => environment?.onOverview ? environment.onOverview(workspace.id, "activity") : onPick()}>查看任务</button>}
           <div className="agent-row-actions" data-open={menu || undefined}>
-            {onNewSession && <button type="button" aria-label={`与 ${workspace.name} 新建会话`} title="新建会话" className="agent-new min-h-11 rounded-lg px-2 text-xs font-medium text-accent hover:bg-raised" onClick={onNewSession}>＋ 新会话</button>}
           {relationAnomaly ? (
             <span className="text-[9px] text-danger" title="Parent 关系异常">
               !
@@ -408,7 +381,7 @@ function SessionRow({
   const [processesOpen, setProcessesOpen] = useState(false);
   const summaries = useWorkbench(state => state.sessions);
   const catalog = useWorkbench(state => state.catalog);
-  const observed = useWorkbench(state => state.sessionObservations[session.id] ?? 0);
+  const observed = useWorkbench(state => state.sessionObservations[sessionObject(session.workspaceId, session.id)] ?? 0);
   const observedAtMs = Math.max(Date.parse(catalog?.updatedAt ?? "") || 0, observed);
   const disconnected = useWorkbench(state => state.connection !== "ready");
   const failedAtMs = catalogUnavailable(catalog) ? Date.parse(catalog?.observedAt ?? "") || Date.now() : -Infinity;

@@ -42,7 +42,7 @@ import {
 import type { AddressScope } from "../location/workbench";
 import type { ActionArgs, Client, ConnectionState } from "../protocol/client";
 import { readPages, readSessionPages, useScope } from "../protocol/scopes";
-import { catalogSourceSnapshot, observeCatalogSource, readCatalogSource, type MachineSummary } from "../protocol/summary-directory";
+import { catalogSourceSnapshot, observeCatalogSource, readCatalogSource, sessionObject, type MachineSummary } from "../protocol/summary-directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
 import { uploadSessionArtifact } from "../preview/sessionArtifactUpload";
@@ -230,8 +230,8 @@ interface WorkbenchState {
   agentConfig: AgentConfigState | null;
   activeWorkspaceId: string | null;
   sessions: SessionSummary[];
-  activitySessions: SessionSummary[];
-  catalog: MachineSummary | null;
+  activeSessionKeys: ReadonlySet<string>;
+  catalog: CatalogStatus | null;
   /** Local observations only; never use message timestamps as freshness. */
   sessionObservations: Record<string, number>;
   includeArchived: boolean;
@@ -636,7 +636,7 @@ return create<WorkbenchState>((set, get) => ({
   repairingAgentIds: [],
   activeWorkspaceId: null,
   sessions: [],
-  activitySessions: [],
+  activeSessionKeys: new Set(),
   catalog: null,
   sessionObservations: {},
   includeArchived: false,
@@ -682,7 +682,7 @@ return create<WorkbenchState>((set, get) => ({
       preferenceEdit: null, claim: null,
       update: null, appUpdate: null, updating: false, appUpdating: false,
       completionNotice: null,
-      sessions: [], activitySessions: [], catalog: null, sessionObservations: {},
+      sessions: [], activeSessionKeys: new Set(), catalog: null, sessionObservations: {},
       hiddenAgentRequests: [], repairingAgentIds: [], agentConfig: null });
     attachedListeners.push(observeCatalogSource(client, row => adoptCatalog(client, row, get, set)));
     let wasReady = false;
@@ -1982,31 +1982,33 @@ export function changeWorkspaceLifecycle(
   return client.act("workspace.lifecycle", { workspaceId, operation, stop: operation === "remove" });
 }
 
-export const catalogLoaded = (row: MachineSummary | null) => Boolean(row && (row.cached || !row.refreshing));
-export const catalogUnavailable = (row: MachineSummary | null) =>
+type CatalogStatus = Pick<MachineSummary, "state" | "refreshing" | "cached" | "activityComplete" | "observedAt" | "updatedAt">;
+
+export const catalogLoaded = (row: CatalogStatus | null) => Boolean(row && (row.cached || !row.refreshing));
+export const catalogUnavailable = (row: CatalogStatus | null) =>
   Boolean(row && ["offline", "timeout", "unavailable", "rateLimited"].includes(row.state));
 
 function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchState, set: Setter): void {
   if (get().client !== client || row.catalogRevision === undefined && row.state !== "denied") return;
   if (row.state === "denied") {
     get().pauseSessionBody();
-    set({sessions:[],activitySessions:[],catalog:null,sessionObservations:{},
+    set({sessions:[],activeSessionKeys:new Set(),catalog:null,sessionObservations:{},
       activeSessionId:null,activeWorkspaceId:null,sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
       draft:null,forwardDraft:null,preferenceEdit:null,
       hiddenAgentRequests: client.watchScope("agent-requests").snapshot()?.map(request => agentRequestKey(request.agentId, request.id)) ?? []});
     return;
   }
   set(state => {
-    const detail = state.sessions.find(s => s.id === state.activeSessionId);
+    const detail = state.sessions.find(s => s.id === state.activeSessionId && s.workspaceId === state.activeWorkspaceId);
     // An unavailable directory repeats its last snapshot. It must not undo
     // a newer body snapshot/event that this same machine already answered.
     const checkedAt = row.updatedAt ? Date.parse(row.updatedAt) : 0;
     const observed = row.cached || row.refreshing || catalogUnavailable(row)
-      ? state.sessions.filter(s => (state.sessionObservations[s.id] ?? 0) > checkedAt) : [];
-    const sessions = [...new Map([...row.sessions,...observed].map(s => [s.id,s])).values()];
-    if (detail && !sessions.some(s => s.id === detail.id)) sessions.push(detail);
-    return { sessions, catalog: { ...row },
-      activitySessions: reconcileObservedActivity(row.activeSessions ?? [], observed, sessions) };
+      ? state.sessions.filter(s => (state.sessionObservations[sessionObject(s.workspaceId, s.id)] ?? 0) > checkedAt) : [];
+    const sessions = [...new Map([...row.sessions, ...observed].map(s => [sessionObject(s.workspaceId, s.id), s])).values()];
+    if (detail && !sessions.some(s => s.id === detail.id && s.workspaceId === detail.workspaceId)) sessions.push(detail);
+    return { sessions, catalog: row,
+      activeSessionKeys: reconcileObservedActivity(row.activeSessionKeys ?? new Set(), observed, sessions) };
   });
 }
 
@@ -2385,7 +2387,7 @@ async function ensureWorkbenchTagRoute(
 function adoptRoutedSession(summary: SessionSummary, set: Setter): void {
   set((current) => ({
     sessions: current.sessions.map((session) =>
-      session.id === summary.id ? summary : session,
+      session.id === summary.id && session.workspaceId === summary.workspaceId ? summary : session,
     ),
     ...(current.activeSessionId === summary.id ? timelineUpdate(current, summary.id, {
       ...timelineOf(current, summary.id),
@@ -2491,14 +2493,15 @@ function newest(sessions: SessionSummary[]): SessionSummary | null {
   );
 }
 
-function reconcileObservedActivity(previous: SessionSummary[], observed: SessionSummary[], sessions: SessionSummary[]): SessionSummary[] {
+function reconcileObservedActivity(previous: ReadonlySet<string>, observed: SessionSummary[], sessions: SessionSummary[]) {
   if (!observed.length) return previous;
-  const next = new Map(previous.map(session => [session.id,session]));
+  const active = new Set(previous);
   for (const session of observed) {
-    if (hasCurrentWork(session,sessions)) next.set(session.id,session);
-    else next.delete(session.id);
+    const key = sessionObject(session.workspaceId, session.id);
+    if (hasCurrentWork(session, sessions)) active.add(key);
+    else active.delete(key);
   }
-  return [...next.values()];
+  return active;
 }
 
 async function updateSessionSummary(
@@ -2520,15 +2523,15 @@ async function updateSessionSummary(
 function adoptSessionSummary(sessionId: string, summary: SessionSummary, set: Setter): void {
   if (summary?.id !== sessionId) return;
   set((state) => {
-    const sessions = state.sessions.some(session => session.id === sessionId)
-      ? state.sessions.map(session => session.id === sessionId ? { ...session, ...summary } : session)
-      : [...state.sessions, summary];
+    const sessions = state.sessions.slice();
+    const index = sessions.findIndex(s => s.id === sessionId && s.workspaceId === summary.workspaceId);
+    sessions[index < 0 ? sessions.length : index] = { ...sessions[index], ...summary };
     return {
-      sessionObservations: { ...state.sessionObservations, [sessionId]: Date.now() },
+      sessionObservations: { ...state.sessionObservations, [sessionObject(summary.workspaceId, sessionId)]: Date.now() },
       // A directory/deep link can select a session outside the loaded pages.
       // The authoritative snapshot must introduce its summary as well as update it.
       sessions,
-      activitySessions:reconcileObservedActivity(state.activitySessions,[summary],sessions),
+      activeSessionKeys: reconcileObservedActivity(state.activeSessionKeys, [summary], sessions),
       tabs: state.tabs.map(tab => tab.kind === "chat" && tab.sessionId === sessionId
         ? { ...tab, title: summary.title || "新会话" } : tab),
       ...(state.activeSessionId === sessionId ? { activeWorkspaceId: summary.workspaceId } : {}),

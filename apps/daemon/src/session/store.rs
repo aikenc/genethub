@@ -2203,12 +2203,9 @@ impl Store {
     }
 
     /// Track activity and wake the directory only for visible state changes.
-    pub(super) fn note_activity(&self, workspace: &str, session: &str, visible: bool) {
+    pub(super) fn note_activity(&self, session: CatalogSessionRef, visible: bool) {
         if let Ok(mut cache) = self.page_catalog.lock() {
-            cache.objects.touch(genehub_proto::CatalogSessionRef {
-                workspace_id: workspace.into(),
-                id: session.into(),
-            });
+            cache.objects.touch(session);
         }
         if visible {
             self.summary_source.invalidate();
@@ -4423,7 +4420,7 @@ mod project_home_tests {
         store
             .save_meta(&titled("s_b", "edited", root.path()))
             .unwrap();
-        store.note_activity("w1", "s_c", true);
+        store.note_activity(CatalogSessionRef { workspace_id: "w1".into(), id: "s_c".into() }, true);
         store.delete("w1", "s_a").unwrap();
         let next = store
             .catalog_changes(&scope, Some(&quiet.cursor), 50)

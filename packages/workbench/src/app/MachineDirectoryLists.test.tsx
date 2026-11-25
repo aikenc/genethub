@@ -34,7 +34,7 @@ const row = {
   state: "ready", stateSource: "directory" as const,
   observedAt: new Date(3_000).toISOString(), updatedAt: new Date(3_000).toISOString(),
   activityComplete: true,
-  sessions: [teamSession, memberSession], activeSessions: [],
+  sessions: [teamSession, memberSession], activeSessionKeys: new Set(),
   workspaces: [root, child, plain],
 } as unknown as import("../protocol/summary-directory").MachineSummary;
 

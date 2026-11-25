@@ -5201,10 +5201,6 @@ impl Live {
         // progress", which nobody outside the agent can judge.
         let now = now_ms();
         self.last_activity_ms.fetch_max(now, Ordering::SeqCst);
-        let (session_id, workspace_id) = {
-            let meta = self.meta.lock().await;
-            (meta.id.clone(), meta.workspace_id.clone())
-        };
         let visible_activity = matches!(
             &event,
             SessionEvent::SessionStatusChanged { .. }
@@ -5218,7 +5214,8 @@ impl Live {
         if self.activity_noted_ms.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
             (visible_activity || now - previous >= ACTIVITY_NOTED_EVERY_MS).then_some(now.max(previous))
         }).is_ok() {
-            self.store.note_activity(&workspace_id, &session_id, visible_activity);
+            let session = self.meta.lock().await.catalog_ref();
+            self.store.note_activity(session, visible_activity);
         }
         if !matches!(&event, SessionEvent::ItemDelta { .. } | SessionEvent::TurnProgress { .. }) {
             self.projection.invalidate();
