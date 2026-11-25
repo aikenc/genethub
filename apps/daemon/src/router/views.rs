@@ -351,6 +351,7 @@ struct SnapshotQuery {
     session_id: String,
     recent_rounds: Option<u32>,
     before_item_id: Option<String>,
+    expand_last_round: Option<bool>,
 }
 
 async fn session_snapshot(
@@ -358,16 +359,13 @@ async fn session_snapshot(
     _: &Principal,
     query: SnapshotQuery,
 ) -> Result<genehub_proto::SessionSnapshot, ProtocolError> {
-    match query.recent_rounds {
-        Some(limit) => {
-            state
-                .sessions
-                .history_snapshot(&query.session_id, limit, query.before_item_id.as_deref())
-                .await
-        }
-        None => state.sessions.snapshot(&query.session_id).await,
+    if query.recent_rounds.is_none() && query.expand_last_round.is_none() {
+        return state.sessions.snapshot(&query.session_id).await.map_err(protocol_failure);
     }
-    .map_err(protocol_failure)
+    state.sessions.history_snapshot(
+        &query.session_id, query.recent_rounds, query.before_item_id.as_deref(),
+        query.expand_last_round.unwrap_or(false),
+    ).await.map_err(protocol_failure)
 }
 
 async fn round_layer(

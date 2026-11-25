@@ -1,7 +1,6 @@
 use anyhow::Result;
-use genehub_proto::{ErrorCode, ExchangeResponseHead, LiveFrame, LiveOpen};
+use genehub_proto::{ErrorCode, ExchangeResponseHead, LiveOpen};
 use serde_json::json;
-use tokio::sync::broadcast;
 
 use super::endpoint::{send_error, send_protocol_error, PeerServices, ServerStream};
 use crate::authz::StreamMethod;
@@ -14,17 +13,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             return send_error(stream, 400, ErrorCode::BadRequest, "invalid live scope").await
         }
     };
-    let (snapshot, mut receiver) = match services
-        .state
-        .sessions
-        .open_live_view(
-            &open.session_id,
-            open.expand_last_round,
-            open.recent_rounds,
-        )
-        .await
-    {
-        Ok(window) => window,
+    let mut receiver = match services.state.sessions.open_live(&open.session_id).await {
+        Ok(events) => events,
         Err(error) => {
             return send_protocol_error(stream, crate::router::protocol_failure(error)).await
         }
@@ -41,7 +31,6 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         .await;
     }
 
-    let checkpoint = snapshot.seq;
     stream
         .respond(&ExchangeResponseHead {
             status: 200,
@@ -50,32 +39,16 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             error: None,
         })
         .await?;
-    stream
-        .write_message(&LiveFrame::Checkpoint {
-            snapshot: Box::new(snapshot),
-            replayed: Vec::new(),
-            reset: true,
-        })
-        .await?;
     loop {
         let update = receiver.recv().await;
         if !allowed() {
             break;
         }
         match update {
-            Ok(event) if event.seq > checkpoint => {
-                stream
-                    .write_message(&LiveFrame::Event {
-                        event: Box::new(event),
-                    })
-                    .await?;
-            }
-            Ok(_) => continue,
-            Err(broadcast::error::RecvError::Lagged(missed)) => {
-                stream.write_message(&LiveFrame::Gap { missed }).await?;
-                break;
-            }
-            Err(broadcast::error::RecvError::Closed) => break,
+            Ok(event) => stream.write_message(&event).await?,
+            // The ordered stream ends when it cannot deliver a contiguous
+            // update. The next connection starts from the synced history.
+            Err(_) => break,
         }
     }
     stream.finish().await

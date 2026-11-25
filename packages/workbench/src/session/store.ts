@@ -1127,33 +1127,16 @@ return create<WorkbenchState>((set, get) => ({
           };
         });
         },
-        onResync: (resnapshot, events, reset) => {
-        if (!ownsSelection()) return;
-        const previous = timelineOf(get(), sessionId);
-        const base = reset
-          ? fromSnapshot(resnapshot as SessionSnapshot, previous.pending, previous)
-          : // Even a gap the daemon can fill carries its own answer for the
-            // status, and that answer outranks ours. It has to: a status change
-            // that published no event and took no sequence number leaves the
-            // daemon saying "you are current" while its snapshot says the turn
-            // is over, and replaying the nothing it sent keeps the composer on
-            // Stop for a turn that ended.
-            withSnapshotStatus(previous, resnapshot as SessionSnapshot);
-        // The snapshot is the daemon's own answer, and it arrives precisely
-        // when the events that would have carried the status were the ones
-        // dropped. Replaying only what survived leaves a finished turn showing
-        // as still running, with a composer that will not take the next
-        // message — the shape of every freeze report we have.
-        for (const event of events) {
-          if (event.event.type === "titleChanged") applyTitle(sessionId, event.event.title, set);
-          applySessionStatus(sessionId, event.event, set);
-        }
-        adoptSnapshotStatus(sessionId, resnapshot as SessionSnapshot, set);
-        const timeline = withSnapshotStatus(events.reduce(applySequenced, base), resnapshot as SessionSnapshot);
-        set((state) => ({
-          sessionTimelines: { ...state.sessionTimelines, [sessionId]: timeline },
-          ...(state.activeSessionId === sessionId ? { timeline } : {}),
-        }));
+        onResync: (resnapshot) => {
+          if (!ownsSelection()) return;
+          const snapshot = resnapshot as SessionSnapshot;
+          const previous = timelineOf(get(), sessionId);
+          const timeline = fromSnapshot(snapshot, previous.pending, previous);
+          adoptSnapshotStatus(sessionId, snapshot, set);
+          set((state) => ({
+            sessionTimelines: { ...state.sessionTimelines, [sessionId]: timeline },
+            ...(state.activeSessionId === sessionId ? { timeline } : {}),
+          }));
         },
       },
       { expandLastRound: shouldExpandLastRound(summary), recentRounds: 10 },
@@ -1170,7 +1153,7 @@ return create<WorkbenchState>((set, get) => ({
       }
       return;
     }
-    const { snapshot, replayed } = loaded;
+    const { snapshot } = loaded;
     const typedSnapshot = snapshot as SessionSnapshot;
     const current = timelineOf(get(), sessionId);
     const saved = client.identity ? savedInputReceipts(client.identity.machineId, sessionId) : [];
@@ -1178,12 +1161,11 @@ return create<WorkbenchState>((set, get) => ({
     for (const input of previous.inputOutbox) {
       if (typedSnapshot.items.some(item => item.id === input.messageId) && client.identity) saveInputReceipt(client.identity.machineId, sessionId, input, true);
     }
-    const base = fromSnapshot(typedSnapshot, previous.pending, previous);
+    const timeline = fromSnapshot(typedSnapshot, previous.pending, previous);
     // A slower subscription must not repaint whichever session the user opened
     // next. This is easy to hit when switching pages over a relay: both replies
     // are valid, but only the currently selected session owns the timeline.
     adoptSnapshotStatus(sessionId, typedSnapshot, set);
-    const timeline = withSnapshotStatus(replayed.reduce(applySequenced, base), typedSnapshot);
     set((state) => {
       // Whose subscriptions these are. A client that has been replaced takes its
       // subscriptions with it, so the list restarts from this one.
@@ -2677,31 +2659,6 @@ function applyTitle(sessionId: string, title: string, set: Setter): void {
       tab.sessionId === sessionId ? { ...tab, title } : tab,
     ),
   }));
-}
-
-/** Mirrors live daemon status into the session list without waiting for a poll. */
-/** Takes the status straight from a snapshot the daemon just answered with.
- *
- * Events are how the status normally moves, and they are enough right up to
- * the moment some of them do not arrive. A snapshot has no such gap in it, so
- * whenever one is in hand it wins over whatever the event stream left behind.
- */
-/**
- * The transcript, with the daemon's own word for the status.
- *
- * Only the status: a gap the daemon says it can fill is answered by replaying
- * the events it sends, and rebuilding the whole transcript from the snapshot
- * would throw away process cards and expanded rounds that nothing asked to
- * lose. The status is the one field that has no event behind it — that is
- * exactly why it goes stale.
- */
-function withSnapshotStatus(previous: TimelineState, snapshot: SessionSnapshot): TimelineState {
-  const status = snapshot?.summary?.status;
-  if (!status) return previous;
-  // An approval still waiting outranks it, the same way it does when a snapshot
-  // is applied whole: there is a card on screen the user has to answer.
-  const waiting = (snapshot.pendingPermissions?.length ?? 0) > 0;
-  return { ...previous, status: waiting && !snapshot.summary.inputSummary ? "waiting" : status };
 }
 
 function reconcileObservedActivity(previous: SessionSummary[], observed: SessionSummary[], sessions: SessionSummary[]): SessionSummary[] {

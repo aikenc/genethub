@@ -193,5 +193,5 @@
     "workspace-list",
     "workspace.sessionCounts"
   ],
-  "webProtocol": 64
+  "webProtocol": 65
 }

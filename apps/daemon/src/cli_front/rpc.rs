@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::dataplane::client::ClientEndpoint;
 use genehub_proto::{
-    Call, HelloResult, HubClaimResult, HubStatus, HubTicket, LiveFrame, LiveOpen, PeerAuth, PeerHello,
+    Call, HelloResult, HubClaimResult, HubStatus, HubTicket, LiveOpen, PeerAuth, PeerHello,
     ProtocolError, ShellRunRequest, SyncBatch, SyncOp, SyncRead, LIVE_METHOD,
 };
 use serde_json::{json, Value};
@@ -249,7 +249,7 @@ impl Rpc {
     pub(super) async fn follow_live(
         &self,
         open: LiveOpen,
-    ) -> Result<(JsonFrames, LiveFrame), RpcError> {
+    ) -> Result<JsonFrames, RpcError> {
         if !self.live_allowed {
             return Err(RpcError::Transport(
                 "a shared connection carries no event stream; connect a dedicated one".into(),
@@ -257,29 +257,15 @@ impl Rpc {
         }
         let body = serde_json::to_vec(&open)
             .map_err(|error| RpcError::Transport(format!("encode live scope: {error}")))?;
-        let session_id = open.session_id;
-        let (frames, first) = tokio::time::timeout(CALL_TIMEOUT, async {
+        tokio::time::timeout(CALL_TIMEOUT, async {
             let (head, stream) = self.open_exchange(LIVE_METHOD, Value::Null, body).await?;
             if head.metadata["codec"] != "json-u32be" {
                 return Err(RpcError::Transport("invalid live response codec".into()));
             }
-            let mut frames = JsonFrames::new(stream);
-            let first = frames
-                .next()
-                .await
-                .map_err(|error| RpcError::Transport(error.to_string()))?;
-            Ok((frames, first))
+            Ok(JsonFrames::new(stream))
         })
         .await
-        .map_err(|_| RpcError::Transport("timed out waiting for the live checkpoint".into()))??;
-        match first {
-            Some(frame) if matches!(&frame, LiveFrame::Checkpoint { snapshot, .. } if snapshot.summary.id == session_id) => {
-                Ok((frames, frame))
-            }
-            _ => Err(RpcError::Transport(
-                "live stream did not send a checkpoint for this session".into(),
-            )),
-        }
+        .map_err(|_| RpcError::Transport("timed out opening live updates".into()))?
     }
 
     pub async fn call_envelope(&self, call: &Call) -> Result<Value, RpcError> {

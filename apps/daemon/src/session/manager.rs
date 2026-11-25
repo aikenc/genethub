@@ -2263,13 +2263,17 @@ impl SessionManager {
     pub async fn history_snapshot(
         &self,
         session_id: &str,
-        recent_rounds: u32,
+        recent_rounds: Option<u32>,
         before_item_id: Option<&str>,
+        expand_last_round: bool,
     ) -> Result<SessionSnapshot> {
         let live = self.live(session_id).await?;
         let _owner = live.execution.lock().await;
-        let snapshot = self.snapshot_for_open(&live, false).await?;
-        Self::window_snapshot(snapshot, recent_rounds, before_item_id)
+        let snapshot = self.snapshot_for_open(&live, expand_last_round).await?;
+        match recent_rounds {
+            Some(limit) => Self::window_snapshot(snapshot, limit, before_item_id),
+            None => Ok(snapshot),
+        }
     }
 
     fn window_snapshot(
@@ -2943,22 +2947,10 @@ impl SessionManager {
         Ok(payloads)
     }
 
-    pub(crate) async fn open_live_view(
-        &self,
-        session_id: &str,
-        expand_last_round: bool,
-        recent_rounds: Option<u32>,
-    ) -> Result<(SessionSnapshot, broadcast::Receiver<SequencedEvent>)> {
-        let live = self.live(session_id).await?;
-        let _owner = live.execution.lock().await;
-        // Register before snapshotting to include updates produced during the read.
-        let receiver = live.events.subscribe();
-        let snapshot = self.snapshot_for_open(&live, expand_last_round).await?;
-        let snapshot = match recent_rounds {
-            Some(limit) => Self::window_snapshot(snapshot, limit, None)?,
-            None => snapshot,
-        };
-        Ok((snapshot, receiver))
+    pub(crate) async fn open_live(
+        &self, session_id: &str,
+    ) -> Result<broadcast::Receiver<SequencedEvent>> {
+        Ok(self.live(session_id).await?.events.subscribe())
     }
 
     /// Hands a prompt to the agent, one turn at a time.
@@ -12761,7 +12753,7 @@ mod tests {
         })
         .await;
 
-        let (snapshot, _) = sessions.open_live_view("s1", true, None).await.unwrap();
+        let snapshot = sessions.history_snapshot("s1", None, None, true).await.unwrap();
         assert!(snapshot.items.iter().all(|item| !matches!(
             item,
             TimelineItem::ToolCall { .. } | TimelineItem::Reasoning { .. }

@@ -720,7 +720,7 @@ describe("RPC exchanges are independent logical streams", () => {
 });
 
 describe("events, Preview and RTC use the same endpoint abstraction", () => {
-  it("delivers encrypted subscription events independently of RPC", async () => {
+  it("delivers encrypted live updates once after a synchronized snapshot", async () => {
     const { client, socket } = await connected();
     const seen: SequencedEvent[] = [];
     const subscribing = client.subscribe("s1", {
@@ -728,13 +728,14 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
       onResync: () => {},
     });
     await waitFor(() => socket.sent.some((message) => message.type === "subscribe"));
+    const snapshot = { seq: 4, items: [], summary: { id: "s1" } };
     socket.reply(socket.lastOf("subscribe").id, {
       type: "subscribed",
-      data: { snapshot: null as never, replayed: [], reset: false },
+      data: { snapshot: snapshot as never, replayed: [], reset: false },
     });
-    await subscribing;
+    await expect(subscribing).resolves.toMatchObject({ snapshot });
     const event: SequencedEvent = {
-      seq: 1,
+      seq: 5,
       sessionId: "s1",
       event: {
         type: "item",
@@ -742,6 +743,7 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
         item: { type: "assistantMessage", id: "a1", text: "hello" },
       },
     };
+    socket.event("s1", { ...event, seq: snapshot.seq });
     socket.event("s1", event);
     await waitFor(() => seen.length === 1);
     expect(seen).toEqual([event]);

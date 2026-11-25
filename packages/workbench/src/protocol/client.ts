@@ -7,8 +7,8 @@ import type {
   ForkRead,
   ForkTransfer,
   HelloResult,
-  LiveFrame,
   LiveOpen,
+  SessionSnapshot,
   PeerWelcome,
   ProtocolError,
   NativeAction,
@@ -263,10 +263,12 @@ interface Subscription extends Recovery {
   recentRounds?: number;
 }
 
-type QueuedRequest = { type: "scope.read"; payload: SyncRead } | { type: "subscribe"; payload: LiveOpen } | { type: "unsubscribe"; payload: { sessionId: string } }
+type LiveQuery = LiveOpen & { expandLastRound: boolean; recentRounds?: number };
+
+type QueuedRequest = { type: "scope.read"; payload: SyncRead } | { type: "subscribe"; payload: LiveQuery } | { type: "unsubscribe"; payload: { sessionId: string } }
   | { type: "action"; envelope: Call } | { type: "transfer"; transfer: FiniteTransfer };
 type FiniteTransfer = Omit<ExchangeRequestHead, "version" | "bodyLength"> & { body: Uint8Array; response?: "json" };
-export type ClientReply = CallReply | { type: "ack" } | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: Omit<Extract<LiveFrame, { type: "checkpoint" }>, "type"> };
+export type ClientReply = CallReply | { type: "ack" } | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: { snapshot: SessionSnapshot; replayed: SequencedEvent[]; reset: boolean } };
 export type RegisteredAction = keyof RegisteredActionResults;
 export type ActionArgs<Name extends RegisteredAction> = Extract<NativeAction, { type: Name }>["payload"];
 type CallOptions = { timeoutMs?: number };
@@ -1415,12 +1417,12 @@ export class Client {
 
   private async openLive(
     endpoint: DataEndpoint,
-    query: LiveOpen,
+    query: LiveQuery,
     budget: number,
   ): Promise<Extract<ClientReply, { type: "subscribed" }>> {
     const { sessionId } = query;
     this.closeLive(sessionId);
-    const body = encoder.encode(JSON.stringify(query));
+    const body = encoder.encode(JSON.stringify({ sessionId } satisfies LiveOpen));
     const stream = endpoint.open({
       version: DATA_PLANE_VERSION, method: "live", metadata: null, bodyLength: body.byteLength,
     });
@@ -1434,21 +1436,20 @@ export class Client {
       if (head.status !== 200 || asRecord(head.metadata).codec !== "json-u32be") {
         throw new DataPlaneError("invalid live response");
       }
+      const view = await this.rpc(endpoint, {
+        type: "scope.read", payload: { scope: "session.history", query, known: null, watch: false },
+      }, budget);
+      if (!current() || view?.type !== "scope") throw new DataPlaneError("live history read failed");
+      const snapshot = scopeValue("session.history", view.data) as SessionSnapshot;
       const messages = readMessages(stream.body(), MAX_SYNC_MESSAGE_BYTES);
-      const first = await messages.next();
-      const checkpoint = first.done ? null : JSON.parse(decoder.decode(first.value)) as LiveFrame;
-      if (!current() || checkpoint?.type !== "checkpoint") throw new DataPlaneError("live checkpoint missing");
-      const { snapshot, replayed, reset } = checkpoint;
-
-      // The owner applies the returned checkpoint before this stream delivers
-      // any newer live event. Returning a checkpoint is the publication boundary.
+      // Let the caller install the synchronized history before live updates.
       setTimeout(() => {
         if (current()) void this.consumeLive(sessionId, stream, messages);
       }, 0);
-      return { type: "subscribed", data: { snapshot, replayed, reset } };
+      return { type: "subscribed", data: { snapshot, replayed: [], reset: true } };
     };
     try {
-      return await withTimeout(operation(), budget, "live checkpoint timed out", () => stream.reset(DataReset.Timeout));
+      return await withTimeout(operation(), budget, "live history timed out", () => stream.reset(DataReset.Timeout));
     } catch (error) {
       if (this.liveStreams.get(sessionId) === stream) this.closeLive(sessionId);
       throw error;
@@ -1463,10 +1464,9 @@ export class Client {
     try {
       for await (const bytes of messages) {
         if (this.liveStreams.get(sessionId) !== stream || this.stopped) return;
-        const frame = JSON.parse(decoder.decode(bytes)) as LiveFrame;
-        if (frame.type === "gap") break;
-        if (frame.type !== "event" || frame.event.sessionId !== sessionId) throw new DataPlaneError("invalid live event");
-        this.receiveSessionEvent(sessionId, frame.event);
+        const event = JSON.parse(decoder.decode(bytes)) as SequencedEvent;
+        if (event.sessionId !== sessionId) throw new DataPlaneError("invalid live event");
+        this.receiveSessionEvent(sessionId, event);
       }
     } catch (error) {
       if (this.liveStreams.get(sessionId) === stream && !this.stopped) this.report(error);

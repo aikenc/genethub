@@ -90,7 +90,9 @@ export class FakeSocket implements WebSocketLike {
 
   private hello: PeerHello | null = null;
   private endpoint: DataEndpoint | null = null;
-  private readonly live = new Map<string, { stream: DataStream; pending: Promise<void> }>();
+  private readonly live = new Map<string, {
+    stream: DataStream; pending: Promise<void>; history?: ReadonlyMap<string, unknown>;
+  }>();
   private readonly streams = new Map<string, DataStream>();
   private recordHandler: ((record: Uint8Array) => void) | null = null;
   private readonly carrierCloseHandlers = new Set<(reason?: unknown) => void>();
@@ -162,8 +164,8 @@ export class FakeSocket implements WebSocketLike {
       const source = [...this.live.values()].find(open => open.stream === stream);
       if (!source) throw new Error("the client has not opened the session stream");
       this.streams.delete(id);
-      source.pending = stream.respond({ status: 200, metadata: { codec: "json-u32be" } })
-        .then(() => stream.write(lengthFrame({ type: "checkpoint", ...payload.data })));
+      source.history = new Map([["snapshot", payload.data.snapshot]]);
+      source.pending = stream.respond({ status: 200, metadata: { codec: "json-u32be" } });
       this.background(source.pending);
       return;
     }
@@ -214,7 +216,7 @@ export class FakeSocket implements WebSocketLike {
   event(sessionId: string, event: SequencedEvent): void {
     const source = this.live.get(sessionId);
     if (!source) throw new Error("the client has not opened the session stream");
-    source.pending = source.pending.then(() => source.stream.write(lengthFrame({ type: "event", event })));
+    source.pending = source.pending.then(() => source.stream.write(lengthFrame(event)));
     this.background(source.pending);
   }
 
@@ -305,6 +307,17 @@ export class FakeSocket implements WebSocketLike {
     }
     if (method === "sync") {
       const request = JSON.parse(new TextDecoder().decode(body)) as SyncRead;
+      if (request.scope === "session.history" && !request.watch) {
+        const sessionId = (request.query as { sessionId?: string } | undefined)?.sessionId;
+        const live = sessionId ? this.live.get(sessionId) : undefined;
+        if (live?.history) {
+          const history = live.history;
+          live.history = undefined;
+          this.streams.set(id, stream);
+          this.replyScope(id, history);
+          return;
+        }
+      }
       this.sent.push({
         id, type: request.watch ? method : request.scope,
         payload: request.query && typeof request.query === "object" ? request.query as Record<string, unknown> : { ...request },

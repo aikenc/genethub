@@ -630,17 +630,11 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
     // starts and finishes between the two calls would otherwise be invisible.
     let mut live = None;
     if run.awaits_turn() {
-        let (frames, checkpoint) = rpc
-            .follow_live(genehub_proto::LiveOpen {
-                recent_rounds: None,
-                session_id: session.id.clone(),
-                expand_last_round: false,
-            })
+        let frames = rpc
+            .follow_live(genehub_proto::LiveOpen { session_id: session.id.clone() })
             .await
             .map_err(query::rpc_error)?;
-        let genehub_proto::LiveFrame::Checkpoint { snapshot, .. } = checkpoint else {
-            return Err(CliFailure::protocol("missing live checkpoint"));
-        };
+        let snapshot = session_snapshot(rpc, &session.id).await?;
         let seq = snapshot.seq;
         opened(&session, &snapshot, run.session_id.is_some());
         if let Some(hint) = run.resume_hint {
@@ -884,7 +878,7 @@ async fn pump(
         timeout.map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds));
     loop {
         let event = tokio::select! {
-            event = frames.next::<genehub_proto::LiveFrame>() => event,
+            event = frames.next::<genehub_proto::SequencedEvent>() => event,
             _ = wait_interrupt() => {
                 interrupts += 1;
                 // The session runs in the daemon, so quitting here would leave
@@ -902,21 +896,10 @@ async fn pump(
             _ = expire(deadline) => return Outcome::TimedOut,
         };
         let event = match event {
-            Ok(Some(genehub_proto::LiveFrame::Event { event }))
-                if event.session_id == session_id =>
-            {
-                event
-            }
-            Ok(Some(genehub_proto::LiveFrame::Gap { missed })) => {
-                emit(
-                    "session.desync",
-                    json!({"sessionId": session_id, "missed": missed, "seq": seq}),
-                );
-                continue;
-            }
+            Ok(Some(event)) if event.session_id == session_id => event,
             _ => return Outcome::Disconnected,
         };
-        if event.session_id != session_id || event.seq <= seq {
+        if event.seq <= seq {
             continue;
         }
         seq = event.seq;
