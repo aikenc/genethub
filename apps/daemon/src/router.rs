@@ -936,24 +936,6 @@ async fn route_session(
 
 use crate::client_debug::debug_client;
 
-async fn begin_artifact(
-    state: &Shared, _: &crate::authz::Principal, args: genehub_proto::SessionArtifactBegin,
-) -> Result<genehub_proto::SessionArtifactUpload, ProtocolError> {
-    state.sessions.begin_artifact(&args.session_id, args.files, args.metadata).await.map_err(protocol_failure)
-}
-
-async fn finish_artifact(
-    state: &Shared, _: &crate::authz::Principal, key: genehub_proto::SessionArtifactKey,
-) -> Result<genehub_proto::SessionArtifactBundle, ProtocolError> {
-    state.sessions.finish_artifact(&key.session_id, &key.upload_id).await.map_err(protocol_failure)
-}
-
-async fn abort_artifact(
-    state: &Shared, _: &crate::authz::Principal, key: genehub_proto::SessionArtifactKey,
-) -> Result<(), ProtocolError> {
-    state.sessions.abort_artifact(&key.session_id, &key.upload_id).await.map_err(protocol_failure)
-}
-
 async fn fork_from_source(
     state: &Shared, _: &crate::authz::Principal, args: Box<genehub_proto::ForkArgs>,
 ) -> Result<genehub_proto::SessionSummary, ProtocolError> {
@@ -1005,31 +987,6 @@ async fn record_speech_feedback(
         rejected_candidate_id: args.rejected_candidate_id,
         scope: args.scope,
     }).await.map_err(protocol_failure)
-}
-
-macro_rules! session_control {
-    ($($handler:ident => $method:ident),+ $(,)?) => {$(
-        async fn $handler(
-            state: &Shared,
-            _: &crate::authz::Principal,
-            query: genehub_proto::SessionQuery,
-        ) -> Result<(), ProtocolError> {
-            state.sessions.$method(&query.session_id).await.map_err(protocol_failure)
-        }
-    )+};
-}
-session_control! {
-    interrupt_session => interrupt,
-    close_session => close,
-    delete_session => delete,
-}
-
-async fn update_session_meta(
-    state: &Shared,
-    _: &crate::authz::Principal,
-    args: genehub_proto::SessionMetaUpdateArgs,
-) -> Result<genehub_proto::SessionSummary, ProtocolError> {
-    state.sessions.update_meta(&args.session_id, args.change).await.map_err(protocol_failure)
 }
 
 async fn open_workspace(

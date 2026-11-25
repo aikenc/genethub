@@ -146,21 +146,21 @@ macro_rules! native_sync_actions {
             "hub.unpair" => (HubUnpair, (), unpair_hub, "", false => HubStatus);
             "process.serviceStop" => (ProcessServiceStop, ProcessServiceStopArgs, stop_service, "", false => ());
             "process.stop" => (ProcessStop, ProcessStopArgs, stop_process, "", false => ());
-            "session.interrupt" => (SessionInterrupt, SessionQuery, interrupt_session, "", false => ());
+            "session.interrupt" => (SessionInterrupt, SessionQuery, (session interrupt), "", false => ());
             "session.fork" => (SessionFork, Box<ForkArgs>, fork_from_source, "", false => SessionSummary);
             "session.import" => (SessionImport, SessionImportArgs, import_session, "", false => SessionSummary);
-            "session.close" => (SessionClose, SessionQuery, close_session, "", false => ());
-            "session.delete" => (SessionDelete, SessionQuery, delete_session, "", false => ());
+            "session.close" => (SessionClose, SessionQuery, (session close), "", false => ());
+            "session.delete" => (SessionDelete, SessionQuery, (session delete), "", false => ());
             "session.drafts.edit" => (SessionDraftsEdit, SessionDraftsArgs, edit_session_drafts, "", false => ());
             "preview.feedback" => (PreviewFeedback, Box<PreviewFeedbackRequest>, preview_feedback, "", false [preview] => PreviewFeedbackResponse);
             "session.previewAnnotations.edit" => (SessionPreviewAnnotationsEdit, SessionPreviewEditArgs, edit_preview_annotations, "", true => ());
-            "session.artifact.begin" => (SessionArtifactBegin, SessionArtifactBegin, begin_artifact, "", false => SessionArtifactUpload);
-            "session.artifact.finish" => (SessionArtifactFinish, SessionArtifactKey, finish_artifact, "", false => SessionArtifactBundle);
-            "session.artifact.abort" => (SessionArtifactAbort, SessionArtifactKey, abort_artifact, "", false => ());
+            "session.artifact.begin" => (SessionArtifactBegin, SessionArtifactBegin, (session begin_artifact, take files, take metadata), "", false => SessionArtifactUpload);
+            "session.artifact.finish" => (SessionArtifactFinish, SessionArtifactKey, (session finish_artifact, borrow upload_id), "", false => SessionArtifactBundle);
+            "session.artifact.abort" => (SessionArtifactAbort, SessionArtifactKey, (session abort_artifact, borrow upload_id), "", false => ());
             "session.configure" => (SessionConfigure, SessionRuntimeArgs, configure_session_runtime, "", false => Option<SessionSummary>);
             "session.route" => (SessionRoute, SessionRouteArgs, route_session, "", false => SessionSummary);
             "session.switchAgent" => (SessionSwitchAgent, SessionSwitchAgentArgs, switch_session_agent, "", false => SessionSummary);
-            "session.updateMeta" => (SessionUpdateMeta, SessionMetaUpdateArgs, update_session_meta, "", false => SessionSummary);
+            "session.updateMeta" => (SessionUpdateMeta, SessionMetaUpdateArgs, (session update_meta, take change), "", false => SessionSummary);
             "workspace.open" => (WorkspaceOpen, WorkspaceOpenArgs, open_workspace, "", false => WorkspaceInfo);
             "workspace.addRoot" => (WorkspaceAddRoot, WorkspaceAddRootArgs, add_workspace_root, "", false => WorkspaceInfo);
             "workspace.rename" => (WorkspaceRename, WorkspaceRenameArgs, rename_workspace, "", false => WorkspaceInfo);
@@ -184,7 +184,7 @@ macro_rules! native_sync_actions {
 }
 
 macro_rules! register_actions {
-    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? => $output:ty);)+) => {
+    ($($name:literal => ($variant:ident, $args:ty, $handler:tt, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? => $output:ty);)+) => {
         #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
         #[serde(tag = "type", content = "payload")]
         #[ts(export, export_to = "index.ts")]
@@ -266,7 +266,7 @@ mod tests {
             };
         }
         macro_rules! actions {
-            ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? => $output:ty);)+) => {
+            ($($name:literal => ($variant:ident, $args:ty, $handler:tt, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? => $output:ty);)+) => {
                 vec![$({
                     types.visit::<$output>();
                     format!("  {:?}: {};", $name, <$output as TS>::name())

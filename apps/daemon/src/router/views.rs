@@ -117,8 +117,23 @@ macro_rules! peer_arg {
     (preview, $peer:expr) => { $peer };
 }
 
+// The registry can call an owner directly when an action needs no other
+// product decisions. These handlers still pass the common admission checks.
+macro_rules! action_value {
+    ((session $method:ident $(, $mode:ident $field:ident)*), $state:ident, $caller:ident, $args:ident) => {
+        $state.sessions.$method(
+            &$args.session_id $(, action_value!(@argument $mode $args.$field))*,
+        ).await.map_err(protocol_failure)
+    };
+    (@argument take $args:ident.$field:ident) => { $args.$field };
+    (@argument borrow $args:ident.$field:ident) => { &$args.$field };
+    ($handler:ident, $state:ident, $caller:ident, $args:ident $(, $peer:expr)?) => {
+        super::$handler($state, $caller, $args $(, $peer)?).await
+    };
+}
+
 macro_rules! action_handlers {
-    ($($name:literal => ($variant:ident, $args:ty, $handler:ident, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? => $output:ty);)+) => {
+    ($($name:literal => ($variant:ident, $args:ty, $handler:tt, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? => $output:ty);)+) => {
         pub(crate) async fn execute_action(
             state: &Shared, caller: &Principal, transport: genehub_proto::TransportKind,
             action: genehub_proto::registry::NativeAction,
@@ -134,7 +149,7 @@ macro_rules! action_handlers {
                         super::rejected(ErrorCode::Forbidden, $denial)
                     } else)?
                     {
-                        let reply: Result<$output, ProtocolError> = super::$handler(state, caller, args $(, peer_arg!($scope, peer))?).await;
+                        let reply: Result<$output, ProtocolError> = action_value!($handler, state, caller, args $(, peer_arg!($scope, peer))?);
                         reply.and_then(action_body)
                     }
                 },)+
