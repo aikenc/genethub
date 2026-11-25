@@ -42,6 +42,7 @@ defineSpecialty(meta("hosted-lease-renewal", "A legal Hosted client retains its 
     await stack.page.evaluate(async id => {
       const m = (window as any).mc;
       await m.openTimeline(id, { onEvent(e: unknown) { m.events.push(e); }, onResync() { m.repairs++; } });
+      await m.watchTitles(id);
       m.id = m.client.logicalConnectionId;
     }, sessionId);
     await stack.rtc();
@@ -54,13 +55,13 @@ defineSpecialty(meta("hosted-lease-renewal", "A legal Hosted client retains its 
       const title = "lease-" + expected.length;
       expected.push(title);
       await act(stack.opened.client, "session.updateMeta", { sessionId, title });
-      await stack.page.waitForFunction(value => (window as any).mc.events.some((e: any) => e.event.type === "titleChanged" && e.event.title === value), title, { timeout: 12000 });
+      await stack.page.waitForFunction(value => (window as any).mc.titles.includes(value), title, { timeout: 12000 });
       await new Promise(r => setTimeout(r, 1000));
     }
     t.note(`crossedLease=true ticketsIssued=${stack.issued()}`);
     const renewed = stack.leases().some(lease => Date.parse(lease.expiresAt) > expiry && lease.receivedAt > expiry - 55000);
     t.assertions.assert(renewed, "continued access without a newly issued lease whose expiry advances");
-    const observed = await stack.page.evaluate(() => (window as any).mc.events.filter((e: any) => e.event.type === "titleChanged").map((e: any) => e.event.title));
+    const observed = await stack.page.evaluate(() => (window as any).mc.titles);
     t.assertions.assert(JSON.stringify(observed) === JSON.stringify(expected), "renewal lost, duplicated or reordered events on the original subscription");
     const retained = await stack.page.evaluate(() => {
       const m = (window as any).mc; return m.client.logicalConnectionId !== m.id && m.repairs > m.initialRepairs;
@@ -169,6 +170,11 @@ defineSpecialty(meta("both-paths-subscription", "An original subscription catche
   const stack = await openMultichannelBrowser(t);
   try {
     const sessionId = await t.flows.main.createBuiltinSession(stack.opened.client, stack.opened.workspaceId);
+    await t.flows.main.configureMockProvider(stack.opened.client, stack.opened.mock);
+    const send = async (text: string) => {
+      stack.opened.mock.script({ text: "received" });
+      await t.flows.main.sendPrompt(stack.opened.client, sessionId, text);
+    };
     await stack.page.evaluate(async id => {
       const m = (window as any).mc;
       await m.openTimeline(id, {
@@ -178,36 +184,39 @@ defineSpecialty(meta("both-paths-subscription", "An original subscription catche
           m.recoveredTitle = snapshot.summary.title;
         },
       });
+      await m.watchTitles(id);
       m.id = m.client.logicalConnectionId;
     }, sessionId);
     await stack.rtc();
     await stack.page.evaluate(() => (window as any).mc.client.readScope("workspace-list"));
     t.assertions.assert(await stack.page.evaluate(() => (window as any).mc.operations.some((o: any) => o.transport === "rtc" && o.outcome === "ok")), "ordinary business never used native RTC");
     await act(stack.opened.client, "session.updateMeta", {sessionId, title: "cursor-before-outage"});
-    await stack.page.waitForFunction(() => (window as any).mc.events.some((e: any) => e.event.title === "cursor-before-outage"), null, {timeout: 10000});
+    await stack.page.waitForFunction(() => (window as any).mc.titles.includes("cursor-before-outage"), null, {timeout: 10000});
     await stack.page.evaluate(() => { const m = (window as any).mc; m.id = m.client.logicalConnectionId; m.initialRepairs = m.repairs; m.events = []; });
     const before = stack.fabric.connections();
     stack.fabric.block(); await stack.cutRtc();
     await stack.page.waitForFunction(() => (window as any).mc.client.connectionState !== "ready", null, { timeout: 10000 });
     for (let n = 0; n < 10; n++) await act(stack.opened.client, "session.updateMeta", { sessionId, title: "outage-" + n });
-    t.assertions.assert(await stack.page.evaluate(() => !(window as any).mc.events.some((e: any) => e.event.title?.startsWith("outage-"))), "fault did not isolate both paths");
+    t.assertions.assert(await stack.page.evaluate(() => !(window as any).mc.titles.some((title: string) => title.startsWith("outage-"))), "fault did not isolate both paths");
     stack.fabric.unblock();
     await stack.page.waitForFunction(() => {
       const m = (window as any).mc;
-      return m.recoveredTitle === "outage-9" && m.repairs > m.initialRepairs;
+      return m.recoveredTitle === "outage-9" && m.repairs > m.initialRepairs && m.titles.at(-1) === "outage-9";
     }, null, { timeout: 25000 });
     const result = await stack.page.evaluate(() => {
       const m = (window as any).mc;
       return { replaced: m.id !== m.client.logicalConnectionId, repairs: m.repairs,
-        historicalEvents: m.events.filter((e: any) => e.event.type === "titleChanged" && e.event.title.startsWith("outage-")).length };
+        historicalEvents: m.titles.filter((title: string) => title.startsWith("outage-")).length };
     });
     t.assertions.assert(stack.fabric.connections() > before && result.replaced && result.repairs > 0, "the feed did not recover across a replacement endpoint");
-    t.assertions.assert(result.historicalEvents === 0, "the snapshot repeated offline mutations as live events");
-    await act(stack.opened.client, "session.updateMeta", { sessionId, title: "after-recovery" });
-    await stack.page.waitForFunction(() => (window as any).mc.events.some((e: any) => e.event.title === "after-recovery"), null, { timeout: 10000 });
-    t.assertions.assert(await stack.page.evaluate(() => (window as any).mc.events.filter((e: any) => e.event.title === "after-recovery").length === 1), "live publication after recovery was duplicated");
+    t.assertions.assert(result.historicalEvents === 1, "the scope replayed intermediate offline mutations");
+    await send("after-recovery");
+    await stack.page.waitForFunction(() => (window as any).mc.events.some((e: any) => e.event.type === "turnCompleted"), null, { timeout: 10000 });
+    t.assertions.assert(await stack.page.evaluate(() => (window as any).mc.events.filter((e: any) =>
+      e.event.type === "item" && e.event.item.type === "userMessage" && e.event.item.text === "after-recovery").length === 1),
+    "live input after recovery was duplicated or absent");
     await stack.page.evaluate(async id => { const m = (window as any).mc; await m.closeTimeline(id); m.events.length = 0; }, sessionId);
-    await act(stack.opened.client, "session.updateMeta", { sessionId, title: "after-unsubscribe" });
+    await send("after-unsubscribe");
     await stack.page.evaluate(() => (window as any).mc.client.readScope("workspace-list"));
     await new Promise(r => setTimeout(r, 500));
     t.assertions.assert(await stack.page.evaluate(() => (window as any).mc.events.length === 0), "recovered subscription ignored unsubscribe");
@@ -247,31 +256,18 @@ for (const rtc of [false, true]) {
       const id = await t.flows.main.createBuiltinSession(stack.opened.client, stack.opened.workspaceId);
       await stack.page.evaluate(async id => {
         const m = (window as any).mc;
-        m.observedTitles = [];
-        // A carrier change can deliver the event through cursor recovery.
-        // At cursor zero, recovery returns a snapshot instead of old events.
-        // Adopt both public sources, as the workbench session store does.
-        const handlers: Pick<import("@genehub/workbench/client").TimelineStreamRequest, "onEvent" | "onResync"> = {
-          onEvent(e) {
-            m.events.push(e);
-            if (e.event.type === "titleChanged") m.observedTitles.push(e.event.title);
-          },
-          onResync(snapshot: SessionSnapshot) {
-            m.repairs++;
-            const title = (snapshot as SessionSnapshot).summary.title;
-            if (title !== null) m.observedTitles.push(title);
-          },
-        };
-        const initial = await m.openTimeline(id, handlers);
-        const title = (initial.snapshot as SessionSnapshot).summary.title;
-        if (title !== null) m.observedTitles.push(title);
+        await m.openTimeline(id, {
+          onEvent(e: unknown) { m.events.push(e); },
+          onResync() { m.repairs++; },
+        });
+        await m.watchTitles(id);
       }, id);
       if (rtc) await stack.rtc();
       await act(stack.opened.client, "session.updateMeta", { sessionId: id, title: "authorized-event" });
-      await stack.page.waitForFunction(() => (window as any).mc.observedTitles.includes("authorized-event"), null, { timeout: 5000 }).catch(async error => {
+      await stack.page.waitForFunction(() => (window as any).mc.titles.includes("authorized-event"), null, { timeout: 5000 }).catch(async error => {
         const state = await stack.page.evaluate(() => {
           const m = (window as any).mc;
-          return { connection: m.client.connectionState, rtc: m.client.rtcState, repairs: m.repairs, titles: m.observedTitles, events: m.events.map((e: any) => e.event.type) };
+          return { connection: m.client.connectionState, rtc: m.client.rtcState, repairs: m.repairs, titles: m.titles, events: m.events.map((e: any) => e.event.type) };
         });
         throw new Error("authorized subscription title missing: " + JSON.stringify(state) + "; " + error);
       });
@@ -297,7 +293,7 @@ for (const rtc of [false, true]) {
       for (let n = 0; n < 3; n++) await act(stack.opened.client, "session.updateMeta", { sessionId: id, title: "denied-event-" + n });
       await new Promise(r => setTimeout(r, Math.max(1000, revokedAt + 19000 - Date.now())));
       t.assertions.assert(!existsSync(join(stack.opened.workspaceRoot, "revoked-effect")), "revoked running command still mutated disk");
-      t.assertions.assert(await stack.page.evaluate(() => !(window as any).mc.observedTitles.some((title: string) => title.startsWith("denied-event-"))), "revoked subscription delivered a new title through an event or snapshot");
+      t.assertions.assert(await stack.page.evaluate(() => !(window as any).mc.titles.some((title: string) => title.startsWith("denied-event-"))), "revoked subscription delivered a new title through an event or snapshot");
       t.assertions.assert(Array.isArray((await stack.opened.client.readScope("workspace-list"))), "revocation damaged the independent owner");
     } finally { await stack.stop(); }
   });
@@ -316,6 +312,7 @@ for (const useRtc of [false, true]) defineSpecialty({
     await stack.page.evaluate(async id => {
       const m = (window as any).mc;
       await m.openTimeline(id, { onEvent(e: unknown) { m.events.push(e); }, onResync() { m.repairs++; } });
+      await m.watchTitles(id);
       m.originalId = m.client.logicalConnectionId; m.states.length = 0;
     }, id);
     const initial = stack.issued(), expected: string[] = [];
@@ -334,14 +331,14 @@ for (const useRtc of [false, true]) defineSpecialty({
       t.assertions.assert(probe.states.every((s: string) => s === "ready"), "healthy renewal advertised connection loss: " + probe.states);
       const title = "continuous-" + expected.length; expected.push(title);
       await act(stack.opened.client, "session.updateMeta", { sessionId: id, title });
-      await stack.page.waitForFunction(title => (window as any).mc.events.some((e: any) => e.event.title === title), title, { timeout: 3000 });
+      await stack.page.waitForFunction(title => (window as any).mc.titles.includes(title), title, { timeout: 3000 });
       await new Promise(r => setTimeout(r, 200));
     }
     await new Promise(r => setTimeout(r, 1000));
     const actual = await stack.page.evaluate(() => {
       const m = (window as any).mc;
       return { retained: m.originalId === m.client.logicalConnectionId, repairs: m.repairs, states: m.states,
-        titles: m.events.filter((e: any) => e.event.type === "titleChanged").map((e: any) => e.event.title) };
+        titles: m.titles };
     });
     t.note(`tickets=${stack.issued() - initial} admittedEndpoints=${admitted.size} maxRpcMs=${Math.round(maxRpcMs)} events=${expected.length}`);
     t.assertions.assert(stack.issued() >= initial + 5 && admitted.size >= 6, "five actual authenticated replacement endpoints did not occur");

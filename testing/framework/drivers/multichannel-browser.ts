@@ -118,6 +118,16 @@ mc.openTimeline = async (sessionId, handlers, options) => {
   return {snapshot};
 };
 mc.closeTimeline = sessionId => { timelines.get(sessionId)?.abort(); timelines.delete(sessionId); };
+mc.watchTitles = async sessionId => {
+  mc.stopTitles?.();
+  mc.titles = [];
+  const scope = client.watchScope("session.summary", { query: { sessionId } });
+  mc.stopTitles = scope.subscribe(summary => {
+    const title = summary?.title;
+    if (title !== undefined && title !== mc.titles.at(-1)) mc.titles.push(title);
+  });
+  await scope.ready();
+};
 window.mc=mc;client.connect();
 `);
     await page.exposeFunction("connectionInput", async () => {

@@ -17,10 +17,6 @@ pub struct LiveReader {
 }
 
 impl LiveReader {
-    pub(crate) fn is_closed(&self) -> bool {
-        self.ready.has_changed().is_err()
-    }
-
     pub(crate) fn try_recv(&mut self) -> Option<Arc<SessionEvent>> {
         self.queue.lock().expect("live reader").pop_front()
     }
@@ -93,6 +89,7 @@ impl LiveFeed {
                 return true;
             }
             if queue.len() == self.capacity {
+                queue.clear();
                 return false;
             }
             let was_empty = queue.is_empty();
@@ -166,7 +163,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         })
         .await?;
     while let Some(update) = receiver.recv().await {
-        if receiver.is_closed() || !allowed() {
+        if !allowed() {
             break;
         }
         stream.write_message(update.as_ref()).await?;
@@ -182,7 +179,7 @@ mod tests {
     #[test]
     fn a_full_reader_is_detached_without_delaying_other_receivers() {
         let feed = LiveFeed::new(1024);
-        let (base, stalled) = feed.subscribe();
+        let (base, mut stalled) = feed.subscribe();
         let (_, mut current) = feed.subscribe();
         assert_eq!(base, 0);
         for index in 1..=1025 {
@@ -190,7 +187,8 @@ mod tests {
             assert!(feed.send(event.clone()).is_some());
             assert_eq!(*current.try_recv().unwrap(), event);
         }
-        assert!(stalled.is_closed());
+        assert!(stalled.ready.has_changed().is_err());
+        assert!(stalled.try_recv().is_none());
         assert_eq!(feed.revision(), 1025);
         assert!(feed.subscribe().1.try_recv().is_none());
     }

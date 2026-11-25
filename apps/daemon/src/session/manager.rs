@@ -3016,7 +3016,7 @@ impl SessionManager {
                 attachments: attachments.clone(),
                 origin: origin.clone(),
             };
-            let (title, saved) = {
+            let saved = {
                 let mut meta = live.meta.lock().await;
                 self.store.append_chat_items(
                     &meta.workspace_id, session_id, std::slice::from_ref(&item),
@@ -3031,19 +3031,15 @@ impl SessionManager {
                 } else {
                     None
                 };
-                if let Some(title) = &title {
-                    next.title = Some(title.clone());
+                if let Some(title) = title {
+                    next.title = Some(title);
                     next.updated_at_ms = now_ms();
                 }
-                let saved = live.commit_meta(&mut meta, next);
-                (title, saved)
+                live.commit_meta(&mut meta, next)
             };
             // The prompt is durable even when publishing its metadata failed.
             live.items.lock().await.append(item.id().into(), item.clone());
             saved?;
-            if let Some(title) = title {
-                live.publish(SessionEvent::TitleChanged { title }).await;
-            }
             item
         };
 
@@ -4486,7 +4482,7 @@ impl SessionManager {
             })
             .transpose()?;
         let live = self.live(session_id).await?;
-        let (summary, renamed) = {
+        let summary = {
             let mut meta = live.meta.lock().await;
             let confirmed = self.store.confirmed_metadata(&meta.catalog_ref());
             let known = confirmed.as_deref().unwrap_or(&meta);
@@ -4507,27 +4503,23 @@ impl SessionManager {
             if let Some(description) = description {
                 next.description = description;
             }
-            if let Some(title) = &title {
-                next.title = Some(title.clone());
+            if let Some(title) = title {
+                next.title = Some(title);
                 next.title_locked = true;
             }
             if let Some(archived) = patch.archived {
                 next.archived = archived;
             }
-            let renamed = (known.title != next.title).then_some(title).flatten();
             if known.title != next.title || known.title_locked != next.title_locked
                 || known.archived != next.archived || known.labels != next.labels
                 || known.description != next.description {
                 next.updated_at_ms = now_ms();
                 live.commit_meta(&mut meta, next)?;
-                (meta.summary(*live.status.lock().await), renamed)
+                meta.summary(*live.status.lock().await)
             } else {
-                (known.summary(*live.status.lock().await), None)
+                known.summary(*live.status.lock().await)
             }
         };
-        if let Some(title) = renamed {
-            let _ = live.events.send(SessionEvent::TitleChanged { title });
-        }
         Ok(summary)
     }
 
@@ -7190,8 +7182,8 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
             next.updated_at_ms = now_ms();
             if let Err(error) = live.commit_meta(&mut meta, next) {
                 tracing::warn!(error = %error, "failed to persist an agent title");
-                return None;
             }
+            return None;
         }
     }
     Some(event)
@@ -9773,13 +9765,11 @@ mod tests {
             title: Some("Fix the login redirect".into()),
             ..meta()
         });
-        let _ = apply(
-            &live,
-            SessionEvent::TitleChanged {
-                title: "  修复登录跳转  ".into(),
-            },
-        )
-        .await;
+        let (_, mut updates) = live.events.subscribe();
+        live.apply_update(SessionEvent::TitleChanged {
+            title: "  修复登录跳转  ".into(),
+        }).await;
+        assert!(updates.try_recv().is_none(), "metadata entered the live turn stream");
         assert_eq!(
             live.meta.lock().await.title.as_deref(),
             Some("修复登录跳转")

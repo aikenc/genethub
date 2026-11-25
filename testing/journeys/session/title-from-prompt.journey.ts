@@ -27,10 +27,8 @@ defineJourney(
       const stop = summary.subscribe(() => {});
       try {
         await summary.ready();
-        const events = await t.flows.main.attachEventLog(opened.client, sessionId);
         await t.flows.main.sendPrompt(opened.client, sessionId, "Fix the login redirect");
         await t.tools.waitUntil(() => summary.snapshot()?.title === "Fix the login redirect", 20_000);
-        await t.tools.waitUntil(() => events.some((item) => item.type === "titleChanged"), 20_000);
       } finally {
         stop();
       }

@@ -196,6 +196,20 @@ client.connect();
       await page.waitForFunction(() => (window as any).probe.events.some((e: any) => e.event.type === "turnCompleted"), null, { timeout: 10000 });
       t.assertions.assert((await page.locator("#events").innerText()).includes("turnCompleted"), "browser never rendered completion");
 
+      const sendMarker = async (text: string) => {
+        opened.mock.script({ text: "marker received" });
+        await t.flows.main.sendPrompt(opened.client, sessionId, text);
+      };
+      const seeMarker = async (text: string) => {
+        await sendMarker(text);
+        await page.waitForFunction(text => {
+          const events = (window as any).probe.events.map((row: any) => row.event);
+          const input = events.find((e: any) =>
+            e.type === "item" && e.item.type === "userMessage" && e.item.text === text);
+          return input && events.some((e: any) => e.type === "turnCompleted" && e.turnId === input.turnId);
+        }, text, { timeout: 10_000 }).catch(diagnosticFailure);
+      };
+
       // Reopening an existing conversation must load history AND remain live.
       const reopened = await page.evaluate(async (id) => {
         const p = (window as any).probe;
@@ -204,13 +218,11 @@ client.connect();
         return p.attach(id);
       }, sessionId);
       t.assertions.assert(reopened.snapshot.items.length > 0, "history snapshot missing");
-      await act(opened.client, "session.updateMeta", { sessionId, title: "after-reopen" });
-      await page.waitForFunction(() => (window as any).probe.events.some((e: any) => e.event.type === "titleChanged" && e.event.title === "after-reopen"));
+      await seeMarker("after-reopen");
       const beforeFallback = await page.evaluate(() => (window as any).probe.repairs.length);
       await page.evaluate(() => (window as any).probe.client.setRtcEnabled(false));
       await page.waitForFunction(offset => (window as any).probe.client.connectionState === "ready" && (window as any).probe.repairs.length > offset, beforeFallback, { timeout: 20000 });
-      await act(opened.client, "session.updateMeta", { sessionId, title: "after-fallback" });
-      await page.waitForFunction(() => (window as any).probe.events.some((e: any) => e.event.type === "titleChanged" && e.event.title === "after-fallback"));
+      await seeMarker("after-fallback");
 
       // A paused relay cannot stop events owned by an independent RTC endpoint.
       const beforeUpgrade = await page.evaluate(() => (window as any).probe.repairs.length);
@@ -220,8 +232,7 @@ client.connect();
       relay.process.kill("SIGSTOP");
       try {
         await page.evaluate(() => (window as any).probe.client.readScope("workspace-list"));
-        await act(opened.client, "session.updateMeta", { sessionId, title: "during-baseline-outage" });
-        await page.waitForFunction(() => (window as any).probe.events.some((e: any) => e.event.type === "titleChanged" && e.event.title === "during-baseline-outage"), null, { timeout: 10000 });
+        await seeMarker("during-baseline-outage");
         t.assertions.assert(await page.evaluate(() => (window as any).probe.client.connectionState === "ready"), "healthy RTC was lost with the relay");
       } finally {
         relay.process.kill("SIGCONT");
@@ -244,14 +255,15 @@ client.connect();
         return { catalog: Array.isArray(reply), state: p.client.connectionState };
       }).catch(diagnosticFailure);
       t.assertions.assert(afterFault.catalog && afterFault.state === "ready", "new connection did not recover ordinary RPC");
-      await act(opened.client, "session.updateMeta", { sessionId, title: "after-reconnect" });
-      await page.waitForFunction(() => (window as any).probe.events.some((e: any) => e.event.type === "titleChanged" && e.event.title === "after-reconnect"));
+      await seeMarker("after-reconnect");
       await page.evaluate(async (id) => {
         const p = (window as any).probe;
         p.detach(id);
         p.events.length = 0;
       }, sessionId);
-      await act(opened.client, "session.updateMeta", { sessionId, title: "while-unsubscribed" });
+      const completed = localEvents.filter(e => e.type === "turnCompleted").length;
+      await sendMarker("while-unsubscribed");
+      await t.tools.waitUntil(() => localEvents.filter(e => e.type === "turnCompleted").length > completed, 10_000);
       await page.evaluate(() => (window as any).probe.client.readScope("workspace-list"));
       const evidence = await page.evaluate(() => {
         const p = (window as any).probe;

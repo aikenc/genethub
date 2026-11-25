@@ -1,4 +1,3 @@
-import { openTimeline, closeTimeline } from "../../framework/drivers/client.ts";
 import { writeWorkspaceFile } from "../../framework/public.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { existsSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from "node:fs";
@@ -480,14 +479,14 @@ defineSpecialty(meta("subscriptions-isolated-under-loss", "Business resubscripti
     try {
       peer = await connect(t, o, link);
       const ids = await Promise.all([0, 1].map(() => t.flows.main.createBuiltinSession(o.client, o.workspaceId)));
-      const observed: string[][] = [[], []], resumed: Array<string | undefined> = [];
-      for (let n = 0; n < 2; n++) await openTimeline(peer, ids[n]!, {
-        onEvent(e) { if (e.event.type === "titleChanged") observed[n]!.push(e.event.title); },
-        onResync(snapshot) {
-          t.assertions.assert(snapshot.summary.id === ids[n], "recovery crossed sessions");
-          resumed[n] = snapshot.summary.title;
-        },
-      });
+      const observed: string[][] = [[], []];
+      const watches = ids.map(sessionId => peer!.watchScope("session.summary", { query: { sessionId } }));
+      const stop = watches.map((watch, n) => watch.subscribe(summary => {
+        t.assertions.assert(summary.id === ids[n], "recovery crossed sessions");
+        const titles = observed[n]!;
+        if (summary.title !== undefined && summary.title !== titles.at(-1)) titles.push(summary.title);
+      }));
+      await Promise.all(watches.map(watch => watch.ready()));
       for (const id of ids) await act(o.client, "session.updateMeta", {sessionId: id, title: "before-outage"});
       await t.tools.waitUntil(() => observed.every(events => events.includes("before-outage")), 5000);
       observed.forEach(events => { events.length = 0; });
@@ -497,10 +496,11 @@ defineSpecialty(meta("subscriptions-isolated-under-loss", "Business resubscripti
       }
       t.assertions.assert(observed.every(a => a.length === 0), "events bypassed blocked path");
       link.unblock();
-      await t.tools.waitUntil(() => resumed[0] === "0:5" && resumed[1] === "1:5", 15000);
+      await t.tools.waitUntil(() => observed[0]!.at(-1) === "0:5" && observed[1]!.at(-1) === "1:5", 15000);
       t.assertions.assert(link.connections() > connections, "business did not rebuild on a new physical connection");
-      t.assertions.assert(observed.every(events => events.length === 0), "settled history was replayed as live updates");
-      await closeTimeline(peer, ids[0]!);
+      t.assertions.assert(observed.every(events => events.length === 1), "settled updates were replayed individually");
+      observed.forEach(events => { events.length = 0; });
+      stop[0]!();
       await act(o.client, "session.updateMeta", { sessionId: ids[0]!, title: "forbidden-after-unsubscribe" });
       await act(o.client, "session.updateMeta", { sessionId: ids[1]!, title: "survivor" });
       await t.tools.waitUntil(() => observed[1]!.includes("survivor"), 5000);
