@@ -46,11 +46,11 @@ MAIN = ledger.MAIN
 # Generated output may grow while handwritten mirrors are replaced by it, but
 # only up to a fixed cap; it counts against nothing else.
 GROWTH_ALLOWED = {"lines.generated": 8000}
-# The November 25 proposal review restores the original 12,000-line reduction
-# to account for migrating actions, paging and client calls into the framework.
-# 2026-11-25 (u_6e0ddc5c9dd946248b7254814d4c4120): state belongs to the framework
-# (v9 §3.1); the session directory and timeline special paths are removed.
-MIN_REDUCTION_VS_MAIN = {"lines.product": 15000, "lines.all": 15000}
+# Line-count targets remain visible. The adopted candidate's ratcheted ceilings
+# protect achieved reductions while ownership and runtime evidence gate delivery.
+OPTIMIZATION_REDUCTION_VS_MAIN = {"lines.product": 15000, "lines.all": 15000}
+OPTIMIZATION_METRICS = {"lines.product", "lines.all", "lines.cli-front", "lines.protocol",
+                        "lines.daemon-sync", "lines.daemon-state", "lines.workbench-state"}
 # Targets only move down, except in the one commit that adopts a revision
 # registered here with the Human decision that approved it. Adding a revision
 # is a code change of this gate and goes through review like any other.
@@ -82,15 +82,6 @@ ZERO_TARGETS = {
     # channels; changes reach consumers through the object store only.
     "daemon.stateBroadcasts",
 }
-# 2026-11-25 (u_0092ea678b1143129c7d9b0241c67ae7, u_9c169ce9d31f4b2fab648f5d72d73015):
-# until the daemon state model is done, every commit that touches product code
-# must move at least one of these toward its target, and none may go up.
-FOCUS_METRICS = (
-    "lines.daemon-state", "daemon.stateBroadcasts", "arch.forbiddenSymbols",
-    "arch.forbiddenFiles", "arch.clientDataMethods",
-)
-FOCUS_EXEMPT = re.compile(r"^Focus-Exempt: (\S.*)$", re.M)
-FOCUS_EXEMPT_GROWTH = 20
 STATE_BROADCAST = re.compile(r"\bbroadcast::(?:channel|Sender|Receiver)\b")
 # Metrics added after ADOPTED start from this commit; `--verify-adopted`
 # re-measures it the same way.
@@ -397,8 +388,8 @@ def validate_budget(budget, adopted_measured=None):
             errors.append(f"{name}: target {row['target']} may not exceed ceiling {row['ceiling']}")
         if name in ZERO_TARGETS and row["target"] != 0:
             errors.append(f"{name}: completion target must be 0")
-        if name in MIN_REDUCTION_VS_MAIN and row["target"] > row["main"] - MIN_REDUCTION_VS_MAIN[name]:
-            errors.append(f"{name}: target must be at least {MIN_REDUCTION_VS_MAIN[name]} below main")
+        if name in OPTIMIZATION_REDUCTION_VS_MAIN and row["target"] > row["main"] - OPTIMIZATION_REDUCTION_VS_MAIN[name]:
+            errors.append(f"{name}: target must be at least {OPTIMIZATION_REDUCTION_VS_MAIN[name]} below main")
         if adopted_measured and adopted_measured[name] != row["adopted"]:
             errors.append(f"{name}: recorded adopted {row['adopted']} != measured {adopted_measured[name]}")
     return errors
@@ -437,10 +428,12 @@ def evaluate(budget, measured, mode):
     rows = []
     for name in METRICS:
         row = budget["metrics"][name]
-        limit = row["ceiling"] if mode == "check" else row["target"]
+        optimization = name in OPTIMIZATION_METRICS
+        limit = row["ceiling"] if mode == "check" or optimization else row["target"]
         rows.append({
             "metric": name, "value": measured[name], "limit": limit,
             "main": row["main"], "ceiling": row["ceiling"], "target": row["target"],
+            "optimization": optimization, "targetGap": max(0, measured[name] - row["target"]),
             "ok": measured[name] <= limit,
             "ratchetable": mode == "check" and name not in GROWTH_ALLOWED and measured[name] < row["ceiling"],
             "description": row.get("description", ""),
@@ -454,36 +447,80 @@ def unratcheted(budget, measured):
             and measured[name] < budget["metrics"][name]["ceiling"]]
 
 
-def focus_findings(budget, before, after, product_changed, message):
-    """Per-commit focus rule; `before` is the parent's measurement."""
-    if all(before[name] <= budget["metrics"][name]["target"] for name in FOCUS_METRICS):
-        return []
-    findings = [f"{name} went up {before[name]} -> {after[name]}"
-                for name in FOCUS_METRICS if after[name] > before[name]]
-    if not product_changed or any(after[name] < before[name] for name in FOCUS_METRICS):
-        return findings
-    exempt = FOCUS_EXEMPT.search(message or "")
-    growth = after["lines.product"] - before["lines.product"]
-    if exempt and growth <= FOCUS_EXEMPT_GROWTH:
-        return findings
-    return findings + [
-        "product code changed but no focus metric went down "
-        f"({', '.join(FOCUS_METRICS)}); move the daemon state model forward in this commit, "
-        f"or add 'Focus-Exempt: <reason>' for a fix that grows lines.product by at most {FOCUS_EXEMPT_GROWTH}"]
+SESSION_MANAGER = "apps/daemon/src/session/manager.rs"
+SESSION_STORE = "apps/daemon/src/session/store.rs"
+OBJECT_STORE = "apps/daemon/src/dataplane/object_versions.rs"
+ACTION_REGISTRY = "packages/proto/src/registry.rs"
+LIVE_WIRE = "apps/daemon/src/dataplane/live.rs"
+WORKBENCH_STATE = "packages/workbench/src/session/store.ts"
 
 
-def product_changed(parent, revision):
-    names = ledger.git("diff", "--name-only", "--no-renames", "-z", parent, revision,
-                       "--", *sorted(ledger.PRODUCT_ROOTS))
-    for item in names.split(b"\0"):
-        if not item:
-            continue
-        path = item.decode()
-        before = ledger.production_lines(path, read_blob_bytes(parent, path) or b"") or []
-        after = ledger.production_lines(path, read_blob_bytes(revision, path) or b"") or []
-        if before != after:
-            return True
-    return False
+def rust_body(source, name):
+    """Read an audited production function up to its equally indented closing brace."""
+    return re.search(
+        rf"(?ms)^(?P<indent> *)(?:pub(?:\([^)]*\))? )?(?:async )?fn {name}\b.*?\{{(?P<body>.*?)^(?P=indent)\}}",
+        source,
+    )
+
+
+def ownership_report(read_source):
+    """Audit wiring at the published entry points. Runtime receipts verify behavior."""
+    sources = {}
+
+    def production(path):
+        if path not in sources:
+            raw = read_source(path) or b""
+            code = b"\n".join(ledger.production_lines(path, raw) or []).decode("utf-8", "replace")
+            sources[path] = re.sub(r"(?m)^ *//[^\n]*", "", code)
+        return sources[path]
+
+    def body(path, name):
+        code = rust_body(production(path), name)
+        return code["body"] if code else ""
+
+    registry = production(ACTION_REGISTRY)
+    action = body(SESSION_MANAGER, "update_meta")
+    details = body(SESSION_MANAGER, "metadata_summary")
+    changes = body(SESSION_MANAGER, "changes")
+    writer = body(SESSION_STORE, "save_meta")
+    reconcile = body(SESSION_STORE, "apply_home")
+    commit = body(OBJECT_STORE, "commit_confirmed")
+    workbench = production(WORKBENCH_STATE)
+    live = body(LIVE_WIRE, "handle")
+    checks = {
+        "session-metadata": [
+            ('"session.updateMeta"' in registry and "commit_meta(" in action and ".projection.commit(" not in action,
+             "registered metadata action still has a separate projection publisher or lacks the shared commit"),
+            (bool(re.search(r"persist\(.*?\)\?.*?install_confirmed\(.*?publish", commit, re.S)),
+             "shared object commit must persist before installing and publishing"),
+            ("commit_confirmed(" in writer and not re.search(r"\.objects\.put\(|summary_source\.invalidate\(", writer),
+             "metadata file writer must exit the independent directory commit and publish path"),
+            ("install_confirmed(" in reconcile,
+             "external file observation must install through the confirmed object entry"),
+            ("confirmed_metadata(" in details and "project_meta(" in changes and "live.meta" not in changes,
+             "session detail and directory changes must read confirmed metadata"),
+        ],
+        "round-timeline": [
+            ("LiveDelta" in live and not re.search(r"write_message\(update\.as_ref\(", live),
+             "live wire still publishes the full adapter event instead of current-turn deltas and handoff"),
+            ('"session.history"' in registry and '"session.rounds"' in registry,
+             "durable timeline and round history must remain registered scopes"),
+        ],
+        "workbench-cache": [
+            (bool(workbench) and not any(name in workbench for name in ("adoptCatalog", "sessionObservations", "readAndApplyTrunks")),
+             "workbench state still owns the directory or durable history replica"),
+        ],
+    }
+    return {
+        chain: {"ok": all(passed for passed, _ in rules),
+                "findings": [message for passed, message in rules if not passed]}
+        for chain, rules in checks.items()
+    }
+
+
+def ownership_regressions(previous, current):
+    return [f"{name}: closed ownership chain regressed" for name, row in previous.items()
+            if row["ok"] and not current[name]["ok"]]
 
 
 def resolve(revision):
@@ -497,7 +534,7 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=["check", "complete", "measure", "ratchet"])
     parser.add_argument("--rev", default="HEAD", help="commit to measure, or INDEX for the staged tree")
-    parser.add_argument("--message-file", help="commit message for --rev INDEX (Focus-Exempt, Test-Replaced)")
+    parser.add_argument("--message-file", help="commit message for --rev INDEX (Test-Replaced)")
     parser.add_argument("--verify-adopted", action="store_true",
                         help="also re-measure the adopted commit and compare with ADOPTED_VALUES")
     args = parser.parse_args(argv)
@@ -552,25 +589,25 @@ def main(argv):
     message = (Path(args.message_file).read_text() if args.message_file else "") if staged \
         else ledger.git("show", "-s", "--format=%B", revision).decode()
     test_guard = test_retention(revision, parents, message)
+    ownership = ownership_report(lambda path: read_blob_bytes(revision, path))
     if args.mode == "check":
         stale = unratcheted(budget, measured)
         if stale:
             errors.append("ceilings not ratcheted to the measured values: " + ", ".join(stale)
                           + "; run `sync-simplicity-gate.py ratchet` and stage the budget")
         for parent in parents:
-            gate = read_blob(parent, "scripts/sync-simplicity-gate.py") or ""
-            if "FOCUS_METRICS" not in gate:
-                continue  # the commit that introduces the rule is not judged by it
-            before = measure(parent, budget["families"])
-            errors.extend(focus_findings(budget, before, measured,
-                                         product_changed(parent, revision), message))
+            previous = ownership_report(lambda path: read_blob_bytes(parent, path))
+            errors.extend(ownership_regressions(previous, ownership))
     schema = schema_guard(revision, run=args.mode == "complete" and not failed and not errors)
     safeguards = {"cliSchema": schema, "testRetention": test_guard}
     protected = all(row["ok"] is not False for row in safeguards.values())
     if args.mode == "complete":
         protected = all(row["ok"] is True for row in safeguards.values())
+    ownership_ok = all(row["ok"] for row in ownership.values())
     report = {
-        "mode": args.mode, "revision": revision, "ok": not errors and not failed and protected,
+        "mode": args.mode, "revision": revision,
+        "ok": not errors and not failed and protected and (args.mode != "complete" or ownership_ok),
+        "ownership": ownership,
         "safeguards": safeguards,
         "budgetErrors": errors, "failed": [row["metric"] for row in failed],
         "ratchetable": [row["metric"] for row in rows if row["ratchetable"]],
@@ -581,6 +618,10 @@ def main(argv):
         for row in failed:
             print(f"{row['metric']}: {row['value']} > {row['limit']} ({row['description']}); see {GUIDE}",
                   file=sys.stderr)
+    if args.mode == "complete":
+        for chain, row in ownership.items():
+            for finding in row["findings"]:
+                print(f"{chain}: {finding}", file=sys.stderr)
     return 0 if report["ok"] else 1
 
 

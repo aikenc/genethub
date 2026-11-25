@@ -19,7 +19,7 @@ const requiredChecksByStage = {
   R2: ["decision"],
   E0: ["boundary", "physical"],
   E1: ["team-baseline"],
-  S: ["simplicity", "single-definition", "generic-cli", "schema", "test-retention", "guide"],
+  S: ["simplicity", "single-definition", "generic-cli", "schema", "test-retention", "guide", "ownership"],
   Delivery: ["dev3"],
 };
 // Items judged by the simplicity gate rather than by test runs.
@@ -33,6 +33,24 @@ const simplicityItems = {
   "S-generic-cli": ["cli.requestConstructions", "cli.replyMatches", "protocol.requestNames", "protocol.callNames",
     "daemon.cursorCodecs"],
 };
+
+const ownershipCases = {
+  "session-metadata": [
+    "specialty.daemon.session-metadata.confirmed-commit",
+    "specialty.daemon.cached-catalog.background-reconciliation",
+  ],
+  "round-timeline": [
+    "journey.session.reconnect-replays-gap",
+    "journey.session.gap-older-than-window",
+    "specialty.connectivity.paused-consumers-preserve-liveness",
+  ],
+  "workbench-cache": [
+    "specialty.page-experience.catalog-cache.browser-restart",
+    "specialty.connectivity.directory-confirmation-before-history",
+    "specialty.connectivity.retired-directory-page-recovery",
+  ],
+};
+const requiredOwnershipCases = [...new Set(Object.values(ownershipCases).flat())];
 
 const protectionItems = { "S-schema": "cliSchema", "S-test-retention": "testRetention" };
 
@@ -87,7 +105,7 @@ export function checksFromPolicy(policy) {
       if (!ids.has(`${stage}-${name}`)) throw Error(`missing required acceptance item: ${stage}-${name}`);
     }
   }
-  const boundaries = { "P0-retirement": "static", "Delivery-dev3": "delivery", "S-guide": "cases",
+  const boundaries = { "P0-retirement": "static", "Delivery-dev3": "delivery", "S-guide": "cases", "S-ownership": "cases",
     ...Object.fromEntries(Object.keys(simplicityItems).map(id => [id, "simplicity"])),
     ...Object.fromEntries(Object.keys(protectionItems).map(id => [id, "protection"])) };
   for (const item of policy.requirements) {
@@ -96,6 +114,11 @@ export function checksFromPolicy(policy) {
     if (!expected && ["static", "delivery", "simplicity", "protection"].includes(item.check)) {
       throw Error(`acceptance item ${item.id} requires its own evidence`);
     }
+  }
+  const ownership = policy.requirements.find(item => item.id === "S-ownership");
+  if (ownership.cases.length !== requiredOwnershipCases.length ||
+      !requiredOwnershipCases.every(id => ownership.cases.includes(id))) {
+    throw Error("S-ownership requires the exact ownership and recovery cases");
   }
   const guide = policy.requirements.find(item => item.id === "S-guide");
   if (!/^[a-f0-9]{40}$/.test(guide.auditRevision ?? "") ||
@@ -180,6 +203,18 @@ export function evaluateCompletion(checks, { candidate, staticReport, simplicity
     }
     if (id === "S-guide" && !guideAudit?.ok) {
       return { ...base, state: guideAudit ? "失败" : "缺证据", audit: guideAudit };
+    }
+    if (id === "S-ownership") {
+      const report = simplicityReport?.mode === "complete" && simplicityReport.ownership;
+      const chains = Object.entries(ownershipCases).map(([chain, cases]) => ({
+        chain, staticOk: report?.[chain]?.ok === true,
+        findings: report?.[chain]?.findings ?? ["缺少生产代码审计"],
+        missing: cases.filter(id => !evidence.some(run => run.cases.has(id))),
+        runs: evidence.filter(run => cases.some(id => run.cases.has(id))).map(run => run.run),
+      }));
+      const state = mixed || chains.some(chain => !chain.staticOk) ? "失败"
+        : chains.some(chain => chain.missing.length) ? "缺证据" : "通过";
+      return { ...base, state, chains, ...(mixed ? { reason: "提供的测试回执来自不同制品" } : {}) };
     }
     if (mixed) return { ...base, state: "失败", reason: "提供的测试回执来自不同制品" };
     const missing = item.cases.filter(id => !evidence.some(run => run.cases.has(id)));

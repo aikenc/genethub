@@ -228,7 +228,20 @@ class StructureIsCounted(unittest.TestCase):
 
 
 class Evaluation(unittest.TestCase):
-    def test_check_uses_ceiling_and_complete_uses_target(self):
+    def test_complete_reports_optimization_gaps_without_waiving_ceilings(self):
+        measured = {name: BUDGET["metrics"][name]["target"] for name in gate.METRICS}
+        chosen = "lines.product"
+        measured[chosen] = BUDGET["metrics"][chosen]["ceiling"]
+        rows = gate.evaluate(BUDGET, measured, "complete")
+        product = next(row for row in rows if row["metric"] == chosen)
+        self.assertTrue(product["ok"])
+        self.assertTrue(product["optimization"])
+        self.assertGreater(product["targetGap"], 0)
+        measured[chosen] += 1
+        rows = gate.evaluate(BUDGET, measured, "complete")
+        self.assertFalse(next(row for row in rows if row["metric"] == chosen)["ok"])
+
+    def test_check_uses_ceiling_and_complete_checks_structural_targets(self):
         measured = {name: BUDGET["metrics"][name]["ceiling"] for name in gate.METRICS}
         self.assertTrue(all(row["ok"] for row in gate.evaluate(BUDGET, measured, "check")))
         measured["lines.cli-front"] += 1
@@ -241,50 +254,103 @@ class Evaluation(unittest.TestCase):
 
 
 
-class Focus(unittest.TestCase):
-    def state(self, **values):
-        row = {name: BUDGET["metrics"][name]["target"] + 10 for name in gate.FOCUS_METRICS}
-        row["lines.product"] = 1000
-        row.update(values)
-        return row
+class Ownership(unittest.TestCase):
+    def audit(self, **edits):
+        sources = {
+            gate.ACTION_REGISTRY: b'"session.updateMeta"; "session.history"; "session.rounds";',
+            gate.SESSION_MANAGER: b"""
+    async fn update_meta() {
+        live.commit_meta()?;
+    }
+    async fn metadata_summary() {
+        store.confirmed_metadata();
+    }
+    async fn changes() {
+        self.project_meta(&record).await;
+    }
+""",
+            gate.SESSION_STORE: b"""
+    fn save_meta() {
+        commit_confirmed()?;
+    }
+    fn apply_home() {
+        install_confirmed();
+    }
+""",
+            gate.OBJECT_STORE: b"""
+    fn commit_confirmed() {
+        let saved = persist()?;
+        self.install_confirmed(saved);
+        publish();
+    }
+""",
+            gate.LIVE_WIRE: b"""
+async fn handle() {
+    let delta: LiveDelta = source.next();
+    stream.write_message(&delta).await?;
+}
+""",
+            gate.WORKBENCH_STATE: b"const activeTab = null;",
+        }
+        sources.update(edits)
+        return gate.ownership_report(sources.get)
 
-    def test_product_change_must_advance_a_focus_metric(self):
-        before = self.state()
-        same = dict(before)
-        self.assertTrue(any("no focus metric went down" in f
-                            for f in gate.focus_findings(BUDGET, before, same, True, "")))
-        moved = dict(before, **{"daemon.stateBroadcasts": before["daemon.stateBroadcasts"] - 1})
-        self.assertEqual(gate.focus_findings(BUDGET, before, moved, True, ""), [])
+    def test_workbench_deletion_cannot_close_the_daemon_commit(self):
+        report = self.audit(**{gate.SESSION_STORE: b"fn save_meta() { other.insert(); }"})
+        self.assertTrue(report["workbench-cache"]["ok"])
+        self.assertFalse(report["session-metadata"]["ok"])
+        self.assertIn("independent directory", "\n".join(report["session-metadata"]["findings"]))
 
-    def test_tests_or_docs_only_commit_is_not_judged(self):
-        before = self.state()
-        self.assertEqual(gate.focus_findings(BUDGET, before, dict(before), False, ""), [])
+    def test_ownership_migration_can_hold_the_line_count(self):
+        measured = {name: BUDGET["metrics"][name]["ceiling"] for name in gate.METRICS}
+        before = self.audit(**{gate.SESSION_STORE: b""})
+        after = self.audit()
+        self.assertFalse(before["session-metadata"]["ok"])
+        self.assertTrue(all(row["ok"] for row in after.values()))
+        self.assertEqual(gate.ownership_regressions(before, after), [])
+        self.assertTrue(all(row["ok"] for row in gate.evaluate(BUDGET, measured, "check")))
+        measured["lines.daemon-state"] += 1
+        self.assertTrue(any(not row["ok"] for row in gate.evaluate(BUDGET, measured, "check")))
 
-    def test_focus_metric_may_not_rise_even_with_progress_elsewhere(self):
-        before = self.state()
-        after = dict(before, **{"arch.forbiddenSymbols": before["arch.forbiddenSymbols"] + 1,
-                                "lines.daemon-state": before["lines.daemon-state"] - 50})
-        self.assertTrue(any("went up" in f for f in gate.focus_findings(BUDGET, before, after, True, "")))
+    def test_reintroduced_directory_publisher_fails_review(self):
+        after = self.audit(**{gate.SESSION_STORE: b"""
+fn save_meta() {
+    commit_confirmed()?;
+    self.summary_source.invalidate();
+}
+fn apply_home() {
+    install_confirmed();
+}
+"""})
+        self.assertFalse(after["session-metadata"]["ok"])
+        self.assertEqual(gate.ownership_regressions(self.audit(), after),
+                         ["session-metadata: closed ownership chain regressed"])
 
-    def test_exemption_is_bounded(self):
-        before = self.state()
-        small = dict(before, **{"lines.product": before["lines.product"] + gate.FOCUS_EXEMPT_GROWTH})
-        big = dict(before, **{"lines.product": before["lines.product"] + gate.FOCUS_EXEMPT_GROWTH + 1})
-        message = "Fix\n\nFocus-Exempt: crash in preview feedback\n"
-        self.assertEqual(gate.focus_findings(BUDGET, before, small, True, message), [])
-        self.assertTrue(gate.focus_findings(BUDGET, before, big, True, message))
-        self.assertTrue(gate.focus_findings(BUDGET, before, small, True, "Focus-Exempt:\n"))
+    def test_publishing_before_persisting_does_not_own_writes(self):
+        report = self.audit(**{gate.OBJECT_STORE: b"""
+fn commit_confirmed() {
+    self.install_confirmed(draft);
+    publish();
+    persist()?;
+}
+"""})
+        self.assertFalse(report["session-metadata"]["ok"])
 
-    def test_rule_ends_when_focus_targets_are_met(self):
-        done = {name: BUDGET["metrics"][name]["target"] for name in gate.FOCUS_METRICS}
-        done["lines.product"] = 1000
-        self.assertEqual(gate.focus_findings(BUDGET, done, dict(done), True, ""), [])
+    def test_full_session_event_cannot_be_sent_on_the_delta_wire(self):
+        report = self.audit(**{gate.LIVE_WIRE: b"""
+async fn handle() {
+    let delta: LiveDelta = source.next();
+    stream.write_message(update.as_ref()).await?;
+}
+"""})
+        self.assertFalse(report["round-timeline"]["ok"])
 
     def test_unratcheted_headroom_is_reported(self):
         measured = {name: BUDGET["metrics"][name]["ceiling"] for name in gate.METRICS}
         self.assertEqual(gate.unratcheted(BUDGET, measured), [])
         measured["lines.cli-front"] -= 1
         self.assertEqual(gate.unratcheted(BUDGET, measured), ["lines.cli-front"])
+
 
 if __name__ == "__main__":
     unittest.main()

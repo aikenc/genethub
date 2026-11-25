@@ -177,3 +177,27 @@ test("the development guide needs an audited diff and the exact runtime case", (
   assert.equal(evaluate([...runs, actual], { ...evidence, guideAudit: undefined }, suite).local.ok, false);
   assert.equal(evaluate([...runs, actual], evidence, suite).local.ok, true);
 });
+
+test("every ownership chain needs source wiring and the exact candidate's receipts", () => {
+  const policy = JSON.parse(readFileSync(new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url), "utf8"));
+  const ownership = checksFromPolicy(policy).find(item => item.id === "S-ownership");
+  const incomplete = policy.requirements.map(item => item.id === ownership.id ? { ...item, cases: item.cases.slice(1) } : item);
+  assert.throws(() => checksFromPolicy({ ...policy, requirements: incomplete }), /exact ownership/);
+
+  const cases = ownership.cases.map((caseId, index) => run(`owner-${index}`, caseId));
+  const sourceReport = Object.fromEntries(["session-metadata", "round-timeline", "workbench-cache"].map(
+    chain => [chain, { ok: true, findings: [] }],
+  ));
+  const assess = (runs, ownership = sourceReport) => evaluate(runs, {
+    localCases: [],
+    simplicityReport: { mode: "complete", ownership },
+  }, [checksFromPolicy(policy).find(item => item.id === "S-ownership")]);
+
+  assert.equal(assess(cases).local.ok, true);
+  const missing = assess(cases.slice(1));
+  assert.equal(missing.local.ok, false);
+  assert.equal(missing.results[0].chains[0].missing.length, 1);
+  const old = assess(cases, { ...sourceReport, "session-metadata": { ok: false, findings: ["independent publisher"] } });
+  assert.equal(old.local.ok, false);
+  assert.deepEqual(old.results[0].chains[0].findings, ["independent publisher"]);
+});
