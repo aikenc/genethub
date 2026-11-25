@@ -79,6 +79,7 @@ shell           → stream shell.run
 | --- | --- |
 | 退出码 0/2/3/4、信封 `genet.cli/v1`、错误 `code`/`retryable` | 通用输出层统一产生 |
 | 团队模板用到的命令与字段：`space open`、`workspace list`、`session list/get/send/rounds/narrative/describe/archive/interrupt`、`process list`、`hook list`、`agent list/run`、`context`、`shell --machine` | 别名行逐字段投影；用现有 `testing/specialties/cli` 与团队用例做逐字节对照 |
+| `agent run --session <id> --since-seq <n>` 保留参数、schema 与信封，断线后明确返回 `reset` 并按已确认轮次续读 | 从同步历史读取轮次，再跟随当前实时流。用真实远端 CLI 验证无遗漏、无重复 |
 | 分页游标只在同一机器复用 | 续接令牌由 daemon 绑定身份 |
 | 密钥不出现在 stdout 和 URL | 转发层不接触凭据，沿用 `/cli` 证明 |
 
@@ -88,14 +89,14 @@ shell           → stream shell.run
 
 | 指标（简化预算） | 主干 | `00e1c613` | 目标 |
 | --- | ---: | ---: | ---: |
-| `lines.cli-front` | 10,790 | 10,890 | ≤ 6,300（2026-11-25；原 4,000，11-24 曾改为 7,550） |
+| `lines.cli-front` | 10,790 | 10,890 | 6,300（优化目标，见落地方案 §9.5） |
 | `cli.requestConstructions` | 91 | 92 | 0 |
 | `cli.replyMatches` | 131 | 133 | 0 |
 | `registry.handwrittenTables`（含 `COMMAND_NAMES`） | 1 | 2 | 0 |
 
-原 4,000 行漏算了 `genet schema` 的参数说明与约束（第 4 节合同，必须保留），11-24 又把对话、文件、RPC 载体和游标编解码当成必须保留，定成 7,550 行。11-25 定为 6,300 行：对话和文件走通用流（`stream`），RPC 载体只剩一套 exchange，游标由 daemon 生成、CLI 原样回传（`daemon.cursorCodecs` 为 0）。
+原 4,000 行漏算了 `genet schema` 的参数说明与约束（第 4 节合同，必须保留），11-24 又把对话、文件、RPC 载体和游标编解码当成必须保留，定成 7,550 行。6,300 行用于测量进一步的合并空间：对话和文件走通用流（`stream`），RPC 载体只剩一套 exchange，游标由 daemon 生成、CLI 原样回传（`daemon.cursorCodecs` 为 0）。
 
-“CLI 很薄、本质是协议转发”以结构指标判定：手写 `Request::`/`Reply::` 为 0，无手写命令名表，别名行不含分支或业务判断（第 3 节）。行数只约束不反弹。参数说明与约束写在别名行的字段定义里，不得为省行数删除。
+“CLI 很薄、本质是协议转发”以结构指标判定：手写 `Request::`/`Reply::` 为 0，无手写命令名表，别名行不含分支或业务判断（第 3 节）。已实现的减量继续由回退门保护，绝对行数目标按[落地方案 §9.5](sync-kernel-landing-20261115.md#95-整仓简化目标)切换。参数说明与约束写在别名行的字段定义里，不得为省行数删除。
 
 `scripts/sync-simplicity-gate.py check` 在 CI 里保证这些指标只降不升；整案门禁的 `S-generic-cli` 只在全部达到目标时通过。
 
