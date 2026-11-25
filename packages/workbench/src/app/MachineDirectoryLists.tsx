@@ -39,17 +39,15 @@ function ancestorsFirst(workspaces: WorkspaceInfo[]) {
   return [...workspaces].sort((left, right) => depth(left) - depth(right));
 }
 
-export function MachineDirectoryLists({ connections, directory:sharedDirectory, endpoint, section, open, hidden, onOpen, onNewSession, onAddProject, onSources }: {
-  connections: MachineConnections; directory:MachineSummaryDirectory; endpoint: Endpoint; section: "sessions" | "projects";
+export function MachineDirectoryLists({ connections, directory:sharedDirectory, view: directory, endpoint, section, open, hidden, onOpen, onNewSession, onAddProject }: {
+  connections: MachineConnections; directory:MachineSummaryDirectory; view: SummaryDirectory; endpoint: Endpoint; section: "sessions" | "projects";
   open: boolean; hidden: boolean;
   onOpen(machine: Target, sessionId?: string, workspaceId?: string, signal?: AbortSignal): Promise<void>;
-  onSources?(sources: MachineSummary[]): void;
   onNewSession(machine?: Target, workspaceId?: string): void; onAddProject(machine?: Target): void;
 }) {
   const client = useWorkbench(state => state.client), connection = useWorkbench(state => state.connection);
   const activeId = useWorkbench(state => state.activeSessionId);
   useConversationLocalChanges(); useProjectPreferences(); useSessionPreferences();
-  const [directory, setDirectory] = useState<SummaryDirectory>({ sources: [], checked: 0, complete: false });
   const [machineId, setMachineId] = useState("");
   const [searching, setSearching] = useState(false);
   const [views, setViews] = useState<ListViews>(initialListViews);
@@ -85,8 +83,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   }, [sharedDirectory]);
   useEffect(() => {
     mounted.current = true; initialized.current = false;
-    const stop = sharedDirectory.subscribe(value => {if (mounted.current) setDirectory(value);});
-    return () => { mounted.current = false; navigationController.current?.abort(); stop(); };
+    return () => { mounted.current = false; navigationController.current?.abort(); };
   }, [sharedDirectory]);
   useEffect(() => {
     if ((!client?.identity && connection !== "closed") || initialized.current) return;
@@ -127,7 +124,6 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   }, [directory, sharedDirectory, refresh]);
   useEffect(() => { setSelection(new Set()); setConfirming(false); }, [machineId, query, filter, projectFilter, section, includeArchived]);
   const sources = directory.sources;
-  useEffect(() => { onSources?.(sources); }, [sources, onSources]);
   useEffect(() => { for (const row of directory.sources) if (fresh(row)) initializeReplyReads(row.target.deviceHandle ?? row.target.id, row.sessions); }, [directory]);
   const selectedSources = sources.filter(row => !machineId || row.target.id === machineId);
   const run = async (action: () => Promise<unknown>) => {

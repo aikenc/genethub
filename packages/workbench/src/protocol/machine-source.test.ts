@@ -15,9 +15,13 @@ describe("machine source identity", () => {
       openTarget: async () => { throw new Error("an unopened directory should not dial"); },
     });
     const directory = new MachineSummaryDirectory(pool);
+    const initial = directory.snapshot();
+    expect(directory.snapshot()).toBe(initial);
     try {
       const result = await directory.refresh({ sourceIds: new Set() });
       expect(result.sources.map(row => row.target.id)).toEqual(["shared-spelling", "paired-route"]);
+      expect(directory.snapshot()).toBe(result);
+      expect(directory.value).toBe(result);
     } finally {
       directory.close();
       pool.close();

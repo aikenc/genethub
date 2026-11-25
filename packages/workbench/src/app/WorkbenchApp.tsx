@@ -3,7 +3,7 @@ import { DetailBackButton } from "../ui/ListLayout";
 import { WORKBENCH_SPLIT_WIDTH } from "../ui/breakpoints";
 import "../ui/entity-lists.css";
 import { usePageNavigation } from "./usePageNavigation";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type {
   ForkTransfer,
   ForkTarget,
@@ -55,7 +55,7 @@ import {
   normalizeAgentPreferences,
   resolveTagRoute,
 } from "../session/capability-preferences";
-import { MachineSummaryDirectory, type MachineSummary } from "../workspace/directory";
+import { MachineSummaryDirectory } from "../workspace/directory";
 import { SessionCoordination } from "../session/SessionCoordination";
 import { MachineDirectoryLists } from "./MachineDirectoryLists";
 import { ToolsMenu } from "../shell/ToolsMenu";
@@ -235,7 +235,7 @@ export function App({
     update(); media?.addEventListener?.("change", update);
     return () => media?.removeEventListener?.("change", update);
   }, [connections]);
-  const [draftSources, setDraftSources] = useState<MachineSummary[]>([]);
+  const directoryView = useSyncExternalStore(directory.subscribe, directory.snapshot, directory.snapshot);
   const [draftChooser, setDraftChooser] = useState(false);
   const [pendingProject, setPendingProject] = useState<{ machineId: string; workspaceId?: string | null; addProject?: boolean; newDraft?: boolean; localId?: string } | null>(null);
   const [pendingJumpSession, setPendingJumpSession] = useState<string | null>(null);
@@ -928,7 +928,7 @@ export function App({
           }
           setSection(next);
         }} />
-        <MachineDirectoryLists connections={connections} directory={directory}
+        <MachineDirectoryLists connections={connections} directory={directory} view={directoryView}
           endpoint={endpoint} section={section === "spaces" ? "projects" : "sessions"}
           open={sessionsOpen} hidden={sidebarHidden || !["sessions", "spaces"].includes(section) || section === "sessions" && !showChat}
           onOpen={async (machine, sessionId, workspaceId, signal) => {
@@ -953,7 +953,7 @@ export function App({
               else if (workspaceId) setPendingProject({ machineId: lease.client.identity!.machineId, workspaceId });
               if (!signal?.aborted) { rootNextPage(); setSessionsOpen(false); setSection(sessionId ? "sessions" : "spaces"); }
             } finally { lease.release(); }
-          }} onNewSession={beginDraft} onSources={setDraftSources}
+          }} onNewSession={beginDraft}
           onAddProject={machine => {
             if (!machine || machine.deviceHandle === useWorkbench.getState().client?.identity?.machineId) { expertCreator.current?.open(); return; }
             void connections.acquire(machine).then(lease => {
@@ -1066,7 +1066,7 @@ export function App({
                             try { setDraftChooser(false); pickTarget(machine,lease.endpoint); setPendingProject({machineId:lease.client.identity!.machineId,workspaceId:id}); rootNextPage(); setSection("spaces"); setSessionsOpen(false); }
                             finally { lease.release(); }
                           }).catch(error => useWorkbench.setState({notice:error instanceof Error ? error.message : String(error)}));
-                        }} draftPicker={draftChooser} sources={draftSources} onPickDraftProject={(machine,id) => beginDraft(machine,id,true)} host={host} endpoint={endpoint} surface={overviewSurface} onSurface={setOverviewSurface} onBack={backPage} nested={nested} />
+                        }} draftPicker={draftChooser} sources={directoryView.sources} onPickDraftProject={(machine,id) => beginDraft(machine,id,true)} host={host} endpoint={endpoint} surface={overviewSurface} onSurface={setOverviewSurface} onBack={backPage} nested={nested} />
                       ) : (
                         // Anchors the transcript's own furniture — the fade at
                         // its cut edge, the way back to the newest message — to

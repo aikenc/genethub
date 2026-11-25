@@ -42,10 +42,7 @@ const row = {
 
 const prefer = vi.fn();
 const directory = {
-  subscribe: (listener: (value: unknown) => void) => {
-    listener({sources: [row], checked: 1, complete: true});
-    return () => {};
-  }, refresh: vi.fn(async () => {}), nextRetry: () => undefined,
+  refresh: vi.fn(async () => {}), nextRetry: () => undefined,
   // Main's directory keeps preferred sources' live subscriptions first.
   prefer,
 } as unknown as MachineSummaryDirectory;
@@ -71,8 +68,9 @@ beforeEach(() => {
 
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
-function renderList(section: "sessions" | "projects", source = directory) {
-  return render(<MachineDirectoryLists connections={connections} directory={source}
+function renderList(section: "sessions" | "projects", sources = [row]) {
+  return render(<MachineDirectoryLists connections={connections} directory={directory}
+    view={{ sources, checked: sources.length, complete: true }}
     endpoint={host} section={section} open hidden={false}
     onOpen={onOpen} onNewSession={onNewSession} onAddProject={onAddProject} />);
 }
@@ -101,13 +99,7 @@ describe("project rows", () => {
     const local = { ...row, workspaces: [front, plain], sessions: [teamSession, timestamp("s_newer", plain.id, 4_000)] };
     const remote = { ...row, target: { ...row.target, id: "m2", deviceHandle: "m2", label: "远程" },
       workspaces: [workspace(root.id, "remote")], sessions: [timestamp("s_remote", root.id, 20_000)] };
-    renderList("projects", {
-      ...directory,
-      subscribe: listener => {
-        listener({ sources: [local, remote], checked: 2, complete: true });
-        return () => {};
-      },
-    } as MachineSummaryDirectory);
+    renderList("projects", [local, remote]);
     expect(screen.getAllByRole("region", { name: /^项目 (XWorld-hy|dev-ui)$/ }).map(item => item.getAttribute("aria-label")))
       .toEqual(["项目 dev-ui", "项目 XWorld-hy"]);
   });

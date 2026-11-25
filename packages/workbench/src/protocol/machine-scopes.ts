@@ -47,6 +47,7 @@ export abstract class MachineScopeSet<Row extends ScopeSource, View> {
   private rotation = 0;
   private preferred = new Set<string>();
   private observers = new Set<(view: View) => void>();
+  private publishedView?: View;
 
   constructor(source: MachineSource | MachineConnections, private readonly options: Observation) {
     this.ownsConnections = !(source instanceof MachineConnections);
@@ -66,14 +67,15 @@ export abstract class MachineScopeSet<Row extends ScopeSource, View> {
   protected unbound(_client: Client): void {}
   protected published(_view: View): void {}
 
-  get value(): View { return this.view(); }
+  snapshot = (): View => this.publishedView ??= this.view();
+  get value(): View { return this.snapshot(); }
   prefer(ids: Iterable<string>): void { this.preferred = new Set(ids); }
 
-  subscribe(observer: (value: View) => void): () => void {
+  subscribe = (observer: (value: View) => void): (() => void) => {
     this.observers.add(observer);
-    observer(this.view());
+    observer(this.snapshot());
     return () => this.observers.delete(observer);
-  }
+  };
   nextRetry(): number | undefined {
     let next: number | undefined;
     for (const row of this.rows) {
@@ -145,7 +147,7 @@ export abstract class MachineScopeSet<Row extends ScopeSource, View> {
   }
 
   protected emit(): View {
-    const value = this.view();
+    const value = this.publishedView = this.view();
     if (!this.disposed) {
       for (const observer of [...this.observers]) {
         try { observer(value); } catch { this.diagnostic("summary.observer", "failed"); }
@@ -177,6 +179,7 @@ export abstract class MachineScopeSet<Row extends ScopeSource, View> {
     this.observers.clear();
     for (const row of this.rows) this.stop(row);
     this.rows = [];
+    this.publishedView = undefined;
     this.unbind();
     if (this.ownsConnections) this.connections.close();
   }
@@ -282,7 +285,7 @@ export abstract class MachineScopeSet<Row extends ScopeSource, View> {
         this.directoryDenied = true;
         this.diagnostic("summary.directory", "denied");
         this.revoke();
-        return this.view();
+        return this.snapshot();
       }
       throw error;
     } finally {
