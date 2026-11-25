@@ -1,5 +1,5 @@
+import { readSessionPage, type SessionPage } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
-import type { SessionPageResult } from "@genehub/proto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defineSpecialty, openTeam, runGenetAsync } from "../../framework/public.ts";
@@ -42,7 +42,7 @@ defineSpecialty({
       return Array.isArray(reply) && reply.some(w => w.root === root && w.agentSpace?.members?.[0]?.name === "original");
     }, 15000);
     const request = { requests: [{ workspaceId: o.project.id, cursor: null, limit: 20 }], includeArchived: true };
-    await o.client.readScope<SessionPageResult[]>("session.page", request);
+    await readSessionPage(o.client, request);
     const extension = "x".repeat(2 * 1024 * 1024);
     for (const id of ids.slice(1, 97)) {
       const file = join(o.root, ".genethub", "sessions", id, "meta.json");
@@ -59,7 +59,7 @@ defineSpecialty({
     const reader = async (worker: number) => {
       while (Date.now() < deadline) {
         const at = performance.now();
-        const reply: SessionPageResult[] = await o.client.readScope<SessionPageResult[]>("session.page", request, { timeoutMs: 15000 });
+        const reply: SessionPage[] = await readSessionPage(o.client, request, { timeoutMs: 15000 });
         const elapsed = performance.now() - at;
         t.assertions.assert(Array.isArray(reply) && !reply[0]?.error && reply[0]?.sessions.length === 20
           && reply[0].sessions.every(s => expected.has(s.id)), "concurrent page lost IDs, scope or readiness");
@@ -97,7 +97,7 @@ defineSpecialty({
     t.assertions.assert(foreground.length >= 10 && p95 <= 2000, `foreground p95 exceeded 2s: ${Math.round(p95)}ms`);
     const found = new Set<string>(); let cursor: string | null = null; let edited = 0;
     do {
-      const reply: SessionPageResult[] = await o.client.readScope<SessionPageResult[]>("session.page", { requests: [{ workspaceId: o.project.id, cursor, limit: 100 }], includeArchived: true });
+      const reply: SessionPage[] = await readSessionPage(o.client, { requests: [{ workspaceId: o.project.id, cursor, limit: 100 }], includeArchived: true });
       if (!Array.isArray(reply) || reply[0]?.error) throw Error("reconciled history unavailable");
       for (const s of reply[0]!.sessions) { t.assertions.assert(!found.has(s.id), "pagination duplicated an ID"); found.add(s.id); if (s.title === "Externally changed") edited++; }
       cursor = reply[0]!.nextCursor;

@@ -87,10 +87,10 @@ async function scanPages(client: Client, workspaceId: string | null, limit: numb
     return page;
   })) {
     if (active) {
-      for (const row of page.sessions) activity.set(row.id, row);
+      for (const { summary } of page.rows) activity.set(summary.id, summary);
       if (activity.size > limit) throw new Error("活动会话超过读取预算，状态尚未完整确认。");
     } else {
-      history.push(...page.sessions);
+      history.push(...page.rows.map(row => row.summary));
       if (history.length >= limit) break;
     }
   }

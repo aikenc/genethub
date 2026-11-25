@@ -1,4 +1,4 @@
-import { knownObjectVersions, type ScopeCache } from "./scope-cache";
+import { cachedRecovery, type ScopeCache } from "./scope-cache";
 import type {
   BlobPayload,
   BlobRead,
@@ -524,10 +524,8 @@ export class Client {
       this.callListener(unavailable);
       if (active !== attempt) return;
       const run = async () => {
-        const knownItems = entry.cache.recoverObjects ? knownObjectVersions(entry.cache.objects) : undefined;
-        const cached = knownItems
-          ? new Map([...entry.cache.objects].filter(([key]) => Object.hasOwn(knownItems, key)))
-          : entry.cache.objects;
+        const recovery = entry.cache.recoverObjects ? cachedRecovery(entry.cache.objects) : undefined;
+        const knownItems = recovery?.known, cached = recovery?.retained ?? entry.cache.objects;
         const body = encoder.encode(JSON.stringify({
           scope, watch: true, known: knownItems ? null : known, query: options?.query, knownItems,
         } satisfies SyncRead));
@@ -1212,7 +1210,7 @@ export class Client {
           phase: "finish",
           outcome: "ok",
           ...(Array.isArray(pages) ? {
-            summaryRows:pages.reduce((count,page) => count+page.sessions.length,0),
+            summaryRows:pages.reduce((count,page) => count+page.rows.length,0),
             unchangedPages:pages.filter(page => page.notModified).length,
           } : {}),
           durationMs: Math.round(this.now() - started),

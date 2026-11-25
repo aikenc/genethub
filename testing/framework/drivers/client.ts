@@ -1,4 +1,4 @@
-import type { BlobRef, DeviceInventory, DeviceRemoteChange, HelloResult, RoundTrunk, SessionPageResult, SessionSummary } from "@genehub/proto";
+import type { BlobRef, DeviceInventory, DeviceRemoteChange, HelloResult, RoundTrunk, SessionPageRequest, SessionPageResult, SessionSummary } from "@genehub/proto";
 import { WebSocket } from "ws";
 
 import {
@@ -107,17 +107,25 @@ export function observeScope(
   return { ready: watch.ready(), stop };
 }
 
+export type SessionPage = SessionPageResult & { sessions: SessionSummary[] };
+
+/** Present summary facts for callers that do not inspect sync object versions. */
+export async function readSessionPage(client: Client, query: { requests: SessionPageRequest[]; includeArchived?: boolean }, options?: { timeoutMs?: number }): Promise<SessionPage[]> {
+  const pages = await client.readScope<SessionPageResult[]>("session.page", query, options);
+  return pages.map(page => ({ ...page, sessions: page.rows.map(row => row.summary) }));
+}
+
 /** Read bounded catalog pages through one authenticated test client. */
 export async function readAllSessions(client: Client, workspaceId: string | null, includeArchived: boolean): Promise<SessionSummary[]> {
   const rows: SessionSummary[] = [];
   const seen = new Set<string>();
   let cursor: string | null = null;
   do {
-    const pages: SessionPageResult[] = await client.readScope<SessionPageResult[]>("session.page", {
+    const pages = await readSessionPage(client, {
       requests: [{ workspaceId, cursor, limit: 100 }],
       includeArchived,
     });
-    const page: SessionPageResult | undefined = pages[0];
+    const page = pages[0];
     if (!page || page.workspaceId !== workspaceId || page.error) {
       throw new Error(page?.error ?? "the daemon did not return the requested history page");
     }

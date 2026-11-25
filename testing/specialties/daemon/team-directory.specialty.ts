@@ -1,5 +1,5 @@
+import { readSessionPage } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
-import type { SessionPageResult } from "@genehub/proto";
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -57,7 +57,7 @@ defineSpecialty({
       teams.push({ root, name, session });
     }
     const currentContains = async (ids: string[]) => {
-      const r = await o.client.readScope<SessionPageResult[]>("session.page", {requests: [{workspaceId: null, cursor: null, limit: 100, activeOnly: true}], includeArchived: true});
+      const r = await readSessionPage(o.client, {requests: [{workspaceId: null, cursor: null, limit: 100, activeOnly: true}], includeArchived: true});
       return Array.isArray(r) && ids.every(id => r[0]?.sessions.some(s => s.id === id));
     };
     await t.tools.waitUntil(() => currentContains(teams.map(team => team.session)), 10000);

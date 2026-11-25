@@ -31,7 +31,7 @@ import { builtBinary, missingArtifacts, runtimeArtifacts, startListeningDaemon }
 async function readSessionPage(client: Client, workspaceId: string) {
   const [page] = await readSessionPages(client, [{ workspaceId, cursor: null, limit: 100 }], true);
   if (!page || page.error) throw new Error(page?.error ?? "target returned no session page");
-  return page;
+  return page.rows.map(row => row.summary);
 }
 
 const REPO = path.resolve(
@@ -316,7 +316,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
         '{"multiRoot":true}\n',
       );
 
-      const sessionsBefore = (await readSessionPage(client, workspaceId)).sessions;
+      const sessionsBefore = await readSessionPage(client, workspaceId);
       expect(sessionsBefore.length).toBeGreaterThan(0);
 
       const removed = await client.act("workspace.lifecycle", { operation: "remove", workspaceId });
@@ -332,7 +332,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       const reopened = await client.act("workspace.open", { root: workspaceDir });
       expect(reopened.id).toBe(workspaceId);
 
-      const sessionsAfter = (await readSessionPage(client, workspaceId)).sessions;
+      const sessionsAfter = await readSessionPage(client, workspaceId);
       expect(sessionsAfter).toEqual(sessionsBefore);
     }, 20_000);
   },

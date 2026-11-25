@@ -445,7 +445,8 @@ function immediateBytes(data: string | ArrayBuffer | ArrayBufferView | Blob): Ui
 }
 
 export function fixtureSessionPage(sessions: SessionSummary[]): SessionPageResult[] {
-  return [{ workspaceId: null, sessions, nextCursor: null, error: null }];
+  const rows = sessions.map(summary => ({ summary, active: false, version: "fixture" }));
+  return [{ workspaceId: null, rows, nextCursor: null, error: null }];
 }
 
 /** Unit-only projection for narrow store clients that do not construct a carrier. */
@@ -459,7 +460,7 @@ export async function fixtureCatalogSource(client: Client): Promise<MachineSumma
     }),
   ]);
   const workspaces = projects ?? [];
-  const sessions = history?.[0]?.sessions ?? [];
+  const sessions = history?.[0]?.rows.map(row => row.summary) ?? [];
   const id = client.identity?.machineId ?? "test-machine";
   const at = new Date().toISOString();
   const row: MachineSummary = {

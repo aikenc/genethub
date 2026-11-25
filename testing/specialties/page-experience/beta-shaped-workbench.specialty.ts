@@ -1,6 +1,6 @@
+import { readSessionPage } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions } from "../../framework/public.ts";
-import type { SessionPageResult } from "@genehub/proto";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -130,7 +130,7 @@ async function seed<Label extends string>(t: CaseContext, fixtures: FleetFixture
   const listed = await readAllSessions(daemon.client, null, true);
   t.assertions.assert(Array.isArray(listed) && listed.length === seeded.length + 1,
     `source ${label} did not expose its exact seeded history plus one foreground conversation`);
-  const active = await daemon.client.readScope<SessionPageResult[]>("session.page", {
+  const active = await readSessionPage(daemon.client, {
     requests: [{ workspaceId: null, limit: 100, cursor: null, activeOnly: true }], includeArchived: false,
   });
   if (!Array.isArray(active) || active[0]?.error || active[0]?.nextCursor) {

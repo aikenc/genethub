@@ -2660,7 +2660,7 @@ describe("landing from a bookmark", () => {
       readScope: vi.fn(async (scope: string) => {
         if (scope === "workspace-list") return [docsWorkspace()];
         return scope === "agents" ? [] : [
-          { workspaceId: "w1", nextCursor: null, sessions: [first, second] },
+          { ...fixtureSessionPage([first, second])[0]!, workspaceId: "w1" },
         ];
       }),
       stream: fixtureTimeline(async () => ({

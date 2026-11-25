@@ -1,5 +1,6 @@
+import { readSessionPage, type SessionPage } from "../../framework/drivers/client.ts";
 import { act, knownScopeObjects, observeScope, readPeerIdentity, type ScopePublication } from "../../framework/drivers/client.ts";
-import type { CatalogSessionRow, SessionPageResult } from "@genehub/proto";
+import type { CatalogSessionRow } from "@genehub/proto";
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {Client,type WebSocketLike} from "@genehub/workbench/client";
@@ -43,7 +44,7 @@ defineSpecialty({...base,
     // These rows were written externally after the initial projection existed.
     // Establish the expected read set before testing the handoff protocol.
     await t.tools.waitUntil(async () => {
-      const reply=await o.client.readScope<SessionPageResult[]>("session.page", {requests:[{workspaceId:o.workspaceId,cursor:null,limit:100,activeOnly:true}],includeArchived:true});
+      const reply=await readSessionPage(o.client, {requests:[{workspaceId:o.workspaceId,cursor:null,limit:100,activeOnly:true}],includeArchived:true});
       return Array.isArray(reply)&&!reply[0]?.error&&reply[0]?.sessions.length===13;
     },15000);
     let frames:ScopePublication[]=[];
@@ -115,7 +116,7 @@ defineSpecialty({...base,
     await t.tools.waitUntil(async()=>{
       const indexed=new Set<string>();let cursor:string|null=null;
       do {
-        const r: SessionPageResult[] = await o.client.readScope<SessionPageResult[]>("session.page", {includeArchived:true,requests:[{workspaceId:o.workspaceId,cursor,limit:100}]});
+        const r: SessionPage[] = await readSessionPage(o.client, {includeArchived:true,requests:[{workspaceId:o.workspaceId,cursor,limit:100}]});
         if(!Array.isArray(r)||r[0]?.error)return false;
         for(const row of r[0]!.sessions)if(expected.has(row.id))indexed.add(row.id);
         cursor=r[0]!.nextCursor;
@@ -161,7 +162,7 @@ defineSpecialty({...base,
     project(1);
     await t.tools.waitUntil(async()=>{
       const indexed=new Set<string>();let cursor:string|null=null;
-      do{const r: SessionPageResult[] = await o.client.readScope<SessionPageResult[]>("session.page", {requests:[{workspaceId:o.workspaceId,cursor,limit:100}],includeArchived:true});
+      do{const r: SessionPage[] = await readSessionPage(o.client, {requests:[{workspaceId:o.workspaceId,cursor,limit:100}],includeArchived:true});
         if(!Array.isArray(r)||r[0]?.error)return false;
         for(const row of r[0]!.sessions)if(ids.includes(row.id))indexed.add(row.id);cursor=r[0]!.nextCursor;
       }while(cursor);return indexed.size===1300;

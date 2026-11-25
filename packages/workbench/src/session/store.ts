@@ -2238,7 +2238,7 @@ async function applyLanding(
       }, true)) {
         if (get().client !== client || get().activeSessionId !== before.activeSessionId || get().activeTabId !== before.activeTabId) return "superseded";
         if (page.error) break;
-        for (const row of page.sessions) if (locatorsMatch(intent.sessionId, row.id)) matches.add(row.id);
+        for (const { summary } of page.rows) if (locatorsMatch(intent.sessionId, summary.id)) matches.add(summary.id);
         if (matches.size > 1) break;
         if (!page.nextCursor && matches.size === 1) sessionId = [...matches][0]!;
       }

@@ -1,5 +1,5 @@
+import { readSessionPage } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
-import type { SessionPageResult } from "@genehub/proto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readActivitySessions } from "@genehub/workbench/client";
@@ -35,10 +35,10 @@ defineSpecialty({
     const measure=async(label:string)=>{const began=performance.now(),rows=await readActivitySessions(o.client);t.assertions.assert(rows.length===130&&new Set(rows.map(s=>s.id)).size===130&&ids.every(id=>rows.some(s=>s.id===id)),label+" lost older activity or duplicated a page");t.note(JSON.stringify({label,activity:rows.length,elapsedMs:Math.round(performance.now()-began)}));};
     grow(0,870);await new Promise(resolve=>setTimeout(resolve,5100));await measure("1000 metadata refresh");
     grow(870,9870);await new Promise(resolve=>setTimeout(resolve,5100));await measure("10000 metadata refresh");await measure("10000 metadata hot");
-    const first=await o.client.readScope<SessionPageResult[]>("session.page", {requests:[{workspaceId:null,limit:100,cursor:null,activeOnly:true}],includeArchived:true});
+    const first=await readSessionPage(o.client, {requests:[{workspaceId:null,limit:100,cursor:null,activeOnly:true}],includeArchived:true});
     if(!Array.isArray(first)||!first[0]?.nextCursor)throw Error("activity did not expose a second page");
     await act(o.client, "session.updateMeta", {sessionId:ids[0]!,title:"moved during active pagination"});
-    const drift=await o.client.readScope<SessionPageResult[]>("session.page", {requests:[{workspaceId:null,limit:100,cursor:first[0].nextCursor,activeOnly:true}],includeArchived:true});
+    const drift=await readSessionPage(o.client, {requests:[{workspaceId:null,limit:100,cursor:first[0].nextCursor,activeOnly:true}],includeArchived:true});
     t.assertions.assert(Array.isArray(drift)&&Boolean(drift[0]?.error?.includes("activity changed")),"changed active cursor masqueraded as a complete page");
     await act(o.client, "session.updateMeta", {sessionId:ids[0]!,archived:true});await measure("archived obligations retained");
     o.client.close();o.daemon.stop();await o.mock.stop();o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});

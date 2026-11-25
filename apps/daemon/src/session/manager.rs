@@ -560,11 +560,13 @@ fn lean_summary(summary: &mut SessionSummary) {
     }
 }
 
-fn summary_etag(summary: &SessionSummary) -> Result<String> {
+fn summary_row(summary: SessionSummary) -> Result<genehub_proto::CatalogSessionRow> {
+    let active = summary_is_active(&summary);
     let mut stable = summary.clone();
     stable.last_activity_at_ms = None;
     lean_summary(&mut stable);
-    object_version(&stable)
+    let version = format!("{}:{}", object_version(&stable)?, u8::from(active));
+    Ok(genehub_proto::CatalogSessionRow { summary, active, version })
 }
 fn page_anchor(
     last: &SessionMeta, workspace: Option<String>, archived: bool, active_only: bool,
@@ -1959,7 +1961,7 @@ impl SessionManager {
         after: Option<u64>,
         history: Option<bool>,
     ) -> Result<crate::dataplane::sync::Selection> {
-        use genehub_proto::{CatalogSessionRef, CatalogSessionRow};
+        use genehub_proto::CatalogSessionRef;
         use crate::dataplane::sync::Selection;
         self.store.ensure_catalog().await?;
         let (cursor, changed) = self.store.metadata_changes_since(after);
@@ -2018,14 +2020,13 @@ impl SessionManager {
                 lean_summary(&mut summary);
                 summary
             };
-            let active = summary_is_active(&summary);
-            let version = format!("{}:{}", summary_etag(&summary)?, u8::from(active));
+            let row = summary_row(summary)?;
             let key = serde_json::to_string(&["session", &meta.workspace_id, &meta.id])?;
             if !self.store.is_current_metadata(&meta) {
                 selected.retain(key);
                 continue;
             }
-            selected.put(key, CatalogSessionRow { summary, active, version: version.clone() }, version)?;
+            selected.put(key, &row, row.version.clone())?;
         }
         for (raw, key) in known {
             if !candidates.contains(&key) || errors.iter().any(|error| {
@@ -2163,27 +2164,21 @@ impl SessionManager {
                 sessions.push(self.project_list_row(&mut meta).await);
             }
         }
-        let catalog_etags = sessions
-            .iter()
-            .map(|s| Ok((s.id.clone(), summary_etag(s)?)))
-            .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+        let mut rows = sessions.into_iter().map(summary_row).collect::<Result<Vec<_>>>()?;
         let etag = object_version(&(
-            &request.workspace_id,
-            include_archived,
-            &next_cursor,
-            sessions.iter().map(|s| (&s.id, &catalog_etags[&s.id])).collect::<Vec<_>>(),
+            &request.workspace_id, include_archived, &next_cursor,
+            rows.iter().map(|row| (&row.summary.id, &row.version)).collect::<Vec<_>>(),
         ))?;
         let not_modified = request.if_none_match.as_ref() == Some(&etag);
         if not_modified {
-            sessions.clear();
+            rows.clear();
         }
         Ok(genehub_proto::SessionPageResult {
             etag: Some(etag),
             not_modified: Some(not_modified),
-            catalog_etags: (!not_modified).then_some(catalog_etags),
             catalog_revision: Some(catalog_revision),
             workspace_id: request.workspace_id.clone(),
-            sessions,
+            rows,
             next_cursor,
             error: None,
         })
@@ -7841,7 +7836,7 @@ mod tests {
         Box::pin(manager.page(&request, false))
             .await
             .unwrap()
-            .sessions
+            .rows.into_iter().map(|row| row.summary).collect()
     }
 
     #[tokio::test]

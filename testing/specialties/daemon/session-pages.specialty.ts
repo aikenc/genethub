@@ -1,5 +1,6 @@
+import { readSessionPage } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
-import type { SessionCounts, SessionPageResult } from "@genehub/proto";
+import type { SessionCounts } from "@genehub/proto";
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SessionPageRequest } from "@genehub/proto";
@@ -64,7 +65,7 @@ defineSpecialty({ ...shared,
 
     const corrupt = join(home, "s_catalog_corrupt"); mkdirSync(corrupt);
     const corruptFile = join(corrupt, "meta.json"); writeFileSync(corruptFile, "{");
-    const page = () => o.client.readScope<SessionPageResult[]>("session.page", {
+    const page = () => readSessionPage(o.client, {
       requests: [{ workspaceId: o.workspaceId, limit: 10, cursor: null }], includeArchived: true,
     });
     await t.tools.waitUntil(async () => Boolean((await page())[0]?.error), 12_000);
@@ -99,7 +100,7 @@ defineSpecialty({ ...shared,
     const ids: string[] = [];
     for (let i = 0; i < 25; i++) ids.push(await t.flows.main.createBuiltinSession(o.client, o.workspaceId));
     const request = async (requests: SessionPageRequest[], archived = true) => {
-      const r = await o.client.readScope<SessionPageResult[]>("session.page", { requests, includeArchived: archived });
+      const r = await readSessionPage(o.client, { requests, includeArchived: archived });
       if (!Array.isArray(r)) throw Error("page reply missing");
       return r;
     };

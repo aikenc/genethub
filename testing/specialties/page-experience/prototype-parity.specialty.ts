@@ -1,5 +1,5 @@
+import { readSessionPage } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
-import type { SessionPageResult } from "@genehub/proto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { WorkspaceInfo } from "@genehub/proto";
@@ -224,7 +224,7 @@ for (const width of [390,744,768,820,1280]) defineSpecialty({
     await input.fill("切换项目仍保留的草稿");
     await draft.getByRole("button",{name:/原型团队.*原型验收机器/}).click();
     await t.tools.waitUntil(async()=>await input.inputValue()==="切换项目仍保留的草稿",5_000);
-    const pageReply=await o.client.readScope<SessionPageResult[]>("session.page", {requests:[{workspaceId:ordinary.id,limit:100,cursor:null}],includeArchived:true});
+    const pageReply=await readSessionPage(o.client, {requests:[{workspaceId:ordinary.id,limit:100,cursor:null}],includeArchived:true});
     t.assertions.assert(Array.isArray(pageReply)&&pageReply[0]?.sessions.length===1,"draft creation wrote a stored conversation");
     t.assertions.assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),"responsive page overflowed horizontally");
     t.note(JSON.stringify({width,ordinaryFlat:true,rootPreview:5,rootHistory:8,internalHistory:internalIds.length+2,memberSource:true,headerMenu:true,bulkArchiveRecover:true,pinnedCollapse:true,draftWithoutWrite:true}));

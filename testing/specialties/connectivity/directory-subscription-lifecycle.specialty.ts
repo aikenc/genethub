@@ -102,7 +102,7 @@ defineSpecialty({
     t.assertions.assert(daemonRevision > oldRevision, "real daemon catalog did not advance");
     const started = performance.now();
     let directError: string | null = null, directSuccess = false;
-    try { const page = await directory.workspacePage(targets[0]!, nodes[0]!.workspaceId); directSuccess = page.sessions.some(s => s.id === added); }
+    try { const page = await directory.workspacePage(targets[0]!, nodes[0]!.workspaceId); directSuccess = page.rows.some(row => row.summary.id === added); }
     catch (error) { directError = error instanceof Error ? error.message : String(error); }
     const directMs = Math.round(performance.now() - started);
     t.note(JSON.stringify({ oldRevision, daemonRevision, closes, retiredRefreshing, directMs, directSuccess, directError }));

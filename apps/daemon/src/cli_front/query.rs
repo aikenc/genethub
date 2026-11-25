@@ -274,11 +274,10 @@ async fn session_list(
             }
             return Err(CliFailure::business("sessionPageFailed", error, None));
         }
+        sessions.extend(page.rows.into_iter().map(|row| row.summary));
         if limit.is_some() {
-            sessions = page.sessions;
             break page.next_cursor;
         }
-        sessions.extend(page.sessions);
         let Some(next) = page.next_cursor else {
             break None;
         };

@@ -1715,7 +1715,7 @@ export type SessionPageRequest = { ifNoneMatch?: string,
  */
 activeOnly?: boolean, workspaceId: string | null, limit: number, cursor: string | null, };
 
-export type SessionPageResult = { etag?: string, notModified?: boolean, catalogEtags?: { [key in string]?: string }, catalogRevision?: number, workspaceId: string | null, sessions: Array<SessionSummary>, nextCursor: string | null, error: string | null, };
+export type SessionPageResult = { etag?: string, notModified?: boolean, catalogRevision?: number, workspaceId: string | null, rows: Array<CatalogSessionRow>, nextCursor: string | null, error: string | null, };
 
 export type SessionQuery = { sessionId: string, };
 

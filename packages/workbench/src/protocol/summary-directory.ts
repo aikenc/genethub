@@ -13,7 +13,6 @@ export interface MachineSummary {
   daemonInstanceId?: string;
   cached?: boolean;
   catalogErrors?: CatalogScopeError[];
-  pageViews?: Record<string,{etag:string;ids:string[]}>;
   target: Target;
   version?: string;
   nextCursor?: string | null;
@@ -88,7 +87,7 @@ function cacheOf(row: MachineSummary): ScopeCache {
   return caches.get(row)!;
 }
 
-type CacheRows = Pick<MachineSummary, "updatedAt" | "pageViews"> & {
+type CacheRows = Pick<MachineSummary, "updatedAt"> & Pick<ScopeCache, "confirmedReads"> & {
   objects: Array<[string, CatalogSessionRow | CatalogWorkspaceRow]>;
 };
 
@@ -118,10 +117,11 @@ function validRows(row: CacheRows): boolean {
 }
 
 function withObjects(row: CacheRows, objects: CacheRows["objects"]): CacheRows {
-  const ids = new Set(objects.flatMap(([, value]) => "summary" in value ? [value.summary.id] : []));
-  return { ...row, objects,
-    pageViews: Object.fromEntries(Object.entries(row.pageViews ?? {}).filter(([, view]) => view.ids.every(id => ids.has(id)))),
-  };
+  const keys = new Set(objects.map(([key]) => key));
+  const confirmedReads = Object.fromEntries(Object.entries(row.confirmedReads ?? {}).filter(([, read]) =>
+    typeof read?.version === "string" && Array.isArray(read.keys) && read.keys.every(key => keys.has(key)),
+  ));
+  return { ...row, objects, confirmedReads };
 }
 
 function trimRows(row: CacheRows): CacheRows | null {
@@ -142,7 +142,7 @@ function cacheRows(row: MachineSummary): CacheRows {
     const value = source.get(key) as CatalogSessionRow | CatalogWorkspaceRow | undefined;
     if (value) objects.push([key, value]);
   }
-  return withObjects({ objects, updatedAt: row.updatedAt, pageViews: row.pageViews }, objects);
+  return withObjects({ objects, updatedAt: row.updatedAt, confirmedReads: cacheOf(row).confirmedReads }, objects);
 }
 
 function useObjects(row: MachineSummary, objects: ScopeObjects): void {
@@ -181,7 +181,6 @@ export class MachineSummaryDirectory {
   private ownsConnections: boolean;
   private stopInvalidation: () => void;
   private controller: AbortController | null = null;
-  private generation = 0;
   private disposed = false;
   private directoryDenied = false;
   private rows: MachineSummary[] = [];
@@ -238,11 +237,11 @@ export class MachineSummaryDirectory {
   async refresh({ signal, sourceIds, force = false }: { signal?: AbortSignal; sourceIds?: ReadonlySet<string>; force?: boolean } = {}): Promise<SummaryDirectory> {
     if (this.disposed) throw new Error("summary directory is closed");
     this.controller?.abort();
-    const controller = new AbortController(), generation = ++this.generation;
+    const controller = new AbortController();
     this.controller = controller;
-    const abort = () => controller.abort();
-    signal?.addEventListener("abort", abort, { once: true });
+    const abort = () => controller.abort(signal?.reason);
     if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
     try {
       const targets = await withReadDeadline(() => this.connections.targets(), controller.signal, "machine directory");
       controller.signal.throwIfAborted();
@@ -265,7 +264,6 @@ export class MachineSummaryDirectory {
       this.rotation = (start + scheduled.length) % Math.max(eligible.length, 1);
       const activeKeys = new Set(scheduled.map(target => target.id));
       for (const row of this.rows) if (!targets.some(target => sameMachine(target,row.target))) this.deny(row);
-      const held = new Set<string>();
       const prior = new Map<string, Pick<MachineSummary, "state" | "stateSource" | "observedAt">>();
       const rows = targets.map((target): MachineSummary => {
         // Retain the most recent outcome, including a failed read. A retry must
@@ -279,7 +277,6 @@ export class MachineSummaryDirectory {
         const checking = activeKeys.has(target.id) && target.online !== false;
         if (previous) prior.set(target.id, {state: previous.state, stateSource: previous.stateSource, observedAt: previous.observedAt});
         if (checking && previous && previous.target.id === target.id && !force && !this.preferredIds.has(target.id) && this.backingOff(target.id)) {
-          held.add(target.id);
           return Object.assign(previous, {target, refreshing: false});
         }
         const row: MachineSummary = previous ?? {
@@ -297,22 +294,24 @@ export class MachineSummaryDirectory {
         }
         return row;
       });
+      const pendingRows = rows.filter(row => row.refreshing);
       this.rows = rows;
       if (scope) await Promise.all(rows.filter(row => !this.hydrated.has(row.target.id)).map(async row => {
         this.hydrated.add(row.target.id);
         const cached = await restoreScope(scopeCacheKey(scope, row.target), validRows);
-        if (cached && row.catalogRevision === undefined && !this.disposed && generation === this.generation && !controller.signal.aborted && row.state !== "denied") {
+        if (cached && row.catalogRevision === undefined && !this.disposed && !controller.signal.aborted && row.state !== "denied") {
           useObjects(row, new Map(cached.objects));
-          Object.assign(row, { cached: true, activityComplete: false, updatedAt: cached.updatedAt, pageViews: cached.pageViews });
+          cacheOf(row).confirmedReads = withObjects(cached, cached.objects).confirmedReads;
+          Object.assign(row, { cached: true, activityComplete: false, updatedAt: cached.updatedAt });
         }
       }));
-      const emit = () => { if (!controller.signal.aborted && this.generation === generation) this.emit(); };
+      const emit = () => { if (!controller.signal.aborted) this.emit(); };
       const rank = (row: MachineSummary) => (this.preferredIds.has(row.target.id) ? 2 : 0) + (this.connections.hasReady(row.target) ? 1 : 0);
-      const pendingRows = rows.filter(row => activeKeys.has(row.target.id) && !held.has(row.target.id)).sort((a,b) => rank(b) - rank(a));
+      pendingRows.sort((a,b) => rank(b) - rank(a));
       let index = 0;
       emit();
       await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
-        while (!controller.signal.aborted && this.generation === generation) {
+        while (!controller.signal.aborted) {
           const current = index++;
           if (current >= pendingRows.length) return;
           const row = pendingRows[current]!;
@@ -325,13 +324,17 @@ export class MachineSummaryDirectory {
           const displace = force || this.preferredIds.has(id) || !this.attempted.has(id);
           this.attempted.add(id);
           try {
-            await this.read(row.target, controller.signal, force, displace);
-            if (controller.signal.aborted || this.generation !== generation) return;
+            await withReadDeadline(
+              signal => this.useSource(row.target, client => this.follow(row.target, client, force), signal, displace, false),
+              controller.signal, "summary source",
+            );
+            if (controller.signal.aborted) return;
             if (!this.canPublish(row)) { emit(); continue; }
             this.retries.delete(id);
             row.refreshing = false;
           } catch (error) {
-            if (controller.signal.aborted || this.generation !== generation) return;
+            this.diagnostic("summary.read", classify(error), row.target.deviceHandle ?? id);
+            if (controller.signal.aborted) return;
             if (!this.canPublish(row)) { emit(); continue; }
             if ((error as {code?: string})?.code === "capacity") {
               // Not a source failure: the last confirmed state remains.
@@ -353,7 +356,7 @@ export class MachineSummaryDirectory {
       if (controller.signal.aborted) throw new DOMException("Cancelled", "AbortError");
       const result = this.snapshot(); emit(); return result;
     } catch (error) {
-      if (classify(error) === "denied" && !controller.signal.aborted && generation === this.generation) {
+      if (classify(error) === "denied" && !controller.signal.aborted) {
         this.directoryDenied = true;
         for (const row of this.rows) this.deny(row);
         this.connections.invalidateAll();
@@ -387,7 +390,6 @@ export class MachineSummaryDirectory {
   }
 
   private stopWatching(): void {
-    this.generation++;
     this.controller?.abort();
     this.controller = null;
     this.dropWatches();
@@ -584,37 +586,39 @@ export class MachineSummaryDirectory {
       const row = this.rows.find(row => row.target.id === target.id);
       if (!row || !this.canPublish(row) || !wanted()) throw new DOMException("Cancelled", "AbortError");
       const generation = row.catalogGeneration, revision = row.catalogRevision;
+      const cache = cacheOf(row);
       const views = requests.map(({ workspaceId, cursor, limit }) => {
         const key = JSON.stringify([workspaceId, cursor, limit, this.includeArchived]);
-        const cached = row.pageViews?.[key];
-        const known = cached?.ids.every(id => row.sessions.some(s => s.id === id)) ? cached : undefined;
+        const cached = cache.confirmedReads?.[key];
+        const known = cached?.keys.every(key => cache.objects.has(key)) ? cached : undefined;
         return { key, known };
       });
       const pages = await readSessionPages(client, requests.map((request, index) => {
         const view = views[index]?.known;
-        return view ? { ...request, ifNoneMatch: view.etag } : request;
+        return view ? { ...request, ifNoneMatch: view.version } : request;
       }), this.includeArchived);
       if (!this.canPublish(row)) throw new DOMException("Cancelled", "AbortError");
       if (!wanted()) throw new DOMException("Cancelled", "AbortError");
       if (generation !== row.catalogGeneration || revision !== row.catalogRevision ||
           pages.some(page => !page.error && (page.catalogRevision ?? -1) < (revision ?? 0))) continue;
 
-      const objects = new Map(cacheOf(row).objects);
-      const pageViews = { ...row.pageViews };
+      const objects = new Map(cache.objects);
+      const confirmedReads = { ...cache.confirmedReads };
       for (const [index, page] of pages.entries()) {
         if (page.error) continue;
-        for (const summary of page.sessions) {
-          const key = sessionObject(summary.workspaceId, summary.id);
-          const current = objects.get(key) as CatalogSessionRow | undefined;
-          const active = current?.active ?? false;
-          objects.set(key, { summary, active, version: `${page.catalogEtags?.[summary.id] ?? ""}:${Number(active)}` });
+        for (const item of page.rows) {
+          const { workspaceId, id } = item.summary;
+          objects.set(sessionObject(workspaceId, id), item);
         }
         const { key, known } = views[index]!;
         if (page.notModified && !known) throw new Error("会话页缺少已确认的缓存。");
-        if (page.etag) pageViews[key] = { etag: page.etag, ids: page.notModified ? known!.ids : page.sessions.map(s => s.id) };
+        if (page.etag) confirmedReads[key] = {
+          version: page.etag,
+          keys: page.notModified ? known!.keys : page.rows.map(({ summary }) => sessionObject(summary.workspaceId, summary.id)),
+        };
       }
       useObjects(row, objects);
-      row.pageViews = pageViews;
+      cache.confirmedReads = confirmedReads;
       this.dirtyCache.add(row.target.id);
       return pages;
     }
@@ -667,15 +671,7 @@ export class MachineSummaryDirectory {
     })().catch(fail);
   }
 
-  private read(target: Target, signal: AbortSignal, force = false, displace = true): Promise<void> {
-    return withReadDeadline(
-      signal => this.useSource(target, client => this.follow(target, client, force), signal, displace, false),
-      signal, "summary source",
-    ).catch(error => {
-      this.diagnostic("summary.read", classify(error), target.deviceHandle ?? target.id);
-      throw error;
-    });
-  }
+
 }
 async function withReadDeadline<T>(read: (signal: AbortSignal) => Promise<T>, signal: AbortSignal, label: string): Promise<T> {
   const deadline = new AbortController();

@@ -1,5 +1,5 @@
+import { readSessionPage } from "../../framework/drivers/client.ts";
 import { act, readPeerIdentity } from "../../framework/drivers/client.ts";
-import type { SessionPageResult } from "@genehub/proto";
 import {mkdirSync, readFileSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {defineSpecialty} from "../../framework/public.ts";
@@ -37,7 +37,7 @@ defineSpecialty({
       writeFileSync(join(dir, "meta.json"), JSON.stringify({...model, id, workspaceId: owner.id, title: `history ${n}`, titleLocked: true, updatedAtMs: 1000 + n}));
     }
     const page = async (client: typeof o.client, cursor: string | null = null, archived = true) => {
-      const reply = await client.readScope<SessionPageResult[]>("session.page", {
+      const reply = await readSessionPage(client, {
         requests: [{workspaceId: null, limit: 100, cursor}], includeArchived: archived,
       }, {timeoutMs: 60000});
       if (!Array.isArray(reply) || !reply[0] || reply[0].error) throw Error("history page did not complete");

@@ -383,13 +383,10 @@ pub struct SessionPageResult {
     #[ts(optional)]
     pub not_modified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub catalog_etags: Option<std::collections::BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub catalog_revision: Option<u64>,
     pub workspace_id: Option<String>,
-    pub sessions: Vec<SessionSummary>,
+    pub rows: Vec<CatalogSessionRow>,
     pub next_cursor: Option<String>,
     pub error: Option<String>,
 }
