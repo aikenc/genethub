@@ -29,7 +29,8 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
-    BlobKind, BlobOverview, BlobPayload, BlobRef, CatalogSessionRef, HistoryCoverage, ImageThumb,
+    BlobKind, BlobOverview, BlobPayload, BlobRef, CatalogScopeError, CatalogSessionRef,
+    HistoryCoverage, ImageThumb,
     ImportContinuation, PermissionRequest, RoundBatch, RoundBatchSummary, RoundTrunk,
     RoundTrunkSummary, SessionImportOrigin, SessionLineage, SessionStatus, SessionSummary,
     TimelineItem, UnsupportedFormat,
@@ -40,7 +41,7 @@ use sha2::{Digest, Sha256};
 
 use super::rounds::{self, RoundRecord};
 use crate::adapter::PersistHandle;
-use crate::dataplane::object_versions::{continuation, ChangePage, ObjectRows};
+use crate::dataplane::object_versions::{continuation, ChangePage, ObjectRows, ObjectWindow};
 
 #[derive(Debug)]
 pub struct SessionWriteContended {
@@ -1446,6 +1447,28 @@ impl PageCatalog {
         }
         self.files.entry(path).or_default().file = Some(file);
     }
+    fn metadata_rows<'a>(
+        &'a self,
+        workspace: Option<&'a str>,
+        include_archived: bool,
+        before: Option<SummaryOrder>,
+    ) -> impl Iterator<Item = &'a Arc<SessionMeta>> {
+        self.objects.window(before).filter(move |meta| {
+            workspace.is_none_or(|id| id == meta.workspace_id) && (include_archived || !meta.archived)
+        })
+    }
+
+    fn scope_errors(&self) -> Vec<CatalogScopeError> {
+        let mut errors: Vec<_> = self.errors.values().flat_map(|(scopes, reason)| {
+            let message: String = reason.chars().take(1000).collect();
+            scopes.iter().cloned().map(Some).chain(scopes.is_empty().then_some(None))
+                .map(move |workspace_id| CatalogScopeError { workspace_id, message: message.clone() })
+        }).collect();
+        errors.sort_by(|a, b| (&a.workspace_id, &a.message).cmp(&(&b.workspace_id, &b.message)));
+        errors.dedup();
+        errors
+    }
+
     fn check_scope(&self, workspace: Option<&str>, strict: bool) -> Result<()> {
         if strict {
             if let Some((_, reason)) = self
@@ -1459,6 +1482,8 @@ impl PageCatalog {
         Ok(())
     }
 }
+
+pub(super) type DirectoryCut = (ObjectWindow<Arc<SessionMeta>>, Vec<Arc<SessionMeta>>, Vec<CatalogScopeError>);
 
 #[derive(Clone)]
 pub struct Store {
@@ -1997,16 +2022,9 @@ impl Store {
         self.check_catalog_scope(Some(workspace)).await?;
         let catalog = self.catalog()?;
         let mut counts = genehub_proto::SessionCounts::default();
-        for meta in catalog
-            .objects
-            .window(None)
-            .filter(|meta| meta.workspace_id == workspace)
-        {
-            if meta.archived {
-                counts.archived += 1;
-            } else {
-                counts.unarchived += 1;
-            }
+        for meta in catalog.metadata_rows(Some(workspace), true, None) {
+            counts.archived += u32::from(meta.archived);
+            counts.unarchived += u32::from(!meta.archived);
         }
         Ok(counts)
     }
@@ -2074,13 +2092,8 @@ impl Store {
         self.check_catalog_scope(workspace).await?;
         let cache = self.catalog()?;
         cache.check_scope(workspace, true)?;
-        Ok(cache.objects.window(before).map(Arc::as_ref)
-            .filter(|m| {
-                workspace.is_none_or(|id| id == m.workspace_id) && (include_archived || !m.archived)
-            })
-            .take(limit)
-            .cloned()
-            .collect())
+        Ok(cache.metadata_rows(workspace, include_archived, before)
+            .take(limit).map(|meta| (**meta).clone()).collect())
     }
 
     pub(super) async fn activity_metadata(
@@ -2171,28 +2184,6 @@ impl Store {
         Ok(pending)
     }
 
-    pub(super) fn catalog_scope_errors(&self) -> Vec<genehub_proto::CatalogScopeError> {
-        let cache = self.page_catalog.lock().unwrap_or_else(|e| e.into_inner());
-        let mut errors = Vec::new();
-        for (scopes, message) in cache.errors.values() {
-            if scopes.is_empty() {
-                errors.push(genehub_proto::CatalogScopeError {
-                    workspace_id: None,
-                    message: message.chars().take(1000).collect(),
-                });
-            }
-            for workspace in scopes {
-                errors.push(genehub_proto::CatalogScopeError {
-                    workspace_id: Some(workspace.clone()),
-                    message: message.chars().take(1000).collect(),
-                });
-            }
-        }
-        errors.sort_by(|a, b| (&a.workspace_id, &a.message).cmp(&(&b.workspace_id, &b.message)));
-        errors.dedup();
-        errors
-    }
-
     /// Track activity and wake the directory only for visible state changes.
     pub(super) fn note_activity(&self, session: CatalogSessionRef, visible: bool) {
         if let Ok(mut cache) = self.page_catalog.lock() {
@@ -2228,13 +2219,28 @@ impl Store {
         self.page_catalog.lock().unwrap_or_else(|e| e.into_inner()).objects.source(key)
     }
 
+    /// Head membership, changed rows and uncertain scopes describe one cut.
     pub(super) fn confirmed_window(
         &self, after: Option<u64>, known: Vec<(String, CatalogSessionRef, bool)>,
-        wanted: HashSet<CatalogSessionRef>, errors: &[genehub_proto::CatalogScopeError],
-    ) -> Result<crate::dataplane::object_versions::ObjectWindow<Arc<SessionMeta>>> {
-        Ok(self.catalog()?.objects.observe_window(after, known, wanted, |key| {
+        mut wanted: HashSet<CatalogSessionRef>, history: Option<bool>, limit: usize,
+        references: &BTreeMap<String, String>,
+    ) -> Result<DirectoryCut> {
+        let cache = self.catalog()?;
+        let errors = cache.scope_errors();
+        let mut head = Vec::new();
+        if let Some(include_archived) = history.filter(|_| errors.is_empty()) {
+            head.extend(cache.metadata_rows(None, include_archived, None).take(limit + 1).cloned());
+            for meta in head.iter().take(limit) {
+                let key = serde_json::to_string(&["session", &meta.workspace_id, &meta.id])?;
+                if !references.contains_key(&key) {
+                    wanted.insert(meta.catalog_ref());
+                }
+            }
+        }
+        let rows = cache.objects.observe_window(after, known, wanted, |key| {
             errors.iter().any(|error| error.workspace_id.as_ref().is_none_or(|id| id == &key.workspace_id))
-        }))
+        });
+        Ok((rows, head, errors))
     }
 
     pub(super) async fn ensure_catalog(&self) -> Result<()> {
@@ -4229,7 +4235,7 @@ mod project_home_tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(store.catalog_scope_errors().is_empty());
+        assert!(store.catalog().unwrap().scope_errors().is_empty());
     }
 
     #[tokio::test]

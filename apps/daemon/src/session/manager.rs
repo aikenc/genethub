@@ -1952,7 +1952,7 @@ impl SessionManager {
         use genehub_proto::CatalogSessionRef;
         use crate::dataplane::sync::Selection;
         let activity = self.activity_metadata(None, false).await?;
-        let mut wanted: HashSet<_> = activity.iter().map(SessionMeta::catalog_ref).collect();
+        let wanted = activity.iter().map(SessionMeta::catalog_ref).collect();
         let mut known = Vec::new();
         for (raw, version) in keys {
             let parts: Vec<String> = serde_json::from_str(raw)?;
@@ -1966,34 +1966,19 @@ impl SessionManager {
                 _ => anyhow::bail!("invalid directory cache reference"),
             }
         }
-        let errors = self.store.catalog_scope_errors();
-        let mut head = HashSet::new();
-        let page = if let Some(include_archived) = history {
-            if errors.is_empty() {
-                let mut rows = self.store.metadata_window(None, include_archived, None, 101).await?;
-                let cursor = finish_session_page(&mut rows, 100, |meta| meta, None, include_archived, false, None)
-                    .map(|raw| crate::dataplane::sync::SourceTokens::new(&state.machine).encode(&raw));
-                for meta in &rows {
-                    let key = meta.catalog_ref();
-                    let raw = serde_json::to_string(&["session", &key.workspace_id, &key.id])?;
-                    if !keys.contains_key(&raw) {
-                        wanted.insert(key.clone());
-                    }
-                    head.insert(key);
-                }
-                cursor
-            } else {
-                None
-            }
-        } else { None };
-        let window = self.store.confirmed_window(after, known, wanted, &errors)?;
-        let mut selected = Selection::new(window.revision);
-        for key in window.retained { selected.retain(key); }
-        if history.is_some() {
+        const HEAD_LIMIT: usize = 100;
+        let (rows, mut head, errors) =
+            self.store.confirmed_window(after, known, wanted, history, HEAD_LIMIT, keys)?;
+        let mut selected = Selection::new(rows.revision);
+        for key in rows.retained { selected.retain(key); }
+        if let Some(include_archived) = history {
+            let page = finish_session_page(&mut head, HEAD_LIMIT, Arc::as_ref, None, include_archived, false, None)
+                .map(|raw| crate::dataplane::sync::SourceTokens::new(&state.machine).encode(&raw));
             selected.put("[\"page\"]".into(), &page, object_version(&page)?)?;
         }
+        let head: HashSet<_> = head.iter().map(|meta| meta.catalog_ref()).collect();
         let mut budget = crate::blocking::WorkBudget::new();
-        for meta in window.rows {
+        for meta in rows.rows {
             budget.checkpoint().await;
             let identity = meta.catalog_ref();
             let row = self.project_catalog_row(&meta, head.contains(&identity)).await?;
