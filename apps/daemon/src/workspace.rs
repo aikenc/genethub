@@ -17,6 +17,7 @@ use crate::config::{
     AgentSpaceEntry, AgentSpaceReceipt, Config, WorkspaceEntry, WorkspaceFolderEntry,
 };
 use crate::session::WorkspaceHomes;
+use crate::space_descriptor::{DescriptorCache, DISCOVERY_CADENCE};
 
 const MAX_DIRECTORY_ENTRIES: usize = 2000;
 const MAX_WORKSPACE_FILE_BYTES: u64 = 1024 * 1024;
@@ -96,7 +97,7 @@ pub struct Workspaces {
     scanning: std::sync::atomic::AtomicBool,
     /// Derived descriptor fields for the registered projects. The existing
     /// discovery owner refreshes them; listing never opens project files.
-    descriptors: std::sync::Mutex<HashMap<PathBuf, DescriptorView>>,
+    descriptors: std::sync::Mutex<DescriptorCache>,
     /// What the last discovery pass saw, and whether registering it went
     /// cleanly, so an unchanged tree is not registered again.
     discovery: std::sync::Mutex<Discovered>,
@@ -112,19 +113,6 @@ struct Discovered {
     last: Option<(Vec<crate::space_descriptor::Found>, Vec<String>)>,
     retired_at: Option<std::time::Instant>,
 }
-
-struct DescriptorView {
-    stamp: Option<crate::fs_stamp::Stamp>,
-    members: Result<Vec<genehub_proto::SpaceMemberReference>, String>,
-    watch: crate::fs_stamp::Watch,
-}
-
-/// How often a registered project's own descriptor is looked at again.
-const DESCRIPTOR_CADENCE: crate::fs_stamp::Cadence = crate::fs_stamp::Cadence {
-    hot: std::time::Duration::from_secs(2),
-    cold: std::time::Duration::from_secs(30),
-    hot_for: std::time::Duration::from_secs(60),
-};
 
 /// A scan looks at two directory levels, so asking more than this often only
 /// repeats the answer.
@@ -395,9 +383,13 @@ impl Workspaces {
         }
         let started = std::time::Instant::now();
         let mut discovered = std::mem::take(&mut *self.discovery.lock().expect("never poisoned"));
-        let discovery =
-            crate::space_descriptor::discover_cached(spaces_root, &mut discovered.cache, force)
-                .await;
+        let discovery = crate::space_descriptor::discover_cached(
+            spaces_root,
+            &mut discovered.cache,
+            &self.descriptors,
+            force,
+        )
+        .await;
         let unchanged = !force
             && discovered.last.as_ref().is_some_and(|(roots, problems)| {
                 *roots == discovery.roots && *problems == discovery.problems
@@ -429,7 +421,7 @@ impl Workspaces {
         if !unchanged
             || discovered
                 .retired_at
-                .is_none_or(|at| at.elapsed() >= DESCRIPTOR_CADENCE.cold)
+                .is_none_or(|at| at.elapsed() >= DISCOVERY_CADENCE.cold)
         {
             discovered.retired_at = Some(std::time::Instant::now());
             if let Err(error) = self.retire_missing_scanned_children(spaces_root).await {
@@ -451,25 +443,23 @@ impl Workspaces {
             .filter(|entry| !entry.removed)
             .map(describe)
             .collect();
-        let mut directories = HashSet::new();
+        let mut directories = discovery.observed_descriptors;
+        let mut terminations = HashMap::new();
         let now = std::time::Instant::now();
         for project in &projects {
             budget.checkpoint().await;
-            directories.insert(Self::descriptor_dir(project).to_path_buf());
-            self.refresh_descriptor(project, now, force);
-        }
-        self.descriptors
-            .lock()
-            .expect("never poisoned")
-            .retain(|dir, _| directories.contains(dir));
-        let mut terminations = HashMap::new();
-        for project in &projects {
-            budget.checkpoint().await;
+            if directories.insert(Self::descriptor_dir(project).to_path_buf()) {
+                self.refresh_descriptor(project, now, force);
+            }
             let root = PathBuf::from(&project.root);
             if let Some(at) = read_termination(&root) {
                 terminations.insert(root, at);
             }
         }
+        self.descriptors
+            .lock()
+            .expect("never poisoned")
+            .retain(|dir, _| directories.contains(dir));
         let fresh: HashSet<PathBuf> = {
             let known = self.terminations.lock().expect("never poisoned");
             terminations
@@ -809,70 +799,26 @@ impl Workspaces {
     }
 
     fn refresh_descriptor(&self, info: &WorkspaceInfo, now: std::time::Instant, force: bool) {
-        let dir = Self::descriptor_dir(info);
-        let mut views = self.descriptors.lock().expect("never poisoned");
-        let known = views.get(dir);
-        if !force && known.is_some_and(|view| !view.watch.due(now)) {
-            return;
-        }
-        let metadata = std::fs::symlink_metadata(dir.join(crate::space_descriptor::FILE));
-        let missing = metadata
-            .as_ref()
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        let stamp = metadata
-            .as_ref()
-            .ok()
-            .filter(|meta| meta.is_file())
-            .map(crate::fs_stamp::Stamp::of);
-        if stamp.is_some()
-            && known.is_some_and(|view| {
-                view.stamp == stamp && crate::fs_stamp::settled(view.stamp.as_ref())
-            })
-        {
-            if let Some(view) = views.get_mut(dir) {
-                view.watch
-                    .looked(stamp.as_ref(), false, now, DESCRIPTOR_CADENCE);
-            }
-            return;
-        }
-        let members = if missing {
-            Ok(Vec::new())
-        } else {
-            crate::space_descriptor::read(dir)
-                .map(|descriptor| descriptor.map(|d| d.members).unwrap_or_default())
-        };
-        let watch = match views.remove(dir) {
-            Some(mut view) => {
-                // An ordinary project without a descriptor stays on the cold
-                // cadence. An invalid descriptor still carries its error.
-                let changed = view.stamp != stamp || view.members != members;
-                view.watch
-                    .looked(stamp.as_ref(), changed, now, DESCRIPTOR_CADENCE);
-                view.watch
-            }
-            None => crate::fs_stamp::Watch::first(dir, stamp.as_ref(), now, DESCRIPTOR_CADENCE),
-        };
-        views.insert(
-            dir.to_path_buf(),
-            DescriptorView {
-                stamp,
-                members,
-                watch,
-            },
+        crate::space_descriptor::observe_descriptor(
+            &mut self.descriptors.lock().expect("never poisoned"),
+            Self::descriptor_dir(info),
+            now,
+            force,
+            false,
         );
     }
 
-    fn apply_descriptor(info: &mut WorkspaceInfo, descriptors: &HashMap<PathBuf, DescriptorView>) {
-        if let Some(view) = descriptors.get(Self::descriptor_dir(info)) {
-            match &view.members {
-                Ok(members) if !members.is_empty() => {
+    fn apply_descriptor(info: &mut WorkspaceInfo, descriptors: &DescriptorCache) {
+        if let Some(observation) = descriptors.get(Self::descriptor_dir(info)) {
+            match &observation.parsed {
+                Ok(Some(descriptor)) if !descriptor.members.is_empty() => {
                     let space = info.agent_space.get_or_insert_with(|| {
                         crate::agent_space::describe(&existing_or_unregistered(
                             &Config::default(),
                             &info.id,
                         ))
                     });
-                    space.members = Some(members.clone());
+                    space.members = Some(descriptor.members.clone());
                 }
                 Err(reason) => {
                     if let Some(space) = info.agent_space.as_mut() {
@@ -2539,26 +2485,64 @@ mod tests {
         let info = spaces.open(&root, None).await.unwrap();
         let root = PathBuf::from(&info.root);
         let file = root.join(crate::space_descriptor::FILE);
-        let now = std::time::Instant::now() + DESCRIPTOR_CADENCE.cold;
+        let now = std::time::Instant::now() + DISCOVERY_CADENCE.cold;
         spaces.refresh_descriptor(&info, now, false);
         {
             let views = spaces.descriptors.lock().unwrap();
-            assert_eq!(views[&root].watch.next_due(), now + DESCRIPTOR_CADENCE.cold);
+            assert_eq!(views[&root].watch.next_due(), now + DISCOVERY_CADENCE.cold);
         }
 
         std::fs::write(&file, "broken descriptor").unwrap();
-        let now = now + DESCRIPTOR_CADENCE.cold;
+        let now = now + DISCOVERY_CADENCE.cold;
         spaces.refresh_descriptor(&info, now, false);
         {
             let views = spaces.descriptors.lock().unwrap();
-            assert!(views[&root].members.is_err());
-            assert_eq!(views[&root].watch.next_due(), now + DESCRIPTOR_CADENCE.hot);
+            assert!(views[&root].parsed.is_err());
+            assert_eq!(views[&root].watch.next_due(), now + DISCOVERY_CADENCE.hot);
         }
 
         std::fs::remove_file(&file).unwrap();
-        spaces.refresh_descriptor(&info, now + DESCRIPTOR_CADENCE.hot, false);
+        spaces.refresh_descriptor(&info, now + DISCOVERY_CADENCE.hot, false);
         let views = spaces.descriptors.lock().unwrap();
-        assert_eq!(views[&root].members, Ok(Vec::new()));
+        assert_eq!(views[&root].parsed, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_descriptors_of_projects_registered_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaces = workspaces(dir.path()).await;
+        let root = dir.path().join("spaces");
+        let inside = root.join("automatic");
+        let outside = dir.path().join("manual");
+        for (project, name) in [(&inside, "automatic"), (&outside, "manual")] {
+            std::fs::create_dir_all(project).unwrap();
+            std::fs::write(
+                project.join(crate::space_descriptor::FILE),
+                serde_json::json!({
+                    "name": name,
+                    "members": [{"machineId": "peer", "workspaceId": name}],
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        spaces.open(&outside, None).await.unwrap();
+        spaces.scan_spaces(&root, true).await;
+        let projects = spaces.list().await;
+        for name in ["automatic", "manual"] {
+            let project = projects
+                .iter()
+                .find(|project| project.name == name)
+                .unwrap();
+            let members = project
+                .agent_space
+                .as_ref()
+                .unwrap()
+                .members
+                .as_ref()
+                .unwrap();
+            assert_eq!(members[0].workspace_id, name);
+        }
     }
 
     #[tokio::test]

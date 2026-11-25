@@ -13,8 +13,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
 
-use crate::fs_stamp::Stamp;
+use crate::fs_stamp::{settled, Stamp, Watch};
 
 pub const FILE: &str = "agent-space.genet.json";
 const MAX_BYTES: u64 = 256 * 1024;
@@ -42,11 +44,15 @@ pub struct Descriptor {
 /// The descriptor in `dir`: `Ok(None)` when there is none, `Err` with what to
 /// fix when there is one that cannot be used.
 pub fn read(dir: &Path) -> Result<Option<Descriptor>, String> {
+    let path = dir.join(FILE);
+    read_descriptor(&path, std::fs::symlink_metadata(&path))
+}
+
+fn read_descriptor(path: &Path, metadata: std::io::Result<std::fs::Metadata>) -> Parsed {
     let _work = crate::diagnostics::work::FileScope::new(
         crate::diagnostics::work::FileWork::SpaceDescriptor,
     );
-    let path = dir.join(FILE);
-    let meta = match std::fs::symlink_metadata(&path) {
+    let meta = match metadata {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{FILE} cannot be read: {error}")),
@@ -61,7 +67,7 @@ pub fn read(dir: &Path) -> Result<Option<Descriptor>, String> {
             "{FILE} must be a regular file under {MAX_BYTES} bytes"
         ));
     }
-    let text = std::fs::read_to_string(&path)
+    let text = std::fs::read_to_string(path)
         .map_err(|error| format!("{FILE} cannot be read: {error}"))?;
     parse(&text).map(Some)
 }
@@ -228,6 +234,7 @@ pub struct Discovery {
     /// whose descriptor is broken is not a Space, and saying why beats
     /// silently not finding it.
     pub problems: Vec<String>,
+    pub(crate) observed_descriptors: HashSet<PathBuf>,
 }
 
 /// Reads `dir` as a Space root and discovers any child Spaces nested under
@@ -239,7 +246,10 @@ pub async fn discover_root(dir: &Path) -> Result<Option<Found>, String> {
     };
     let mut problems = Vec::new();
     let mut budget = crate::blocking::WorkBudget::new();
-    let children = children_uncached(dir, 1, &mut problems, &mut budget).await;
+    let mut cache = DiscoveryCache::default();
+    let descriptors = Mutex::default();
+    let mut pass = Pass::new(&mut cache, &descriptors, true);
+    let children = children_of(&mut pass, dir, 1, &mut problems, &mut budget).await;
     for problem in &problems {
         tracing::warn!(%problem, "a child Space descriptor cannot be used");
     }
@@ -257,25 +267,90 @@ pub async fn discover_root(dir: &Path) -> Result<Option<Found>, String> {
 /// is all the depth there is, so a scan never walks `node_modules` or a
 /// worktree, and hidden directories and symbolic links are never entered.
 pub async fn discover(spaces_root: &Path) -> Discovery {
-    discover_cached(spaces_root, &mut DiscoveryCache::default(), true).await
+    discover_cached(
+        spaces_root,
+        &mut DiscoveryCache::default(),
+        &Mutex::default(),
+        true,
+    )
+    .await
 }
 
 /// How often discovery looks at one listing or descriptor again. The top of
 /// the tree and its sets are looked at on every pass; inside a Space, at
 /// least once per `cold`. Opening a Space registers it at once regardless.
-const DISCOVERY_CADENCE: crate::fs_stamp::Cadence = crate::fs_stamp::Cadence {
+pub(crate) const DISCOVERY_CADENCE: crate::fs_stamp::Cadence = crate::fs_stamp::Cadence {
     hot: std::time::Duration::from_secs(2),
     cold: std::time::Duration::from_secs(30),
     hot_for: std::time::Duration::from_secs(60),
 };
 
 type Parsed = Result<Option<Descriptor>, String>;
+pub(crate) type DescriptorCache = HashMap<PathBuf, DescriptorObservation>;
+
+pub(crate) struct DescriptorObservation {
+    pub(crate) parsed: Parsed,
+    stamp: Option<Stamp>,
+    pub(crate) watch: Watch,
+}
+
+/// Share the durable description between discovery and registered project views.
+pub(crate) fn observe_descriptor<'a>(
+    cache: &'a mut DescriptorCache,
+    dir: &Path,
+    now: Instant,
+    force: bool,
+    warm: bool,
+) -> &'a Parsed {
+    if !force && cache.get(dir).is_some_and(|entry| !entry.watch.due(now)) {
+        return &cache[dir].parsed;
+    }
+    let path = dir.join(FILE);
+    let metadata = std::fs::symlink_metadata(&path);
+    let stamp = metadata.as_ref().ok().map(Stamp::of);
+    if let Some(entry) = cache.get_mut(dir) {
+        let same = entry.stamp == stamp;
+        let missing = metadata
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        let reusable = !force
+            && same
+            && settled(stamp.as_ref())
+            && (metadata.is_ok() || missing && matches!(entry.parsed, Ok(None)));
+        let changed = if reusable {
+            false
+        } else {
+            let parsed = read_descriptor(&path, metadata);
+            let changed = !same || entry.parsed != parsed;
+            entry.parsed = parsed;
+            entry.stamp = stamp;
+            changed
+        };
+        entry
+            .watch
+            .looked(stamp.as_ref(), changed, now, DISCOVERY_CADENCE);
+    } else {
+        let parsed = read_descriptor(&path, metadata);
+        let mut watch = Watch::first(dir, stamp.as_ref(), now, DISCOVERY_CADENCE);
+        if warm && (stamp.is_some() || parsed.is_err()) {
+            watch.wrote(now, DISCOVERY_CADENCE);
+        }
+        cache.insert(
+            dir.to_path_buf(),
+            DescriptorObservation {
+                parsed,
+                stamp,
+                watch,
+            },
+        );
+    }
+    &cache[dir].parsed
+}
 
 /// What discovery last saw, so a pass reads only what changed.
 #[derive(Default)]
 pub struct DiscoveryCache {
     listings: HashMap<PathBuf, (Option<Stamp>, Vec<PathBuf>, crate::fs_stamp::Watch)>,
-    descriptors: HashMap<PathBuf, (Option<Stamp>, Parsed, crate::fs_stamp::Watch)>,
     /// A first pass is over: what appears after it was just deployed and is
     /// likely to be edited again soon, so it starts hot.
     primed: bool,
@@ -283,13 +358,28 @@ pub struct DiscoveryCache {
 
 struct Pass<'a> {
     cache: &'a mut DiscoveryCache,
+    descriptor_cache: &'a Mutex<DescriptorCache>,
     force: bool,
     now: std::time::Instant,
     listings: HashSet<PathBuf>,
     descriptors: HashSet<PathBuf>,
 }
 
-impl Pass<'_> {
+impl<'a> Pass<'a> {
+    fn new(
+        cache: &'a mut DiscoveryCache,
+        descriptor_cache: &'a Mutex<DescriptorCache>,
+        force: bool,
+    ) -> Self {
+        Self {
+            cache,
+            descriptor_cache,
+            force,
+            now: Instant::now(),
+            listings: HashSet::new(),
+            descriptors: HashSet::new(),
+        }
+    }
     fn first_watch(&self, path: &Path, stamp: Option<&Stamp>) -> crate::fs_stamp::Watch {
         if !self.cache.primed {
             return crate::fs_stamp::Watch::first(path, stamp, self.now, DISCOVERY_CADENCE);
@@ -338,51 +428,26 @@ impl Pass<'_> {
 
     fn read(&mut self, dir: &Path) -> Parsed {
         self.descriptors.insert(dir.to_path_buf());
-        let known = self.cache.descriptors.get(dir);
-        if !self.force {
-            if let Some((_, parsed, _)) = known.filter(|(_, _, watch)| !watch.due(self.now)) {
-                return parsed.clone();
-            }
-        }
-        let stamp = Stamp::read_link(&dir.join(FILE));
-        if let Some((_, parsed, _)) = known.filter(|(known, _, _)| {
-            !self.force && *known == stamp && crate::fs_stamp::settled(known.as_ref())
-        }) {
-            let parsed = parsed.clone();
-            if let Some((_, _, watch)) = self.cache.descriptors.get_mut(dir) {
-                watch.looked(stamp.as_ref(), false, self.now, DISCOVERY_CADENCE);
-            }
-            return parsed;
-        }
-        let parsed = read(dir);
-        let watch = match self.cache.descriptors.remove(dir) {
-            Some((_, _, mut watch)) => {
-                watch.looked(stamp.as_ref(), true, self.now, DISCOVERY_CADENCE);
-                watch
-            }
-            None => self.first_watch(dir, stamp.as_ref()),
-        };
-        self.cache
-            .descriptors
-            .insert(dir.to_path_buf(), (stamp, parsed.clone(), watch));
-        parsed
+        observe_descriptor(
+            &mut self.descriptor_cache.lock().expect("never poisoned"),
+            dir,
+            self.now,
+            self.force,
+            self.cache.primed,
+        )
+        .clone()
     }
 }
 
 /// [`discover`], reusing what `cache` saw for listings and descriptors whose
 /// stamps did not change. `force` looks at everything again.
-pub async fn discover_cached(
+pub(crate) async fn discover_cached(
     spaces_root: &Path,
     cache: &mut DiscoveryCache,
+    descriptor_cache: &Mutex<DescriptorCache>,
     force: bool,
 ) -> Discovery {
-    let mut pass = Pass {
-        cache,
-        force,
-        now: std::time::Instant::now(),
-        listings: HashSet::new(),
-        descriptors: HashSet::new(),
-    };
+    let mut pass = Pass::new(cache, descriptor_cache, force);
     let mut found = Discovery::default();
     let mut budget = crate::blocking::WorkBudget::new();
     for dir in pass.subdirectories(spaces_root, true, &mut budget).await {
@@ -428,7 +493,7 @@ pub async fn discover_cached(
         ..
     } = pass;
     cache.listings.retain(|dir, _| listings.contains(dir));
-    cache.descriptors.retain(|dir, _| descriptors.contains(dir));
+    found.observed_descriptors = descriptors;
     cache.primed = true;
     found
 }
@@ -463,23 +528,6 @@ async fn children_of(
         }
     }
     children
-}
-
-async fn children_uncached(
-    dir: &Path,
-    level: usize,
-    problems: &mut Vec<String>,
-    budget: &mut crate::blocking::WorkBudget,
-) -> Vec<Found> {
-    let mut cache = DiscoveryCache::default();
-    let mut pass = Pass {
-        cache: &mut cache,
-        force: true,
-        now: std::time::Instant::now(),
-        listings: HashSet::new(),
-        descriptors: HashSet::new(),
-    };
-    children_of(&mut pass, dir, level, problems, budget).await
 }
 
 /// Real, visible directories directly inside `dir`, by name. A missing
