@@ -51,14 +51,15 @@ impl Call {
     }
 
     fn from_payload(name: &str, mut args: Option<Value>) -> serde_json::Result<Self> {
-        let if_token = guard_field(name)
-            .and_then(|field| args.as_mut()?.as_object_mut()?.remove(field))
-            .filter(|token| !token.is_null());
-        let op_id = id_field(name)
-            .and_then(|field| args.as_mut()?.as_object_mut()?.remove(field))
-            .filter(|id| !id.is_null())
-            .map(serde_json::from_value)
-            .transpose()?;
+        let (guard, id) = envelope_fields(name);
+        let mut extract = |field: Option<&str>| {
+            args.as_mut()?
+                .as_object_mut()?
+                .remove(field?)
+                .filter(|value| !value.is_null())
+        };
+        let if_token = extract(guard);
+        let op_id = extract(id).map(serde_json::from_value).transpose()?;
         Ok(Self::new(name.into(), args, if_token, op_id))
     }
 
@@ -66,13 +67,10 @@ impl Call {
         if self.key != subject(self.args.as_ref()) {
             return Err(invalid("call subject does not match its arguments"));
         }
+        let (guard, id) = envelope_fields(&self.name);
         let mut args = self.args;
-        restore(&mut args, guard_field(&self.name), self.if_token)?;
-        restore(
-            &mut args,
-            id_field(&self.name),
-            self.op_id.map(Value::String),
-        )?;
+        restore(&mut args, guard, self.if_token)?;
+        restore(&mut args, id, self.op_id.map(Value::String))?;
         let body = match args {
             Some(payload) => json!({"type": self.name, "payload": payload}),
             None => json!({"type": self.name}),
@@ -93,16 +91,9 @@ fn subject(args: Option<&Value>) -> String {
     "machine".into()
 }
 
-fn guard_field(operation: &str) -> Option<&'static str> {
-    native_action(operation)
-        .filter(|&(_, guard)| guard)
-        .map(|_| "expectedRevision")
-}
-
-fn id_field(operation: &str) -> Option<&'static str> {
-    native_action(operation)
-        .and_then(|(id, _)| (!id.is_empty()).then_some(id))
-
+fn envelope_fields(operation: &str) -> (Option<&'static str>, Option<&'static str>) {
+    let (id, guard) = native_action(operation).unwrap_or_default();
+    (guard.then_some("expectedRevision"), (!id.is_empty()).then_some(id))
 }
 
 fn restore(

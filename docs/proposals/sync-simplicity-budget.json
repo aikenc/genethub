@@ -52,14 +52,14 @@
       "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
       "main": 193475,
       "adopted": 195708,
-      "ceiling": 186747,
+      "ceiling": 186738,
       "target": 178475
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
-      "ceiling": 191656,
+      "ceiling": 191647,
       "target": 183384
     },
     "lines.generated": {
@@ -80,7 +80,7 @@
       "description": "协议包手写源：对象只定义一次，读取不再有逐族 Request/Reply",
       "main": 6817,
       "adopted": 7222,
-      "ceiling": 6695,
+      "ceiling": 6686,
       "target": 6000
     },
     "lines.daemon-sync": {
