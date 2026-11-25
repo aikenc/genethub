@@ -448,10 +448,10 @@ impl SessionManager {
                     let message = format!("消息已保存，Agent 续接待处理：{error:#}");
                     next.inbox.error = Some(message.chars().take(2048).collect());
                     next.inbox.paused = true;
-                    if let Err(error) = state.sessions.store.save_meta(&next) {
+                    **meta = next;
+                    if let Err(error) = meta.save(&state.sessions.store) {
                         tracing::error!(%error, "persisting input delivery failure");
                     }
-                    *meta = next;
                     drop(meta);
                     let event = SessionEvent::Item {
                         turn_id: String::new(),

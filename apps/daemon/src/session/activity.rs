@@ -76,14 +76,23 @@ pub(super) async fn observe(live: &Live, event: &SessionEvent) {
         _ => false,
     };
     drop(items);
-    let mut meta = live.meta.lock().await;
-    let activity = &mut meta.activity;
-    let before = activity.clone();
     let usage = match event {
         SessionEvent::TurnProgress { turn_id, usage }
         | SessionEvent::TurnCompleted { turn_id, usage, .. } => Some((turn_id, usage)),
         _ => None,
     };
+    let terminal = matches!(
+        event,
+        SessionEvent::TurnCompleted { .. }
+            | SessionEvent::TurnFailed { .. }
+            | SessionEvent::TurnCanceled { .. }
+    );
+    if !work && usage.is_none() && !terminal {
+        return;
+    }
+    let mut meta = live.meta.lock().await;
+    let before_rounds = meta.activity.llm_rounds;
+    let activity = &mut meta.activity;
     if let Some((turn_id, usage)) = usage {
         if activity.turn_id.as_deref() != Some(turn_id) {
             activity.turn_id = Some(turn_id.clone());
@@ -106,15 +115,8 @@ pub(super) async fn observe(live: &Live, event: &SessionEvent) {
     }
     // Streamed text updates memory; the existing checkpoint persists at most
     // once a second. Counters and terminal boundaries always reach disk.
-    if before.llm_rounds != activity.llm_rounds
-        || matches!(
-            event,
-            SessionEvent::TurnCompleted { .. }
-                | SessionEvent::TurnFailed { .. }
-                | SessionEvent::TurnCanceled { .. }
-        )
-    {
-        if let Err(error) = live.store.save_meta(&meta) {
+    if before_rounds != activity.llm_rounds || terminal {
+        if let Err(error) = meta.save(&live.store) {
             tracing::error!(%error, "persisting execution activity");
         }
     }

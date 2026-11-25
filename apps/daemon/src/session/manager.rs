@@ -165,6 +165,35 @@ impl LlmRounds {
 }
 
 /// One live session.
+/// Mutably borrowing the live record marks an unconfirmed write. An idle
+/// checkpoint can reuse the last durable metadata without encoding it again.
+struct LiveMeta {
+    value: SessionMeta,
+    dirty: bool,
+}
+
+impl std::ops::Deref for LiveMeta {
+    type Target = SessionMeta;
+    fn deref(&self) -> &SessionMeta {
+        &self.value
+    }
+}
+
+impl std::ops::DerefMut for LiveMeta {
+    fn deref_mut(&mut self) -> &mut SessionMeta {
+        self.dirty = true;
+        &mut self.value
+    }
+}
+
+impl LiveMeta {
+    fn save(&mut self, store: &Store) -> Result<()> {
+        store.save_meta(&self.value)?;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
 struct Live {
     projection: Arc<Projection>,
     /// The sole execution claim. Round identity is archival and may span many
@@ -180,7 +209,7 @@ struct Live {
     /// can run from inside the event pump, which is the only place that knows
     /// when a trunk closed.
     store: Store,
-    meta: Mutex<SessionMeta>,
+    meta: Mutex<LiveMeta>,
     status: Mutex<SessionStatus>,
     /// The session narrative, plus the work items of the trunk currently being
     /// built. Bounded on both counts: narrative grows with what was said, and
@@ -3179,7 +3208,7 @@ impl SessionManager {
         meta.persist = None;
         meta.agent_pid = None;
         self.store.save_meta(meta)?;
-        *live.meta.lock().await = meta.clone();
+        **live.meta.lock().await = meta.clone();
         Ok(())
     }
 
@@ -3212,7 +3241,7 @@ impl SessionManager {
             let pinned = {
                 let mut shared = live.meta.lock().await;
                 if pin_default_model(&mut shared, &offered) {
-                    self.store.save_meta(&shared)?;
+                    shared.save(&self.store)?;
                     meta.model_id = shared.model_id.clone();
                     shared.model_id.clone()
                 } else {
@@ -3230,7 +3259,7 @@ impl SessionManager {
                 "recovered stale runtime selection against the current Agent catalog"
             );
             self.store.save_meta(&meta)?;
-            *live.meta.lock().await = meta.clone();
+            **live.meta.lock().await = meta.clone();
         }
         if meta
             .persist
@@ -3382,7 +3411,7 @@ impl SessionManager {
             let mut meta = live.meta.lock().await;
             if meta.persist != handle {
                 meta.persist = handle;
-                self.store.save_meta(&meta)?;
+                meta.save(&self.store)?;
             }
         }
         // Recorded before the pump starts, so that a turn which ends quickly
@@ -3393,7 +3422,7 @@ impl SessionManager {
             let mut meta = live.meta.lock().await;
             if meta.agent_pid != Some(pid) {
                 meta.agent_pid = Some(pid);
-                self.store.save_meta(&meta)?;
+                meta.save(&self.store)?;
             }
         }
         live.stop_pump().await?;
@@ -3402,7 +3431,6 @@ impl SessionManager {
         let pump = tokio::spawn(pump_events(
             live.clone(),
             receiver,
-            self.store.clone(),
             self.processes.clone(),
             self.diagnostics.clone(),
         ));
@@ -4908,9 +4936,9 @@ fn coverage_for_meta(meta: &SessionMeta, retained_items: usize) -> HistoryCovera
 }
 
 impl Live {
-    fn commit_meta(&self, published: &mut SessionMeta, next: SessionMeta) -> Result<()> {
+    fn commit_meta(&self, published: &mut LiveMeta, next: SessionMeta) -> Result<()> {
         self.store.save_meta(&next)?;
-        *published = next;
+        *published = LiveMeta { value: next, dirty: false };
         Ok(())
     }
 
@@ -5111,7 +5139,7 @@ impl Live {
             retirement: Mutex::new(()),
             cleanup: crate::adapter::SessionTasks::default(),
             store,
-            meta: Mutex::new(meta),
+            meta: Mutex::new(LiveMeta { value: meta, dirty: true }),
             status: Mutex::new(status),
             items: Mutex::default(),
             rounds: Mutex::default(),
@@ -5336,34 +5364,14 @@ impl Live {
     /// references are dropped. What stays behind is one summary line per
     /// closed trunk, which is what the round layer pages over.
     async fn finish_trunk(&self, finished_at_ms: Option<i64>) {
-        let (ord, round_id, index) = {
-            let active = self.active_round.lock().await;
-            let Some(round) = active.as_ref() else { return };
-            (
-                round.ord,
-                round.round_id.clone(),
-                round.closed_trunks.len() as u32,
-            )
-        };
-        let Some((trunk, hints)) = self
-            .build_open_trunk_with_hints(index, finished_at_ms)
-            .await
-        else {
+        let Some((summary, written)) = self.write_current_trunk(finished_at_ms).await else {
             return;
         };
-        let meta = self.meta.lock().await.clone();
-        if let Err(error) = self.store.write_trunk_for_round(
-            &meta.workspace_id,
-            &meta.id,
-            ord,
-            Some(&round_id),
-            &hints,
-            &trunk,
-        ) {
-            // Keeping the items in memory would not save them — the next
-            // trunk close would drop them anyway — and refusing to advance
-            // would wedge the round. The trunk is lost; the round is not.
-            tracing::error!("could not write trunk {index} of {}: {error}", meta.id);
+        // Advance the round even after a write error: holding old items would
+        // lose them on the next close and refusing to advance wedges the round.
+        if let Err(error) = written {
+            let session = self.meta.lock().await.id.clone();
+            tracing::error!(index = summary.index, %session, %error, "could not write closed trunk");
         }
         let ids: Vec<String> = std::mem::take(&mut *self.open_trunk_items.lock().await);
         let mut refs = self.blob_refs.lock().await;
@@ -5384,11 +5392,10 @@ impl Live {
                 }
             }
         }
-        // Publish the closed index only after the same items stop presenting
-        // as an open trunk. The file is already durable above, so readers see
-        // either the in-memory trunk or its closed summary, never both.
+        // Publish the closed summary only after its items are no longer
+        // presented as an open trunk.
         if let Some(round) = self.active_round.lock().await.as_mut() {
-            round.closed_trunks.push(trunk.summary);
+            round.closed_trunks.push(summary);
         }
     }
 
@@ -5458,31 +5465,40 @@ impl Live {
         }
     }
 
-    /// Rewrites the open trunk so a crash cannot cost more than the turn in
-    /// progress — the same durability boundary the flat log had.
-    async fn persist_open_trunk(&self) {
+    /// Write either a checkpoint or a final revision of the same trunk.
+    async fn write_current_trunk(
+        &self,
+        finished_at_ms: Option<i64>,
+    ) -> Option<(genehub_proto::RoundTrunkSummary, Result<()>)> {
         let (ord, round_id, index) = {
             let active = self.active_round.lock().await;
-            let Some(round) = active.as_ref() else { return };
+            let round = active.as_ref()?;
             (
                 round.ord,
                 round.round_id.clone(),
                 round.closed_trunks.len() as u32,
             )
         };
-        let Some((trunk, hints)) = self.build_open_trunk_with_hints(index, None).await else {
-            return;
-        };
-        let meta = self.meta.lock().await.clone();
-        if let Err(error) = self.store.write_trunk_for_round(
-            &meta.workspace_id,
-            &meta.id,
+        let (trunk, hints) = self
+            .build_open_trunk_with_hints(index, finished_at_ms)
+            .await?;
+        let key = self.meta.lock().await.catalog_ref();
+        let written = self.store.write_trunk_for_round(
+            &key.workspace_id,
+            &key.id,
             ord,
             Some(&round_id),
             &hints,
             &trunk,
-        ) {
-            tracing::warn!("could not persist the open trunk of {}: {error}", meta.id);
+        );
+        Some((trunk.summary, written))
+    }
+
+    /// Keep tool bodies available after a crash without closing the trunk.
+    async fn persist_open_trunk(&self) {
+        if let Some((_, Err(error))) = self.write_current_trunk(None).await {
+            let session = self.meta.lock().await.id.clone();
+            tracing::warn!(%session, %error, "could not persist the open trunk");
         }
     }
 
@@ -5493,20 +5509,16 @@ impl Live {
     /// long enough that the rewrite stays cheap and short enough that the
     /// lost window is visible rather than a whole round.
     async fn persist_open_trunk_if_due(&self) {
-        const EVERY_MS: i64 = 30_000;
         let now = now_ms();
-        let last = self.open_trunk_written_ms.load(Ordering::SeqCst);
-        if now.saturating_sub(last) < EVERY_MS {
-            return;
-        }
         if self
             .open_trunk_written_ms
-            .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+                (now.saturating_sub(last) >= 30_000).then_some(now)
+            })
+            .is_ok()
         {
-            return;
+            self.persist_open_trunk().await;
         }
-        self.persist_open_trunk().await;
     }
 
     /// Returns the round that was cut short, if any — `None` both when the
@@ -6376,7 +6388,6 @@ fn event_turn_id(event: &SessionEvent) -> Option<&str> {
 async fn pump_events(
     live: Arc<Live>,
     mut receiver: LiveReader,
-    store: Store,
     processes: Arc<crate::processes::Processes>,
     diagnostics: Arc<Diagnostics>,
 ) {
@@ -6385,7 +6396,7 @@ async fn pump_events(
         (meta.workspace_id.clone(), meta.id.clone())
     };
     let (blob_sender, mut blob_receiver) = mpsc::unbounded_channel::<BlobWrite>();
-    let blob_store = store.clone();
+    let blob_store = live.store.clone();
     let blob_home = (workspace_id.clone(), session_id.clone());
     let blob_live = live.clone();
     // One writer preserves append order. Idle sessions hold no blocking
@@ -6423,9 +6434,6 @@ async fn pump_events(
     let mut stopping = live.pump_stop.subscribe();
     let mut checkpoint = tokio::time::interval(Duration::from_secs(1));
     checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Idle pumps must not fsync identical metadata every second. Retain only
-    // the last successfully saved fingerprint; failed saves remain retryable.
-    let mut checkpoint_saved: Option<[u8; 32]> = None;
     'events: loop {
         let received = tokio::select! {
             biased;
@@ -6438,30 +6446,24 @@ async fn pump_events(
                 // Some adapters learn their native thread id only after the
                 // first event. Persist it during active work, not only when a
                 // Human pause happens or the next Session start occurs.
-                let handle = live.agent().await.and_then(|agent| agent.persistence());
-                let pid = match live.agent().await {
+                let agent = live.agent().await;
+                let handle = agent.as_ref().and_then(|agent| agent.persistence());
+                let pid = match agent {
                     Some(agent) => agent.pid().await,
                     None => None,
                 };
                 let mut meta = live.meta.lock().await;
-                if let Some(handle) = handle {
+                if let Some(handle) = handle.filter(|handle| meta.persist.as_ref() != Some(handle)) {
                     meta.persist = Some(handle);
                 }
                 let changed_pid = pid.filter(|pid| meta.agent_pid != Some(*pid));
-                if let Some(pid) = pid {
+                if let Some(pid) = changed_pid {
                     meta.agent_pid = Some(pid);
                 }
-                match serde_json::to_vec(&*meta) {
-                    Ok(bytes) => {
-                        let fingerprint: [u8; 32] = Sha256::digest(&bytes).into();
-                        if checkpoint_saved != Some(fingerprint) {
-                            match store.save_meta(&meta) {
-                                Ok(()) => checkpoint_saved = Some(fingerprint),
-                                Err(error) => tracing::error!(%error, "persisting execution checkpoint"),
-                            }
-                        }
+                if meta.dirty {
+                    if let Err(error) = meta.save(&live.store) {
+                        tracing::error!(%error, "persisting execution checkpoint");
                     }
-                    Err(error) => tracing::error!(%error, "encoding execution checkpoint"),
                 }
                 if let Some(pid) = changed_pid {
                     let session_id = meta.id.clone();
@@ -6580,7 +6582,7 @@ async fn pump_events(
             };
             if let Some((item_id, images)) = images {
                 let cwd = live.meta.lock().await.cwd.clone();
-                let workspace_root = store
+                let workspace_root = live.store
                     .workspace_root(&workspace_id)
                     .unwrap_or_else(|_| cwd.clone());
                 let mut taken = std::mem::take(images);
@@ -6661,7 +6663,7 @@ async fn pump_events(
                 started_at_ms: *started_at_ms,
                 first_event_at_ms: None,
             });
-            if let Err(error) = store.save_meta(&meta) {
+            if let Err(error) = meta.save(&live.store) {
                 tracing::warn!("could not record the open turn {turn_id}: {error}");
             }
         }
@@ -6698,7 +6700,7 @@ async fn pump_events(
                 }
             }
             if changed {
-                if let Err(error) = store.save_meta(&meta) {
+                if let Err(error) = meta.save(&live.store) {
                     tracing::warn!("could not update the open turn {turn_id}: {error}");
                 }
             }
@@ -7292,7 +7294,7 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
             }
             meta.title = Some(title);
             meta.updated_at_ms = now_ms();
-            if let Err(error) = live.store.save_meta(&meta) {
+            if let Err(error) = meta.save(&live.store) {
                 tracing::warn!(error = %error, "failed to persist an agent title");
             }
         }
@@ -7444,14 +7446,8 @@ async fn flush_turn(live: &Live, store: &Store) -> Result<()> {
     if let Some(reply) = latest_reply(&settled) {
         meta.latest_reply = Some(reply);
     }
-    store.save_meta(&meta)?;
-    Ok(())
+    meta.save(store)
 }
-
-/// Tool status changes carry an implicit rule worth naming: a delta that names
-/// an item we have never seen is dropped rather than creating a phantom entry.
-#[allow(dead_code)]
-fn _doc_only(_: ToolStatus) {}
 
 /// Refuses a value the agent never offered.
 ///
@@ -7695,6 +7691,30 @@ mod tests {
     /// registry anything, so an empty one is enough to exercise both.
     fn manager(root: &std::path::Path) -> SessionManager {
         SessionManager::new(test_store(root), Arc::new(Registry::builtin_only()))
+    }
+
+    #[tokio::test]
+    async fn metadata_checkpoint_stays_clean_until_a_write_and_retries_after_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let mut session = meta();
+        session.cwd = dir.path().to_path_buf();
+        let live = Live::new(session, store.clone());
+        let mut state = live.meta.lock().await;
+        state.save(&store).unwrap();
+        assert_eq!(state.id, "s1");
+        assert!(!state.dirty);
+        state.mode_id = Some("planning".into());
+        assert!(state.dirty);
+        state.save(&store).unwrap();
+        assert!(!state.dirty);
+        let saved = store.load_meta("w1", "s1").unwrap();
+        assert_eq!(saved.mode_id.as_deref(), Some("planning"));
+
+        store.delete("w1", "s1").unwrap();
+        state.mode_id = Some("read-only".into());
+        assert!(state.save(&store).is_err());
+        assert!(state.dirty);
     }
 
     #[tokio::test]
@@ -11079,7 +11099,6 @@ mod tests {
         let pump = tokio::spawn(pump_events(
             live.clone(),
             agent_events.subscribe().1,
-            store.clone(),
             crate::processes::Processes::new(),
             Arc::new(Diagnostics::new()),
         ));
@@ -11712,7 +11731,6 @@ mod tests {
         let pump = tokio::spawn(pump_events(
             live.clone(),
             events.subscribe().1,
-            sessions.store.clone(),
             sessions.processes(),
             sessions.diagnostics.clone(),
         ));
@@ -12181,7 +12199,6 @@ mod tests {
         let pump = tokio::spawn(pump_events(
             live.clone(),
             events.subscribe().1,
-            sessions.store.clone(),
             sessions.processes(),
             sessions.diagnostics.clone(),
         ));
@@ -12608,7 +12625,6 @@ mod tests {
         let pump = tokio::spawn(pump_events(
             live.clone(),
             events.subscribe().1,
-            sessions.store.clone(),
             sessions.processes(),
             sessions.diagnostics.clone(),
         ));
@@ -13343,7 +13359,6 @@ mod tests {
         let pump = tokio::spawn(pump_events(
             live,
             agent_events.subscribe().1,
-            store,
             crate::processes::Processes::new(),
             diagnostics.clone(),
         ));
@@ -13415,7 +13430,6 @@ mod tests {
         let pump = tokio::spawn(pump_events(
             live.clone(),
             agent_events.subscribe().1,
-            store,
             crate::processes::Processes::new(),
             diagnostics.clone(),
         ));
