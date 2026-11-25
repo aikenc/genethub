@@ -1,3 +1,4 @@
+import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { cleanup, render, screen } from "@testing-library/react";
@@ -5,7 +6,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Endpoint, Host, WindowControls } from "../host";
-import { useWorkbench, useWorkspaces } from "../session/store";
+import { useSessions, useWorkbench, useWorkspaces } from "../session/store";
 import { useTheme } from "../theme/store";
 import { RecentSessions } from "./ConversationRows";
 import { TitleBar } from "./TitleBar";
@@ -96,7 +97,8 @@ afterEach(() => {
 
 function sidebar() {
   function Rows() {
-    const { sessions, activeSessionId, selectSession, renameSession, deleteSession } = useWorkbench();
+    const { activeSessionId, selectSession, renameSession, deleteSession } = useWorkbench();
+    const sessions = useSessions();
     const workspaces = useWorkspaces();
     return <RecentSessions
       sessions={sessions.map(row => ({ ...row, unread: false }))}
@@ -138,7 +140,7 @@ describe("what can be done to one conversation", () => {
 
   it("adds, renames and removes labels, each as one atomic change", async () => {
     const labelSession = vi.fn(async () => true);
-    useWorkbench.setState({
+    setWorkbenchFixture({
       labelSession,
       sessions: [session("s1", "w1", "修复移动端横向拖动", true), session("s2", "w1", "更新流程"), { ...session("s4", "w1", "评审"), labels: ["4090", "pm"] }],
     });

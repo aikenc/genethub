@@ -1,6 +1,6 @@
 import type { SessionSummary } from "@genehub/proto";
 import { useMemo } from "react";
-import { catalogLoaded, catalogUnavailable, useCatalog, useWorkbench } from "../session/store";
+import { catalogLoaded, catalogUnavailable, useCatalog, useSessions, useWorkbench } from "../session/store";
 import { sessionObject, type MachineSummary } from "./directory";
 import { sessionAttention } from "../session/attention";
 
@@ -39,7 +39,7 @@ function summarize(sessions: SessionSummary[], { sessions: published, activeSess
 
 export function useAgentActivities() {
   const ready = useWorkbench(s => s.connection === "ready");
-  const sessions = useWorkbench(s => s.sessions);
+  const sessions = useSessions();
   const catalog = useCatalog();
   const loaded = catalogLoaded(catalog), error = catalogUnavailable(catalog), complete = Boolean(catalog?.activityComplete);
   return useMemo(() => ({ sessions: loaded ? sessions : undefined, agents: catalog?.activityComplete ? summarize(sessions, catalog) : null, complete, error: error || !ready }), [sessions, catalog, complete, loaded, error, ready]);

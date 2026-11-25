@@ -1,3 +1,4 @@
+import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { cleanup, render, renderHook, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -7,7 +8,6 @@ import { MachineDirectoryLists } from "./MachineDirectoryLists";
 import { bindCatalogSource, type MachineSummaryDirectory } from "../workspace/directory";
 import { useAgentActivities } from "../workspace/useAgentActivity";
 import type { Client } from "../protocol/client";
-import { useWorkbench } from "../session/store";
 
 /**
  * A cross-machine directory is a navigation surface. Row actions live in the
@@ -62,9 +62,9 @@ const onAddProject = vi.fn();
 beforeEach(() => {
   localStorage.clear();
   vi.clearAllMocks();
-  useWorkbench.setState({
+  setWorkbenchFixture({
     client: null, connection: "ready", sessions: [],
-    activeSessionId: null, sessionObservations: {},
+    activeSessionId: null,
   });
   vi.useFakeTimers({shouldAdvanceTime: true});
 });
@@ -85,7 +85,7 @@ it("takes published activity for directory rows and the observed state for selec
     current: { ...row, catalogRevision: 1, sessions: [teamSession, listed] },
     history: async () => {},
   });
-  useWorkbench.setState({ client, sessions: [detail, listed] });
+  setWorkbenchFixture({ client, sessions: [detail, listed] });
 
   const { result } = renderHook(useAgentActivities);
   expect(result.current.agents?.get("root")).toMatchObject({ running: true, ownRunning: true });

@@ -1,3 +1,4 @@
+import { setWorkbenchFixture } from "./fixtures/agent-inventory";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -42,7 +43,7 @@ beforeEach(() => {
   sockets = 0;
   window.location.hash = `#endpoint=${ENDPOINT}`;
   vi.stubGlobal("WebSocket", CountingSocket);
-  useWorkbench.setState({
+  setWorkbenchFixture({
     client: null,
 
     sessions: [],

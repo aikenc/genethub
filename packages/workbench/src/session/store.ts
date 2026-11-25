@@ -215,6 +215,8 @@ export interface AgentConfigState {
   target: string | null;
 }
 
+type SessionReceipt = { summary: SessionSummary | null; at: number; created?: boolean };
+
 interface WorkbenchState {
   client: Client | null;
   connection: ConnectionState;
@@ -229,9 +231,7 @@ interface WorkbenchState {
    */
   agentConfig: AgentConfigState | null;
   activeWorkspaceId: string | null;
-  sessions: SessionSummary[];
-  /** Local observations only; never use message timestamps as freshness. */
-  sessionObservations: Record<string, number>;
+  sessionReceipts: Record<string, SessionReceipt>;
   includeArchived: boolean;
   activeSessionId: string | null;
   /** Set while an unstarted conversation is on screen. See `Draft`. */
@@ -582,9 +582,6 @@ function reportError(set: Setter, error: unknown): void {
 }
 
 let roundReads: Promise<unknown> = Promise.resolve();
-// Scope pending detail reads to the connection as well as the session. A
-// reconnect must never adopt an old client's response or pending promise.
-const trunkReads = new WeakMap<Client, Map<string, Promise<void>>>();
 
 /**
  * Runs round-layer reads one after another.
@@ -633,8 +630,7 @@ return create<WorkbenchState>((set, get) => ({
   agentConfig: null,
   repairingAgentIds: [],
   activeWorkspaceId: null,
-  sessions: [],
-  sessionObservations: {},
+  sessionReceipts: {},
   includeArchived: false,
   activeSessionId: null,
   draft: null,
@@ -678,9 +674,15 @@ return create<WorkbenchState>((set, get) => ({
       preferenceEdit: null, claim: null,
       update: null, appUpdate: null, updating: false, appUpdating: false,
       completionNotice: null,
-      sessions: [], sessionObservations: {},
+      sessionReceipts: {},
       hiddenAgentRequests: [], repairingAgentIds: [], agentConfig: null });
-    attachedListeners.push(observeCatalogSource(client, row => adoptCatalog(client, row, get, set)));
+    attachedListeners.push(observeCatalogSource(client, row => {
+      if (get().client !== client || row.state !== "denied") return;
+      get().pauseSessionBody();
+      set({ sessionReceipts: {}, activeSessionId: null, activeWorkspaceId: null, sessionTimelines: {},
+        tabs: [], activeTabId: null, previewFloat: null, draft: null, forwardDraft: null, preferenceEdit: null,
+        hiddenAgentRequests: client.watchScope("agent-requests").snapshot()?.map(request => agentRequestKey(request.agentId, request.id)) ?? [] });
+    }));
     let wasReady = false;
     attachedListeners.push(client.onStateChange((connection) => {
       if (get().client !== client) return;
@@ -690,7 +692,7 @@ return create<WorkbenchState>((set, get) => ({
       // it, instead of leaving a spinner and a guess about ports.
       if (connection === "closed" && client.failure) {
         const denied = ["unauthorized", "unauthenticated", "forbidden"].includes(client.failure.code);
-        set({ notice: client.failure.message, ...(denied ? { sessions: [], activeSessionId: null,
+        set({ notice: client.failure.message, ...(denied ? { sessionReceipts: {}, activeSessionId: null,
           activeWorkspaceId: null, draft: null, tabs: [], activeTabId: null,
           sessionTimelines: {}, previewFloat: null } : {}) });
       }
@@ -819,11 +821,12 @@ return create<WorkbenchState>((set, get) => ({
 
   async removeWorkspace(workspaceId) {
     const client = require_(get().client);
-    const summary = get().sessions;
+    const summary = readSessions(get());
     const removedIds = new Set(await changeWorkspaceLifecycle(client, workspaceId, "remove"));
     if (get().client !== client) throw new Error("设备已切换");
     const before = get();
-    const removedSessionIds = new Set([...summary, ...before.sessions].filter(s => removedIds.has(s.workspaceId)).map(s => s.id));
+    const removed = [...summary, ...readSessions(before)].filter(s => removedIds.has(s.workspaceId));
+    const removedSessionIds = new Set(removed.map(s => s.id));
     const removedTabs = before.tabs.filter(tab =>
       (tab.sessionId && removedSessionIds.has(tab.sessionId)) ||
       (tab.id === DRAFT_TAB && before.draft && removedIds.has(before.draft.workspaceId)));
@@ -841,7 +844,7 @@ return create<WorkbenchState>((set, get) => ({
         ? state.activeTabId
         : (tabs.at(-1)?.id ?? null);
       return {
-        sessions: state.sessions.filter(s => !removedIds.has(s.workspaceId)),
+        sessionReceipts: receiveSessions(state, removed, "removed"),
         activeWorkspaceId: nextWorkspaceId,
         activeSessionId: removedWasActive ? null : state.activeSessionId,
         draft: state.draft && removedIds.has(state.draft.workspaceId) ? null : state.draft,
@@ -934,7 +937,7 @@ return create<WorkbenchState>((set, get) => ({
             lastActivatedAt: Date.now(),
           },
         ];
-    const limited = limitTabs(opened, DRAFT_TAB, state.tabLimit, state.sessions);
+    const limited = limitTabs(opened, DRAFT_TAB, state.tabLimit, readSessions(state));
     const evictedSessionIds = tabTimelineKeys(limited.evicted);
     set({
       draft: {
@@ -969,7 +972,7 @@ return create<WorkbenchState>((set, get) => ({
     const selection = warm ? previousSelection : { client, sessionId, controller: new AbortController(), ready: false };
     selectedSessionLoad = selection;
     const ownsSelection = () => get().client === client && get().activeSessionId === sessionId && selectedSessionLoad === selection;
-    const summary = get().sessions.find((entry) => entry.id === sessionId);
+    const summary = readSessions(get()).find((entry) => entry.id === sessionId);
     if (summary && client.identity) saveLocalValue(`last:${client.identity.machineId}:${summary.workspaceId}`, sessionId);
     const tabId = `chat:${sessionId}`;
     set((state) => {
@@ -994,7 +997,7 @@ return create<WorkbenchState>((set, get) => ({
               lastActivatedAt: Date.now(),
             },
           ];
-      const limited = limitTabs(opened, tabId, state.tabLimit, state.sessions);
+      const limited = limitTabs(opened, tabId, state.tabLimit, readSessions(state));
       return {
         activeSessionId: sessionId,
         forwardDraft: recalledForward(forwardKey(state, sessionId)),
@@ -1126,19 +1129,11 @@ return create<WorkbenchState>((set, get) => ({
   async loadTrunk(roundId, trunkIndex) {
     const { activeSessionId: sessionId, client } = get();
     if (!sessionId || !client) return;
-    const key = `${sessionId}:${roundId}:${trunkIndex}`;
-    let pending = trunkReads.get(client);
-    if (!pending) { pending = new Map(); trunkReads.set(client, pending); }
-    const existing = pending.get(key);
-    if (existing) return existing;
-    const read = oneAtATime(async () => {
-      // Navigation cancels queued background work before it reaches the wire.
-      if (get().client !== client || get().activeSessionId !== sessionId) return;
+    return oneAtATime(async () => {
+      if (get().client !== client || get().activeSessionId !== sessionId ||
+          timelineOf(get(), sessionId).roundTrunks[`${roundId}:${trunkIndex}`]) return;
       await readAndApplyTrunks(get, set, client, sessionId, [{ roundId, trunkIndex }]);
     });
-    pending.set(key, read);
-    try { await read; }
-    finally { pending.delete(key); }
   },
 
   async loadBlob(blob) {
@@ -1168,13 +1163,13 @@ return create<WorkbenchState>((set, get) => ({
           }
           const sessionId = expandLocator(
             decoded.sessionToken ?? "",
-            state.sessions.map((session) => session.id),
+            readSessions(state).map((session) => session.id),
           );
           if (!sessionId) continue;
           const id = `chat:${sessionId}`;
           if (next.some((tab) => tab.id === id)) continue;
           const prior = existing.get(id);
-          const session = state.sessions.find((entry) => entry.id === sessionId);
+          const session = readSessions(state).find((entry) => entry.id === sessionId);
           next.push(
             prior ?? {
               id,
@@ -1198,7 +1193,7 @@ return create<WorkbenchState>((set, get) => ({
       for (const tab of state.tabs) {
         if (!next.some((entry) => entry.id === tab.id)) next.push(tab);
       }
-      const limited = limitTabs(next, state.activeTabId, state.tabLimit, state.sessions);
+      const limited = limitTabs(next, state.activeTabId, state.tabLimit, readSessions(state));
       discardSubscriptions(state.client, limited.evicted);
       return {
         tabs: limited.tabs,
@@ -1226,7 +1221,7 @@ return create<WorkbenchState>((set, get) => ({
         ],
         id,
         state.tabLimit,
-        state.sessions,
+        readSessions(state),
       );
       discardSubscriptions(state.client, limited.evicted);
       return {
@@ -1276,7 +1271,7 @@ return create<WorkbenchState>((set, get) => ({
     const bounded = Math.max(1, Math.floor(limit));
     let evicted: WorkbenchTab[] = [];
     set((state) => {
-      const limited = limitTabs(state.tabs, state.activeTabId, bounded, state.sessions);
+      const limited = limitTabs(state.tabs, state.activeTabId, bounded, readSessions(state));
       evicted = limited.evicted;
       return {
         tabLimit: bounded,
@@ -1383,7 +1378,7 @@ return create<WorkbenchState>((set, get) => ({
         drafts.flatMap(sourceName),
       );
       const nextTitle = forwardedFromNames(next.flatMap(sourceName));
-      const currentTitle = get().sessions.find((entry) => entry.id === sessionId)?.title?.trim() || null;
+      const currentTitle = readSessions(get()).find((entry) => entry.id === sessionId)?.title?.trim() || null;
       if (nextTitle && (!currentTitle || currentTitle === previousTitle)) {
         await get().renameSession(sessionId, nextTitle);
       }
@@ -1561,7 +1556,7 @@ return create<WorkbenchState>((set, get) => ({
     }
     const sessionId = state.activeSessionId;
     if (!sessionId) return;
-    const session = state.sessions.find((entry) => entry.id === sessionId);
+    const session = readSessions(state).find((entry) => entry.id === sessionId);
     if (
       session &&
       session.agentId === target.agentId &&
@@ -1689,7 +1684,7 @@ return create<WorkbenchState>((set, get) => ({
     const wasOpen = get().activeSessionId === sessionId;
     const tabId = `chat:${sessionId}`;
     set((state) => ({
-      sessions: state.sessions.filter((entry) => entry.id !== sessionId),
+      sessionReceipts: receiveSessions(state, readSessions(state).filter(entry => entry.id === sessionId), "removed"),
       tabs: state.tabs.filter((tab) => tab.id !== tabId),
       sessionTimelines: omit(state.sessionTimelines, sessionId),
       activeTabId: state.activeTabId === tabId ? null : state.activeTabId,
@@ -1981,27 +1976,43 @@ export const catalogLoaded = (row: MachineSummary | null) => Boolean(row?.catalo
 export const catalogUnavailable = (row: MachineSummary | null) =>
   Boolean(row?.catalogRevision !== undefined && ["offline", "timeout", "unavailable", "rateLimited"].includes(row.state));
 
-function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchState, set: Setter): void {
-  if (get().client !== client || row.catalogRevision === undefined && row.state !== "denied") return;
-  if (row.state === "denied") {
-    get().pauseSessionBody();
-    set({sessions:[],sessionObservations:{},
-      activeSessionId:null,activeWorkspaceId:null,sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
-      draft:null,forwardDraft:null,preferenceEdit:null,
-      hiddenAgentRequests: client.watchScope("agent-requests").snapshot()?.map(request => agentRequestKey(request.agentId, request.id)) ?? []});
-    return;
+const emptySessions: SessionSummary[] = [];
+const sessionSelections = new WeakMap<WorkbenchState["sessionReceipts"], [SessionSummary[], number, string | null, SessionSummary[]]>();
+
+export function readSessions(state: Pick<WorkbenchState, "client" | "sessionReceipts" | "activeSessionId">, source = catalogSourceSnapshot(state.client)): SessionSummary[] {
+  const rows = source?.sessions ?? emptySessions;
+  const at = Date.parse(source?.updatedAt ?? "") || 0;
+  const { sessionReceipts, activeSessionId } = state;
+  const cached = sessionSelections.get(sessionReceipts);
+  if (cached?.[0] === rows && cached[1] === at && cached[2] === activeSessionId) return cached[3];
+  const selected = new Map(rows.map(row => [sessionObject(row.workspaceId, row.id), row]));
+  for (const [key, receipt] of Object.entries(sessionReceipts)) {
+    if (receipt.summary === null) selected.delete(key);
+    else if (receipt.at >= at || !selected.has(key) && receipt.summary.id === activeSessionId) selected.set(key, receipt.summary);
   }
-  set(state => {
-    const detail = state.sessions.find(s => s.id === state.activeSessionId && s.workspaceId === state.activeWorkspaceId);
-    // An unavailable directory repeats its last snapshot. It must not undo
-    // a newer body snapshot/event that this same machine already answered.
-    const checkedAt = row.updatedAt ? Date.parse(row.updatedAt) : 0;
-    const observed = row.cached || row.refreshing || catalogUnavailable(row)
-      ? state.sessions.filter(s => (state.sessionObservations[sessionObject(s.workspaceId, s.id)] ?? 0) > checkedAt) : [];
-    const sessions = [...new Map([...row.sessions, ...observed].map(s => [sessionObject(s.workspaceId, s.id), s])).values()];
-    if (detail && !sessions.some(s => s.id === detail.id && s.workspaceId === detail.workspaceId)) sessions.push(detail);
-    return { sessions };
-  });
+  const created: SessionSummary[] = [], retained: SessionSummary[] = [];
+  for (const [key, summary] of selected) {
+    const receipt = sessionReceipts[key];
+    (receipt?.created && receipt.at >= at ? created : retained).push(summary);
+  }
+  const view = [...created, ...retained];
+  sessionSelections.set(sessionReceipts, [rows, at, activeSessionId, view]);
+  return view;
+}
+
+export function useSessions(): SessionSummary[] {
+  const source = useCatalog();
+  return useWorkbench(state => readSessions(state, source));
+}
+
+function receiveSessions(state: WorkbenchState, summaries: readonly SessionSummary[], operation?: "created" | "removed") {
+  const at = Date.now();
+  const receipts = { ...state.sessionReceipts };
+  for (const summary of summaries) {
+    const key = sessionObject(summary.workspaceId, summary.id);
+    receipts[key] = { summary: operation === "removed" ? null : summary, at, created: operation === "created" || receipts[key]?.created };
+  }
+  return receipts;
 }
 
 /**
@@ -2043,7 +2054,7 @@ async function land(get: () => WorkbenchState): Promise<void> {
   if (!workspaceId) return;
 
   const latest = newest(
-    state.sessions.filter((session) => session.workspaceId === workspaceId),
+    readSessions(state).filter((session) => session.workspaceId === workspaceId),
   );
   if (latest) {
     await get().selectSession(latest.id);
@@ -2070,7 +2081,7 @@ async function applyLanding(
   intent: LandingIntent,
 ): Promise<boolean | "superseded"> {
   if (intent.sessionId && intent.sessionId !== NEW_SESSION_ID) {
-    let sessionId = expandLocator(intent.sessionId, get().sessions.map(session => session.id));
+    let sessionId = expandLocator(intent.sessionId, readSessions(get()).map(session => session.id));
     const client = get().client;
     const workspaceId = intent.workspaceId ? expandLocator(intent.workspaceId, readWorkspaces(get().client).map(w => w.id)) : null;
     const before = get();
@@ -2157,7 +2168,7 @@ async function openCreated(get: () => WorkbenchState, set: Setter, create: (clie
   const client = get().client;
   const summary = await asked(set, () => create(require_(client)));
   if (!summary || get().client !== client) return false;
-  set(state => ({ sessions: [summary, ...state.sessions] }));
+  set(state => ({ sessionReceipts: receiveSessions(state, [summary], "created") }));
   await get().selectSession(summary.id);
   return true;
 }
@@ -2304,7 +2315,7 @@ async function start(
   if (!created?.id || get().client !== state.client) return null;
 
   set((current) => ({
-    sessions: [created, ...current.sessions],
+    sessionReceipts: receiveSessions(current, [created], "created"),
     // A forward capsule parked on the unstarted conversation belongs to the
     // session that conversation just became; re-key it or the card vanishes.
     ...(current.draft?.localId === draft.localId && current.forwardDraft?.sessionId === null
@@ -2356,7 +2367,7 @@ async function ensureWorkbenchTagRoute(
   if (!client.identity?.features?.includes("agent-tag-routing.v1")) return;
   const requiredMedia = mediaRequiredBy(pending);
   if (requiredMedia.length === 0) return;
-  const session = get().sessions.find((candidate) => candidate.id === sessionId);
+  const session = readSessions(get()).find((candidate) => candidate.id === sessionId);
   if (!session) return;
   const preferences = preferencesFor(get());
   const support = configuredMediaInputSupport(
@@ -2440,7 +2451,7 @@ function rememberMachineRuntime(
   // that state in the real UI, and preserving the daemon-owned value is safer
   // than replacing it with defaults derived from an incomplete catalog.
   if (!state.preferenceEdit && !state.client?.watchScope("settings").snapshot()) return Promise.resolve();
-  const session = state.sessions.find((entry) => entry.id === state.activeSessionId);
+  const session = readSessions(state).find((entry) => entry.id === state.activeSessionId);
   const agentId = session?.agentId ?? state.draft?.agentId ?? null;
   if (!agentId) return Promise.resolve();
   const preferences = withRuntimePreference(
@@ -2478,19 +2489,13 @@ async function updateSessionSummary(
 function adoptSessionSummary(sessionId: string, summary: SessionSummary, set: Setter, complete = false): void {
   if (summary?.id !== sessionId) return;
   set((state) => {
-    const sessions = state.sessions.slice();
-    const index = sessions.findIndex(s => s.id === sessionId && s.workspaceId === summary.workspaceId);
-    const last = sessions[index];
-    sessions[index < 0 ? sessions.length : index] = complete || !last ? summary : { ...last, ...summary };
+    const last = readSessions(state).find(s => s.id === sessionId && s.workspaceId === summary.workspaceId);
     const runtime = runtimeFields(summary);
     const previous = last && runtimeFields(last);
     return {
       ...(state.activeSessionId === sessionId && JSON.stringify(runtime) !== JSON.stringify(previous)
         ? timelineUpdate(state, sessionId, { ...timelineOf(state, sessionId), ...runtime }) : {}),
-      sessionObservations: { ...state.sessionObservations, [sessionObject(summary.workspaceId, sessionId)]: Date.now() },
-      // A directory/deep link can select a session outside the loaded pages.
-      // The authoritative snapshot must introduce its summary as well as update it.
-      sessions,
+      sessionReceipts: receiveSessions(state, [complete || !last ? summary : { ...last, ...summary }]),
       tabs: state.tabs.map(tab => tab.kind === "chat" && tab.sessionId === sessionId
         ? { ...tab, title: summary.title || "新会话" } : tab),
       ...(state.activeSessionId === sessionId ? { activeWorkspaceId: summary.workspaceId } : {}),
@@ -2499,7 +2504,7 @@ function adoptSessionSummary(sessionId: string, summary: SessionSummary, set: Se
 }
 
 export function currentWorkspace(state: WorkbenchState): string | null {
-  const session = state.sessions.find((entry) => entry.id === state.activeSessionId);
+  const session = readSessions(state).find((entry) => entry.id === state.activeSessionId);
   return session?.workspaceId ?? state.activeWorkspaceId ?? readWorkspaces(state.client)[0]?.id ?? null;
 }
 

@@ -1,6 +1,6 @@
 import { ListSearch } from "../ui/ListLayout";
 import { useState } from "react";
-import { useWorkbench, useWorkspaces } from "../session/store";
+import { useSessions, useWorkspaces } from "../session/store";
 import { AgentList } from "./AgentList";
 import { WorkspaceDetailsDialog } from "./WorkspaceDetailsDialog";
 
@@ -8,7 +8,7 @@ import { WorkspaceDetailsDialog } from "./WorkspaceDetailsDialog";
 export function ExpertPicker({ selectedId, onPick, onClose, onCreate, allowedIds, allowNone = false, noneLabel = "不限项目" }: {
   selectedId?: string; onPick(id: string): void; onClose?(): void; onCreate?(): void; allowedIds?: string[]; allowNone?: boolean; noneLabel?: string;
 }) {
-  const { sessions } = useWorkbench();
+  const sessions = useSessions();
   const workspaces = useWorkspaces();
   const [query, setQuery] = useState("");
   return <section aria-label="选择项目" className="flex min-h-0 flex-col rounded-xl border border-line p-2">

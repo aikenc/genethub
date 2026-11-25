@@ -4,7 +4,7 @@ import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Endpoint, Target } from "../host";
 import { MachineConnections } from "../protocol/machine-connections";
 import { MachineSummaryDirectory, sessionObject, type MachineSummary, type SummaryDirectory } from "../workspace/directory";
-import { changeWorkspaceLifecycle, useWorkbench, workbenchForClient } from "../session/store";
+import { readSessions, changeWorkspaceLifecycle, useWorkbench, workbenchForClient } from "../session/store";
 import { hasUnreadReply, initializeReplyReads, useConversationLocalChanges } from "../session/localConversation";
 import { hasCurrentWork, matchesAttention } from "../session/attention";
 import { initialListViews, patchListView, projectFrontTime, projectSearchMatches, type ListViewState, type ListViews } from "../session/project-view";
@@ -48,8 +48,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
 }) {
   const client = useWorkbench(state => state.client), connection = useWorkbench(state => state.connection);
   const activeId = useWorkbench(state => state.activeSessionId);
-  const liveSessions = useWorkbench(state => state.sessions);
-  const observations = useWorkbench(state => state.sessionObservations);
+  const sessionReceipts = useWorkbench(state => state.sessionReceipts);
   useConversationLocalChanges(); useProjectPreferences(); useSessionPreferences();
   const [directory, setDirectory] = useState<SummaryDirectory>({ sources: [], checked: 0, complete: false });
   const [machineId, setMachineId] = useState("");
@@ -129,15 +128,10 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     return () => clearTimeout(scheduled);
   }, [directory, sharedDirectory, refresh]);
   useEffect(() => { setSelection(new Set()); setConfirming(false); }, [machineId, query, filter, projectFilter, section, includeArchived]);
-  const sources = useMemo(() => directory.sources.map(row => {
-    const ownSource = row.target.deviceHandle === client?.identity?.machineId;
-    const updatedAt = row.updatedAt ? Date.parse(row.updatedAt) : 0;
-    const observed = ownSource && row.state !== "denied" && (row.cached || row.refreshing || !fresh(row))
-      ? liveSessions.filter(session => (observations[sessionObject(session.workspaceId, session.id)] ?? 0) > updatedAt) : [];
-    const active = row.sessions.filter(s => row.activeSessionKeys?.has(sessionObject(s.workspaceId, s.id)));
-    const sessions = [...new Map([...row.sessions, ...active, ...observed].map(s => [s.id, s])).values()];
-    return { ...row, sessions };
-  }), [directory, client, liveSessions, observations]);
+  const sources = useMemo(() => directory.sources.map(row =>
+    client?.identity && row.target.deviceHandle === client.identity.machineId && row.state !== "denied"
+      ? { ...row, sessions: readSessions({ client, activeSessionId: activeId, sessionReceipts }, row) }
+      : row), [directory, client, activeId, sessionReceipts]);
   useEffect(() => { onSources?.(sources); }, [sources, onSources]);
   useEffect(() => { for (const row of directory.sources) if (fresh(row)) initializeReplyReads(row.target.deviceHandle ?? row.target.id, row.sessions); }, [directory]);
   const selectedSources = sources.filter(row => !machineId || row.target.id === machineId);
@@ -290,7 +284,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     const pinned = sessionPinned(machineKey, session.id);
     const unread = hasUnreadReply(machineKey, session);
     const checkedAt = row.updatedAt ? Date.parse(row.updatedAt) : 0;
-    const bodyObservedAt = row.target.deviceHandle === client?.identity?.machineId ? observations[sessionObject(session.workspaceId, session.id)] ?? 0 : 0;
+    const bodyObservedAt = row.target.deviceHandle === client?.identity?.machineId ? sessionReceipts[sessionObject(session.workspaceId, session.id)]?.at ?? 0 : 0;
     // Only a body read after this source's observation can resolve this row's
     // stale status. Other rows and the source failure retain their own state.
     const independentlyChecked = client?.connectionState === "ready"

@@ -3,7 +3,7 @@ import { useCallback, useMemo } from "react";
 import type { MarkdownArtifactProps } from "./Markdown";
 import { inlineImagesFromTrunks } from "./roundGallery";
 import { loadSessionImage } from "./imagePreviewRequests";
-import { timelineOf, useWorkbench, useWorkspaces } from "./store";
+import { useSessions, readSessions, timelineOf, useWorkbench, useWorkspaces } from "./store";
 
 /** Stable empty snapshot so zustand selectors do not infinite-loop on miss. */
 const NO_FOLDERS: MarkdownArtifactProps["folders"] = [];
@@ -12,11 +12,11 @@ const NO_FOLDERS: MarkdownArtifactProps["folders"] = [];
 export function useSessionArtifact(): MarkdownArtifactProps | null {
   const client = useWorkbench((state) => state.client);
   const deviceHandle = client?.identity?.machineId ?? null;
-  const cwd = useWorkbench(state => state.sessions.find(session => session.id === state.activeSessionId)?.cwd);
+  const sessionId = useWorkbench(state => state.activeSessionId);
+  const cwd = useSessions().find(session => session.id === sessionId)?.cwd;
   const machineFiles = !!client?.identity?.features?.includes("asset.preview.machine-file.v1");
-  const sessionId = useWorkbench((state) => state.activeSessionId);
   const workspaceHandle = useWorkbench((state) => {
-    const session = state.sessions.find((entry) => entry.id === state.activeSessionId);
+    const session = readSessions(state).find((entry) => entry.id === state.activeSessionId);
     return (
       session?.workspaceId ?? state.activeWorkspaceId ?? state.draft?.workspaceId ?? null
     );

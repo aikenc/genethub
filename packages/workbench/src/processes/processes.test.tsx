@@ -1,3 +1,4 @@
+import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import type { BackgroundProcess } from "@genehub/proto";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -44,7 +45,7 @@ const server: BackgroundProcess = {
 };
 
 beforeEach(() => {
-  useWorkbench.setState({
+  setWorkbenchFixture({
     client: null,
     connection: "ready",
     activeWorkspaceId: null,
@@ -60,7 +61,7 @@ describe("the background process panel", () => {
     // A command line on its own is not enough to judge by. "Is this still
     // needed" is a question about what somebody was doing.
     const { client } = stubDaemon(() => [server]);
-    useWorkbench.setState({
+    setWorkbenchFixture({
       client,
       sessions: [
         {
@@ -133,7 +134,7 @@ describe("the badge on the chat panel", () => {
   });
 
   it("only counts the current conversation and opens its process dialog", async () => {
-    useWorkbench.setState({
+    setWorkbenchFixture({
       activeSessionId: "s_one",
       sessions: [{ id: "s_one", title: "把首页跑起来" }] as never,
       client: stubDaemon(() => [server, { ...server, sessionId: "s_other", pid: 4243 }]).client,

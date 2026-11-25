@@ -64,7 +64,7 @@ import {
 } from "./roundGallery";
 import { buildSelectionCopy } from "./selectionCopy";
 import { localValue, saveLocalValue, markContentRead, type ReadingPosition } from "./localConversation";
-import { useAgentPreferences, useAgents, timelineOf, useWorkbench, useWorkspaces } from "./store";
+import { useSessions, readSessions, useAgentPreferences, useAgents, timelineOf, useWorkbench, useWorkspaces } from "./store";
 import { resolveArtifactRef } from "../preview/resolveArtifactRef";
 import type { PendingMessage, TimelineState } from "./timeline";
 import { kindEmoji, kindLabel, ToolCallView } from "./ToolCall";
@@ -264,7 +264,7 @@ export function TimelineView({
     const timer = setInterval(() => {
       persistReading();
       if (!visibleRef.current || document.visibilityState !== "visible" || !scroller.current?.clientHeight) return;
-      const wb = useWorkbench.getState(); const summary = wb.sessions.find(s => s.id === wb.activeSessionId);
+      const wb = useWorkbench.getState(); const summary = readSessions(wb).find(s => s.id === wb.activeSessionId);
       if (!summary?.latestReply || !wb.client?.identity) return;
       const node = [...scroller.current.querySelectorAll<HTMLElement>("[data-message-id]")]
         .find(item => item.dataset.messageId === summary.latestReply!.itemId);
@@ -298,7 +298,7 @@ export function TimelineView({
   const rounds = useWorkbench((workbench) => timelineOf(workbench).rounds);
   const roundLayers = useWorkbench((workbench) => timelineOf(workbench).roundLayers);
   const activeSessionId = useWorkbench((workbench) => workbench.activeSessionId);
-  const sessions = useWorkbench((workbench) => workbench.sessions);
+  const sessions = useSessions();
   const agents = useAgents();
   const workspaces = useWorkspaces();
   const agentPreferences = useAgentPreferences();

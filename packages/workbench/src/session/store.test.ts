@@ -1,3 +1,4 @@
+import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import type { TimelineUpdate } from "../protocol/client";
 import { fixtureTimeline } from "../fixtures/timeline";
 import { normalizeAgentPreferences, resolveTagRoute } from "./capability-preferences";
@@ -10,7 +11,7 @@ import { Client } from "../protocol/client";
 import { ConnectionOutcomeUnknownError } from "../protocol/client";
 import { setLandingIntent } from "../location/landing";
 import { resolveComposerPhase } from "./Composer";
-import { agentPreferencesOf, readAgents, readWorkspaces, timelineOf, useWorkbench } from "./store";
+import { readSessions, agentPreferencesOf, readAgents, readWorkspaces, timelineOf, useWorkbench } from "./store";
 import { emptyTimeline } from "./timeline";
 import { savedInputReceipts, saveInputReceipt } from "./localConversation";
 
@@ -76,7 +77,7 @@ beforeEach(() => {
   // one store for the whole file. Agent preferences themselves now live in
   // machine settings and are reset with the Zustand state below.
   localStorage.clear();
-  useWorkbench.setState({
+  setWorkbenchFixture({
     client: null,
 
     sessions: [SESSION],
@@ -157,7 +158,7 @@ describe("warm chat tabs", () => {
       }, async (id: string) => { released.push(id); }),
 
     } as unknown as Client;
-    useWorkbench.setState({ client, sessions: [SESSION, other] });
+    setWorkbenchFixture({ client, sessions: [SESSION, other] });
 
     await useWorkbench.getState().selectSession("s1");
     await useWorkbench.getState().selectSession("s2");
@@ -174,7 +175,7 @@ describe("warm chat tabs", () => {
   it("evicts the least recently used inactive completed tab before a running tab", () => {
     const running = { ...SESSION, id: "s2", status: "running" as const };
     const active = { ...SESSION, id: "s3" };
-    useWorkbench.setState({
+    setWorkbenchFixture({
       sessions: [SESSION, running, active],
       activeTabId: "chat:s3",
       tabs: [
@@ -198,7 +199,7 @@ describe("a session's title arriving after the first message", () => {
 
     publishSummary({ title: "Fix the login redirect" });
 
-    expect(useWorkbench.getState().sessions.find((s) => s.id === "s1")?.title).toBe(
+    expect(readSessions(useWorkbench.getState()).find((s) => s.id === "s1")?.title).toBe(
       "Fix the login redirect",
     );
     expect(useWorkbench.getState().tabs.find((t) => t.sessionId === "s1")?.title).toBe(
@@ -208,7 +209,7 @@ describe("a session's title arriving after the first message", () => {
 
   it("leaves other sessions' tabs alone", async () => {
     const other: SessionSummary = { ...SESSION, id: "s2" };
-    useWorkbench.setState({ sessions: [SESSION, other] });
+    setWorkbenchFixture({ sessions: [SESSION, other] });
     const { client, publishSummary } = stubClient();
     useWorkbench.setState({ client });
     await useWorkbench.getState().selectSession("s1");
@@ -218,7 +219,7 @@ describe("a session's title arriving after the first message", () => {
 
     publishSummary({ title: "Fix the login redirect" });
 
-    expect(useWorkbench.getState().sessions.find((s) => s.id === "s2")?.title).toBeUndefined();
+    expect(readSessions(useWorkbench.getState()).find((s) => s.id === "s2")?.title).toBeUndefined();
     expect(useWorkbench.getState().tabs.find((t) => t.sessionId === "s2")?.title).toBe("新会话");
   });
 
@@ -230,7 +231,7 @@ describe("a session's title arriving after the first message", () => {
     publishSummary({ title: "Fix the login redirect" });
     publishSummary({ title: "修复登录跳转" });
 
-    expect(useWorkbench.getState().sessions.find((s) => s.id === "s1")?.title).toBe("修复登录跳转");
+    expect(readSessions(useWorkbench.getState()).find((s) => s.id === "s1")?.title).toBe("修复登录跳转");
     expect(useWorkbench.getState().tabs.find((t) => t.sessionId === "s1")?.title).toBe("修复登录跳转");
   });
 });
@@ -300,7 +301,7 @@ describe("re-probing agents after they may have been installed", () => {
     } as unknown as Client;
     fixtureAgentInventory(probing);
     await useWorkbench.getState().attach(probing);
-    useWorkbench.setState({ sessions: [SESSION] });
+    setWorkbenchFixture({ sessions: [SESSION] });
     return { client: probing, fire, calls };
   }
 
@@ -660,7 +661,7 @@ describe("live session status in the sidebar", () => {
       event: { type: "turnStarted", turnId: "t1", startedAtMs: 1 },
     });
     publishSummary({ status: "running" });
-    expect(useWorkbench.getState().sessions[0]?.status).toBe("running");
+    expect(readSessions(useWorkbench.getState())[0]?.status).toBe("running");
 
     fire({
       seq: 2,
@@ -671,7 +672,7 @@ describe("live session status in the sidebar", () => {
       },
     });
     publishSummary({ status: "waiting" });
-    expect(useWorkbench.getState().sessions[0]?.status).toBe("waiting");
+    expect(readSessions(useWorkbench.getState())[0]?.status).toBe("waiting");
 
     fire({
       seq: 3,
@@ -683,7 +684,7 @@ describe("live session status in the sidebar", () => {
       },
     });
     publishSummary({ status: "failed" });
-    expect(useWorkbench.getState().sessions[0]?.status).toBe("failed");
+    expect(readSessions(useWorkbench.getState())[0]?.status).toBe("failed");
 
     fire({
       seq: 4,
@@ -704,7 +705,7 @@ describe("live session status in the sidebar", () => {
       },
     });
     publishSummary({ status: "waiting" });
-    expect(useWorkbench.getState().sessions[0]?.status).toBe("waiting");
+    expect(readSessions(useWorkbench.getState())[0]?.status).toBe("waiting");
   });
 
   it("adopts the updated AgentSpace tree from the directory source", async () => {
@@ -832,7 +833,7 @@ describe("opening a session that belongs to another project", () => {
   it("moves the rest of the workbench to that project too", async () => {
     const elsewhere: SessionSummary = { ...SESSION, id: "s9", workspaceId: "w2" };
     const { client } = stubClient();
-    useWorkbench.setState({
+    setWorkbenchFixture({
       client,
       sessions: [SESSION, elsewhere],
       activeWorkspaceId: "w1",
@@ -845,7 +846,7 @@ describe("opening a session that belongs to another project", () => {
 
   it("leaves the project alone for a session it has never heard of", async () => {
     const { client } = stubClient();
-    useWorkbench.setState({ client, sessions: [SESSION], activeWorkspaceId: "w1" });
+    setWorkbenchFixture({ client, sessions: [SESSION], activeWorkspaceId: "w1" });
 
     await useWorkbench.getState().selectSession("unknown");
 
@@ -881,7 +882,7 @@ describe("opening a session that belongs to another project", () => {
         sessionId === "s1" ? first : snapshot(second, "second"), async () => {}),
 
     } as unknown as Client;
-    useWorkbench.setState({ client, sessions: [SESSION, second] });
+    setWorkbenchFixture({ client, sessions: [SESSION, second] });
 
     const openingFirst = useWorkbench.getState().selectSession("s1");
     await useWorkbench.getState().selectSession("s2");
@@ -965,7 +966,7 @@ describe("forking a completed turn", () => {
         destination: { target: { agentId: "claude", workspaceId: "w2" } },
       },
     });
-    expect(useWorkbench.getState().sessions[0]).toEqual(forked);
+    expect(readSessions(useWorkbench.getState())[0]).toEqual(forked);
     expect(useWorkbench.getState().activeSessionId).toBe(forked.id);
     expect(useWorkbench.getState().activeWorkspaceId).toBe("w2");
   });
@@ -1085,7 +1086,7 @@ describe("an action the user asked for that fails", () => {
   });
 
   it("reports a session that could not be opened, rather than staying empty", async () => {
-    useWorkbench.setState({
+    setWorkbenchFixture({
       client: refusingClient("no adapter registered for 'codex'"),
       sessions: [],
       draft: {
@@ -1101,7 +1102,7 @@ describe("an action the user asked for that fails", () => {
     await useWorkbench.getState().send("hello");
 
     expect(useWorkbench.getState().notice).toBe("no adapter registered for 'codex'");
-    expect(useWorkbench.getState().sessions).toEqual([]);
+    expect(readSessions(useWorkbench.getState())).toEqual([]);
   });
 });
 
@@ -1135,18 +1136,18 @@ describe("opening a new conversation", () => {
 
   it("tells the machine nothing until there is something to say", () => {
     const { client, calls } = creatingClient();
-    useWorkbench.setState({ client, sessions: [], activeWorkspaceId: "w1" });
+    setWorkbenchFixture({ client, sessions: [], activeWorkspaceId: "w1" });
 
     useWorkbench.getState().newSession();
 
     expect(calls).toEqual([]);
-    expect(useWorkbench.getState().sessions).toEqual([]);
+    expect(readSessions(useWorkbench.getState())).toEqual([]);
     expect(useWorkbench.getState().draft?.workspaceId).toBe("w1");
   });
 
   it("creates the session with the first message, and only once", async () => {
     const { client, calls } = creatingClient();
-    useWorkbench.setState({ client, sessions: [], activeWorkspaceId: "w1" });
+    setWorkbenchFixture({ client, sessions: [], activeWorkspaceId: "w1" });
     useWorkbench.getState().newSession("w1", "genet");
 
     await useWorkbench.getState().send("hello");
@@ -1300,7 +1301,7 @@ describe("opening a new conversation", () => {
         return type === "session.create" ? { ...SESSION, id: "s-new" } : null;
       },
     } as unknown as Client;
-    useWorkbench.setState({ client: recording, sessions: [], activeWorkspaceId: "w1" });
+    setWorkbenchFixture({ client: recording, sessions: [], activeWorkspaceId: "w1" });
     useWorkbench.getState().newSession("w1", "genet");
 
     await useWorkbench.getState().setTags(["Max", "私有"]);
@@ -1365,7 +1366,7 @@ describe("opening a new conversation", () => {
 
   it("leaves no second 新会话 tab behind once it is a real conversation", async () => {
     const { client } = creatingClient();
-    useWorkbench.setState({ client, sessions: [], activeWorkspaceId: "w1" });
+    setWorkbenchFixture({ client, sessions: [], activeWorkspaceId: "w1" });
     useWorkbench.getState().newSession("w1", "genet");
 
     await useWorkbench.getState().send("hello");
@@ -1391,7 +1392,7 @@ describe("switching a runtime axis mid-conversation", () => {
           settle = () => resolve(null);
         }),
     } as unknown as Client;
-    useWorkbench.setState({ client, sessions: [SESSION], activeSessionId: "s1" });
+    setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: "s1" });
     return { release: () => settle?.() };
   }
 
@@ -1410,7 +1411,7 @@ describe("switching a runtime axis mid-conversation", () => {
     const client = {
       act: () => Promise.reject(new Error("agent rejected the mode")),
     } as unknown as Client;
-    useWorkbench.setState({
+    setWorkbenchFixture({
       client,
       sessions: [SESSION],
       activeSessionId: "s1",
@@ -1434,7 +1435,7 @@ describe("switching a runtime axis mid-conversation", () => {
           rejects.push(reject);
         }),
     } as unknown as Client;
-    useWorkbench.setState({ client, sessions: [SESSION], activeSessionId: "s1" });
+    setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: "s1" });
 
     const first = useWorkbench.getState().setEffort("low");
     const second = useWorkbench.getState().setEffort("high");
@@ -1449,7 +1450,7 @@ describe("switching a runtime axis mid-conversation", () => {
   it("ignores a delayed refusal after switching to another source", async () => {
     let refuse!: (reason: Error) => void;
     const source = { act: () => new Promise((_resolve, reject) => { refuse = reject; }) } as unknown as Client;
-    useWorkbench.setState({ client: source, sessions: [SESSION], activeSessionId: "s1" });
+    setWorkbenchFixture({ client: source, sessions: [SESSION], activeSessionId: "s1" });
     const changing = useWorkbench.getState().setEffort("high");
     useWorkbench.setState({ client: {} as Client, notice: null });
     refuse(new Error("first daemon refused"));
@@ -1485,7 +1486,7 @@ describe("switching a runtime axis mid-conversation", () => {
         return null;
       },
     } as unknown as Client;
-    useWorkbench.setState({ client, sessions: [SESSION], activeSessionId: "s1" });
+    setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: "s1" });
 
     await useWorkbench.getState().setRuntimeAxis("fast", "max");
 
@@ -1817,7 +1818,7 @@ describe("machine-global model selection", () => {
     expect(useWorkbench.getState().activeSessionId).toBe("s1");
     expect(useWorkbench.getState().draft).toBeNull();
     expect(calls.map((request) => request.type)).toEqual(["settings.setAgentPreferences"]);
-    expect(useWorkbench.getState().sessions[0]).toMatchObject({ agentId: "claude" });
+    expect(readSessions(useWorkbench.getState())[0]).toMatchObject({ agentId: "claude" });
   });
 
   it("switches the exact Agent and model in place when the user chooses one", async () => {
@@ -1851,7 +1852,7 @@ describe("machine-global model selection", () => {
 
     expect(useWorkbench.getState().activeSessionId).toBe("s1");
     expect(useWorkbench.getState().draft).toBeNull();
-    expect(useWorkbench.getState().sessions[0]).toMatchObject({
+    expect(readSessions(useWorkbench.getState())[0]).toMatchObject({
       id: "s1",
       agentId: "codex",
       modelId: "gpt-5.6-sol",
@@ -1970,7 +1971,7 @@ describe("machine-global model selection", () => {
       tags: ["Pro"],
       mediaTags: ["图片理解"],
     });
-    expect(useWorkbench.getState().sessions[0]).toMatchObject({
+    expect(readSessions(useWorkbench.getState())[0]).toMatchObject({
       id: "s1",
       agentId: "codex",
       routingTags: ["Pro"],
@@ -2020,7 +2021,7 @@ describe("renaming and deleting a conversation", () => {
 
     await useWorkbench.getState().renameSession("s1", "  发布收尾  ");
 
-    expect(useWorkbench.getState().sessions[0]?.title).toBe("发布收尾");
+    expect(readSessions(useWorkbench.getState())[0]?.title).toBe("发布收尾");
     expect(useWorkbench.getState().tabs[0]?.title).toBe("发布收尾");
   });
 
@@ -2041,7 +2042,7 @@ describe("renaming and deleting a conversation", () => {
       }), async () => {}),
 
     } as unknown as Client;
-    useWorkbench.setState({
+    setWorkbenchFixture({
       client,
       sessions: [untitled],
       activeSessionId: "s-new",
@@ -2057,7 +2058,7 @@ describe("renaming and deleting a conversation", () => {
       sourceTitle: "给我编写一个小游戏来体验",
     });
 
-    expect(useWorkbench.getState().sessions.find((entry) => entry.id === "s-new")?.title).toBe(
+    expect(readSessions(useWorkbench.getState()).find((entry) => entry.id === "s-new")?.title).toBe(
       "转发自「给我编写一个小游戏来体验」",
     );
     expect(useWorkbench.getState().tabs[0]?.title).toBe("转发自「给我编写一个小游戏来体验」");
@@ -2080,7 +2081,7 @@ describe("renaming and deleting a conversation", () => {
       }), async () => {}),
 
     } as unknown as Client;
-    useWorkbench.setState({ client, sessions: [named], activeSessionId: "s-old" });
+    setWorkbenchFixture({ client, sessions: [named], activeSessionId: "s-old" });
 
     await useWorkbench.getState().setForwardDraft({
       sessionId: "s-old",
@@ -2092,7 +2093,7 @@ describe("renaming and deleting a conversation", () => {
     });
 
     expect(asked).not.toContain("session.updateMeta");
-    expect(useWorkbench.getState().sessions[0]?.title).toBe("既有会话");
+    expect(readSessions(useWorkbench.getState())[0]?.title).toBe("既有会话");
   });
 
   it("does not ask the machine to call a session nothing", async () => {
@@ -2116,7 +2117,7 @@ describe("renaming and deleting a conversation", () => {
     await useWorkbench.getState().deleteSession("s1");
 
     expect(asked).toContain("session.delete");
-    expect(useWorkbench.getState().sessions).toEqual([]);
+    expect(readSessions(useWorkbench.getState())).toEqual([]);
     expect(useWorkbench.getState().tabs).toEqual([]);
     expect(useWorkbench.getState().activeSessionId).toBeNull();
   });
@@ -2126,13 +2127,13 @@ describe("renaming and deleting a conversation", () => {
       complete = () => resolve(null);
     }));
     const replacement = answering(() => undefined).client;
-    useWorkbench.setState({ client, sessions: [SESSION], activeSessionId: SESSION.id });
+    setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: SESSION.id });
     const pending = useWorkbench.getState().deleteSession(SESSION.id);
     useWorkbench.setState({ client: replacement });
     complete();
 
     expect(await pending).toBe(false);
-    expect(useWorkbench.getState().sessions).toEqual([SESSION]);
+    expect(readSessions(useWorkbench.getState())).toEqual([SESSION]);
     expect(useWorkbench.getState().activeSessionId).toBe(SESSION.id);
   });
 
@@ -2140,7 +2141,7 @@ describe("renaming and deleting a conversation", () => {
     const {client} = answering(() => undefined);
     useWorkbench.setState({client, activeSessionId:"s1",tabs:[{id:"chat:s1",kind:"chat",title:"新会话",sessionId:"s1"}],activeTabId:"chat:s1"});
     expect(await useWorkbench.getState().deleteSession("s1")).toBe(false);
-    expect(useWorkbench.getState().sessions.map(s => s.id)).toEqual(["s1"]);
+    expect(readSessions(useWorkbench.getState()).map(s => s.id)).toEqual(["s1"]);
     expect(useWorkbench.getState().activeSessionId).toBe("s1");
     expect(useWorkbench.getState().tabs.map(tab => tab.id)).toEqual(["chat:s1"]);
   });
@@ -2566,7 +2567,7 @@ describe("removing a workspace registration", () => {
       act: async (name: string, args: { operation: string }) => {
         if (name !== "workspace.lifecycle" || args.operation !== "remove") return null;
         publishWorkspaceFixture(client, [second]);
-        useWorkbench.setState({ sessions: [other] });
+        setWorkbenchFixture({ sessions: [other] });
         return ["w1"];
       },
     } as unknown as Client;
@@ -2589,7 +2590,7 @@ describe("removing a workspace registration", () => {
     expect(readWorkspaces(useWorkbench.getState().client)).toEqual([second]);
     // Removing registration clears presentation caches; durable history is
     // independently exercised through the real daemon/browser removal case.
-    expect(useWorkbench.getState().sessions).toEqual([other]);
+    expect(readSessions(useWorkbench.getState())).toEqual([other]);
     expect(useWorkbench.getState().tabs.filter(tab => tab.sessionId).map(tab => tab.id)).toEqual(["chat:s2"]);
     expect(useWorkbench.getState().activeWorkspaceId).toBe("w2");
     expect(closed).toHaveBeenCalledExactlyOnceWith("s1");
@@ -2881,7 +2882,7 @@ describe("a reconnect the daemon could not fill in", () => {
       pending: timelineOf(state).pending,
       timelineStatus: timelineOf(state).status,
       activeTurn: timelineOf(state).activeTurn,
-      sessionStatus: state.sessions.find((session) => session.id === sessionId)?.status,
+      sessionStatus: readSessions(state).find((session) => session.id === sessionId)?.status,
     });
   }
 
@@ -2929,7 +2930,7 @@ describe("a reconnect the daemon could not fill in", () => {
   it("takes the status from a snapshot the daemon thinks changes nothing", async () => {
     const running: SessionSummary = { ...SESSION, status: "running" };
     const { client, resyncSayingNothingWasMissed } = subscribingClient(running);
-    useWorkbench.setState({ client, sessions: [running] });
+    setWorkbenchFixture({ client, sessions: [running] });
 
     await useWorkbench.getState().selectSession("s1");
     expect(composerPhase("s1")).toBe("running");
@@ -2946,7 +2947,7 @@ describe("a reconnect the daemon could not fill in", () => {
     const { client, resyncSayingNothingWasMissed } = subscribingClient(SESSION, machine);
     const input = { messageId: "u_recovered", text: "original", attachments: [], sentAtMs: 1, error: null };
     saveInputReceipt(machine, SESSION.id, input);
-    useWorkbench.setState({ client, sessions: [SESSION] });
+    setWorkbenchFixture({ client, sessions: [SESSION] });
     try {
       await useWorkbench.getState().selectSession(SESSION.id);
       expect(timelineOf(useWorkbench.getState()).inputOutbox?.map(row => row.messageId)).toEqual([input.messageId]);
@@ -2980,13 +2981,13 @@ describe("a reconnect the daemon could not fill in", () => {
         return { snapshot: initial };
       }),
     } as unknown as Client;
-    useWorkbench.setState({ client, sessions: [previous] });
+    setWorkbenchFixture({ client, sessions: [previous] });
 
     await useWorkbench.getState().selectSession(SESSION.id);
     watches!(current);
     repair!(initial);
-    expect(useWorkbench.getState().sessions[0]).toBe(current);
-    expect(useWorkbench.getState().sessions[0]?.agentId).toBe("current");
+    expect(readSessions(useWorkbench.getState())[0]).toBe(current);
+    expect(readSessions(useWorkbench.getState())[0]?.agentId).toBe("current");
     expect(timelineOf(useWorkbench.getState())).toMatchObject({
       modelId: "current-model", modeId: "plan", effortId: "high", fast: true, runtimeValues: { speed: "max" },
     });
@@ -3007,14 +3008,14 @@ describe("a reconnect the daemon could not fill in", () => {
   it("subscribes again after a machine switch replaces the client", async () => {
     const running: SessionSummary = { ...SESSION, status: "running" };
     const before = subscribingClient(running);
-    useWorkbench.setState({ client: before.client, sessions: [running] });
+    setWorkbenchFixture({ client: before.client, sessions: [running] });
     await useWorkbench.getState().selectSession("s1");
     expect(before.subscribes()).toBe(1);
     expect(composerPhase("s1")).toBe("running");
 
     // The user switches machines. Everything the old client knew goes with it.
     const after = subscribingClient({ ...SESSION, status: "idle" });
-    useWorkbench.setState({ client: after.client, sessions: [{ ...SESSION, status: "idle" }] });
+    setWorkbenchFixture({ client: after.client, sessions: [{ ...SESSION, status: "idle" }] });
     await useWorkbench.getState().selectSession("s1");
 
     expect(after.subscribes()).toBe(1);

@@ -1,3 +1,4 @@
+import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import { setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
 import type {
   AgentInfo,
@@ -96,7 +97,7 @@ const { retryPending, editPending } = useWorkbench.getState();
 afterEach(() => {
   // Before the store is reset, so a mounted subscriber cannot re-render into it.
   cleanup();
-  useWorkbench.setState({
+  setWorkbenchFixture({
     client: null,
     preferenceEdit: null,
     sessionTimelines: {},

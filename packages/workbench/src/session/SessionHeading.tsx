@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { AgentAvatar } from "../workspace/AgentAvatar";
 import { WorkspaceDetailsDialog } from "../workspace/WorkspaceDetailsDialog";
-import { useAgents, useWorkbench, useWorkspaces } from "./store";
+import { useSessions, useAgents, useWorkbench, useWorkspaces } from "./store";
 import { markContentRead } from "./localConversation";
 import { sessionPinned, setSessionPinned, useSessionPreferences } from "./session-preferences";
 import { SessionProcessesDialog } from "../processes/SessionProcessesDialog";
@@ -19,7 +19,7 @@ export function SessionHeading({ session, workspace, onOpenExpert, onReportSessi
   const machine = useWorkbench(s => s.client?.identity?.machineId ?? "");
   useSessionPreferences();
   const pinned = sessionPinned(machine, session.id);
-  const summaries = useWorkbench(s => s.sessions), agents = useAgents();
+  const summaries = useSessions(), agents = useAgents();
   const [labels, setLabels] = useState(false), [processes, setProcesses] = useState(false), [deleting, setDeleting] = useState(false);
   const readOnly = Boolean(session.historyOnly || session.unsupported);
   const sessionAgent = agents.find(a => a.id === session.agentId);

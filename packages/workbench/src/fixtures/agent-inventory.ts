@@ -1,6 +1,6 @@
-import type { AgentInfo, WorkspaceInfo } from "@genehub/proto";
+import type { AgentInfo, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Client } from "../protocol/client";
-import { bindCatalogSource, notifyCatalogSource, type MachineSummary } from "../workspace/directory";
+import { bindCatalogSource, notifyCatalogSource, sessionObject, type MachineSummary } from "../workspace/directory";
 import { useWorkbench } from "../session/store";
 
 type Change = (value: AgentInfo[], initial: boolean) => void;
@@ -39,7 +39,7 @@ export function fixtureAgentInventory(client: Client, initial: AgentInfo[] = [])
 
 /** Set UI state and publish the associated machine facts from a fixture scope. */
 export function setAgentFixtureState(
-  updates: Partial<ReturnType<typeof useWorkbench.getState>> & { agents: AgentInfo[]; workspaces?: WorkspaceInfo[] },
+  updates: WorkbenchFixture & { agents: AgentInfo[]; workspaces?: WorkspaceInfo[] },
 ) {
   const { agents, workspaces, ...state } = updates;
   let client = ("client" in state ? state.client : useWorkbench.getState().client) ?? null;
@@ -52,7 +52,7 @@ export function setAgentFixtureState(
     publish(agents);
     if (workspaces) publishWorkspaceFixture(client, workspaces);
   }
-  useWorkbench.setState(state);
+  setWorkbenchFixture(state);
 }
 
 /** Project facts use the same source selector as real directory rows. */
@@ -68,10 +68,20 @@ export function publishWorkspaceFixture(client: Client, workspaces: WorkspaceInf
   notifyCatalogSource(client, row);
 }
 
-export function setWorkspaceFixtureState(updates: Partial<ReturnType<typeof useWorkbench.getState>> & { workspaces: WorkspaceInfo[] }) {
+export function setWorkspaceFixtureState(updates: WorkbenchFixture & { workspaces: WorkspaceInfo[] }) {
   const { workspaces, ...state } = updates;
   const client = ("client" in state ? state.client : useWorkbench.getState().client) ?? null;
   if (!client) throw new Error("workspace fixture requires a client");
   publishWorkspaceFixture(client, workspaces);
-  useWorkbench.setState(state);
+  setWorkbenchFixture(state);
+}
+
+type WorkbenchFixture = Partial<ReturnType<typeof useWorkbench.getState>> & { sessions?: SessionSummary[] };
+
+export function setWorkbenchFixture({ sessions, ...state }: WorkbenchFixture) {
+  useWorkbench.setState(sessions ? {
+    ...state,
+    sessionReceipts: Object.fromEntries(sessions.map(summary =>
+      [sessionObject(summary.workspaceId, summary.id), { summary, at: Date.now() }])),
+  } : state);
 }

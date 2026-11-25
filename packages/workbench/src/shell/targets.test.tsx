@@ -1,3 +1,4 @@
+import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import { fixtureTimeline } from "../fixtures/timeline";
 import { fixtureSessionPage } from "../protocol/fake-socket";
 import { Client } from "../protocol/client";
@@ -465,7 +466,7 @@ describe("switching from the sidebar", () => {
 
     } as never;
     const connect = vi.fn(() => client);
-    useWorkbench.setState({
+    setWorkbenchFixture({
       activeSessionId: null,
       sessions: [],
       draft: null,

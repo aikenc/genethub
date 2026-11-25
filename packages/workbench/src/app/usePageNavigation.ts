@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { readWorkspaces, useWorkbench } from "../session/store";
+import { readSessions, readWorkspaces, useWorkbench } from "../session/store";
 import type { WorkbenchSection } from "../shell/WorkbenchNavigation";
 
 interface Page {
@@ -67,7 +67,7 @@ export function usePageNavigation() {
       let restored: Promise<unknown> = Promise.resolve();
       if (saved.draftLocalId && saved.workspaceId && readWorkspaces(wb.client).some(w => w.id === saved.workspaceId)) {
         wb.newSession(saved.workspaceId, null, {localId: saved.draftLocalId, addressScope: "workspace"});
-      } else if (saved.sessionId && wb.sessions.some(s => s.id === saved.sessionId)) {
+      } else if (saved.sessionId && readSessions(wb).some(s => s.id === saved.sessionId)) {
         restored = wb.selectSession(saved.sessionId);
       }
       if (saved.tabId && wb.tabs.some(t => t.id === saved.tabId) && saved.tabId !== useWorkbench.getState().activeTabId) wb.activateTab(saved.tabId);

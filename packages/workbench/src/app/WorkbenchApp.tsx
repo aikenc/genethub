@@ -48,7 +48,7 @@ import type {
 } from "../session/TimelineView";
 import type { ForkMachineOption } from "../session/ForkDialog";
 import type { MachineCatalog } from "../session/MachineCatalogPicker";
-import { agentPreferencesOf, catalogLoaded, readAgents, readWorkspaces, timelineOf, useAgentPreferences, useAgents, useCatalog, useWorkbench, useWorkspaces, workbenchForClient } from "../session/store";
+import { useSessions, readSessions, agentPreferencesOf, catalogLoaded, readAgents, readWorkspaces, timelineOf, useAgentPreferences, useAgents, useCatalog, useWorkbench, useWorkspaces, workbenchForClient } from "../session/store";
 import {
   mediaTagsForTimeline,
   normalizeTags,
@@ -258,6 +258,7 @@ export function App({
   useEffect(() => host.onTargetRequested?.(pickTarget), [host, pickTarget]);
   const workbench = useWorkbench();
   const timeline = timelineOf(workbench);
+  const sessions = useSessions();
   const sessionsLoaded = catalogLoaded(useCatalog());
   const workspaces = useWorkspaces();
   const agents = useAgents();
@@ -315,10 +316,10 @@ export function App({
   const activeTab = workbench.tabs.find(
     (tab) => tab.id === workbench.activeTabId,
   );
-  const session = workbench.sessions.find(
+  const session = sessions.find(
     (item) => item.id === workbench.activeSessionId,
   );
-  const interactionController = session ? humanController(session, workbench.sessions) : undefined;
+  const interactionController = session ? humanController(session, sessions) : undefined;
   // `activeTurn` is learned from the live `turnStarted` event and deliberately
   // is not part of a snapshot. The durable session status is: after leaving a
   // chat and coming back while either the built-in agent or a third-party
@@ -442,7 +443,7 @@ export function App({
             const wantedSession = saved?.sessionId ?? loc.sessionId;
             const wantedWorkspace = saved?.workspaceId ?? loc.workspaceId;
             if (wantedSession && wantedSession !== NEW_SESSION_ID) {
-              const id = expandLocator(wantedSession, cached?.sessions.map(session => session.id) ?? []) ?? (wantedSession.startsWith("s_") ? wantedSession : null);
+              const id = expandLocator(wantedSession, cached ? readSessions(cached).map(session => session.id) : []) ?? (wantedSession.startsWith("s_") ? wantedSession : null);
               if (id) { setPendingJumpFrom(state.client); setPendingJumpSession(id); }
             } else if (wantedWorkspace) {
               const id = expandLocator(wantedWorkspace, readWorkspaces(lease.client).map(workspace => workspace.id)) ?? (wantedWorkspace.startsWith("w_") ? wantedWorkspace : null);
@@ -467,7 +468,7 @@ export function App({
           : loc.sessionId
             ? expandLocator(
                 loc.sessionId,
-                state.sessions.map((session) => session.id),
+                readSessions(state).map((session) => session.id),
               )
             : null;
       if (loc.sessionId === NEW_SESSION_ID) {
@@ -673,7 +674,7 @@ export function App({
         notice: error instanceof Error ? error.message : String(error),
       });
     });
-  }, [pendingJumpSession, pendingJumpFrom, workbench.client, workbench.connection, workbench.sessions, sessionsLoaded]);
+  }, [pendingJumpSession, pendingJumpFrom, workbench.client, workbench.connection, sessions, sessionsLoaded]);
 
   useEffect(() => {
     if (!pendingProject || workbench.client?.identity?.machineId !== pendingProject.machineId ||
@@ -746,7 +747,7 @@ export function App({
         });
       },
       async loadSessions(machine) {
-        if (machine.id === sourceMachine.id) return useWorkbench.getState().sessions;
+        if (machine.id === sourceMachine.id) return readSessions(useWorkbench.getState());
         return onMachine(machine, client => readRecentSessions(client));
       },
       async deliverForward(machine, target, capsule) {
@@ -798,7 +799,7 @@ export function App({
       loadCatalog: (machine) => broker.loadCatalog(machine),
       async fork(turnId, selection) {
         const state = useWorkbench.getState();
-        const source = state.sessions.find((entry) => entry.id === state.activeSessionId);
+        const source = readSessions(state).find((entry) => entry.id === state.activeSessionId);
         if (!source || !state.client) return false;
         if (selection.machine.id === broker.sourceMachine.id) {
           return state.forkSession(turnId, selection.target ?? undefined);

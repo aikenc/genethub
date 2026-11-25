@@ -1,3 +1,4 @@
+import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import { fixtureTimeline } from "../fixtures/timeline";
 import { fixtureAgentInventory } from "../fixtures/agent-inventory";
 import { fixtureSessionPage } from "../protocol/fake-socket";
@@ -177,7 +178,7 @@ async function start(client: Client, host: Host) {
 beforeEach(() => {
   window.history.replaceState(null, "", "/");
   localStorage.clear();
-  useWorkbench.setState({
+  setWorkbenchFixture({
     client: null,
     activeWorkspaceId: null,
     sessions: [],

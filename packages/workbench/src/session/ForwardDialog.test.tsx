@@ -1,3 +1,4 @@
+import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import { fixtureTimeline } from "../fixtures/timeline";
 import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type {
@@ -305,7 +306,7 @@ describe("ForwardDialog", () => {
       />,
     );
     act(() => {
-      useWorkbench.setState({ sessions: [session("s1", "源会话"), session("s2", "既有会话")] });
+      setWorkbenchFixture({ sessions: [session("s1", "源会话"), session("s2", "既有会话")] });
     });
     await new Promise((resolve) => setTimeout(resolve, 50));
 
