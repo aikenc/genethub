@@ -2521,18 +2521,12 @@ describe("removing a workspace registration", () => {
     };
     const other = { ...SESSION, id: "s2", workspaceId: "w2" };
     const unsubscribe = vi.fn(async () => {});
-    let workspaces = [first, second];
     const client = {
       unsubscribe,
-      readScope: async (scope: string) => {
-        if (scope === "workspace-list") return workspaces;
-        return scope === "session.page" ? fixtureSessionPage([SESSION, other]) : [];
-      },
       act: async (name: string, args: { operation: string }) => {
-        if (name === "workspace.lifecycle" && args.operation === "remove") {
-          workspaces = [second];
-        }
-        return null;
+        if (name !== "workspace.lifecycle" || args.operation !== "remove") return null;
+        useWorkbench.setState({ sessions: [other] });
+        return ["w1"];
       },
     } as unknown as Client;
     useWorkbench.setState({

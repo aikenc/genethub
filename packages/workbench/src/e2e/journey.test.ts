@@ -323,7 +323,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       expect(sessionsBefore.length).toBeGreaterThan(0);
 
       const removed = await client.act("workspace.lifecycle", { operation: "remove", workspaceId });
-      expect(removed).toBeNull();
+      expect(removed).toEqual([workspaceId]);
       const registered = await client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
       expect(registered.some((workspace) => workspace.id === workspaceId)).toBe(false);
 

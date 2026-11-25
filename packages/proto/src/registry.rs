@@ -171,7 +171,7 @@ macro_rules! native_sync_actions {
             "workspace.open" => (WorkspaceOpen, WorkspaceOpenArgs, open_workspace, "", false => WorkspaceInfo);
             "workspace.addRoot" => (WorkspaceAddRoot, WorkspaceAddRootArgs, add_workspace_root, "", false => WorkspaceInfo);
             "workspace.rename" => (WorkspaceRename, WorkspaceRenameArgs, rename_workspace, "", false => WorkspaceInfo);
-            "workspace.lifecycle" => (WorkspaceLifecycle, WorkspaceLifecycleArgs, workspace_lifecycle, "", false => ());
+            "workspace.lifecycle" => (WorkspaceLifecycle, WorkspaceLifecycleArgs, workspace_lifecycle, "", false => Vec<String>);
             "agent.refresh" => (AgentRefresh, (), refresh_agents, "", false => ());
             "agent.action" => (AgentAction, AgentActionArgs, run_agent_action, "", false => ());
             "agent.restart" => (AgentRestart, AgentRestartArgs, restart_agent, "", false => ());

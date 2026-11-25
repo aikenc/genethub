@@ -60,7 +60,7 @@ export interface RegisteredActionResults {
   "workspace.open": WorkspaceInfo;
   "workspace.addRoot": WorkspaceInfo;
   "workspace.rename": WorkspaceInfo;
-  "workspace.lifecycle": null;
+  "workspace.lifecycle": Array<string>;
   "agent.refresh": null;
   "agent.action": null;
   "agent.restart": null;

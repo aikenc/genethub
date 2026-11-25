@@ -181,7 +181,7 @@ defineSpecialty({
     const sid = await waitingSession(t, opened, nested.id);
     const removed = await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: root.id, stop: true });
     const removedRoster = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
-    t.assertions.assert(removed === null && ids.every(id => !removedRoster.some(w => w.id === id)) && removedRoster.some(w => w.id === survivor.id), "terminating removal left registrations or removed an unrelated project");
+    t.assertions.assert(removed.length === ids.length && ids.every(id => removed.includes(id)) && ids.every(id => !removedRoster.some(w => w.id === id)) && removedRoster.some(w => w.id === survivor.id), "terminating removal left registrations or removed an unrelated project");
     t.assertions.assert(readFileSync(path.join(nested.root, "sentinel.txt"), "utf8") === "nested", "removal changed user files");
     t.assertions.assert(!existsSync(path.join(root.root, ".genethub", "terminated.json")), "removal left a termination in the project");
     const reopened = await act(opened.client, "workspace.open", { root: root.root });
@@ -190,10 +190,10 @@ defineSpecialty({
     t.assertions.assert(Boolean(member) && member.id === nested.id && member.terminatedAtMs === undefined, "the removed member could not be reopened as runnable");
 
     const chosen = await act(opened.client, "workspace.lifecycle", { operation: "terminate", workspaceId: survivor.id });
-    t.assertions.assert(chosen === null, "terminating the bystander failed");
+    t.assertions.assert(chosen.length === 1 && chosen[0] === survivor.id, "terminating the bystander failed");
     const gone = await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: survivor.id, stop: true });
     const goneRoster = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
-    t.assertions.assert(gone === null && !goneRoster.some(w => w.id === survivor.id), "the terminated project was not removed");
+    t.assertions.assert(gone.length === 1 && gone[0] === survivor.id && !goneRoster.some(w => w.id === survivor.id), "the terminated project was not removed");
     const kept = await act(opened.client, "workspace.open", { root: survivor.root });
     t.assertions.assert(Boolean(kept) && kept.terminatedAtMs !== undefined, "removal cleared a termination the user chose");
 
@@ -201,7 +201,7 @@ defineSpecialty({
     rmSync(deleted.root, { recursive: true, force: true });
     const forgotten = await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: deleted.id, stop: true });
     const forgottenRoster = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
-    t.assertions.assert(forgotten === null && !forgottenRoster.some(w => w.id === deleted.id), "a project whose folder was deleted could not be removed");
+    t.assertions.assert(forgotten.length === 1 && forgotten[0] === deleted.id && !forgottenRoster.some(w => w.id === deleted.id), "a project whose folder was deleted could not be removed");
     t.assertions.assert(!existsSync(deleted.root), "removal recreated the deleted project folder");
     const history = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: sid });
     t.assertions.assert(Boolean(history?.summary?.id) && history.summary.status !== "waiting" && history.summary.status !== "running", "the member session still waited when it was removed");
@@ -311,7 +311,7 @@ defineSpecialty({
       .catch(() => t.assertions.assert(false, `the team notice was not queued behind the question: ${JSON.stringify(inboxEntry(root, sid, "stale-team-order"))}`));
 
     const terminated = await act(opened.client, "workspace.lifecycle", { operation: "terminate", workspaceId: here.id });
-    t.assertions.assert(terminated === null, "terminating in the first channel failed");
+    t.assertions.assert(terminated.includes(here.id), "terminating in the first channel failed");
     await t.tools.waitUntil(async () => !["waiting", "running"].includes((await status(peer!.client, sid)) ?? ""), 10_000)
       .catch(() => t.assertions.assert(false, "the other channel kept its session waiting in a terminated project"));
     t.assertions.assert((await terminatedIds(peer.client)).includes(there.id), "the other channel does not list the project as terminated");
@@ -321,7 +321,7 @@ defineSpecialty({
     t.assertions.assert(inboxEntry(root, sid, "stale-team-order")?.state === "queued", `termination changed the team's queued notice: ${JSON.stringify(inboxEntry(root, sid, "stale-team-order"))}`);
 
     const resumed = await act(opened.client, "workspace.lifecycle", { operation: "resume", workspaceId: here.id });
-    t.assertions.assert(resumed === null, "resuming in the first channel failed");
+    t.assertions.assert(resumed.includes(here.id), "resuming in the first channel failed");
     await t.tools.waitUntil(async () => !(await terminatedIds(peer!.client)).includes(there.id), 10_000)
       .catch(() => t.assertions.assert(false, "the other channel still lists the resumed project as terminated"));
     const before = ticks(root);
@@ -367,10 +367,10 @@ defineSpecialty({
     peer.client.close(); peer.daemon.stop(); await peer.mock.stop();
 
     const terminated = await act(opened.client, "workspace.lifecycle", { operation: "terminate", workspaceId: here.id });
-    t.assertions.assert(terminated === null, "terminating failed");
+    t.assertions.assert(terminated.includes(here.id), "terminating failed");
     t.assertions.assert(!["waiting", "running"].includes((await status(opened.client, sid)) ?? ""), "the waiting session was not stopped");
     const resumed = await act(opened.client, "workspace.lifecycle", { operation: "resume", workspaceId: here.id });
-    t.assertions.assert(resumed === null, "resuming failed");
+    t.assertions.assert(resumed.includes(here.id), "resuming failed");
 
     peer = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: peerLease });
     await t.flows.main.configureMockProvider(peer.client, peer.mock);

@@ -54,8 +54,9 @@ for (const busy of [false, true]) defineSpecialty({
     }
     const removed = await act(opened.client, "workspace.lifecycle", { operation: "remove",workspaceId:root.id});
     const removedRoster = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
-    t.assertions.assert(removed === null && ids.every(id => !removedRoster.some(w=>w.id===id)), "single RPC left descendants registered");
-    await act(opened.client, "workspace.lifecycle", { operation: "remove",workspaceId:root.id});
+    t.assertions.assert(removed.length === ids.length && ids.every(id => removed.includes(id)) && ids.every(id => !removedRoster.some(w=>w.id===id)), "single RPC left descendants registered");
+    const retry = await act(opened.client, "workspace.lifecycle", { operation: "remove",workspaceId:root.id});
+    t.assertions.assert(retry.length === ids.length && ids.every(id => retry.includes(id)), "repeated removal lost committed identities");
     const env = {...opened.daemon.env, GENEHUB_CLI:opened.daemon.genet};
     for (const args of [["directory"],["directory","--team","removed-team"]]) {
       await promisify(execFile)(process.env.GENEHUB_PYTHON!,[path.join(root.root,"tools/run.py"),...args],{cwd:root.root,env,timeout:30000,maxBuffer:128*1024});
@@ -65,6 +66,10 @@ for (const busy of [false, true]) defineSpecialty({
     for (const item of [root,child,nested,survivor]) t.assertions.assert(existsSync(path.join(item.root,"sentinel.txt")) && readFileSync(path.join(item.root,"sentinel.txt"),"utf8") !== "", "user files changed");
     const reopened = await act(opened.client, "workspace.open", {root:nested.root});
     t.assertions.assert(Boolean(reopened) && reopened.id===nested.id, "explicit reopen lost identity");
+    const afterReopen = await act(opened.client, "workspace.lifecycle", { operation: "remove", workspaceId: root.id });
+    const afterReopenRoster = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
+    t.assertions.assert(afterReopen.includes(root.id) && afterReopen.includes(child.id) && !afterReopen.includes(nested.id), "retry reported a reopened descendant as removed");
+    t.assertions.assert(afterReopenRoster.some(w => w.id === nested.id), "retry removed a reopened descendant");
     const history = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId:sid });
     t.assertions.assert(Boolean(history?.summary?.id) && history.summary.id===sid, "historical session lost");
   } finally { opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }

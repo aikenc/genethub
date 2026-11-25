@@ -891,15 +891,11 @@ return create<WorkbenchState>((set, get) => ({
 
   async removeWorkspace(workspaceId) {
     const client = require_(get().client);
-    const { workspaces: catalog, sessions: summary } = get();
-    await changeWorkspaceLifecycle(client, workspaceId, "remove");
-    const remaining = await client.readScope<WorkspaceInfo[]>("workspace-list").catch(error => {
-      throw new Error("设备已确认项目状态变更，目录读取失败。请刷新项目列表。", { cause: error });
-    });
+    const summary = get().sessions;
+    const removedIds = new Set(await changeWorkspaceLifecycle(client, workspaceId, "remove"));
     if (get().client !== client) throw new Error("设备已切换");
     const before = get();
-    const removedIds = new Set(catalog.filter(w => !remaining.some(r => r.id === w.id)).map(w => w.id));
-    const removedSessionIds = new Set(summary.filter(s => removedIds.has(s.workspaceId)).map(s => s.id));
+    const removedSessionIds = new Set([...summary, ...before.sessions].filter(s => removedIds.has(s.workspaceId)).map(s => s.id));
     const removedTabs = before.tabs.filter(tab =>
       (tab.sessionId && removedSessionIds.has(tab.sessionId)) ||
       (tab.id === DRAFT_TAB && before.draft && removedIds.has(before.draft.workspaceId)));
@@ -2155,10 +2151,10 @@ type Setter = (
     | ((state: WorkbenchState) => Partial<WorkbenchState>),
 ) => void;
 
-export async function changeWorkspaceLifecycle(
+export function changeWorkspaceLifecycle(
   client: Client, workspaceId: string, operation: import("@genehub/proto").WorkspaceLifecycle,
-): Promise<void> {
-  await client.act("workspace.lifecycle", { workspaceId, operation, stop: operation === "remove" });
+) {
+  return client.act("workspace.lifecycle", { workspaceId, operation, stop: operation === "remove" });
 }
 
 function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchState, set: Setter): void {

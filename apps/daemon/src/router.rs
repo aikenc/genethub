@@ -1055,7 +1055,7 @@ async fn workspace_lifecycle(
     state: &Shared,
     caller: &crate::authz::Principal,
     genehub_proto::WorkspaceLifecycleArgs { workspace_id, operation, stop }: genehub_proto::WorkspaceLifecycleArgs,
-) -> Result<(), ProtocolError> {
+) -> Result<Vec<String>, ProtocolError> {
     use genehub_proto::WorkspaceLifecycle::*;
     let bad_request = |error| ProtocolError { code: ErrorCode::BadRequest, message: format!("{error:#}") };
     let planned = match operation {
@@ -1076,7 +1076,7 @@ async fn workspace_lifecycle(
     }
     tracing::info!(workspace = %workspace_id, ?caller, ?operation, members = planned.len(), stop, "workspace.lifecycle");
     if operation != Remove {
-        return Ok(());
+        return Ok(planned);
     }
     if state.sessions.has_blocking_workspace_sessions(&planned).await.map_err(protocol_failure)? {
         let message = if stop {
@@ -1086,9 +1086,9 @@ async fn workspace_lifecycle(
         };
         return rejected(ErrorCode::Conflict, message);
     }
-    state.workspaces.remove_planned(&workspace_id, &planned).await.map_err(bad_request)?;
+    let removed = state.workspaces.remove_planned(&workspace_id, &planned).await.map_err(bad_request)?;
     if stop { state.hooks.stop(&planned); }
-    Ok(())
+    Ok(removed)
 }
 
 async fn create_directory(

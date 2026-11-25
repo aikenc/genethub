@@ -1,6 +1,6 @@
 //! Registered project roots. Every file and git call is scoped to one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1472,15 +1472,16 @@ impl Workspaces {
     pub async fn removal_plan(&self, id: &str) -> Result<Vec<String>> {
         let entries = self.entries.read().await;
         let config = self.config.read().await;
-        removal_ids(&entries, &config, id)
+        removal_ids(&entries, &config, id, false)
     }
 
     /// Commit an activity-checked subtree in one durable config write. A changed
     /// tree must be checked again; never silently remove a newly added member.
-    pub async fn remove_planned(&self, id: &str, checked: &[String]) -> Result<()> {
+    /// On retry, report the retired branch without including reopened members.
+    pub async fn remove_planned(&self, id: &str, checked: &[String]) -> Result<Vec<String>> {
         let mut entries = self.entries.write().await;
         let mut config = self.config.write().await;
-        let planned = removal_ids(&entries, &config, id)?;
+        let planned = removal_ids(&entries, &config, id, true)?;
         if planned
             .iter()
             .any(|id| entries.get(id).is_some_and(|entry| !entry.removed))
@@ -1508,7 +1509,7 @@ impl Workspaces {
             }
             self.notify_change();
         }
-        Ok(())
+        Ok(planned)
     }
 
     /// Records, durably and before anything is stopped, that the user
@@ -1518,7 +1519,7 @@ impl Workspaces {
         let (planned, line, ancestor) = {
             let entries = self.entries.read().await;
             let config = self.config.read().await;
-            let planned = removal_ids(&entries, &config, id)?;
+            let planned = removal_ids(&entries, &config, id, false)?;
             let line = lineage(&config, id);
             let ancestor = terminated_by(line.get(1..).unwrap_or_default(), read_termination).map(
                 |(by, _)| {
@@ -1668,12 +1669,13 @@ fn removal_ids(
     entries: &HashMap<String, WorkspaceEntry>,
     config: &Config,
     id: &str,
+    include_removed: bool,
 ) -> Result<Vec<String>> {
     let root = entries
         .get(id)
         .ok_or_else(|| anyhow!("no such workspace: {id}"))?;
-    let mut ids = HashSet::from([id.to_owned()]);
-    if !root.removed {
+    let mut ids = BTreeSet::from([id.to_owned()]);
+    if !root.removed || include_removed {
         loop {
             let previous = ids.len();
             for space in &config.agent_spaces {
@@ -1683,7 +1685,7 @@ fn removal_ids(
                     .is_some_and(|parent| ids.contains(parent))
                     && entries
                         .get(&space.workspace_id)
-                        .is_some_and(|child| !child.removed)
+                        .is_some_and(|child| child.removed == root.removed)
                 {
                     ids.insert(space.workspace_id.clone());
                 }
@@ -1693,9 +1695,7 @@ fn removal_ids(
             }
         }
     }
-    let mut planned: Vec<_> = ids.into_iter().collect();
-    planned.sort();
-    Ok(planned)
+    Ok(ids.into_iter().collect())
 }
 
 /// `id` and its registered ancestors, nearest first: the Spaces whose

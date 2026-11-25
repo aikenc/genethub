@@ -82,7 +82,7 @@ defineSpecialty({...base,id:"specialty.workspace-removal.unrelated-history-untou
    const w=await act(o.client, "workspace.open", {root});if(!w)throw Error("target missing");
    const start=performance.now();const result=await act(o.client, "workspace.lifecycle", { operation: "remove",workspaceId:w.id});
    const resultRoster = await o.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
-   t.assertions.assert(result === null&&!resultRoster.some(x=>x.id===w.id),"target remained registered");
+   t.assertions.assert(result.length === 1 && result[0] === w.id&&!resultRoster.some(x=>x.id===w.id),"target remained registered");
    t.assertions.assert(records.every(([p,raw])=>readFileSync(p,"utf8")===raw)&&readFileSync(join(root,"keep.txt"),"utf8")==="preserved","removal projected and rewrote unrelated history or changed user files");
    t.note(JSON.stringify({unrelatedRecords:1000,elapsedMs:Math.round(performance.now()-start)}));
  }finally{o.client.close();o.daemon.stop();await o.mock.stop();}
