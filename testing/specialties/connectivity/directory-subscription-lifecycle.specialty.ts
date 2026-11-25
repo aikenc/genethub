@@ -137,30 +137,37 @@ defineSpecialty({
       sessions.push(await t.flows.main.createBuiltinSession(node.client, opened.id));
     }
     const targets = targetsOf(nodes);
-    let pages = 0;
+    const pages: Array<{ outcome: unknown; unchangedPages: number }> = [];
     pool = new MachineConnections({ targets: async () => targets, openTarget: async () => ({ ...daemonEndpoint(node.daemon), via: "loopback", label: "Source 0" }) }, {
-      onDiagnostic: e => { if (e.kind === "operation" && e.detail.operation === "session.page" && e.detail.phase === "finish") pages++; },
+      onDiagnostic: ({ kind, detail }) => {
+        if (kind === "operation" && detail.operation === "session.page" && detail.phase === "finish") {
+          pages.push({ outcome: detail.outcome, unchangedPages: Number(detail.unchangedPages ?? 0) });
+        }
+      },
     });
     directory = new MachineSummaryDirectory(pool);
     await directory.refresh();
     for (const id of projects) await directory.workspacePage(targets[0]!, id);
-    const baseline = pages;
+    const baseline = pages.length;
     let resyncing = false, pagesAtConfirm: number | undefined, historyAtConfirm = false;
     stop = directory.subscribe(value => {
       const row = value.sources[0];
       if (!row) return;
       if (row.cached) resyncing = true;
       else if (resyncing && pagesAtConfirm === undefined && !row.refreshing && (row.state === "ready" || row.state === "partial")) {
-        pagesAtConfirm = pages - baseline;
+        pagesAtConfirm = pages.length - baseline;
         historyAtConfirm = sessions.every(id => row.sessions.some(session => session.id === id));
       }
     });
     await directory.refresh({ force: true });
-    await t.tools.waitUntil(() => projects.every(id => directory!.value.sources[0]?.projectPages?.[id] && !directory!.value.sources[0]?.projectPages?.[id]?.error) && pages - baseline >= 2, 20000);
-    t.note(JSON.stringify({ projects: projects.length, resyncing, pagesAtConfirm, pagesAfter: pages - baseline }));
+    await t.tools.waitUntil(() => pages.length - baseline >= 2, 20000);
+    const repairs = pages.slice(baseline);
+    t.note(JSON.stringify({ projects: projects.length, resyncing, pagesAtConfirm, repairs }));
     t.assertions.assert(resyncing && pagesAtConfirm !== undefined, "forced resynchronisation was not observable");
     t.assertions.assert(historyAtConfirm && pagesAtConfirm === 0, "history was absent from the confirming snapshot or source confirmation waited for a separate request");
-    t.assertions.assert(pages - baseline === 2, "project preview repair exceeded two bounded batches");
+    t.assertions.assert(repairs.length === 2 && repairs.every(page => page.outcome === "ok"), "project preview repair did not complete in two bounded batches");
+    t.assertions.assert(repairs.reduce((total, page) => total + page.unchangedPages, 0) === projects.length,
+      "project preview repair did not revalidate every already confirmed page");
   } finally {
     stop(); directory?.close(); pool?.close(); await closeNodes(nodes, extra);
   }

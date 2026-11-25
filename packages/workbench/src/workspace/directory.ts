@@ -1,4 +1,4 @@
-import type { CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SessionPageRequest, SessionPageResult, SessionSummary, WorkspaceInfo } from "@genehub/proto";
+import type { CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SessionPageRequest, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Target } from "../protocol/target";
 import type { Client, ClientOptions } from "../protocol/client";
 import { accessDenied, type MachineConnections, type MachineSource } from "../protocol/machine-connections";
@@ -15,7 +15,6 @@ export interface MachineSummary extends SourceStatus {
   catalogErrors?: CatalogScopeError[];
   version?: string;
   nextCursor?: string | null;
-  projectPages?: Record<string, { nextCursor: string | null; error?: string | null }>;
   updatedAt: string | null;
   sessions: SessionSummary[];
   /** A complete current-work set; history paging is independent. */
@@ -232,23 +231,14 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
     row.cache = undefined;
     row.dirty = false;
     void forgetScope(scopeCacheKey(this.owner, row.target));
-    Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),sessions:[],activeSessionKeys:undefined,activityComplete:false,workspaces:[],projectPages:undefined,updatedAt:null,nextCursor:null,version:undefined,catalogRevision:undefined,cached:false});
+    Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),sessions:[],activeSessionKeys:undefined,activityComplete:false,workspaces:[],updatedAt:null,nextCursor:null,version:undefined,catalogRevision:undefined,cached:false});
     if (client) notifyCatalogSource(client, summaryOf(row), () => this.diagnostic("summary.reader", "failed"));
   }
 
   async workspacePage(target: Target, workspaceId: string, cursor: string | null = null) {
-    const row = this.source(target);
     const page = await this.useSource(target, client => this.currentPage(target, client, workspaceId, cursor, 10));
-    if (row) this.installProjectPages(row, [page]);
-    return page;
-  }
-
-  private installProjectPages(row: MachineSummary, pages: Pick<SessionPageResult, "workspaceId" | "nextCursor" | "error">[]) {
-    if (!this.canPublish(row)) return;
-    row.projectPages = { ...row.projectPages, ...Object.fromEntries(
-      pages.map(({ workspaceId, nextCursor, error }) => [workspaceId!, { nextCursor, error }]),
-    ) };
     this.emit();
+    return page;
   }
 
   private async history(row: SourceRow, client: Client, workspaceId: string, complete: boolean, signal: AbortSignal) {
@@ -279,10 +269,13 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
     const changedInstance = row.daemonInstanceId && row.daemonInstanceId !== client.identity?.daemonInstanceId;
     row.daemonInstanceId = client.identity?.daemonInstanceId;
     row.version = client.identity?.daemonVersion;
-    if (changedInstance) {row.nextCursor=null; row.projectPages=undefined;}
+    const cache = cacheOf(row);
+    if (changedInstance) {
+      row.nextCursor = null;
+      cache.confirmedReads = undefined;
+    }
     let removedWorkspaces = false;
     let revision = 0, previousPage: unknown;
-    const cache = cacheOf(row);
     const scope = client.watchScope("directory", {
       query: this.catalog.includeArchived ?? false,
       cache,
@@ -403,23 +396,28 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
       else this.diagnostic("summary.repair", classify(error), target.deviceHandle ?? target.id);
     };
     void (async () => {
-      const bad = new Set(row.catalogErrors?.map(e => e.workspaceId));
-      const scopes=row.workspaces.filter(w => !bad.has(w.id) && (row.catalogErrors?.length || row.projectPages?.[w.id] || !w.agentSpace?.parentWorkspaceId && row.workspaces.some(c => c.agentSpace?.parentWorkspaceId === w.id))).slice(0,32);
-      // First history stays independent. Project previews share bounded batches
-      // of at most 10 scopes and 100 rows, so each group needs a single RTT.
-      for (let offset = 0; offset < scopes.length; offset += 10) {
-        if (!live()) return;
+      const previewed = new Set<string>();
+      for (const key of Object.keys(cacheOf(row).confirmedReads ?? {})) {
+        const [id, cursor] = JSON.parse(key) as [string | null, string | null];
+        if (id && cursor === null) previewed.add(id);
+      }
+      const unavailable = new Set(row.catalogErrors?.map(error => error.workspaceId));
+      const parents = new Set(row.workspaces.map(workspace => workspace.agentSpace?.parentWorkspaceId));
+      const scopes = row.workspaces.filter(({ id, agentSpace }) => !unavailable.has(id) &&
+        (unavailable.size || previewed.has(id) || !agentSpace?.parentWorkspaceId && parents.has(id))).slice(0, 32);
+      // Project previews share groups of at most ten scopes and one hundred rows.
+      for (let offset = 0; offset < scopes.length && live(); offset += 10) {
         const group = scopes.slice(offset, offset + 10);
-        const pages = await this.currentPages(target, client, group.map(workspace => ({
-          workspaceId: workspace.id, cursor: null, limit: row.projectPages?.[workspace.id] ? 10 : 5,
-        })), live).catch(error => {
+        try {
+          const pages = await this.currentPages(target, client, group.map(({ id }) => ({
+            workspaceId: id, cursor: null, limit: previewed.has(id) ? 10 : 5,
+          })), live);
+          if (live()) this.emit();
+          if (pages.some(page => page.error)) this.diagnostic("summary.repair", "partial", target.deviceHandle ?? target.id);
+        } catch (error) {
           if (accessDenied(error) || (error as Error)?.name === "AbortError") throw error;
-          return group.map(({ id }) => ({
-            workspaceId: id, nextCursor: row.projectPages?.[id]?.nextCursor ?? null, error: String(error instanceof Error ? error.message : error),
-          }));
-        });
-        if (!live()) return;
-        this.installProjectPages(row, pages);
+          fail(error);
+        }
       }
     })().catch(fail);
   }
