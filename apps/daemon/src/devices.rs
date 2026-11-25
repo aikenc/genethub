@@ -19,7 +19,6 @@ use chrono::{DateTime, Duration, Utc};
 use genehub_proto::{DeviceAuth, DeviceCredential, DeviceInfo, DeviceInvite, InviteAuth};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::broadcast;
 
 use crate::channel_auth::{self, SessionKey};
 
@@ -78,10 +77,6 @@ pub struct Devices {
     path: PathBuf,
     state: Mutex<State>,
     pub(crate) projection: crate::dataplane::sync::Projection,
-    /// Carries the id of a device that just lost its authorization, so live
-    /// connections can be dropped instead of surviving until they feel like
-    /// reconnecting.
-    revoked: broadcast::Sender<String>,
     /// False when the file exists but could not be read at startup. Pairing
     /// then fails instead of persisting an empty list over the real one.
     writable: bool,
@@ -129,7 +124,6 @@ impl Devices {
             }
         };
         devices = devices.into_iter().take(MAX_DEVICES).collect();
-        let (revoked, _) = broadcast::channel(16);
         Devices {
             path,
             state: Mutex::new(State {
@@ -138,14 +132,9 @@ impl Devices {
                 seen_nonces: VecDeque::new(),
                 connected: HashMap::new(),
             }),
-            revoked,
             writable,
             projection: Default::default(),
         }
-    }
-
-    pub fn subscribe_revocations(&self) -> broadcast::Receiver<String> {
-        self.revoked.subscribe()
     }
 
     pub fn list(&self) -> Vec<DeviceInfo> {
@@ -271,7 +260,6 @@ impl Devices {
             return Err(error);
         }
         state.invites.remove(position);
-        self.projection.invalidate();
         Ok((credential, id))
     }
 
@@ -303,15 +291,15 @@ impl Devices {
         self.remember_nonce(&mut state, &auth.nonce)?;
         let answer = channel_auth::server_proof(&secret, &context, &auth.nonce, server_nonce);
         let key = channel_auth::derive_key(&secret, &context, &auth.nonce, server_nonce);
-        let device = &mut state.devices[position];
-        device.last_seen_at = Some(Utc::now());
-        let id = device.id.clone();
-        self.persist(&state)?;
-        self.projection.invalidate();
-        Ok((id, answer, key))
+        let seen_at = state.devices[position].last_seen_at.replace(Utc::now());
+        if let Err(error) = self.persist(&state) {
+            state.devices[position].last_seen_at = seen_at;
+            return Err(error);
+        }
+        Ok((device_id, answer, key))
     }
 
-    /// Forgets a device and tells any live connection of its to go away.
+    /// Removes the durable authorization and publishes its committed version.
     pub fn revoke(&self, device_id: &str) -> Result<bool> {
         let mut state = self.state.lock().unwrap();
         let Some(index) = state
@@ -326,9 +314,6 @@ impl Devices {
             state.devices.insert(index, removed);
             return Err(error);
         }
-        drop(state);
-        self.projection.invalidate();
-        let _ = self.revoked.send(device_id.to_string());
         Ok(true)
     }
 
@@ -378,7 +363,7 @@ impl Devices {
             authority_version: 1,
             devices: state.devices.clone(),
         })?;
-        crate::config::save_private(&self.path, body.as_bytes())
+        self.projection.commit(|| crate::config::save_private(&self.path, body.as_bytes()))
     }
 }
 
@@ -738,10 +723,13 @@ mod tests {
     fn revoking_removes_the_device_and_announces_it() {
         let (devices, _dir) = devices();
         let (device_id, secret) = claim(&devices, "phone");
-        let mut revocations = devices.subscribe_revocations();
+        let changes = devices.projection.subscribe();
+        let revision = *changes.borrow();
 
         assert!(devices.revoke(&device_id).unwrap());
-        assert_eq!(revocations.try_recv().unwrap(), device_id);
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(*changes.borrow(), revision + 1);
+        assert!(!devices.authorized(&device_id));
         assert!(devices.list().is_empty());
 
         let client_nonce = nonce();
@@ -756,6 +744,32 @@ mod tests {
                 &nonce(),
             )
             .is_err());
+    }
+
+    #[test]
+    fn failed_device_write_keeps_the_last_committed_roster() {
+        let (devices, _dir) = devices();
+        let (device_id, secret) = claim(&devices, "phone");
+        let before = devices.projection.revision();
+        let changes = devices.projection.subscribe();
+        crate::config::fail_next_private_save(&devices.path);
+        assert!(devices.revoke(&device_id).is_err());
+        let challenge = nonce();
+        let auth = DeviceAuth {
+            device_id: device_id.clone(),
+            nonce: challenge.clone(),
+            proof: channel_auth::client_proof(
+                &secret,
+                &channel_auth::device_context(&device_id),
+                &challenge,
+            ),
+        };
+        crate::config::fail_next_private_save(&devices.path);
+        assert!(devices.authenticate_session(&auth, &nonce()).is_err());
+        assert!(devices.authorized(&device_id));
+        assert_eq!(devices.list()[0].last_seen_at, None);
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(devices.projection.revision(), before);
     }
 
     #[test]

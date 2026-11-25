@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use anyhow::Result;
@@ -89,20 +88,10 @@ pub(crate) fn before_page<T>(
 
 pub(super) type Objects = BTreeMap<String, Value>;
 
-/// Invalidates a published source after its durable or runtime facts change.
+/// Version and change stream for one source of durable or runtime objects.
+#[derive(Default)]
 pub(crate) struct Projection {
-    id: u64,
     invalidation: Arc<watch::Sender<u64>>,
-}
-
-impl Default for Projection {
-    fn default() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            invalidation: Arc::new(watch::Sender::default()),
-        }
-    }
 }
 
 impl Projection {
@@ -115,6 +104,13 @@ impl Projection {
     pub(crate) fn invalidate(&self) {
         self.invalidation.send_modify(|version| *version += 1);
     }
+
+    /// The caller holds the source's write lock through persistence and publication.
+    pub(crate) fn commit(&self, persist: impl FnOnce() -> Result<()>) -> Result<()> {
+        persist()?;
+        self.invalidate();
+        Ok(())
+    }
 }
 
 type SourceSnapshot = Arc<Mutex<Option<(u64, Arc<Snapshot>)>>>;
@@ -124,7 +120,7 @@ type SourceEntry = (Weak<watch::Sender<u64>>, SourceSnapshot);
 /// invalidation, and a retired source is evicted at the next insertion.
 #[derive(Default)]
 pub(crate) struct ObjectStore {
-    sources: std::sync::Mutex<BTreeMap<u64, SourceEntry>>,
+    sources: std::sync::Mutex<BTreeMap<usize, SourceEntry>>,
 }
 
 impl ObjectStore {
@@ -133,15 +129,18 @@ impl ObjectStore {
         source: &Projection,
         read: impl Future<Output = Result<Objects>>,
     ) -> Result<Arc<Snapshot>> {
+        // The registry holds a weak pointer, so its address remains unique
+        // until this source is evicted, even after the source itself is dropped.
+        let id = Arc::as_ptr(&source.invalidation) as usize;
         let entry = {
             let mut sources = self.sources.lock().expect("sync object store lock");
-            if let Some((_, entry)) = sources.get(&source.id) {
+            if let Some((_, entry)) = sources.get(&id) {
                 entry.clone()
             } else {
                 sources.retain(|_, (live, _)| live.strong_count() > 0);
                 let entry = SourceSnapshot::default();
                 sources.insert(
-                    source.id,
+                    id,
                     (Arc::downgrade(&source.invalidation), entry.clone()),
                 );
                 entry
@@ -641,7 +640,7 @@ mod tests {
             if key == "device" && value["connected"] == true)
         );
 
-        let retired = first.id;
+        let retired = Arc::as_ptr(&first.invalidation) as usize;
         drop(first);
         store
             .snapshot(&Projection::default(), rows())

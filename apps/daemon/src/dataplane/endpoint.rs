@@ -443,6 +443,9 @@ impl PeerServices {
     }
 
     pub(super) fn admission_valid(&self) -> bool {
+        if !device_allowed(&self.state, &self.access) {
+            return false;
+        }
         match &self.access.logical_id {
             Some(id) => self.state.logical_connections.access(id).is_ok(),
             None => super::logical_registry::validate_access(&self.access).is_ok(),
@@ -532,6 +535,10 @@ pub(crate) fn cli_endpoint(
     (client, monitor)
 }
 
+fn device_allowed(state: &Shared, access: &PeerAccess) -> bool {
+    access.device_id.as_ref().is_none_or(|id| state.devices.authorized(id))
+}
+
 pub(crate) async fn serve_streams(
     state: Shared,
     access: PeerAccess,
@@ -540,12 +547,8 @@ pub(crate) async fn serve_streams(
     carrier_kind: CarrierKind,
     caller: Option<Principal>,
 ) -> Result<()> {
-    let mut revocations = state.devices.subscribe_revocations();
-    if access
-        .device_id
-        .as_ref()
-        .is_some_and(|id| !state.devices.authorized(id))
-    {
+    let mut device_changes = state.devices.projection.subscribe();
+    if !device_allowed(&state, &access) {
         anyhow::bail!("the peer device was revoked");
     }
     let (writer_tx, writer_rx) = mpsc::channel(WRITER_COMMAND_QUEUE);
@@ -633,13 +636,10 @@ pub(crate) async fn serve_streams(
                         writer.try_send(Frame { kind: Kind::Ping, stream_id: 0, value: 0, payload: Vec::new() })?;
                     }
                 }
-                revoked = revocations.recv(), if access.device_id.is_some() => {
-                    match revoked {
-                        Ok(id) if access.device_id.as_ref() == Some(&id) => {
-                            break Err(anyhow!("the peer device was revoked"));
-                        }
-                        Ok(_) => {}
-                        Err(_) => break Err(anyhow!("device revocation state was lost")),
+                changed = device_changes.changed(), if access.device_id.is_some() => {
+                    changed?;
+                    if !device_allowed(&state, &access) {
+                        break Err(anyhow!("the peer device was revoked"));
                     }
                 }
             }
