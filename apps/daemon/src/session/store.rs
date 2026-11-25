@@ -986,13 +986,10 @@ struct PageCatalog {
     homes_revision: u64,
     checked_at: Option<std::time::Instant>,
     initialized: bool,
-    files: BTreeMap<PathBuf, CatalogFile>,
+    files: BTreeMap<PathBuf, ObservedFile>,
     by_id: HashMap<String, Vec<PathBuf>>,
     pending: HashSet<CatalogSessionRef>,
     errors: HashMap<PathBuf, (Vec<String>, String)>,
-    /// When each listed session's `meta.json` is next looked at, whether or
-    /// not that file exists yet.
-    watches: HashMap<PathBuf, crate::fs_stamp::Watch>,
     /// One per physical `sessions/` directory, keyed by that directory.
     homes: HashMap<PathBuf, HomeSweep>,
     /// Serialize observations of one physical directory, including aliases.
@@ -1134,6 +1131,34 @@ impl SweepCounts {
         self.yield_wait += waited;
         self.max_yield = self.max_yield.max(waited);
     }
+
+    fn report_slow(
+        &self,
+        elapsed: std::time::Duration,
+        scoped: bool,
+        lock_wait: std::time::Duration,
+        workload: crate::diagnostics::work::Window,
+    ) {
+        if elapsed < std::time::Duration::from_secs(1) {
+            return;
+        }
+        tracing::warn!(
+            event = "session_catalog_slow",
+            scoped,
+            homes = self.homes,
+            listings = self.listings,
+            stats = self.stats,
+            entries_read = self.entries,
+            metadata_read = self.reads,
+            elapsed_ms = elapsed.as_millis() as u64,
+            lock_wait_ms = lock_wait.as_millis() as u64,
+            yield_wait_ms = self.yield_wait.as_millis() as u64,
+            max_yield_ms = self.max_yield.as_millis() as u64,
+            inline_ms = elapsed.saturating_sub(self.yield_wait).saturating_sub(lock_wait).as_millis() as u64,
+            "session metadata observation exceeded one second"
+        );
+        workload.report(elapsed, self.yield_wait);
+    }
 }
 
 /// Session ids with a tombstone in `dir`.
@@ -1159,15 +1184,20 @@ struct CatalogFile {
     error: Option<String>,
     changed: u64,
 }
+/// One observation per listed metadata path, including not-yet-written files.
+#[derive(Default)]
+struct ObservedFile {
+    file: Option<CatalogFile>,
+    watch: Option<crate::fs_stamp::Watch>,
+}
+
 impl PageCatalog {
     /// This daemon just wrote `meta.json` at `path`: the index already holds
     /// it, so a sweep need not discover it, but it stays hot for a while.
     fn wrote(&mut self, path: &Path) {
         let now = std::time::Instant::now();
-        let watch = self
-            .watches
-            .entry(path.to_path_buf())
-            .or_insert_with(|| crate::fs_stamp::Watch::now(now));
+        let watch = self.files.entry(path.to_path_buf()).or_default().watch
+            .get_or_insert_with(|| crate::fs_stamp::Watch::now(now));
         watch.wrote(now, CATALOG_CADENCE);
         let due = watch.next_due();
         let id = path
@@ -1223,7 +1253,7 @@ impl PageCatalog {
                     continue;
                 }
                 if let Some(id) = path.parent().and_then(Path::file_name) {
-                    if file.changed > write_revision {
+                    if file.file.as_ref().is_some_and(|file| file.changed > write_revision) {
                         seen.sessions.insert(id.to_os_string());
                         continue;
                     }
@@ -1235,7 +1265,6 @@ impl PageCatalog {
             }
             for path in orphaned {
                 self.drop_path(&path);
-                self.watches.remove(&path);
             }
         }
         if fresh && listing_error.is_some() {
@@ -1305,7 +1334,7 @@ impl PageCatalog {
         for (path, stamp, look) in looked {
             if self
                 .files
-                .get(&path)
+                .get(&path).and_then(|observed| observed.file.as_ref())
                 .is_some_and(|file| file.changed > write_revision)
             {
                 continue;
@@ -1321,25 +1350,18 @@ impl PageCatalog {
                     (stamp, true)
                 }
                 Look::Missing => {
-                    let had = self.files.contains_key(&path);
-                    self.drop_path(&path);
-                    (None, had)
+                    (None, self.unindex(&path, None))
                 }
                 Look::Gone => {
                     self.drop_path(&path);
-                    self.watches.remove(&path);
                     continue;
                 }
             };
             // First observations are spread across the cold cadence.
-            match self.watches.entry(path) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().looked(stamp.as_ref(), changed, now, CATALOG_CADENCE);
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let watch = Watch::first(entry.key(), stamp.as_ref(), now, CATALOG_CADENCE);
-                    entry.insert(watch);
-                }
+            let observed = self.files.entry(path.clone()).or_default();
+            match &mut observed.watch {
+                Some(watch) => watch.looked(stamp.as_ref(), changed, now, CATALOG_CADENCE),
+                new => *new = Some(Watch::first(&path, stamp.as_ref(), now, CATALOG_CADENCE)),
             }
         }
         if let Some(home) = self.homes.get_mut(&sessions) {
@@ -1347,9 +1369,9 @@ impl PageCatalog {
                 .seen
                 .live_names()
                 .map(|id| {
-                    self.watches
-                        .get(&sessions.join(id).join("meta.json"))
-                        .map_or(now, crate::fs_stamp::Watch::next_due)
+                    self.files.get(&sessions.join(id).join("meta.json"))
+                        .and_then(|file| file.watch.as_ref())
+                        .map_or(now, Watch::next_due)
                 })
                 .min();
         }
@@ -1368,15 +1390,17 @@ impl PageCatalog {
         for path in paths {
             self.drop_path(&path);
         }
-        self.watches.retain(|path, _| !path.starts_with(sessions));
         self.errors.retain(|path, _| !path.starts_with(sessions));
     }
 
     /// Removes the old indexes before replacing or forgetting a file.
-    fn unindex(&mut self, path: &Path, replacement: Option<&SessionMeta>) {
+    fn unindex(&mut self, path: &Path, replacement: Option<&SessionMeta>) -> bool {
         self.errors.remove(path);
-        let Some(old) = self.files.remove(path).and_then(|file| file.meta) else {
-            return;
+        let Some(file) = self.files.get_mut(path).and_then(|observed| observed.file.take()) else {
+            return false;
+        };
+        let Some(old) = file.meta else {
+            return true;
         };
         let key = old.catalog_ref();
         if self.objects.get(&key).is_some_and(|current| Arc::ptr_eq(&old, current)) {
@@ -1391,14 +1415,16 @@ impl PageCatalog {
                 self.by_id.remove(&old.id);
             }
         }
+        true
     }
 
     fn drop_path(&mut self, path: &Path) {
         self.unindex(path, None);
+        self.files.remove(path);
     }
 
     fn install_confirmed(&mut self, path: PathBuf, mut file: CatalogFile) {
-        if let Some(old) = self.files.get_mut(&path) {
+        if let Some(old) = self.files.get_mut(&path).and_then(|file| file.file.as_mut()) {
             if file.error.is_some() && file.meta.is_none() {
                 file.meta = old.meta.clone();
             }
@@ -1420,7 +1446,7 @@ impl PageCatalog {
             self.objects.put(key, order, meta.clone());
             self.by_id.entry(meta.id.clone()).or_default().push(path.clone());
         }
-        self.files.insert(path, file);
+        self.files.entry(path).or_default().file = Some(file);
     }
     fn check_scope(&self, workspace: Option<&str>, strict: bool) -> Result<()> {
         if strict {
@@ -2013,7 +2039,7 @@ impl Store {
                     changed,
                 },
             );
-            if let Some(watch) = cache.watches.get_mut(&path) {
+            if let Some(watch) = cache.files.get_mut(&path).and_then(|file| file.watch.as_mut()) {
                 watch.hurry(std::time::Instant::now());
             }
             if let Some(home) = path
@@ -2422,13 +2448,14 @@ impl Store {
                         .live_names()
                         .filter_map(|id| {
                             let path = sessions.join(id).join("meta.json");
-                            let due =
-                                force || cache.watches.get(&path).is_none_or(|w| w.due(started));
+                            let observed = cache.files.get(&path);
+                            let watch = observed.and_then(|file| file.watch.as_ref());
+                            let due = force || watch.is_none_or(|watch| watch.due(started));
                             due.then(|| {
                                 // Retry failed reads even when the stat stamp
                                 // is unchanged. Local writes need no settling.
-                                let file =
-                                    cache.files.get(&path).filter(|file| file.error.is_none());
+                                let file = observed.and_then(|file| file.file.as_ref())
+                                    .filter(|file| file.error.is_none());
                                 (
                                     id.clone(),
                                     file.and_then(|f| f.stamp),
@@ -2503,25 +2530,7 @@ impl Store {
             elapsed_ms = elapsed.as_millis() as u64,
             "swept session metadata stamps"
         );
-        if elapsed.as_millis() >= 1000 {
-            tracing::warn!(
-                event = "session_catalog_slow",
-                scoped = scope.is_some(),
-                homes = counts.homes,
-                listings = counts.listings,
-                stats = counts.stats,
-                metadata_read = counts.reads,
-                lock_wait_ms = lock_wait.as_millis() as u64,
-                yield_wait_ms = counts.yield_wait.as_millis() as u64,
-                inline_ms = elapsed
-                    .saturating_sub(counts.yield_wait)
-                    .saturating_sub(lock_wait)
-                    .as_millis() as u64,
-                elapsed_ms = elapsed.as_millis() as u64,
-                "session metadata sweep exceeded one second"
-            );
-            workload.report(elapsed, counts.yield_wait);
-        }
+        counts.report_slow(elapsed, scope.is_some(), lock_wait, workload);
         Ok(true)
     }
 
@@ -2764,25 +2773,7 @@ impl Store {
             elapsed_ms = started.elapsed().as_millis() as u64,
             "reconciled session metadata signatures"
         );
-        if started.elapsed().as_millis() >= 1000 {
-            tracing::warn!(
-                event = "session_catalog_slow",
-                scoped = workspace.is_some(),
-                directories = counts.homes,
-                entries_read = counts.entries,
-                metadata_read = counts.reads,
-                sessions = count,
-                yield_wait_ms = counts.yield_wait.as_millis() as u64,
-                max_yield_ms = counts.max_yield.as_millis() as u64,
-                inline_ms = started
-                    .elapsed()
-                    .saturating_sub(counts.yield_wait)
-                    .as_millis() as u64,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "session metadata enumeration exceeded one second"
-            );
-            workload.report(started.elapsed(), counts.yield_wait);
-        }
+        counts.report_slow(started.elapsed(), workspace.is_some(), std::time::Duration::ZERO, workload);
         observations
     }
 
@@ -3959,7 +3950,7 @@ mod project_home_tests {
             let indexed: Vec<_> = catalog
                 .files
                 .values()
-                .filter_map(|entry| entry.meta.as_ref().map(|meta| meta.id.as_str()))
+                .filter_map(|entry| entry.file.as_ref()?.meta.as_ref().map(|meta| meta.id.as_str()))
                 .collect();
             assert_eq!(indexed, ["s_new"]);
             assert!(catalog
@@ -4213,7 +4204,7 @@ mod project_home_tests {
             let mut cache = self.page_catalog.lock().unwrap();
             let now = std::time::Instant::now();
             cache.checked_at = None;
-            for watch in cache.watches.values_mut() {
+            for watch in cache.files.values_mut().filter_map(|file| file.watch.as_mut()) {
                 watch.hurry(now);
             }
             for home in cache.homes.values_mut() {
@@ -4319,7 +4310,7 @@ mod project_home_tests {
             let mut cache = store.page_catalog.lock().unwrap();
             let now = std::time::Instant::now();
             cache.checked_at = None;
-            for watch in cache.watches.values_mut() {
+            for watch in cache.files.values_mut().filter_map(|file| file.watch.as_mut()) {
                 watch.hurry(now);
             }
         }
