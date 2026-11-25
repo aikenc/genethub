@@ -1,4 +1,4 @@
-import { confirmRoundPage, historyFor, publishHistory } from "../protocol/scopes";
+import { confirmHistoryRounds, confirmRoundPage, historyFor, publishHistory } from "../protocol/scopes";
 import { publishCatalogFixture, setWorkbenchFixture } from "../fixtures/agent-inventory";
 import type { TimelineSnapshot, TimelineUpdate } from "../protocol/client";
 import { confirmationFixture, fixtureTimeline } from "../fixtures/timeline";
@@ -2198,10 +2198,7 @@ describe("asking the machine about rounds", () => {
       title: `trunk ${index}`,
       batches: [],
     });
-    const timeline = {
-      ...emptyTimeline(),
-      rounds: [round],
-    };
+    const timeline = emptyTimeline();
     const client = {
       readScope: async (_scope: string, query: { cursor?: string }) => query.cursor
         ? { round, trunks: [trunk(0), trunk(1)], nextCursor: undefined }
@@ -2213,6 +2210,7 @@ describe("asking the machine about rounds", () => {
       sessionTimelines: { s1: timeline },
     });
 
+    confirmHistoryRounds(client, "s1", [round], "replace");
     publishHistory(client, "s1", "layers", { r1: { trunks: [trunk(2)], nextCursor: "before:2" } });
 
     const loadOlder = () => useWorkbench.getState().loadRound("r1", "before:2");
@@ -2277,10 +2275,7 @@ describe("asking the machine about rounds", () => {
         },
       ],
     };
-    const timeline = {
-      ...emptyTimeline(),
-      rounds: [round],
-    };
+    const timeline = emptyTimeline();
     const client = {
       readScope: async () => ({ round, trunks: [nextSummary] }),
     } as unknown as Client;
@@ -2289,6 +2284,7 @@ describe("asking the machine about rounds", () => {
       activeSessionId: "s1",
       sessionTimelines: { s1: timeline },
     });
+    confirmHistoryRounds(client, "s1", [round], "replace");
     publishHistory(client, "s1", "layers", { r1: { trunks: [summary] } });
     publishHistory(client, "s1", "trunks", { "r1:0": detail });
 
@@ -2316,10 +2312,7 @@ describe("asking the machine about rounds", () => {
       batches: [],
     };
     const detail = { summary, batches: [] };
-    const timeline = {
-      ...emptyTimeline(),
-      rounds: [running],
-    };
+    const timeline = emptyTimeline();
     const client = {
       readScope: async () => ({ round: settled, trunks: [{ ...summary, durationMs: 8 }] }),
     } as unknown as Client;
@@ -2328,12 +2321,13 @@ describe("asking the machine about rounds", () => {
       activeSessionId: "s1",
       sessionTimelines: { s1: timeline },
     });
+    confirmHistoryRounds(client, "s1", [running], "replace");
     publishHistory(client, "s1", "layers", { r1: { trunks: [summary] } });
     publishHistory(client, "s1", "trunks", { "r1:0": detail });
 
     await useWorkbench.getState().loadRound("latest");
 
-    expect(timelineOf(useWorkbench.getState()).rounds.find(round => round.roundId === "r1")?.outcome).toBe("completed");
+    expect(historyFor(client, "s1").rounds.find(round => round.roundId === "r1")?.outcome).toBe("completed");
     expect(historyFor(client, "s1").trunks["r1:0"]).toEqual(detail);
   });
 
@@ -2998,9 +2992,9 @@ describe("a reconnect the daemon could not fill in", () => {
        * a channel does today — leaves the daemon answering "you are current"
        * while its own snapshot says the turn is over.
        */
-      resyncSayingNothingWasMissed: (nextSummary: SessionSummary, items: SessionSnapshot["items"] = []) =>
+      resyncSayingNothingWasMissed: (nextSummary: SessionSummary, items: SessionSnapshot["items"] = [], rounds?: SessionSnapshot["rounds"]) =>
         resync?.(
-          { seq: 7, items, pendingPermissions: [], summary: nextSummary, observation: confirmationFixture(2) } as TimelineSnapshot,
+          { seq: 7, items, pendingPermissions: [], summary: nextSummary, observation: confirmationFixture(2), rounds } as TimelineSnapshot,
         ),
     };
   }
@@ -3018,6 +3012,37 @@ describe("a reconnect the daemon could not fill in", () => {
     resyncSayingNothingWasMissed({ ...SESSION, status: "idle" });
 
     expect(composerPhase("s1")).toBe("idle");
+  });
+
+  it("keeps a confirmed terminal round when a late history cut reports it as running", async () => {
+    const { client, resyncSayingNothingWasMissed } = subscribingClient(SESSION);
+    setWorkbenchFixture({ client, sessions: [SESSION] });
+    await useWorkbench.getState().selectSession(SESSION.id);
+    const round: RoundLayer["round"] = {
+      roundId: "r-settled", startedAtMs: 1, endedAtMs: 9, outcome: "completed", trunkCount: 1,
+    };
+    confirmRoundPage(client, SESSION.id, { round, trunks: [] });
+    resyncSayingNothingWasMissed(SESSION, [], [{ ...round, endedAtMs: 0, outcome: "running", trunkCount: 0 }]);
+    expect(historyFor(client, SESSION.id).rounds).toEqual([round]);
+  });
+
+  it("evicts confirmed round history with its inactive tab", async () => {
+    const next = { ...SESSION, id: "s2" };
+    const { client } = subscribingClient(next);
+    setWorkbenchFixture({ client, sessions: [SESSION, next],
+      activeSessionId: SESSION.id, activeTabId: "chat:s1",
+      tabs: [{ id: "chat:s1", sessionId: SESSION.id, kind: "chat", title: "先前会话" }],
+    });
+    useWorkbench.getState().setTabLimit(1);
+    const round: RoundLayer["round"] = {
+      roundId: "r-settled", startedAtMs: 1, endedAtMs: 9, outcome: "completed", trunkCount: 1,
+    };
+    confirmRoundPage(client, SESSION.id, { round, trunks: [] });
+
+    await useWorkbench.getState().selectSession(next.id);
+    expect(useWorkbench.getState().tabs.map(tab => tab.sessionId)).toEqual([next.id]);
+    expect(historyFor(client, SESSION.id).rounds).toEqual([]);
+    expect(historyFor(client, SESSION.id).layers).toEqual({});
   });
 
   it("retires the saved retry after the original input appears in a reconnect snapshot", async () => {

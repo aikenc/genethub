@@ -117,17 +117,18 @@ afterEach(() => {
 
 /** Puts one session's round layer on screen, the way a snapshot would. */
 function showRounds(state: TimelineState, layer: Partial<TimelineState> & {
+  rounds?: ReturnType<typeof historyFor>["rounds"];
   roundLayers?: ReturnType<typeof historyFor>["layers"];
   roundTrunks?: Record<string, RoundTrunk>;
   blobs?: Record<string, BlobPayload>;
 }): TimelineState {
-  const { roundLayers, roundTrunks, blobs, ...index } = layer;
+  const { rounds, roundLayers, roundTrunks, blobs, ...index } = layer;
   const timeline = { ...state, ...index };
   const { client, activeSessionId } = useWorkbench.getState();
   const id = activeSessionId ?? "chat:draft";
   const cached = historyFor(client, id);
-  if (roundLayers || roundTrunks || blobs) {
-    historyRecords(client).setState({ [id]: { layers: roundLayers ?? cached.layers, trunks: roundTrunks ?? cached.trunks, blobs: blobs ?? cached.blobs } });
+  if (rounds || roundLayers || roundTrunks || blobs) {
+    historyRecords(client).setState({ [id]: { rounds: rounds ?? cached.rounds, layers: roundLayers ?? cached.layers, trunks: roundTrunks ?? cached.trunks, blobs: blobs ?? cached.blobs } });
   }
   useWorkbench.setState(current => ({
     sessionTimelines: { ...current.sessionTimelines, [id]: timeline },

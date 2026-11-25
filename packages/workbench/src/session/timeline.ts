@@ -2,7 +2,6 @@ import type { TimelineEvent } from "../protocol/client";
 import type {
   Attachment,
   PermissionRequest,
-  RoundSummary,
   SessionEvent,
   SessionSnapshot,
   SessionSummary,
@@ -65,8 +64,6 @@ export interface TimelineState {
   effortId: string | null;
   fast: boolean | null;
   runtimeValues: Record<string, string>;
-  /** Every round of this session, in order, unexpanded. */
-  rounds: RoundSummary[];
   historyBefore?: string | null;
   historyWindowed?: boolean;
   historyExcerptIds?: string[];
@@ -89,7 +86,6 @@ export function emptyTimeline(): TimelineState {
     effortId: null,
     fast: null,
     runtimeValues: {},
-    rounds: [],
   };
 }
 
@@ -121,7 +117,6 @@ export function fromSnapshot(
   runtime = runtimeFields(snapshot.summary),
 ): TimelineState {
   const pendingPermission = snapshot.pendingPermissions?.[0] ?? null;
-  const rounds = snapshot.rounds ?? [];
   const previousItems = new Map(previous?.items.map(item => [item.id, item]));
   const excerptIds = new Set(snapshot.historyExcerptIds ?? []);
   const items = snapshot.items.map(item => excerptIds.has(item.id) && previousItems.has(item.id) && !previous?.historyExcerptIds?.includes(item.id) ? previousItems.get(item.id)! : item);
@@ -150,14 +145,7 @@ export function fromSnapshot(
     // is worse than the hang this fixes.
     pendingPermission,
     ...runtime,
-    rounds: snapshot.historyWindowed && previous ? mergeRounds(previous.rounds, rounds) : rounds,
   };
-}
-
-export function mergeRounds(previous: RoundSummary[], observed: RoundSummary[]): RoundSummary[] {
-  const rounds = new Map(previous.map(round => [round.roundId, round]));
-  for (const round of observed) rounds.set(round.roundId, round);
-  return [...rounds.values()].sort((a, b) => a.startedAtMs - b.startedAtMs);
 }
 
 /**

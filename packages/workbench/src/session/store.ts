@@ -41,7 +41,7 @@ import {
 } from "../location/locator";
 import type { AddressScope } from "../location/workbench";
 import type { ActionArgs, Client, ConnectionState, TimelineSnapshot } from "../protocol/client";
-import { confirmRoundPage, historyFor, historyRecords, readBlobObjects, readPages, readRoundPage, readSessionPages, readTrunkObjects, useScope } from "../protocol/scopes";
+import { confirmHistoryRounds, confirmRoundPage, historyFor, historyRecords, readBlobObjects, readPages, readRoundPage, readSessionPages, readTrunkObjects, useScope } from "../protocol/scopes";
 import { catalogSourceSnapshot, confirmSessionObservation, observeCatalogSource, readCatalogSource, type MachineSummary } from "../workspace/directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
@@ -68,7 +68,6 @@ import {
   insertHistoryPage,
   fromSnapshot,
   runtimeFields,
-  mergeRounds,
   type PendingMessage,
   type TimelineState,
 } from "./timeline";
@@ -574,6 +573,17 @@ function discardSubscriptions(client: Client | null, tabs: WorkbenchTab[]): void
   if (selectedSessionLoad?.client === client && tabs.some(tab => tab.sessionId === selectedSessionLoad?.sessionId)) releaseSelection();
 }
 
+function retainTabs(
+  state: WorkbenchState, opened: WorkbenchTab[], focus: string | null,
+  resetDraft = false, limit = state.tabLimit,
+) {
+  const { tabs, evicted } = limitTabs(opened, focus, limit, readSessions(state));
+  discardSubscriptions(state.client, evicted);
+  const keys = tabTimelineKeys(evicted);
+  if (resetDraft) keys.push(DRAFT_TAB);
+  return { tabs, sessionTimelines: omitMany(state.sessionTimelines, keys) };
+}
+
 function discardSource(client: Client): void {
   releaseSelection();
   historyRecords(client).setState({}, true);
@@ -876,9 +886,8 @@ return create<WorkbenchState>((set, get) => ({
             lastActivatedAt: Date.now(),
           },
         ];
-    const limited = limitTabs(opened, DRAFT_TAB, state.tabLimit, readSessions(state));
-    const evictedSessionIds = tabTimelineKeys(limited.evicted);
     set({
+      ...retainTabs(state, opened, DRAFT_TAB, true),
       draft: {
         localId,
         workspaceId: target,
@@ -896,11 +905,8 @@ return create<WorkbenchState>((set, get) => ({
       forwardDraft: recalledForward(forwardKey(state, localId)),
       addressScope:
         options?.addressScope ?? (state.addressScope === "machine" ? "machine" : "workspace"),
-      tabs: limited.tabs,
-      sessionTimelines: omitMany(state.sessionTimelines, [DRAFT_TAB, ...evictedSessionIds]),
       activeTabId: DRAFT_TAB,
     });
-    discardSubscriptions(state.client, limited.evicted);
   },
 
   async selectSession(sessionId, initial) {
@@ -936,8 +942,8 @@ return create<WorkbenchState>((set, get) => ({
               lastActivatedAt: Date.now(),
             },
           ];
-      const limited = limitTabs(opened, tabId, state.tabLimit, readSessions(state));
       return {
+        ...retainTabs(state, opened, tabId, true),
         activeSessionId: sessionId,
         forwardDraft: recalledForward(forwardKey(state, sessionId)),
         draft: null,
@@ -948,8 +954,6 @@ return create<WorkbenchState>((set, get) => ({
         // would go on showing the project the user just navigated away from.
         activeWorkspaceId: summary?.workspaceId ?? state.activeWorkspaceId,
         addressScope: "session",
-        tabs: limited.tabs,
-        sessionTimelines: omitMany(state.sessionTimelines, [DRAFT_TAB, ...tabTimelineKeys(limited.evicted)]),
         activeTabId: tabId,
       };
     });
@@ -986,6 +990,7 @@ return create<WorkbenchState>((set, get) => ({
       selection.ready = true;
       // A late history cut must preserve a newer confirmed binding.
       const runtime = current ? undefined : runtimeFields(prior);
+      confirmHistoryRounds(client, sessionId, snapshot.rounds ?? [], snapshot.historyWindowed ? "update" : "replace");
       set(state => timelineUpdate(state, sessionId, fromSnapshot(snapshot, previous.pending, previous, runtime)));
       return true;
     };
@@ -1000,7 +1005,6 @@ return create<WorkbenchState>((set, get) => ({
         const stopRound = source.watchScope("round.latest", options).subscribe(layer => {
           if (!ownsSelection() || !layer) return;
           confirmRoundPage(client, sessionId, layer);
-          patchTimeline(sessionId, set, timeline => ({ rounds: mergeRounds(timeline.rounds, [layer.round]) }));
         });
         const stopSummary = source.watchScope("session.summary", options).subscribe((summary, _initial, objects) => {
           if (ownsSelection() && installSummary(summary, objects?.get("catalog.revision"), source.identity?.daemonInstanceId)) {
@@ -1048,9 +1052,9 @@ return create<WorkbenchState>((set, get) => ({
     const page = await client.readScope<SessionSnapshot>("session.history", { sessionId, recentRounds: 10, beforeItemId });
     if (get().client !== client || timelineOf(get(), sessionId).historyBefore !== beforeItemId) return;
     if (!page.historyWindowed) throw new Error("此服务尚不支持历史窗口，请更新服务后重试。");
+    confirmHistoryRounds(client, sessionId, page.rounds ?? [], "earlier");
     patchTimeline(sessionId, set, timeline => ({
       items: insertHistoryPage(timeline.items, page.items, beforeItemId),
-      rounds: mergeRounds(page.rounds ?? [], timeline.rounds),
       historyBefore: page.historyBefore ?? null,
       historyExcerptIds: [...new Set([...(page.historyExcerptIds ?? []).filter(id => !timeline.items.some(item => item.id === id) || timeline.historyExcerptIds?.includes(id)), ...(timeline.historyExcerptIds ?? [])])],
     }));
@@ -1059,10 +1063,8 @@ return create<WorkbenchState>((set, get) => ({
   async loadRound(roundId, cursor) {
     const { activeSessionId: sessionId, client } = get();
     if (!sessionId || !client) return;
-    const page = await readRoundPage(client, sessionId, roundId,
+    await readRoundPage(client, sessionId, roundId,
       () => mayCacheHistory(get, client) && get().activeSessionId === sessionId, cursor);
-    if (page && cursor === undefined && mayCacheHistory(get, client)) patchTimeline(sessionId, set,
-      timeline => ({ rounds: mergeRounds(timeline.rounds, [page.round]) }));
   },
 
   async loadTrunk(roundId, trunkIndex) {
@@ -1122,12 +1124,7 @@ return create<WorkbenchState>((set, get) => ({
       for (const tab of state.tabs) {
         if (!next.some((entry) => entry.id === tab.id)) next.push(tab);
       }
-      const limited = limitTabs(next, state.activeTabId, state.tabLimit, readSessions(state));
-      discardSubscriptions(state.client, limited.evicted);
-      return {
-        tabs: limited.tabs,
-        sessionTimelines: omitMany(state.sessionTimelines, tabTimelineKeys(limited.evicted)),
-      };
+      return retainTabs(state, next, state.activeTabId);
     });
   },
 
@@ -1143,21 +1140,10 @@ return create<WorkbenchState>((set, get) => ({
           ),
         };
       }
-      const limited = limitTabs(
-        [
-          ...state.tabs,
-          { id, kind, title: title ?? TAB_TITLES[kind] ?? kind, lastActivatedAt: Date.now() },
-        ],
-        id,
-        state.tabLimit,
-        readSessions(state),
-      );
-      discardSubscriptions(state.client, limited.evicted);
-      return {
-        tabs: limited.tabs,
-        sessionTimelines: omitMany(state.sessionTimelines, tabTimelineKeys(limited.evicted)),
-        activeTabId: id,
-      };
+      const opened = [...state.tabs, {
+        id, kind, title: title ?? TAB_TITLES[kind] ?? kind, lastActivatedAt: Date.now(),
+      }];
+      return { ...retainTabs(state, opened, id), activeTabId: id };
     });
   },
 
@@ -1179,17 +1165,7 @@ return create<WorkbenchState>((set, get) => ({
 
   setTabLimit(limit) {
     const bounded = Math.max(1, Math.floor(limit));
-    let evicted: WorkbenchTab[] = [];
-    set((state) => {
-      const limited = limitTabs(state.tabs, state.activeTabId, bounded, readSessions(state));
-      evicted = limited.evicted;
-      return {
-        tabLimit: bounded,
-        tabs: limited.tabs,
-        sessionTimelines: omitMany(state.sessionTimelines, tabTimelineKeys(limited.evicted)),
-      };
-    });
-    discardSubscriptions(get().client, evicted);
+    set(state => ({ ...retainTabs(state, state.tabs, state.activeTabId, false, bounded), tabLimit: bounded }));
   },
 
   setRightPanel(panel) {

@@ -64,7 +64,7 @@ import {
 } from "./roundGallery";
 import { buildSelectionCopy } from "./selectionCopy";
 import { localValue, saveLocalValue, markContentRead, type ReadingPosition } from "./localConversation";
-import { useHistoryObjects, useSessions, readSessions, useAgentPreferences, useAgents, timelineOf, useWorkbench, useWorkspaces } from "./store";
+import { useHistoryObjects, useSessions, readSessions, useAgentPreferences, useAgents, useWorkbench, useWorkspaces } from "./store";
 import { resolveArtifactRef } from "../preview/resolveArtifactRef";
 import type { PendingMessage, TimelineState } from "./timeline";
 import { kindEmoji, kindLabel, ToolCallView } from "./ToolCall";
@@ -295,7 +295,7 @@ export function TimelineView({
     messages: CapsuleMessage[];
     rounds: RoundSummary[];
   } | null>(null);
-  const rounds = useWorkbench((workbench) => timelineOf(workbench).rounds);
+  const rounds = useHistoryObjects(objects => objects.rounds);
   const bodies = useHistoryObjects(objects => objects.trunks);
   const roundLayers = useHistoryObjects(objects => objects.layers);
   const activeSessionId = useWorkbench((workbench) => workbench.activeSessionId);

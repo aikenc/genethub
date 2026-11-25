@@ -1,4 +1,4 @@
-import type { BlobPayload, BlobRef, RoundLayer, RoundTrunk, SessionPageRequest, SessionPageResult, SessionSummary, TrunkLocator } from "@genehub/proto";
+import type { BlobPayload, BlobRef, RoundLayer, RoundSummary, RoundTrunk, SessionPageRequest, SessionPageResult, SessionSummary, TrunkLocator } from "@genehub/proto";
 import type { RegisteredViews } from "@genehub/proto/sync-types";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { readBlobs, type ActionArgs, type Client, type RegisteredAction } from "./client";
@@ -39,19 +39,41 @@ export function useAction<Name extends RegisteredAction>(client: Client | null, 
 }
 
 type HistoryObjects = {
+  rounds: RoundSummary[];
   layers: Record<string, Pick<RoundLayer, "trunks" | "nextCursor">>;
   trunks: Record<string, RoundTrunk>;
   blobs: Record<string, BlobPayload>;
 };
-const emptyHistory: HistoryObjects = { layers: {}, trunks: {}, blobs: {} };
+const emptyHistory: HistoryObjects = { rounds: [], layers: {}, trunks: {}, blobs: {} };
 export const historyRecords = sourceRecords<Record<string, HistoryObjects>>({});
 export const historyFor = (client: Client | null, id: string) => historyRecords(client).getState()[id] ?? emptyHistory;
 
-export function publishHistory<K extends keyof HistoryObjects>(
+export function publishHistory<K extends Exclude<keyof HistoryObjects, "rounds">>(
   client: Client, id: string, kind: K, objects: HistoryObjects[K],
 ) {
   const current = historyFor(client, id);
   historyRecords(client).setState({ [id]: { ...current, [kind]: { ...current[kind], ...objects } } });
+}
+
+function mergeRounds(left: RoundSummary[], right: RoundSummary[], replace = false) {
+  const known = new Map(left.map(round => [round.roundId, round]));
+  const next = replace ? new Map<string, RoundSummary>() : known;
+  for (const round of right) {
+    const prior = known.get(round.roundId);
+    next.set(round.roundId, prior && prior.endedAtMs > round.endedAtMs ? prior : round);
+  }
+  return [...next.values()].sort((a, b) => a.startedAtMs - b.startedAtMs);
+}
+
+export function confirmHistoryRounds(
+  client: Client, id: string, observed: RoundSummary[], mode: "update" | "earlier" | "replace",
+) {
+  const current = historyFor(client, id);
+  if (observed.length || mode === "replace") historyRecords(client).setState({ [id]: {
+    ...current, rounds: mode === "earlier"
+      ? mergeRounds(observed, current.rounds)
+      : mergeRounds(current.rounds, observed, mode === "replace"),
+  } });
 }
 
 // Limit history exchange pressure independently for each authenticated source.
@@ -74,6 +96,7 @@ export function confirmRoundPage(client: Client, sessionId: string, page: RoundL
   const body = cursor === undefined && page.expandedTrunk;
   historyRecords(client).setState({ [sessionId]: {
     ...current,
+    rounds: cursor === undefined ? mergeRounds(current.rounds, [page.round]) : current.rounds,
     layers: { ...current.layers, [id]: {
       trunks: [...trunks.values()].sort((a, b) => a.index - b.index),
       nextCursor: retainCursor ? previous?.nextCursor : page.nextCursor,
@@ -92,7 +115,6 @@ export function readRoundPage(client: Client, sessionId: string, roundId: string
     if (current() && (roundId === "latest" || id === roundId) &&
         (cursor !== undefined || historyFor(client, sessionId).layers[id] === before[id])) {
       confirmRoundPage(client, sessionId, page, cursor);
-      return page;
     }
   });
 }
