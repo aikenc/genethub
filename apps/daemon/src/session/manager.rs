@@ -3812,27 +3812,29 @@ impl SessionManager {
             Some(self.offered(&live, providers).await?)
         };
         let offered = || offered.as_ref().expect("catalog required for this control");
-        match &change {
+        let event = match change {
             Model { model_id } => {
                 listed(
                     "model",
-                    model_id,
+                    &model_id,
                     offered().models.iter().map(|model| model.id.as_str()),
                 )?;
                 if let Some(agent) = &agent {
-                    agent.set_model(model_id).await?;
+                    agent.set_model(&model_id).await?;
                 }
+                SessionEvent::ModelChanged { model_id }
             }
             Mode { mode_id } => {
                 if let Some(agent) = &agent {
-                    agent.set_mode(mode_id).await?;
+                    agent.set_mode(&mode_id).await?;
                 } else {
                     listed(
                         "mode",
-                        mode_id,
+                        &mode_id,
                         offered().modes.iter().map(|mode| mode.id.as_str()),
                     )?;
                 }
+                SessionEvent::ModeChanged { mode_id }
             }
             Effort { effort_id } => {
                 let current = live.meta.lock().await.model_id.clone();
@@ -3843,13 +3845,13 @@ impl SessionManager {
                 if let Some(model) = model {
                     listed(
                         "effort level",
-                        effort_id,
+                        &effort_id,
                         model.efforts.iter().map(String::as_str),
                     )?;
                 } else {
                     listed(
                         "effort level",
-                        effort_id,
+                        &effort_id,
                         offered()
                             .models
                             .iter()
@@ -3857,8 +3859,9 @@ impl SessionManager {
                     )?;
                 }
                 if let Some(agent) = &agent {
-                    agent.set_effort(effort_id).await?;
+                    agent.set_effort(&effort_id).await?;
                 }
+                SessionEvent::EffortChanged { effort_id }
             }
             Fast { fast } => {
                 let meta = live.meta.lock().await;
@@ -3881,8 +3884,9 @@ impl SessionManager {
                 }
                 drop(meta);
                 if let Some(agent) = &agent {
-                    agent.set_fast(*fast).await?;
+                    agent.set_fast(fast).await?;
                 }
+                SessionEvent::FastChanged { fast }
             }
             Axis { axis_id, value_id } => {
                 let axis = offered()
@@ -3890,60 +3894,41 @@ impl SessionManager {
                     .as_deref()
                     .unwrap_or_default()
                     .iter()
-                    .find(|axis| axis.id == *axis_id)
+                    .find(|axis| axis.id == axis_id)
                     .ok_or_else(|| anyhow!("agent did not offer runtime axis '{axis_id}'"))?;
                 listed(
                     &format!("value for {}", axis.label),
-                    value_id,
+                    &value_id,
                     axis.values.iter().map(|value| value.id.as_str()),
                 )?;
                 if let Some(agent) = &agent {
-                    agent.set_runtime_axis(axis_id, value_id).await?;
+                    agent.set_runtime_axis(&axis_id, &value_id).await?;
                 }
+                SessionEvent::RuntimeAxisChanged { axis_id, value_id }
             }
-        }
-        let event = {
+        };
+        {
             let mut meta = live.meta.lock().await;
             let mut next = meta.clone();
-            let event = match change {
-                Model { model_id } => {
-                    next.model_id = Some(model_id.clone());
-                    if let Some(model) = offered().models.iter().find(|m| m.id == model_id) {
-                        if !model.supports_fast && next.fast == Some(true) {
-                            next.fast = Some(false);
-                        }
-                        if next
-                            .effort_id
-                            .as_ref()
-                            .is_some_and(|effort| !model.efforts.contains(effort))
-                        {
-                            next.effort_id = offered().default_effort.clone();
-                        }
+            apply_runtime_event(&mut next, &event);
+            if let SessionEvent::ModelChanged { model_id } = &event {
+                let model = offered().models.iter().find(|model| &model.id == model_id);
+                if let Some(model) = model {
+                    if !model.supports_fast && next.fast == Some(true) {
+                        next.fast = Some(false);
                     }
-                    SessionEvent::ModelChanged { model_id }
+                    if next
+                        .effort_id
+                        .as_ref()
+                        .is_some_and(|level| !model.efforts.contains(level))
+                    {
+                        next.effort_id = offered().default_effort.clone();
+                    }
                 }
-                Mode { mode_id } => {
-                    next.mode_id = Some(mode_id.clone());
-                    SessionEvent::ModeChanged { mode_id }
-                }
-                Effort { effort_id } => {
-                    next.effort_id = Some(effort_id.clone());
-                    SessionEvent::EffortChanged { effort_id }
-                }
-                Fast { fast } => {
-                    next.fast = Some(fast);
-                    SessionEvent::FastChanged { fast }
-                }
-                Axis { axis_id, value_id } => {
-                    next.runtime_values
-                        .insert(axis_id.clone(), value_id.clone());
-                    SessionEvent::RuntimeAxisChanged { axis_id, value_id }
-                }
-            };
+            }
             next.updated_at_ms = now_ms();
             live.commit_meta(&mut meta, next)?;
-            event
-        };
+        }
         live.publish(event).await;
         Ok(())
     }
@@ -7150,6 +7135,48 @@ fn turn_summary<'a>(
     })
 }
 
+/// Runtime controls and adapter reports project the same binding fields.
+fn apply_runtime_event(meta: &mut SessionMeta, event: &SessionEvent) {
+    match event {
+        SessionEvent::ModelChanged { model_id } => {
+            meta.model_id = Some(model_id.clone());
+        }
+        SessionEvent::AgentChanged {
+            agent_id,
+            model_id,
+            mode_id,
+            effort_id,
+            fast,
+            runtime_values,
+            routing_tags,
+            media_tags,
+        } => {
+            meta.agent_id = agent_id.clone();
+            meta.model_id = model_id.clone();
+            meta.mode_id = mode_id.clone();
+            meta.effort_id = effort_id.clone();
+            meta.fast = *fast;
+            meta.runtime_values = runtime_values.clone();
+            meta.routing_tags = routing_tags.clone();
+            meta.media_tags = media_tags.clone();
+        }
+        SessionEvent::ModeChanged { mode_id } => {
+            meta.mode_id = Some(mode_id.clone());
+        }
+        SessionEvent::EffortChanged { effort_id } => {
+            meta.effort_id = Some(effort_id.clone());
+        }
+        SessionEvent::FastChanged { fast } => {
+            meta.fast = Some(*fast);
+        }
+        SessionEvent::RuntimeAxisChanged { axis_id, value_id } => {
+            meta.runtime_values
+                .insert(axis_id.clone(), value_id.clone());
+        }
+        _ => {}
+    }
+}
+
 /// Applies an event to the in-memory timeline.
 async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
     match &mut event {
@@ -7241,46 +7268,14 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
                 SessionStatus::Failed
             };
         }
-        SessionEvent::ModelChanged { model_id } => {
+        SessionEvent::ModelChanged { .. }
+        | SessionEvent::AgentChanged { .. }
+        | SessionEvent::ModeChanged { .. }
+        | SessionEvent::EffortChanged { .. }
+        | SessionEvent::FastChanged { .. }
+        | SessionEvent::RuntimeAxisChanged { .. } => {
             let mut meta = live.meta.lock().await;
-            meta.model_id = Some(model_id.clone());
-        }
-        SessionEvent::AgentChanged {
-            agent_id,
-            model_id,
-            mode_id,
-            effort_id,
-            fast,
-            runtime_values,
-            routing_tags,
-            media_tags,
-        } => {
-            let mut meta = live.meta.lock().await;
-            meta.agent_id = agent_id.clone();
-            meta.model_id = model_id.clone();
-            meta.mode_id = mode_id.clone();
-            meta.effort_id = effort_id.clone();
-            meta.fast = *fast;
-            meta.runtime_values = runtime_values.clone();
-            meta.routing_tags = routing_tags.clone();
-            meta.media_tags = media_tags.clone();
-        }
-        SessionEvent::ModeChanged { mode_id } => {
-            let mut meta = live.meta.lock().await;
-            meta.mode_id = Some(mode_id.clone());
-        }
-        SessionEvent::EffortChanged { effort_id } => {
-            let mut meta = live.meta.lock().await;
-            meta.effort_id = Some(effort_id.clone());
-        }
-        SessionEvent::FastChanged { fast } => {
-            let mut meta = live.meta.lock().await;
-            meta.fast = Some(*fast);
-        }
-        SessionEvent::RuntimeAxisChanged { axis_id, value_id } => {
-            let mut meta = live.meta.lock().await;
-            meta.runtime_values
-                .insert(axis_id.clone(), value_id.clone());
+            apply_runtime_event(&mut meta, &event);
         }
         // The mutation writes metadata before publishing. Subscribers use this
         // event as invalidation and read the committed metadata.
