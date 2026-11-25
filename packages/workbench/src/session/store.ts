@@ -232,7 +232,6 @@ interface WorkbenchState {
   activeWorkspaceId: string | null;
   sessions: SessionSummary[];
   activeSessionKeys: ReadonlySet<string>;
-  catalog: CatalogStatus | null;
   /** Local observations only; never use message timestamps as freshness. */
   sessionObservations: Record<string, number>;
   includeArchived: boolean;
@@ -638,7 +637,6 @@ return create<WorkbenchState>((set, get) => ({
   activeWorkspaceId: null,
   sessions: [],
   activeSessionKeys: new Set(),
-  catalog: null,
   sessionObservations: {},
   includeArchived: false,
   activeSessionId: null,
@@ -683,7 +681,7 @@ return create<WorkbenchState>((set, get) => ({
       preferenceEdit: null, claim: null,
       update: null, appUpdate: null, updating: false, appUpdating: false,
       completionNotice: null,
-      sessions: [], activeSessionKeys: new Set(), catalog: null, sessionObservations: {},
+      sessions: [], activeSessionKeys: new Set(), sessionObservations: {},
       hiddenAgentRequests: [], repairingAgentIds: [], agentConfig: null });
     attachedListeners.push(observeCatalogSource(client, row => adoptCatalog(client, row, get, set)));
     let wasReady = false;
@@ -788,7 +786,7 @@ return create<WorkbenchState>((set, get) => ({
 
   resumeSessionBody() {
     const state = get(), client = state.client, id = state.activeSessionId;
-    if (!client || !id || state.connection !== "ready" || !catalogLoaded(state.catalog)) return;
+    if (!client || !id || state.connection !== "ready" || !catalogLoaded(catalogSourceSnapshot(client) ?? null)) return;
     if (selectedSessionLoad?.client === client && selectedSessionLoad.sessionId === id) return;
     void get().selectSession(id).catch(unattended(client, get, set));
   },
@@ -1927,11 +1925,12 @@ function preferencesFor(state: WorkbenchState) {
 
 const noWorkspaces: WorkspaceInfo[] = [];
 export const readWorkspaces = (client: Client | null) => catalogSourceSnapshot(client)?.workspaces ?? noWorkspaces;
-export function useWorkspaces() {
+export function useCatalog(): MachineSummary | null {
   const client = useWorkbench(state => state.connection === "closed" ? null : state.client);
   const subscribe = useCallback((change: () => void) => client ? observeCatalogSource(client, change) : () => {}, [client]);
-  return useSyncExternalStore(subscribe, () => readWorkspaces(client), () => noWorkspaces);
+  return useSyncExternalStore(subscribe, () => catalogSourceSnapshot(client) ?? null, () => null);
 }
+export const useWorkspaces = () => useCatalog()?.workspaces ?? noWorkspaces;
 
 const noAgents: AgentInfo[] = [];
 
@@ -1980,17 +1979,15 @@ export function changeWorkspaceLifecycle(
   return client.act("workspace.lifecycle", { workspaceId, operation, stop: operation === "remove" });
 }
 
-type CatalogStatus = Pick<MachineSummary, "state" | "refreshing" | "cached" | "activityComplete" | "observedAt" | "updatedAt">;
-
-export const catalogLoaded = (row: CatalogStatus | null) => Boolean(row && (row.cached || !row.refreshing));
-export const catalogUnavailable = (row: CatalogStatus | null) =>
-  Boolean(row && ["offline", "timeout", "unavailable", "rateLimited"].includes(row.state));
+export const catalogLoaded = (row: MachineSummary | null) => Boolean(row?.catalogRevision !== undefined && (row.cached || !row.refreshing));
+export const catalogUnavailable = (row: MachineSummary | null) =>
+  Boolean(row?.catalogRevision !== undefined && ["offline", "timeout", "unavailable", "rateLimited"].includes(row.state));
 
 function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchState, set: Setter): void {
   if (get().client !== client || row.catalogRevision === undefined && row.state !== "denied") return;
   if (row.state === "denied") {
     get().pauseSessionBody();
-    set({sessions:[],activeSessionKeys:new Set(),catalog:null,sessionObservations:{},
+    set({sessions:[],activeSessionKeys:new Set(),sessionObservations:{},
       activeSessionId:null,activeWorkspaceId:null,sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
       draft:null,forwardDraft:null,preferenceEdit:null,
       hiddenAgentRequests: client.watchScope("agent-requests").snapshot()?.map(request => agentRequestKey(request.agentId, request.id)) ?? []});
@@ -2005,7 +2002,7 @@ function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchS
       ? state.sessions.filter(s => (state.sessionObservations[sessionObject(s.workspaceId, s.id)] ?? 0) > checkedAt) : [];
     const sessions = [...new Map([...row.sessions, ...observed].map(s => [sessionObject(s.workspaceId, s.id), s])).values()];
     if (detail && !sessions.some(s => s.id === detail.id && s.workspaceId === detail.workspaceId)) sessions.push(detail);
-    return { sessions, catalog: row,
+    return { sessions,
       activeSessionKeys: reconcileObservedActivity(row.activeSessionKeys ?? new Set(), observed, sessions) };
   });
 }

@@ -64,7 +64,7 @@ export function publishWorkspaceFixture(client: Client, workspaces: WorkspaceInf
     observedAt, updatedAt: observedAt, catalogRevision: 1,
     sessions: [], workspaces,
   };
-  bindCatalogSource(client, { read: () => row, history: async () => {} });
+  bindCatalogSource(client, { current: row, history: async () => {} });
   notifyCatalogSource(client, row);
 }
 

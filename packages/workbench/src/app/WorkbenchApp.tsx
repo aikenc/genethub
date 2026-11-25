@@ -48,7 +48,7 @@ import type {
 } from "../session/TimelineView";
 import type { ForkMachineOption } from "../session/ForkDialog";
 import type { MachineCatalog } from "../session/MachineCatalogPicker";
-import { agentPreferencesOf, catalogLoaded, readAgents, readWorkspaces, timelineOf, useAgentPreferences, useAgents, useWorkbench, useWorkspaces, workbenchForClient } from "../session/store";
+import { agentPreferencesOf, catalogLoaded, readAgents, readWorkspaces, timelineOf, useAgentPreferences, useAgents, useCatalog, useWorkbench, useWorkspaces, workbenchForClient } from "../session/store";
 import {
   mediaTagsForTimeline,
   normalizeTags,
@@ -258,7 +258,7 @@ export function App({
   useEffect(() => host.onTargetRequested?.(pickTarget), [host, pickTarget]);
   const workbench = useWorkbench();
   const timeline = timelineOf(workbench);
-  const sessionsLoaded = catalogLoaded(workbench.catalog);
+  const sessionsLoaded = catalogLoaded(useCatalog());
   const workspaces = useWorkspaces();
   const agents = useAgents();
   const visiblePage = usePageVisible();

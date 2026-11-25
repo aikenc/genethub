@@ -32,14 +32,16 @@ export interface SummaryDirectory {
 // References/listeners only: the directory remains the sole row owner. The
 // body store reads this view instead of running another summary synchronizer.
 interface CatalogSource {
-  read(): MachineSummary | undefined;
+  current: MachineSummary;
   history(workspaceId: string, complete: boolean, signal: AbortSignal): Promise<void>;
 }
 const clientSources = new WeakMap<Client, CatalogSource>();
 export const bindCatalogSource = (client: Client, source: CatalogSource) => clientSources.set(client, source);
 const sourceReaders = new WeakMap<Client, Set<(row: MachineSummary) => void>>();
-export const catalogSourceSnapshot = (client: Client | null) => client && clientSources.get(client)?.read();
+export const catalogSourceSnapshot = (client: Client | null) => client && clientSources.get(client)?.current;
 export function notifyCatalogSource(client: Client, row: MachineSummary, failed?: () => void) {
+  const source = clientSources.get(client);
+  if (source) source.current = row;
   for (const read of sourceReaders.get(client) ?? []) try { read(row); } catch { failed?.(); }
 }
 export function observeCatalogSource(client: Client, reader: (row: MachineSummary) => void): () => void {
@@ -271,7 +273,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
   protected observe(row: SourceRow, client: Client) {
     const target = row.target;
     bindCatalogSource(client, {
-      read: () => this.canPublish(row) ? summaryOf(row) : undefined,
+      current: summaryOf(row),
       history: (id, complete, signal) => this.history(row, client, id, complete, signal),
     });
     const changedInstance = row.daemonInstanceId && row.daemonInstanceId !== client.identity?.daemonInstanceId;

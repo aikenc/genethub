@@ -101,7 +101,7 @@
       "description": "工作台状态层：通用对象仓库替代逐族缓存、刷新与包装",
       "main": 17662,
       "adopted": 17832,
-      "ceiling": 15747,
+      "ceiling": 15746,
       "target": 12500
     },
     "protocol.requestNames": {

@@ -6,7 +6,7 @@ import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } fro
 import type { MachineSummary } from "../workspace/directory";
 import type { Target } from "../host";
 import type { Host, Endpoint } from "../host";
-import { catalogLoaded, useWorkbench, useWorkspaces } from "./store";
+import { catalogLoaded, useCatalog, useWorkbench, useWorkspaces } from "./store";
 import { pickPromptSuggestions } from "./prompt-suggestions";
 import { ExpertPickerDialog } from "../workspace/ExpertPicker";
 import { ExpertSquad } from "../workspace/ExpertSquad";
@@ -35,7 +35,7 @@ export function NewSessionPanel({ endpoint, surface = "sessions", onSurface, onB
   host?: Host; endpoint?: Endpoint | null; surface?: string; onSurface?(value: string, nested?: boolean): void; onBack?(): void; nested?: boolean;
 } = {}) {
   const wb = useWorkbench();
-  const sessionsLoaded = catalogLoaded(wb.catalog);
+  const sessionsLoaded = catalogLoaded(useCatalog());
   const workspaces = useWorkspaces();
   const environment = useContext(AgentDetailsEnvironment);
   const workspace = workspaces.find((w) => w.id === wb.draft?.workspaceId);

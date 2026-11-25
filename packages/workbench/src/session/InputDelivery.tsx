@@ -1,10 +1,11 @@
 import type { SessionSummary } from "@genehub/proto";
-import { catalogLoaded, useWorkbench } from "./store";
+import { catalogLoaded, useCatalog, useWorkbench } from "./store";
 
 /** Message receipt belongs to this conversation, independently of team work. */
 export function InputDelivery({ session }: { session: SessionSummary }) {
+  const loaded = catalogLoaded(useCatalog());
   const input = useWorkbench(state => {
-    const latest = catalogLoaded(state.catalog) && state.sessions.find(item => item.id === session.id && item.workspaceId === session.workspaceId);
+    const latest = loaded && state.sessions.find(item => item.id === session.id && item.workspaceId === session.workspaceId);
     return (latest || session).inputSummary;
   });
   if (!input || (!input.pendingMessageIds.length && !input.error)) return null;

@@ -9,7 +9,7 @@ import { markContentRead } from "../session/localConversation";
 import { sessionAttention } from "../session/attention";
 import { Hand, Loader2, Pin } from "lucide-react";
 import { sessionObject } from "../workspace/directory";
-import { catalogUnavailable, useWorkbench } from "../session/store";
+import { catalogUnavailable, useCatalog, useWorkbench } from "../session/store";
 import { sessionPinned, setSessionPinned, useSessionPreferences } from "../session/session-preferences";
 import { orderSessions, splitPinnedSessions } from "../session/session-order";
 import { SessionProcessesDialog } from "../processes/SessionProcessesDialog";
@@ -380,7 +380,7 @@ function SessionRow({
   const [labeling, setLabeling] = useState(false);
   const [processesOpen, setProcessesOpen] = useState(false);
   const summaries = useWorkbench(state => state.sessions);
-  const catalog = useWorkbench(state => state.catalog);
+  const catalog = useCatalog();
   const observed = useWorkbench(state => state.sessionObservations[sessionObject(session.workspaceId, session.id)] ?? 0);
   const observedAtMs = Math.max(Date.parse(catalog?.updatedAt ?? "") || 0, observed);
   const disconnected = useWorkbench(state => state.connection !== "ready");
