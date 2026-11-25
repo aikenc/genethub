@@ -2061,7 +2061,7 @@ impl Store {
         }
         self.ensure_catalog().await?;
         if let Some(id) = workspace {
-            self.validate_scope(id).await?;
+            self.refresh_catalog(Some(id)).await?;
         }
         Ok(())
     }
@@ -2269,62 +2269,35 @@ impl Store {
             Ok(self.sweep.lock().await)
         })
         .await?;
+        self.refresh_catalog(None).await
+    }
+
+    /// An explicit project read reuses its physical home's short observation window.
+    async fn refresh_catalog(&self, workspace: Option<&str>) -> Result<()> {
         loop {
             let revision = self.homes_revision();
+            let directory = workspace.map(|id| self.homes.sessions_dir(id)).transpose()?;
             let generation = {
                 let cache = self.catalog()?;
-                if cache.initialized && cache.homes_revision == revision
-                    && cache.checked_at.is_some_and(|at| at.elapsed() < CATALOG_SWEEP_EVERY)
-                {
+                let reusable = match directory {
+                    Some(ref directory) => cache.homes.get(directory)
+                        .and_then(|home| home.validated)
+                        .is_some_and(|at| at.elapsed() < SCOPE_REUSE),
+                    None => cache.initialized && cache.homes_revision == revision
+                        && cache.checked_at.is_some_and(|at| at.elapsed() < CATALOG_SWEEP_EVERY),
+                };
+                if reusable && self.homes_revision() == revision {
                     return Ok(());
                 }
                 cache.generation
             };
+            let operation = if workspace.is_some() { "catalog_scope_refresh" } else { "catalog_global_refresh" };
             if crate::diagnostics::read::observe(
-                "catalog_global_refresh", None, None, self.sweep_catalog(None, revision, generation),
+                operation, workspace, None, self.sweep_catalog(workspace, revision, generation),
             ).await? {
                 return Ok(());
             }
-            // A registry/deletion fence changed during enumeration. Re-read
-            // the current generation rather than returning the abandoned scan.
-        }
-    }
-
-    /// A read scoped to one project sees what other processes changed there,
-    /// at the cost of looking at that project's files at most once per
-    /// [`SCOPE_REUSE`]. Unscoped reads are served from the index as it is.
-    async fn validate_scope(&self, workspace: &str) -> Result<()> {
-        loop {
-            let revision = self.homes_revision();
-            let sessions: Vec<PathBuf> = self
-                .homes
-                .session_dirs_for(Some(workspace))
-                .into_iter()
-                .map(|(_, sessions)| sessions)
-                .collect();
-            let generation = {
-                let cache = self.catalog()?;
-                if sessions.iter().all(|sessions| {
-                    cache
-                        .homes
-                        .get(sessions)
-                        .and_then(|home| home.validated)
-                        .is_some_and(|at| at.elapsed() < SCOPE_REUSE)
-                }) {
-                    return Ok(());
-                }
-                cache.generation
-            };
-            if crate::diagnostics::read::observe(
-                "catalog_scope_refresh",
-                Some(workspace),
-                None,
-                self.sweep_catalog(Some(workspace), revision, generation),
-            )
-            .await?
-            {
-                return Ok(());
-            }
+            // A registry or deletion fence changed during enumeration. Retry the current source.
         }
     }
 
@@ -4028,7 +4001,7 @@ mod project_home_tests {
         let mut updated = meta("s_new", "w1", root.path());
         updated.title = Some("scoped observation wins".into());
         write_elsewhere(root.path(), &updated, None);
-        store.validate_scope("w1").await.unwrap();
+        store.refresh_catalog(Some("w1")).await.unwrap();
         assert!(store.publish_catalog(
             revision, 0, observed.iter().cloned().map(|home| (home, write, Some(seen))), Some(registered),
         ).unwrap());
