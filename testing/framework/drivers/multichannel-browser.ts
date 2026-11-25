@@ -124,7 +124,7 @@ mc.watchTitles = async sessionId => {
   const scope = client.watchScope("session.summary", { query: { sessionId } });
   mc.stopTitles = scope.subscribe(summary => {
     const title = summary?.title;
-    if (title !== undefined && title !== mc.titles.at(-1)) mc.titles.push(title);
+    if (typeof title === "string" && title !== mc.titles.at(-1)) mc.titles.push(title);
   });
   await scope.ready();
 };

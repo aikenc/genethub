@@ -1113,7 +1113,7 @@ export class Client {
     this.readyAt = this.now();
   }
 
-  private async activateEndpoint(endpoint: DataEndpoint, epoch: symbol): Promise<void> {
+  private async activateEndpoint(endpoint: DataEndpoint, epoch: symbol, verified?: HelloResult): Promise<void> {
     // Pairing is a deliberately tiny bootstrap session. The daemon permits
     // exactly one encrypted device.claim RPC and reveals identity in that
     // reply, so opening the normal identity stream here would widen
@@ -1126,7 +1126,7 @@ export class Client {
       return;
     }
 
-    const identity = await this.identityOn(endpoint);
+    const identity = verified ?? await this.identityOn(endpoint);
     if (!this.isCurrentEpoch(epoch) || this.endpoint !== endpoint) return;
     this.identity = identity;
     if (!this.bulkDial && identity.transport === "forwarded" && this.options.credential && identity.dataChannelUrl && this.options.separateDataChannel !== false) {
@@ -1782,10 +1782,9 @@ export class Client {
     this.endpoint = next; this.epoch = nextEpoch; this.connectionEpoch++;
     this.socket = null; this.fabricLink = null;
     this.bindEndpoint(next, nextEpoch);
-    this.setState("connecting");
     base.close("connection path replaced; business subscriptions will rebuild");
     socket?.close(); fabric?.fabric.close();
-    await this.activateEndpoint(next, nextEpoch);
+    await this.activateEndpoint(next, nextEpoch, identity);
     return true;
   }
 

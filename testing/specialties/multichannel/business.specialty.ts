@@ -484,7 +484,7 @@ defineSpecialty(meta("subscriptions-isolated-under-loss", "Business resubscripti
       const stop = watches.map((watch, n) => watch.subscribe(summary => {
         t.assertions.assert(summary.id === ids[n], "recovery crossed sessions");
         const titles = observed[n]!;
-        if (summary.title !== undefined && summary.title !== titles.at(-1)) titles.push(summary.title);
+        if (typeof summary.title === "string" && summary.title !== titles.at(-1)) titles.push(summary.title);
       }));
       await Promise.all(watches.map(watch => watch.ready()));
       for (const id of ids) await act(o.client, "session.updateMeta", {sessionId: id, title: "before-outage"});
