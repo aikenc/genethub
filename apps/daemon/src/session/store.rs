@@ -570,6 +570,20 @@ enum ChatRow {
     Round { round: RoundRecord },
 }
 
+fn narrative_rows(items: &[TimelineItem]) -> impl Iterator<Item = ChatRow> + '_ {
+    items.iter()
+        .filter(|item| !is_work_item(item))
+        .map(|item| ChatRow::Item { item: item.clone() })
+}
+
+fn open_history_file(path: &Path) -> Result<Option<File>> {
+    match File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("opening {}", path.display())),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "camelCase")]
 enum TrunkRow {
@@ -2834,11 +2848,7 @@ impl Store {
         session_id: &str,
         items: &[TimelineItem],
     ) -> Result<()> {
-        let rows: Vec<ChatRow> = items
-            .iter()
-            .filter(|item| !is_work_item(item))
-            .map(|item| ChatRow::Item { item: item.clone() })
-            .collect();
+        let rows: Vec<_> = narrative_rows(items).collect();
         self.append_chat_rows(workspace_id, session_id, &rows)
     }
 
@@ -2899,10 +2909,8 @@ impl Store {
     /// from a newer version — must not make the whole conversation unopenable.
     pub fn load_chat(&self, workspace_id: &str, session_id: &str) -> Result<ChatLog> {
         let path = self.chat_path(workspace_id, session_id)?;
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ChatLog::default()),
-            Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+        let Some(file) = open_history_file(&path)? else {
+            return Ok(ChatLog::default());
         };
         let mut log = ChatLog::default();
         let mut item_positions = HashMap::<String, usize>::new();
@@ -2977,12 +2985,8 @@ impl Store {
             path.parent().expect("open-turn.jsonl always has a parent"),
         )?;
         let mut body = Vec::new();
-        for item in items.iter().filter(|item| !is_work_item(item)) {
-            writeln!(
-                body,
-                "{}",
-                serde_json::to_string(&ChatRow::Item { item: item.clone() })?
-            )?;
+        for row in narrative_rows(items) {
+            writeln!(body, "{}", serde_json::to_string(&row)?)?;
         }
         crate::config::save_private(&path, &body)
     }
@@ -3135,12 +3139,10 @@ impl Store {
         ord: u32,
     ) -> Result<Vec<RoundTrunkSummary>> {
         let path = self.trunk_index_path(workspace_id, session_id, ord)?;
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+        let Some(file) = open_history_file(&path)? else {
+            return Ok(Vec::new());
         };
-        let mut summaries: Vec<RoundTrunkSummary> = Vec::new();
+        let mut summaries = BTreeMap::new();
         for line in BufReader::new(file).lines() {
             let line = line?;
             if line.trim().is_empty() {
@@ -3150,16 +3152,9 @@ impl Store {
                 tracing::warn!("skipping unreadable trunk index line in {}", path.display());
                 continue;
             };
-            match summaries
-                .iter_mut()
-                .find(|existing| existing.index == summary.index)
-            {
-                Some(existing) => *existing = summary,
-                None => summaries.push(summary),
-            }
+            summaries.insert(summary.index, summary);
         }
-        summaries.sort_by_key(|summary| summary.index);
-        Ok(summaries)
+        Ok(summaries.into_values().collect())
     }
 
     /// One trunk's batches. The summary comes from the caller's index read, so
@@ -3172,15 +3167,11 @@ impl Store {
         summary: &RoundTrunkSummary,
     ) -> Result<RoundTrunk> {
         let path = self.trunk_path(workspace_id, session_id, ord, summary.index)?;
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(RoundTrunk {
-                    summary: summary.clone(),
-                    batches: Vec::new(),
-                })
-            }
-            Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+        let Some(file) = open_history_file(&path)? else {
+            return Ok(RoundTrunk {
+                summary: summary.clone(),
+                batches: Vec::new(),
+            });
         };
         let mut batches: Vec<RoundBatch> = Vec::new();
         for line in BufReader::new(file).lines() {
@@ -3302,10 +3293,8 @@ impl Store {
         let path = self
             .blob_dir(workspace_id, session_id)?
             .join(format!("b-{bucket}.jsonl"));
-        let mut file = match File::open(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+        let Some(mut file) = open_history_file(&path)? else {
+            return Ok(None);
         };
         if offset.saturating_add(length) > file.metadata()?.len() {
             return Ok(None);
@@ -3743,6 +3732,24 @@ mod project_home_tests {
         }
     }
 
+    #[test]
+    fn the_trunk_index_keeps_the_latest_valid_row_in_index_order() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        let store = Store::new(homes);
+        let path = store.trunk_index_path("w1", "s1", 0).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, concat!(
+            r#"{"index":4,"firstItemId":"c","itemCount":0,"overview":"previous"}"#, "\n",
+            "unreadable\n",
+            r#"{"index":1,"firstItemId":"a","blobCount":0,"title":"first"}"#, "\n",
+            r#"{"index":4,"firstItemId":"c","blobCount":0,"title":"last"}"#, "\n",
+        )).unwrap();
+        let rows = store.load_trunk_index("w1", "s1", 0).unwrap();
+        assert_eq!(rows.iter().map(|row| (row.index, row.title.as_str())).collect::<Vec<_>>(),
+            [(1, "first"), (4, "last")]);
+    }
 
     fn meta(id: &str, workspace_id: &str, cwd: &Path) -> SessionMeta {
         SessionMeta {
