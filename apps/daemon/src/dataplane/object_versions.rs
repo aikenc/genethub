@@ -68,7 +68,10 @@ impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
         self.latest.len()
     }
 
-    pub(crate) fn sort_key(&self, key: &K) -> Option<&S> {
+    pub(crate) fn sort_key<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&S>
+    where
+        K: Borrow<Q>,
+    {
         self.latest.get(key).map(|(_, sort, _)| sort)
     }
 

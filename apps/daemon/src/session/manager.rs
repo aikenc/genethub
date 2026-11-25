@@ -2210,89 +2210,98 @@ impl SessionManager {
     ) -> Result<SessionSnapshot> {
         let live = self.live(session_id).await?;
         let _owner = live.execution.lock().await;
-        let snapshot = self.snapshot_for_open(&live, expand_last_round).await?;
-        match recent_rounds {
-            Some(limit) => Self::window_snapshot(snapshot, limit, before_item_id),
-            None => Ok(snapshot),
+        let mut snapshot = live.snapshot_fields().await;
+        // The conversation CLI only needs the current status and live cut.
+        if recent_rounds == Some(0) && before_item_id.is_none() && !expand_last_round {
+            return Ok(snapshot);
         }
+        let views = self.round_views(&live).await;
+        snapshot.rounds = Some(views.iter().map(round_summary).collect());
+        {
+            let items = live.items.lock().await;
+            if let Some(limit) = recent_rounds {
+                Self::select_history_window(&mut snapshot, &items, limit, before_item_id)?;
+            } else {
+                snapshot.items = items
+                    .ordered()
+                    .filter(|item| !store::is_work_item(item))
+                    .cloned()
+                    .collect();
+            }
+        }
+        if expand_last_round {
+            if let Some(last) = views.last() {
+                snapshot.expanded_round = Some(Box::new(
+                    self.build_round_layer(&live, last, None, 20, true).await?,
+                ));
+            }
+        }
+        Ok(snapshot)
     }
 
-    fn window_snapshot(
-        mut snapshot: SessionSnapshot,
+    fn select_history_window(
+        snapshot: &mut SessionSnapshot,
+        items: &TimelineRows,
         recent_rounds: u32,
         before_item_id: Option<&str>,
-    ) -> Result<SessionSnapshot> {
-        let end = match before_item_id {
-            Some(id) => snapshot
-                .items
-                .iter()
-                .position(|item| item.id() == id)
-                .ok_or_else(|| anyhow!("history cursor no longer exists; reopen the session"))?,
-            None => snapshot.items.len(),
+    ) -> Result<()> {
+        let position = |id: &str| {
+            items.get(id).filter(|item| !store::is_work_item(item))?;
+            items.sort_key(id).copied()
         };
+        let end = before_item_id
+            .map(|id| position(id).ok_or_else(|| anyhow!("history cursor no longer exists; reopen the session")))
+            .transpose()?;
         let rounds = snapshot.rounds.as_deref().unwrap_or(&[]);
-        let positions: HashMap<&str, usize> = snapshot.items[..end]
+        let boundaries: Vec<_> = rounds
             .iter()
-            .enumerate()
-            .map(|(index, item)| (item.id(), index))
+            .filter_map(|round| round.user_item_id.as_deref().and_then(position))
+            .filter(|pos| end.is_none_or(|end| *pos < end))
             .collect();
-        let boundaries: Vec<usize> = rounds
-            .iter()
-            .filter_map(|round| round.user_item_id.as_deref())
-            .filter_map(|id| positions.get(id).copied())
-            .collect();
-        let limit = recent_rounds.clamp(1, 100) as usize;
-        // Unround legacy/imported history remains reachable through the same stable cursor.
-        let mut start = if boundaries.len() > limit {
-            boundaries[boundaries.len() - limit]
-        } else if boundaries.is_empty() {
-            end.saturating_sub(limit * 4)
+        let rounds_limit = recent_rounds.clamp(1, 100) as usize;
+        let start = (boundaries.len() > rounds_limit).then(|| boundaries[boundaries.len() - rounds_limit]);
+        let item_limit = if boundaries.is_empty() {
+            (rounds_limit * 4).min(128)
         } else {
-            0
+            128
         };
-        // Bound pathological legacy histories as well as the ordinary round count.
-        start = start.max(end.saturating_sub(128));
-        for item in &mut snapshot.items[start..end] {
-            let bytes = serde_json::to_vec(item)?.len();
-            if bytes <= 16 * 1024 {
-                continue;
-            }
-            match item {
-                TimelineItem::UserMessage {
-                    id,
-                    text,
-                    attachments,
-                    ..
-                } => {
-                    snapshot
-                        .history_excerpt_ids
-                        .get_or_insert_with(Vec::new)
-                        .push(id.clone());
-                    *text = text.chars().take(2048).collect();
-                    attachments.clear();
-                }
-                TimelineItem::AssistantMessage { id, text, .. } => {
-                    snapshot
-                        .history_excerpt_ids
-                        .get_or_insert_with(Vec::new)
-                        .push(id.clone());
-                    *text = text.chars().take(2048).collect();
-                }
-                _ => {}
-            }
-        }
-        snapshot.history_before = (start > 0).then(|| snapshot.items[start].id().to_owned());
-        snapshot.items = snapshot.items[start..end].to_vec();
+        let visible = |item: &&TimelineItem| !store::is_work_item(item);
+        let mut page: Vec<_> = items
+            .window(end)
+            .filter(visible)
+            .take_while(|item| start.is_none_or(|start| items.sort_key(item.id()).is_some_and(|pos| *pos >= start)))
+            .take(item_limit)
+            .cloned()
+            .collect();
+        page.reverse();
+        snapshot.history_before = page.first().and_then(|item| {
+            let first = position(item.id())?;
+            items.window(Some(first)).find(visible).map(|_| item.id().to_owned())
+        });
         if let Some(rounds) = snapshot.rounds.as_mut() {
+            let included: HashSet<_> = page.iter().map(TimelineItem::id).collect();
             rounds.retain(|round| {
-                round
-                    .user_item_id
-                    .as_deref()
-                    .is_some_and(|id| snapshot.items.iter().any(|item| item.id() == id))
+                round.user_item_id.as_deref().is_some_and(|id| included.contains(id))
             });
         }
+        for item in &mut page {
+            if serde_json::to_vec(item)?.len() <= 16 * 1024 {
+                continue;
+            }
+            let (id, text) = match item {
+                TimelineItem::UserMessage { id, text, attachments, .. } => {
+                    attachments.clear();
+                    (id, text)
+                }
+                TimelineItem::AssistantMessage { id, text, .. } => (id, text),
+                _ => continue,
+            };
+            snapshot.history_excerpt_ids.get_or_insert_with(Vec::new).push(id.clone());
+            *text = text.chars().take(2048).collect();
+        }
+        snapshot.items = page;
         snapshot.history_windowed = Some(true);
-        Ok(snapshot)
+        Ok(())
     }
 
     /// Which Space this Session instantiates, and the two directories its
@@ -2472,28 +2481,6 @@ impl SessionManager {
             view.coverage,
         );
         Ok(built.context)
-    }
-
-    async fn snapshot_for_open(
-        &self,
-        live: &Arc<Live>,
-        expand_last_round: bool,
-    ) -> Result<SessionSnapshot> {
-        let mut snapshot = live.snapshot_unlocked().await?;
-        // The open trunk's work items live alongside the narrative in memory
-        // so the round layer can serve them without a read; they are addressed
-        // through that layer, never replayed here.
-        snapshot.items.retain(|item| !store::is_work_item(item));
-        let views = self.round_views(live).await;
-        snapshot.rounds = Some(views.iter().map(round_summary).collect());
-        if expand_last_round {
-            if let Some(last) = views.last() {
-                snapshot.expanded_round = Some(Box::new(
-                    self.build_round_layer(live, last, None, 20, true).await?,
-                ));
-            }
-        }
-        Ok(snapshot)
     }
 
     /// Every round of the session, folded, straight from what `chat.jsonl`
@@ -5359,10 +5346,12 @@ impl Live {
 
     async fn snapshot(&self) -> Result<SessionSnapshot> {
         let _owner = self.execution.lock().await;
-        self.snapshot_unlocked().await
+        let mut snapshot = self.snapshot_fields().await;
+        snapshot.items = self.items.lock().await.ordered().cloned().collect();
+        Ok(snapshot)
     }
 
-    async fn snapshot_unlocked(&self) -> Result<SessionSnapshot> {
+    async fn snapshot_fields(&self) -> SessionSnapshot {
         let status = *self.status.lock().await;
         let pending_permissions = self.pending_permissions.lock().await.clone();
         let mut summary = self
@@ -5372,9 +5361,9 @@ impl Live {
             .summary_with_activity(status, self.activity_of(status));
         summary.coordination = self.store.coordination(&summary.workspace_id, &summary.id);
         summary.interaction_summary = Some(super::store::interaction_summary(&pending_permissions));
-        Ok(SessionSnapshot {
+        SessionSnapshot {
             summary,
-            items: self.items.lock().await.ordered().cloned().collect(),
+            items: Vec::new(),
             seq: self.events.revision(),
             pending_permissions,
             rounds: None,
@@ -5382,7 +5371,7 @@ impl Live {
             history_before: None,
             history_windowed: None,
             history_excerpt_ids: None,
-        })
+        }
     }
 
     /// Order transient updates on the live connection.
@@ -7721,7 +7710,7 @@ async fn flush_turn(live: &Live, store: &Store) -> Result<()> {
         let records: Vec<_> = {
             let rounds = live.rounds.lock().await;
             let mut keys: Vec<_> = pending_rounds.iter().collect();
-            keys.sort_by_key(|key| rounds.sort_key(key));
+            keys.sort_by_key(|key| rounds.sort_key(*key));
             keys.into_iter().filter_map(|key| rounds.get(key).cloned()).collect()
         };
         for record in records {

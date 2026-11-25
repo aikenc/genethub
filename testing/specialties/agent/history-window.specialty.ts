@@ -39,6 +39,13 @@ for (const count of [13, 1003]) defineSpecialty({
       t.assertions.assert(Boolean(excerpt), "large message was transferred without an excerpt marker");
       const exact = await reader.readScope<import("@genehub/proto").SessionNarrativePage>("session.narrative", {sessionId, itemId:excerpt!, throughRoundId:null, cursor:null, limit:null});
       t.assertions.assert(Array.isArray(exact?.items) && exact.items.some(i => i.type === "userMessage" && i.text === longPrompt), "exact message lookup lost content");
+      const header = await reader.readScope<SessionSnapshot>("session.history", { sessionId, recentRounds: 0 });
+      t.assertions.assert(
+        header.summary.id === sessionId && header.seq === window.seq &&
+        header.pendingPermissions.length === window.pendingPermissions.length &&
+        header.items.length === 0 && !header.rounds?.length,
+        "the CLI header must keep the snapshot cut without transferring history",
+      );
       const full = await reader.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId });
       t.assertions.assert(Boolean(full?.summary?.id) && full.items.filter(i => i.type === "userMessage").length === count, "legacy full snapshot was changed");
       const preview = window.summary.messagePreview;
@@ -72,7 +79,7 @@ for (const count of [13, 1003]) defineSpecialty({
         const snapshot=restored.snapshot as SessionSnapshot;
         t.assertions.assert(snapshot.rounds?.length===10 && snapshot.items.some(item=>item.type==="userMessage" && item.text==="NativeAction arriving while reading history"), "cold open lost the latest window");
         t.assertions.assert(Boolean(snapshot.summary.messagePreview) && snapshot.items.some(item=>item.id===snapshot.summary.messagePreview?.itemId), "durable message preview was lost on restart");
-        t.note(`snapshotBytes=${Buffer.byteLength(JSON.stringify(window))}; warmOpenMs=${Math.round(openMs)}; coldOpenMs=${Math.round(coldMs)}; userRequests=${count}; uniqueRequests=${users.length}`);
+        t.note(`headerBytes=${Buffer.byteLength(JSON.stringify(header))}; snapshotBytes=${Buffer.byteLength(JSON.stringify(window))}; warmOpenMs=${Math.round(openMs)}; coldOpenMs=${Math.round(coldMs)}; userRequests=${count}; uniqueRequests=${users.length}`);
       } finally { cold.client.close(); cold.daemon.stop(); await cold.mock.stop(); }
 
     } finally { reader.close(); }

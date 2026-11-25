@@ -680,17 +680,6 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
         set_effort(rpc, &session.id, effort_id).await?;
     }
 
-    if run.message_id.is_some()
-        && !rpc
-            .hello()
-            .features
-            .as_ref()
-            .is_some_and(|features| features.iter().any(|feature| feature == "session.input.v1"))
-    {
-        return Err(CliFailure::invalid_args(
-            "this daemon does not support durable Session input",
-        ));
-    }
     if run.prepare_only {
         emit(
             "session.created",
@@ -788,21 +777,6 @@ async fn attach(
     Ok(snapshot.summary)
 }
 
-fn creation_operation(rpc: &Rpc, run: &Run) -> Result<Option<String>, CliFailure> {
-    if run.creation_id.is_some()
-        && !rpc
-            .hello()
-            .features
-            .as_ref()
-            .is_some_and(|features| features.iter().any(|f| f == "session.create-id.v1"))
-    {
-        return Err(CliFailure::invalid_args(
-            "this daemon does not support idempotent creation",
-        ));
-    }
-    Ok(run.creation_id.clone())
-}
-
 async fn create(rpc: &Rpc, run: &Run, here: bool) -> Result<SessionSummary, CliFailure> {
     let route = if run.tags.is_empty() {
         let agent_id = run
@@ -825,7 +799,7 @@ async fn create(rpc: &Rpc, run: &Run, here: bool) -> Result<SessionSummary, CliF
     };
     let (workspace_id, cwd) = resolve_workspace(rpc, run, here).await?;
     let mut args = json!(route);
-    args["creationId"] = json!(creation_operation(rpc, run)?);
+    args["creationId"] = json!(run.creation_id);
     args["workspaceId"] = json!(workspace_id);
     args["cwd"] = json!(cwd);
     args["title"] = json!(run.title);
