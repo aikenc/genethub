@@ -1018,7 +1018,6 @@ fn project_owners(projects: &[(String, WorkspaceHome)]) -> impl Iterator<Item = 
 struct HomeSeen {
     owners: HomeOwners,
     listing: Option<MetadataStamp>,
-    sessions: std::collections::BTreeSet<OsString>,
     tombstones: Option<MetadataStamp>,
     tombstone_error: Option<String>,
     deleted: std::collections::BTreeSet<String>,
@@ -1029,11 +1028,7 @@ impl HomeSeen {
         self.owners.iter().map(|(id, key, aliases)| (id, key, aliases)).eq(project_owners(projects))
     }
 
-    fn live_names(&self) -> impl Iterator<Item = &OsString> {
-        self.sessions
-            .iter()
-            .filter(|name| !self.deleted.contains(name.to_string_lossy().as_ref()))
-    }
+
 }
 
 struct HomeSweep {
@@ -1053,12 +1048,13 @@ struct HomePlan {
     prior: Option<HomeSeen>,
     list: bool,
     tombstones: bool,
+    names: std::collections::BTreeSet<OsString>,
     entries: Vec<(OsString, Option<MetadataStamp>, bool)>,
 }
 
 impl HomePlan {
     fn fresh(sessions: PathBuf, projects: Vec<(String, WorkspaceHome)>) -> Self {
-        Self { sessions, projects, prior: None, list: true, tombstones: true, entries: Vec::new() }
+        Self { sessions, projects, prior: None, list: true, tombstones: true, names: Default::default(), entries: Vec::new() }
     }
 }
 
@@ -1078,6 +1074,8 @@ struct HomeLooked {
     sessions: PathBuf,
     scopes: Vec<String>,
     seen: HomeSeen,
+    names: std::collections::BTreeSet<OsString>,
+    listing_changed: bool,
     listing_error: Option<String>,
     /// A deleted session's files are still waiting for their writer.
     reap_pending: bool,
@@ -1204,6 +1202,15 @@ struct ObservedFile {
 }
 
 impl PageCatalog {
+    fn home_files<'a>(&'a self, sessions: &'a Path) -> impl Iterator<Item = (&'a PathBuf, &'a OsStr, &'a ObservedFile)> + 'a {
+        self.files.range(sessions.to_owned()..)
+            .take_while(move |(path, _)| path.starts_with(sessions))
+            .filter_map(move |(path, file)| {
+                let dir = path.parent().filter(|dir| dir.parent() == Some(sessions))?;
+                Some((path, dir.file_name()?, file))
+            })
+    }
+
     /// This daemon just wrote `meta.json` at `path`: the index already holds
     /// it, so a sweep need not discover it, but it stays hot for a while.
     fn wrote(&mut self, path: &Path) {
@@ -1212,17 +1219,7 @@ impl PageCatalog {
             .get_or_insert_with(|| crate::fs_stamp::Watch::now(now));
         watch.wrote(now, CATALOG_CADENCE);
         let due = watch.next_due();
-        let id = path
-            .parent()
-            .and_then(Path::file_name)
-            .map(OsStr::to_os_string);
-        if let (Some(id), Some(home)) = (
-            id,
-            path.parent()
-                .and_then(Path::parent)
-                .and_then(|sessions| self.homes.get_mut(sessions)),
-        ) {
-            home.seen.sessions.insert(id);
+        if let Some(home) = path.parent().and_then(Path::parent).and_then(|sessions| self.homes.get_mut(sessions)) {
             home.metadata_due = Some(home.metadata_due.map_or(due, |known| known.min(due)));
             home.listing.wrote(now, HOME_CADENCE);
         }
@@ -1244,6 +1241,8 @@ impl PageCatalog {
             sessions,
             scopes,
             mut seen,
+            names,
+            listing_changed,
             listing_error,
             reap_pending,
             listed,
@@ -1255,29 +1254,11 @@ impl PageCatalog {
             .get(&sessions)
             .is_none_or(|known| known.seen.owners != seen.owners);
         if fresh && listing_error.is_none() {
-            let mut orphaned = Vec::new();
-            for (path, file) in self
-                .files
-                .range(sessions.clone()..)
-                .take_while(|(path, _)| path.starts_with(&sessions))
-            {
-                if path.parent().and_then(Path::parent) != Some(sessions.as_path()) {
-                    continue;
-                }
-                if let Some(id) = path.parent().and_then(Path::file_name) {
-                    if file.file.as_ref().is_some_and(|file| file.changed > write_revision) {
-                        seen.sessions.insert(id.to_os_string());
-                        continue;
-                    }
-                    if seen.sessions.contains(id) {
-                        continue;
-                    }
-                }
-                orphaned.push(path.clone());
-            }
-            for path in orphaned {
-                self.drop_path(&path);
-            }
+            let orphaned: Vec<_> = self.home_files(&sessions)
+                .filter(|(_, name, file)| !names.contains(*name)
+                    && file.file.as_ref().is_none_or(|file| file.changed <= write_revision))
+                .map(|(path, _, _)| path.clone()).collect();
+            for path in orphaned { self.drop_path(&path); }
         }
         if fresh && listing_error.is_some() {
             // A partial listing cannot establish the new owners' complete
@@ -1301,17 +1282,13 @@ impl PageCatalog {
                     Watch::now(now)
                 },
                 metadata_due: None,
-                seen: seen.clone(),
+                seen: HomeSeen::default(),
                 validated: None,
             }
         });
         // Known and fresh means the owners changed.
         let moved = known && fresh;
-        let listing_changed = !known
-            || listing_error.is_some()
-            || moved
-            || entry.seen.listing != seen.listing
-            || entry.seen.sessions != seen.sessions;
+        let listing_changed = !known || moved || listing_error.is_some() || listing_changed;
         let tombstones_changed = !known
             || reap_pending
             || moved
@@ -1375,29 +1352,18 @@ impl PageCatalog {
                 new => *new = Some(Watch::first(&path, stamp.as_ref(), now, CATALOG_CADENCE)),
             }
         }
-        if let Some(home) = self.homes.get_mut(&sessions) {
-            home.metadata_due = home
-                .seen
-                .live_names()
-                .map(|id| {
-                    self.files.get(&sessions.join(id).join("meta.json"))
-                        .and_then(|file| file.watch.as_ref())
-                        .map_or(now, Watch::next_due)
-                })
-                .min();
-        }
+        let deleted = &self.homes[&sessions].seen.deleted;
+        let due = self.home_files(&sessions)
+            .filter(|(_, name, _)| !deleted.contains(name.to_string_lossy().as_ref()))
+            .map(|(_, _, file)| file.watch.as_ref().map_or(now, Watch::next_due))
+            .min();
+        self.homes.get_mut(&sessions).expect("observed home").metadata_due = due;
     }
 
     /// A `sessions/` directory no project uses any more.
     fn forget_home(&mut self, sessions: &Path) {
         self.homes.remove(sessions);
-        let paths: Vec<PathBuf> = self
-            .files
-            .range(sessions.to_path_buf()..)
-            .map(|(path, _)| path)
-            .take_while(|path| path.starts_with(sessions))
-            .cloned()
-            .collect();
+        let paths: Vec<_> = self.home_files(sessions).map(|(path, _, _)| path.clone()).collect();
         for path in paths {
             self.drop_path(&path);
         }
@@ -2377,27 +2343,18 @@ impl Store {
                     if force && home.validated.is_some_and(|at| at.elapsed() < SCOPE_REUSE) {
                         continue;
                     }
-                    let entries: Vec<_> = home
-                        .seen
-                        .live_names()
-                        .filter_map(|id| {
-                            let path = sessions.join(id).join("meta.json");
-                            let observed = cache.files.get(&path);
-                            let watch = observed.and_then(|file| file.watch.as_ref());
-                            let due = force || watch.is_none_or(|watch| watch.due(started));
-                            due.then(|| {
-                                // Retry failed reads even when the stat stamp
-                                // is unchanged. Local writes need no settling.
-                                let file = observed.and_then(|file| file.file.as_ref())
-                                    .filter(|_| !cache.errors.contains_key(&path));
-                                (
-                                    id.clone(),
-                                    file.and_then(|f| f.stamp),
-                                    file.is_some_and(|f| f.changed > 0),
-                                )
-                            })
-                        })
-                        .collect();
+                    let mut names = std::collections::BTreeSet::new();
+                    let entries: Vec<_> = cache.home_files(&sessions).filter_map(|(path, id, observed)| {
+                        names.insert(id.to_os_string());
+                        if home.seen.deleted.contains(id.to_string_lossy().as_ref())
+                            || !force && observed.watch.as_ref().is_some_and(|watch| !watch.due(started))
+                        {
+                            return None;
+                        }
+                        // Retry failed reads even if the stamp is unchanged. Local writes need no settling.
+                        let file = observed.file.as_ref().filter(|_| !cache.errors.contains_key(path));
+                        Some((id.to_os_string(), file.and_then(|f| f.stamp), file.is_some_and(|f| f.changed > 0)))
+                    }).collect();
                     let list = force || home.listing.due(started);
                     let tombstones = force || home.tombstones.due(started);
                     if !list && !tombstones && entries.is_empty() {
@@ -2409,6 +2366,7 @@ impl Store {
                         prior: Some(home.seen.clone()),
                         list,
                         tombstones,
+                        names,
                         entries,
                     }
                 } else {
@@ -2472,6 +2430,7 @@ impl Store {
         let scopes: Vec<String> = plan.projects.iter().map(|(id, _)| id.clone()).collect();
         let fresh = plan.prior.is_none();
         let mut seen = plan.prior.unwrap_or_default();
+        let mut names = plan.names;
         seen.owners = home_owners(&plan.projects);
         let tombstones_dir = plan.sessions.with_file_name(TOMBSTONES_DIR);
         if fresh {
@@ -2505,22 +2464,22 @@ impl Store {
                 let waiting: Vec<String> = seen
                     .deleted
                     .iter()
-                    .filter(|id| fresh || seen.sessions.contains(OsStr::new(id)))
+                    .filter(|id| fresh || names.contains(OsStr::new(id)))
                     .cloned()
                     .collect();
                 for id in waiting {
                     let dir = plan.sessions.join(&id);
-                    looked.push((dir.join("meta.json"), Look::Gone));
                     self.reap_tombstoned_session(workspace, &id, &dir);
-                    if dir.exists() {
-                        reap_pending = true;
-                    } else {
-                        seen.sessions.remove(OsStr::new(&id));
-                    }
+                    let pending = dir.exists();
+                    reap_pending |= pending;
+                    looked.push((dir.join("meta.json"), if pending { Look::Missing } else { Look::Gone }));
+                    if pending { names.insert(id.into()); }
+                    else { names.remove(OsStr::new(&id)); }
                 }
             }
         }
         let mut listing_error = seen.tombstone_error.clone();
+        let mut listing_changed = false;
         let mut entries = plan.entries;
         let (listed, tombstones_looked) = (plan.list, plan.tombstones);
         if plan.list && listing_error.is_none() {
@@ -2530,25 +2489,27 @@ impl Store {
                 counts.listings += 1;
                 let (mut listed, error) = read_names(&plan.sessions, budget, counts, true).await;
                 listing_error = error;
+                listing_changed = seen.listing != stamp;
                 if listing_error.is_some() {
                     // An incomplete listing supplies observations only for the
                     // names it did return. Retry without forgetting other rows.
-                    listed.extend(seen.sessions.iter().cloned());
+                    listed.extend(names.iter().cloned());
                 } else {
                     seen.listing = stamp;
                 }
-                for gone in seen.sessions.difference(&listed) {
+                for gone in names.difference(&listed) {
                     looked.push((plan.sessions.join(gone).join("meta.json"), Look::Gone));
                 }
                 let known: HashSet<&OsString> = entries.iter().map(|(id, _, _)| id).collect();
                 let added: Vec<OsString> = listed
                     .iter()
-                    .filter(|id| fresh || !seen.sessions.contains(*id))
+                    .filter(|id| fresh || !names.contains(*id))
                     .filter(|id| !known.contains(id))
                     .cloned()
                     .collect();
                 entries.extend(added.into_iter().map(|id| (id, None, false)));
-                seen.sessions = listed;
+                listing_changed |= names != listed;
+                names = listed;
             }
         }
         if seen.tombstone_error.is_some() {
@@ -2558,8 +2519,9 @@ impl Store {
             counts.checkpoint(budget).await;
             let path = plan.sessions.join(&name).join("meta.json");
             let id = name.to_string_lossy();
-            if !seen.sessions.contains(&name) || seen.deleted.contains(id.as_ref()) {
-                looked.push((path, Look::Gone));
+            if !names.contains(&name) { continue; }
+            if seen.deleted.contains(id.as_ref()) {
+                looked.push((path, Look::Missing));
                 continue;
             }
             counts.stats += 1;
@@ -2584,7 +2546,7 @@ impl Store {
             // A tombstone written since the last listing of tombstones/ wins.
             if tombstones_dir.join(format!("{id}.json")).exists() {
                 seen.deleted.insert(id.into_owned());
-                looked.push((path, Look::Gone));
+                looked.push((path, Look::Missing));
                 continue;
             }
             counts.reads += 1;
@@ -2599,6 +2561,8 @@ impl Store {
             sessions: plan.sessions,
             scopes,
             seen,
+            names,
+            listing_changed,
             listing_error,
             reap_pending,
             listed,
@@ -3792,9 +3756,8 @@ mod project_home_tests {
                 .collect();
             assert_eq!(indexed, ["s_new"]);
             assert!(catalog
-                .homes
-                .values()
-                .any(|home| home.seen.sessions.contains(OsStr::new("s_new"))));
+                .home_files(&store.homes.sessions_dir("w1").unwrap())
+                .any(|(_, name, _)| name == "s_new"));
         }
 
         let observed = store.fresh_metadata_scan(None).await.unwrap();
