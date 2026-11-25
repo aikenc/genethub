@@ -10,30 +10,48 @@ use crate::authz::StreamMethod;
 
 pub(crate) type LiveReader = mpsc::Receiver<Arc<SessionEvent>>;
 
-/// Live updates share one payload, and readers with full queues detach.
+/// Both adapter input and admitted live streams use bounded ordered readers.
+#[derive(Clone)]
+pub(crate) struct LiveFeed {
+    capacity: usize,
+    state: Arc<Mutex<FeedState>>,
+}
+
 #[derive(Default)]
-pub(crate) struct LiveFeed(Mutex<(u64, Vec<mpsc::Sender<Arc<SessionEvent>>>)>);
+struct FeedState {
+    revision: u64,
+    readers: Vec<mpsc::Sender<Arc<SessionEvent>>>,
+}
 
 impl LiveFeed {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self { capacity, state: Default::default() }
+    }
+
     pub(crate) fn revision(&self) -> u64 {
-        self.0.lock().expect("live feed").0
+        self.state.lock().expect("live feed").revision
     }
 
     pub(crate) fn subscribe(&self) -> (u64, LiveReader) {
-        let (writer, reader) = mpsc::channel(1024);
-        let mut state = self.0.lock().expect("live feed");
-        state.1.retain(|reader| !reader.is_closed());
-        state.1.push(writer);
-        (state.0, reader)
+        let (writer, reader) = mpsc::channel(self.capacity);
+        let mut state = self.state.lock().expect("live feed");
+        state.readers.retain(|reader| !reader.is_closed());
+        state.readers.push(writer);
+        (state.revision, reader)
     }
 
-    pub(crate) fn emit(&self, event: SessionEvent) {
-        let mut state = self.0.lock().expect("live feed");
-        state.0 += 1;
-        if !state.1.is_empty() {
+    pub(crate) fn send(&self, event: SessionEvent) -> Option<()> {
+        let mut state = self.state.lock().expect("live feed");
+        state.revision += 1;
+        if !state.readers.is_empty() {
             let update = Arc::new(event);
-            state.1.retain(|reader| reader.try_send(update.clone()).is_ok());
+            state.readers.retain(|reader| reader.try_send(update.clone()).is_ok());
         }
+        (!state.readers.is_empty()).then_some(())
+    }
+
+    pub(crate) fn close(&self) {
+        self.state.lock().expect("live feed").readers.clear();
     }
 }
 
@@ -87,13 +105,13 @@ mod tests {
 
     #[test]
     fn a_full_reader_is_detached_without_delaying_other_receivers() {
-        let feed = LiveFeed::default();
+        let feed = LiveFeed::new(1024);
         let (base, stalled) = feed.subscribe();
         let (_, mut current) = feed.subscribe();
         assert_eq!(base, 0);
         for index in 1..=1025 {
             let event = SessionEvent::TitleChanged { title: index.to_string() };
-            feed.emit(event.clone());
+            assert!(feed.send(event.clone()).is_some());
             assert_eq!(*current.try_recv().unwrap(), event);
         }
         assert!(stalled.is_closed());

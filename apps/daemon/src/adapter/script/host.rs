@@ -25,7 +25,8 @@ use genehub_proto::{
     TurnErrorCode,
 };
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex};
+use crate::dataplane::live::LiveFeed;
 
 use super::layout::{self, Layout, Manifest, Resolved};
 use super::pending::{self, PendingAction, PendingActions};
@@ -138,7 +139,7 @@ pub struct SessionLink {
     pub id: String,
     /// The `session.start` config, with `resume` kept current.
     config: std::sync::Mutex<Value>,
-    pub events: broadcast::Sender<SessionEvent>,
+    pub(crate) events: LiveFeed,
     persist: std::sync::Mutex<Option<Value>>,
     pid: std::sync::Mutex<Option<u32>>,
     active_turn: std::sync::Mutex<Option<String>>,
@@ -1291,7 +1292,7 @@ impl AgentHost {
             "controllerToken": config.controller_token,
             "resume": config.resume.as_ref().map(|handle| handle.value.clone()),
         });
-        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let events = LiveFeed::new(EVENT_CAPACITY);
         let link = Arc::new(SessionLink {
             id: config.session_id.clone(),
             config: std::sync::Mutex::new(wire.clone()),

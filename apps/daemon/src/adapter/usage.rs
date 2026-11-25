@@ -10,7 +10,7 @@ use genehub_proto::{
     ItemDelta, SessionEvent, TimelineItem, TokenUsageStatus, ToolCallDetail, ToolStatus, Usage,
 };
 use serde_json::Value;
-use tokio::sync::broadcast;
+use crate::dataplane::live::LiveFeed;
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -159,7 +159,7 @@ pub fn estimate_tokens(text: &str) -> u64 {
     text.chars().count().div_ceil(4) as u64
 }
 
-pub fn emit_progress(events: &broadcast::Sender<SessionEvent>, turn_id: &str, usage: &Usage) {
+pub(super) fn emit_progress(events: &LiveFeed, turn_id: &str, usage: &Usage) {
     if turn_id.is_empty() {
         return;
     }

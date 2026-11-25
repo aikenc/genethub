@@ -19,9 +19,10 @@ use anyhow::Result;
 use async_trait::async_trait;
 use genehub_proto::{
     Attachment, Capabilities, Catalog, ImportContinuation, PermissionOutcome, ProbeState,
-    SessionEvent, TimelineItem,
+    TimelineItem,
 };
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::Mutex;
+use crate::dataplane::live::LiveReader;
 
 use crate::config::ProviderConfig;
 
@@ -193,7 +194,7 @@ pub type ProviderMap = std::collections::BTreeMap<String, ProviderConfig>;
 #[async_trait]
 pub trait AgentSession: Send + Sync {
     /// The one and only output: already-normalized events.
-    fn events(&self) -> broadcast::Receiver<SessionEvent>;
+    fn events(&self) -> LiveReader;
 
     async fn send(&self, input: PromptInput) -> Result<String>;
     async fn interrupt(&self) -> Result<()>;

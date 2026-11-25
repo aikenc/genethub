@@ -25,7 +25,7 @@ use genehub_proto::{
     TimelineItem, TurnError, TurnErrorCode,
 };
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
+use crate::dataplane::live::LiveReader;
 
 use self::host::{AgentHost, SessionLink};
 use super::{
@@ -236,8 +236,8 @@ impl ScriptSession {
 
 #[async_trait]
 impl AgentSession for ScriptSession {
-    fn events(&self) -> broadcast::Receiver<SessionEvent> {
-        self.link.events.subscribe()
+    fn events(&self) -> LiveReader {
+        self.link.events.subscribe().1
     }
 
     /// The daemon announces the turn before the script hears of it, so
@@ -282,6 +282,7 @@ impl AgentSession for ScriptSession {
     /// left in it, and the restart path no longer starts this session again.
     async fn close(&self) -> Result<()> {
         self.host.forget_session(&self.link.id);
+        self.link.events.close();
         if !self.host.running() {
             return Ok(());
         }
@@ -378,5 +379,6 @@ impl AgentSession for ScriptSession {
 impl Drop for ScriptSession {
     fn drop(&mut self) {
         self.host.forget_session(&self.link.id);
+        self.link.events.close();
     }
 }

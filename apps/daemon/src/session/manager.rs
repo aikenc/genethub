@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use crate::dataplane::live::{LiveFeed, LiveReader};
 use crate::dataplane::object_versions::{object_version, ObjectRows};
 use crate::dataplane::sync::Projection;
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 use super::context_seed::{
     build_context_seed, build_portable_context_seed, prompt_with_seed, seed_token_budget,
@@ -5311,7 +5311,7 @@ impl Live {
             blob_hints: Mutex::new(HashMap::new()),
             last_activity_ms: AtomicI64::new(0),
             activity_noted_ms: AtomicI64::new(0),
-            events: LiveFeed::default(),
+            events: LiveFeed::new(1024),
             agent: Mutex::new(None),
             additional_system_prompt: Mutex::new(None),
             reminded_skills: Mutex::new(HashSet::new()),
@@ -5403,7 +5403,7 @@ impl Live {
         if !matches!(&event, SessionEvent::ItemDelta { .. } | SessionEvent::TurnProgress { .. }) {
             self.projection.invalidate();
         }
-        self.events.emit(event);
+        let _ = self.events.send(event);
     }
 
     /// Opens or continues a round for a fresh `session.send`.
@@ -6565,7 +6565,7 @@ fn event_turn_id(event: &SessionEvent) -> Option<&str> {
 
 async fn pump_events(
     live: Arc<Live>,
-    mut receiver: broadcast::Receiver<SessionEvent>,
+    mut receiver: LiveReader,
     store: Store,
     processes: Arc<crate::processes::Processes>,
     diagnostics: Arc<Diagnostics>,
@@ -6662,21 +6662,11 @@ async fn pump_events(
             }
         };
         let mut event = match received {
-            Ok(event) => event,
-            Err(broadcast::error::RecvError::Lagged(missed)) => {
-                diagnostics.record("agent", "event-stream", "error", Some("dropped"));
-                tracing::warn!("dropped {missed} agent events: the pump fell behind");
-                continue;
-            }
-            Err(broadcast::error::RecvError::Closed) => {
+            Some(event) => Arc::unwrap_or_clone(event),
+            None => {
                 diagnostics.record("agent", "event-stream", "error", Some("closed"));
-                flush_reasoning_blobs(&blob_sender, &mut raw_thinking);
-                // No `TurnFailed`, no `TurnCanceled` — the adapter's own sender
-                // just vanished (a crashed process is the ordinary cause). The
-                // round the proposal calls out this exact gap for (§3.2
-                // direction one, "adapter 事件通道关闭、子进程退出"): without
-                // this, it stays open forever and whatever it already
-                // produced never reaches disk.
+                // The producer may have exited or exceeded the reader budget.
+                // Flush admitted content and retire the producer before settlement.
                 channel_closed = true;
                 break;
             }
@@ -7111,31 +7101,7 @@ async fn pump_events(
             // starts a new native turn from the Agent's persisted session.
             if let Some(turn_id) = turns.keys().next().cloned() {
                 let canceled = SessionEvent::TurnCanceled { turn_id };
-                let items = live.items.lock().await;
-                let (fallback_agent_id, fallback_model_id) = {
-                    let meta = live.meta.lock().await;
-                    (Some(meta.agent_id.clone()), meta.model_id.clone())
-                };
-                let stats = turn_summary(
-                    &canceled,
-                    &mut turns,
-                    &mut live_usage,
-                    items.ordered(),
-                    fallback_agent_id,
-                    fallback_model_id,
-                );
-                drop(items);
-                if let Some(stats) = stats {
-                    let summary_event = SessionEvent::Item {
-                        turn_id: stats.turn_id.clone(),
-                        item: TimelineItem::TurnSummary {
-                            id: format!("turn-summary-{}", stats.turn_id),
-                            stats,
-                        },
-                    };
-                    apply(&live, &summary_event).await;
-                    live.publish(summary_event).await;
-                }
+                publish_turn_summary(&live, &canceled, &mut turns, &mut live_usage).await;
                 live.publish(canceled).await;
             }
 
@@ -7159,12 +7125,13 @@ async fn pump_events(
                 other => other,
             };
         }
-        if matches!(
+        let terminal = matches!(
             event,
             SessionEvent::TurnCompleted { .. }
                 | SessionEvent::TurnFailed { .. }
                 | SessionEvent::TurnCanceled { .. }
-        ) {
+        );
+        if terminal {
             let cumulative = live.llm_rounds.lock().await.cumulative();
             let last_item = live.open_trunk_items.lock().await.last().cloned();
             if let (Some(id), Some(round)) = (last_item, live.active_round.lock().await.as_mut()) {
@@ -7172,32 +7139,7 @@ async fn pump_events(
                 *round.round_deltas.entry(id).or_default() += delta;
                 round.last_attributed_rounds = cumulative;
             }
-        }
-        let summary = {
-            let items = live.items.lock().await;
-            let (fallback_agent_id, fallback_model_id) = {
-                let meta = live.meta.lock().await;
-                (Some(meta.agent_id.clone()), meta.model_id.clone())
-            };
-            turn_summary(
-                &event,
-                &mut turns,
-                &mut live_usage,
-                items.ordered(),
-                fallback_agent_id,
-                fallback_model_id,
-            )
-        };
-        if let Some(stats) = summary {
-            let summary_event = SessionEvent::Item {
-                turn_id: stats.turn_id.clone(),
-                item: TimelineItem::TurnSummary {
-                    id: format!("turn-summary-{}", stats.turn_id),
-                    stats,
-                },
-            };
-            apply(&live, &summary_event).await;
-            live.publish(summary_event).await;
+            publish_turn_summary(&live, &event, &mut turns, &mut live_usage).await;
         }
 
         let publish_title = match &event {
@@ -7219,20 +7161,13 @@ async fn pump_events(
         // the first of them (turnStarted) drops the rest, including the
         // terminal, so the Session CLI is never closed and the pause never
         // returns to Waiting. Only a terminal ends this execution.
-        let terminal = matches!(
-            event,
-            SessionEvent::TurnCompleted { .. }
-                | SessionEvent::TurnFailed { .. }
-                | SessionEvent::TurnCanceled { .. }
-        );
         let retire = terminal
             && (consultation
                 || matches!(
                     event,
                     SessionEvent::TurnCanceled { .. } | SessionEvent::TurnFailed { .. }
                 ));
-        let settle = terminal;
-        if settle {
+        if terminal {
             if let Some(execution) = owner
                 .as_ref()
                 .filter(|execution| execution.phase == ExecutionPhase::Stopping)
@@ -7271,7 +7206,7 @@ async fn pump_events(
         if retire {
             break;
         }
-        if settle {
+        if terminal {
             thinking.clear();
             // The end of a turn is when "what is still running" starts to mean
             // something. Until then everything the agent started is running
@@ -7284,7 +7219,7 @@ async fn pump_events(
     drop(blob_sender);
     let _ = blob_writer.await;
     if channel_closed {
-        finalize_after_channel_closed(&live, &store).await;
+        finalize_after_channel_closed(&live).await;
     }
 }
 
@@ -7309,6 +7244,29 @@ fn collect_tool_ids(item: &TimelineItem, ids: &mut HashSet<String>) {
         for item in items {
             collect_tool_ids(item, ids);
         }
+    }
+}
+
+async fn publish_turn_summary(
+    live: &Live,
+    event: &SessionEvent,
+    turns: &mut HashMap<String, TrackedTurn>,
+    usage: &mut HashMap<String, Usage>,
+) {
+    let meta = live.meta.lock().await;
+    let (agent, model) = (Some(meta.agent_id.clone()), meta.model_id.clone());
+    drop(meta);
+    let stats = turn_summary(event, turns, usage, live.items.lock().await.ordered(), agent, model);
+    if let Some(stats) = stats {
+        let summary = SessionEvent::Item {
+            turn_id: stats.turn_id.clone(),
+            item: TimelineItem::TurnSummary {
+                id: format!("turn-summary-{}", stats.turn_id),
+                stats,
+            },
+        };
+        apply(live, &summary).await;
+        live.publish(summary).await;
     }
 }
 
@@ -7615,26 +7573,40 @@ async fn apply(live: &Live, event: &SessionEvent) {
     }
 }
 
-/// Covers the one case `TurnCompleted`/`TurnFailed`/`TurnCanceled` do not:
-/// the adapter's event channel closing with no terminal event at all.
-///
-/// A no-op unless there was an open round — ordinary shutdown (`Live::
-/// shutdown`) aborts the pump task outright rather than letting `recv` see
-/// `Closed`, and a round that already settled has nothing left to clean up.
-async fn finalize_after_channel_closed(live: &Arc<Live>, _store: &Store) {
+/// Retire the producer before releasing the execution claim when its reader ends.
+async fn finalize_after_channel_closed(live: &Arc<Live>) {
     if live.closing.load(Ordering::SeqCst) {
         return;
     }
     let mut owner = live.execution.lock().await;
-    let Some(execution) = owner.as_ref() else {
-        return;
-    };
+    let turn = owner.as_ref().map(|execution| execution.turn_id.clone().unwrap_or_default());
+    let execution = owner.get_or_insert_with(|| {
+        Execution::new(live.next_execution.fetch_add(1, Ordering::SeqCst))
+    });
     if execution.phase == ExecutionPhase::Stopping {
         execution.terminal.send_replace(true);
         return;
     }
+    let id = execution.id;
+    execution.phase = ExecutionPhase::Stopping;
+    execution.cancel.send_replace(true);
+    execution.ready.send_replace(true);
+    drop(owner);
+
+    let _retirement = live.retirement.lock().await;
+    if close_current_agent(live).await.is_err() {
+        return;
+    }
+    let mut owner = live.execution.lock().await;
+    if owner.as_ref().is_none_or(|execution| execution.id != id) {
+        return;
+    }
+    let Some(turn_id) = turn else {
+        owner.take();
+        return;
+    };
     let event = SessionEvent::TurnFailed {
-        turn_id: execution.turn_id.clone().unwrap_or_default(),
+        turn_id,
         error: genehub_proto::TurnError {
             code: TurnErrorCode::AgentCrashed,
             message: "the agent event channel closed".into(),
@@ -8320,7 +8292,7 @@ mod tests {
 
     struct ContextRecorder(Arc<std::sync::Mutex<Option<String>>>);
 
-    struct Blank(tokio::sync::broadcast::Sender<SessionEvent>);
+    struct Blank(LiveFeed);
 
     struct ForkHarness {
         id: &'static str,
@@ -8333,7 +8305,7 @@ mod tests {
         id: &'static str,
         native_fork: bool,
         prompts: Arc<std::sync::Mutex<Vec<PromptInput>>>,
-        events: tokio::sync::broadcast::Sender<SessionEvent>,
+        events: LiveFeed,
     }
 
     struct ImportHarness;
@@ -8454,7 +8426,7 @@ mod tests {
             if config.resume.is_some() {
                 return Err(anyhow!("no such thread"));
             }
-            Ok(Box::new(Blank(tokio::sync::broadcast::channel(8).0)))
+            Ok(Box::new(Blank(LiveFeed::new(8))))
         }
     }
 
@@ -8482,14 +8454,14 @@ mod tests {
 
         async fn start(&self, config: SessionConfig) -> Result<Box<dyn AgentSession>> {
             *self.0.lock().unwrap() = config.additional_system_prompt;
-            Ok(Box::new(Blank(tokio::sync::broadcast::channel(8).0)))
+            Ok(Box::new(Blank(LiveFeed::new(8))))
         }
     }
 
     #[async_trait::async_trait]
     impl AgentSession for Blank {
-        fn events(&self) -> tokio::sync::broadcast::Receiver<SessionEvent> {
-            self.0.subscribe()
+        fn events(&self) -> LiveReader {
+            self.0.subscribe().1
         }
 
         async fn send(&self, _input: PromptInput) -> Result<String> {
@@ -8571,15 +8543,15 @@ mod tests {
                 id: self.id,
                 native_fork: self.native_fork,
                 prompts: self.prompts.clone(),
-                events: tokio::sync::broadcast::channel(8).0,
+                events: LiveFeed::new(8),
             }))
         }
     }
 
     #[async_trait::async_trait]
     impl AgentSession for ForkHarnessSession {
-        fn events(&self) -> tokio::sync::broadcast::Receiver<SessionEvent> {
-            self.events.subscribe()
+        fn events(&self) -> LiveReader {
+            self.events.subscribe().1
         }
 
         async fn send(&self, input: PromptInput) -> Result<String> {
@@ -10633,7 +10605,7 @@ mod tests {
             .await
             .unwrap();
         let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (events, _) = broadcast::channel(4);
+        let events = LiveFeed::new(4);
         *live.agent.lock().await = Some(Arc::new(RecordingSession {
             events,
             prompts: prompts.clone(),
@@ -10731,20 +10703,20 @@ mod tests {
     }
 
     struct StoppingSession {
-        events: broadcast::Sender<SessionEvent>,
+        events: LiveFeed,
         interrupted: Arc<std::sync::atomic::AtomicBool>,
         closed: Arc<std::sync::atomic::AtomicBool>,
     }
 
     struct RecordingSession {
-        events: broadcast::Sender<SessionEvent>,
+        events: LiveFeed,
         prompts: Arc<std::sync::Mutex<Vec<PromptInput>>>,
     }
 
     #[async_trait::async_trait]
     impl AgentSession for StoppingSession {
-        fn events(&self) -> broadcast::Receiver<SessionEvent> {
-            self.events.subscribe()
+        fn events(&self) -> LiveReader {
+            self.events.subscribe().1
         }
 
         async fn send(&self, _input: PromptInput) -> Result<String> {
@@ -10788,8 +10760,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AgentSession for RecordingSession {
-        fn events(&self) -> broadcast::Receiver<SessionEvent> {
-            self.events.subscribe()
+        fn events(&self) -> LiveReader {
+            self.events.subscribe().1
         }
 
         async fn send(&self, input: PromptInput) -> Result<String> {
@@ -10823,15 +10795,15 @@ mod tests {
     }
 
     struct SteeringSession {
-        events: broadcast::Sender<SessionEvent>,
+        events: LiveFeed,
         takes: bool,
         steered: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     #[async_trait::async_trait]
     impl AgentSession for SteeringSession {
-        fn events(&self) -> broadcast::Receiver<SessionEvent> {
-            self.events.subscribe()
+        fn events(&self) -> LiveReader {
+            self.events.subscribe().1
         }
 
         async fn send(&self, _input: PromptInput) -> Result<String> {
@@ -10902,7 +10874,7 @@ mod tests {
             execution.phase = ExecutionPhase::Running;
             *live.execution.lock().await = Some(execution);
             let steered = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let (events, _) = broadcast::channel(4);
+            let events = LiveFeed::new(4);
             *live.agent.lock().await = Some(Arc::new(SteeringSession {
                 events,
                 takes,
@@ -10943,7 +10915,7 @@ mod tests {
         let (live, _store_dir) = live_session(meta());
         let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (events, _) = broadcast::channel(1);
+        let events = LiveFeed::new(1);
         *live.agent.lock().await = Some(Arc::new(StoppingSession {
             events,
             interrupted: interrupted.clone(),
@@ -11274,7 +11246,7 @@ mod tests {
         Vec<SessionEvent>,
         Vec<TimelineItem>,
         tokio::task::JoinHandle<()>,
-        broadcast::Sender<SessionEvent>,
+        LiveFeed,
         Store,
         tempfile::TempDir,
     ) {
@@ -11289,11 +11261,11 @@ mod tests {
         execution.phase = ExecutionPhase::Running;
         execution.ready.send_replace(true);
         *live.execution.lock().await = Some(execution);
-        let (agent_events, _) = broadcast::channel(64);
+        let agent_events = LiveFeed::new(64);
         let (_, mut seen) = live.events.subscribe();
         let pump = tokio::spawn(pump_events(
             live.clone(),
-            agent_events.subscribe(),
+            agent_events.subscribe().1,
             store.clone(),
             crate::processes::Processes::new(),
             Arc::new(Diagnostics::new()),
@@ -11839,14 +11811,14 @@ mod tests {
     /// re-attaches a fresh fake after a simulated restart still gets turn
     /// ids that do not collide with the ones before it.
     struct FakeSession {
-        events: broadcast::Sender<SessionEvent>,
+        events: LiveFeed,
         next_turn: Arc<AtomicU64>,
         /// Fails the handover the way a CLI that died on startup does.
         refuses: bool,
     }
 
     impl FakeSession {
-        fn sharing(events: broadcast::Sender<SessionEvent>, next_turn: Arc<AtomicU64>) -> Self {
+        fn sharing(events: LiveFeed, next_turn: Arc<AtomicU64>) -> Self {
             FakeSession {
                 events,
                 next_turn,
@@ -11854,7 +11826,7 @@ mod tests {
             }
         }
 
-        fn refusing(events: broadcast::Sender<SessionEvent>) -> Self {
+        fn refusing(events: LiveFeed) -> Self {
             FakeSession {
                 events,
                 next_turn: Arc::new(AtomicU64::new(0)),
@@ -11865,8 +11837,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AgentSession for FakeSession {
-        fn events(&self) -> broadcast::Receiver<SessionEvent> {
-            self.events.subscribe()
+        fn events(&self) -> LiveReader {
+            self.events.subscribe().1
         }
 
         async fn send(&self, _input: PromptInput) -> Result<String> {
@@ -11910,7 +11882,7 @@ mod tests {
         root: &std::path::Path,
     ) -> (
         SessionManager,
-        broadcast::Sender<SessionEvent>,
+        LiveFeed,
         Arc<AtomicU64>,
     ) {
         let sessions = manager(root);
@@ -11918,7 +11890,7 @@ mod tests {
         let live = sessions.live("s1").await.unwrap();
         // Match the production adapter buffer: pagination tests deliberately
         // send more than 64 events and are not overflow tests.
-        let (events, _) = broadcast::channel(1024);
+        let events = LiveFeed::new(1024);
         let turn_ids = Arc::new(AtomicU64::new(0));
         *live.agent.lock().await = Some(Arc::new(FakeSession::sharing(
             events.clone(),
@@ -11926,7 +11898,7 @@ mod tests {
         )));
         let pump = tokio::spawn(pump_events(
             live.clone(),
-            events.subscribe(),
+            events.subscribe().1,
             sessions.store.clone(),
             sessions.processes(),
             sessions.diagnostics.clone(),
@@ -12395,7 +12367,7 @@ mod tests {
         )));
         let pump = tokio::spawn(pump_events(
             live.clone(),
-            events.subscribe(),
+            events.subscribe().1,
             sessions.store.clone(),
             sessions.processes(),
             sessions.diagnostics.clone(),
@@ -12822,7 +12794,7 @@ mod tests {
         )));
         let pump = tokio::spawn(pump_events(
             live.clone(),
-            events.subscribe(),
+            events.subscribe().1,
             sessions.store.clone(),
             sessions.processes(),
             sessions.diagnostics.clone(),
@@ -13177,6 +13149,41 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_overloaded_adapter_reader_retires_its_agent_before_settling() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, events, _) = wired(dir.path()).await;
+        let turn_id = sessions
+            .send("s1", "keep the execution fenced".into(), vec![], &ProviderMap::new(), None, None)
+            .await
+            .unwrap();
+        let live = sessions.live("s1").await.unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        *live.agent.lock().await = Some(Arc::new(StoppingSession {
+            events: events.clone(),
+            interrupted: Arc::new(AtomicBool::new(false)),
+            closed: closed.clone(),
+        }));
+
+        let fence = live.execution.lock().await;
+        let detached = (0..2048).any(|_| {
+            events.send(SessionEvent::TurnProgress {
+                turn_id: turn_id.clone(),
+                usage: Usage::default(),
+            }).is_none()
+        });
+        assert!(detached, "the adapter reader must enforce its bound");
+        assert!(!closed.load(Ordering::SeqCst));
+        drop(fence);
+
+        eventually("retired an overloaded producer", async || {
+            *live.status.lock().await == SessionStatus::Failed
+        }).await;
+        assert!(closed.load(Ordering::SeqCst));
+        assert!(live.agent.lock().await.is_none());
+        assert!(live.execution.lock().await.is_none());
+    }
+
     /// Sessions belong to the code they are about, so they are written inside
     /// the workspace rather than in the daemon's data directory — and the
     /// directory they land in keeps itself out of the project's own history.
@@ -13517,12 +13524,12 @@ mod tests {
         execution.phase = ExecutionPhase::Running;
         execution.ready.send_replace(true);
         *live.execution.lock().await = Some(execution);
-        let (agent_events, _) = broadcast::channel(64);
+        let agent_events = LiveFeed::new(64);
         let (_, mut seen) = live.events.subscribe();
         let diagnostics = Arc::new(Diagnostics::new());
         let pump = tokio::spawn(pump_events(
             live,
-            agent_events.subscribe(),
+            agent_events.subscribe().1,
             store,
             crate::processes::Processes::new(),
             diagnostics.clone(),
@@ -13588,13 +13595,13 @@ mod tests {
         execution.ready.send_replace(true);
         *live.execution.lock().await = Some(execution);
 
-        let (agent_events, _) = broadcast::channel(64);
+        let agent_events = LiveFeed::new(64);
         let (_, mut seen) = live.events.subscribe();
         let diagnostics = Arc::new(Diagnostics::new());
 
         let pump = tokio::spawn(pump_events(
             live.clone(),
-            agent_events.subscribe(),
+            agent_events.subscribe().1,
             store,
             crate::processes::Processes::new(),
             diagnostics.clone(),

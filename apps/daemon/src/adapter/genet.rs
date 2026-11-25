@@ -20,7 +20,8 @@ use genehub_proto::{
 };
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::Mutex;
+use crate::dataplane::live::{LiveFeed, LiveReader};
 
 use super::stdio::write_json_line;
 use super::usage;
@@ -319,7 +320,7 @@ impl AgentAdapter for GenetAdapter {
             .with_context(|| format!("configuring {describe}"))?;
 
         let child = Arc::new(Mutex::new(Some(child)));
-        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let events = LiveFeed::new(EVENT_CAPACITY);
         let turn = Arc::new(Mutex::new(TurnState::default()));
 
         // stderr is kept as well as drained: a full pipe would block the process,
@@ -403,7 +404,7 @@ fn configure_command(session: &Path, config: &SessionConfig) -> Value {
 struct GenetSession {
     tasks: super::SessionTasks,
     stdin: Mutex<ChildStdin>,
-    events: broadcast::Sender<SessionEvent>,
+    events: LiveFeed,
     turn: Arc<Mutex<TurnState>>,
     /// Shared with the stream reader, which needs the exit code to explain a crash.
     child: Arc<Mutex<Option<Child>>>,
@@ -455,8 +456,8 @@ impl GenetSession {
 
 #[async_trait]
 impl AgentSession for GenetSession {
-    fn events(&self) -> broadcast::Receiver<SessionEvent> {
-        self.events.subscribe()
+    fn events(&self) -> LiveReader {
+        self.events.subscribe().1
     }
 
     async fn send(&self, input: PromptInput) -> Result<String> {
@@ -554,18 +555,13 @@ impl AgentSession for GenetSession {
         // Tools own separate process groups. Killing only the Agent's group
         // first can orphan them; its abort protocol drops those tool futures
         // before agent_end. Keep ownership if that acknowledgement is missing.
-        let mut events = self.events.subscribe();
+        let (_, mut events) = self.events.subscribe();
         if self.turn.lock().await.id.is_some() {
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 self.interrupt().await?;
                 while self.turn.lock().await.id.is_some() {
-                    match events.recv().await {
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => {
-                            return Err(anyhow!(
-                                "agent stopped before confirming tool cancellation"
-                            ));
-                        }
+                    if events.recv().await.is_none() {
+                        return Err(anyhow!("agent stopped before confirming tool cancellation"));
                     }
                 }
                 Ok::<_, anyhow::Error>(())
@@ -632,7 +628,7 @@ impl AgentSession for GenetSession {
 
 async fn translate_stream(
     stdout: crate::os_process::ChildStdout,
-    events: broadcast::Sender<SessionEvent>,
+    events: LiveFeed,
     turn: Arc<Mutex<TurnState>>,
     replies: Replies,
     child: Arc<Mutex<Option<Child>>>,
@@ -687,6 +683,7 @@ async fn translate_stream(
                 },
             });
         }
+        events.close();
         return;
     }
     let why = super::stopped_with(crate::channel::AGENT_LABEL, ending, &said).await;
@@ -711,6 +708,7 @@ async fn translate_stream(
             },
         });
     }
+    events.close();
 }
 
 fn reply_waiter(frame: &Value, replies: &Replies) -> Option<tokio::sync::oneshot::Sender<Value>> {
@@ -760,7 +758,7 @@ fn builtin_questions(frame: &Value) -> Option<Vec<InteractionQuestion>> {
         .collect()
 }
 
-fn translate_frame(frame: &Value, state: &mut TurnState, events: &broadcast::Sender<SessionEvent>) {
+fn translate_frame(frame: &Value, state: &mut TurnState, events: &LiveFeed) {
     let Some(kind) = frame.get("type").and_then(Value::as_str) else {
         return;
     };
@@ -1648,7 +1646,8 @@ mod tests {
 
     #[test]
     fn built_in_user_input_becomes_a_structured_stopped_interaction() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(
             &json!({
@@ -1680,13 +1679,13 @@ mod tests {
         }
     }
 
-    fn drain(rx: &mut broadcast::Receiver<SessionEvent>) -> Vec<SessionEvent> {
+    fn drain(rx: &mut LiveReader) -> Vec<SessionEvent> {
         let mut out = Vec::new();
         while let Ok(event) = rx.try_recv() {
-            if matches!(event, SessionEvent::TurnProgress { .. }) {
+            if matches!(event.as_ref(), SessionEvent::TurnProgress { .. }) {
                 continue;
             }
-            out.push(event);
+            out.push(Arc::unwrap_or_clone(event));
         }
         out
     }
@@ -1702,7 +1701,8 @@ mod tests {
 
     #[test]
     fn a_streamed_reply_becomes_an_item_then_deltas_then_a_final_item() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
 
         for frame in [
@@ -1757,7 +1757,8 @@ mod tests {
 
     #[test]
     fn a_bash_call_carries_its_command_before_the_output_exists() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(
             &update(json!({"type": "toolcall_end", "toolCall": {
@@ -1787,7 +1788,8 @@ mod tests {
 
     #[test]
     fn a_failed_command_reports_its_exit_code() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(
             &update(json!({"type": "toolcall_end", "toolCall": {
@@ -1822,7 +1824,8 @@ mod tests {
     /// render, so an unmapped tool becomes `Unknown` rather than nothing.
     #[test]
     fn an_unmapped_tool_falls_back_to_unknown_without_losing_data() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(
             &update(json!({"type": "toolcall_end", "toolCall": {
@@ -1858,7 +1861,8 @@ mod tests {
 
     #[test]
     fn the_echoed_user_prompt_is_not_duplicated_onto_the_timeline() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(
             &json!({"type": "message_end", "message": {"role": "user", "content": "hi"}}),
@@ -1873,7 +1877,8 @@ mod tests {
 
     #[test]
     fn a_turn_that_errors_out_fails_with_a_classified_code() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(
             &json!({"type": "message_end", "message": {
@@ -1900,7 +1905,8 @@ mod tests {
 
     #[test]
     fn a_retried_failure_does_not_fail_the_turn() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(&error_end("openai 429: rate limit"), &mut state, &tx);
         translate_frame(
@@ -1934,7 +1940,8 @@ mod tests {
 
     #[test]
     fn exhausted_retries_fail_with_the_final_error() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(
             &json!({"type": "auto_retry_start", "attempt": 3}),
@@ -1959,7 +1966,8 @@ mod tests {
 
     #[test]
     fn a_cancelled_backoff_is_a_cancelled_turn() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(&error_end("openai 503"), &mut state, &tx);
         translate_frame(
@@ -1982,7 +1990,8 @@ mod tests {
 
     #[test]
     fn an_overflow_archive_that_replays_clears_the_overflow() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(&error_end("prompt is too long"), &mut state, &tx);
         translate_frame(
@@ -2004,7 +2013,8 @@ mod tests {
 
     #[test]
     fn a_failed_overflow_recovery_is_shown_and_fails_the_turn() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(
             &json!({"type": "compaction_end", "reason": "overflow", "willRetry": false,
@@ -2029,7 +2039,8 @@ mod tests {
 
     #[test]
     fn an_aborted_turn_is_reported_as_canceled_not_completed() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(
             &json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "aborted"}}),
@@ -2045,7 +2056,8 @@ mod tests {
 
     #[test]
     fn usage_accumulates_across_the_turns_inside_one_run() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         for _ in 0..2 {
             translate_frame(
@@ -2076,7 +2088,8 @@ mod tests {
 
     #[test]
     fn builtin_reports_each_llm_round_before_its_first_process_item() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(
             &json!({"type": "message_start", "message": {"role": "user"}}),
@@ -2092,7 +2105,7 @@ mod tests {
         );
         translate_frame(&update(json!({"type": "thinking_start"})), &mut state, &tx);
         // `drain` drops progress, and the order of progress is what is tested.
-        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().map(Arc::unwrap_or_clone)).collect();
         assert!(matches!(
             &events[0],
             SessionEvent::TurnProgress { usage, .. } if usage.llm_rounds == 1
@@ -2122,7 +2135,8 @@ mod tests {
 
     #[test]
     fn frames_arriving_outside_a_turn_are_ignored() {
-        let (tx, mut rx) = broadcast::channel(64);
+        let tx = LiveFeed::new(64);
+        let (_, mut rx) = tx.subscribe();
         let mut state = TurnState::default();
         translate_frame(&update(json!({"type": "text_start"})), &mut state, &tx);
         assert!(drain(&mut rx).is_empty());
