@@ -3696,36 +3696,22 @@ impl SessionManager {
             && source_meta.effort_id == target.effort_id
             && source_meta.fast == target.fast
             && source_meta.runtime_values == target.runtime_values;
-        if same_runtime {
-            if source_meta.tag_routing == tag_routing
-                && source_meta.routing_tags == routing_tags
-                && source_meta.media_tags == media_tags
-            {
-                return Ok(source_meta.summary(status));
-            }
-            // A new tag or newly observed medium can still resolve to the
-            // exact running destination. Persist that intent atomically, but
-            // keep the Agent-native thread and its context alive.
-            let mut next = source_meta.clone();
-            next.tag_routing = tag_routing;
-            next.routing_tags = routing_tags;
-            next.media_tags = media_tags;
-            next.updated_at_ms = now_ms();
-            self.store.save_meta(&next)?;
-            *live.meta.lock().await = next.clone();
-            live.publish(SessionEvent::AgentChanged {
-                agent_id: next.agent_id.clone(),
-                model_id: next.model_id.clone(),
-                mode_id: next.mode_id.clone(),
-                effort_id: next.effort_id.clone(),
-                fast: next.fast,
-                runtime_values: next.runtime_values.clone(),
-                routing_tags: next.routing_tags.clone(),
-                media_tags: next.media_tags.clone(),
-            })
-            .await;
-            return Ok(next.summary(status));
+        if same_runtime
+            && source_meta.tag_routing == tag_routing
+            && source_meta.routing_tags == routing_tags
+            && source_meta.media_tags == media_tags
+        {
+            return Ok(source_meta.summary(status));
         }
+        let mut next = source_meta.clone();
+        next.tag_routing = tag_routing;
+        next.routing_tags = routing_tags;
+        next.media_tags = media_tags;
+        // Keep the Agent-native context when only the routing intent changed.
+        if same_runtime {
+            return live.commit_agent_binding(next, status, false).await;
+        }
+
         let adapter = self.registry.require(&target.agent_id)?;
         match adapter.probe().await {
             ProbeState::Ready => {}
@@ -3737,33 +3723,13 @@ impl SessionManager {
             }
         }
         let catalog = adapter.catalog(providers).await;
-        let mut next = source_meta.clone();
         next.agent_id = target.agent_id.clone();
         next.model_id = target.model_id.clone();
         next.mode_id = target.mode_id.clone();
         next.effort_id = target.effort_id.clone();
         next.fast = target.fast;
         next.runtime_values = target.runtime_values.clone();
-        next.tag_routing = tag_routing;
-        next.routing_tags = routing_tags;
-        next.media_tags = media_tags;
-        let requested = (
-            next.model_id.clone(),
-            next.mode_id.clone(),
-            next.effort_id.clone(),
-            next.fast,
-            next.runtime_values.clone(),
-        );
-        if normalize_runtime_selection(&mut next, &catalog)
-            || requested
-                != (
-                    next.model_id.clone(),
-                    next.mode_id.clone(),
-                    next.effort_id.clone(),
-                    next.fast,
-                    next.runtime_values.clone(),
-                )
-        {
+        if normalize_runtime_selection(&mut next, &catalog) {
             bail!("the selected Agent runtime is no longer available; refresh the Agent list");
         }
 
@@ -3811,31 +3777,15 @@ impl SessionManager {
             self.store
                 .save_seed(&source_meta.workspace_id, &source_meta.id, seed)?;
         }
-        next.persist = None;
-        next.agent_pid = None;
-        next.updated_at_ms = now_ms();
-        if let Err(error) = self.store.save_meta(&next) {
+        let result = live.commit_agent_binding(next, status, true).await;
+        if result.is_err() {
             if let Some(seed) = old_seed.as_ref() {
                 let _ = self
                     .store
                     .save_seed(&source_meta.workspace_id, &source_meta.id, seed);
             }
-            return Err(error).context("persisting the new Agent binding");
         }
-        *live.meta.lock().await = next.clone();
-        *live.additional_system_prompt.lock().await = None;
-        live.publish(SessionEvent::AgentChanged {
-            agent_id: next.agent_id.clone(),
-            model_id: next.model_id.clone(),
-            mode_id: next.mode_id.clone(),
-            effort_id: next.effort_id.clone(),
-            fast: next.fast,
-            runtime_values: next.runtime_values.clone(),
-            routing_tags: next.routing_tags.clone(),
-            media_tags: next.media_tags.clone(),
-        })
-        .await;
-        Ok(next.summary(status))
+        result.context("persisting the new Agent binding")
     }
 
     /// Apply an accepted selection to durable metadata before announcing it.
@@ -4988,6 +4938,50 @@ impl Live {
         self.store.save_meta(&next)?;
         *published = next;
         Ok(())
+    }
+
+    async fn commit_agent_binding(
+        &self,
+        proposed: SessionMeta,
+        status: SessionStatus,
+        migrated: bool,
+    ) -> Result<SessionSummary> {
+        // An independently accepted edit may have committed during target
+        // discovery or native Agent shutdown. Replace only binding facts.
+        let mut current = self.meta.lock().await;
+        let mut next = current.clone();
+        next.tag_routing = proposed.tag_routing;
+        next.routing_tags = proposed.routing_tags;
+        next.media_tags = proposed.media_tags;
+        if migrated {
+            next.agent_id = proposed.agent_id;
+            next.model_id = proposed.model_id;
+            next.mode_id = proposed.mode_id;
+            next.effort_id = proposed.effort_id;
+            next.fast = proposed.fast;
+            next.runtime_values = proposed.runtime_values;
+            next.persist = None;
+            next.agent_pid = None;
+        }
+        next.updated_at_ms = now_ms();
+        let summary = next.summary(status);
+        let event = SessionEvent::AgentChanged {
+            agent_id: next.agent_id.clone(),
+            model_id: next.model_id.clone(),
+            mode_id: next.mode_id.clone(),
+            effort_id: next.effort_id.clone(),
+            fast: next.fast,
+            runtime_values: next.runtime_values.clone(),
+            routing_tags: next.routing_tags.clone(),
+            media_tags: next.media_tags.clone(),
+        };
+        self.commit_meta(&mut current, next)?;
+        drop(current);
+        if migrated {
+            *self.additional_system_prompt.lock().await = None;
+        }
+        self.publish(event).await;
+        Ok(summary)
     }
 
     async fn claim_execution(&self, resume: bool) -> Result<Execution> {
@@ -7505,13 +7499,7 @@ fn pin_default_model(meta: &mut SessionMeta, catalog: &Catalog) -> bool {
 /// Reconcile durable choices with what this Agent offers now.
 /// Catalog-less Agents remain opaque; declared catalogs are authoritative.
 fn normalize_runtime_selection(meta: &mut SessionMeta, catalog: &Catalog) -> bool {
-    let before = (
-        meta.model_id.clone(),
-        meta.mode_id.clone(),
-        meta.effort_id.clone(),
-        meta.fast,
-        meta.runtime_values.clone(),
-    );
+    let mut changed = false;
 
     if !catalog.models.is_empty()
         && meta
@@ -7519,6 +7507,7 @@ fn normalize_runtime_selection(meta: &mut SessionMeta, catalog: &Catalog) -> boo
             .as_ref()
             .is_some_and(|id| !catalog.models.iter().any(|model| &model.id == id))
     {
+        changed = true;
         meta.model_id = catalog
             .default_model
             .as_ref()
@@ -7532,6 +7521,7 @@ fn normalize_runtime_selection(meta: &mut SessionMeta, catalog: &Catalog) -> boo
             .as_ref()
             .is_some_and(|id| !catalog.modes.iter().any(|mode| &mode.id == id))
     {
+        changed = true;
         meta.mode_id = catalog
             .default_mode
             .as_ref()
@@ -7552,6 +7542,7 @@ fn normalize_runtime_selection(meta: &mut SessionMeta, catalog: &Catalog) -> boo
             .as_ref()
             .is_some_and(|id| !efforts.contains(id))
         {
+            changed = true;
             meta.effort_id = catalog
                 .default_effort
                 .as_ref()
@@ -7560,27 +7551,22 @@ fn normalize_runtime_selection(meta: &mut SessionMeta, catalog: &Catalog) -> boo
         }
         if let Some(model) = model {
             if !model.supports_fast && meta.fast == Some(true) {
+                changed = true;
                 meta.fast = Some(false);
             }
         }
     }
 
     if let Some(axes) = catalog.runtime_axes.as_deref() {
+        let count = meta.runtime_values.len();
         meta.runtime_values.retain(|axis_id, value_id| {
             axes.iter().any(|axis| {
                 &axis.id == axis_id && axis.values.iter().any(|value| &value.id == value_id)
             })
         });
+        changed |= meta.runtime_values.len() != count;
     }
-
-    before
-        != (
-            meta.model_id.clone(),
-            meta.mode_id.clone(),
-            meta.effort_id.clone(),
-            meta.fast,
-            meta.runtime_values.clone(),
-        )
+    changed
 }
 
 #[cfg(test)]
@@ -7719,6 +7705,45 @@ mod tests {
     /// registry anything, so an empty one is enough to exercise both.
     fn manager(root: &std::path::Path) -> SessionManager {
         SessionManager::new(test_store(root), Arc::new(Registry::builtin_only()))
+    }
+
+    #[tokio::test]
+    async fn committing_agent_binding_preserves_edits_observed_after_route_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let mut before = meta();
+        before.cwd = dir.path().to_path_buf();
+        store.save_meta(&before).unwrap();
+        let live = Live::new(before.clone(), store.clone());
+
+        let mut proposal = before;
+        proposal.routing_tags = vec!["fast".into()];
+        {
+            let mut latest = live.meta.lock().await;
+            let mut edited = latest.clone();
+            edited.title = Some("title edited while choosing an Agent".into());
+            edited.mode_id = Some("read-only".into());
+            live.commit_meta(&mut latest, edited).unwrap();
+        }
+        let summary = live
+            .commit_agent_binding(proposal.clone(), SessionStatus::Idle, false)
+            .await
+            .unwrap();
+        assert_eq!(summary.mode_id.as_deref(), Some("read-only"));
+        assert_eq!(summary.routing_tags, ["fast"]);
+
+        proposal.agent_id = "other".into();
+        proposal.mode_id = Some("planning".into());
+        live.commit_agent_binding(proposal, SessionStatus::Idle, true)
+            .await
+            .unwrap();
+        let saved = store.load_meta("w1", "s1").unwrap();
+        assert_eq!(saved.agent_id, "other");
+        assert_eq!(saved.mode_id.as_deref(), Some("planning"));
+        assert_eq!(
+            saved.title.as_deref(),
+            Some("title edited while choosing an Agent")
+        );
     }
 
     async fn listed_sessions(
