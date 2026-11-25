@@ -110,8 +110,7 @@ impl SessionManager {
             }
         }
         if changed {
-            self.store.save_meta(&next)?;
-            *meta = next;
+            live.commit_meta(&mut meta, next)?;
         }
         Ok(())
     }
@@ -223,8 +222,7 @@ impl SessionManager {
                     turn_id: None,
                 });
                 next.format = SESSION_FORMAT;
-                self.store.save_meta(&next)?;
-                *meta = next;
+                live.commit_meta(&mut meta, next)?;
             }
         }
         let item = TimelineItem::UserMessage {
@@ -274,8 +272,7 @@ impl SessionManager {
                 next.title = Some(title.clone());
             }
             next.updated_at_ms = now_ms();
-            self.store.save_meta(&next)?;
-            *meta = next;
+            live.commit_meta(&mut meta, next)?;
             title
         };
         live.publish(SessionEvent::Item {
@@ -330,9 +327,7 @@ impl SessionManager {
                         entry.state = "handled".into();
                     }
                 }
-                self.store.save_meta(&next)?;
-                *current = next;
-                Ok(())
+                live.commit_meta(&mut current, next)
             }
             .await;
             if let Err(error) = recovered {
@@ -531,7 +526,7 @@ impl SessionManager {
         }
 
         let turn_id = execution.turn_id.clone();
-        self.mark_steered(live, &ids, turn_id.as_deref(), true)
+        live.mark_inputs(&ids, InputDelivery::Steered(turn_id.as_deref()))
             .await?;
         execution.input_ids.extend(ids.iter().cloned());
         let taken = match agent.steer(&text, &[]).await {
@@ -543,33 +538,9 @@ impl SessionManager {
         };
         if !taken {
             execution.input_ids.retain(|id| !ids.contains(id));
-            self.mark_steered(live, &ids, None, false).await?;
+            live.mark_inputs(&ids, InputDelivery::Queued).await?;
         }
         Ok(taken)
-    }
-
-    /// Moves steered entries to `sent` for one turn, or back to `queued`.
-    async fn mark_steered(
-        &self,
-        live: &Live,
-        ids: &[String],
-        turn_id: Option<&str>,
-        sent: bool,
-    ) -> Result<()> {
-        let mut meta = live.meta.lock().await;
-        let mut next = meta.clone();
-        for entry in &mut next.inbox.entries {
-            if ids.contains(&entry.message_id) {
-                entry.state = if sent { "sent" } else { "queued" }.into();
-                entry.turn_id = turn_id.map(str::to_string);
-            }
-        }
-        if sent {
-            next.inbox.has_delivered = true;
-        }
-        self.store.save_meta(&next)?;
-        *meta = next;
-        Ok(())
     }
 
     async fn deliver_inputs(&self, state: &Shared, live: &Arc<Live>) -> Result<()> {
@@ -613,8 +584,7 @@ impl SessionManager {
                     }
                 }
                 if changed {
-                    self.store.save_meta(&next)?;
-                    *meta = next;
+                    live.commit_meta(&mut meta, next)?;
                 }
             }
         }
@@ -804,6 +774,35 @@ impl SessionManager {
     }
 }
 
+pub(super) enum InputDelivery<'a> {
+    Starting,
+    Steered(Option<&'a str>),
+    Queued,
+}
+
+impl Live {
+    pub(super) async fn mark_inputs(&self, ids: &[String], delivery: InputDelivery<'_>) -> Result<()> {
+        let (state, turn) = match delivery {
+            // Preserve the last turn until the new adapter turn is known.
+            InputDelivery::Starting => ("sent", None),
+            InputDelivery::Steered(turn) => ("sent", Some(turn)),
+            InputDelivery::Queued => ("queued", Some(None)),
+        };
+        let mut meta = self.meta.lock().await;
+        let mut next = meta.clone();
+        for entry in &mut next.inbox.entries {
+            if ids.contains(&entry.message_id) {
+                entry.state = state.into();
+                if let Some(turn) = turn {
+                    entry.turn_id = turn.map(str::to_string);
+                }
+            }
+        }
+        next.inbox.has_delivered |= state == "sent";
+        self.commit_meta(&mut meta, next)
+    }
+}
+
 /// An explicit user stop/close blocks queued delivery until new user input.
 pub(super) async fn pause_delivery(live: &Live) -> Result<()> {
     let mut meta = live.meta.lock().await;
@@ -812,9 +811,7 @@ pub(super) async fn pause_delivery(live: &Live) -> Result<()> {
     }
     let mut next = meta.clone();
     next.inbox.paused = true;
-    live.store.save_meta(&next)?;
-    *meta = next;
-    Ok(())
+    live.commit_meta(&mut meta, next)
 }
 
 pub(super) async fn settle_inputs(
@@ -847,9 +844,7 @@ pub(super) async fn settle_inputs(
         next.inbox.paused = true;
         next.inbox.error = Some("本轮失败，已接收消息保留；发送新消息后核对并继续。".into());
     }
-    live.store.save_meta(&next)?;
-    *meta = next;
-    Ok(())
+    live.commit_meta(&mut meta, next)
 }
 
 #[cfg(test)]

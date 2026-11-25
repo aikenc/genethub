@@ -3042,16 +3042,7 @@ impl SessionManager {
         }
 
         let item = if let Some((item, ids)) = &prepared {
-            let mut meta = live.meta.lock().await;
-            let mut next = meta.clone();
-            next.inbox.has_delivered = true;
-            for entry in &mut next.inbox.entries {
-                if ids.contains(&entry.message_id) {
-                    entry.state = "sent".into();
-                }
-            }
-            self.store.save_meta(&next)?;
-            *meta = next;
+            live.mark_inputs(ids, inbox::InputDelivery::Starting).await?;
             item.clone()
         } else {
             // Record the prompt before handing it over: if the agent dies on the
@@ -3081,10 +3072,7 @@ impl SessionManager {
                     next.title = Some(title.clone());
                     next.updated_at_ms = now_ms();
                 }
-                let saved = self.store.save_meta(&next);
-                if saved.is_ok() {
-                    *meta = next;
-                }
+                let saved = live.commit_meta(&mut meta, next);
                 (title, saved)
             };
             // The prompt is durable even when publishing its metadata failed.
@@ -3159,8 +3147,7 @@ impl SessionManager {
                     entry.turn_id = Some(turn_id.clone());
                 }
             }
-            self.store.save_meta(&next)?;
-            *meta = next;
+            live.commit_meta(&mut meta, next)?;
         }
 
         // The user message belongs to the turn it started.
@@ -3479,7 +3466,7 @@ impl SessionManager {
                         .is_some_and(|c| !c.completed)
             };
             if had_interaction {
-                cancel_human_continuation(&live, &self.store).await?;
+                cancel_human_continuation(&live).await?;
                 if live.execution.lock().await.is_none() {
                     if let Some(round) = live
                         .settle_round(Settling::Kernel, RoundOutcome::Canceled)
@@ -3588,9 +3575,7 @@ impl SessionManager {
             let mut next = meta.clone();
             next.drafts = drafts;
             next.updated_at_ms = now_ms();
-            self.store.save_meta(&next)?;
-            *meta = next;
-            Ok(())
+            live.commit_meta(&mut meta, next)
         })
     }
 
@@ -4043,8 +4028,7 @@ impl SessionManager {
                 }
             };
             next.updated_at_ms = now_ms();
-            self.store.save_meta(&next)?;
-            *meta = next;
+            live.commit_meta(&mut meta, next)?;
             event
         };
         live.publish(event).await;
@@ -4075,8 +4059,7 @@ impl SessionManager {
                     let mut next = meta.clone();
                     next.inbox.paused = false;
                     next.inbox.error = None;
-                    self.store.save_meta(&next)?;
-                    *meta = next;
+                    live.commit_meta(&mut meta, next)?;
                     live.continuation_dispatched.store(false, Ordering::SeqCst);
                     *live.status.lock().await = SessionStatus::Waiting;
                 }
@@ -4123,8 +4106,7 @@ impl SessionManager {
             next.format = SESSION_FORMAT;
             next.human_continuation = Some(decision);
             next.pending_permission = None;
-            self.store.save_meta(&next)?;
-            *meta = next;
+            live.commit_meta(&mut meta, next)?;
             drop(meta);
             live.continuation_dispatched.store(false, Ordering::SeqCst);
             let resolved = SessionEvent::PermissionResolved {
@@ -4399,9 +4381,9 @@ impl SessionManager {
         if require_running && live.execution.lock().await.is_none() {
             bail!("只能在当前执行中发起会话提问");
         }
-        if let Err(error) = stop_agent_for_interaction(&live, &self.store, &request).await {
+        if let Err(error) = stop_agent_for_interaction(&live, &request).await {
             let message = format!("{error:#}");
-            fail_human_pause(&live, &self.store, error).await;
+            fail_human_pause(&live, error).await;
             return Err(anyhow!(message));
         }
         live.stop_pump().await?;
@@ -4443,13 +4425,12 @@ impl SessionManager {
             let mut meta = live.meta.lock().await;
             let mut next = meta.clone();
             next.human_continuation = Some(decision.clone());
-            self.store.save_meta(&next)?;
-            *meta = next;
+            live.commit_meta(&mut meta, next)?;
         }
         if let Some(continuation) = continuation_for(&decision.request, &decision.outcome)? {
             Ok(Some((decision.request.id, continuation)))
         } else {
-            finish_human_continuation(live, &self.store, &decision.request.id).await?;
+            finish_human_continuation(live, &decision.request.id).await?;
             if let Some(round) = live
                 .settle_round(Settling::Kernel, RoundOutcome::Canceled)
                 .await
@@ -4661,11 +4642,7 @@ impl SessionManager {
                 || meta.description != next.description
             {
                 next.updated_at_ms = now_ms();
-                live.projection.commit(|| {
-                    self.store.save_meta(&next)?;
-                    *meta = next;
-                    Ok(())
-                })?;
+                live.projection.commit(|| live.commit_meta(&mut meta, next))?;
             }
             meta.summary(*live.status.lock().await)
         };
@@ -4699,7 +4676,7 @@ impl SessionManager {
         if let Some(live) = live {
             inbox::pause_delivery(&live).await?;
             let _interaction = live.interaction_lock.lock().await;
-            cancel_human_continuation(&live, &self.store).await?;
+            cancel_human_continuation(&live).await?;
             self.end_what_it_left(session_id).await;
             live.shutdown().await?;
         }
@@ -4723,7 +4700,7 @@ impl SessionManager {
         };
         inbox::pause_delivery(&live).await?;
         let _interaction = live.interaction_lock.lock().await;
-        cancel_human_continuation(&live, &self.store).await?;
+        cancel_human_continuation(&live).await?;
         let saved = live
             .meta
             .lock()
@@ -4738,8 +4715,7 @@ impl SessionManager {
                 let mut meta = live.meta.lock().await;
                 let mut next = meta.clone();
                 next.execution_cleanup = Some(receipt.clone());
-                self.store.save_meta(&next)?;
-                *meta = next;
+                live.commit_meta(&mut meta, next)?;
                 receipt
             }
         };
@@ -4755,8 +4731,7 @@ impl SessionManager {
             let mut meta = live.meta.lock().await;
             let mut next = meta.clone();
             next.execution_cleanup = Some(receipt);
-            self.store.save_meta(&next)?;
-            *meta = next;
+            live.commit_meta(&mut meta, next)?;
         }
         self.sessions.write().await.remove(session_id);
         self.processes.forget(session_id).await;
@@ -5057,6 +5032,12 @@ fn coverage_for_meta(meta: &SessionMeta, retained_items: usize) -> HistoryCovera
 }
 
 impl Live {
+    fn commit_meta(&self, published: &mut SessionMeta, next: SessionMeta) -> Result<()> {
+        self.store.save_meta(&next)?;
+        *published = next;
+        Ok(())
+    }
+
     async fn claim_execution(&self, resume: bool) -> Result<Execution> {
         let mut owner = self.execution.lock().await;
         if self.closing.load(Ordering::SeqCst) {
@@ -5151,7 +5132,7 @@ impl Live {
             .and_then(|execution| execution.human_request_id.as_deref())
         {
             if matches!(event, SessionEvent::TurnCompleted { .. }) {
-                finish_human_continuation(self, &self.store, request_id).await?;
+                finish_human_continuation(self, request_id).await?;
             } else {
                 // A stopped continuation remains an obligation, and an explicit
                 // stop's inbox pause prevents the dispatcher from undoing it.
@@ -5162,8 +5143,7 @@ impl Live {
                     next.inbox.paused = true;
                     next.inbox.error =
                         Some("Human 决定已保存，PM 继续执行失败；发送新消息后核对并继续。".into());
-                    self.store.save_meta(&next)?;
-                    *meta = next;
+                    self.commit_meta(&mut meta, next)?;
                 }
             }
         }
@@ -6278,11 +6258,7 @@ async fn cancel_open_tools(live: &Arc<Live>) {
     }
 }
 
-async fn stop_agent_for_interaction(
-    live: &Arc<Live>,
-    store: &Store,
-    request: &PermissionRequest,
-) -> Result<()> {
+async fn stop_agent_for_interaction(live: &Arc<Live>, request: &PermissionRequest) -> Result<()> {
     if live
         .meta
         .lock()
@@ -6306,10 +6282,8 @@ async fn stop_agent_for_interaction(
         next.pending_permission = Some(request.clone());
         next.human_continuation = None;
         next.updated_at_ms = now_ms();
-        store
-            .save_meta(&next)
+        live.commit_meta(&mut meta, next)
             .context("persisting Human pause before stopping Agent")?;
-        *meta = next;
     }
     live.round_blocked().await;
     // Set Waiting before interrupt so a terminal event cannot complete the
@@ -6331,15 +6305,14 @@ async fn stop_agent_for_interaction(
     Ok(())
 }
 
-async fn cancel_human_continuation(live: &Arc<Live>, store: &Store) -> Result<()> {
+async fn cancel_human_continuation(live: &Arc<Live>) -> Result<()> {
     let mut meta = live.meta.lock().await;
     let mut next = meta.clone();
     let pending = next.pending_permission.take();
     if let Some(decision) = &mut next.human_continuation {
         decision.completed = true;
     }
-    store.save_meta(&next)?;
-    *meta = next;
+    live.commit_meta(&mut meta, next)?;
     drop(meta);
     live.continuation_dispatched.store(true, Ordering::SeqCst);
     live.pending_permissions.lock().await.clear();
@@ -6353,7 +6326,7 @@ async fn cancel_human_continuation(live: &Arc<Live>, store: &Store) -> Result<()
     Ok(())
 }
 
-async fn fail_human_pause(live: &Arc<Live>, _store: &Store, error: anyhow::Error) {
+async fn fail_human_pause(live: &Arc<Live>, error: anyhow::Error) {
     tracing::error!(%error, "could not persist or stop Human interaction");
     let _retirement = live.retirement.lock().await;
     if close_current_agent(live).await.is_err() {
@@ -6377,7 +6350,7 @@ async fn fail_human_pause(live: &Arc<Live>, _store: &Store, error: anyhow::Error
     }
 }
 
-async fn finish_human_continuation(live: &Live, store: &Store, request_id: &str) -> Result<()> {
+async fn finish_human_continuation(live: &Live, request_id: &str) -> Result<()> {
     let mut meta = live.meta.lock().await;
     let mut next = meta.clone();
     if let Some(decision) = next
@@ -6387,9 +6360,7 @@ async fn finish_human_continuation(live: &Live, store: &Store, request_id: &str)
     {
         decision.completed = true;
     }
-    store.save_meta(&next)?;
-    *meta = next;
-    Ok(())
+    live.commit_meta(&mut meta, next)
 }
 
 enum BlobWrite {
@@ -6982,8 +6953,8 @@ async fn pump_events(
                 _ = async { let _ = stopping.wait_for(|stop| *stop).await; } => break 'events,
                 guard = live.interaction_lock.lock() => guard,
             };
-            if let Err(error) = stop_agent_for_interaction(&live, &store, request).await {
-                fail_human_pause(&live, &store, error).await;
+            if let Err(error) = stop_agent_for_interaction(&live, request).await {
+                fail_human_pause(&live, error).await;
                 break;
             }
             flush_reasoning_blobs(&blob_sender, &mut raw_thinking);
@@ -10426,9 +10397,7 @@ mod tests {
         let live = sessions.live("s1").await.unwrap();
         live.begin_round(None, "t-original", "u-original").await;
         let request = interaction(PermissionRequestKind::PlanApproval);
-        stop_agent_for_interaction(&live, &sessions.store, &request)
-            .await
-            .unwrap();
+        stop_agent_for_interaction(&live, &request).await.unwrap();
         let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events = LiveFeed::new(4);
         *live.agent.lock().await = Some(Arc::new(RecordingSession {
@@ -10737,7 +10706,7 @@ mod tests {
     async fn an_interaction_is_persisted_before_the_agent_process_is_closed() {
         let dir = tempfile::tempdir().unwrap();
         let store = test_store(dir.path());
-        let (live, _store_dir) = live_session(meta());
+        let live = Arc::new(Live::new(meta(), store.clone()));
         let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let events = LiveFeed::new(1);
@@ -10748,9 +10717,7 @@ mod tests {
         }));
         let request = interaction(PermissionRequestKind::Permission);
 
-        stop_agent_for_interaction(&live, &store, &request)
-            .await
-            .unwrap();
+        stop_agent_for_interaction(&live, &request).await.unwrap();
 
         assert!(live.agent.lock().await.is_none());
         assert!(interrupted.load(std::sync::atomic::Ordering::SeqCst));
