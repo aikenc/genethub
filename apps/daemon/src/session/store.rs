@@ -1075,8 +1075,9 @@ impl HomePlan {
 
 #[derive(Clone)]
 enum Look {
-    Same,
+    Same(MetadataStamp),
     Changed(CatalogFile),
+    Unavailable(Option<MetadataStamp>, String),
     /// Listed, but its `meta.json` is not there (yet).
     Missing,
     /// No longer listed or superseded by a tombstone.
@@ -1095,14 +1096,14 @@ struct HomeLooked {
     /// that only looked at some sessions must not postpone either.
     listed: bool,
     tombstones_looked: bool,
-    looked: Vec<(PathBuf, Option<MetadataStamp>, Look)>,
+    looked: Vec<(PathBuf, Look)>,
 }
 
 impl HomeLooked {
     fn files(&self) -> impl Iterator<Item = &CatalogFile> {
         self.looked
             .iter()
-            .filter_map(|(_, _, looked)| match looked {
+            .filter_map(|(_, looked)| match looked {
                 Look::Changed(file) => Some(file),
                 _ => None,
             })
@@ -1116,7 +1117,10 @@ impl HomeLooked {
         self.listing_error
             .as_deref()
             .into_iter()
-            .chain(self.files().filter_map(|file| file.error.as_deref()))
+            .chain(self.looked.iter().filter_map(|(_, look)| match look {
+                Look::Unavailable(_, reason) => Some(reason.as_str()),
+                _ => None,
+            }))
     }
 }
 
@@ -1187,7 +1191,6 @@ type MetadataStamp = crate::fs_stamp::Stamp;
 struct CatalogFile {
     stamp: Option<MetadataStamp>,
     meta: Option<Arc<SessionMeta>>,
-    error: Option<String>,
     changed: u64,
 }
 /// One observation per listed metadata path, including not-yet-written files.
@@ -1337,7 +1340,7 @@ impl PageCatalog {
                 self.errors.remove(&sessions);
             }
         }
-        for (path, stamp, look) in looked {
+        for (path, look) in looked {
             if self
                 .files
                 .get(&path).and_then(|observed| observed.file.as_ref())
@@ -1346,18 +1349,17 @@ impl PageCatalog {
                 continue;
             }
             let (stamp, changed) = match look {
-                Look::Same => (stamp, false),
+                Look::Same(stamp) => (Some(stamp), false),
                 Look::Changed(file) => {
-                    let failed = file.error.clone();
+                    let stamp = file.stamp;
                     self.install_confirmed(path.clone(), file);
-                    if let Some(error) = failed {
-                        self.errors.insert(path.clone(), (scopes.clone(), error));
-                    }
                     (stamp, true)
                 }
-                Look::Missing => {
-                    (None, self.unindex(&path, None))
+                Look::Unavailable(stamp, error) => {
+                    self.errors.insert(path.clone(), (scopes.clone(), error));
+                    (stamp, true)
                 }
+                Look::Missing => (None, self.unindex(&path, None)),
                 Look::Gone => {
                     self.drop_path(&path);
                     continue;
@@ -1425,9 +1427,6 @@ impl PageCatalog {
 
     fn install_confirmed(&mut self, path: PathBuf, mut file: CatalogFile) {
         if let Some(old) = self.files.get_mut(&path).and_then(|file| file.file.as_mut()) {
-            if file.error.is_some() && file.meta.is_none() {
-                file.meta = old.meta.clone();
-            }
             if file.meta == old.meta {
                 self.errors.remove(&path);
                 file.meta = old.meta.clone();
@@ -1899,7 +1898,7 @@ impl Store {
                     let changed = cache.write_revision;
                     cache.install_confirmed(path.clone(), CatalogFile {
                         stamp: MetadataStamp::read(&path), meta: Some(Arc::new(stamped)),
-                        error: None, changed,
+                        changed,
                     });
                     cache.wrote(&path);
                 } else {
@@ -2051,7 +2050,6 @@ impl Store {
                 CatalogFile {
                     stamp: None,
                     meta: None,
-                    error: None,
                     changed,
                 },
             );
@@ -2429,7 +2427,7 @@ impl Store {
                                 // Retry failed reads even when the stat stamp
                                 // is unchanged. Local writes need no settling.
                                 let file = observed.and_then(|file| file.file.as_ref())
-                                    .filter(|file| file.error.is_none());
+                                    .filter(|_| !cache.errors.contains_key(&path));
                                 (
                                     id.clone(),
                                     file.and_then(|f| f.stamp),
@@ -2540,7 +2538,7 @@ impl Store {
                     .collect();
                 for id in waiting {
                     let dir = plan.sessions.join(&id);
-                    looked.push((dir.join("meta.json"), None, Look::Gone));
+                    looked.push((dir.join("meta.json"), Look::Gone));
                     self.reap_tombstoned_session(workspace, &id, &dir);
                     if dir.exists() {
                         reap_pending = true;
@@ -2593,7 +2591,7 @@ impl Store {
                     seen.listing = stamp;
                 }
                 for gone in seen.sessions.difference(&listed) {
-                    looked.push((plan.sessions.join(gone).join("meta.json"), None, Look::Gone));
+                    looked.push((plan.sessions.join(gone).join("meta.json"), Look::Gone));
                 }
                 let known: HashSet<&OsString> = entries.iter().map(|(id, _, _)| id).collect();
                 let added: Vec<OsString> = listed
@@ -2610,12 +2608,12 @@ impl Store {
             counts.checkpoint(budget).await;
             let path = plan.sessions.join(&name).join("meta.json");
             if !seen.sessions.contains(&name) {
-                looked.push((path, None, Look::Gone));
+                looked.push((path, Look::Gone));
                 continue;
             }
             let id = name.to_string_lossy();
             if seen.deleted.contains(id.as_ref()) {
-                looked.push((path, None, Look::Gone));
+                looked.push((path, Look::Gone));
                 continue;
             }
             counts.stats += 1;
@@ -2629,25 +2627,27 @@ impl Store {
                 .as_ref()
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             {
-                looked.push((path, None, Look::Missing));
+                looked.push((path, Look::Missing));
                 continue;
             }
             let stamp = stamp.ok();
-            if stamp.is_some() && stamp == prior && (trusted || settled(prior.as_ref())) {
-                looked.push((path, stamp, Look::Same));
+            if let Some(current) = stamp.filter(|_| stamp == prior && (trusted || settled(prior.as_ref()))) {
+                looked.push((path, Look::Same(current)));
                 continue;
             }
             // A tombstone written since the last listing of tombstones/ wins.
             if tombstones_dir.join(format!("{id}.json")).exists() {
                 seen.deleted.insert(id.into_owned());
-                looked.push((path, None, Look::Gone));
+                looked.push((path, Look::Gone));
                 continue;
             }
             counts.reads += 1;
-            match self.read_catalog_file(&plan.projects, &id, &path, stamp) {
-                Some(file) => looked.push((path, stamp, Look::Changed(file))),
-                None => looked.push((path, None, Look::Missing)),
-            }
+            let look = match self.read_catalog_file(&plan.projects, &id, &path, stamp) {
+                Ok(Some(file)) => Look::Changed(file),
+                Ok(None) => Look::Missing,
+                Err(error) => Look::Unavailable(stamp, format!("{error:#}")),
+            };
+            looked.push((path, look));
         }
         HomeLooked {
             sessions: plan.sessions,
@@ -2668,35 +2668,18 @@ impl Store {
         session_id: &str,
         path: &Path,
         stamp: Option<MetadataStamp>,
-    ) -> Option<CatalogFile> {
-        let parsed = (|| -> Result<Option<SessionMeta>> {
-            let raw = fs::read_to_string(path).context("reading session metadata")?;
-            let header: MetaHeader =
-                serde_json::from_str(&raw).context("parsing session metadata header")?;
-            let Some(owner) = Self::metadata_owner(projects, &header.project_key) else {
-                return Ok(None);
-            };
-            self.load_meta_from(&owner, session_id, &raw, header)
-                .context("parsing session metadata")
-                .map(Some)
-        })();
-        let (meta, error) = match parsed {
-            Ok(meta) => (meta.map(Arc::new), None),
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                return None
-            }
-            Err(error) => (None, Some(format!("{error:#}"))),
+    ) -> Result<Option<CatalogFile>> {
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("reading session metadata"),
         };
-        Some(CatalogFile {
-            stamp,
-            meta,
-            error,
-            changed: 0,
-        })
+        let header: MetaHeader = serde_json::from_str(&raw).context("parsing session metadata header")?;
+        let meta = Self::metadata_owner(projects, &header.project_key).map(|owner| {
+            self.load_meta_from(&owner, session_id, &raw, header)
+                .context("parsing session metadata").map(Arc::new)
+        }).transpose()?;
+        Ok(Some(CatalogFile { stamp, meta, changed: 0 }))
     }
 
     async fn fresh_metadata_scan(&self, workspace: Option<&str>) -> Result<Arc<Vec<HomeLooked>>> {
@@ -2799,12 +2782,14 @@ impl Store {
                 continue;
             }
             let path = sessions.join(session_id).join("meta.json");
-            let Some(file) = self.read_catalog_file(workspaces, session_id, &path, None) else {
-                continue;
+            let file = match self.read_catalog_file(workspaces, session_id, &path, None) {
+                Ok(Some(file)) => file,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(session = %session_id, error = %format_args!("{error:#}"), "skipping a session whose meta could not be read");
+                    continue;
+                }
             };
-            if let Some(error) = file.error {
-                tracing::warn!(session = %session_id, %error, "skipping a session whose meta could not be read");
-            }
             if let Some(meta) = file.meta.filter(|meta| meta.id == session_id) {
                 let _ = self.establish_home(home);
                 if found
