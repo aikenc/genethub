@@ -979,7 +979,7 @@ return create<WorkbenchState>((set, get) => ({
       if (machineId) for (const input of inputs.values()) {
         if (snapshot.items.some(item => item.id === input.messageId)) saveInputReceipt(machineId, sessionId, input, true);
       }
-      if (!summaryConfirmed) adoptSessionSummary(sessionId, snapshot.summary, set, true);
+      if (!summaryConfirmed) adoptSessionSummary(sessionId, snapshot.summary, set);
       selection.ready = true;
       // The confirmed detail watch owns the binding across history cuts.
       const runtime = summaryConfirmed ? runtimeFields(prior) : undefined;
@@ -1002,7 +1002,7 @@ return create<WorkbenchState>((set, get) => ({
         const stopSummary = source.watchScope("session.summary", options).subscribe(summary => {
           if (!ownsSelection()) return;
           summaryConfirmed = true;
-          adoptSessionSummary(sessionId, summary, set, true);
+          adoptSessionSummary(sessionId, summary, set);
         });
         return () => {
           stopRound();
@@ -1449,7 +1449,6 @@ return create<WorkbenchState>((set, get) => ({
       require_(state.client).act("session.switchAgent", { sessionId, target: exact }),
     );
     if (!summary || get().client !== state.client) return;
-    adoptSessionSummary(sessionId, summary, set);
     await get().setAgentPreferences(remembered);
   },
 
@@ -2086,7 +2085,7 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
       }
       if (input.missingAttachments) throw new Error("本地附件已失效，原消息仍待核对；请检查服务端记录并重新附加图片。");
     }
-    await ensureWorkbenchTagRoute(get, set, client, sessionId, input);
+    await ensureWorkbenchTagRoute(get, client, sessionId, input);
     let sentAttachments = input.attachments;
     if ((input.videoFiles?.length ?? 0) > 0) {
       const uploaded = await uploadChatVideos(get, sessionId, input.videoFiles ?? []);
@@ -2196,7 +2195,6 @@ function mediaRequiredBy(pending: PendingMessage | null): Array<"image" | "video
  */
 async function ensureWorkbenchTagRoute(
   get: () => WorkbenchState,
-  set: Setter,
   client: Client,
   sessionId: string,
   pending: PendingMessage,
@@ -2220,8 +2218,7 @@ async function ensureWorkbenchTagRoute(
   const mediaTags = requiredMedia.map((medium) =>
     medium === "image" ? IMAGE_TAG : VIDEO_TAG,
   );
-  const summary = await client.act("session.route", { sessionId, tags, mediaTags });
-  if (get().client === client) adoptSessionSummary(sessionId, summary, set);
+  await client.act("session.route", { sessionId, tags, mediaTags });
 }
 
 /** Records a choice made before there was a session to make it on. */
@@ -2318,7 +2315,7 @@ async function updateSessionSummary(
     (patch.archived === undefined || reply.archived === patch.archived));
 }
 
-function adoptSessionSummary(sessionId: string, summary: SessionSummary, set: Setter, complete = false): void {
+function adoptSessionSummary(sessionId: string, summary: SessionSummary, set: Setter): void {
   if (summary?.id !== sessionId) return;
   set((state) => {
     const last = readSessions(state).find(s => s.id === sessionId && s.workspaceId === summary.workspaceId);
@@ -2327,7 +2324,7 @@ function adoptSessionSummary(sessionId: string, summary: SessionSummary, set: Se
     return {
       ...(state.activeSessionId === sessionId && JSON.stringify(runtime) !== JSON.stringify(previous)
         ? timelineUpdate(state, sessionId, { ...timelineOf(state, sessionId), ...runtime }) : {}),
-      sessionReceipts: receiveSessions(state, [complete || !last ? summary : { ...last, ...summary }]),
+      sessionReceipts: receiveSessions(state, [summary]),
       tabs: state.tabs.map(tab => tab.kind === "chat" && tab.sessionId === sessionId
         ? { ...tab, title: summary.title || "新会话" } : tab),
       ...(state.activeSessionId === sessionId ? { activeWorkspaceId: summary.workspaceId } : {}),

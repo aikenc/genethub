@@ -38,7 +38,7 @@ const SESSION: SessionSummary = {
   status: "idle",
 };
 
-function stubClient() {
+function stubClient(summary = SESSION) {
   let onEvent: ((event: TimelineUpdate) => void) | null = null;
   let onSummary: ((summary: SessionSummary) => void) | undefined;
   const client = {
@@ -57,7 +57,7 @@ function stubClient() {
           seq: 0,
           items: [],
           pendingPermission: undefined,
-          summary: SESSION,
+          summary,
         },
         replayed: [],
         reset: false,
@@ -69,7 +69,7 @@ function stubClient() {
   return {
     client,
     fire: (event: TimelineUpdate) => onEvent?.(event),
-    publishSummary: (patch: Partial<SessionSummary>) => onSummary?.({ ...SESSION, ...patch }),
+    publishSummary: (patch: Partial<SessionSummary>) => onSummary?.({ ...summary, ...patch }),
   };
 }
 
@@ -1842,28 +1842,25 @@ describe("machine-global model selection", () => {
 
   it("switches the exact Agent and model in place when the user chooses one", async () => {
     const calls: Array<{ type: string; payload?: unknown }> = [];
-    const client = {
-      act: async (type: string, payload: AgentSelectionPreferences) => {
-        calls.push({ type, payload });
-        if (type === "session.switchAgent") {
-          return {
-            ...SESSION,
-            agentId: "codex",
-            modelId: "gpt-5.6-sol",
-          };
-        }
-        return null;
-      },
-    } as unknown as Client;
+    const original = { ...SESSION, agentId: "claude", modelId: "opus" };
+    const { client, publishSummary } = stubClient(original);
+    client.act = vi.fn(async (type: string, payload: unknown) => {
+      calls.push({ type, payload });
+      if (type !== "session.switchAgent") return null;
+      const selected = { ...SESSION, agentId: "codex", modelId: "gpt-5.6-sol" };
+      publishSummary(selected);
+      return selected;
+    }) as Client["act"];
     setAgentFixtureState({
       agents: [claude, codex],
       client,
-      sessions: [{ ...SESSION, agentId: "claude", modelId: "opus" }],
+      sessions: [original],
       activeSessionId: "s1",
       activeWorkspaceId: "w1",
       draft: null,
     });
 
+    await useWorkbench.getState().selectSession(SESSION.id);
     await useWorkbench.getState().setAgentTarget(
       { agentId: "codex", modelId: "gpt-5.6-sol", effortId: "high", runtimeValues: {} },
       ["Pro"],
@@ -1951,35 +1948,29 @@ describe("machine-global model selection", () => {
 
   it("migrates an existing non-image conversation before its next image", async () => {
     const calls: Array<{ type: string; payload?: Record<string, unknown> }> = [];
-    const client = {
-      identity: { machineId: "m_send", features: ["agent-tag-routing.v1"] },
-      act: async (type: string, payload: Record<string, unknown>) => {
-        calls.push({ type, payload });
-        if (type === "session.route") {
-          return {
-            ...SESSION,
-            agentId: "codex",
-            modelId: "gpt-5.6-sol",
-            routingTags: ["Pro"],
-            mediaTags: ["图片理解"],
-          };
-        }
-        return null;
-      },
-      call: async (request: { type: string; payload?: Record<string, unknown> }) => {
-        calls.push(request);
-        return { type: "ok" };
-      },
-    } as unknown as Client;
+    const original = { ...SESSION, agentId: "claude" };
+    const { client, publishSummary } = stubClient(original);
+    Object.assign(client, { identity: { machineId: "m_send", features: ["agent-tag-routing.v1"] } });
+    client.act = vi.fn(async (type: string, payload: Record<string, unknown>) => {
+      calls.push({ type, payload });
+      if (type !== "session.route") return null;
+      const routed = {
+        ...SESSION, agentId: "codex", modelId: "gpt-5.6-sol",
+        routingTags: ["Pro"], mediaTags: ["图片理解"],
+      };
+      publishSummary(routed);
+      return routed;
+    }) as Client["act"];
     setAgentFixtureState({
       agents: [claude, codex],
       client,
-      sessions: [{ ...SESSION, agentId: "claude" }],
+      sessions: [original],
       activeSessionId: "s1",
       activeWorkspaceId: "w1",
       draft: null,
     });
 
+    await useWorkbench.getState().selectSession(SESSION.id);
     await useWorkbench.getState().send("继续看图", [
       { name: "legacy.png", mime: "image/png", dataBase64: "AAA" },
     ]);
