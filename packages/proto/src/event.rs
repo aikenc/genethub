@@ -371,11 +371,8 @@ pub enum SessionEvent {
     FastChanged { fast: bool },
     #[serde(rename_all = "camelCase")]
     RuntimeAxisChanged { axis_id: String, value_id: String },
-    /// The session picked up a name — today only the first message's first
-    /// line, set once when a session had none (`SessionManager::send`).
-    /// Clients that show a session list must repaint it on this event rather
-    /// than only on the next full `session.list`, or the sidebar shows
-    /// "新会话" until something unrelated causes a refetch.
+    /// An adapter's proposed title. A successful metadata commit publishes
+    /// the confirmed title through the summary view.
     #[serde(rename_all = "camelCase")]
     TitleChanged { title: String },
     /// The agent's own history was compacted or the session became read-only.

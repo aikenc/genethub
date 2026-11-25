@@ -274,7 +274,7 @@ impl SessionManager {
                 items.append(message_id.clone(), item.clone());
             }
         }
-        let title = {
+        {
             let mut meta = live.meta.lock().await;
             let mut next = meta.clone();
             let entry = next
@@ -289,26 +289,17 @@ impl SessionManager {
                 next.inbox.error = None;
             }
             next.message_preview = visible_message_preview(std::slice::from_ref(&item));
-            let title = if next.title.is_none() && conversational(source) {
-                prompt_title(&text)
-            } else {
-                None
-            };
-            if let Some(title) = &title {
-                next.title = Some(title.clone());
+            if next.title.is_none() && conversational(source) {
+                next.title = prompt_title(&text);
             }
             next.updated_at_ms = now_ms();
             live.commit_meta(&mut meta, next)?;
-            title
-        };
+        }
         live.publish(SessionEvent::Item {
             turn_id: String::new(),
             item,
         })
         .await;
-        if let Some(title) = title {
-            live.publish(SessionEvent::TitleChanged { title }).await;
-        }
         Ok(())
     }
 
