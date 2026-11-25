@@ -9,6 +9,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+use base64::Engine as _;
 use futures_util::StreamExt;
 use genehub_proto::{HubMachine, HubTicket};
 use serde::de::DeserializeOwned;
@@ -177,6 +178,10 @@ impl Client {
         Ok(url)
     }
 
+    fn node_url(&self, enrollment: &Enrollment, resource: &str) -> Result<crate::http::Url> {
+        self.url(&format!("/api/machines/{}{resource}", enrollment.daemon_id))
+    }
+
     /// Step one: ask for a code to show the user.
     pub async fn start_pairing(&self, display_name: &str) -> Result<PairingCode> {
         let response = self
@@ -304,7 +309,7 @@ impl Client {
     pub async fn machines(&self, enrollment: &Enrollment) -> Result<Vec<HubMachine>> {
         let response = self
             .http
-            .get(self.url(&format!("/api/machines/{}/directory", enrollment.daemon_id))?)
+            .get(self.node_url(enrollment, "/directory")?)
             .bearer_auth(&enrollment.secret)
             .send()
             .await
@@ -534,10 +539,7 @@ impl Client {
     ) -> Result<genehub_proto::PreviewShareLink> {
         let response = self
             .http
-            .post(self.url(&format!(
-                "/api/machines/{}/preview-shares",
-                enrollment.daemon_id
-            ))?)
+            .post(self.node_url(enrollment, "/preview-shares")?)
             .bearer_auth(&enrollment.secret)
             .json(&serde_json::json!({"shareId":id,"expiresAtMs":expires_at_ms}))
             .send()
@@ -554,10 +556,7 @@ impl Client {
     ) -> Result<crate::static_preview::Uplink> {
         let response = self
             .http
-            .post(self.url(&format!(
-                "/api/machines/{}/preview-relay/uplink",
-                enrollment.daemon_id
-            ))?)
+            .post(self.node_url(enrollment, "/preview-relay/uplink")?)
             .bearer_auth(&enrollment.secret)
             .send()
             .await?;
@@ -575,10 +574,7 @@ impl Client {
     ) -> Result<()> {
         let response = self
             .http
-            .post(self.url(&format!(
-                "/api/machines/{}/preview-relay/views",
-                enrollment.daemon_id
-            ))?)
+            .post(self.node_url(enrollment, "/preview-relay/views")?)
             .bearer_auth(&enrollment.secret)
             .json(&serde_json::json!({"hostname": host, "expiresAtMs": expires_at_ms}))
             .send()
@@ -596,10 +592,7 @@ impl Client {
     ) -> Result<()> {
         let response = self
             .http
-            .delete(self.url(&format!(
-                "/api/machines/{}/preview-relay/views/{host}",
-                enrollment.daemon_id
-            ))?)
+            .delete(self.node_url(enrollment, &format!("/preview-relay/views/{host}"))?)
             .bearer_auth(&enrollment.secret)
             .send()
             .await?;
@@ -640,7 +633,7 @@ impl Client {
             .await?;
         let response = self
             .http
-            .post(self.url(&format!("/api/machines/{}/tickets", enrollment.daemon_id))?)
+            .post(self.node_url(enrollment, "/tickets")?)
             .bearer_auth(&enrollment.secret)
             .json(&serde_json::json!({ "machineId": machine_id }))
             .send()
@@ -744,7 +737,7 @@ impl Client {
     pub async fn unenroll(&self, enrollment: &Enrollment) -> Result<()> {
         let response = self
             .http
-            .delete(self.url(&format!("/api/machines/{}", enrollment.daemon_id))?)
+            .delete(self.node_url(enrollment, "")?)
             .bearer_auth(&enrollment.secret)
             .send()
             .await
@@ -833,23 +826,7 @@ pub fn verifier_for(secret: &str) -> String {
 }
 
 fn base64url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[(triple >> 18) as usize & 0x3f] as char);
-        out.push(ALPHABET[(triple >> 12) as usize & 0x3f] as char);
-        if chunk.len() > 1 {
-            out.push(ALPHABET[(triple >> 6) as usize & 0x3f] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(ALPHABET[triple as usize & 0x3f] as char);
-        }
-    }
-    out
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 #[cfg(test)]
