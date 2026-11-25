@@ -1858,15 +1858,16 @@ impl SessionManager {
         for indexed in changes.changed {
             budget.checkpoint().await;
             let live = self.sessions.read().await.get(&indexed.id).cloned();
+            let current;
             let (meta, live) = if let Some(live) = live {
-                let current = live.meta.lock().await.clone();
+                current = live.meta.lock().await.clone();
                 if current.workspace_id == indexed.workspace_id {
-                    (current, Some(live))
+                    (&current, Some(live))
                 } else {
-                    (indexed, None)
+                    (indexed.as_ref(), None)
                 }
             } else {
-                (indexed, None)
+                (indexed.as_ref(), None)
             };
             if meta.archived && !include_archived {
                 if !changes.reset {
@@ -1874,7 +1875,7 @@ impl SessionManager {
                 }
                 continue;
             }
-            let mut summary = self.project_summary(&meta, live.as_deref()).await;
+            let mut summary = self.project_summary(meta, live.as_deref()).await;
             if lean {
                 lean_summary(&mut summary);
             }

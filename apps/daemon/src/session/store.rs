@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 
 use super::rounds::{self, RoundRecord};
 use crate::adapter::PersistHandle;
-use crate::dataplane::object_versions::{continuation, ChangePage, ObjectVersions};
+use crate::dataplane::object_versions::{continuation, ChangePage, ObjectRows};
 
 #[derive(Debug)]
 pub struct SessionWriteContended {
@@ -988,6 +988,8 @@ fn prune_home(homes: &mut Homes, root: &Path) {
     }
 }
 
+type SummaryOrder = (i64, String, String);
+
 // One rebuildable metadata table. Scope/order indexes contain references only;
 // execution recovery still uses a fresh durable read, independently of this view.
 #[derive(Default)]
@@ -999,7 +1001,6 @@ struct PageCatalog {
     checked_at: Option<std::time::Instant>,
     initialized: bool,
     files: BTreeMap<PathBuf, CatalogFile>,
-    order: BTreeMap<(i64, String, String), PathBuf>,
     by_id: HashMap<String, Vec<PathBuf>>,
     pending: HashSet<PathBuf>,
     errors: HashMap<PathBuf, (Vec<String>, String)>,
@@ -1011,7 +1012,7 @@ struct PageCatalog {
     /// Serialize observations of one physical directory, including aliases.
     /// Weak entries retain no idle project locks.
     home_sweeps: HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>,
-    changes: ObjectVersions<CatalogSessionRef>,
+    objects: ObjectRows<CatalogSessionRef, SummaryOrder, Arc<SessionMeta>>,
 }
 
 /// Directory catalogs are swept, not walked: each pass looks only at paths
@@ -1172,18 +1173,6 @@ struct CatalogFile {
 impl PageCatalog {
     fn metadata(&self, path: &Path) -> Option<&Arc<SessionMeta>> {
         self.files.get(path)?.meta.as_ref()
-    }
-
-    fn records(&self, id: &str) -> impl Iterator<Item = &Arc<SessionMeta>> + '_ {
-        self.by_id
-            .get(id)
-            .into_iter()
-            .flatten()
-            .filter_map(|path| self.metadata(path))
-    }
-
-    fn session(&self, id: &str, workspace: &str) -> Option<&Arc<SessionMeta>> {
-        self.records(id).find(|meta| meta.workspace_id == workspace)
     }
 
     /// This daemon just wrote `meta.json` at `path`: the index already holds
@@ -1419,12 +1408,12 @@ impl PageCatalog {
         let Some(old) = self.files.remove(path).and_then(|file| file.meta) else {
             return;
         };
-        if replacement.is_none_or(|next| next.id != old.id || next.workspace_id != old.workspace_id)
-        {
-            self.changes.remove(old.catalog_ref());
+        if replacement.is_none_or(|next| next.id != old.id || next.workspace_id != old.workspace_id) {
+            let key = old.catalog_ref();
+            if self.objects.get(&key).is_some_and(|current| Arc::ptr_eq(&old, current)) {
+                self.objects.remove(key);
+            }
         }
-        self.order
-            .remove(&(old.updated_at_ms, old.id.clone(), old.workspace_id.clone()));
         if let Some(paths) = self.by_id.get_mut(&old.id) {
             paths.retain(|known| known != path);
             if paths.is_empty() {
@@ -1440,15 +1429,8 @@ impl PageCatalog {
     fn put(&mut self, path: PathBuf, file: CatalogFile) {
         self.unindex(&path, file.meta.as_deref());
         if let Some(meta) = &file.meta {
-            self.changes.touch(meta.catalog_ref());
-            self.order.insert(
-                (
-                    meta.updated_at_ms,
-                    meta.id.clone(),
-                    meta.workspace_id.clone(),
-                ),
-                path.clone(),
-            );
+            let order = (meta.updated_at_ms, meta.id.clone(), meta.workspace_id.clone());
+            self.objects.put(meta.catalog_ref(), order, meta.clone());
             self.by_id
                 .entry(meta.id.clone())
                 .or_default()
@@ -1502,6 +1484,10 @@ impl Store {
             page_catalog: Default::default(),
             summary_source: Default::default(),
         }
+    }
+
+    fn catalog(&self) -> Result<std::sync::MutexGuard<'_, PageCatalog>> {
+        self.page_catalog.lock().map_err(|_| anyhow!("page catalog poisoned"))
     }
 
     pub(super) fn coordination(
@@ -2038,15 +2024,11 @@ impl Store {
         workspace: &str,
     ) -> Result<genehub_proto::SessionCounts> {
         self.check_catalog_scope(Some(workspace)).await?;
-        let catalog = self
-            .page_catalog
-            .lock()
-            .map_err(|_| anyhow!("page catalog poisoned"))?;
+        let catalog = self.catalog()?;
         let mut counts = genehub_proto::SessionCounts::default();
         for meta in catalog
-            .order
-            .values()
-            .filter_map(|path| catalog.files.get(path)?.meta.as_deref())
+            .objects
+            .window(None)
             .filter(|meta| meta.workspace_id == workspace)
         {
             if meta.archived {
@@ -2115,23 +2097,13 @@ impl Store {
         &self,
         workspace: Option<&str>,
         include_archived: bool,
-        before: Option<(i64, String, String)>,
+        before: Option<SummaryOrder>,
         limit: usize,
     ) -> Result<Vec<SessionMeta>> {
         self.check_catalog_scope(workspace).await?;
-        let cache = self
-            .page_catalog
-            .lock()
-            .map_err(|_| anyhow!("page catalog poisoned"))?;
+        let cache = self.catalog()?;
         cache.check_scope(workspace, true)?;
-        let end = before
-            .map(std::ops::Bound::Excluded)
-            .unwrap_or(std::ops::Bound::Unbounded);
-        Ok(cache
-            .order
-            .range((std::ops::Bound::Unbounded, end))
-            .rev()
-            .filter_map(|(_, path)| cache.metadata(path).map(Arc::as_ref))
+        Ok(cache.objects.window(before).map(Arc::as_ref)
             .filter(|m| {
                 workspace.is_none_or(|id| id == m.workspace_id) && (include_archived || !m.archived)
             })
@@ -2161,10 +2133,7 @@ impl Store {
                 )
             })
             .collect();
-        let cache = self
-            .page_catalog
-            .lock()
-            .map_err(|_| anyhow!("page catalog poisoned"))?;
+        let cache = self.catalog()?;
         cache.check_scope(workspace, strict)?;
         let mut paths = cache.pending.clone();
         let by_id = |id: &String| cache.by_id.get(id).into_iter().flatten();
@@ -2178,7 +2147,7 @@ impl Store {
                 paths.extend(owned_paths.cloned());
             } else {
                 // An unavailable coordinator makes its entire scope unknown.
-                paths.extend(cache.order.values().filter(owned).cloned());
+                paths.extend(cache.files.keys().filter(owned).cloned());
             }
         }
         let mut rows: Vec<_> = paths
@@ -2258,7 +2227,7 @@ impl Store {
     /// Track activity and wake the directory only for visible state changes.
     pub(super) fn note_activity(&self, workspace: &str, session: &str, visible: bool) {
         if let Ok(mut cache) = self.page_catalog.lock() {
-            cache.changes.touch(genehub_proto::CatalogSessionRef {
+            cache.objects.touch(genehub_proto::CatalogSessionRef {
                 workspace_id: workspace.into(),
                 id: session.into(),
             });
@@ -2277,19 +2246,18 @@ impl Store {
         workspaces: &HashSet<String>,
         since: Option<&str>,
         limit: usize,
-    ) -> Result<ChangePage<CatalogSessionRef, SessionMeta>> {
+    ) -> Result<ChangePage<CatalogSessionRef, Arc<SessionMeta>>> {
         let since = since.map(continuation).transpose()?;
         self.ensure_catalog().await?;
-        let cache = self.page_catalog.lock().map_err(|_| anyhow!("page catalog poisoned"))?;
+        let cache = self.catalog()?;
         let visible = |key: &CatalogSessionRef| workspaces.contains(&key.workspace_id);
-        let load = |key: &CatalogSessionRef| cache.session(&key.id, &key.workspace_id).map(|meta| (**meta).clone());
-        Ok(cache.changes.page(since, limit, visible, load))
+        Ok(cache.objects.page(since, limit, visible))
     }
 
     pub(super) fn metadata_changes_since(
         &self, after: Option<u64>,
     ) -> (u64, Option<HashSet<CatalogSessionRef>>) {
-        self.page_catalog.lock().unwrap_or_else(|e| e.into_inner()).changes.touched(after)
+        self.page_catalog.lock().unwrap_or_else(|e| e.into_inner()).objects.touched(after)
     }
 
     pub(super) fn catalog_metadata_keys(
@@ -2298,7 +2266,7 @@ impl Store {
     ) -> Vec<Arc<SessionMeta>> {
         let cache = self.page_catalog.lock().unwrap_or_else(|e| e.into_inner());
         keys.iter()
-            .filter_map(|key| cache.session(&key.id, &key.workspace_id).cloned())
+            .filter_map(|key| cache.objects.get(key).cloned())
             .collect()
     }
 
@@ -2306,8 +2274,7 @@ impl Store {
     /// invalidate or publish over the newer value.
     pub(super) fn is_current_metadata(&self, meta: &Arc<SessionMeta>) -> bool {
         let cache = self.page_catalog.lock().unwrap_or_else(|e| e.into_inner());
-        let mut records = cache.records(&meta.id);
-        records.any(|current| Arc::ptr_eq(meta, current))
+        cache.objects.get(&meta.catalog_ref()).is_some_and(|current| Arc::ptr_eq(meta, current))
     }
 
     pub(super) async fn ensure_catalog(&self) -> Result<()> {
@@ -2316,10 +2283,7 @@ impl Store {
             .revision
             .load(std::sync::atomic::Ordering::Acquire);
         {
-            let cache = self
-                .page_catalog
-                .lock()
-                .map_err(|_| anyhow!("page catalog poisoned"))?;
+            let cache = self.catalog()?;
             // A presentation read uses the current projection. Expiry belongs
             // to background reconciliation, never to an already-cached page.
             // New/changed home registrations still need their initial scan.
@@ -2345,10 +2309,7 @@ impl Store {
                 .revision
                 .load(std::sync::atomic::Ordering::Acquire);
             let (generation, initialized) = {
-                let cache = self
-                    .page_catalog
-                    .lock()
-                    .map_err(|_| anyhow!("page catalog poisoned"))?;
+                let cache = self.catalog()?;
                 if cache.initialized
                     && cache.homes_revision == revision
                     && cache
@@ -2394,10 +2355,7 @@ impl Store {
                 .map(|(_, sessions)| sessions)
                 .collect();
             let generation = {
-                let cache = self
-                    .page_catalog
-                    .lock()
-                    .map_err(|_| anyhow!("page catalog poisoned"))?;
+                let cache = self.catalog()?;
                 if sessions.iter().all(|sessions| {
                     cache
                         .homes
@@ -2423,10 +2381,7 @@ impl Store {
     }
 
     async fn load_catalog(&self, revision: u64, generation: u64) -> Result<bool> {
-        let write_revision = self
-            .page_catalog
-            .lock()
-            .map_err(|_| anyhow!("page catalog poisoned"))?
+        let write_revision = self.catalog()?
             .write_revision;
         // Recovery always asks for a fresh durable observation. A cold
         // presentation read may share that in-flight scan, never its old
@@ -2438,10 +2393,7 @@ impl Store {
             self.fresh_metadata_scan(None),
         )
         .await?;
-        let mut cache = self
-            .page_catalog
-            .lock()
-            .map_err(|_| anyhow!("page catalog poisoned"))?;
+        let mut cache = self.catalog()?;
         if cache.generation != generation
             || self
                 .homes
@@ -2484,10 +2436,7 @@ impl Store {
         for (projects, sessions) in registered {
             counts.checkpoint(&mut budget).await;
             if scope.is_none() {
-                let cache = self
-                    .page_catalog
-                    .lock()
-                    .map_err(|_| anyhow!("page catalog poisoned"))?;
+                let cache = self.catalog()?;
                 // Most registered homes are cold and have no work this tick.
                 // Avoid allocating a mutex and timed span for them. A due home
                 // still acquires its physical lock and replans after waiting;
@@ -2508,10 +2457,7 @@ impl Store {
                 }
             }
             let gate = {
-                let mut cache = self
-                    .page_catalog
-                    .lock()
-                    .map_err(|_| anyhow!("page catalog poisoned"))?;
+                let mut cache = self.catalog()?;
                 cache.home_sweeps.retain(|_, gate| gate.strong_count() > 0);
                 let gate = cache
                     .home_sweeps
@@ -2535,10 +2481,7 @@ impl Store {
             // Only this home is serialized. A background observation records
             // its revision so a later scoped refresh wins at publication.
             let (plan, write_revision, observation_revision) = {
-                let cache = self
-                    .page_catalog
-                    .lock()
-                    .map_err(|_| anyhow!("page catalog poisoned"))?;
+                let cache = self.catalog()?;
                 if cache.generation != generation
                     || self
                         .homes
@@ -2624,10 +2567,7 @@ impl Store {
                 observations = home.looked.len(),
                 "session directory observation ready for publication"
             );
-            let mut cache = self
-                .page_catalog
-                .lock()
-                .map_err(|_| anyhow!("page catalog poisoned"))?;
+            let mut cache = self.catalog()?;
             if cache.generation != generation
                 || self
                     .homes
@@ -2643,10 +2583,7 @@ impl Store {
                 looked.push((home, write_revision, observation_revision));
             }
         }
-        let mut cache = self
-            .page_catalog
-            .lock()
-            .map_err(|_| anyhow!("page catalog poisoned"))?;
+        let mut cache = self.catalog()?;
         if cache.generation != generation
             || self
                 .homes
@@ -4380,9 +4317,9 @@ mod project_home_tests {
     async fn title_of(store: &Store, workspace: Option<&str>, id: &str) -> Option<String> {
         store.check_catalog_scope(workspace).await.unwrap();
         let cached = store.page_catalog.lock().unwrap();
-        let meta = cached
-            .records(id)
-            .find(|meta| workspace.is_none_or(|workspace| workspace == meta.workspace_id))?;
+        let meta = cached.objects.window(None).find(|meta| {
+            meta.id == id && workspace.is_none_or(|workspace| workspace == meta.workspace_id)
+        })?;
         meta.title.clone()
     }
 
@@ -4470,7 +4407,7 @@ mod project_home_tests {
         assert_eq!(listing_due(), before);
     }
 
-    fn ids(changes: &ChangePage<CatalogSessionRef, SessionMeta>) -> Vec<&str> {
+    fn ids(changes: &ChangePage<CatalogSessionRef, Arc<SessionMeta>>) -> Vec<&str> {
         changes
             .changed
             .iter()

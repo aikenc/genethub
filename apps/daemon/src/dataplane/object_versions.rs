@@ -6,24 +6,26 @@ use anyhow::{anyhow, Result};
 
 const REMOVALS_KEPT: usize = 4096;
 
-/// Latest revision of each object and recently removed keys. Queries see
-/// current objects, so repeated writes to one key never need replay.
-pub(crate) struct ObjectVersions<K> {
+/// Published objects with a revision index and bounded deletion history.
+/// Repeated writes replace the current object instead of retaining events.
+pub(crate) struct ObjectRows<K, S, V> {
     epoch: String,
     revision: u64,
-    latest: HashMap<K, u64>,
+    latest: HashMap<K, (u64, S, V)>,
     order: BTreeMap<u64, K>,
+    sorted: BTreeMap<S, K>,
     removals: VecDeque<(u64, K)>,
     floor: u64,
 }
 
-impl<K> Default for ObjectVersions<K> {
+impl<K, S, V> Default for ObjectRows<K, S, V> {
     fn default() -> Self {
         Self {
             epoch: uuid::Uuid::new_v4().simple().to_string(),
             revision: 0,
             latest: HashMap::new(),
             order: BTreeMap::new(),
+            sorted: BTreeMap::new(),
             removals: VecDeque::new(),
             floor: 0,
         }
@@ -44,19 +46,47 @@ pub(crate) fn continuation(raw: &str) -> Result<(&str, u64)> {
         .ok_or_else(|| anyhow!("invalid session changes cursor"))
 }
 
-impl<K: Clone + Eq + Hash> ObjectVersions<K> {
-    pub(crate) fn touch(&mut self, key: K) {
+impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
+    pub(crate) fn get(&self, key: &K) -> Option<&V> {
+        self.latest.get(key).map(|(_, _, value)| value)
+    }
+
+    /// The source supplies a unique sort key, including the object's stable identity.
+    pub(crate) fn put(&mut self, key: K, sort: S, value: V) {
         self.revision += 1;
-        if let Some(previous) = self.latest.insert(key.clone(), self.revision) {
+        if let Some((previous, old_sort, _)) = self
+            .latest
+            .insert(key.clone(), (self.revision, sort.clone(), value))
+        {
             self.order.remove(&previous);
+            self.sorted.remove(&old_sort);
         }
+        self.sorted.insert(sort, key.clone());
         self.order.insert(self.revision, key);
+    }
+
+    pub(crate) fn touch(&mut self, key: K) {
+        if let Some((revision, _, _)) = self.latest.get_mut(&key) {
+            self.revision += 1;
+            self.order.remove(revision);
+            self.order.insert(self.revision, key);
+            *revision = self.revision;
+        }
+    }
+
+    pub(crate) fn window(&self, before: Option<S>) -> impl Iterator<Item = &V> {
+        let end = before.map(Excluded).unwrap_or(Unbounded);
+        self.sorted
+            .range((Unbounded, end))
+            .rev()
+            .map(|(_, key)| &self.latest[key].2)
     }
 
     pub(crate) fn remove(&mut self, key: K) {
         self.revision += 1;
-        if let Some(previous) = self.latest.remove(&key) {
+        if let Some((previous, sort, _)) = self.latest.remove(&key) {
             self.order.remove(&previous);
+            self.sorted.remove(&sort);
         }
         self.removals.push_back((self.revision, key));
         if self.removals.len() > REMOVALS_KEPT {
@@ -90,12 +120,11 @@ impl<K: Clone + Eq + Hash> ObjectVersions<K> {
         (self.revision, touched)
     }
 
-    pub(crate) fn page<V>(
+    pub(crate) fn page(
         &self,
         since: Option<(&str, u64)>,
         limit: usize,
         contains: impl Fn(&K) -> bool,
-        read: impl Fn(&K) -> Option<V>,
     ) -> ChangePage<K, V> {
         let continued = since.filter(|(epoch, revision)| {
             *epoch == self.epoch
@@ -105,15 +134,14 @@ impl<K: Clone + Eq + Hash> ObjectVersions<K> {
         let after = continued.map_or(0, |(_, revision)| revision);
         let mut entries = self.updated(after).filter(|(_, key)| contains(key));
         let mut through = self.revision;
-        let mut listed = HashSet::new();
-        let mut changed = Vec::new();
-        for (&revision, key) in entries.by_ref().take(limit) {
-            through = revision;
-            if let Some(value) = read(key) {
-                listed.insert(key);
-                changed.push(value);
-            }
-        }
+        let changed = entries
+            .by_ref()
+            .take(limit)
+            .map(|(&revision, key)| {
+                through = revision;
+                self.latest[key].2.clone()
+            })
+            .collect();
         let complete = entries.next().is_none();
         if complete {
             through = self.revision;
@@ -122,7 +150,13 @@ impl<K: Clone + Eq + Hash> ObjectVersions<K> {
             Vec::new()
         } else {
             self.deleted(after, through)
-                .filter(|key| contains(key) && !listed.contains(key))
+                .filter(|key| {
+                    contains(key)
+                        && self
+                            .latest
+                            .get(*key)
+                            .is_none_or(|(rev, _, _)| *rev > through)
+                })
                 .cloned()
                 .collect::<HashSet<_>>()
                 .into_iter()
@@ -143,20 +177,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordered_window_replaces_old_sort_keys_and_deletes_current_rows() {
+        let mut rows = ObjectRows::default();
+        rows.put("first", 10, "old");
+        rows.put("second", 20, "second");
+        rows.put("first", 30, "new");
+        rows.touch("second");
+        assert_eq!(
+            rows.window(None).copied().collect::<Vec<_>>(),
+            ["new", "second"]
+        );
+        assert_eq!(
+            rows.window(Some(30)).copied().collect::<Vec<_>>(),
+            ["second"]
+        );
+        rows.remove("second");
+        assert_eq!(rows.window(None).copied().collect::<Vec<_>>(), ["new"]);
+    }
+
+    #[test]
     fn changes_coalesce_and_a_cursor_behind_the_removal_budget_resets() {
-        let mut changes = ObjectVersions::default();
-        changes.touch(1);
-        let begin = changes.page(None, 1, |_| true, |key| Some(*key));
-        changes.touch(2);
+        let mut changes = ObjectRows::default();
+        changes.put(1, 10, 1);
+        let begin = changes.page(None, 1, |_| true);
+        changes.put(2, 20, 2);
         changes.touch(1);
         changes.touch(2);
         changes.remove(1);
-        let page = changes.page(
-            Some(continuation(&begin.cursor).unwrap()),
-            1,
-            |_| true,
-            |key| Some(*key),
-        );
+        let page = changes.page(Some(continuation(&begin.cursor).unwrap()), 1, |_| true);
         assert_eq!(page.changed, [2]);
         assert_eq!(page.removed, [1]);
         assert!(page.complete && !page.reset);
@@ -166,12 +214,7 @@ mod tests {
             changes.remove(key);
         }
         assert!(changes.touched(Some(1)).1.is_none());
-        let reset = changes.page(
-            Some(continuation(&begin.cursor).unwrap()),
-            1,
-            |_| true,
-            |key| Some(*key),
-        );
+        let reset = changes.page(Some(continuation(&begin.cursor).unwrap()), 1, |_| true);
         assert!(reset.reset && reset.complete && reset.removed.is_empty());
         assert_eq!(reset.changed, [2]);
     }
