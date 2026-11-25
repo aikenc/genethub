@@ -317,9 +317,7 @@ export class Client {
   private endpoint: DataEndpoint | null = null;
   private endpointLifecycleCleanup: (() => void) | null = null;
   private epoch: symbol | null = null;
-  private activeChannelCredential: HostedChannelCredential | undefined;
-  private activeLocalServerProof: LocalServerProof | undefined;
-  private activeFabricRouteTicket: string | undefined;
+  private admission: ProtocolDial;
   private readonly queue: PendingCall[] = [];
   private readonly active = new Set<PendingCall>();
   private pendingBytes = 0;
@@ -334,7 +332,6 @@ export class Client {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private readyAt: number | null = null;
   private revivedAt: number | null = null;
-  private authorizationExpiresAt: string | undefined;
   private authorizationTimer: ReturnType<typeof setTimeout> | null = null;
   private renewalAbort: AbortController | null = null;
   private redialTimer: ReturnType<typeof setTimeout> | null = null;
@@ -366,10 +363,11 @@ export class Client {
   constructor(private readonly options: ClientOptions) {
     this.dataChannelEnabled = options.separateDataChannel !== false;
     this.bulkDial = options.separateDataChannel === false ? undefined : options.bulk;
-    this.activeChannelCredential = options.channelCredential;
-    this.authorizationExpiresAt = options.fabricAuthorizationExpiresAt;
-    this.activeLocalServerProof = options.localServerProof;
-    this.activeFabricRouteTicket = options.fabricRouteTicket ?? embeddedFabricRoute(options.url);
+    const { url, channelCredential, localServerProof, fabricRouteTicket, fabricAuthorizationExpiresAt } = options;
+    this.admission = {
+      url, channelCredential, localServerProof, fabricAuthorizationExpiresAt,
+      fabricRouteTicket: fabricRouteTicket ?? embeddedFabricRoute(url),
+    };
     this.rtcEnabled = options.rtcEnabled !== false;
     this.rtcState_ = this.rtcEnabled ? "standby" : "disabled";
   }
@@ -653,13 +651,7 @@ export class Client {
     // initial dial from a later carrier loss. A restarted local daemon needs
     // a newly issued endpoint proof on its very first reconnect too.
     if (this.connectionEpoch === 0 || !this.options.redial) {
-      this.dial({
-        url: this.options.url,
-        channelCredential: this.activeChannelCredential,
-        localServerProof: this.activeLocalServerProof,
-        fabricRouteTicket: this.activeFabricRouteTicket,
-        fabricAuthorizationExpiresAt: this.authorizationExpiresAt,
-      });
+      this.dial(this.admission);
       return;
     }
     this.redial();
@@ -936,11 +928,9 @@ export class Client {
   }
 
   private dial(dial: ProtocolDial): void {
-    if (Object.hasOwn(dial, "bulk") && this.options.separateDataChannel !== false) this.bulkDial = dial.bulk;
-    this.activeChannelCredential = dial.channelCredential;
-    this.authorizationExpiresAt = dial.fabricAuthorizationExpiresAt;
-    this.activeLocalServerProof = dial.localServerProof;
-    this.activeFabricRouteTicket = dial.fabricRouteTicket;
+    const { bulk, ...admission } = dial;
+    if (Object.hasOwn(dial, "bulk") && this.options.separateDataChannel !== false) this.bulkDial = bulk;
+    this.admission = admission;
     this.connectionEpoch += 1;
     this.connectionAttemptId = diagnosticId("conn");
     this.carrier = dial.fabricRouteTicket ? "fabric" : "websocket";
@@ -1011,18 +1001,7 @@ export class Client {
       }
       return;
     }
-    void openFabricDataLink({
-      url: dial.url,
-      routeTicket: dial.fabricRouteTicket!,
-      credential,
-      clientName: this.options.clientName,
-      rtcSupported: this.rtcEnabled && rtcAvailableHere(),
-      ...(this.options.socketFactory
-        ? { socketFactory: this.options.socketFactory as unknown as (url: string) => import("../fabric").FabricSocketLike }
-        : {}),
-      onError: (error) => this.report(error),
-      onDiagnostic: this.options.onDiagnostic ? detail => this.diagnostic("transport", detail) : undefined,
-    }).then(
+    void this.openFabric(dial, credential).then(
       async (link) => {
         if (!this.finishFabricDial(epoch)) {
           link.close();
@@ -1051,6 +1030,22 @@ export class Client {
         this.droppedTransport(epoch);
       },
     );
+  }
+
+  private openFabric(dial: ProtocolDial, credential: PeerCredential, signal?: AbortSignal) {
+    return openFabricDataLink({
+      url: dial.url,
+      routeTicket: dial.fabricRouteTicket!,
+      credential,
+      clientName: this.options.clientName,
+      rtcSupported: this.rtcEnabled && rtcAvailableHere(),
+      ...(this.options.socketFactory
+        ? { socketFactory: this.options.socketFactory as unknown as (url: string) => import("../fabric").FabricSocketLike }
+        : {}),
+      onError: (error) => this.report(error),
+      signal,
+      onDiagnostic: !signal && this.options.onDiagnostic ? detail => this.diagnostic("transport", detail) : undefined,
+    });
   }
 
   private finishFabricDial(epoch: symbol): boolean {
@@ -1152,14 +1147,14 @@ export class Client {
     if (this.options.credential) {
       candidates.push({ kind: "device", ...this.options.credential });
     }
-    if (this.activeChannelCredential) {
-      candidates.push({ kind: "hosted", ...this.activeChannelCredential });
+    if (this.admission.channelCredential) {
+      candidates.push({ kind: "hosted", ...this.admission.channelCredential });
     }
-    if (this.activeLocalServerProof) {
-      if (!validLocalServerProof(this.activeLocalServerProof, this.options.now?.() ?? Date.now())) {
+    if (this.admission.localServerProof) {
+      if (!validLocalServerProof(this.admission.localServerProof, this.options.now?.() ?? Date.now())) {
         throw new PeerAuthenticationError("本地 daemon 的一次性连接凭证已失效");
       }
-      candidates.push({ kind: "loopback", secret: this.activeLocalServerProof.proof });
+      candidates.push({ kind: "loopback", secret: this.admission.localServerProof.proof });
     }
     if (this.options.inviteCredential) {
       candidates.push({ kind: "invite", ...this.options.inviteCredential });
@@ -1174,7 +1169,7 @@ export class Client {
     if (typeof identity.daemonInstanceId !== "string" || !identity.daemonInstanceId) {
       throw new PeerAuthenticationError("daemon identity is missing its run identifier");
     }
-    const expected = this.activeLocalServerProof;
+    const expected = this.admission.localServerProof;
     if (
       expected &&
       (identity.transport !== "loopback" ||
@@ -1568,9 +1563,9 @@ export class Client {
           return;
         }
         if (
-          (this.activeChannelCredential && !dial.channelCredential) ||
-          (this.activeLocalServerProof && !dial.localServerProof) ||
-          (this.activeFabricRouteTicket && !dial.fabricRouteTicket)
+          (this.admission.channelCredential && !dial.channelCredential) ||
+          (this.admission.localServerProof && !dial.localServerProof) ||
+          (this.admission.fabricRouteTicket && !dial.fabricRouteTicket)
         ) {
           this.failClosed("the refreshed route omitted its one-use E2EE credential");
           return;
@@ -1880,8 +1875,8 @@ export class Client {
   private scheduleAuthorizationRenewal(retryMs?: number): void {
     if (this.authorizationTimer !== null) clearTimeout(this.authorizationTimer);
     this.authorizationTimer = null;
-    if (this.stopped || this.state !== "ready" || !this.activeChannelCredential || !this.options.redial) return;
-    const delay = retryMs ?? authorizationRenewalDelay(this.authorizationExpiresAt);
+    if (this.stopped || this.state !== "ready" || !this.admission.channelCredential || !this.options.redial) return;
+    const delay = retryMs ?? authorizationRenewalDelay(this.admission.fabricAuthorizationExpiresAt);
     this.authorizationTimer = setTimeout(() => {
       this.authorizationTimer = null;
       void this.renewAuthorization();
@@ -1916,14 +1911,9 @@ export class Client {
         this.failClosed("the renewed Hosted route omitted valid admission"); return;
       }
       const previous = this.fabricLink;
-      const link = await openFabricDataLink({
-        url: dial.url, routeTicket: dial.fabricRouteTicket,
-        credential: { kind: "hosted", ...dial.channelCredential },
-        clientName: this.options.clientName, rtcSupported: this.rtcEnabled && rtcAvailableHere(),
-        signal: controller.signal,
-        ...(this.options.socketFactory ? { socketFactory: this.options.socketFactory as unknown as (url: string) => import("../fabric").FabricSocketLike } : {}),
-        onError: error => this.report(error),
-      });
+      const link = await this.openFabric(
+        dial, { kind: "hosted", ...dial.channelCredential }, controller.signal,
+      );
       if (!current()) { link.close(); return; }
       if (!await this.switchEndpoint(link.endpoint, endpoint, epoch)) {
         link.close();
@@ -1932,9 +1922,8 @@ export class Client {
         this.scheduleAuthorizationRenewal(1000);
         return;
       }
-      this.activeChannelCredential = dial.channelCredential;
-      this.activeFabricRouteTicket = dial.fabricRouteTicket;
-      this.authorizationExpiresAt = dial.fabricAuthorizationExpiresAt;
+      const { channelCredential, fabricRouteTicket, fabricAuthorizationExpiresAt } = dial;
+      this.admission = { ...this.admission, channelCredential, fabricRouteTicket, fabricAuthorizationExpiresAt };
       this.fabricLink = link;
       previous?.close();
       this.rtcLink?.close(); this.rtcLink = null;
