@@ -8,7 +8,7 @@ import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { markContentRead } from "../session/localConversation";
 import { sessionAttention } from "../session/attention";
 import { Hand, Loader2, Pin } from "lucide-react";
-import { useWorkbench } from "../session/store";
+import { catalogUnavailable, useWorkbench } from "../session/store";
 import { sessionPinned, setSessionPinned, useSessionPreferences } from "../session/session-preferences";
 import { orderSessions, splitPinnedSessions } from "../session/session-order";
 import { SessionProcessesDialog } from "../processes/SessionProcessesDialog";
@@ -407,9 +407,12 @@ function SessionRow({
   const [labeling, setLabeling] = useState(false);
   const [processesOpen, setProcessesOpen] = useState(false);
   const summaries = useWorkbench(state => state.sessions);
-  const observedAtMs = useWorkbench(state => Math.max(state.sessionsCheckedAtMs, state.sessionObservations[session.id] ?? 0));
+  const catalog = useWorkbench(state => state.catalog);
+  const observed = useWorkbench(state => state.sessionObservations[session.id] ?? 0);
+  const observedAtMs = Math.max(Date.parse(catalog?.updatedAt ?? "") || 0, observed);
   const disconnected = useWorkbench(state => state.connection !== "ready");
-  const stale = useWorkbench(state => state.connection !== "ready" || (state.sessionsError && Math.max(state.sessionsCheckedAtMs, state.sessionObservations[session.id] ?? 0) <= state.sessionsFailedAtMs));
+  const failedAtMs = catalogUnavailable(catalog) ? Date.parse(catalog?.observedAt ?? "") || Date.now() : -Infinity;
+  const stale = disconnected || observedAtMs <= failedAtMs;
   const facts = sessionAttention(session, summaries);
   // Written by a newer build into this project's folder. Listed, so the
   // conversation does not appear to have vanished, but not openable here.

@@ -1459,12 +1459,7 @@ impl SessionManager {
             }
         }
         let unsaved = self.recover_interrupted_turn(&meta, &mut chat).await?;
-        let restored_round = if meta.pending_permission.is_some()
-            || meta
-                .human_continuation
-                .as_ref()
-                .is_some_and(|c| !c.completed)
-        {
+        let restored_round = if meta.has_pending_interaction() {
             chat.rounds
                 .last()
                 .map(|record| -> Result<ActiveRound> {
@@ -1829,16 +1824,7 @@ impl SessionManager {
                 let status = *live.status.lock().await;
                 (status, live.activity_of(status))
             }
-            None if meta.execution_retired => (SessionStatus::Closed, None),
-            None if meta.pending_permission.is_some()
-                || meta
-                    .human_continuation
-                    .as_ref()
-                    .is_some_and(|c| !c.completed) =>
-            {
-                (SessionStatus::Waiting, None)
-            }
-            None => (SessionStatus::Idle, None),
+            None => (meta.restored_status(), None),
         };
         let pending = match live {
             Some(live) => Some(live.pending_permissions.lock().await),
@@ -3436,14 +3422,7 @@ impl SessionManager {
                 })
         };
         if provider_interaction || live.meta.lock().await.inbox.entries.is_empty() {
-            let had_interaction = {
-                let meta = live.meta.lock().await;
-                meta.pending_permission.is_some()
-                    || meta
-                        .human_continuation
-                        .as_ref()
-                        .is_some_and(|c| !c.completed)
-            };
+            let had_interaction = live.meta.lock().await.has_pending_interaction();
             if had_interaction {
                 cancel_human_continuation(&live).await?;
                 if live.execution.lock().await.is_none() {
@@ -5137,11 +5116,7 @@ impl Live {
 
     fn new(meta: SessionMeta, store: Store) -> Self {
         let pending = meta.pending_permission.clone();
-        let queued = meta
-            .human_continuation
-            .as_ref()
-            .is_some_and(|c| !c.completed);
-        let retired = meta.execution_retired;
+        let status = meta.restored_status();
         Live {
             projection: Default::default(),
             execution: Mutex::new(None),
@@ -5153,13 +5128,7 @@ impl Live {
             cleanup: crate::adapter::SessionTasks::default(),
             store,
             meta: Mutex::new(meta),
-            status: Mutex::new(if retired {
-                SessionStatus::Closed
-            } else if pending.is_some() || queued {
-                SessionStatus::Waiting
-            } else {
-                SessionStatus::Idle
-            }),
+            status: Mutex::new(status),
             items: Mutex::default(),
             rounds: Mutex::default(),
             unsaved_rounds: Mutex::default(),

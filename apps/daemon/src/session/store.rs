@@ -373,6 +373,20 @@ pub(super) fn interaction_summary<'a>(
 }
 
 impl SessionMeta {
+    pub(super) fn has_pending_interaction(&self) -> bool {
+        self.pending_permission.is_some() || self.human_continuation.as_ref().is_some_and(|c| !c.completed)
+    }
+
+    pub(super) fn restored_status(&self) -> SessionStatus {
+        if self.execution_retired {
+            SessionStatus::Closed
+        } else if self.has_pending_interaction() {
+            SessionStatus::Waiting
+        } else {
+            SessionStatus::Idle
+        }
+    }
+
     fn clear_retired_execution(&mut self) {
         if self.history_only {
             self.inbox = Default::default();
@@ -1451,20 +1465,13 @@ impl PageCatalog {
             let order = (meta.updated_at_ms, meta.id.clone(), meta.workspace_id.clone());
             let key = meta.catalog_ref();
             self.pending.remove(&key);
-            if Self::has_obligation(meta) {
+            if meta.has_pending_interaction() {
                 self.pending.insert(key.clone());
             }
             self.objects.put(key, order, meta.clone());
             self.by_id.entry(meta.id.clone()).or_default().push(path.clone());
         }
         self.files.insert(path, file);
-    }
-    fn has_obligation(meta: &SessionMeta) -> bool {
-        meta.pending_permission.is_some()
-            || meta
-                .human_continuation
-                .as_ref()
-                .is_some_and(|c| !c.completed)
     }
     fn check_scope(&self, workspace: Option<&str>, strict: bool) -> Result<()> {
         if strict {
@@ -2193,7 +2200,7 @@ impl Store {
             pending.extend(
                 scan.iter()
                     .flat_map(HomeLooked::metadata)
-                    .filter(|meta| meta.workspace_id == *workspace && !meta.execution_retired && PageCatalog::has_obligation(meta))
+                    .filter(|meta| meta.workspace_id == *workspace && !meta.execution_retired && meta.has_pending_interaction())
                     .map(|meta| meta.id.clone()),
             );
         }

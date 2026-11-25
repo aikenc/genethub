@@ -6,7 +6,7 @@ import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } fro
 import type { MachineSummary } from "../protocol/summary-directory";
 import type { Target } from "../host";
 import type { Host, Endpoint } from "../host";
-import { useWorkbench, useWorkspaces } from "./store";
+import { catalogLoaded, useWorkbench, useWorkspaces } from "./store";
 import { pickPromptSuggestions } from "./prompt-suggestions";
 import { ExpertPickerDialog } from "../workspace/ExpertPicker";
 import { ExpertSquad } from "../workspace/ExpertSquad";
@@ -35,6 +35,7 @@ export function NewSessionPanel({ endpoint, surface = "sessions", onSurface, onB
   host?: Host; endpoint?: Endpoint | null; surface?: string; onSurface?(value: string, nested?: boolean): void; onBack?(): void; nested?: boolean;
 } = {}) {
   const wb = useWorkbench();
+  const sessionsLoaded = catalogLoaded(wb.catalog);
   const workspaces = useWorkspaces();
   const environment = useContext(AgentDetailsEnvironment);
   const workspace = workspaces.find((w) => w.id === wb.draft?.workspaceId);
@@ -75,7 +76,7 @@ export function NewSessionPanel({ endpoint, surface = "sessions", onSurface, onB
   const fullHistory = showAll || archived || Boolean(historyQuery.trim());
   const [history, setHistory] = useState<"loading" | "ready" | "error">("loading");
   useEffect(() => {
-    if (!sessionSurface || !workspace || !wb.client || !wb.sessionsLoaded) return;
+    if (!sessionSurface || !workspace || !wb.client || !sessionsLoaded) return;
     const cancel = new AbortController();
     setHistory("loading");
     void readWorkspaceHistory(wb.client, workspace.id, fullHistory, cancel.signal).then(
@@ -83,7 +84,7 @@ export function NewSessionPanel({ endpoint, surface = "sessions", onSurface, onB
       () => { if (!cancel.signal.aborted) setHistory("error"); },
     );
     return () => cancel.abort();
-  }, [sessionSurface, workspace?.id, wb.client, wb.sessionsLoaded, fullHistory]);
+  }, [sessionSurface, workspace?.id, wb.client, sessionsLoaded, fullHistory]);
   const rows = candidates.filter((s) =>
     ((filter === "pending" || filter === "running") && hasCurrentWork(s, activity.sessions) || s.archived === archived) &&
     matchesAttention(s, filter, hasUnreadReply(machine, s), activity.sessions) &&

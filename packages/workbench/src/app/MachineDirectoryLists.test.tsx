@@ -62,7 +62,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   useWorkbench.setState({
     client: null, connection: "ready", sessions: [],
-    activeSessionId: null, sessionsCheckedAtMs: 0, sessionObservations: {},
+    activeSessionId: null, catalog: null, sessionObservations: {},
   });
   vi.useFakeTimers({shouldAdvanceTime: true});
 });

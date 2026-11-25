@@ -231,12 +231,7 @@ interface WorkbenchState {
   activeWorkspaceId: string | null;
   sessions: SessionSummary[];
   activitySessions: SessionSummary[];
-  activityComplete: boolean;
-  sessionsLoaded: boolean;
-
-  sessionsError: boolean;
-  sessionsCheckedAtMs: number;
-  sessionsFailedAtMs: number;
+  catalog: MachineSummary | null;
   /** Local observations only; never use message timestamps as freshness. */
   sessionObservations: Record<string, number>;
   includeArchived: boolean;
@@ -643,11 +638,8 @@ return create<WorkbenchState>((set, get) => ({
   repairingAgentIds: [],
   activeWorkspaceId: null,
   sessions: [],
-  sessionsLoaded: false,
-  activitySessions: [], activityComplete: false,
-  sessionsError: false,
-  sessionsCheckedAtMs: 0,
-  sessionsFailedAtMs: 0,
+  activitySessions: [],
+  catalog: null,
   sessionObservations: {},
   includeArchived: false,
   activeSessionId: null,
@@ -693,9 +685,7 @@ return create<WorkbenchState>((set, get) => ({
       preferenceEdit: null, claim: null,
       update: null, appUpdate: null, updating: false, appUpdating: false,
       completionNotice: null,
-      sessions: [], sessionsLoaded: false, sessionsError: false,
-      activitySessions: [], activityComplete: false,
-      sessionsCheckedAtMs: 0, sessionsFailedAtMs: 0, sessionObservations: {},
+      sessions: [], activitySessions: [], catalog: null, sessionObservations: {},
       hiddenAgentRequests: [], repairingAgentIds: [], agentConfig: null });
     attachedListeners.push(observeCatalogSource(client, row => adoptCatalog(client, row, get, set)));
     let wasReady = false;
@@ -800,7 +790,7 @@ return create<WorkbenchState>((set, get) => ({
 
   resumeSessionBody() {
     const state = get(), client = state.client, id = state.activeSessionId;
-    if (!client || !id || state.connection !== "ready" || !state.sessionsLoaded) return;
+    if (!client || !id || state.connection !== "ready" || !catalogLoaded(state.catalog)) return;
     if (selectedSessionLoad?.client === client && selectedSessionLoad.sessionId === id) return;
     void get().selectSession(id).catch(unattended(client, get, set));
   },
@@ -2001,11 +1991,15 @@ export function changeWorkspaceLifecycle(
   return client.act("workspace.lifecycle", { workspaceId, operation, stop: operation === "remove" });
 }
 
+export const catalogLoaded = (row: MachineSummary | null) => Boolean(row && (row.cached || !row.refreshing));
+export const catalogUnavailable = (row: MachineSummary | null) =>
+  Boolean(row && ["offline", "timeout", "unavailable", "rateLimited"].includes(row.state));
+
 function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchState, set: Setter): void {
   if (get().client !== client || row.catalogRevision === undefined && row.state !== "denied") return;
   if (row.state === "denied") {
     get().pauseSessionBody();
-    set({sessions:[],activitySessions:[],activityComplete:false,sessionsLoaded:false,
+    set({sessions:[],activitySessions:[],catalog:null,sessionObservations:{},
       activeSessionId:null,activeWorkspaceId:null,timeline:emptyTimeline(),sessionTimelines:{},tabs:[],activeTabId:null,previewFloat:null,
       draft:null,forwardDraft:null,preferenceEdit:null,
       hiddenAgentRequests: client.watchScope("agent-requests").snapshot()?.map(request => agentRequestKey(request.agentId, request.id)) ?? []});
@@ -2013,20 +2007,15 @@ function adoptCatalog(client: Client, row: MachineSummary, get: () => WorkbenchS
   }
   set(state => {
     const detail = state.sessions.find(s => s.id === state.activeSessionId);
-    // The directory owns the source facts: its confirmation time and its failure.
-    const failed = ["offline","timeout","unavailable","rateLimited"].includes(row.state);
     // An unavailable directory repeats its last snapshot. It must not undo
     // a newer body snapshot/event that this same machine already answered.
     const checkedAt = row.updatedAt ? Date.parse(row.updatedAt) : 0;
-    const observed = row.cached || row.refreshing || failed
+    const observed = row.cached || row.refreshing || catalogUnavailable(row)
       ? state.sessions.filter(s => (state.sessionObservations[s.id] ?? 0) > checkedAt) : [];
     const sessions = [...new Map([...row.sessions,...observed].map(s => [s.id,s])).values()];
     if (detail && !sessions.some(s => s.id === detail.id)) sessions.push(detail);
-    return {sessions,
-      activitySessions:reconcileObservedActivity(row.activeSessions ?? [],observed,sessions),activityComplete:Boolean(row.activityComplete),
-      sessionsLoaded:Boolean(row.cached) || !row.refreshing,sessionsError:failed,
-      ...(failed ? {sessionsFailedAtMs:Date.parse(row.observedAt) || Date.now()} : {}),
-      sessionsCheckedAtMs:row.updatedAt ? Date.parse(row.updatedAt) : state.sessionsCheckedAtMs};
+    return { sessions, catalog: { ...row },
+      activitySessions: reconcileObservedActivity(row.activeSessions ?? [], observed, sessions) };
   });
 }
 

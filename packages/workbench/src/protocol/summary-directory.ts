@@ -1,4 +1,4 @@
-import type { CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SessionPageRequest, SessionSummary, WorkspaceInfo } from "@genehub/proto";
+import type { CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SessionPageRequest, SessionPageResult, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Target } from "./target";
 import { type Client, type ClientOptions } from "./client";
 import { MachineConnections, abortable, accessDenied, sameMachine, type MachineRetireReason, type MachineSource } from "./machine-connections";
@@ -400,7 +400,9 @@ export class MachineSummaryDirectory {
     this.watches.clear();
   }
 
-  private canPublish(row: MachineSummary): boolean { return !this.disposed && !this.directoryDenied && row.state !== "denied"; }
+  private canPublish(row: MachineSummary): boolean {
+    return !this.disposed && !this.directoryDenied && row.state !== "denied" && this.rows.includes(row);
+  }
   private snapshot(): SummaryDirectory {
     return { sources: this.rows.map(row => ({ ...row })), complete: !this.directoryDenied && this.rows.every(row => row.state === "ready" && !row.refreshing && !row.cached && (row.catalogRevision === undefined || row.activityComplete === true)), checked: this.rows.filter(row => !row.refreshing && !["deferred","waiting","loading","notChecked"].includes(row.state)).length };
   }
@@ -435,13 +437,19 @@ export class MachineSummaryDirectory {
   }
   async workspacePage(target: Target, workspaceId: string, cursor: string | null = null) {
     const page = await this.useSource(target, client => this.currentPage(target,client,workspaceId,cursor,10));
-    const row = this.rows.find(row => row.target.id === target.id);
-    if (row && this.canPublish(row)) {
-      row.projectPages = { ...row.projectPages, [workspaceId]: {nextCursor: page.nextCursor, error: page.error} };
-      this.emit();
-    }
+    const row = this.rows.find(row => sameMachine(row.target,target));
+    if (row) this.installProjectPages(row, [page]);
     return page;
   }
+
+  private installProjectPages(row: MachineSummary, pages: Pick<SessionPageResult, "workspaceId" | "nextCursor" | "error">[]) {
+    if (!this.canPublish(row)) return;
+    row.projectPages = { ...row.projectPages, ...Object.fromEntries(
+      pages.map(({ workspaceId, nextCursor, error }) => [workspaceId!, { nextCursor, error }]),
+    ) };
+    this.emit();
+  }
+
   private async history(target: Target, client: Client, workspaceId: string, complete: boolean, signal: AbortSignal) {
     const wanted = () => !signal.aborted && this.watches.get(target.id)?.client === client;
     for await (const _page of readPages(cursor => this.currentPage(target, client, workspaceId, cursor, complete ? 100 : 10, wanted))) {
@@ -452,7 +460,7 @@ export class MachineSummaryDirectory {
 
   /** Continue a source's history without redialing or re-reading earlier pages. */
   async loadMore(target: Target, signal?: AbortSignal): Promise<void> {
-    const row = this.rows.find(row => row.target.id === target.id);
+    const row = this.rows.find(row => sameMachine(row.target,target));
     if (!row?.nextCursor || !this.canPublish(row)) return;
     const cursor = row.nextCursor;
     const page = await this.useSource(target, client => this.currentPage(target,client,null,cursor,100), signal);
@@ -470,7 +478,7 @@ export class MachineSummaryDirectory {
       });
       target.deviceHandle ??= client.identity?.machineId;
       target.fingerprint ??= client.identity?.fingerprint;
-      const row = this.rows.find(row => row.target.id === target.id);
+      const row = this.rows.find(row => sameMachine(row.target,target));
       if (follow && row && this.canPublish(row)) {
         // A page read still answers from the source if the directory topic is recovering.
         try { await this.follow(target, client, false); }
@@ -494,7 +502,7 @@ export class MachineSummaryDirectory {
   }
   private async follow(target: Target, client: Client, force: boolean): Promise<void> {
     let watch = this.watches.get(target.id);
-    const current = () => this.rows.find(row => row.target.id === target.id);
+    const current = () => this.rows.find(row => sameMachine(row.target,target));
     if (watch?.client === client) {
       if (client.connectionState !== "ready") throw new Error("目录连接尚未恢复，上次状态仍保留。 ");
       if (force || current()?.cached) await watch.refresh();
@@ -583,7 +591,7 @@ export class MachineSummaryDirectory {
 
   private async currentPages(target: Target, client: Client, requests: SessionPageRequest[], wanted: () => boolean = () => true) {
     for (let attempt = 0; attempt < 3; attempt++) {
-      const row = this.rows.find(row => row.target.id === target.id);
+      const row = this.rows.find(row => sameMachine(row.target,target));
       if (!row || !this.canPublish(row) || !wanted()) throw new DOMException("Cancelled", "AbortError");
       const generation = row.catalogGeneration, revision = row.catalogRevision;
       const cache = cacheOf(row);
@@ -597,8 +605,7 @@ export class MachineSummaryDirectory {
         const view = views[index]?.known;
         return view ? { ...request, ifNoneMatch: view.version } : request;
       }), this.includeArchived);
-      if (!this.canPublish(row)) throw new DOMException("Cancelled", "AbortError");
-      if (!wanted()) throw new DOMException("Cancelled", "AbortError");
+      if (!this.canPublish(row) || !wanted()) throw new DOMException("Cancelled", "AbortError");
       if (generation !== row.catalogGeneration || revision !== row.catalogRevision ||
           pages.some(page => !page.error && (page.catalogRevision ?? -1) < (revision ?? 0))) continue;
 
@@ -633,7 +640,7 @@ export class MachineSummaryDirectory {
 
   /** Load only previews needed by the project list. */
   private repairVisible(target: Target, client: Client): void {
-    const watch=this.watches.get(target.id), row=this.rows.find(row => row.target.id === target.id);
+    const watch=this.watches.get(target.id), row=this.rows.find(row => sameMachine(row.target,target));
     if (!watch || watch.client !== client || !row || !this.canPublish(row)) return;
     const pass=(watch.pass ?? 0)+1; watch.pass=pass;
     const live = () => this.canPublish(row) && this.watches.get(target.id) === watch && watch.pass === pass;
@@ -650,23 +657,16 @@ export class MachineSummaryDirectory {
       for (let offset = 0; offset < scopes.length; offset += 10) {
         if (!live()) return;
         const group = scopes.slice(offset, offset + 10);
-        try {
-          const pages = await this.currentPages(target, client, group.map(workspace => ({
-            workspaceId: workspace.id, cursor: null, limit: row.projectPages?.[workspace.id] ? 10 : 5,
-          })), live);
-          if (!live()) return;
-          row.projectPages = { ...row.projectPages, ...Object.fromEntries(pages.map(page => [
-            page.workspaceId!, { nextCursor: page.nextCursor, error: page.error },
-          ])) };
-        } catch (error) {
+        const pages = await this.currentPages(target, client, group.map(workspace => ({
+          workspaceId: workspace.id, cursor: null, limit: row.projectPages?.[workspace.id] ? 10 : 5,
+        })), live).catch(error => {
           if (accessDenied(error) || (error as Error)?.name === "AbortError") throw error;
-          if (!live()) return;
-          const message = error instanceof Error ? error.message : String(error);
-          row.projectPages = { ...row.projectPages, ...Object.fromEntries(group.map(workspace => [
-            workspace.id, { nextCursor: row.projectPages?.[workspace.id]?.nextCursor ?? null, error: message },
-          ])) };
-        }
-        this.emit();
+          return group.map(({ id }) => ({
+            workspaceId: id, nextCursor: row.projectPages?.[id]?.nextCursor ?? null, error: String(error instanceof Error ? error.message : error),
+          }));
+        });
+        if (!live()) return;
+        this.installProjectPages(row, pages);
       }
     })().catch(fail);
   }

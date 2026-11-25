@@ -467,12 +467,7 @@ impl SessionManager {
         };
         let entries: Vec<_> = {
             let meta = live.meta.lock().await;
-            if meta.pending_permission.is_some()
-                || meta
-                    .human_continuation
-                    .as_ref()
-                    .is_some_and(|decision| !decision.completed)
-            {
+            if meta.has_pending_interaction() {
                 return Ok(false);
             }
             meta.inbox

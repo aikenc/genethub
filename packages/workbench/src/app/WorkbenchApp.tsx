@@ -48,7 +48,7 @@ import type {
 } from "../session/TimelineView";
 import type { ForkMachineOption } from "../session/ForkDialog";
 import type { MachineCatalog } from "../session/MachineCatalogPicker";
-import { agentPreferencesOf, readAgents, readWorkspaces, useAgentPreferences, useAgents, useWorkbench, useWorkspaces, workbenchForClient } from "../session/store";
+import { agentPreferencesOf, catalogLoaded, readAgents, readWorkspaces, useAgentPreferences, useAgents, useWorkbench, useWorkspaces, workbenchForClient } from "../session/store";
 import {
   mediaTagsForTimeline,
   normalizeTags,
@@ -257,6 +257,7 @@ export function App({
 
   useEffect(() => host.onTargetRequested?.(pickTarget), [host, pickTarget]);
   const workbench = useWorkbench();
+  const sessionsLoaded = catalogLoaded(workbench.catalog);
   const workspaces = useWorkspaces();
   const agents = useAgents();
   const visiblePage = usePageVisible();
@@ -289,7 +290,7 @@ export function App({
     document.addEventListener("visibilitychange", visibilityChanged);
     visibilityChanged();
     return () => document.removeEventListener("visibilitychange", visibilityChanged);
-  }, [workbench.client, section, workbench.activeSessionId, workbench.activeTabId, workbench.connection, workbench.sessionsLoaded]);
+  }, [workbench.client, section, workbench.activeSessionId, workbench.activeTabId, workbench.connection, sessionsLoaded]);
   // A background initial draft must not pull the user out of Space browsing.
   // Explicit navigation here handles drafts; external session/tool jumps still
   // reveal their destination (for example Preview feedback or a deep link).
@@ -671,18 +672,18 @@ export function App({
         notice: error instanceof Error ? error.message : String(error),
       });
     });
-  }, [pendingJumpSession, pendingJumpFrom, workbench.client, workbench.connection, workbench.sessions, workbench.sessionsLoaded]);
+  }, [pendingJumpSession, pendingJumpFrom, workbench.client, workbench.connection, workbench.sessions, sessionsLoaded]);
 
   useEffect(() => {
     if (!pendingProject || workbench.client?.identity?.machineId !== pendingProject.machineId ||
-        (!pendingProject.addProject && !workbench.sessionsLoaded)) return;
+        (!pendingProject.addProject && !sessionsLoaded)) return;
     const intent = pendingProject;
     setPendingProject(null);
     rootNextPage();
     if (intent.addProject) expertCreator.current?.open();
     else if (intent.newDraft || intent.workspaceId) useWorkbench.getState().newSession(intent.workspaceId ?? null, null, { addressScope: intent.newDraft ? "machine" : "workspace", localId:intent.localId });
     setSection("spaces"); setSessionsOpen(false);
-  }, [pendingProject, workbench.client, workbench.sessionsLoaded]);
+  }, [pendingProject, workbench.client, sessionsLoaded]);
 
   const sourceMachineId = workbench.client?.identity?.machineId ?? "current";
   const sourceMachine = useMemo<ForkMachineOption>(

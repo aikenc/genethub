@@ -1,6 +1,6 @@
 import type { SessionSummary } from "@genehub/proto";
 import { useMemo } from "react";
-import { useWorkbench } from "../session/store";
+import { catalogLoaded, catalogUnavailable, useWorkbench } from "../session/store";
 import { hasCurrentWork, pendingOwners, sessionAttention } from "../session/attention";
 
 type Activity = { count: number; recent: number; pending: number; running: boolean; ownRunning: boolean; teamRunning: boolean; tasks: boolean; blocked: boolean; label: string };
@@ -39,10 +39,9 @@ function summarize(sessions: SessionSummary[]) {
 export function useAgentActivities() {
   const ready = useWorkbench(s => s.connection === "ready");
   const sessions = useWorkbench(s => s.sessions);
-  const loaded = useWorkbench(s => s.sessionsLoaded);
-  const error = useWorkbench(s => s.sessionsError);
+  const catalog = useWorkbench(s => s.catalog);
   const active = useWorkbench(s => s.activitySessions);
-  const complete = useWorkbench(s => s.activityComplete);
+  const loaded = catalogLoaded(catalog), error = catalogUnavailable(catalog), complete = Boolean(catalog?.activityComplete);
   const all = useMemo(() => [...new Map([...sessions,...active].map(s => [s.id,s])).values()], [sessions,active]);
   return useMemo(() => ({ sessions: loaded ? all : undefined, agents: complete ? summarize(active) : null, complete, error: error || !ready }), [all, active, complete, loaded, error, ready]);
 }
