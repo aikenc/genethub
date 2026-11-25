@@ -647,7 +647,7 @@ impl Workspaces {
     /// it is; a link the tree rules refuse is skipped, not forced.
     ///
     /// Such a registration has no Builder lock to verify, so its digest is
-    /// empty and its health is not judged against one (`apply_space_health`).
+    /// empty and its health is not judged against one (`apply_agent_space`).
     async fn register_scanned_parents(&self, links: &[(String, Option<String>)]) -> Result<usize> {
         if links.is_empty() {
             return Ok(0);
@@ -761,13 +761,13 @@ impl Workspaces {
         &self, cache: &crate::dataplane::sync::ObjectStore,
     ) -> Result<Arc<crate::dataplane::sync::Snapshot>> {
         cache.snapshot((&self.projection, "directory.workspaces"), async {
-            let mut objects = std::collections::BTreeMap::new();
+            let mut snapshot = crate::dataplane::sync::Snapshot::indexed(None);
             for workspace in self.list().await {
                 let key = serde_json::to_string(&["workspace", &workspace.id])?;
                 let version = crate::dataplane::object_versions::object_version(&workspace)?;
-                objects.insert(key, serde_json::to_value(CatalogWorkspaceRow { workspace, version })?);
+                snapshot.put(key, CatalogWorkspaceRow { workspace, version: version.clone() }, version)?;
             }
-            Ok(objects)
+            Ok(snapshot)
         }).await
     }
 
@@ -954,8 +954,7 @@ impl Workspaces {
         info.builtin = builtin_root
             .filter(|root| *root == entry.root)
             .map(|_| true);
-        apply_space_projection(&mut info, config);
-        apply_space_health(&mut info, entry, config);
+        apply_agent_space(&mut info, config);
         apply_termination(&mut info, config, terminations);
         info
     }
@@ -1602,25 +1601,9 @@ fn apply_termination(
     .map(|(_, at)| at);
 }
 
-/// The registration this Workspace carries, plus the older exclusive-role
-/// view derived from it. One lookup, one truth, two shapes on the wire.
-fn apply_space_projection(info: &mut WorkspaceInfo, config: &Config) {
-    let Some(space) = config
-        .agent_spaces
-        .iter()
-        .find(|space| space.workspace_id == info.id)
-    else {
-        return;
-    };
-    info.agent_space = Some(crate::agent_space::describe(space));
-}
-
-fn apply_space_health(info: &mut WorkspaceInfo, entry: &WorkspaceEntry, config: &Config) {
-    let Some(space) = config
-        .agent_spaces
-        .iter()
-        .find(|space| space.workspace_id == entry.id)
-    else {
+/// Describe the current registration and its tree health from the same lookup.
+fn apply_agent_space(info: &mut WorkspaceInfo, config: &Config) {
+    let Some(space) = config.agent_spaces.iter().find(|space| space.workspace_id == info.id) else {
         return;
     };
     // The retired builder no longer contributes a lock digest; the tree shape
@@ -1646,24 +1629,15 @@ fn apply_space_health(info: &mut WorkspaceInfo, entry: &WorkspaceEntry, config: 
         };
         cursor = parent;
     };
-    if config
-        .workspaces
-        .iter()
-        .find(|workspace| workspace.id == root_id && !workspace.removed)
-        .is_none()
-    {
+    if !config.workspaces.iter().any(|workspace| workspace.id == root_id && !workspace.removed) {
         reasons.push(format!("missingProjectRoot: {root_id}"));
     }
-    if let Some(agent_space) = info.agent_space.as_mut() {
-        agent_space.health = Some(AgentSpaceHealth {
-            status: if reasons.is_empty() {
-                "healthy".into()
-            } else {
-                "unhealthy".into()
-            },
-            reasons,
-        });
-    }
+    let mut registration = crate::agent_space::describe(space);
+    registration.health = Some(AgentSpaceHealth {
+        status: if reasons.is_empty() { "healthy" } else { "unhealthy" }.into(),
+        reasons,
+    });
+    info.agent_space = Some(registration);
 }
 
 fn record_agent_space(config: &mut Config, proposed: AgentSpaceEntry) {

@@ -119,7 +119,7 @@ impl ObjectStore {
     pub(crate) async fn snapshot(
         &self,
         (source, scope): (&Projection, &'static str),
-        read: impl Future<Output = Result<Objects>>,
+        read: impl Future<Output = Result<Snapshot>>,
     ) -> Result<Arc<Snapshot>> {
         // A weak pointer preserves source identity until eviction. Different
         // scopes can observe the same source revision with different objects.
@@ -145,7 +145,7 @@ impl ObjectStore {
                 return Ok(view.clone());
             }
         }
-        let view = Arc::new(Snapshot::new(read.await?)?);
+        let view = Arc::new(read.await?);
         *current = Some((generation, view.clone()));
         Ok(view)
     }
@@ -186,8 +186,8 @@ impl Snapshot {
         Ok(Self { objects, version: Some(version), cursor: None, retained: BTreeSet::new() })
     }
 
-    pub(crate) fn indexed(cursor: u64) -> Self {
-        Self { objects: BTreeMap::new(), version: None, cursor: Some(cursor), retained: BTreeSet::new() }
+    pub(crate) fn indexed(cursor: Option<u64>) -> Self {
+        Self { objects: BTreeMap::new(), version: None, cursor, retained: BTreeSet::new() }
     }
 
     pub(crate) fn put(&mut self, key: String, data: impl serde::Serialize, version: String) -> Result<()> {
@@ -195,8 +195,8 @@ impl Snapshot {
         Ok(())
     }
 
-    pub(crate) fn entries(&self) -> impl Iterator<Item = (&String, &Value)> {
-        self.objects.iter().map(|(key, (_, body))| (key, body.as_ref()))
+    pub(crate) fn include(&mut self, snapshot: &Self) {
+        self.objects.extend(snapshot.objects.iter().map(|(key, row)| (key.clone(), row.clone())));
     }
 
     pub(crate) fn retain(&mut self, key: String) {
@@ -369,20 +369,20 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             return state.sessions.directory_snapshot(state, &refs, after, request.query.as_ref().and_then(Value::as_bool))
                 .await.map(Arc::new).map_err(crate::router::protocol_failure);
         }
-        let snapshot = if let Some(source) = source {
+        if let Some(source) = source {
             state.sync_objects.snapshot((source, view.scope), async {
-                match read().await {
+                let objects = match read().await {
                     Ok(objects) => Ok(objects),
                     Err(error) if matches!(view.mode, ViewMode::FileTree | ViewMode::Git) => {
                         Ok(Objects::from([("error".into(), serde_json::to_value(error)?)]))
                     }
                     Err(error) => Err(anyhow::anyhow!(error.message)),
-                }
+                }?;
+                Snapshot::new(objects)
             }).await
         } else {
             Snapshot::new(read().await?).map(Arc::new)
-        };
-        snapshot.map_err(crate::router::protocol_failure)
+        }.map_err(crate::router::protocol_failure)
     }).await
 }
 
@@ -506,7 +506,7 @@ mod tests {
             ("unreadable".into(), ObjectProof::Version("old".into())), ("gone".into(), ObjectProof::Version("old".into())),
             ("same".into(), ObjectProof::Version("unchanged".into())), ("changed".into(), ObjectProof::Version("old".into())),
         ]);
-        let mut selection = Snapshot::indexed(3);
+        let mut selection = Snapshot::indexed(Some(3));
         selection.retain("unreadable".into());
         selection.put("same".into(), Value::Null, "unchanged".into()).unwrap();
         selection.put("changed".into(), Value::Bool(true), "current".into()).unwrap();
@@ -548,7 +548,7 @@ mod tests {
         let first = Projection::default();
         let second = Projection::default();
         let rows = || async {
-            Ok(Objects::from([(
+            Snapshot::new(Objects::from([(
                 "device".into(),
                 json!({"connected": false}),
             )]))
@@ -567,7 +567,7 @@ mod tests {
         first.invalidate();
         let after = store
             .snapshot((&first, "devices"), async {
-                Ok(Objects::from([(
+                Snapshot::new(Objects::from([(
                     "device".into(),
                     json!({"connected": true}),
                 )]))
@@ -596,10 +596,10 @@ mod tests {
         let source = Projection::default();
         for key in ["file-access", "directory", "file-access", "directory"] {
             let snapshot = store.snapshot((&source, key), async {
-                Ok(Objects::from([(key.into(), Value::String(key.into()))]))
+                Snapshot::new(Objects::from([(key.into(), Value::String(key.into()))]))
             }).await.unwrap();
-            assert_eq!(snapshot.entries().map(|(key, value)| (key.clone(), value.clone())).collect::<Objects>(),
-                Objects::from([(key.into(), Value::String(key.into()))]));
+            assert_eq!(snapshot.objects.len(), 1);
+            assert_eq!(snapshot.objects[key].1.as_ref(), &Value::String(key.into()));
         }
     }
 

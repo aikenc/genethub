@@ -1965,7 +1965,7 @@ impl SessionManager {
         const HEAD_LIMIT: usize = 100;
         let (rows, mut head, errors) =
             self.store.confirmed_window(after, known, self.running_sessions().await, history, HEAD_LIMIT, keys).await?;
-        let mut selected = Snapshot::indexed(rows.revision);
+        let mut selected = Snapshot::indexed(Some(rows.revision));
         for key in rows.retained { selected.retain(key); }
         if let Some(include_archived) = history {
             let page = finish_session_page(&mut head, HEAD_LIMIT, Arc::as_ref, None, include_archived, false, None)
@@ -1985,11 +1985,7 @@ impl SessionManager {
             }
             selected.put(key, &row, row.version.clone())?;
         }
-        let workspaces = state.workspaces.summary_objects(&state.sync_objects).await?;
-        for (key, row) in workspaces.entries() {
-            let version = row["version"].as_str().expect("workspace summary version");
-            selected.put(key.clone(), row, version.into())?;
-        }
+        selected.include(state.workspaces.summary_objects(&state.sync_objects).await?.as_ref());
         selected.put(serde_json::to_string(&["errors"])?, &errors, object_version(&errors)?)?;
         Ok(selected)
     }
