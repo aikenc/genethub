@@ -431,9 +431,6 @@ pub struct Downloader {
     pub(crate) projection: crate::dataplane::sync::Projection,
     dir: PathBuf,
     state: Mutex<UpdateDownload>,
-    /// Aborted only by finishing. Kept so a second request can tell a running
-    /// fetch from a finished one without racing the state behind it.
-    running: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Downloader {
@@ -442,7 +439,6 @@ impl Downloader {
             projection: Default::default(),
             dir,
             state: Mutex::new(UpdateDownload::Idle),
-            running: Mutex::new(None),
         }
     }
 
@@ -450,18 +446,22 @@ impl Downloader {
         self.state.lock().expect("download state").clone()
     }
 
+    fn publish(&self, mut state: std::sync::MutexGuard<'_, UpdateDownload>, next: UpdateDownload) {
+        *state = next;
+        drop(state);
+        self.projection.invalidate();
+    }
+
     /// Drops the answer without dropping the file. Used by `update.dismiss`.
     pub fn dismiss(&self) {
-        let mut current = self.state.lock().expect("download state");
+        let current = self.state.lock().expect("download state");
         // A fetch in flight is not something a toast can cancel: the request is
         // "stop telling me", and the honest way to stop telling someone about a
         // running download is to let it finish first.
         if matches!(*current, UpdateDownload::Fetching { .. }) {
             return;
         }
-        *current = UpdateDownload::Idle;
-        drop(current);
-        self.projection.invalidate();
+        self.publish(current, UpdateDownload::Idle);
     }
 
     /// Starts fetching `url`, unless something is already happening.
@@ -477,7 +477,7 @@ impl Downloader {
         sha256: &str,
         size: u64,
     ) -> Result<UpdateDownload> {
-        let mut current = self.state.lock().expect("download state");
+        let current = self.state.lock().expect("download state");
         match &*current {
             UpdateDownload::Fetching { .. } => return Ok(current.clone()),
             // Already on disk, and the same build. Handing back `Ready` is what
@@ -495,11 +495,9 @@ impl Downloader {
             received: 0,
             total: None,
         };
-        *current = begun.clone();
-        drop(current);
-        self.projection.invalidate();
+        self.publish(current, begun.clone());
 
-        let handle = tokio::spawn({
+        tokio::spawn({
             let state = state.clone();
             let version = version.to_string();
             let url = url.to_string();
@@ -519,13 +517,9 @@ impl Downloader {
                         }
                     }
                 };
-                *state.updates.state.lock().expect("download state") = settled;
-                *state.updates.running.lock().expect("download task") = None;
-                state.updates.projection.invalidate();
+                state.updates.publish(state.updates.state.lock().expect("download state"), settled);
             }
         });
-        *self.running.lock().expect("download task") = Some(handle);
-
         Ok(begun)
     }
 }
@@ -622,8 +616,7 @@ async fn fetch_installer(
                 received,
                 total,
             };
-            *state.updates.state.lock().expect("download state") = progress;
-            state.updates.projection.invalidate();
+            state.updates.publish(state.updates.state.lock().expect("download state"), progress);
         }
     }
 
@@ -915,6 +908,39 @@ mod tests {
         verify_integrity(123, &digest, 123, &digest).unwrap();
         assert!(verify_integrity(122, &digest, 123, &digest).is_err());
         assert!(verify_integrity(123, &"b".repeat(64), 123, &digest).is_err());
+    }
+
+    #[tokio::test]
+    async fn concurrent_download_actions_share_the_confirmed_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let updates = &state.updates;
+        let mut revisions = updates.projection.subscribe();
+        std::fs::write(&updates.dir, b"blocks creating the download directory").unwrap();
+        // The first attempt fails on the local filesystem before opening the URL.
+        // The second joins it, and dismiss cannot release its in-flight slot.
+        let begun = updates
+            .start(&state, "9.1", "https://example.invalid/installer", &"a".repeat(64), 1)
+            .unwrap();
+        assert!(matches!(begun, UpdateDownload::Fetching { .. }));
+        let confirmed = updates.projection.revision();
+        let joined = updates.start(&state, "9.2", "invalid", "", 0).unwrap();
+        assert_eq!(joined, begun);
+        updates.dismiss();
+        assert_eq!(updates.state(), begun);
+        assert_eq!(updates.projection.revision(), confirmed);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                revisions.changed().await.unwrap();
+                if let UpdateDownload::Failed { version, .. } = updates.state() {
+                    assert_eq!(version, "9.1");
+                    break;
+                }
+            }
+        }).await.unwrap();
+        updates.dismiss();
+        assert_eq!(updates.state(), UpdateDownload::Idle);
     }
 
     #[tokio::test]
