@@ -223,15 +223,7 @@ impl Processes {
         let mut found = Vec::new();
         for (session_id, agent) in agents {
             for row in claimed_by(&census, agent, agent.watched_at.elapsed().as_secs()) {
-                found.push(BackgroundProcess {
-                    workspace_id: None,
-                    service: None,
-                    session_id: session_id.clone(),
-                    pid: row.pid,
-                    parent_pid: row.parent,
-                    command: row.command.clone(),
-                    running_for_seconds: row.running_for_seconds,
-                });
+                found.push(row.observed(session_id.clone(), row.parent));
             }
         }
         // Oldest first: the one that has been running longest is the one most
@@ -267,25 +259,12 @@ impl Processes {
             return Stopped::NotThisSession;
         };
         tracing::info!(session = %session_id, pid, command = %row.command, "ending a process left running");
-        let mut ids = HashSet::from([row.pid]);
-        loop {
-            let before = ids.len();
-            for child in &claimed {
-                if ids.contains(&child.parent) {
-                    ids.insert(child.pid);
-                }
-            }
-            if ids.len() == before {
-                break;
-            }
-        }
-        let owned: Vec<Row> = claimed
+        let ids = descendants(claimed.iter().copied(), row.pid);
+        let owned: Vec<_> = claimed
             .into_iter()
-            .filter(|p| ids.contains(&p.pid))
-            .cloned()
+            .filter(|row| ids.contains(&row.pid))
             .collect();
-        let stopped = terminate_snapshot(&owned).await;
-        self.projection.invalidate();
+        let stopped = self.terminate(&owned).await;
         if stopped {
             Stopped::Yes
         } else {
@@ -302,12 +281,10 @@ impl Processes {
             .await
             .ok_or_else(|| anyhow::anyhow!("process census unavailable; cleanup is unconfirmed"))?;
         let claimed = claimed_by(&before, agent, agent.watched_at.elapsed().as_secs());
-        let owned: Vec<Row> = claimed.iter().map(|row| (*row).clone()).collect();
         // Signal each verified pid, never its whole group: a row still in the
         // Agent's group must not take the Agent down before its own abort
         // protocol runs.
-        terminate_snapshot(&owned).await;
-        self.projection.invalidate();
+        self.terminate(&claimed).await;
         let after = census()
             .await
             .ok_or_else(|| anyhow::anyhow!("process cleanup could not be verified"))?;
@@ -337,20 +314,13 @@ impl Processes {
             );
             return 0;
         };
-        let agents: Vec<Agent> = {
-            let watched = self.agents.read().await;
-            session_ids
-                .iter()
-                .filter_map(|id| watched.get(id).copied())
-                .collect()
-        };
+        let agents = self.owners(session_ids).await;
         let mut owned = Vec::new();
         for agent in agents {
             owned.extend(
                 claimed_by(&census, agent, agent.watched_at.elapsed().as_secs())
                     .into_iter()
-                    .filter(|row| row.group != agent.group)
-                    .cloned(),
+                    .filter(|row| row.group != agent.group),
             );
         }
         let _ = terminate_snapshot(&owned).await;
@@ -359,13 +329,7 @@ impl Processes {
 
     /// Last-resort group kill for sessions abandoned by the shutdown deadline.
     pub(crate) async fn kill_watched_groups(&self, session_ids: &[String]) -> usize {
-        let agents: Vec<Agent> = {
-            let watched = self.agents.read().await;
-            session_ids
-                .iter()
-                .filter_map(|id| watched.get(id).copied())
-                .collect()
-        };
+        let agents = self.owners(session_ids).await;
         let Some(census) = census().await else {
             tracing::warn!(
                 "cannot verify groups for forced shutdown: the operating system did not answer"
@@ -401,14 +365,25 @@ impl Processes {
             return 0;
         };
         let claimed = claimed_by(&census, agent, agent.watched_at.elapsed().as_secs());
-        let owned: Vec<Row> = claimed.into_iter().cloned().collect();
-        let stopped = terminate_snapshot(&owned).await;
-        self.projection.invalidate();
-        if stopped {
-            owned.len()
+        if self.terminate(&claimed).await {
+            claimed.len()
         } else {
             0
         }
+    }
+
+    async fn owners(&self, session_ids: &[String]) -> Vec<Agent> {
+        let watched = self.agents.read().await;
+        session_ids
+            .iter()
+            .filter_map(|id| watched.get(id).copied())
+            .collect()
+    }
+
+    async fn terminate(&self, owned: &[&Row]) -> bool {
+        let stopped = terminate_snapshot(owned).await;
+        self.projection.invalidate();
+        stopped
     }
 }
 
@@ -429,6 +404,20 @@ struct Row {
     group: u32,
     running_for_seconds: u64,
     command: String,
+}
+
+impl Row {
+    fn observed(&self, session_id: String, parent_pid: u32) -> BackgroundProcess {
+        BackgroundProcess {
+            workspace_id: None,
+            service: None,
+            session_id,
+            pid: self.pid,
+            parent_pid,
+            command: self.command.clone(),
+            running_for_seconds: self.running_for_seconds,
+        }
+    }
 }
 
 fn same_process(before: &Row, after: &Row) -> bool {
@@ -458,13 +447,22 @@ fn claimed_by(census: &[Row], agent: Agent, watched_for: u64) -> Vec<&Row> {
         return Vec::new();
     }
 
-    let mut descendants: HashSet<u32> = HashSet::from([agent.pid]);
+    let descendants = descendants(census.iter(), agent.pid);
+    census
+        .iter()
+        .filter(|row| row.pid != agent.pid)
+        .filter(|row| row.group == agent.group || descendants.contains(&row.pid))
+        .collect()
+}
+
+fn descendants<'a>(rows: impl Iterator<Item = &'a Row> + Clone, root: u32) -> HashSet<u32> {
+    let mut descendants = HashSet::from([root]);
     // A parent is always older than its children, so one pass in pid order is
     // not enough — pids wrap. Repeat until nothing new is found; the census is
     // small and this settles in a couple of passes.
     loop {
         let before = descendants.len();
-        for row in census {
+        for row in rows.clone() {
             if descendants.contains(&row.parent) {
                 descendants.insert(row.pid);
             }
@@ -473,11 +471,7 @@ fn claimed_by(census: &[Row], agent: Agent, watched_for: u64) -> Vec<&Row> {
             break;
         }
     }
-    census
-        .iter()
-        .filter(|row| row.pid != agent.pid)
-        .filter(|row| row.group == agent.group || descendants.contains(&row.pid))
-        .collect()
+    descendants
 }
 
 /// Asks the operating system what is running.
@@ -625,7 +619,7 @@ async fn windows_census() -> Option<Vec<Row>> {
 
 /// Only terminate members observed in an owned subtree; never kill the agent's whole group.
 /// Recheck age and command before each signal so a recycled PID is not adopted.
-async fn terminate_snapshot(owned: &[Row]) -> bool {
+async fn terminate_snapshot(owned: &[&Row]) -> bool {
     // There is no observed process to signal or wait for. Checked cleanup
     // callers still obtain a fresh census for newly created descendants.
     if owned.is_empty() {
@@ -703,31 +697,14 @@ pub(crate) async fn registered_trees(
     roots
         .iter()
         .map(|&root| {
-            let mut ids = HashSet::from([root]);
-            loop {
-                let before = ids.len();
-                for row in &current {
-                    if ids.contains(&row.parent) {
-                        ids.insert(row.pid);
-                    }
-                }
-                if before == ids.len() {
-                    break;
-                }
-            }
+            let ids = descendants(current.iter(), root);
             (
                 root,
                 current
                     .iter()
                     .filter(|r| ids.contains(&r.pid))
-                    .map(|row| genehub_proto::BackgroundProcess {
-                        workspace_id: None,
-                        service: None,
-                        session_id: String::new(),
-                        pid: row.pid,
-                        parent_pid: if row.pid == root { 0 } else { row.parent },
-                        command: row.command.clone(),
-                        running_for_seconds: row.running_for_seconds,
+                    .map(|row| {
+                        row.observed(String::new(), if row.pid == root { 0 } else { row.parent })
                     })
                     .collect(),
             )
