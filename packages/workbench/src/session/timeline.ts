@@ -2,7 +2,6 @@ import type { TimelineEvent } from "../protocol/client";
 import type {
   Attachment,
   PermissionRequest,
-  RoundLayer,
   RoundSummary,
   SessionEvent,
   SessionSnapshot,
@@ -71,8 +70,6 @@ export interface TimelineState {
   historyBefore?: string | null;
   historyWindowed?: boolean;
   historyExcerptIds?: string[];
-  /** The trunk index of each round opened so far, by round id. */
-  roundLayers: Record<string, Omit<RoundLayer, "expandedTrunk" | "round">>;
 }
 
 export function emptyTimeline(): TimelineState {
@@ -93,7 +90,6 @@ export function emptyTimeline(): TimelineState {
     fast: null,
     runtimeValues: {},
     rounds: [],
-    roundLayers: {},
   };
 }
 
@@ -155,7 +151,6 @@ export function fromSnapshot(
     pendingPermission,
     ...runtime,
     rounds: snapshot.historyWindowed && previous ? mergeRounds(previous.rounds, rounds) : rounds,
-    roundLayers: previous?.roundLayers ?? {},
   };
 }
 
@@ -163,30 +158,6 @@ export function mergeRounds(previous: RoundSummary[], observed: RoundSummary[]):
   const rounds = new Map(previous.map(round => [round.roundId, round]));
   for (const round of observed) rounds.set(round.roundId, round);
   return [...rounds.values()].sort((a, b) => a.startedAtMs - b.startedAtMs);
-}
-
-/** Adopt one confirmed page without disturbing already-visible older trunks. */
-export function mergeRoundLayer(
-  timeline: TimelineState, page: RoundLayer, before?: string,
-): Partial<Pick<TimelineState, "roundLayers">> {
-  const id = page.round.roundId;
-  const existing = timeline.roundLayers[id];
-  if (before !== undefined && existing?.nextCursor !== before) return {};
-
-  const latest = before === undefined;
-  const previous = existing?.trunks ?? [];
-  const groups = latest ? [previous, page.trunks] : [page.trunks, previous];
-  const trunks = new Map(groups.flat().map(trunk => [trunk.index, trunk]));
-  const olderKept = latest && existing?.trunks[0] && existing.trunks[0].index < (page.trunks[0]?.index ?? 0);
-  return {
-    roundLayers: {
-      ...timeline.roundLayers,
-      [id]: {
-        trunks: [...trunks.values()].sort((a, b) => a.index - b.index),
-        nextCursor: olderKept ? existing?.nextCursor : page.nextCursor,
-      },
-    },
-  };
 }
 
 /**

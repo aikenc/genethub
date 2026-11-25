@@ -341,12 +341,12 @@ describe("the session timeline", () => {
 
   it("keeps process cards already on screen when a reset snapshot has no expanded round", () => {
     const previous = emptyTimeline();
-    previous.roundLayers = {
+    const client = {} as Client;
+    publishHistory(client, "s1", "layers", {
       r1: {
         trunks: [{ index: 0, firstItemId: "a1", blobCount: 2, title: "在做", batches: [] }],
       },
-    };
-    const client = {} as Client;
+    });
     publishHistory(client, "s1", "trunks", {
       "r1:0": {
         summary: { index: 0, firstItemId: "a1", blobCount: 2, title: "在做", batches: [] },
@@ -385,7 +385,7 @@ describe("the session timeline", () => {
       previous,
     );
 
-    expect(state.roundLayers.r1?.trunks).toHaveLength(1);
+    expect(historyFor(client, "s1").layers.r1?.trunks).toHaveLength(1);
     expect(historyFor(client, "s1").trunks["r1:0"]?.summary.title).toBe("在做");
     expect(historyFor(client, "s1").blobs.blob1?.value).toEqual({ text: "kept" });
     expect(state.items).toHaveLength(1);

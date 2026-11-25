@@ -297,7 +297,7 @@ export function TimelineView({
   } | null>(null);
   const rounds = useWorkbench((workbench) => timelineOf(workbench).rounds);
   const bodies = useHistoryObjects(objects => objects.trunks);
-  const roundLayers = useWorkbench((workbench) => timelineOf(workbench).roundLayers);
+  const roundLayers = useHistoryObjects(objects => objects.layers);
   const activeSessionId = useWorkbench((workbench) => workbench.activeSessionId);
   const sessions = useSessions();
   const agents = useAgents();
@@ -418,12 +418,11 @@ export function TimelineView({
   const copySelection = async () => {
     if (!selection || selection.selected.size === 0) return;
     const { messages } = selectedCapsuleInput();
-    const timelineState = timelineOf(useWorkbench.getState());
     const messagesWithGallery = messages.map((message) => {
       if (message.role !== "assistant") return message;
       const turn = contextualTurns.find((block) => block.finalAssistant?.id === message.id);
       if (!turn?.round) return message;
-      const layer = timelineState.roundLayers[turn.round.roundId];
+      const layer = roundLayers[turn.round.roundId];
       if (!layer) return message;
       const trunks = layer.trunks.map((summary) => {
         const detail = bodies[`${turn.round!.roundId}:${summary.index}`];
@@ -1477,7 +1476,7 @@ function contextualizeTurns(
 }
 
 function useRoundGallery(round: RoundSummary, finalSummaryText?: string): BlobOverview[] {
-  const layer = useWorkbench((state) => timelineOf(state).roundLayers[round.roundId]);
+  const layer = useHistoryObjects(objects => objects.layers[round.roundId]);
   const roundTrunks = useHistoryObjects(objects => objects.trunks);
   const loadTrunk = useWorkbench((state) => state.loadTrunk);
   const lastIndex = layer?.trunks.at(-1)?.index;
@@ -1641,7 +1640,7 @@ function RoundProgress({
   liveUsage?: Usage;
   turnStartedAtMs?: number;
 }) {
-  const layer = useWorkbench((state) => timelineOf(state).roundLayers[round.roundId]);
+  const layer = useHistoryObjects(objects => objects.layers[round.roundId]);
   const roundTrunks = useHistoryObjects(objects => objects.trunks);
   const loadRound = useWorkbench((state) => state.loadRound);
 

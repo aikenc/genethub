@@ -1,4 +1,4 @@
-import type { BlobPayload, BlobRef, RoundTrunk, SessionPageRequest, SessionPageResult, SessionSummary, TrunkLocator } from "@genehub/proto";
+import type { BlobPayload, BlobRef, RoundLayer, RoundTrunk, SessionPageRequest, SessionPageResult, SessionSummary, TrunkLocator } from "@genehub/proto";
 import type { RegisteredViews } from "@genehub/proto/sync-types";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { readBlobs, type ActionArgs, type Client, type RegisteredAction } from "./client";
@@ -39,10 +39,11 @@ export function useAction<Name extends RegisteredAction>(client: Client | null, 
 }
 
 type HistoryObjects = {
+  layers: Record<string, Pick<RoundLayer, "trunks" | "nextCursor">>;
   trunks: Record<string, RoundTrunk>;
   blobs: Record<string, BlobPayload>;
 };
-const emptyHistory: HistoryObjects = { trunks: {}, blobs: {} };
+const emptyHistory: HistoryObjects = { layers: {}, trunks: {}, blobs: {} };
 export const historyRecords = sourceRecords<Record<string, HistoryObjects>>({});
 export const historyFor = (client: Client | null, id: string) => historyRecords(client).getState()[id] ?? emptyHistory;
 
@@ -53,20 +54,68 @@ export function publishHistory<K extends keyof HistoryObjects>(
   historyRecords(client).setState({ [id]: { ...current, [kind]: { ...current[kind], ...objects } } });
 }
 
-export async function readTrunkObjects(client: Client, id: string, refs: TrunkLocator[], current: () => boolean) {
-  const before = historyFor(client, id).trunks;
-  const read = await client.readScope<RoundTrunk[]>("round.trunk.read", { sessionId: id, refs });
-  if (!current()) return null;
-  if (!Array.isArray(read) || read.length !== refs.length || read.some((trunk, index) => trunk.summary.index !== refs[index]?.trunkIndex)) {
-    throw new Error("设备未返回完整的轮次记录");
-  }
-  const latest = historyFor(client, id).trunks;
-  const entries = read.map((trunk, index) => {
-    const key = `${refs[index]!.roundId}:${trunk.summary.index}`;
-    return [key, latest[key] !== before[key] ? latest[key] ?? trunk : trunk] as const;
+// Limit history exchange pressure independently for each authenticated source.
+const sourceReads = new WeakMap<Client, Promise<unknown>>();
+function readSourceObjects<T>(client: Client, read: () => Promise<T>): Promise<T> {
+  const pending = (sourceReads.get(client) ?? Promise.resolve()).then(read, read);
+  sourceReads.set(client, pending.catch(() => undefined));
+  return pending;
+}
+
+export function confirmRoundPage(client: Client, sessionId: string, page: RoundLayer, cursor?: string) {
+  const id = page.round.roundId;
+  const current = historyFor(client, sessionId);
+  const previous = current.layers[id];
+  if (cursor !== undefined && previous?.nextCursor !== cursor) return;
+  const prior = previous?.trunks ?? [];
+  const ordered = cursor === undefined ? [...prior, ...page.trunks] : [...page.trunks, ...prior];
+  const trunks = new Map(ordered.map(trunk => [trunk.index, trunk]));
+  const retainCursor = cursor === undefined && prior[0] && prior[0].index < (page.trunks[0]?.index ?? 0);
+  const body = cursor === undefined && page.expandedTrunk;
+  historyRecords(client).setState({ [sessionId]: {
+    ...current,
+    layers: { ...current.layers, [id]: {
+      trunks: [...trunks.values()].sort((a, b) => a.index - b.index),
+      nextCursor: retainCursor ? previous?.nextCursor : page.nextCursor,
+    } },
+    trunks: body ? { ...current.trunks, [`${id}:${body.summary.index}`]: body } : current.trunks,
+  } });
+}
+
+export function readRoundPage(client: Client, sessionId: string, roundId: string, current: () => boolean, cursor?: string, limit = 20) {
+  return readSourceObjects(client, async () => {
+    if (!current()) return;
+    const before = historyFor(client, sessionId).layers;
+    if (cursor !== undefined && before[roundId]?.nextCursor !== cursor) return;
+    const page = await client.readScope<RoundLayer>("round.trunk.list", { sessionId, roundId, cursor, limit });
+    const id = page.round.roundId;
+    if (current() && (roundId === "latest" || id === roundId) &&
+        (cursor !== undefined || historyFor(client, sessionId).layers[id] === before[id])) {
+      confirmRoundPage(client, sessionId, page, cursor);
+      return page;
+    }
   });
-  publishHistory(client, id, "trunks", Object.fromEntries(entries));
-  return entries.map(([, trunk]) => trunk);
+}
+
+export function readTrunkObjects(client: Client, id: string, refs: TrunkLocator[], current: () => boolean, missingOnly = false) {
+  return readSourceObjects(client, async () => {
+    if (!current()) return null;
+    const before = historyFor(client, id).trunks;
+    if (missingOnly) refs = refs.filter(ref => !before[`${ref.roundId}:${ref.trunkIndex}`]);
+    if (!refs.length) return [];
+    const read = await client.readScope<RoundTrunk[]>("round.trunk.read", { sessionId: id, refs });
+    if (!current()) return null;
+    if (!Array.isArray(read) || read.length !== refs.length || read.some((trunk, index) => trunk.summary.index !== refs[index]?.trunkIndex)) {
+      throw new Error("设备未返回完整的轮次记录");
+    }
+    const latest = historyFor(client, id).trunks;
+    const entries = read.map((trunk, index) => {
+      const key = `${refs[index]!.roundId}:${trunk.summary.index}`;
+      return [key, latest[key] !== before[key] ? latest[key] ?? trunk : trunk] as const;
+    });
+    publishHistory(client, id, "trunks", Object.fromEntries(entries));
+    return entries.map(([, trunk]) => trunk);
+  });
 }
 
 export async function readBlobObjects(client: Client, id: string, refs: BlobRef[], current: () => boolean) {
@@ -77,13 +126,13 @@ export async function readBlobObjects(client: Client, id: string, refs: BlobRef[
 }
 
 /** Advance opaque continuations without permitting a cycle. */
-export async function* readPages<Page extends { nextCursor: string | null }>(read: (cursor: string | null) => Promise<Page>, stopAtRepeated = false) {
+export async function* readPages<Page extends { nextCursor?: string | null }>(read: (cursor: string | null) => Promise<Page>, stopAtRepeated = false) {
   const visited = new Set<string>();
   let cursor: string | null = null;
   do {
     const page = await read(cursor);
     yield page;
-    cursor = page.nextCursor;
+    cursor = page.nextCursor ?? null;
     if (cursor && visited.has(cursor)) {
       if (stopAtRepeated) return;
       throw new Error("会话分页游标未推进。");

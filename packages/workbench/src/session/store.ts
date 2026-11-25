@@ -14,7 +14,6 @@ import type {
   PermissionOutcome,
   BlobPayload,
   BlobRef,
-  RoundLayer,
   RoundTrunk,
   TrunkLocator,
   SessionSnapshot,
@@ -42,7 +41,7 @@ import {
 } from "../location/locator";
 import type { AddressScope } from "../location/workbench";
 import type { ActionArgs, Client, ConnectionState } from "../protocol/client";
-import { historyFor, historyRecords, publishHistory, readBlobObjects, readPages, readSessionPages, readTrunkObjects, useScope } from "../protocol/scopes";
+import { confirmRoundPage, historyFor, historyRecords, readBlobObjects, readPages, readRoundPage, readSessionPages, readTrunkObjects, useScope } from "../protocol/scopes";
 import { catalogSourceSnapshot, observeCatalogSource, readCatalogSource, sessionObject, type MachineSummary } from "../workspace/directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
@@ -69,7 +68,6 @@ import {
   insertHistoryPage,
   fromSnapshot,
   runtimeFields,
-  mergeRoundLayer,
   mergeRounds,
   type PendingMessage,
   type TimelineState,
@@ -540,16 +538,8 @@ function endsATurn(type: SessionEvent["type"]): boolean {
   return type === "turnCompleted" || type === "turnFailed" || type === "turnCanceled";
 }
 
-/** The reconnect sentence this store put on screen, while it is still true. */
-let reconnectNotice: string | null = null;
-
-/**
- * The connection-loss sentence put on screen by a request that died with the
- * socket. It reports a condition, not an event: once the connection is back
- * and the timeline has resynchronised, the loss it describes no longer
- * exists, and leaving the banner up only teaches people to ignore banners.
- */
-let connectionLossNotice: string | null = null;
+// Only the notice installed by the current source can be withdrawn on recovery.
+const recoveryNotices = new WeakMap<Setter, string>();
 
 /**
  * The message of an error that is a dropped connection speaking, or null for
@@ -570,27 +560,14 @@ function connectionLossMessage(error: unknown): string | null {
  */
 function reportError(set: Setter, error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
-  if (connectionLossMessage(error)) connectionLossNotice = message;
+  if (connectionLossMessage(error)) recoveryNotices.set(set, message);
   set({ notice: message });
 }
 
-let roundReads: Promise<unknown> = Promise.resolve();
-
-// Serialise page and body reads so mounting old rounds cannot overflow the inbound queue.
-function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
-  const next = roundReads.then(work, work);
-  roundReads = next.catch(() => undefined);
-  return next;
-}
-
-function applyRoundLayer(client: Client, sessionId: string, set: Setter, layer: RoundLayer, before?: string): void {
-  const trunk = before === undefined && layer.expandedTrunk;
-  if (trunk) publishHistory(client, sessionId, "trunks", { [`${layer.round.roundId}:${trunk.summary.index}`]: trunk });
-  patchTimeline(sessionId, set, timeline => ({
-    ...mergeRoundLayer(timeline, layer, before),
-    ...(before === undefined ? { rounds: mergeRounds(timeline.rounds, [layer.round]) } : {}),
-  }));
-}
+const clearedSessionContent = {
+  sessionReceipts: {}, activeSessionId: null, activeWorkspaceId: null, sessionTimelines: {},
+  tabs: [], activeTabId: null, previewFloat: null, draft: null, forwardDraft: null, preferenceEdit: null,
+};
 
 function createMachineStore() {
 let attachedListeners: (() => void)[] = [];
@@ -599,6 +576,11 @@ let selectedSessionLoad: { client: Client; sessionId: string; controller: AbortC
 function discardSubscriptions(client: Client | null, tabs: WorkbenchTab[]): void {
   if (client) historyRecords(client).setState(state => omitMany(state, tabTimelineKeys(tabs)), true);
   if (selectedSessionLoad?.client === client && tabs.some(tab => tab.sessionId === selectedSessionLoad?.sessionId)) releaseSelection();
+}
+
+function discardSource(client: Client): void {
+  releaseSelection();
+  historyRecords(client).setState({}, true);
 }
 
 function releaseSelection(): void {
@@ -613,27 +595,18 @@ return create<WorkbenchState>((set, get) => ({
   hiddenAgentRequests: [],
   agentConfig: null,
   repairingAgentIds: [],
-  activeWorkspaceId: null,
-  sessionReceipts: {},
+  ...clearedSessionContent,
   includeArchived: false,
-  activeSessionId: null,
-  draft: null,
   addressScope: "machine",
-  tabs: [],
-  activeTabId: null,
   rightPanel: null,
-  previewFloat: null,
-  sessionTimelines: {},
   tabLimit: 16,
   notice: null,
   interfaceLogs: [],
   restoreDraft: null,
   composerDraftInserts: [],
-  forwardDraft: null,
 
   completionNotice: null,
   claim: null,
-  preferenceEdit: null,
   log: null,
   update: null,
   appUpdate: null,
@@ -642,31 +615,23 @@ return create<WorkbenchState>((set, get) => ({
 
   detach(client) {
     if (get().client !== client) return;
-    get().pauseSessionBody();
+    discardSource(client);
     for (const stop of attachedListeners) stop();
     attachedListeners = [];
-    historyRecords(client).setState({}, true);
     set({ client: null, connection: "connecting", preferenceEdit: null });
   },
   async attach(client) {
     if (get().client) get().detach(get().client!);
-    reconnectNotice = null;
-    connectionLossNotice = null;
+    recoveryNotices.delete(set);
     set({ client, connection: client.connectionState, notice: null,
-      activeWorkspaceId: null, activeSessionId: null, draft: null,
-      tabs: [], activeTabId: null, sessionTimelines: {},
-      rightPanel: null, previewFloat: null, forwardDraft: null,
-      preferenceEdit: null, claim: null,
+      ...clearedSessionContent, rightPanel: null, claim: null,
       update: null, appUpdate: null, updating: false, appUpdating: false,
       completionNotice: null,
-      sessionReceipts: {},
       hiddenAgentRequests: [], repairingAgentIds: [], agentConfig: null });
     attachedListeners.push(observeCatalogSource(client, row => {
       if (get().client !== client || row.state !== "denied") return;
-      historyRecords(client).setState({}, true);
-      get().pauseSessionBody();
-      set({ sessionReceipts: {}, activeSessionId: null, activeWorkspaceId: null, sessionTimelines: {},
-        tabs: [], activeTabId: null, previewFloat: null, draft: null, forwardDraft: null, preferenceEdit: null,
+      discardSource(client);
+      set({ ...clearedSessionContent,
         hiddenAgentRequests: client.watchScope("agent-requests").snapshot()?.map(request => agentRequestKey(request.agentId, request.id)) ?? [] });
     }));
     let wasReady = false;
@@ -678,10 +643,8 @@ return create<WorkbenchState>((set, get) => ({
       // it, instead of leaving a spinner and a guess about ports.
       if (connection === "closed" && client.failure) {
         const denied = ["unauthorized", "unauthenticated", "forbidden"].includes(client.failure.code);
-        if (denied) historyRecords(client).setState({}, true);
-        set({ notice: client.failure.message, ...(denied ? { sessionReceipts: {}, activeSessionId: null,
-          activeWorkspaceId: null, draft: null, tabs: [], activeTabId: null,
-          sessionTimelines: {}, previewFloat: null } : {}) });
+        if (denied) discardSource(client);
+        set({ notice: client.failure.message, ...(denied ? clearedSessionContent : {}) });
       }
       // A reconnect on its own is routine and worth no words. One the far side
       // explained is not: that sentence is the only account anyone will ever
@@ -689,8 +652,9 @@ return create<WorkbenchState>((set, get) => ({
       if (connection === "reconnecting") {
         const closed = client.lastCloseReason;
         if (closed?.reason) {
-          reconnectNotice = `连接被断开（${closed.code ?? "?"} ${closed.reason}），正在重连`;
-          set({ notice: reconnectNotice });
+          const notice = `连接被断开（${closed.code ?? "?"} ${closed.reason}），正在重连`;
+          recoveryNotices.set(set, notice);
+          set({ notice });
         }
       }
       // Once the socket is back, a banner still saying "正在重连" is no longer
@@ -703,16 +667,9 @@ return create<WorkbenchState>((set, get) => ({
         // The Agent view supplies the initial inventory.
         if (wasReady) void get().refreshAgents();
         wasReady = true;
-        if (reconnectNotice) {
-          const stale = reconnectNotice;
-          reconnectNotice = null;
-          set((state) => (state.notice === stale ? { notice: null } : {}));
-        }
-        if (connectionLossNotice) {
-          const stale = connectionLossNotice;
-          connectionLossNotice = null;
-          set((state) => (state.notice === stale ? { notice: null } : {}));
-        }
+        const stale = recoveryNotices.get(set);
+        recoveryNotices.delete(set);
+        if (stale) set(state => state.notice === stale ? { notice: null } : {});
       }
     }));
     attachedListeners.push(client.watchScope("settings").subscribe(() => {
@@ -1038,7 +995,9 @@ return create<WorkbenchState>((set, get) => ({
           if (ownsSelection()) reportError(set, problem);
         } };
         const stopRound = source.watchScope("round.latest", options).subscribe(layer => {
-          if (ownsSelection() && layer) applyRoundLayer(client, sessionId, set, layer);
+          if (!ownsSelection() || !layer) return;
+          confirmRoundPage(client, sessionId, layer);
+          patchTimeline(sessionId, set, timeline => ({ rounds: mergeRounds(timeline.rounds, [layer.round]) }));
         });
         const stopSummary = source.watchScope("session.summary", options).subscribe(summary => {
           if (!ownsSelection()) return;
@@ -1097,22 +1056,17 @@ return create<WorkbenchState>((set, get) => ({
   async loadRound(roundId, cursor) {
     const { activeSessionId: sessionId, client } = get();
     if (!sessionId || !client) return;
-    return oneAtATime(async () => {
-      if (get().client !== client || get().activeSessionId !== sessionId ||
-          (cursor && timelineOf(get(), sessionId).roundLayers[roundId]?.nextCursor !== cursor)) return;
-      const layer = await client.readScope<RoundLayer>("round.trunk.list", { sessionId, roundId, cursor, limit: 20 });
-      if (mayCacheHistory(get, client, sessionId) && (cursor === undefined || layer.round.roundId === roundId)) applyRoundLayer(client, sessionId, set, layer, cursor);
-    });
+    const page = await readRoundPage(client, sessionId, roundId,
+      () => mayCacheHistory(get, client, sessionId) && get().activeSessionId === sessionId, cursor);
+    if (page && cursor === undefined && mayCacheHistory(get, client, sessionId)) patchTimeline(sessionId, set,
+      timeline => ({ rounds: mergeRounds(timeline.rounds, [page.round]) }));
   },
 
   async loadTrunk(roundId, trunkIndex) {
     const { activeSessionId: sessionId, client } = get();
     if (!sessionId || !client) return;
-    return oneAtATime(async () => {
-      if (get().client !== client || get().activeSessionId !== sessionId ||
-          historyFor(client, sessionId).trunks[`${roundId}:${trunkIndex}`]) return;
-      await readTrunkObjects(client, sessionId, [{ roundId, trunkIndex }], () => mayCacheHistory(get, client, sessionId) && get().activeSessionId === sessionId);
-    });
+    await readTrunkObjects(client, sessionId, [{ roundId, trunkIndex }],
+      () => mayCacheHistory(get, client, sessionId) && get().activeSessionId === sessionId, true);
   },
 
   restoreStrip(tokens) {
@@ -1361,28 +1315,18 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   async removeSessionDrafts(drafts) {
-    const sessionId = get().activeSessionId;
+    const { activeSessionId: sessionId, client } = get();
     if (!sessionId) return false;
-    try {
-      const versions = Object.fromEntries(drafts.map(({ id, version }) => [id, version]));
-      await require_(get().client).act("session.drafts.edit", { sessionId, operation: "remove", versions });
-      return true;
-    } catch (error) {
-      reportError(set, error);
-      return false;
-    }
+    const versions = Object.fromEntries(drafts.map(({ id, version }) => [id, version]));
+    return await asked(set, () =>
+      require_(client).act("session.drafts.edit", { sessionId, operation: "remove", versions })) !== undefined;
   },
 
   async consumePreviewAnnotations(ids) {
-    const sessionId = get().activeSessionId;
-    if (!sessionId || ids.length === 0) return false;
-    try {
-      await require_(get().client).act("session.previewAnnotations.edit", { sessionId, operation: "remove", ids });
-      return true;
-    } catch (error) {
-      reportError(set, error);
-      return false;
-    }
+    const { activeSessionId: sessionId, client } = get();
+    if (!sessionId || !ids.length) return false;
+    return await asked(set, () =>
+      require_(client).act("session.previewAnnotations.edit", { sessionId, operation: "remove", ids })) !== undefined;
   },
 
   async updateSessionDraft({ version, ...draft }, videoFiles = [], files = []) {

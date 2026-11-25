@@ -1,11 +1,11 @@
-import { historyFor, publishHistory } from "../protocol/scopes";
+import { confirmRoundPage, historyFor, publishHistory } from "../protocol/scopes";
 import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import type { TimelineUpdate } from "../protocol/client";
 import { fixtureTimeline } from "../fixtures/timeline";
 import { normalizeAgentPreferences, resolveTagRoute } from "./capability-preferences";
 import { fixtureAgentInventory, publishWorkspaceFixture, setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
 import { fixtureSessionPage } from "../protocol/fake-socket";
-import type { AgentInfo, AgentSelectionPreferences, RoundTrunk, SessionSnapshot, SessionSummary, WorkspaceInfo } from "@genehub/proto";
+import type { AgentInfo, AgentSelectionPreferences, RoundLayer, RoundTrunk, SessionSnapshot, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Client } from "../protocol/client";
@@ -2156,9 +2156,6 @@ describe("asking the machine about rounds", () => {
     const timeline = {
       ...emptyTimeline(),
       rounds: [round],
-      roundLayers: {
-        r1: { trunks: [trunk(2)], nextCursor: "before:2" },
-      },
     };
     const client = {
       readScope: async (_scope: string, query: { cursor?: string }) => query.cursor
@@ -2171,16 +2168,38 @@ describe("asking the machine about rounds", () => {
       sessionTimelines: { s1: timeline },
     });
 
+    publishHistory(client, "s1", "layers", { r1: { trunks: [trunk(2)], nextCursor: "before:2" } });
+
     const loadOlder = () => useWorkbench.getState().loadRound("r1", "before:2");
     await Promise.all([loadOlder(), loadOlder()]);
-    expect(timelineOf(useWorkbench.getState()).roundLayers.r1?.trunks.map(({ index }) => index)).toEqual([0, 1, 2]);
+    expect(historyFor(client, "s1").layers.r1?.trunks.map(({ index }) => index)).toEqual([0, 1, 2]);
 
     await useWorkbench.getState().loadRound("latest");
 
-    expect(timelineOf(useWorkbench.getState()).roundLayers.r1?.trunks.map(({ index }) => index)).toEqual(
+    expect(historyFor(client, "s1").layers.r1?.trunks.map(({ index }) => index)).toEqual(
       [0, 1, 2, 3],
     );
-    expect(timelineOf(useWorkbench.getState()).roundLayers.r1?.nextCursor).toBeUndefined();
+    expect(historyFor(client, "s1").layers.r1?.nextCursor).toBeUndefined();
+  });
+
+  it("does not let a slow first page replace the confirmed round observation", async () => {
+    let reply!: (layer: RoundLayer) => void;
+    const client = {
+      readScope: () => new Promise<RoundLayer>(resolve => { reply = resolve; }),
+    } as unknown as Client;
+    const round: RoundLayer["round"] = {
+      roundId: "r1", userItemId: "u1", startedAtMs: 1, endedAtMs: 2, outcome: "completed", trunkCount: 1,
+    };
+    const trunk = { index: 0, firstItemId: "t0", title: "confirmed", blobCount: 0, batches: [] };
+    useWorkbench.setState({ client, activeSessionId: "s1", connection: "ready" });
+
+    const pending = useWorkbench.getState().loadRound("r1");
+    await Promise.resolve();
+    confirmRoundPage(client, "s1", { round, trunks: [trunk] });
+    reply({ round: { ...round, outcome: "running" }, trunks: [{ ...trunk, title: "stale" }] });
+    await pending;
+
+    expect(historyFor(client, "s1").layers.r1?.trunks).toEqual([trunk]);
   });
 
   it("keeps the open trunk body when a live summary changes", async () => {
@@ -2216,7 +2235,6 @@ describe("asking the machine about rounds", () => {
     const timeline = {
       ...emptyTimeline(),
       rounds: [round],
-      roundLayers: { r1: { trunks: [summary] } },
     };
     const client = {
       readScope: async () => ({ round, trunks: [nextSummary] }),
@@ -2226,11 +2244,12 @@ describe("asking the machine about rounds", () => {
       activeSessionId: "s1",
       sessionTimelines: { s1: timeline },
     });
+    publishHistory(client, "s1", "layers", { r1: { trunks: [summary] } });
     publishHistory(client, "s1", "trunks", { "r1:0": detail });
 
     await useWorkbench.getState().loadRound("latest");
 
-    expect(timelineOf(useWorkbench.getState()).roundLayers.r1?.trunks[0]).toEqual(nextSummary);
+    expect(historyFor(client, "s1").layers.r1?.trunks[0]).toEqual(nextSummary);
     expect(historyFor(client, "s1").trunks["r1:0"]).toEqual(detail);
   });
 
@@ -2255,7 +2274,6 @@ describe("asking the machine about rounds", () => {
     const timeline = {
       ...emptyTimeline(),
       rounds: [running],
-      roundLayers: { r1: { trunks: [summary] } },
     };
     const client = {
       readScope: async () => ({ round: settled, trunks: [{ ...summary, durationMs: 8 }] }),
@@ -2265,6 +2283,7 @@ describe("asking the machine about rounds", () => {
       activeSessionId: "s1",
       sessionTimelines: { s1: timeline },
     });
+    publishHistory(client, "s1", "layers", { r1: { trunks: [summary] } });
     publishHistory(client, "s1", "trunks", { "r1:0": detail });
 
     await useWorkbench.getState().loadRound("latest");
@@ -2317,9 +2336,8 @@ describe("asking the machine about rounds", () => {
 
     await useWorkbench.getState().loadRound("r1");
 
-    const timeline = timelineOf(useWorkbench.getState());
     expect(historyFor(client, "s1").trunks["r1:0"]).toEqual(expanded);
-    expect(timeline.roundLayers.r1).not.toHaveProperty("expandedTrunk");
+    expect(historyFor(client, "s1").layers.r1).not.toHaveProperty("expandedTrunk");
   });
 
   function counting() {
@@ -2828,6 +2846,7 @@ describe("batch content reads", () => {
     } as unknown as Client;
     useWorkbench.setState({ client, connection: "ready" });
     const pending = useWorkbench.getState().fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }]);
+    await Promise.resolve();
     const current = { summary: { index: 0, firstItemId: "i0", title: "confirmed", blobCount: 0, batches: [] }, batches: [] };
     publishHistory(client, "s1", "trunks", { "r1:0": current });
     reply([TRUNK]);
@@ -2844,6 +2863,7 @@ describe("batch content reads", () => {
     const next = {} as Client;
     useWorkbench.setState({ client, connection: "ready" });
     const pending = useWorkbench.getState().fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }]);
+    await Promise.resolve();
     useWorkbench.setState({ client: next });
     reply([TRUNK]);
 

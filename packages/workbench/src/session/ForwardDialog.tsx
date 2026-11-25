@@ -1,4 +1,4 @@
-import type { RoundLayer, RoundSummary, RoundTrunkSummary, SessionSummary } from "@genehub/proto";
+import type { RoundSummary, SessionSummary } from "@genehub/proto";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -20,6 +20,7 @@ import {
   type ForwardSource,
 } from "./forwardCapsule";
 import { useSessions, useAgentPreferences, useAgents, useWorkbench, useWorkspaces } from "./store";
+import { historyFor, readPages, readRoundPage } from "../protocol/scopes";
 import type { ForwardController } from "./TimelineView";
 
 const BUDGET_LABELS: Record<number, string> = {
@@ -175,25 +176,28 @@ export function ForwardDialog({
   // is pure, so a change is a fresh assembly, not a patch of the last one.
   useEffect(() => {
     if (!client) return;
-    let cancelled = false;
+    const cancel = new AbortController();
+    const sessionId = stableSource.sessionId;
+    const current = () => {
+      const state = useWorkbench.getState();
+      return !cancel.signal.aborted && state.client === client && state.activeSessionId === sessionId && state.connection !== "closed";
+    };
     setBuilding(true);
     setProblem(null);
     void (async () => {
       try {
-        const layers: CapsuleData["layers"] = {};
-        for (const round of stableRounds) {
-          const trunks: RoundTrunkSummary[] = [];
-          let cursor: string | null = null;
-          do {
-            const layer: RoundLayer = await client.readScope<RoundLayer>(
-              "round.trunk.list", { sessionId: stableSource.sessionId, roundId: round.roundId, cursor, limit: 100 },
-            );
-            trunks.push(...layer.trunks);
-            cursor = layer.nextCursor ?? null;
-          } while (cursor);
-          layers[round.roundId] = trunks;
+        for (const { roundId } of stableRounds) {
+          const layer = () => historyFor(client, sessionId).layers[roundId];
+          if (layer() && !layer()?.nextCursor) continue;
+          for await (const _ of readPages(async cursor => {
+            await readRoundPage(client, sessionId, roundId, current, cursor ?? layer()?.nextCursor ?? undefined, 100);
+            return layer() ?? {};
+          })) {
+            if (!current()) return;
+          }
         }
-        const data: CapsuleData = { layers, trunks: {}, blobs: {} };
+        const layers: CapsuleData["layers"] = Object.fromEntries(stableRounds.map(({ roundId }) =>
+          [roundId, historyFor(client, sessionId).layers[roundId]?.trunks ?? []]));
         const options = {
           budgetTokens: budget,
           includeToolDetails,
@@ -201,34 +205,22 @@ export function ForwardDialog({
           sourceAccessible: true,
         };
         for (let iteration = 0; iteration < MAX_FILL_ITERATIONS; iteration += 1) {
-          const current = buildForwardCapsule(stableSource, stableMessages, stableRounds, data, options);
-          if (cancelled) return;
-          setBuilt(current);
-          const { trunks: wantedTrunks, blobs: wantedBlobs } = current.wanted;
-          if (wantedTrunks.length === 0 && wantedBlobs.length === 0) break;
-          if (wantedTrunks.length > 0) {
-            const fetched = await fetchTrunkDetails(stableSource.sessionId, wantedTrunks);
-            if (!fetched) break;
-            for (const [index, trunk] of fetched.entries()) {
-              const ref = wantedTrunks[index];
-              if (ref) data.trunks[`${ref.roundId}:${trunk.summary.index}`] = trunk;
-            }
-          }
-          if (wantedBlobs.length > 0) {
-            const fetched = await fetchBlobPayloads(stableSource.sessionId, wantedBlobs);
-            if (!fetched) break;
-            for (const payload of fetched) data.blobs[payload.id] = payload;
-          }
+          if (!current()) return;
+          const capsule = buildForwardCapsule(stableSource, stableMessages, stableRounds,
+            { ...historyFor(client, sessionId), layers }, options);
+          setBuilt(capsule);
+          const { trunks, blobs } = capsule.wanted;
+          if (!trunks.length && !blobs.length) break;
+          if (trunks.length && !await fetchTrunkDetails(sessionId, trunks)) break;
+          if (current() && blobs.length && !await fetchBlobPayloads(sessionId, blobs)) break;
         }
       } catch (error) {
-        if (!cancelled) setProblem(error instanceof Error ? error.message : String(error));
+        if (!cancel.signal.aborted) setProblem(error instanceof Error ? error.message : String(error));
       } finally {
-        if (!cancelled) setBuilding(false);
+        if (!cancel.signal.aborted) setBuilding(false);
       }
     })();
-    return () => {
-      cancelled = true;
-    };
+    return () => cancel.abort();
   }, [client, stableSource, stableMessages, stableRounds, budget, includeToolDetails, includeBlobBodies, fetchTrunkDetails, fetchBlobPayloads]);
 
   useEffect(() => {
