@@ -2069,12 +2069,12 @@ impl Store {
         include_archived: bool,
         before: Option<SummaryOrder>,
         limit: usize,
-    ) -> Result<Vec<SessionMeta>> {
+    ) -> Result<Vec<Arc<SessionMeta>>> {
         self.check_catalog_scope(workspace).await?;
         let cache = self.catalog()?;
         cache.check_scope(workspace, true)?;
         Ok(cache.metadata_rows(workspace, include_archived, before)
-            .take(limit).map(|meta| (**meta).clone()).collect())
+            .take(limit).cloned().collect())
     }
 
     pub(super) async fn activity_metadata(
@@ -2082,7 +2082,7 @@ impl Store {
         workspace: Option<&str>,
         live: Vec<CatalogSessionRef>,
         strict: bool,
-    ) -> Result<Vec<SessionMeta>> {
+    ) -> Result<Vec<Arc<SessionMeta>>> {
         self.check_catalog_scope(workspace).await?;
         // The existing projection cache observes each home once. No history
         // row is projected just to discover which sessions have obligations.
@@ -2119,8 +2119,7 @@ impl Store {
         }
         let mut rows: Vec<_> = keys.iter()
             .filter(|key| workspace.is_none_or(|id| id == key.workspace_id))
-            .filter_map(|key| cache.objects.get(key))
-            .map(|meta| (**meta).clone())
+            .filter_map(|key| cache.objects.get(key).cloned())
             .collect();
         rows.sort_by(|a, b| {
             (b.updated_at_ms, &b.id, &b.workspace_id).cmp(&(

@@ -1812,7 +1812,7 @@ impl SessionManager {
 
     async fn project_catalog_row(&self, meta: &SessionMeta, repair_title: bool) -> Result<genehub_proto::CatalogSessionRow> {
         let mut repaired;
-        let meta = if repair_title {
+        let meta = if repair_title && !meta.title_locked && meta.title.as_deref().is_some_and(is_catalog_noise_title) {
             repaired = meta.clone();
             self.store.repair_catalog_noise_title(&mut repaired, None);
             &repaired
@@ -1911,11 +1911,11 @@ impl SessionManager {
         .await
     }
 
-    pub(super) async fn activity_metadata(
+    async fn activity_metadata(
         &self,
         workspace: Option<&str>,
         strict: bool,
-    ) -> Result<Vec<SessionMeta>> {
+    ) -> Result<Vec<Arc<SessionMeta>>> {
         let lives: Vec<_> = self.sessions.read().await.values().cloned().collect();
         let mut ids = Vec::new();
         for live in lives {
@@ -1950,7 +1950,7 @@ impl SessionManager {
         use genehub_proto::CatalogSessionRef;
         use crate::dataplane::sync::Selection;
         let activity = self.activity_metadata(None, false).await?;
-        let wanted = activity.iter().map(SessionMeta::catalog_ref).collect();
+        let wanted = activity.iter().map(|meta| meta.catalog_ref()).collect();
         let mut known = Vec::new();
         for (raw, version) in keys {
             let parts: Vec<String> = serde_json::from_str(raw)?;
