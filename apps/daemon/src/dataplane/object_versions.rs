@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::ops::Bound::{Excluded, Unbounded};
@@ -9,7 +10,10 @@ const REMOVALS_KEPT: usize = 4096;
 
 pub(crate) fn object_version(value: &impl serde::Serialize) -> Result<String> {
     let canonical = serde_json::to_value(value)?;
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&canonical)?)))
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&canonical)?)
+    ))
 }
 
 /// Published objects with a revision index and bounded deletion history.
@@ -53,7 +57,10 @@ pub(crate) fn continuation(raw: &str) -> Result<(&str, u64)> {
 }
 
 impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
-    pub(crate) fn get(&self, key: &K) -> Option<&V> {
+    pub(crate) fn get<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
         self.latest.get(key).map(|(_, _, value)| value)
     }
 
@@ -80,15 +87,23 @@ impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
     }
 
     pub(crate) fn touch(&mut self, key: K) {
-        if let Some((revision, _, _)) = self.latest.get_mut(&key) {
-            self.revision += 1;
-            self.order.remove(revision);
-            self.order.insert(self.revision, key);
-            *revision = self.revision;
-        }
+        self.edit(&key);
     }
 
-    pub(crate) fn window(&self, before: Option<S>) -> impl DoubleEndedIterator<Item = &V> {
+    pub(crate) fn edit(&mut self, key: &K) -> Option<&mut V> {
+        let (revision, _, value) = self.latest.get_mut(key)?;
+        self.revision += 1;
+        self.order.remove(revision);
+        self.order.insert(self.revision, key.clone());
+        *revision = self.revision;
+        Some(value)
+    }
+
+    pub(crate) fn ordered(&self) -> impl DoubleEndedIterator<Item = &V> + Clone {
+        self.window(None).rev()
+    }
+
+    pub(crate) fn window(&self, before: Option<S>) -> impl DoubleEndedIterator<Item = &V> + Clone {
         let end = before.map(Excluded).unwrap_or(Unbounded);
         self.sorted
             .range((Unbounded, end))
@@ -98,13 +113,18 @@ impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
 
     pub(crate) fn remove(&mut self, key: K) {
         self.revision += 1;
-        if let Some((previous, sort, _)) = self.latest.remove(&key) {
-            self.order.remove(&previous);
-            self.sorted.remove(&sort);
-        }
+        self.evict(&key);
         self.removals.push_back((self.revision, key));
         if self.removals.len() > REMOVALS_KEPT {
             self.floor = self.removals.pop_front().expect("retained removal").0;
+        }
+    }
+
+    /// Drops a transient value that never entered a persistent change stream.
+    pub(crate) fn evict(&mut self, key: &K) {
+        if let Some((previous, sort, _)) = self.latest.remove(key) {
+            self.order.remove(&previous);
+            self.sorted.remove(&sort);
         }
     }
 
@@ -186,6 +206,14 @@ impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
     }
 }
 
+impl<K: Clone + Eq + Hash, V: Clone> ObjectRows<K, u64, V> {
+    /// Updates an existing object in place in the original insertion order.
+    pub(crate) fn append(&mut self, key: K, value: V) {
+        let position = self.sort_key(&key).copied().unwrap_or(self.revision);
+        self.put(key, position, value);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +235,25 @@ mod tests {
         );
         rows.remove("second");
         assert_eq!(rows.window(None).copied().collect::<Vec<_>>(), ["new"]);
+    }
+
+    #[test]
+    fn updates_keep_the_insert_position_and_transient_rows_leave_no_removal() {
+        let mut rows = ObjectRows::default();
+        rows.append("prompt", "original");
+        rows.append("assistant", "partial");
+        rows.append("prompt", "updated");
+        *rows.edit(&"assistant").unwrap() = "complete";
+
+        assert_eq!(
+            rows.ordered().copied().collect::<Vec<_>>(),
+            ["updated", "complete"]
+        );
+        let current = rows.page(None, 10, |_| true);
+        rows.append("tool", "transient");
+        rows.evict(&"tool");
+        let resumed = rows.page(Some(continuation(&current.cursor).unwrap()), 10, |_| true);
+        assert!(resumed.changed.is_empty() && resumed.removed.is_empty());
     }
 
     #[test]

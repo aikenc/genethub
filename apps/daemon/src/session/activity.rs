@@ -17,7 +17,7 @@ pub(super) async fn observe(live: &Live, event: &SessionEvent) {
                     images,
                 },
             ..
-        } => match items.iter().find(|item| item.id() == item_id) {
+        } => match items.get(item_id) {
             Some(TimelineItem::ToolCall {
                 status: previous,
                 detail: previous_detail,
@@ -43,7 +43,7 @@ pub(super) async fn observe(live: &Live, event: &SessionEvent) {
                     ..
                 },
             ..
-        } => match items.iter().find(|item| item.id() == id) {
+        } => match items.get(id) {
             Some(TimelineItem::ToolCall {
                 name: previous_name,
                 status: previous_status,
@@ -65,7 +65,7 @@ pub(super) async fn observe(live: &Live, event: &SessionEvent) {
             ..
         } => {
             !text.is_empty()
-                && match items.iter().find(|item| item.id() == id) {
+                && match items.get(id) {
                     Some(
                         TimelineItem::AssistantMessage { text: previous, .. }
                         | TimelineItem::Reasoning { text: previous, .. },

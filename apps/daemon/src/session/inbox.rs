@@ -159,13 +159,7 @@ impl SessionManager {
         if live.closing.load(Ordering::SeqCst) {
             bail!("the session is closing");
         }
-        if let Some(existing) = live
-            .items
-            .lock()
-            .await
-            .iter()
-            .find(|item| item.id() == message_id)
-        {
+        if let Some(existing) = live.items.lock().await.get(&message_id) {
             let same = |origin: Option<InputOrigin>| -> Result<bool> {
                 let expected = TimelineItem::UserMessage {
                     id: message_id.clone(),
@@ -252,8 +246,8 @@ impl SessionManager {
         }
         {
             let mut items = live.items.lock().await;
-            if !items.iter().any(|existing| existing.id() == message_id) {
-                items.push(item.clone());
+            if items.get(&message_id).is_none() {
+                items.append(message_id.clone(), item.clone());
             }
         }
         let title = {
@@ -477,8 +471,7 @@ impl SessionManager {
         let Some(agent) = live.agent().await else {
             return Ok(false);
         };
-        let items = live.items.lock().await.clone();
-        let (ids, messages) = {
+        let entries: Vec<_> = {
             let meta = live.meta.lock().await;
             if meta.pending_permission.is_some()
                 || meta
@@ -488,20 +481,24 @@ impl SessionManager {
             {
                 return Ok(false);
             }
-            let mut ids = Vec::new();
-            let mut messages = Vec::new();
-            for entry in meta
-                .inbox
+            meta.inbox
                 .entries
                 .iter()
                 .filter(|entry| entry.state == "queued" && conversational(&entry.source))
-            {
+                .cloned()
+                .collect()
+        };
+        let (ids, messages) = {
+            let items = live.items.lock().await;
+            let mut ids = Vec::new();
+            let mut messages = Vec::new();
+            for entry in entries {
                 let Some(TimelineItem::UserMessage {
                     text,
                     attachments,
                     origin,
                     ..
-                }) = items.iter().find(|item| item.id() == entry.message_id)
+                }) = items.get(&entry.message_id)
                 else {
                     return Ok(false);
                 };
@@ -682,17 +679,13 @@ impl SessionManager {
             .collect::<std::collections::BTreeSet<_>>();
         let media_tags = {
             let items = live.items.lock().await;
-            crate::agent_routing::media_tags_for_mimes(items.iter().flat_map(|item| {
-                match item {
-                    TimelineItem::UserMessage {
-                        id, attachments, ..
-                    } if queued_ids.contains(id.as_str()) => attachments
-                        .iter()
-                        .map(|attachment| attachment.mime.as_str())
-                        .collect::<Vec<_>>(),
-                    _ => Vec::new(),
-                }
-            }))
+            let queued = queued_ids.iter().filter_map(|id| items.get(*id));
+            crate::agent_routing::media_tags_for_mimes(
+                queued.flat_map(|item| match item {
+                    TimelineItem::UserMessage { attachments, .. } => attachments.as_slice(),
+                    _ => &[],
+                }).map(|attachment| attachment.mime.as_str()),
+            )
         };
         crate::agent_routing::route_session(state, &meta.id, None, media_tags).await?;
         let _interaction = live.interaction_lock.lock().await;
@@ -716,22 +709,16 @@ impl SessionManager {
         let (pending, deferred): (Vec<_>, Vec<_>) = ready
             .into_iter()
             .partition(|entry| lane_of(entry) == primary_lane);
-        let items = live.items.lock().await.clone();
+        let items = live.items.lock().await;
         let mut attachments = Vec::new();
         let mut messages = Vec::new();
         let mut ids = Vec::new();
         let mut anchor = None;
         let mut agent_written = false;
         for entry in pending {
-            let item = items
-                .iter()
-                .find(|item| item.id() == entry.message_id)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "accepted message {} has no readable original body",
-                        entry.message_id
-                    )
-                })?;
+            let item = items.get(&entry.message_id).ok_or_else(|| {
+                anyhow!("accepted message {} has no readable original body", entry.message_id)
+            })?;
             if let TimelineItem::UserMessage {
                 text,
                 attachments: attached,
@@ -754,6 +741,7 @@ impl SessionManager {
                 }
             }
         }
+        drop(items);
         let Some(anchor) = anchor else {
             return Ok(());
         };

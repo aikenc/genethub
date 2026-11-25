@@ -394,53 +394,34 @@ fn unknown_tool_output(raw: &Value) -> String {
     String::new()
 }
 
-pub fn item_tool_output(item: &TimelineItem) -> String {
+fn item_tool_output(item: &TimelineItem) -> String {
     match item {
         TimelineItem::ToolCall { detail, .. } => tool_output_text(detail),
         _ => String::new(),
     }
 }
 
-pub fn estimate_item_tool_output(items: &[TimelineItem]) -> u64 {
-    items
-        .iter()
-        .map(|item| estimate_tokens(&item_tool_output(item)))
-        .sum()
-}
-
-pub fn inferred_llm_rounds(items: &[TimelineItem]) -> u64 {
-    let assistants = items
-        .iter()
-        .filter(|item| matches!(item, TimelineItem::AssistantMessage { .. }))
-        .count() as u64;
-    if assistants > 0 {
-        return assistants;
-    }
-    if items.iter().any(|item| {
-        matches!(
-            item,
-            TimelineItem::ToolCall { .. } | TimelineItem::Reasoning { .. }
-        )
-    }) {
-        return 1;
-    }
-    0
-}
-
-pub fn fill_usage_from_items(usage: &mut Usage, items: &[TimelineItem]) {
-    if usage.tool_output_tokens == 0 {
-        usage.tool_output_tokens = estimate_item_tool_output(items);
+pub fn fill_usage_from_items<'a>(usage: &mut Usage, items: impl IntoIterator<Item = &'a TimelineItem>) {
+    let estimate_tool_output = usage.tool_output_tokens == 0;
+    let (mut assistant_messages, mut has_work, mut compactions) = (0_u64, false, 0);
+    for item in items {
+        match item {
+            TimelineItem::AssistantMessage { .. } => assistant_messages += 1,
+            TimelineItem::ToolCall { detail, .. } => {
+                has_work = true;
+                if estimate_tool_output {
+                    usage.tool_output_tokens += estimate_tokens(&tool_output_text(detail));
+                }
+            }
+            TimelineItem::Reasoning { .. } => has_work = true,
+            TimelineItem::Compaction { .. } => compactions += 1,
+            _ => {}
+        }
     }
     if usage.llm_rounds == 0 {
-        usage.llm_rounds = inferred_llm_rounds(items);
+        usage.llm_rounds = assistant_messages.max(u64::from(has_work));
     }
-    // Compactions are timeline facts, not estimates: every marker the agent
-    // emitted is one real context squeeze, counted here so the footer can
-    // report it regardless of whether the provider also sends token totals.
-    usage.compaction_count = items
-        .iter()
-        .filter(|item| matches!(item, TimelineItem::Compaction { .. }))
-        .count() as u64;
+    usage.compaction_count = compactions;
 }
 
 /// Tool results that have just settled on the original (pre-overview) event.
@@ -549,7 +530,9 @@ mod tests {
             started_at_ms: None,
             finished_at_ms: None,
         }];
-        assert_eq!(estimate_item_tool_output(&items), 2);
+        let mut usage = Usage::default();
+        fill_usage_from_items(&mut usage, &items);
+        assert_eq!(usage.tool_output_tokens, 2);
     }
 
     #[test]

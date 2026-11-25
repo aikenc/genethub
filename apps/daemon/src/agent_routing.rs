@@ -175,8 +175,8 @@ pub(crate) fn media_tags_for_mimes<'a>(mimes: impl IntoIterator<Item = &'a str>)
 /// Derives mandatory media tags from portable visible history. This runs on
 /// the daemon so routed Forks cannot lose media requirements through a stale
 /// or malicious client-side preview.
-pub(crate) fn media_tags_for_timeline(items: &[TimelineItem]) -> Vec<String> {
-    media_tags_for_mimes(items.iter().flat_map(|item| {
+pub(crate) fn media_tags_for_timeline<'a>(items: impl IntoIterator<Item = &'a TimelineItem>) -> Vec<String> {
+    media_tags_for_mimes(items.into_iter().flat_map(|item| {
         match item {
             TimelineItem::UserMessage { attachments, .. } => attachments
                 .iter()

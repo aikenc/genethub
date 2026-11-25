@@ -189,7 +189,7 @@ struct Live {
     /// as their trunk is written, which is what keeps a round that runs for a
     /// day from keeping a day of tool output resident
     /// (`docs/session-storage.md` §4).
-    items: Mutex<Vec<TimelineItem>>,
+    items: Mutex<TimelineRows>,
     /// Every round of this session, folded, as read from `chat.jsonl` and
     /// extended as rounds settle. One small record each, never the round's
     /// contents.
@@ -431,6 +431,16 @@ impl RoundView {
             trunk_count: record.trunk_count,
         }
     }
+}
+
+type TimelineRows = ObjectRows<String, u64, TimelineItem>;
+
+fn timeline_rows(items: Vec<TimelineItem>) -> TimelineRows {
+    let mut rows = TimelineRows::default();
+    for item in items {
+        rows.append(item.id().to_owned(), item);
+    }
+    rows
 }
 
 struct SessionReadView {
@@ -842,7 +852,7 @@ impl SessionManager {
 
         let (items, checkpoint) = {
             let items = source.items.lock().await;
-            fork_history(&items, turn_id, busy)?
+            fork_history(items.ordered(), turn_id, busy)?
         };
 
         let explicit_target = target.is_some() || source_meta.history_only;
@@ -1016,7 +1026,7 @@ impl SessionManager {
         let meta = source.meta.lock().await.clone();
         let source_round_id = source.round_for_turn(turn_id).await;
         let items = source.items.lock().await;
-        let (history, _) = fork_history(&items, turn_id, busy)?;
+        let (history, _) = fork_history(items.ordered(), turn_id, busy)?;
         let through_boundary = history.len();
         let portable = history.into_iter().map(portable_fork_item).collect();
         let (selected, omitted, altered) = bound_imported_items(portable);
@@ -1405,7 +1415,7 @@ impl SessionManager {
         }
         let summary = meta.summary(SessionStatus::Idle);
         let live = Arc::new(Live::new(meta, self.store.clone()));
-        *live.items.lock().await = items;
+        *live.items.lock().await = timeline_rows(items);
         self.sessions.write().await.insert(summary.id.clone(), live);
         Ok(summary)
     }
@@ -1483,7 +1493,7 @@ impl SessionManager {
             None
         };
         let live = Arc::new(Live::new(meta, self.store.clone()));
-        *live.items.lock().await = chat.items;
+        *live.items.lock().await = timeline_rows(chat.items);
         {
             let mut rows = live.rounds.lock().await;
             for (index, record) in chat.rounds.into_iter().enumerate() {
@@ -1589,7 +1599,7 @@ impl SessionManager {
         let live = self.live(session_id).await?;
         let meta = live.meta.lock().await.clone();
         let items = live.items.lock().await;
-        let historical = crate::agent_routing::media_tags_for_timeline(&items);
+        let historical = crate::agent_routing::media_tags_for_timeline(items.ordered());
         let enabled =
             meta.tag_routing || !meta.routing_tags.is_empty() || !meta.media_tags.is_empty();
         let media_tags =
@@ -2327,10 +2337,9 @@ impl SessionManager {
             let items = live.items.lock().await;
             let end = boundary
                 .and_then(|index| views.get(index + 1))
-                .and_then(|next| next.user_item_id.as_deref())
-                .and_then(|id| items.iter().position(|item| item.id() == id))
-                .unwrap_or(items.len());
-            items[..end].iter().filter(|item| !store::is_work_item(item)).cloned().collect()
+                .and_then(|next| next.user_item_id.as_deref());
+            items.ordered().take_while(|item| end != Some(item.id()))
+                .filter(|item| !store::is_work_item(item)).cloned().collect()
         };
 
         let encoded = serde_json::to_vec(&(items.as_slice(), rounds.as_slice()))?;
@@ -2534,7 +2543,7 @@ impl SessionManager {
                 .items
                 .lock()
                 .await
-                .iter()
+                .ordered()
                 .filter_map(|item| {
                     if let TimelineItem::TurnSummary { stats, .. } = item {
                         Some(stats.turn_id.clone())
@@ -3143,10 +3152,7 @@ impl SessionManager {
                 attachments: attachments.clone(),
                 origin: origin.clone(),
             };
-            {
-                let mut items = live.items.lock().await;
-                items.push(item.clone());
-            }
+            live.items.lock().await.append(item.id().into(), item.clone());
             // A session that already has a name keeps it against later prompts.
             // An Agent title can still replace a first-prompt label unless the
             // user locked the name with `rename`.
@@ -3279,7 +3285,7 @@ impl SessionManager {
         meta: &mut SessionMeta,
         catalog: &Catalog,
     ) -> Result<()> {
-        let items = migration_seed_history(meta, &live.items.lock().await);
+        let items = migration_seed_history(meta, live.items.lock().await.ordered());
         if !items.is_empty() {
             let (last_turn, source_round_id) = live.seed_boundary(&items).await;
             let context_window = meta
@@ -3909,7 +3915,7 @@ impl SessionManager {
             bail!("the selected Agent runtime is no longer available; refresh the Agent list");
         }
 
-        let items = migration_seed_history(&source_meta, &live.items.lock().await);
+        let items = migration_seed_history(&source_meta, live.items.lock().await.ordered());
         let (last_turn, source_round_id) = live.seed_boundary(&items).await;
         let target_seed = if items.is_empty() {
             None
@@ -4327,12 +4333,7 @@ impl SessionManager {
                 std::slice::from_ref(&item),
             )?;
         }
-        let missing = !live
-            .items
-            .lock()
-            .await
-            .iter()
-            .any(|old| old.id() == item.id());
+        let missing = live.items.lock().await.get(item.id()).is_none();
         if missing {
             let event = SessionEvent::Item {
                 turn_id: String::new(),
@@ -4982,25 +4983,23 @@ fn import_source_key(agent_id: &str, cwd: &std::path::Path, source_id: &str) -> 
     format!("{:x}", digest.finalize())
 }
 
-fn fork_history(
-    items: &[TimelineItem],
+fn fork_history<'a>(
+    items: impl Iterator<Item = &'a TimelineItem> + Clone,
     turn_id: &str,
     allow_in_progress: bool,
 ) -> Result<(Vec<TimelineItem>, Option<String>)> {
-    if let Some(at) = items.iter().position(|item| {
-        matches!(
-            item,
-            TimelineItem::TurnSummary { stats, .. } if stats.turn_id == turn_id
-        )
-    }) {
-        let checkpoint = match &items[at] {
-            TimelineItem::TurnSummary { stats, .. } => stats.fork_checkpoint.clone(),
+    if let Some((at, checkpoint)) = items.clone().enumerate().find_map(|(index, item)| {
+        match item {
+            TimelineItem::TurnSummary { stats, .. } if stats.turn_id == turn_id => {
+                Some((index, stats.fork_checkpoint.clone()))
+            }
             _ => None,
-        };
-        return Ok((items[..=at].to_vec(), checkpoint));
+        }
+    }) {
+        return Ok((items.take(at + 1).cloned().collect(), checkpoint));
     }
-    if allow_in_progress && !items.is_empty() {
-        return Ok((items.to_vec(), None));
+    if allow_in_progress && items.clone().next().is_some() {
+        return Ok((items.cloned().collect(), None));
     }
     Err(anyhow!("no completed turn called {turn_id}"))
 }
@@ -5130,7 +5129,9 @@ fn context_seed_targets_route(
 /// Durable inbox messages are already visible in `items`, but they have not
 /// yet been handed to an Agent. They must be the next current prompt, not also
 /// quoted inside the reconstructed history that precedes that prompt.
-fn migration_seed_history(meta: &SessionMeta, items: &[TimelineItem]) -> Vec<TimelineItem> {
+fn migration_seed_history<'a>(
+    meta: &SessionMeta, items: impl IntoIterator<Item = &'a TimelineItem>,
+) -> Vec<TimelineItem> {
     let pending = meta
         .inbox
         .entries
@@ -5138,8 +5139,7 @@ fn migration_seed_history(meta: &SessionMeta, items: &[TimelineItem]) -> Vec<Tim
         .filter(|entry| entry.state != "handled")
         .map(|entry| entry.message_id.as_str())
         .collect::<HashSet<_>>();
-    items
-        .iter()
+    items.into_iter()
         .filter(|item| !pending.contains(item.id()))
         .cloned()
         .collect()
@@ -5209,7 +5209,7 @@ impl Live {
             let by = if closed {
                 Settling::Kernel
             } else {
-                event_turn(&event)
+                event_turn_id(&event)
                     .map(Settling::Turn)
                     .unwrap_or(Settling::Kernel)
             };
@@ -5316,7 +5316,7 @@ impl Live {
             } else {
                 SessionStatus::Idle
             }),
-            items: Mutex::new(Vec::new()),
+            items: Mutex::default(),
             rounds: Mutex::default(),
             unsaved_rounds: Mutex::default(),
             inherited_rounds: Mutex::new(None),
@@ -5374,7 +5374,7 @@ impl Live {
         summary.interaction_summary = Some(super::store::interaction_summary(&pending_permissions));
         Ok(SessionSnapshot {
             summary,
-            items: self.items.lock().await.clone(),
+            items: self.items.lock().await.ordered().cloned().collect(),
             seq: self.events.revision(),
             pending_permissions,
             rounds: None,
@@ -5493,10 +5493,8 @@ impl Live {
         }
         let items = {
             let items = self.items.lock().await;
-            let by_id: HashMap<&str, &TimelineItem> =
-                items.iter().map(|item| (item.id(), item)).collect();
             ids.iter()
-                .filter_map(|id| by_id.get(id.as_str()).map(|item| (*item).clone()))
+                .filter_map(|id| items.get(id).cloned())
                 .collect::<Vec<_>>()
         };
         let saved_hints = self.blob_hints.lock().await;
@@ -5587,10 +5585,14 @@ impl Live {
             hints.remove(id);
         }
         drop(hints);
-        self.items
-            .lock()
-            .await
-            .retain(|item| !(store::is_work_item(item) && ids.iter().any(|id| id == item.id())));
+        {
+            let mut items = self.items.lock().await;
+            for id in ids {
+                if items.get(&id).is_some_and(store::is_work_item) {
+                    items.evict(&id);
+                }
+            }
+        }
         // Publish the closed index only after the same items stop presenting
         // as an open trunk. The file is already durable above, so readers see
         // either the in-memory trunk or its closed summary, never both.
@@ -5608,7 +5610,7 @@ impl Live {
     async fn turn_narrative(&self, ids: &[String]) -> Vec<TimelineItem> {
         let items = self.items.lock().await;
         ids.iter()
-            .filter_map(|id| items.iter().find(|item| item.id() == id))
+            .filter_map(|id| items.get(id))
             .filter(|item| !matches!(item, TimelineItem::UserMessage { .. }))
             .cloned()
             .collect()
@@ -5793,8 +5795,8 @@ impl Live {
     async fn record_round(&self, round: &ActiveRound) {
         let user_preview = if let Some(user_id) = round.user_item_id.as_deref() {
             let items = self.items.lock().await;
-            items.iter().find_map(|item| match item {
-                TimelineItem::UserMessage { id, text, .. } if id == user_id => {
+            items.get(user_id).and_then(|item| match item {
+                TimelineItem::UserMessage { text, .. } => {
                     let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
                     (!single.is_empty()).then(|| overview::clip(&single, 100))
                 }
@@ -6359,7 +6361,7 @@ async fn cancel_open_tools(live: &Arc<Live>) {
         .items
         .lock()
         .await
-        .iter()
+        .ordered()
         .filter_map(|item| match item {
             TimelineItem::ToolCall {
                 id,
@@ -6720,7 +6722,7 @@ async fn pump_events(
         }) {
             continue;
         }
-        if let Some(turn_id) = event_turn(&event) {
+        if let Some(turn_id) = event_turn_id(&event) {
             if owner
                 .as_ref()
                 .and_then(|execution| execution.turn_id.as_deref())
@@ -7129,7 +7131,7 @@ async fn pump_events(
                     &canceled,
                     &mut turns,
                     &mut live_usage,
-                    &items,
+                    items.ordered(),
                     fallback_agent_id,
                     fallback_model_id,
                 );
@@ -7192,7 +7194,7 @@ async fn pump_events(
                 &event,
                 &mut turns,
                 &mut live_usage,
-                &items,
+                items.ordered(),
                 fallback_agent_id,
                 fallback_model_id,
             )
@@ -7215,13 +7217,7 @@ async fn pump_events(
         };
 
         if let SessionEvent::Item { item, .. } = &mut event {
-            let previous = {
-                let items = live.items.lock().await;
-                items
-                    .iter()
-                    .find(|existing| existing.id() == item.id())
-                    .cloned()
-            };
+            let previous = live.items.lock().await.get(item.id()).cloned();
             // Merge before both apply and publish so the store, the trunk
             // builder and every live subscriber see the completed card rather
             // than a bare status update blanking it.
@@ -7327,11 +7323,11 @@ fn collect_tool_ids(item: &TimelineItem, ids: &mut HashSet<String>) {
     }
 }
 
-fn turn_summary(
+fn turn_summary<'a>(
     event: &SessionEvent,
     turns: &mut HashMap<String, TrackedTurn>,
     live_usage: &mut HashMap<String, Usage>,
-    items: &[TimelineItem],
+    items: impl DoubleEndedIterator<Item = &'a TimelineItem>,
     fallback_agent_id: Option<String>,
     fallback_model_id: Option<String>,
 ) -> Option<TurnStats> {
@@ -7398,16 +7394,9 @@ fn turn_summary(
         ) => genehub_proto::TokenUsageStatus::Partial,
         (_, status) => status,
     });
-    let start = items
-        .iter()
-        .rposition(|item| {
-            matches!(
-                item,
-                TimelineItem::UserMessage { .. } | TimelineItem::TurnSummary { .. }
-            )
-        })
-        .map_or(0, |index| index + 1);
-    token_usage::fill_usage_from_items(&mut usage, &items[start..]);
+    token_usage::fill_usage_from_items(&mut usage, items.rev().take_while(|item| {
+        !matches!(item, TimelineItem::UserMessage { .. } | TimelineItem::TurnSummary { .. })
+    }));
     let finished_at_ms = now_ms();
     let (started_at_ms, tools, agent_id, model_id) = match turns.remove(turn_id) {
         Some(tracked) => (
@@ -7460,21 +7449,13 @@ async fn apply(live: &Live, event: &SessionEvent) {
     match event {
         SessionEvent::Item { item, .. } => {
             let mut items = live.items.lock().await;
-            match items.iter_mut().find(|existing| existing.id() == item.id()) {
-                Some(existing) => {
-                    let mut next = item.clone();
-                    next.merge_tool_update(Some(existing));
-                    next.inherit_and_stamp_tool_times(Some(existing), now_ms());
-                    next.inherit_and_stamp_received_at(Some(existing), now_ms());
-                    *existing = next;
-                }
-                None => {
-                    let mut next = item.clone();
-                    next.inherit_and_stamp_tool_times(None, now_ms());
-                    next.inherit_and_stamp_received_at(None, now_ms());
-                    items.push(next);
-                }
-            }
+            let mut next = item.clone();
+            let previous = items.get(item.id());
+            next.merge_tool_update(previous);
+            let observed_at = now_ms();
+            next.inherit_and_stamp_tool_times(previous, observed_at);
+            next.inherit_and_stamp_received_at(previous, observed_at);
+            items.append(next.id().into(), next);
             // Dropped explicitly, not just left to fall out of scope at the
             // end of this match arm: `record_round_item` can re-lock
             // `live.items` itself (`resolve_monologue_text`), and
@@ -7492,7 +7473,7 @@ async fn apply(live: &Live, event: &SessionEvent) {
         }
         SessionEvent::ItemDelta { item_id, delta, .. } => {
             let mut items = live.items.lock().await;
-            let Some(item) = items.iter_mut().find(|item| item.id() == item_id) else {
+            let Some(item) = items.edit(item_id) else {
                 return;
             };
             match delta {
@@ -7672,19 +7653,6 @@ async fn finalize_after_channel_closed(live: &Arc<Live>, _store: &Store) {
     };
     if let Err(error) = live.finish_execution(&mut owner, event, false).await {
         tracing::error!(%error, "could not commit closed event channel");
-    }
-}
-
-fn event_turn(event: &SessionEvent) -> Option<&str> {
-    match event {
-        SessionEvent::TurnStarted { turn_id, .. }
-        | SessionEvent::TurnCompleted { turn_id, .. }
-        | SessionEvent::TurnFailed { turn_id, .. }
-        | SessionEvent::TurnCanceled { turn_id }
-        | SessionEvent::TurnProgress { turn_id, .. }
-        | SessionEvent::Item { turn_id, .. }
-        | SessionEvent::ItemDelta { turn_id, .. } => Some(turn_id),
-        _ => None,
     }
 }
 
@@ -8725,7 +8693,7 @@ mod tests {
             )
             .await
             .unwrap();
-        *sessions.live(&created.id).await.unwrap().items.lock().await = completed_turn(None);
+        *sessions.live(&created.id).await.unwrap().items.lock().await = timeline_rows(completed_turn(None));
 
         let updated = sessions
             .switch_agent_routed(
@@ -8821,7 +8789,7 @@ mod tests {
             .unwrap();
         {
             let live = sessions.live(&created.id).await.unwrap();
-            *live.items.lock().await = completed_turn(None);
+            *live.items.lock().await = timeline_rows(completed_turn(None));
             let mut meta = live.meta.lock().await;
             meta.persist = Some(PersistHandle {
                 agent_id: "cursor".into(),
@@ -8924,7 +8892,7 @@ mod tests {
                 finished_at_ms: None,
             },
         );
-        *live.items.lock().await = items;
+        *live.items.lock().await = timeline_rows(items);
         let blob_ref = BlobRef {
             id: "ab".repeat(32),
             bytes: 48,
@@ -9046,7 +9014,7 @@ mod tests {
             .unwrap();
         let source_live = sessions.live(&source.id).await.unwrap();
         let inherited = completed_turn(Some("native-checkpoint"));
-        *source_live.items.lock().await = inherited.clone();
+        *source_live.items.lock().await = timeline_rows(inherited.clone());
         sessions
             .store
             .append_chat_items("w1", &source.id, &inherited)
@@ -9221,7 +9189,7 @@ mod tests {
                 bytes: None,
             });
         }
-        *live.items.lock().await = source_items;
+        *live.items.lock().await = timeline_rows(source_items);
 
         let transfer = source
             .fork_export(&summary.id, "source-turn")
@@ -9349,7 +9317,7 @@ mod tests {
             .await
             .unwrap();
         let source_live = sessions.live(&source.id).await.unwrap();
-        *source_live.items.lock().await = completed_turn(Some("native-checkpoint"));
+        *source_live.items.lock().await = timeline_rows(completed_turn(Some("native-checkpoint")));
 
         let fork = sessions
             .fork(
@@ -9462,7 +9430,7 @@ mod tests {
             .await
             .unwrap();
         let source_live = sessions.live(&source.id).await.unwrap();
-        *source_live.items.lock().await = completed_turn(None);
+        *source_live.items.lock().await = timeline_rows(completed_turn(None));
 
         let fork = sessions
             .fork(
@@ -9523,7 +9491,7 @@ mod tests {
             .await
             .unwrap();
         let source_live = sessions.live(&source.id).await.unwrap();
-        *source_live.items.lock().await = completed_turn(None);
+        *source_live.items.lock().await = timeline_rows(completed_turn(None));
 
         let fork = sessions
             .fork(
@@ -9586,7 +9554,7 @@ mod tests {
             .await
             .unwrap();
         let source_live = sessions.live(&source.id).await.unwrap();
-        *source_live.items.lock().await = completed_turn(Some("native-checkpoint"));
+        *source_live.items.lock().await = timeline_rows(completed_turn(Some("native-checkpoint")));
         *source_live.status.lock().await = SessionStatus::Running;
 
         let fork = sessions
@@ -9651,7 +9619,7 @@ mod tests {
             .await
             .unwrap();
         let source_live = sessions.live(&source.id).await.unwrap();
-        *source_live.items.lock().await = vec![
+        *source_live.items.lock().await = timeline_rows(vec![
             TimelineItem::UserMessage {
                 origin: None,
                 id: "user-live".into(),
@@ -9663,7 +9631,7 @@ mod tests {
                 text: "I can investigate errors".into(),
                 received_at_ms: None,
             },
-        ];
+        ]);
         *source_live.status.lock().await = SessionStatus::Waiting;
 
         let fork = sessions
@@ -9836,7 +9804,7 @@ mod tests {
             .items
             .lock()
             .await
-            .iter()
+            .ordered()
             .any(|item| matches!(item, TimelineItem::Error { message, .. } if message.contains("Amnesiac")));
         assert!(
             told,
@@ -10432,7 +10400,7 @@ mod tests {
 
         let items = live.items.lock().await;
         assert_eq!(items.len(), 1);
-        match &items[0] {
+        match items.ordered().next().unwrap() {
             TimelineItem::AssistantMessage {
                 id,
                 text,
@@ -10443,7 +10411,7 @@ mod tests {
                 assert!(received_at_ms.is_some());
             }
             other => panic!("unexpected {other:?}"),
-        }
+        };
     }
 
     #[tokio::test]
@@ -10496,7 +10464,7 @@ mod tests {
 
         let items = live.items.lock().await;
         assert_eq!(items.len(), 1);
-        match &items[0] {
+        match items.ordered().next().unwrap() {
             TimelineItem::ToolCall { name, detail, .. } => {
                 assert_eq!(name, "Read File");
                 assert_eq!(
@@ -10509,7 +10477,7 @@ mod tests {
                 );
             }
             other => panic!("unexpected {other:?}"),
-        }
+        };
     }
 
     #[tokio::test]
@@ -10537,7 +10505,7 @@ mod tests {
             .await;
         }
         let items = live.items.lock().await;
-        match &items[0] {
+        match items.ordered().next().unwrap() {
             TimelineItem::AssistantMessage {
                 id,
                 text,
@@ -10548,7 +10516,7 @@ mod tests {
                 assert!(received_at_ms.is_some());
             }
             other => panic!("unexpected {other:?}"),
-        }
+        };
     }
 
     #[tokio::test]
@@ -10563,7 +10531,7 @@ mod tests {
             },
         )
         .await;
-        assert!(live.items.lock().await.is_empty());
+        assert_eq!(live.items.lock().await.len(), 0);
     }
 
     #[tokio::test]
@@ -10602,7 +10570,7 @@ mod tests {
             },
         )
         .await;
-        let settled = live.items.lock().await[0].clone();
+        let settled = live.items.lock().await.ordered().next().unwrap().clone();
         match &settled {
             TimelineItem::ToolCall { status, detail, .. } => {
                 assert_eq!(*status, ToolStatus::Running);
@@ -10934,7 +10902,7 @@ mod tests {
                 });
             sessions.store.save_meta(&record).unwrap();
             let live = Arc::new(Live::new(record, sessions.store.clone()));
-            live.items.lock().await.push(TimelineItem::UserMessage {
+            live.items.lock().await.append("m_more".into(), TimelineItem::UserMessage {
                 origin: None,
                 id: "m_more".into(),
                 text: "also cover the docs".into(),
@@ -13737,7 +13705,7 @@ mod tests {
             )
             .await
             .unwrap();
-        *sessions.live(&created.id).await.unwrap().items.lock().await = completed_turn(None);
+        *sessions.live(&created.id).await.unwrap().items.lock().await = timeline_rows(completed_turn(None));
         {
             let live = sessions.live(&created.id).await.unwrap();
             let mut meta = live.meta.lock().await;
@@ -13837,7 +13805,7 @@ mod tests {
             .await
             .unwrap();
         let live = sessions.live(&created.id).await.unwrap();
-        *live.items.lock().await = completed_turn(None);
+        *live.items.lock().await = timeline_rows(completed_turn(None));
         {
             let mut meta = live.meta.lock().await;
             meta.inbox.has_delivered = true;
