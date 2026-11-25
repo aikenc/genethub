@@ -17,23 +17,14 @@ defineSpecialty({
   requiredArtifacts: ["genehub-host-local", "genehub_guest.wasm"],
 }, async t => {
   if (process.platform === "win32") throw new BlockedError("Renderer suspension requires POSIX signals");
-  const stack = await openMultichannelBrowser(t, "hosted");
+  const stack = await openMultichannelBrowser(t, "hosted", t.browser, 1, { withWorkbench: true });
   const cdp = await stack.page.context().browser()!.newBrowserCDPSession();
   let suspended: number[] = [];
   try {
     const witness=await t.flows.main.createBuiltinSession(stack.opened.client,stack.opened.workspaceId);
     await act(stack.opened.client, "session.updateMeta", {sessionId:witness,title:"Hosted wake historical witness"});
-    // The first full Workbench import can discover a Vite dependency and
-    // reload the page. Finish importing on the final connected page before
-    // collecting any observations for the failure and wake assertions.
-    await stack.page.waitForFunction(async () => {
-      const mc = (window as any).mc;
-      if (mc?.client.connectionState !== "ready") return false;
-      mc.store ??= (await mc.loadWorkbench()).useWorkbench;
-      return true;
-    }, null, { timeout: 30_000 });
     await stack.page.evaluate(async () => {
-      const mc = (window as any).mc, api=await mc.loadClient();
+      const mc = (window as any).mc, api = mc.api;
       const target={id:mc.client.identity.machineId,deviceHandle:mc.client.identity.machineId,
         fingerprint:mc.client.identity.fingerprint,label:"Hosted wake machine",kind:"remote",online:true};
       const source={async targets(){return [target];},async openTarget(){return {...await (window as any).connectionInput(),via:"relay",label:target.label};}};

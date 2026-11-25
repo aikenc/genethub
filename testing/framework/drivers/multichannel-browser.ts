@@ -17,7 +17,10 @@ import { allocatePort } from "../../infrastructure/public.ts";
  * The page uses the same Client as the workbench; the only browser fault seam
  * records native RTCPeerConnections and closes them without altering behavior.
  */
-export async function openMultichannelBrowser(t: CaseContext, mode: "rendezvous" | "hosted" = "rendezvous", browser = t.browser, nodeChannels: 1 | 2 = 1) {
+export async function openMultichannelBrowser(
+  t: CaseContext, mode: "rendezvous" | "hosted" = "rendezvous", browser = t.browser, nodeChannels: 1 | 2 = 1,
+  options: { withWorkbench?: boolean } = {},
+) {
   if (!browser) throw new BlockedError("native Chromium WebRTC is required");
   let hub: Awaited<ReturnType<typeof startHub>> | undefined;
   let fabric: Awaited<ReturnType<typeof startFaultLink>> | undefined;
@@ -103,11 +106,13 @@ export async function openMultichannelBrowser(t: CaseContext, mode: "rendezvous"
     await mkdir(root, { recursive: true });
     await writeFile(join(root, "index.html"), '<!doctype html><pre id="status">connecting</pre><script type="module" src="/consumer.ts"></script>');
     await writeFile(join(root, "consumer.ts"), `
-import { Client, fetchPreview, ServicePreviewClient } from '@genehub/workbench/client';
+import * as api from '@genehub/workbench/client';
+${options.withWorkbench ? "import { useWorkbench } from '@genehub/workbench';" : ""}
+const { Client, fetchPreview, ServicePreviewClient } = api;
 async function connectionInput(){const result=await window.connectionInput();if(result.admissionError)throw Object.assign(new Error(result.admissionError.message),{status:result.admissionError.status});return result;}
 const endpoint=await connectionInput();
 const client=new Client({...endpoint,rtcEnabled:false,requestTimeoutMs:3000,onDiagnostic(e){if(['error','connection','rtc'].includes(e.kind)){mc.diagnostics.push(e);if(mc.diagnostics.length>64)mc.diagnostics.shift()}if(e.kind==='operation' && e.detail.phase==='finish'){mc.operations.push(e.detail);if(mc.operations.length>128)mc.operations.shift()}if(e.kind==='operation' && e.detail.operation==='rtc.negotiate'){mc.rtcUpgrades.push({phase:e.detail.phase,outcome:e.detail.outcome,durationMs:e.detail.durationMs});if(mc.rtcUpgrades.length>32)mc.rtcUpgrades.shift()}},redial:()=>connectionInput()});
-const mc={client,fetchPreview,ServicePreviewClient,writeWorkspaceFile:({workspaceId,path,content})=>client.stream({method:"file.write",metadata:{workspaceId,path},body:new TextEncoder().encode(content)}),loadWorkbench:()=>import('@genehub/workbench'),loadClient:()=>import('@genehub/workbench/client'),events:[],repairs:0,states:[],operations:[],diagnostics:[],rtcUpgrades:[]};
+const mc={client,fetchPreview,ServicePreviewClient,writeWorkspaceFile:({workspaceId,path,content})=>client.stream({method:"file.write",metadata:{workspaceId,path},body:new TextEncoder().encode(content)}),api,${options.withWorkbench ? 'store:useWorkbench,' : ''}events:[],repairs:0,states:[],operations:[],diagnostics:[],rtcUpgrades:[]};
 client.onStateChange(s=>{mc.states.push(s);if(mc.states.length>128)mc.states.shift();document.querySelector('#status').textContent=s});
 const timelines = new Map();
 mc.openTimeline = async (sessionId, handlers, options) => {
@@ -150,7 +155,7 @@ window.mc=mc;client.connect();
     const vite = await import(pathToFileURL(require.resolve("vite")).href);
     const server = await vite.createServer({ configFile: false, root, logLevel: "error",
       resolve: { alias: [{ find: "@genehub/workbench/client", replacement: testRequire.resolve("@genehub/workbench/client") }, { find: /^@genehub\/workbench$/, replacement: testRequire.resolve("@genehub/workbench") }] },
-      server: { host: "127.0.0.1", port: 0, watch: null, fs: { allow: [root, t.openRoot] } } });
+      server: { host: "127.0.0.1", port: 0, hmr: false, watch: null, fs: { allow: [root, t.openRoot] } } });
     app = server; await server.listen();
     await page.goto(server.resolvedUrls.local[0]);
     await page.waitForFunction(() => (window as any).mc?.client.connectionState === "ready", null, { timeout: 30000 });
