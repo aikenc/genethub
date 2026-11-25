@@ -25,7 +25,7 @@ import {
 } from "../dataplane";
 import { CALL_METHOD, WEB_PROTOCOL_VERSION, callRequest, type CallReply } from "./codec";
 import type { Client, WebSocketLike } from "./client";
-import type { MachineSummary } from "./summary-directory";
+import type { MachineSummary } from "../workspace/directory";
 
 interface Sent {
   id: string;
@@ -470,7 +470,7 @@ export async function fixtureCatalogSource(client: Client): Promise<MachineSumma
     sessions, workspaces,
   };
   fixtureCatalogSnapshots.set(client, row);
-  const { notifyCatalogSource } = await import("./summary-directory");
+  const { notifyCatalogSource } = await import("../workspace/directory");
   notifyCatalogSource(client, row);
   return row;
 }

@@ -1,8 +1,8 @@
 import { AgentAvatar } from "./AgentAvatar";
 import { SessionActivityIcons } from "../shell/SessionStatusIcon";
-import { machineReady, sessionObject } from "../protocol/summary-directory";
+import { machineReady, sessionObject } from "./directory";
 import { workspaceMembers } from "./members";
-import type { MachineSummary } from "../protocol/summary-directory";
+import type { MachineSummary } from "./directory";
 import type { Target } from "../host";
 import { useState } from "react";
 import type { WorkspaceInfo } from "@genehub/proto";

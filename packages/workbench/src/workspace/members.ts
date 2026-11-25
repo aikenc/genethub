@@ -1,7 +1,7 @@
 import { expandLocator } from "../location/locator";
 import type { WorkspaceInfo } from "@genehub/proto";
 import type { Target } from "../protocol/target";
-import type { MachineSummary } from "../protocol/summary-directory";
+import type { MachineSummary } from "./directory";
 import { buildAgentSpaceTree } from "./agent-space-tree";
 
 export const spaceKey = (machine: Target, id: string) => JSON.stringify([machine.deviceHandle ?? machine.id, id]);

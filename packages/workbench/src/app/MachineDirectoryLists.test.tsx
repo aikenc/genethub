@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MachineDirectoryLists } from "./MachineDirectoryLists";
-import type { MachineSummaryDirectory } from "../protocol/summary-directory";
+import type { MachineSummaryDirectory } from "../workspace/directory";
 import { useWorkbench } from "../session/store";
 
 /**
@@ -36,7 +36,7 @@ const row = {
   activityComplete: true,
   sessions: [teamSession, memberSession], activeSessionKeys: new Set(),
   workspaces: [root, child, plain],
-} as unknown as import("../protocol/summary-directory").MachineSummary;
+} as unknown as import("../workspace/directory").MachineSummary;
 
 const prefer = vi.fn();
 const directory = {

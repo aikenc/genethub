@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { sameMachine, MachineConnections } from "./machine-connections";
-import { MachineSummaryDirectory } from "./summary-directory";
+import { MachineSummaryDirectory } from "../workspace/directory";
 import type { Target } from "./target";
 
 describe("machine source identity", () => {

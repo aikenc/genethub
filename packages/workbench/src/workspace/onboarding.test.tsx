@@ -12,8 +12,8 @@ import { Client } from "../protocol/client";
 import { readAgents, timelineOf, useWorkbench } from "../session/store";
 
 
-vi.mock("../protocol/summary-directory", async (original) => {
-  const actual = await original<typeof import("../protocol/summary-directory")>();
+vi.mock("./directory", async (original) => {
+  const actual = await original<typeof import("./directory")>();
   const { fixtureCatalogSource, fixtureCatalogSnapshots } = await import("../protocol/fake-socket");
   return {
     ...actual,

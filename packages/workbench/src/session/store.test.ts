@@ -14,8 +14,8 @@ import { agentPreferencesOf, readAgents, readWorkspaces, timelineOf, useWorkbenc
 import { emptyTimeline } from "./timeline";
 
 
-vi.mock("../protocol/summary-directory", async (original) => {
-  const actual = await original<typeof import("../protocol/summary-directory")>();
+vi.mock("../workspace/directory", async (original) => {
+  const actual = await original<typeof import("../workspace/directory")>();
   const { fixtureCatalogSource, fixtureCatalogSnapshots } = await import("../protocol/fake-socket");
   return {
     ...actual,

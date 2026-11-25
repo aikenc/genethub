@@ -1,7 +1,7 @@
 import type { SessionSummary } from "@genehub/proto";
 import { useMemo } from "react";
 import { catalogLoaded, catalogUnavailable, useWorkbench } from "../session/store";
-import { sessionObject } from "../protocol/summary-directory";
+import { sessionObject } from "./directory";
 import { sessionAttention } from "../session/attention";
 
 type Activity = { count: number; recent: number; pending: number; running: boolean; ownRunning: boolean; teamRunning: boolean; tasks: boolean; blocked: boolean; label: string };

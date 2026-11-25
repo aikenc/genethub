@@ -1,9 +1,9 @@
-import { readWorkspaceHistory } from "../protocol/summary-directory";
+import { readWorkspaceHistory } from "../workspace/directory";
 import { FilterBar } from "../ui/FilterBar";
 import { usePageViewState } from "../app/usePageNavigation";
 import { DetailBackButton } from "../ui/ListLayout";
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { MachineSummary } from "../protocol/summary-directory";
+import type { MachineSummary } from "../workspace/directory";
 import type { Target } from "../host";
 import type { Host, Endpoint } from "../host";
 import { catalogLoaded, useWorkbench, useWorkspaces } from "./store";

@@ -42,7 +42,7 @@ import {
 import type { AddressScope } from "../location/workbench";
 import type { ActionArgs, Client, ConnectionState } from "../protocol/client";
 import { readPages, readSessionPages, useScope } from "../protocol/scopes";
-import { catalogSourceSnapshot, observeCatalogSource, readCatalogSource, sessionObject, type MachineSummary } from "../protocol/summary-directory";
+import { catalogSourceSnapshot, observeCatalogSource, readCatalogSource, sessionObject, type MachineSummary } from "../workspace/directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
 import { uploadSessionArtifact } from "../preview/sessionArtifactUpload";

@@ -43,9 +43,6 @@ export function WorkspaceKindIcon({
   );
 }
 
-/** @deprecated Use {@link WorkspaceKindIcon}. */
-export const ProjectIcon = WorkspaceKindIcon;
-
 export function WorkspaceIcon({
   workspace,
   className,

@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Check, ChevronDown } from "lucide-react";
-import { machineReady, type MachineSummary } from "../protocol/summary-directory";
-export { machineReady } from "../protocol/summary-directory";
+import { machineReady, type MachineSummary } from "../workspace/directory";
+export { machineReady } from "../workspace/directory";
 import { buildAgentSpaceTree } from "../workspace/agent-space-tree";
 
 export const machineStateLabel = { deferred: "待同步", waiting: "待同步", loading: "同步中", ready: "在线", partial: "在线",

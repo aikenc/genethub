@@ -1,6 +1,6 @@
 import type { AgentInfo, WorkspaceInfo } from "@genehub/proto";
 import type { Client } from "../protocol/client";
-import { bindCatalogSource, notifyCatalogSource, type MachineSummary } from "../protocol/summary-directory";
+import { bindCatalogSource, notifyCatalogSource, type MachineSummary } from "../workspace/directory";
 import { useWorkbench } from "../session/store";
 
 type Change = (value: AgentInfo[], initial: boolean) => void;

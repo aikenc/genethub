@@ -8,7 +8,7 @@ import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { markContentRead } from "../session/localConversation";
 import { sessionAttention } from "../session/attention";
 import { Hand, Loader2, Pin } from "lucide-react";
-import { sessionObject } from "../protocol/summary-directory";
+import { sessionObject } from "../workspace/directory";
 import { catalogUnavailable, useWorkbench } from "../session/store";
 import { sessionPinned, setSessionPinned, useSessionPreferences } from "../session/session-preferences";
 import { orderSessions, splitPinnedSessions } from "../session/session-order";

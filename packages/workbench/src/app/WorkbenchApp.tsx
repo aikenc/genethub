@@ -55,7 +55,7 @@ import {
   normalizeAgentPreferences,
   resolveTagRoute,
 } from "../session/capability-preferences";
-import { MachineSummaryDirectory, type MachineSummary } from "../protocol/summary-directory";
+import { MachineSummaryDirectory, type MachineSummary } from "../workspace/directory";
 import { SessionCoordination } from "../session/SessionCoordination";
 import { MachineDirectoryLists } from "./MachineDirectoryLists";
 import { ToolsMenu } from "../shell/ToolsMenu";

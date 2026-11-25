@@ -3,7 +3,7 @@ import { ChevronDown, MoreHorizontal, Pin, Plus, Search } from "lucide-react";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Endpoint, Target } from "../host";
 import { MachineConnections } from "../protocol/machine-connections";
-import { MachineSummaryDirectory, sessionObject, type MachineSummary, type SummaryDirectory } from "../protocol/summary-directory";
+import { MachineSummaryDirectory, sessionObject, type MachineSummary, type SummaryDirectory } from "../workspace/directory";
 import { changeWorkspaceLifecycle, useWorkbench, workbenchForClient } from "../session/store";
 import { hasUnreadReply, initializeReplyReads, useConversationLocalChanges } from "../session/localConversation";
 import { hasCurrentWork, matchesAttention } from "../session/attention";

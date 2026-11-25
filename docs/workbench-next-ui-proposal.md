@@ -163,7 +163,7 @@ PM、Worker、Executor、WorkflowManager/Reviewer。本 Space 已启用的职责
 | [Composer](../packages/workbench/src/session/Composer.tsx) | 文本在组件内 useState；没有完整的按会话持久草稿合同 | 文字、附件引用、转发草稿与恢复状态按机器和 Session 隔离 |
 | [TimelineView](../packages/workbench/src/session/TimelineView.tsx) | 已有历史、流式内容、跟随底部、多选、复制、转发、Fork；滚动状态为组件级 | 直接复用渲染和算法；增加会话阅读锚点和手机操作适配 |
 | [store](../packages/workbench/src/session/store.ts) | tabs 与订阅、LRU、快照缓存、activeSession 有关联 | 收敛界面导航职责；保留当前连接 owner、缓存和重放机制，分步解除与可见标签的耦合 |
-| [WorkspaceBrowser](../packages/workbench/src/workspace/WorkspaceBrowser.tsx) | 已有同级卡片、面包屑、显式作用域的文件/Git/终端 | 延续非树导航，统一路由与返回，不重造空间模型 |
+| 原 `WorkspaceBrowser`（现由 [MachineDirectoryLists](../packages/workbench/src/app/MachineDirectoryLists.tsx) 承担项目导航） | 已有同级卡片、面包屑、显式作用域的文件/Git/终端 | 延续非树导航，统一路由与返回，不重造空间模型 |
 | [SessionSummary](../packages/proto/src/domain.rs) | 有标题、运行状态、updatedAtMs、lastActivityAtMs、managed、lineage；没有准确最近消息摘要和阅读边界的专用投影 | 必要时补少量可选字段，不能拿任何状态更新时间当新消息 |
 
 以上为源码核对，不表示所有新交互已通过真实旅程验证。
