@@ -107,7 +107,7 @@ pub(crate) fn action_body<T: serde::Serialize>(data: T) -> Result<Vec<u8>, Proto
     reply_body(ActionReply { kind: "action", data })
 }
 
-use genehub_proto::{AccessSetupResult, AgentTestResult, ClientDebugValue, DeviceCredential, DeviceInvite, HubClaimResult, HubTicket, PreviewFeedbackResponse, ProviderOperationReceipt, SessionArtifactBundle, SessionArtifactUpload, SpeechCapabilities, SpeechFeedbackReceipt, UpdateDownload, UpdateStatus};
+use genehub_proto::{AccessSetupResult, AgentTestResult, ClientDebugValue, DeviceCredential, DeviceInvite, HubClaimResult, HubTicket, PreviewFeedbackResponse, ProviderOperationReceipt, SessionArtifactBundle, SessionArtifactUpload, SpeechCapabilities, SpeechFeedbackReceipt, UpdateStatus};
 
 macro_rules! scoped_peer {
     (preview, $caller:expr) => { matches!($caller, Principal::PreviewShare { .. }) };

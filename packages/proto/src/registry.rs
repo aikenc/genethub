@@ -49,7 +49,6 @@ macro_rules! native_sync_views {
             "file-access" => ((), (config file_access::info) => FileAccessInfo, "fileAccess", false, NativeWatch: workspaces.projection);
             "hub-status" => ((), hub_status_view => HubStatus, "status", false, NativeWatch: hub_sync);
             "settings" => ((), (await settings) => $crate::Settings, "settings", false, NativeWatch: settings_sync);
-            "update" => ((), (update_download_state) => UpdateDownload, "download", false, NativeWatch: update_sync);
             "hub-machines" => ((), hub_machines, "machines", false);
             "providers" => ((), (await configured_providers), "providers", false);
             "session.creationReceipt" => (SessionCreateArgs, session_creation_receipt, "receipt", false);
@@ -138,7 +137,6 @@ macro_rules! native_sync_actions {
             "settings.setAgentPreferences" => (SettingsSetAgentPreferences, AgentSelectionPreferences, set_agent_preferences, "", false => ());
             "update.check" => (UpdateCheck, UpdateComponent, check_update, "", false => UpdateStatus);
             "update.download" => (UpdateDownload, (), apply_update, "", false => ());
-            "update.dismiss" => (UpdateDismiss, (), dismiss_update, "", false => ());
             "hub.pair" => (HubPair, HubEnrollment, pair_hub, "", false => HubStatus);
             "hub.trial" => (HubTrial, HubEnrollment, trial_hub, "", false => HubClaimResult);
             "hub.claimLink" => (HubClaimLink, (), hub_claim_link, "", false => HubClaimResult);

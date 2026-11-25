@@ -1231,11 +1231,6 @@ async fn apply_update(state: &Shared, _: &crate::authz::Principal, (): ()) -> Re
     Ok(())
 }
 
-async fn dismiss_update(state: &Shared, _: &crate::authz::Principal, (): ()) -> Result<(), ProtocolError> {
-    state.update_sync.invalidate();
-    Ok(())
-}
-
 async fn device_invite(
     state: &Shared,
     _: &crate::authz::Principal,

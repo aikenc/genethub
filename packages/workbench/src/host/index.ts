@@ -77,15 +77,6 @@ export interface Host {
   notify(notification: Notification): void;
   openExternal(url: string): void;
   /**
-   * Asks the OS to run an installer the machine has already downloaded.
-   *
-   * Desktop only, and no fallback: a browser cannot run a file, and one on a
-   * phone is not even on the machine the file is sitting on. Where this is
-   * missing the prompt says where the installer is instead of offering a button
-   * that could not work.
-   */
-  installUpdate?(path: string): Promise<void>;
-  /**
    * Opens a page that is part of getting signed in.
    *
    * Separate from `openExternal` because the answer differs by shell: a browser

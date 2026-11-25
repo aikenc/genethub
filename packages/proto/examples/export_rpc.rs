@@ -77,7 +77,6 @@ fn main() -> Result<(), ts_rs::ExportError> {
     IsolationInfo::export_all_to(dir)?;
     IsolationBackend::export_all_to(dir)?;
     UpdateStatus::export_all_to(dir)?;
-    UpdateDownload::export_all_to(dir)?;
     Settings::export_all_to(dir)?;
     ProviderInfo::export_all_to(dir)?;
     LogTail::export_all_to(dir)?;

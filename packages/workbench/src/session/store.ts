@@ -349,7 +349,6 @@ interface WorkbenchState {
    */
   downloadUpdate(): Promise<void>;
   /** Stops the prompt asking, without throwing the downloaded file away. */
-  dismissUpdate(): Promise<void>;
   setProvider(input: {
     providerId: string;
     apiKey?: string;
@@ -1480,10 +1479,6 @@ return create<WorkbenchState>((set, get) => ({
 
   async downloadUpdate() {
     await asked(set, () => require_(get().client).act("update.download", null));
-  },
-
-  async dismissUpdate() {
-    await asked(set, () => require_(get().client).act("update.dismiss", null));
   },
 
   async setProvider(input) {

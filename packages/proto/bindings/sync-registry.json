@@ -35,7 +35,6 @@
       "settings.setAgentPreferences",
       "update.check",
       "update.download",
-      "update.dismiss",
       "hub.pair",
       "hub.trial",
       "hub.claimLink",
@@ -144,7 +143,6 @@
     "speech-capabilities": "capabilities",
     "speech.context.preview": "context",
     "speech.runtime.probe": "status",
-    "update": "download",
     "workspace-list": "workspaces",
     "workspace.sessionCounts": "counts"
   },
@@ -189,7 +187,6 @@
     "speech-capabilities",
     "speech.context.preview",
     "speech.runtime.probe",
-    "update",
     "workspace-list",
     "workspace.sessionCounts"
   ],

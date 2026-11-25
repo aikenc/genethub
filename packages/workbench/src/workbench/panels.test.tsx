@@ -1101,6 +1101,10 @@ describe("the version section", () => {
     expect(await screen.findByText(/远程应用有新版本 0\.1\.18/)).toBeTruthy();
     expect(screen.getByText("daemon 已经是最新的了。")).toBeTruthy();
     expect(screen.getByTestId("remote-version-note")).toHaveTextContent("分别更新");
+    expect(screen.getByTestId("manual-update-note")).toHaveTextContent("SHA256SUMS");
+    expect(screen.queryByTestId("apply-guest-update")).toBeNull();
+    expect(screen.queryByTestId("install-update")).toBeNull();
+    expect(calls.some(call => call.type === "update.download")).toBe(false);
     expect(screen.queryByText(/只装了一半/)).toBeNull();
 
     await userEvent.click(screen.getByTestId("manual-update-link"));

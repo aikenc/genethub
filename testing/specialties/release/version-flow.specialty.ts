@@ -1067,13 +1067,8 @@ defineSpecialty(
           `a 404 manifest reported no problem: ${JSON.stringify(check)}`,
         );
         t.assertions.assert(check.newer === false, "a missing manifest looked newer");
-        let state: unknown;
-        const stop = handle.client.watchScope("update").subscribe(download => { state = download; });
-        try {
-          await t.tools.waitUntil(() => state !== undefined, 5_000);
-        } finally {
-          stop();
-        }
+        const settings = await handle.client.readScope("settings");
+        t.assertions.assert(Array.isArray(settings.providers), "the daemon could not serve settings after the failed Host check");
       } finally {
         await stopReleaseDaemon(handle);
       }

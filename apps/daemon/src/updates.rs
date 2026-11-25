@@ -412,22 +412,13 @@ mod tests {
         assert!(status.problem.is_some());
     }
 
-    #[tokio::test]
-    async fn dismissing_update_status_keeps_the_host_owned_update_view_idle() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = crate::AppState::build(crate::config::Paths::new(dir.path())).await.unwrap();
-        let caller = crate::authz::Principal::LocalUser;
-        let changes = state.update_sync.subscribe();
-        let before = crate::router::views::snapshot(&state, &caller, "update", None).await.unwrap();
-        assert_eq!(before["download"], serde_json::json!({"state": "idle"}));
-        let dismissed = crate::router::views::execute_action(
-            &state, &caller, genehub_proto::TransportKind::Loopback,
-            genehub_proto::registry::NativeAction::UpdateDismiss(()), None,
-        ).await.unwrap();
-        let reply: serde_json::Value = serde_json::from_slice(&dismissed).unwrap();
-        assert_eq!(reply, serde_json::json!({"type": "action", "data": null}));
-        assert!(changes.has_changed().unwrap());
-        assert_eq!(crate::router::views::snapshot(&state, &caller, "update", None).await.unwrap(), before);
+    #[test]
+    fn only_host_application_uses_the_update_download_action() {
+        use genehub_proto::{registry::{view_registration, NativeAction}, Call};
+        assert!(view_registration("update").is_none());
+        let action = |name| Call::from_arguments(name, serde_json::Value::Null).unwrap().decode();
+        assert!(action("update.dismiss").is_err());
+        assert!(matches!(action("update.download").unwrap(), NativeAction::UpdateDownload(())));
     }
 
     /// The RPC the workbench's App row asks: the router hands the configured

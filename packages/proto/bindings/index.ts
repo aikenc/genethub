@@ -1124,7 +1124,7 @@ inputModalities?: Array<string>,
  */
 supportsFast: boolean, };
 
-export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "fileAccess.configure", "payload": FileAccessConfigureArgs } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "access.request", "payload": AccessRequestArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "update.dismiss", "payload": null } | { "type": "hub.pair", "payload": HubEnrollment } | { "type": "hub.trial", "payload": HubEnrollment } | { "type": "hub.claimLink", "payload": null } | { "type": "hub.connect", "payload": HubConnectionTarget } | { "type": "hub.unpair", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs } | { "type": "session.interrupt", "payload": SessionQuery } | { "type": "session.fork", "payload": ForkArgs } | { "type": "session.import", "payload": SessionImportArgs } | { "type": "session.close", "payload": SessionQuery } | { "type": "session.delete", "payload": SessionQuery } | { "type": "session.drafts.edit", "payload": SessionChange<SessionDraftEdit> } | { "type": "preview.feedback", "payload": PreviewFeedbackRequest } | { "type": "session.previewAnnotations.edit", "payload": SessionChange<PreviewAnnotationEdit> } | { "type": "session.artifact.begin", "payload": SessionArtifactBegin } | { "type": "session.artifact.finish", "payload": SessionArtifactKey } | { "type": "session.artifact.abort", "payload": SessionArtifactKey } | { "type": "session.configure", "payload": SessionChange<SessionRuntimeChange> } | { "type": "session.route", "payload": SessionRouteArgs } | { "type": "session.switchAgent", "payload": SessionSwitchAgentArgs } | { "type": "session.updateMeta", "payload": SessionChange<SessionMetaPatch> } | { "type": "workspace.open", "payload": WorkspaceOpenArgs } | { "type": "workspace.addRoot", "payload": WorkspaceAddRootArgs } | { "type": "workspace.rename", "payload": WorkspaceRenameArgs } | { "type": "workspace.lifecycle", "payload": WorkspaceLifecycleArgs } | { "type": "agent.refresh", "payload": null } | { "type": "agent.action", "payload": AgentActionArgs } | { "type": "agent.restart", "payload": AgentRestartArgs } | { "type": "agent.test", "payload": AgentTestArgs } | { "type": "agent.requestAnswer", "payload": AgentRequestAnswerArgs } | { "type": "session.ask", "payload": SessionQuestionArgs } | { "type": "session.respondPermission", "payload": PermissionAnswerArgs } | { "type": "session.send", "payload": SessionSendArgs } | { "type": "file.edit", "payload": FileMutationArgs } | { "type": "git.commit", "payload": GitCommitArgs } | { "type": "directory.mkdir", "payload": DirectoryMkdirArgs } | { "type": "speech.settings.setQwen3", "payload": SpeechPreferences } | { "type": "speech.runtime.configure", "payload": SpeechRuntimeChange } | { "type": "speech.feedback.record", "payload": SpeechSelection };
+export type NativeAction = { "type": "agentSpace.configure", "payload": AgentSpaceConfigureArgs } | { "type": "session.create", "payload": SessionCreateArgs } | { "type": "device.invite", "payload": JsonValue | null } | { "type": "device.claim", "payload": DeviceClaimArgs } | { "type": "device.revoke", "payload": DeviceRevokeArgs } | { "type": "fileAccess.configure", "payload": FileAccessConfigureArgs } | { "type": "client.debug", "payload": ClientDebugRequest } | { "type": "access.request", "payload": AccessRequestArgs } | { "type": "device.remote", "payload": DeviceRemoteChange } | { "type": "provider.operation", "payload": ProviderOperationArgs } | { "type": "settings.provider", "payload": ProviderSettingsChange } | { "type": "settings.setAgentPreferences", "payload": AgentSelectionPreferences } | { "type": "update.check", "payload": UpdateComponent } | { "type": "update.download", "payload": null } | { "type": "hub.pair", "payload": HubEnrollment } | { "type": "hub.trial", "payload": HubEnrollment } | { "type": "hub.claimLink", "payload": null } | { "type": "hub.connect", "payload": HubConnectionTarget } | { "type": "hub.unpair", "payload": null } | { "type": "process.serviceStop", "payload": ProcessServiceStopArgs } | { "type": "process.stop", "payload": ProcessStopArgs } | { "type": "session.interrupt", "payload": SessionQuery } | { "type": "session.fork", "payload": ForkArgs } | { "type": "session.import", "payload": SessionImportArgs } | { "type": "session.close", "payload": SessionQuery } | { "type": "session.delete", "payload": SessionQuery } | { "type": "session.drafts.edit", "payload": SessionChange<SessionDraftEdit> } | { "type": "preview.feedback", "payload": PreviewFeedbackRequest } | { "type": "session.previewAnnotations.edit", "payload": SessionChange<PreviewAnnotationEdit> } | { "type": "session.artifact.begin", "payload": SessionArtifactBegin } | { "type": "session.artifact.finish", "payload": SessionArtifactKey } | { "type": "session.artifact.abort", "payload": SessionArtifactKey } | { "type": "session.configure", "payload": SessionChange<SessionRuntimeChange> } | { "type": "session.route", "payload": SessionRouteArgs } | { "type": "session.switchAgent", "payload": SessionSwitchAgentArgs } | { "type": "session.updateMeta", "payload": SessionChange<SessionMetaPatch> } | { "type": "workspace.open", "payload": WorkspaceOpenArgs } | { "type": "workspace.addRoot", "payload": WorkspaceAddRootArgs } | { "type": "workspace.rename", "payload": WorkspaceRenameArgs } | { "type": "workspace.lifecycle", "payload": WorkspaceLifecycleArgs } | { "type": "agent.refresh", "payload": null } | { "type": "agent.action", "payload": AgentActionArgs } | { "type": "agent.restart", "payload": AgentRestartArgs } | { "type": "agent.test", "payload": AgentTestArgs } | { "type": "agent.requestAnswer", "payload": AgentRequestAnswerArgs } | { "type": "session.ask", "payload": SessionQuestionArgs } | { "type": "session.respondPermission", "payload": PermissionAnswerArgs } | { "type": "session.send", "payload": SessionSendArgs } | { "type": "file.edit", "payload": FileMutationArgs } | { "type": "git.commit", "payload": GitCommitArgs } | { "type": "directory.mkdir", "payload": DirectoryMkdirArgs } | { "type": "speech.settings.setQwen3", "payload": SpeechPreferences } | { "type": "speech.runtime.configure", "payload": SpeechRuntimeChange } | { "type": "speech.feedback.record", "payload": SpeechSelection };
 
 /**
  * How a peer proves possession of an end-to-end secret during carrier setup.
@@ -2296,38 +2296,6 @@ export type UnsupportedFormat = { written: number, supported: number, };
 export type UpdateComponent = "daemon" | "app";
 
 /**
- * How far the machine has got fetching the installer it was asked to fetch.
- *
- * A state rather than a reply to one call, because a download outlives the
- * click that started it: the window can be closed, the workbench reloaded, a
- * second client opened on a phone, and all of them have to see the same thing.
- * The machine is the one place that knows, so it is the one place that says.
- *
- * Fetching is separate from installing on purpose. What ends this is a file on
- * disk and a sentence on screen; the installer stops the daemon and every agent
- * mid-turn, so when to pay that is the user's call.
- */
-export type UpdateDownload = { "state": "idle" } | { "state": "fetching", version: string, 
-/**
- * Bytes on disk so far. A number on the wire, so declared as one here:
- * the generated `bigint` would describe a value `JSON.parse` never
- * produces.
- */
-received: number, 
-/**
- * What the release host said the whole file weighs, when it said. A
- * server that sends no length is unusual but allowed, and a progress
- * bar that invents a total is worse than a byte count that does not.
- */
-total?: number, } | { "state": "ready", version: string, 
-/**
- * Where it landed. Only a shell running on this machine can do
- * anything with it; a browser on a phone shows the sentence and no
- * button.
- */
-path: string, } | { "state": "failed", version: string, message: string, };
-
-/**
  * Whether a newer build has been published, and where a person gets it.
  *
  * Asked for, never volunteered. A machine that promises to keep to itself has no
@@ -2335,10 +2303,8 @@ path: string, } | { "state": "failed", version: string, message: string, };
  * wanted at the moment someone wonders — which is why this is a menu item and a
  * button rather than a heartbeat.
  *
- * Nothing here *installs* anything either. The machine can fetch the installer
- * once asked (`UpdateDownload`), but running it — which stops the daemon and
- * whatever an agent was mid-turn — stays a click the user makes, not a timer we
- * fire.
+ * The status informs the user. Applying a signed component is a separate
+ * Host action that requires confirmation because it restarts the daemon.
  */
 export type UpdateStatus = { 
 /**

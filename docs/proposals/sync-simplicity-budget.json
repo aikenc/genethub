@@ -52,14 +52,14 @@
       "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
       "main": 193475,
       "adopted": 195708,
-      "ceiling": 185378,
+      "ceiling": 185162,
       "target": 178475
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
-      "ceiling": 190287,
+      "ceiling": 190071,
       "target": 183384
     },
     "lines.generated": {
@@ -80,28 +80,28 @@
       "description": "协议包手写源：对象只定义一次，读取不再有逐族 Request/Reply",
       "main": 6817,
       "adopted": 7222,
-      "ceiling": 6653,
+      "ceiling": 6604,
       "target": 6000
     },
     "lines.daemon-sync": {
       "description": "daemon 同步入口与动作分派：由注册表驱动",
       "main": 4440,
       "adopted": 4988,
-      "ceiling": 4197,
-      "target": 4197
+      "ceiling": 4192,
+      "target": 4192
     },
     "lines.daemon-state": {
       "description": "daemon 各业务族的状态投影、变化发现与恢复",
       "main": 28967,
       "adopted": 29138,
-      "ceiling": 26003,
+      "ceiling": 25996,
       "target": 22000
     },
     "lines.workbench-state": {
       "description": "工作台状态层：通用对象仓库替代逐族缓存、刷新与包装",
       "main": 17662,
       "adopted": 17832,
-      "ceiling": 15510,
+      "ceiling": 15503,
       "target": 12500
     },
     "protocol.requestNames": {
@@ -122,8 +122,8 @@
       "description": "线上可调用的动作名。同一事务的同义动作合并（落地方案 §8.3：约 59 个）",
       "main": 132,
       "adopted": 84,
-      "ceiling": 55,
-      "target": 55
+      "ceiling": 54,
+      "target": 54
     },
     "registry.handwrittenTables": {
       "description": "手写的路由/命令名表：view-routes.json、COMMAND_NAMES。应由对象注册表生成",
@@ -171,8 +171,8 @@
       "description": "命名入口总数：注册范围 + 可调用动作。只降不升；目标 = 当前范围数 43 + 动作目标 59",
       "main": 132,
       "adopted": 106,
-      "ceiling": 98,
-      "target": 98
+      "ceiling": 96,
+      "target": 96
     },
     "workbench.requestLiterals": {
       "description": "工作台手写旧 Request 字面量 {type: <Request 名>, payload}。动作一律经注册派生的 useAction / act 调用",
