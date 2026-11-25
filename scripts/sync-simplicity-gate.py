@@ -46,10 +46,10 @@ MAIN = ledger.MAIN
 # Generated output may grow while handwritten mirrors are replaced by it, but
 # only up to a fixed cap; it counts against nothing else.
 GROWTH_ALLOWED = {"lines.generated": 8000}
-# Line-count targets remain visible. The adopted candidate's ratcheted ceilings
-# protect achieved reductions while ownership and runtime evidence gate delivery.
-OPTIMIZATION_REDUCTION_VS_MAIN = {"lines.product": 15000, "lines.all": 15000}
-OPTIMIZATION_METRICS = {"lines.product", "lines.all", "lines.cli-front", "lines.protocol",
+# The whole-product reduction and the phase-specific module budgets gate final
+# acceptance. Earlier family targets remain optimization measurements.
+FINAL_REDUCTION_VS_MAIN = {"lines.product": 15000, "lines.all": 15000}
+OPTIMIZATION_METRICS = {"lines.cli-front", "lines.protocol",
                         "lines.daemon-sync", "lines.daemon-state", "lines.workbench-state"}
 # Targets only move down, except in the one commit that adopts a revision
 # registered here with the Human decision that approved it. Adding a revision
@@ -388,8 +388,8 @@ def validate_budget(budget, adopted_measured=None):
             errors.append(f"{name}: target {row['target']} may not exceed ceiling {row['ceiling']}")
         if name in ZERO_TARGETS and row["target"] != 0:
             errors.append(f"{name}: completion target must be 0")
-        if name in OPTIMIZATION_REDUCTION_VS_MAIN and row["target"] > row["main"] - OPTIMIZATION_REDUCTION_VS_MAIN[name]:
-            errors.append(f"{name}: target must be at least {OPTIMIZATION_REDUCTION_VS_MAIN[name]} below main")
+        if name in FINAL_REDUCTION_VS_MAIN and row["target"] > row["main"] - FINAL_REDUCTION_VS_MAIN[name]:
+            errors.append(f"{name}: target must be at least {FINAL_REDUCTION_VS_MAIN[name]} below main")
         if adopted_measured and adopted_measured[name] != row["adopted"]:
             errors.append(f"{name}: recorded adopted {row['adopted']} != measured {adopted_measured[name]}")
     return errors
@@ -500,6 +500,9 @@ def ownership_report(read_source):
             ("confirmed_metadata(" in details and "project_meta(" in changes and "live.meta" not in changes,
              "session detail and directory changes must read confirmed metadata"),
         ],
+        "draft-keyed-commit": [
+            (final_phase_exits(read_source)["draft-keyed-commit"], "drafts still bypass the versioned commit"),
+        ],
         "round-timeline": [
             ("LiveDelta" in live and not re.search(r"write_message\(update\.as_ref\(", live),
              "live wire still publishes the full adapter event instead of current-turn deltas and handoff"),
@@ -521,6 +524,91 @@ def ownership_report(read_source):
 def ownership_regressions(previous, current):
     return [f"{name}: closed ownership chain regressed" for name, row in previous.items()
             if row["ok"] and not current[name]["ok"]]
+
+
+FINAL_PHASE_PATH = "docs/proposals/sync-final-phase-budget.json"
+FINAL_PHASE_BASE = "1e60c6e52431393965d7283a709b43de9b793e29"
+FINAL_PHASE_DIGEST = "114983eb3d4aac76ba4c95ab9bde7b7c29973c2d5017b38f0c55d566b1efe4bd"
+
+def final_phase_counts(revision, modules):
+    counts = dict.fromkeys((row["id"] for row in modules), 0)
+    for path, blob in ledger.blobs(revision):
+        lines = ledger.production_lines(path, blob)
+        if lines is None:
+            continue
+        owners = [row["id"] for row in modules if any(fnmatch.fnmatchcase(path, glob) for glob in row["paths"])]
+        if len(owners) > 1:
+            raise ValueError(f"multiple final phase owners for {path}: {owners}")
+        if owners:
+            counts[owners[0]] += len(lines)
+    return counts
+
+
+def final_phase_exits(read):
+    def source(path):
+        raw = b"\n".join(ledger.production_lines(path, read(path) or b"") or [])
+        return re.sub(r"(?m)^ *//[^\n]*", "", raw.decode("utf-8", "replace"))
+
+    workbench = source(WORKBENCH_STATE)
+    manager = source(SESSION_MANAGER)
+    edit = rust_body(manager, "edit_drafts")
+    writer = edit["body"] if edit else ""
+    router = source("apps/daemon/src/router.rs")
+    registry = source("packages/proto/src/registry.rs")
+    views = source("apps/daemon/src/router/views.rs")
+    sync = source("apps/daemon/src/dataplane/sync.rs")
+    client = source(CLIENT_FILE)
+    directory = source("packages/workbench/src/workspace/directory.ts")
+    return {
+        "draft-keyed-commit": (
+            '"session.drafts.edit"' in registry and "edit_drafts(" in router
+            and "SessionDraftEdit" in writer and "object_version(existing)" in writer
+            and "live.commit_meta(&mut current, next)" in writer
+            and workbench.count('"session.drafts.edit"') >= 3
+            and "session.drafts.replace" not in registry + workbench
+            and not re.search(r'readScope(?:<[^>]*>)?\s*\(\s*"session\.drafts"', workbench)
+        ),
+        "history-expansion": (
+            '"round.latest"' in registry and "observed_latest_round(" in manager
+            and "expanded_round" not in manager and "expand_last_round" not in views
+            and "expandLastRound" not in client
+        ),
+        "history-page-install": (
+            '"round.trunk.list"' in registry and '"session.history"' in registry
+            and "roundReads" not in workbench and "mergeRoundLayer" not in workbench
+        ),
+        "session-summary-install": (
+            '"session.summary"' in registry and "sessionReceipts" not in workbench
+        ),
+        "directory-publication": (
+            "summary_selection" not in manager + sync
+            and "currentPages" not in directory and "session.page" in registry
+        ),
+    }
+
+
+def final_phase_report(revision):
+    raw = read_blob_bytes(revision, FINAL_PHASE_PATH)
+    if raw is None or hashlib.sha256(raw).hexdigest() != FINAL_PHASE_DIGEST:
+        return {"ok": False, "policyError": "final phase budget is missing or differs from its adopted contents"}
+    policy = json.loads(raw)
+    current = final_phase_counts(revision, policy["modules"])
+    rows = []
+    for row in policy["modules"]:
+        value = current[row["id"]]
+        rows.append({
+            "id": row["id"], "name": row["name"], "baseline": row["baseline"],
+            "value": value, "reduction": row["baseline"] - value,
+            "target": row["target"], "gap": max(0, value - row["target"]),
+            "items": row["items"], "paths": row["paths"], "ok": value <= row["target"],
+        })
+    exits = final_phase_exits(lambda path: read_blob_bytes(revision, path))
+    return {
+        "baseline": FINAL_PHASE_BASE, "modules": rows, "exits": exits,
+        "measuredReduction": sum(row["reduction"] for row in rows),
+        "plannedReduction": sum(row["baseline"] - row["target"] for row in rows),
+        "ok": all(row["ok"] for row in rows) and all(exits.values()),
+    }
 
 
 def resolve(revision):
@@ -584,6 +672,14 @@ def main(argv):
         BUDGET.write_text(json.dumps(budget, indent=2, ensure_ascii=False) + "\n")
         print(json.dumps({name: budget["metrics"][name]["ceiling"] for name in METRICS}, indent=2))
         return 0
+    final_phase = final_phase_report(revision)
+    if error := final_phase.get("policyError"):
+        errors.append(error)
+    elif args.verify_adopted:
+        baseline = final_phase_counts(FINAL_PHASE_BASE, final_phase["modules"])
+        for row in final_phase["modules"]:
+            if baseline[row["id"]] != row["baseline"]:
+                errors.append(f"{row['id']}: final phase baseline differs from {FINAL_PHASE_BASE}")
     rows = evaluate(budget, measured, args.mode)
     failed = [row for row in rows if not row["ok"]]
     message = (Path(args.message_file).read_text() if args.message_file else "") if staged \
@@ -598,7 +694,8 @@ def main(argv):
         for parent in parents:
             previous = ownership_report(lambda path: read_blob_bytes(parent, path))
             errors.extend(ownership_regressions(previous, ownership))
-    schema = schema_guard(revision, run=args.mode == "complete" and not failed and not errors)
+    closing = args.mode == "complete"
+    schema = schema_guard(revision, run=closing and final_phase["ok"] and not failed and not errors)
     safeguards = {"cliSchema": schema, "testRetention": test_guard}
     protected = all(row["ok"] is not False for row in safeguards.values())
     if args.mode == "complete":
@@ -606,8 +703,9 @@ def main(argv):
     ownership_ok = all(row["ok"] for row in ownership.values())
     report = {
         "mode": args.mode, "revision": revision,
-        "ok": not errors and not failed and protected and (args.mode != "complete" or ownership_ok),
+        "ok": not errors and not failed and protected and (not closing or ownership_ok and final_phase["ok"]),
         "ownership": ownership,
+        "finalPhase": final_phase,
         "safeguards": safeguards,
         "budgetErrors": errors, "failed": [row["metric"] for row in failed],
         "ratchetable": [row["metric"] for row in rows if row["ratchetable"]],

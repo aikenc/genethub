@@ -1,0 +1,257 @@
+{
+  "schema": "genehub.sync-final-phase-budget.v1",
+  "baseline": "1e60c6e52431393965d7283a709b43de9b793e29",
+  "modules": [
+    {
+      "id": "D1",
+      "name": "会话持久与目录",
+      "baseline": 3973,
+      "target": 2773,
+      "items": [
+        450,
+        450,
+        300
+      ],
+      "paths": [
+        "apps/daemon/src/session/store.rs"
+      ]
+    },
+    {
+      "id": "D2",
+      "name": "会话应用状态",
+      "baseline": 9969,
+      "target": 8919,
+      "items": [
+        380,
+        420,
+        250
+      ],
+      "paths": [
+        "apps/daemon/src/session/manager.rs",
+        "apps/daemon/src/session/rounds.rs",
+        "apps/daemon/src/session/inbox.rs",
+        "apps/daemon/src/session/preview_review.rs",
+        "apps/daemon/src/session/overview.rs"
+      ]
+    },
+    {
+      "id": "D3",
+      "name": "同步内核",
+      "baseline": 1322,
+      "target": 972,
+      "items": [
+        170,
+        100,
+        80
+      ],
+      "paths": [
+        "apps/daemon/src/dataplane/sync.rs",
+        "apps/daemon/src/dataplane/object_versions.rs",
+        "apps/daemon/src/dataplane/workspace_views.rs",
+        "apps/daemon/src/dataplane/sync_publication.rs",
+        "apps/daemon/src/dataplane/live.rs"
+      ]
+    },
+    {
+      "id": "D4",
+      "name": "工作区和配置",
+      "baseline": 6280,
+      "target": 5480,
+      "items": [
+        350,
+        280,
+        170
+      ],
+      "paths": [
+        "apps/daemon/src/workspace.rs",
+        "apps/daemon/src/config.rs",
+        "apps/daemon/src/file_access.rs",
+        "apps/daemon/src/provider_control.rs",
+        "apps/daemon/src/access.rs",
+        "apps/daemon/src/state.rs"
+      ]
+    },
+    {
+      "id": "D5",
+      "name": "基础状态源",
+      "baseline": 4231,
+      "target": 3531,
+      "items": [
+        240,
+        230,
+        230
+      ],
+      "paths": [
+        "apps/daemon/src/devices.rs",
+        "apps/daemon/src/hub.rs",
+        "apps/daemon/src/processes.rs",
+        "apps/daemon/src/process_observation.rs",
+        "apps/daemon/src/updates.rs",
+        "apps/daemon/src/hooks/**"
+      ]
+    },
+    {
+      "id": "W1",
+      "name": "会话状态与历史",
+      "baseline": 6665,
+      "target": 5565,
+      "items": [
+        400,
+        250,
+        300,
+        150
+      ],
+      "paths": [
+        "packages/workbench/src/session/store.ts",
+        "packages/workbench/src/session/timeline.ts",
+        "packages/workbench/src/session/TimelineView.tsx",
+        "packages/workbench/src/session/ForwardDialog.tsx",
+        "packages/workbench/src/session/capability-preferences.ts"
+      ]
+    },
+    {
+      "id": "W2",
+      "name": "客户端与对象缓存",
+      "baseline": 3268,
+      "target": 2618,
+      "items": [
+        270,
+        230,
+        150
+      ],
+      "paths": [
+        "packages/workbench/src/protocol/client.ts",
+        "packages/workbench/src/protocol/scopes.ts",
+        "packages/workbench/src/protocol/scope-cache.ts",
+        "packages/workbench/src/protocol/machine-scopes.ts",
+        "packages/workbench/src/protocol/machine-connections.ts",
+        "packages/workbench/src/protocol/sync.ts"
+      ]
+    },
+    {
+      "id": "W3",
+      "name": "工作区目录与消费",
+      "baseline": 1958,
+      "target": 1458,
+      "items": [
+        220,
+        160,
+        120
+      ],
+      "paths": [
+        "packages/workbench/src/workspace/**"
+      ]
+    },
+    {
+      "id": "W4",
+      "name": "业务状态接线",
+      "baseline": 7010,
+      "target": 6760,
+      "items": [
+        110,
+        70,
+        70
+      ],
+      "paths": [
+        "packages/workbench/src/settings/**",
+        "packages/workbench/src/devices/**",
+        "packages/workbench/src/agents/**",
+        "packages/workbench/src/app/**",
+        "packages/workbench/src/processes/**",
+        "packages/workbench/src/hub/**",
+        "packages/workbench/src/files/**"
+      ]
+    },
+    {
+      "id": "C1",
+      "name": "命令与连接",
+      "baseline": 3597,
+      "target": 2947,
+      "items": [
+        200,
+        230,
+        220
+      ],
+      "paths": [
+        "apps/daemon/src/cli_front/generic.rs",
+        "apps/daemon/src/cli_front/query.rs",
+        "apps/daemon/src/cli_front/mod.rs",
+        "apps/daemon/src/cli_front/target.rs",
+        "apps/daemon/src/cli_front/rpc.rs",
+        "apps/daemon/src/cli_front/hosted.rs"
+      ]
+    },
+    {
+      "id": "C2",
+      "name": "对话、Shell 和下载",
+      "baseline": 2200,
+      "target": 1750,
+      "items": [
+        230,
+        220
+      ],
+      "paths": [
+        "apps/daemon/src/cli_front/converse.rs",
+        "apps/daemon/src/cli_front/shell.rs",
+        "apps/daemon/src/cli_front/file.rs"
+      ]
+    },
+    {
+      "id": "C3",
+      "name": "业务命令",
+      "baseline": 1926,
+      "target": 1526,
+      "items": [
+        160,
+        140,
+        100
+      ],
+      "paths": [
+        "apps/daemon/src/cli_front/desktop.rs",
+        "apps/daemon/src/cli_front/hook.rs",
+        "apps/daemon/src/cli_front/hub.rs",
+        "apps/daemon/src/cli_front/machine.rs",
+        "apps/daemon/src/cli_front/machines.rs",
+        "apps/daemon/src/cli_front/place.rs",
+        "apps/daemon/src/cli_front/preview.rs",
+        "apps/daemon/src/cli_front/project.rs",
+        "apps/daemon/src/cli_front/provider.rs",
+        "apps/daemon/src/cli_front/space.rs",
+        "apps/daemon/src/cli_front/update.rs",
+        "apps/daemon/src/cli_front/output.rs"
+      ]
+    },
+    {
+      "id": "P1",
+      "name": "对象、查询和动作",
+      "baseline": 3434,
+      "target": 3074,
+      "items": [
+        190,
+        170
+      ],
+      "paths": [
+        "packages/proto/src/domain.rs",
+        "packages/proto/src/rpc.rs",
+        "packages/proto/src/registry.rs"
+      ]
+    },
+    {
+      "id": "P2",
+      "name": "同步载荷与实时",
+      "baseline": 1560,
+      "target": 1359,
+      "items": [
+        110,
+        91
+      ],
+      "paths": [
+        "packages/proto/src/timeline.rs",
+        "packages/proto/src/event.rs",
+        "packages/proto/src/data.rs",
+        "packages/proto/src/call.rs",
+        "packages/proto/src/session_views.rs"
+      ]
+    }
+  ]
+}

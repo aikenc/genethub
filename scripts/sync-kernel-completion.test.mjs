@@ -185,7 +185,7 @@ test("every ownership chain needs source wiring and the exact candidate's receip
   assert.throws(() => checksFromPolicy({ ...policy, requirements: incomplete }), /exact ownership/);
 
   const cases = ownership.cases.map((caseId, index) => run(`owner-${index}`, caseId));
-  const sourceReport = Object.fromEntries(["session-metadata", "round-timeline", "workbench-cache"].map(
+  const sourceReport = Object.fromEntries(["session-metadata", "round-timeline", "workbench-cache", "draft-keyed-commit"].map(
     chain => [chain, { ok: true, findings: [] }],
   ));
   const assess = (runs, ownership = sourceReport) => evaluate(runs, {
@@ -200,4 +200,18 @@ test("every ownership chain needs source wiring and the exact candidate's receip
   const old = assess(cases, { ...sourceReport, "session-metadata": { ok: false, findings: ["independent publisher"] } });
   assert.equal(old.local.ok, false);
   assert.deepEqual(old.results[0].chains[0].findings, ["independent publisher"]);
+});
+
+
+test("the final phase requires measured module limits and retired production paths", () => {
+  const policy = JSON.parse(readFileSync(new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url), "utf8"));
+  const item = checksFromPolicy(policy).find(row => row.id === "S-simplicity");
+  const names = ["lines.product", "lines.all", "lines.generated", "lines.cli-front", "lines.protocol",
+    "lines.daemon-sync", "lines.daemon-state", "lines.workbench-state", "workbench.stateTimers", "daemon.stateBroadcasts"];
+  const report = { mode: "complete", budgetErrors: [],
+    metrics: names.map(metric => ({ metric, value: 0, limit: 0, ok: true })) };
+  const assess = finalPhase => evaluate([], { simplicityReport: { ...report, finalPhase } }, [item]).ok;
+  assert.equal(assess(undefined), false);
+  assert.equal(assess({ ok: false }), false);
+  assert.equal(assess({ ok: true }), true);
 });

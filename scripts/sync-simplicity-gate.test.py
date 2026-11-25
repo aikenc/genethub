@@ -18,6 +18,35 @@ def mutated(change):
     return gate.validate_budget(budget)
 
 
+class FinalPhase(unittest.TestCase):
+    def test_final_product_limit_is_hard(self):
+        measured = {name: row["target"] for name, row in BUDGET["metrics"].items()}
+        measured["lines.product"] += 1
+        evaluated = {row["metric"]: row for row in gate.evaluate(BUDGET, measured, "complete")}
+        self.assertFalse(evaluated["lines.product"]["ok"])
+        self.assertFalse(evaluated["lines.product"]["optimization"])
+
+    def test_module_plan_allocates_the_entire_measured_gap(self):
+        import hashlib
+        raw = (gate.ROOT / gate.FINAL_PHASE_PATH).read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), gate.FINAL_PHASE_DIGEST)
+        policy = json.loads(raw)
+        self.assertEqual(policy["baseline"], gate.FINAL_PHASE_BASE)
+        rows = policy["modules"]
+        self.assertEqual(len({row["id"] for row in rows}), 14)
+        self.assertEqual(sum(len(row["items"]) for row in rows), 40)
+        self.assertEqual(sum(row["baseline"] for row in rows), 57_393)
+        self.assertEqual(sum(sum(row["items"]) for row in rows), 8_661)
+        for row in rows:
+            self.assertEqual(row["baseline"] - row["target"], sum(row["items"]))
+
+    def test_renaming_a_retired_route_cannot_replace_the_new_read_and_write_owners(self):
+        registry = "packages/proto/src/registry.rs"
+        exits = gate.final_phase_exits({registry: b'"session.drafts.old" "round.latest"'}.get)
+        self.assertFalse(exits["draft-keyed-commit"])
+        self.assertFalse(exits["history-expansion"])
+
+
 class PublishedContracts(unittest.TestCase):
     def test_schema_baseline_contents_are_pinned(self):
         raw = (gate.ROOT / gate.CLI_SCHEMA_BASELINE).read_text()
@@ -228,9 +257,9 @@ class StructureIsCounted(unittest.TestCase):
 
 
 class Evaluation(unittest.TestCase):
-    def test_complete_reports_optimization_gaps_without_waiving_ceilings(self):
+    def test_complete_reports_family_optimization_gaps_without_waiving_ceilings(self):
         measured = {name: BUDGET["metrics"][name]["target"] for name in gate.METRICS}
-        chosen = "lines.product"
+        chosen = "lines.cli-front"
         measured[chosen] = BUDGET["metrics"][chosen]["ceiling"]
         rows = gate.evaluate(BUDGET, measured, "complete")
         product = next(row for row in rows if row["metric"] == chosen)
@@ -257,8 +286,13 @@ class Evaluation(unittest.TestCase):
 class Ownership(unittest.TestCase):
     def audit(self, **edits):
         sources = {
-            gate.ACTION_REGISTRY: b'"session.updateMeta"; "session.history"; "session.rounds";',
+            gate.ACTION_REGISTRY: b'"session.updateMeta"; "session.history"; "session.rounds"; "session.drafts.edit";',
+            "apps/daemon/src/router.rs": b"async fn edit_session_drafts() { sessions.edit_drafts(); }",
             gate.SESSION_MANAGER: b"""
+    async fn edit_drafts() {
+        match SessionDraftEdit::Save { _ => object_version(existing)?; }
+        live.commit_meta(&mut current, next)
+    }
     async fn update_meta() {
         live.commit_meta()?;
     }
@@ -290,7 +324,7 @@ async fn handle() {
     stream.write_message(&delta).await?;
 }
 """,
-            gate.WORKBENCH_STATE: b"const activeTab = null;",
+            gate.WORKBENCH_STATE: b'client.act("session.drafts.edit");' * 3,
         }
         sources.update(edits)
         return gate.ownership_report(sources.get)

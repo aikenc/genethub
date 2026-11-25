@@ -49,6 +49,10 @@ const ownershipCases = {
     "specialty.connectivity.directory-confirmation-before-history",
     "specialty.connectivity.retired-directory-page-recovery",
   ],
+  "draft-keyed-commit": [
+    "journey.session.drafts-survive-restart",
+    "specialty.page-experience.session-consumer-lifecycle",
+  ],
 };
 const requiredOwnershipCases = [...new Set(Object.values(ownershipCases).flat())];
 
@@ -197,8 +201,10 @@ export function evaluateCompletion(checks, { candidate, staticReport, simplicity
       const rows = (simplicityReport?.metrics ?? []).filter(row => simplicityItems[id].includes(row.metric));
       const failed = rows.filter(row => !row.ok).map(row => `${row.metric} ${row.value}>${row.limit}`);
       const complete = simplicityReport?.mode === "complete" && !simplicityReport.budgetErrors?.length &&
-        rows.length === simplicityItems[id].length && !failed.length;
+        rows.length === simplicityItems[id].length && !failed.length &&
+        (id !== "S-simplicity" || simplicityReport?.finalPhase?.ok === true);
       return { ...base, state: complete ? "通过" : "未达标", failed, guide: simplicityReport?.guide,
+        ...(id === "S-simplicity" ? { finalPhase: simplicityReport?.finalPhase } : {}),
         budgetErrors: simplicityReport?.budgetErrors ?? ["simplicity gate did not run"] };
     }
     if (id === "S-guide" && !guideAudit?.ok) {
