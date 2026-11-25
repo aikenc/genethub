@@ -405,13 +405,11 @@ impl Workspaces {
             for root in &discovery.roots {
                 clean &= self.scan_tree(root, None, &mut links, &mut report, &mut budget, false).await;
             }
-            if !links.is_empty() {
-                match self.register_scanned_parents(&links).await {
-                    Ok(linked) => report.linked = linked,
-                    Err(error) => {
-                        clean = false;
-                        tracing::warn!(%error, "registering scanned Spaces failed")
-                    }
+            match self.register_scanned_parents(&links).await {
+                Ok(linked) => report.linked = linked,
+                Err(error) => {
+                    clean = false;
+                    tracing::warn!(%error, "registering scanned Spaces failed")
                 }
             }
         }
@@ -440,22 +438,24 @@ impl Workspaces {
             .await
             .values()
             .filter(|entry| !entry.removed)
-            .map(describe)
+            .map(|entry| {
+                let dir = Self::workspace_descriptor_dir(&entry.root, entry.workspace_file.as_deref());
+                (entry.id.clone(), entry.root.clone(), dir.to_owned())
+            })
             .collect();
         let mut directories = discovery.observed_descriptors;
         let mut terminations = HashMap::new();
         let now = std::time::Instant::now();
-        for project in &projects {
+        for (_, root, dir) in &projects {
             budget.checkpoint().await;
-            if directories.insert(Self::descriptor_dir(project).to_path_buf()) {
+            if directories.insert(dir.clone()) {
                 crate::space_descriptor::observe_descriptor(
                     &mut self.descriptors.lock().expect("never poisoned"),
-                    Self::descriptor_dir(project), now, force, false,
+                    dir, now, force, false,
                 );
             }
-            let root = PathBuf::from(&project.root);
-            if let Some(at) = read_termination(&root) {
-                terminations.insert(root, at);
+            if let Some(at) = read_termination(root) {
+                terminations.insert(root.clone(), at);
             }
         }
         self.descriptors
@@ -473,13 +473,9 @@ impl Workspaces {
         if !fresh.is_empty() {
             let config = self.config.read().await;
             report.terminated = projects
-                .iter()
-                .filter(|project| {
-                    lineage(&config, &project.id)
-                        .iter()
-                        .any(|(_, root)| fresh.contains(root))
-                })
-                .map(|project| project.id.clone())
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .filter(|id| lineage(&config, id).iter().any(|(_, root)| fresh.contains(root)))
                 .collect();
         }
         *self.terminations.lock().expect("never poisoned") = terminations;
@@ -653,6 +649,9 @@ impl Workspaces {
     /// Such a registration has no Builder lock to verify, so its digest is
     /// empty and its health is not judged against one (`apply_space_health`).
     async fn register_scanned_parents(&self, links: &[(String, Option<String>)]) -> Result<usize> {
+        if links.is_empty() {
+            return Ok(0);
+        }
         let mut config = self.config.write().await;
         let mut next = config.clone();
         let mut registered = 0;
@@ -671,12 +670,11 @@ impl Workspaces {
                 tracing::warn!(%workspace_id, %error, "a scanned Space link was refused");
                 continue;
             }
-            next.agent_spaces.push(proposed);
+            record_agent_space(&mut next, proposed);
             registered += 1;
         }
         if registered > 0 {
-            next.save(&self.config_path)?;
-            *config = next;
+            config.commit(&self.config_path, next, &self.projection, || {})?;
         }
         Ok(registered)
     }
@@ -874,14 +872,10 @@ impl Workspaces {
         let entries = self.entries.read().await;
         let entry = registered_entry(&entries, id)?.clone();
         let config = self.config.read().await;
-        if let Some(space) = config
-            .agent_spaces
-            .iter()
-            .find(|space| space.workspace_id == id)
-        {
-            if space.parent_workspace_id.is_some() {
-                anyhow::bail!("子 AgentSpace 不能作为项目 DCG 入口；请回到项目根 AgentSpace");
-            }
+        let has_parent = config.agent_spaces.iter().find(|space| space.workspace_id == id)
+            .and_then(|space| space.parent_workspace_id.as_ref()).is_some();
+        if has_parent {
+            anyhow::bail!("子 AgentSpace 不能作为项目 DCG 入口；请回到项目根 AgentSpace");
         }
         hydrate_entry(entry, &config.workspace_roots)
     }
@@ -942,14 +936,7 @@ impl Workspaces {
         crate::agent_space::check_tree(&config.agent_spaces, &proposed)?;
 
         let mut next = config.clone();
-        match next
-            .agent_spaces
-            .iter_mut()
-            .find(|space| space.workspace_id == workspace_id)
-        {
-            Some(existing) => *existing = proposed,
-            None => next.agent_spaces.push(proposed),
-        }
+        record_agent_space(&mut next, proposed);
         let workspace = self.describe_with_space(entry, &next);
         if let Some(action) = action {
             next.agent_space_receipts.push_back(AgentSpaceReceipt {
@@ -1743,6 +1730,16 @@ fn apply_space_health(info: &mut WorkspaceInfo, entry: &WorkspaceEntry, config: 
     }
 }
 
+fn record_agent_space(config: &mut Config, proposed: AgentSpaceEntry) {
+    if let Some(existing) = config.agent_spaces.iter_mut()
+        .find(|space| space.workspace_id == proposed.workspace_id)
+    {
+        *existing = proposed;
+    } else {
+        config.agent_spaces.push(proposed);
+    }
+}
+
 /// A folder with no registration answers the same questions as a registered
 /// one, at revision zero. Callers therefore never branch on "does a
 /// registration exist" before they can compare-and-set.
@@ -2481,6 +2478,39 @@ mod tests {
                 .as_deref(),
             Some(parent.id.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn discovered_parent_replaces_revision_zero_and_publishes_after_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaces = workspaces(dir.path()).await;
+        let parent = dir.path().join("parent");
+        let child = parent.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let parent = spaces.open(&parent, None).await.unwrap().id;
+        let child = spaces.open(&child, None).await.unwrap().id;
+        {
+            let mut config = spaces.config.write().await;
+            let pending = existing_or_unregistered(&config, &child);
+            config.agent_spaces.push(pending);
+        }
+        let revision = spaces.projection.revision();
+        let links = [(parent.clone(), None), (child.clone(), Some(parent.clone()))];
+        let config_path = &spaces.config_path;
+        crate::config::fail_next_private_save(config_path);
+        assert!(spaces.register_scanned_parents(&links).await.is_err());
+        assert_eq!(spaces.projection.revision(), revision);
+        assert_eq!(spaces.config.read().await.agent_spaces[0].revision, 0);
+
+        assert_eq!(spaces.register_scanned_parents(&links).await.unwrap(), 2);
+        assert_eq!(spaces.projection.revision(), revision + 1);
+        let disk = Config::load(config_path).unwrap();
+        assert_eq!(disk.agent_spaces.len(), 2);
+        let entry = existing_or_unregistered(&disk, &child);
+        assert_eq!(entry.revision, 1);
+        assert_eq!(entry.parent_workspace_id.as_deref(), Some(parent.as_str()));
+        assert_eq!(spaces.register_scanned_parents(&links).await.unwrap(), 0);
+        assert_eq!(spaces.projection.revision(), revision + 1);
     }
 
     #[tokio::test]
