@@ -239,7 +239,12 @@ type ScopeWatch = {
   watch?: SyncWatch;
 };
 
-type SyncPart = { batch: SyncBatch; bytes: number; first: boolean };
+type SyncPart = { batch: SyncBatch; bytes: number; first: boolean; initial: boolean; confirmed?: ScopeCache["objects"] };
+type SyncBase = {
+  version: string | null;
+  recovering: boolean;
+  objects(initial: boolean): ScopeCache["objects"];
+};
 type SyncWatch = {
   ready: Promise<void>;
   refresh(): Promise<void>;
@@ -537,9 +542,8 @@ export class Client {
         });
         const cancel = () => stream.reset(DataReset.Cancelled);
         controller.signal.addEventListener("abort", cancel, { once: true });
-        const maximum = isBulkRead(scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
-        let initial = true;
-        let staged = new Map<string, unknown>();
+        const base = { version: known, recovering: Boolean(knownItems), objects: (initial: boolean) =>
+          initial ? cached : entry.cache.objects };
         const expire = (reason: string) => {
           const error = new ClientRequestTimeoutError(reason);
           controller.abort(error);
@@ -554,30 +558,26 @@ export class Client {
         started = true;
         this.diagnostic("operation", { operation, requestId, phase: "start", requestBytes: body.byteLength });
         try {
-          for await (const part of this.readSync(stream, body, maximum)) {
+          for await (const part of this.readSync(stream, body, scope, base)) {
             if (active !== attempt) return;
             controller.signal.throwIfAborted();
+            const { batch, bytes, confirmed, initial } = part;
             if (initial) progress();
-            const { batch, first, bytes } = part;
-            confirmSyncBase(batch, initial, known, Boolean(knownItems));
-            if (first) staged = batch.reset ? new Map() : new Map(initial ? cached : entry.cache.objects);
-            applySyncPart(staged, batch);
             const trace = options?.onPublication?.(part, initial, requestId);
             if (trace) this.diagnostic("operation", trace);
             else if (operation === "sync.watch") this.diagnostic("operation", {
               operation: "sync.receive", phase: "finish", scope, version: batch.version,
               baseVersion: batch.baseVersion ?? null, complete: batch.complete, responseBytes: bytes,
             });
-            if (batch.complete) {
-              entry.value = staged.has("error") ? undefined : scopeValue(scope, staged);
+            if (confirmed) {
+              entry.value = confirmed.has("error") ? undefined : scopeValue(scope, confirmed);
               known = batch.version;
-              entry.cache.objects = staged;
+              entry.cache.objects = confirmed;
               entry.confirmed = true;
               for (const observer of entry.listeners) this.notifyScope(observer, entry, initial);
             }
             if (active !== attempt) return;
-            if (initial && part.batch.complete) {
-              initial = false;
+            if (initial && confirmed) {
               clearTimeout(idle);
               clearTimeout(total);
               delay = 250;
@@ -1247,17 +1247,24 @@ export class Client {
       });
   }
 
-  private async *readSync(stream: DataStream, body: Uint8Array, maximum = MAX_SYNC_MESSAGE_BYTES): AsyncGenerator<SyncPart> {
-    await stream.write(body);
+  private async responseHead(stream: DataStream, body?: Uint8Array) {
+    if (body?.byteLength) await stream.write(body);
     await stream.finish();
-    const head = await stream.responseHead;
+    return stream.responseHead;
+  }
+
+  private async *readSync(stream: DataStream, body: Uint8Array, scope: string, base?: SyncBase): AsyncGenerator<SyncPart> {
+    const head = await this.responseHead(stream, body);
     if (head.error) throw new ProtocolError_(head.error);
     if (head.status !== 200 || asRecord(head.metadata).codec !== "json-u32be") {
       throw new DataPlaneError("invalid sync response");
     }
+    const maximum = isBulkRead(scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
     let pending: Pick<SyncBatch, "version" | "baseVersion" | "reset"> | undefined;
-    let remaining = MAX_SYNC_READ_BYTES;
+    let staged = new Map<string, unknown>();
+    let initial = true, version = base?.version ?? null, remaining = MAX_SYNC_READ_BYTES;
     for await (const bytes of readMessages(stream.body(), maximum)) {
+      if (!base && !initial) throw new DataPlaneError("multiple publications in a one-shot state view");
       const batch = decodeSyncBatch(bytes);
       remaining -= bytes.byteLength;
       if (remaining < 0) throw new DataPlaneError("sync publication exceeds byte budget");
@@ -1265,30 +1272,27 @@ export class Client {
       if (pending && (batch.version !== pending.version || batch.baseVersion !== pending.baseVersion || batch.reset !== pending.reset)) {
         throw new DataPlaneError("sync publication changed before completion");
       }
+      confirmSyncBase(batch, initial, version, base?.recovering ?? false);
+      if (first) staged = new Map(batch.reset ? undefined : base?.objects(initial));
+      applySyncPart(staged, batch);
       if (batch.complete) {
         pending = undefined;
+        version = batch.version;
         remaining = MAX_SYNC_READ_BYTES;
       } else {
         if (!batch.ops.length) throw new DataPlaneError("empty sync publication part");
         pending ??= { version: batch.version, baseVersion: batch.baseVersion, reset: batch.reset };
       }
-      yield { batch, bytes: bytes.byteLength, first };
+      yield { batch, bytes: bytes.byteLength, first, initial, confirmed: batch.complete ? staged : undefined };
+      if (batch.complete) initial = false;
     }
-    if (pending) throw new DataPlaneError("incomplete sync publication");
+    if (pending || initial && !base) throw new DataPlaneError("incomplete sync publication");
   }
 
   private async readSnapshot(stream: DataStream, body: Uint8Array, scope: string) {
-    const snapshot = new Map<string, unknown>();
-    let complete = false;
-    const maximum = isBulkRead(scope) ? MAX_SYNC_READ_BYTES : MAX_SYNC_MESSAGE_BYTES;
-    for await (const { batch } of this.readSync(stream, body, maximum)) {
-      if (complete) throw new DataPlaneError("multiple publications in a one-shot state view");
-      if (batch.baseVersion != null) throw new DataPlaneError("sync snapshot did not provide a base");
-      applySyncPart(snapshot, batch);
-      complete = batch.complete;
-    }
-    if (!complete) throw new DataPlaneError("incomplete sync snapshot");
-    return snapshot;
+    let snapshot: ScopeCache["objects"] | undefined;
+    for await (const { confirmed } of this.readSync(stream, body, scope)) snapshot = confirmed;
+    return snapshot!;
   }
 
   private exchange<T>(
@@ -1309,9 +1313,7 @@ export class Client {
   }
 
   private async readExchangeBody(stream: DataStream, body: Uint8Array): Promise<Uint8Array> {
-    if (body.byteLength > 0) await stream.write(body);
-    await stream.finish();
-    const head = await stream.responseHead;
+    const head = await this.responseHead(stream, body);
     if (head.error) throw new ProtocolError_(head.error);
     if (head.status !== 200) throw new ProtocolError_({ code: "internal", message: `RPC failed (${head.status})` });
     if (typeof head.bodyLength === "number" && head.bodyLength > MAX_RPC_BODY_BYTES) {
@@ -1330,8 +1332,7 @@ export class Client {
       timeoutMs,
     });
     const operation = (async () => {
-      await stream.finish();
-      const head = await stream.responseHead;
+      const head = await this.responseHead(stream);
       if (head.status === 404) {
         throw new PeerAuthenticationError("目标 daemon 不支持当前业务协议，请升级后重连");
       }
@@ -1387,9 +1388,7 @@ export class Client {
     subscription.streams = { updates: stream, history: snapshotStream };
     const current = () => subscription.streams?.updates === stream && !this.stopped;
     const operation = async (): Promise<SessionSnapshot> => {
-      await stream.write(body);
-      await stream.finish();
-      const head = await stream.responseHead;
+      const head = await this.responseHead(stream, body);
       if (head.error) throw new ProtocolError_(head.error);
       const { codec, sessionId: owner, baseRevision } = asRecord(head.metadata);
       if (head.status !== 200 || codec !== "json-u32be" || owner !== sessionId ||
