@@ -3163,6 +3163,7 @@ impl Store {
         };
         let mut log = ChatLog::default();
         let mut item_positions = HashMap::<String, usize>::new();
+        let mut round_positions = HashMap::new();
         for (index, line) in BufReader::new(file).lines().enumerate() {
             let line = line?;
             if line.trim().is_empty() {
@@ -3181,13 +3182,12 @@ impl Store {
                     }
                 }
                 Ok(ChatRow::Round { round }) => {
-                    match log
-                        .rounds
-                        .iter_mut()
-                        .find(|existing| existing.round_id == round.round_id)
-                    {
-                        Some(existing) => *existing = round,
-                        None => log.rounds.push(round),
+                    match round_positions.get(&round.round_id) {
+                        Some(&position) => log.rounds[position] = round,
+                        None => {
+                            round_positions.insert(round.round_id.clone(), log.rounds.len());
+                            log.rounds.push(round);
+                        }
                     }
                 }
                 Err(error) => tracing::warn!(

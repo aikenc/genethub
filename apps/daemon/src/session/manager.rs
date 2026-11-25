@@ -26,7 +26,7 @@ use genehub_proto::{
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use crate::dataplane::live::{LiveFeed, LiveReader};
-use crate::dataplane::object_versions::object_version;
+use crate::dataplane::object_versions::{object_version, ObjectRows};
 use crate::dataplane::sync::Projection;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock};
 
@@ -193,8 +193,8 @@ struct Live {
     /// Every round of this session, folded, as read from `chat.jsonl` and
     /// extended as rounds settle. One small record each, never the round's
     /// contents.
-    rounds: Mutex<Vec<RoundRecord>>,
-    unsaved_rounds: Mutex<Vec<String>>,
+    rounds: Mutex<ObjectRows<String, (u32, usize), RoundRecord>>,
+    unsaved_rounds: Mutex<HashSet<String>>,
     /// Captured ancestor rounds are immutable for this fork. Resolve once per
     /// loaded session, without retaining ancestor narrative or tool bodies.
     inherited_rounds: Mutex<Option<Vec<RoundView>>>,
@@ -410,6 +410,27 @@ struct RoundView {
     ended_at_ms: i64,
     outcome: RoundLayerOutcome,
     trunk_count: u32,
+}
+
+impl RoundView {
+    fn from_record(record: &RoundRecord) -> Self {
+        Self {
+            source: None,
+            round_id: record.round_id.clone(),
+            ord: record.ord,
+            user_item_id: record.user_item_id.clone(),
+            started_at_ms: record.started_at_ms,
+            ended_at_ms: record.ended_at_ms,
+            // Only an active in-memory round can confirm an unfinished record.
+            outcome: match record.outcome {
+                Some(RoundOutcome::Completed) => RoundLayerOutcome::Completed,
+                Some(RoundOutcome::Canceled) => RoundLayerOutcome::Canceled,
+                Some(RoundOutcome::Superseded) => RoundLayerOutcome::Superseded,
+                _ => RoundLayerOutcome::Failed,
+            },
+            trunk_count: record.trunk_count,
+        }
+    }
 }
 
 struct SessionReadView {
@@ -817,13 +838,7 @@ impl SessionManager {
         );
         let source_meta = source.meta.lock().await.clone();
         let source_adapter = self.registry.require(&source_meta.agent_id)?;
-        let source_round_id = source
-            .rounds
-            .lock()
-            .await
-            .iter()
-            .find(|round| round.adapter_turn_ids.iter().any(|id| id == turn_id))
-            .map(|round| round.round_id.clone());
+        let source_round_id = source.round_for_turn(turn_id).await;
 
         let (items, checkpoint) = {
             let items = source.items.lock().await;
@@ -999,13 +1014,7 @@ impl SessionManager {
             SessionStatus::Running | SessionStatus::Waiting
         );
         let meta = source.meta.lock().await.clone();
-        let source_round_id = source
-            .rounds
-            .lock()
-            .await
-            .iter()
-            .find(|round| round.adapter_turn_ids.iter().any(|id| id == turn_id))
-            .map(|round| round.round_id.clone());
+        let source_round_id = source.round_for_turn(turn_id).await;
         let items = source.items.lock().await;
         let (history, _) = fork_history(&items, turn_id, busy)?;
         let through_boundary = history.len();
@@ -1475,7 +1484,12 @@ impl SessionManager {
         };
         let live = Arc::new(Live::new(meta, self.store.clone()));
         *live.items.lock().await = chat.items;
-        *live.rounds.lock().await = chat.rounds;
+        {
+            let mut rows = live.rounds.lock().await;
+            for (index, record) in chat.rounds.into_iter().enumerate() {
+                rows.put(record.round_id.clone(), (record.ord, index), record);
+            }
+        }
         *live.turn_items.lock().await = unsaved;
         *live.active_round.lock().await = restored_round;
         let mut sessions = self.sessions.write().await;
@@ -2478,38 +2492,8 @@ impl SessionManager {
     /// rounds and a session with four hundred cost the same here.
     async fn round_views(&self, live: &Arc<Live>) -> Vec<RoundView> {
         let active = live.active_round.lock().await.clone();
-        let open = active
-            .as_ref()
-            .filter(|round| round.outcome.is_none())
-            .map(|round| round.round_id.clone());
-        let mut views: Vec<RoundView> = live
-            .rounds
-            .lock()
-            .await
-            .iter()
-            .map(|record| RoundView {
-                source: None,
-                round_id: record.round_id.clone(),
-                ord: record.ord,
-                user_item_id: record.user_item_id.clone(),
-                started_at_ms: record.started_at_ms,
-                ended_at_ms: record.ended_at_ms,
-                outcome: match record.outcome {
-                    Some(RoundOutcome::Completed) => RoundLayerOutcome::Completed,
-                    Some(RoundOutcome::Canceled) => RoundLayerOutcome::Canceled,
-                    Some(RoundOutcome::Superseded) => RoundLayerOutcome::Superseded,
-                    Some(RoundOutcome::Failed) => RoundLayerOutcome::Failed,
-                    // Open on disk, and nobody is running it: the daemon went
-                    // away mid-request. Saying "running" would promise output
-                    // that is never coming.
-                    None if open.as_deref() == Some(record.round_id.as_str()) => {
-                        RoundLayerOutcome::Running
-                    }
-                    None => RoundLayerOutcome::Failed,
-                },
-                trunk_count: record.trunk_count,
-            })
-            .collect();
+        let mut views: Vec<_> = live.rounds.lock().await.window(None).rev()
+            .map(RoundView::from_record).collect();
         if let Some(round) = active.filter(|round| round.outcome.is_none()) {
             let open_trunks = round.closed_trunks.len() as u32
                 + u32::from(!live.open_trunk_items.lock().await.is_empty());
@@ -2590,21 +2574,9 @@ impl SessionManager {
                     {
                         continue;
                     }
-                    views.push(RoundView {
-                        source: Some((parent.workspace_id.clone(), parent.id.clone())),
-                        round_id: record.round_id,
-                        ord: record.ord,
-                        user_item_id: record.user_item_id,
-                        started_at_ms: record.started_at_ms,
-                        ended_at_ms: record.ended_at_ms,
-                        outcome: match record.outcome {
-                            Some(RoundOutcome::Completed) => RoundLayerOutcome::Completed,
-                            Some(RoundOutcome::Canceled) => RoundLayerOutcome::Canceled,
-                            Some(RoundOutcome::Superseded) => RoundLayerOutcome::Superseded,
-                            _ => RoundLayerOutcome::Failed,
-                        },
-                        trunk_count: record.trunk_count,
-                    });
+                    let mut view = RoundView::from_record(&record);
+                    view.source = Some((parent.workspace_id.clone(), parent.id.clone()));
+                    views.push(view);
                 }
                 lineage = parent.lineage.clone();
             }
@@ -3309,19 +3281,7 @@ impl SessionManager {
     ) -> Result<()> {
         let items = migration_seed_history(meta, &live.items.lock().await);
         if !items.is_empty() {
-            let last_turn = items.iter().rev().find_map(|item| match item {
-                TimelineItem::TurnSummary { stats, .. } => Some(stats.turn_id.clone()),
-                _ => None,
-            });
-            let source_round_id = {
-                let rounds = live.rounds.lock().await;
-                last_turn.as_deref().and_then(|turn_id| {
-                    rounds
-                        .iter()
-                        .find(|round| round.adapter_turn_ids.iter().any(|id| id == turn_id))
-                        .map(|round| round.round_id.clone())
-                })
-            };
+            let (last_turn, source_round_id) = live.seed_boundary(&items).await;
             let context_window = meta
                 .model_id
                 .as_deref()
@@ -3950,19 +3910,7 @@ impl SessionManager {
         }
 
         let items = migration_seed_history(&source_meta, &live.items.lock().await);
-        let last_turn = items.iter().rev().find_map(|item| match item {
-            TimelineItem::TurnSummary { stats, .. } => Some(stats.turn_id.clone()),
-            _ => None,
-        });
-        let source_round_id = {
-            let rounds = live.rounds.lock().await;
-            last_turn.as_deref().and_then(|turn_id| {
-                rounds
-                    .iter()
-                    .find(|round| round.adapter_turn_ids.iter().any(|id| id == turn_id))
-                    .map(|round| round.round_id.clone())
-            })
-        };
+        let (last_turn, source_round_id) = live.seed_boundary(&items).await;
         let target_seed = if items.is_empty() {
             None
         } else {
@@ -5369,8 +5317,8 @@ impl Live {
                 SessionStatus::Idle
             }),
             items: Mutex::new(Vec::new()),
-            rounds: Mutex::new(Vec::new()),
-            unsaved_rounds: Mutex::new(Vec::new()),
+            rounds: Mutex::default(),
+            unsaved_rounds: Mutex::default(),
             inherited_rounds: Mutex::new(None),
             blob_refs: Mutex::new(HashMap::new()),
             blob_hints: Mutex::new(HashMap::new()),
@@ -5870,14 +5818,9 @@ impl Live {
             user_preview,
         };
         {
-            let mut rounds = self.rounds.lock().await;
-            match rounds
-                .iter_mut()
-                .find(|existing| existing.round_id == record.round_id)
-            {
-                Some(existing) => *existing = record.clone(),
-                None => rounds.push(record.clone()),
-            }
+            let mut rows = self.rounds.lock().await;
+            let index = rows.sort_key(&record.round_id).map_or(rows.len(), |(_, index)| *index);
+            rows.put(record.round_id.clone(), (record.ord, index), record.clone());
         }
         let meta = self.meta.lock().await.clone();
         if let Err(error) = self
@@ -5889,11 +5832,26 @@ impl Live {
                 record.ord,
                 meta.id
             );
-            let mut pending = self.unsaved_rounds.lock().await;
-            if !pending.contains(&record.round_id) {
-                pending.push(record.round_id);
-            }
+            self.unsaved_rounds.lock().await.insert(record.round_id);
         }
+    }
+
+    async fn round_for_turn(&self, turn_id: &str) -> Option<String> {
+        self.rounds.lock().await.window(None).rev()
+            .find(|round| round.adapter_turn_ids.iter().any(|id| id == turn_id))
+            .map(|round| round.round_id.clone())
+    }
+
+    async fn seed_boundary(&self, items: &[TimelineItem]) -> (Option<String>, Option<String>) {
+        let last_turn = items.iter().rev().find_map(|item| match item {
+            TimelineItem::TurnSummary { stats, .. } => Some(stats.turn_id.clone()),
+            _ => None,
+        });
+        let round_id = match &last_turn {
+            Some(turn_id) => self.round_for_turn(turn_id).await,
+            None => None,
+        };
+        (last_turn, round_id)
     }
 
     /// Folds a daemon-initiated continuation (approval granted, guidance
@@ -7792,12 +7750,14 @@ async fn flush_turn(live: &Live, store: &Store) -> Result<()> {
     let pending_rounds = live.unsaved_rounds.lock().await.clone();
     if !pending_rounds.is_empty() {
         let meta = live.meta.lock().await.clone();
-        let records = live.rounds.lock().await.clone();
-        for record in records
-            .iter()
-            .filter(|record| pending_rounds.contains(&record.round_id))
-        {
-            store.append_round(&meta.workspace_id, &meta.id, record)?;
+        let records: Vec<_> = {
+            let rounds = live.rounds.lock().await;
+            let mut keys: Vec<_> = pending_rounds.iter().collect();
+            keys.sort_by_key(|key| rounds.sort_key(key));
+            keys.into_iter().filter_map(|key| rounds.get(key).cloned()).collect()
+        };
+        for record in records {
+            store.append_round(&meta.workspace_id, &meta.id, &record)?;
         }
         live.unsaved_rounds
             .lock()

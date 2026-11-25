@@ -198,9 +198,8 @@ function roundsFromSnapshot(
  * would show the reply twice.
  *
  * `ItemDelta` only ever touches an item that already arrived. A delta for an
- * unknown id means events were lost, and dropping it silently would leave a
- * half-rendered message; it is ignored here and the sequence check in the
- * client is what catches the real problem.
+ * unknown id is ignored. A closed live stream is recovered from the latest
+ * confirmed history before the client accepts new updates.
  */
 export function apply(state: TimelineState, event: SessionEvent): TimelineState {
   switch (event.type) {

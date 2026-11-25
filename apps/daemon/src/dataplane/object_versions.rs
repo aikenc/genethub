@@ -57,6 +57,14 @@ impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
         self.latest.get(key).map(|(_, _, value)| value)
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.latest.len()
+    }
+
+    pub(crate) fn sort_key(&self, key: &K) -> Option<&S> {
+        self.latest.get(key).map(|(_, sort, _)| sort)
+    }
+
     /// The source supplies a unique sort key, including the object's stable identity.
     pub(crate) fn put(&mut self, key: K, sort: S, value: V) {
         self.revision += 1;
@@ -80,7 +88,7 @@ impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
         }
     }
 
-    pub(crate) fn window(&self, before: Option<S>) -> impl Iterator<Item = &V> {
+    pub(crate) fn window(&self, before: Option<S>) -> impl DoubleEndedIterator<Item = &V> {
         let end = before.map(Excluded).unwrap_or(Unbounded);
         self.sorted
             .range((Unbounded, end))
