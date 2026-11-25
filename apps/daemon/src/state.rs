@@ -157,12 +157,9 @@ fn provider_info(id: &str, provider: &ProviderConfig, found: Option<&Discovery>)
 impl AppState {
     pub async fn build(paths: Paths) -> Result<Shared> {
         paths.ensure()?;
-        let mut config = Config::load(&paths.config_file())?;
-        config.ensure_workspace_catalog_generation(&paths.config_file())?;
-        config.migrate_workspace_folders(&paths.config_file())?;
-        config.migrate_workspace_roots(&paths.config_file())?;
-        config.migrate_workspace_identities(&paths.config_file())?;
-        config.refresh_workspace_catalog_facts(&paths.config_file())?;
+        let config_path = paths.config_file();
+        let mut config = Config::load(&config_path)?;
+        config.prepare_workspaces(&config_path)?;
         let machine = MachineState::load_or_create(&paths.state_file())?;
         let devices = Devices::load(paths.devices_file());
 
@@ -190,7 +187,7 @@ impl AppState {
         .with_builtin_skills(skills_dir, front_door_cli.clone());
 
         let config = Arc::new(RwLock::new(config));
-        let workspaces = Workspaces::new(config.clone(), paths.config_file(), homes);
+        let workspaces = Workspaces::new(config.clone(), config_path, homes);
         workspaces.load().await;
         sessions.follow_workspace_config(config.clone());
         if let Some(root) = paths.default_workspace.clone() {

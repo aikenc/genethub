@@ -479,10 +479,26 @@ impl Config {
         handle
     }
 
-    /// Rewrites the old one-root representation once, instead of carrying a
-    /// permanent runtime fallback through every filesystem operation.
-    pub fn migrate_workspace_folders(&mut self, path: &Path) -> Result<()> {
-        let mut changed = false;
+    /// Validate and commit the startup workspace registry before publishing it.
+    pub(crate) fn prepare_workspaces(&mut self, path: &Path) -> Result<()> {
+        let mut next = self.clone();
+        let (folders, revision) = next.normalize_workspace_entries()?;
+        let mut changed = next.normalize_workspace_roots() || folders || revision > 0;
+        next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(revision);
+        if next.workspace_catalog_generation.is_empty() {
+            next.workspace_catalog_generation = format!("wcg_{}", uuid::Uuid::new_v4().simple());
+            changed = true;
+        }
+        if changed {
+            next.save(path)?;
+            *self = next;
+        }
+        Ok(())
+    }
+
+    fn normalize_workspace_entries(&mut self) -> Result<(bool, u64)> {
+        let mut ids = std::collections::HashSet::new();
+        let (mut repaired_folders, mut repaired_ids, mut changed_facts) = (false, false, false);
         for workspace in &mut self.workspaces {
             if workspace.folders.is_empty() {
                 workspace.folders.push(WorkspaceFolderEntry {
@@ -494,7 +510,7 @@ impl Config {
                     root: workspace.root.clone(),
                     root_handle: String::new(),
                 });
-                changed = true;
+                repaired_folders = true;
             }
             if workspace.folders.first().map(|folder| &folder.root) != Some(&workspace.root) {
                 anyhow::bail!(
@@ -502,19 +518,21 @@ impl Config {
                     workspace.id
                 );
             }
+            if workspace.id.trim().is_empty() || !ids.insert(workspace.id.clone()) {
+                workspace.id = format!("w_{}", uuid::Uuid::new_v4().simple());
+                ids.insert(workspace.id.clone());
+                repaired_ids = true;
+            }
+            let is_git_repo = workspace.root.join(".git").exists();
+            changed_facts |= workspace.is_git_repo != is_git_repo;
+            workspace.is_git_repo = is_git_repo;
         }
-        if changed {
-            self.save(path)?;
-        }
-        Ok(())
+        // Preserve both catalogue transitions when they occur on the same start.
+        Ok((repaired_folders, u64::from(repaired_ids) + u64::from(changed_facts)))
     }
 
-    /// Gives every concrete folder one durable, device-local locator.
-    ///
-    /// This is a one-time rewrite for configurations written before roots were
-    /// first-class. Runtime resolution has no alias/path-name fallback after
-    /// startup: every project folder must carry the canonical global handle.
-    pub fn migrate_workspace_roots(&mut self, path: &Path) -> Result<()> {
+    /// A physical directory has one durable locator, independent of its projects.
+    fn normalize_workspace_roots(&mut self) -> bool {
         let mut changed = false;
         let mut handles = std::collections::HashMap::<String, PathBuf>::new();
         let mut roots = std::collections::HashMap::<PathBuf, String>::new();
@@ -529,10 +547,8 @@ impl Config {
                 mapping.handle = new_workspace_root_handle(handles.keys().map(String::as_str));
                 changed = true;
             }
-            if let Some(existing) = roots.get(&mapping.root) {
-                if existing != &mapping.handle {
-                    changed = true;
-                }
+            if roots.contains_key(&mapping.root) {
+                changed = true;
                 continue;
             }
             handles.insert(mapping.handle.clone(), mapping.root.clone());
@@ -564,66 +580,7 @@ impl Config {
             }
         }
 
-        if changed {
-            self.save(path)?;
-        }
-        Ok(())
-    }
-
-    /// Repairs malformed local ids without merging distinct project sources.
-    /// A directly opened folder and every `.code-workspace` file are separate
-    /// projects even when their Agent root is the same physical directory.
-    pub fn migrate_workspace_identities(&mut self, path: &Path) -> Result<()> {
-        let mut changed = false;
-        let mut ids = std::collections::HashSet::new();
-        for workspace in &mut self.workspaces {
-            if workspace.id.trim().is_empty() || !ids.insert(workspace.id.clone()) {
-                workspace.id = format!("w_{}", uuid::Uuid::new_v4().simple());
-                ids.insert(workspace.id.clone());
-                changed = true;
-            }
-        }
-
-        if changed {
-            self.workspace_catalog_revision = self.workspace_catalog_revision.saturating_add(1);
-            self.save(path)?;
-        }
-        Ok(())
-    }
-
-    /// Makes the catalogue generation durable before it is ever uploaded.
-    ///
-    /// Older configuration files predate this field. Generating an id only in
-    /// memory would give them a different generation after every restart and
-    /// make the Hub correctly reject what looked like a catalogue replacement.
-    pub fn ensure_workspace_catalog_generation(&mut self, path: &Path) -> Result<()> {
-        if self.workspace_catalog_generation.is_empty() {
-            self.workspace_catalog_generation = format!("wcg_{}", uuid::Uuid::new_v4().simple());
-            self.save(path)?;
-        }
-        Ok(())
-    }
-
-    /// Refreshes filesystem-derived catalogue facts under a new revision.
-    ///
-    /// The Hub rejects two different complete snapshots that claim the same
-    /// revision. Sampling `.git` directly while serializing would therefore
-    /// make a repository initialized between daemon restarts permanently
-    /// conflict with its previous snapshot.
-    pub fn refresh_workspace_catalog_facts(&mut self, path: &Path) -> Result<()> {
-        let mut changed = false;
-        for workspace in &mut self.workspaces {
-            let is_git_repo = workspace.root.join(".git").exists();
-            if workspace.is_git_repo != is_git_repo {
-                workspace.is_git_repo = is_git_repo;
-                changed = true;
-            }
-        }
-        if changed {
-            self.workspace_catalog_revision = self.workspace_catalog_revision.saturating_add(1);
-            self.save(path)?;
-        }
-        Ok(())
+        changed
     }
 }
 
@@ -1064,8 +1021,7 @@ mod tests {
         config.save(&path).unwrap();
 
         let mut loaded = Config::load(&path).unwrap();
-        loaded.migrate_workspace_folders(&path).unwrap();
-        loaded.migrate_workspace_roots(&path).unwrap();
+        loaded.prepare_workspaces(&path).unwrap();
         assert_eq!(loaded.workspaces[0].folders.len(), 1);
         assert_eq!(loaded.workspaces[0].folders[0].root, root);
         assert!(loaded.workspaces[0].folders[0]
@@ -1128,8 +1084,7 @@ mod tests {
             ..Config::default()
         };
 
-        config.migrate_workspace_roots(&path).unwrap();
-        config.migrate_workspace_identities(&path).unwrap();
+        config.prepare_workspaces(&path).unwrap();
 
         assert_eq!(config.workspaces.len(), 2);
         assert_eq!(config.workspaces[0].id, "w_folder");
@@ -1173,7 +1128,7 @@ mod tests {
             ..Config::default()
         };
 
-        config.migrate_workspace_roots(&path).unwrap();
+        config.prepare_workspaces(&path).unwrap();
 
         let handle = &config.workspace_roots[0].handle;
         assert!(valid_workspace_root_handle(handle));
@@ -1313,15 +1268,34 @@ mod tests {
 
         let mut first = Config::load(&path).unwrap();
         assert!(first.workspace_catalog_generation.is_empty());
-        first.ensure_workspace_catalog_generation(&path).unwrap();
+        first.prepare_workspaces(&path).unwrap();
         let generation = first.workspace_catalog_generation.clone();
         assert!(generation.starts_with("wcg_"));
 
         let mut restarted = Config::load(&path).unwrap();
         restarted
-            .ensure_workspace_catalog_generation(&path)
+            .prepare_workspaces(&path)
             .unwrap();
         assert_eq!(restarted.workspace_catalog_generation, generation);
+    }
+
+    #[test]
+    fn a_failed_startup_workspace_commit_keeps_the_old_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let raw = br#"{"port":1234,"workspaces":[{"id":"w1","name":"project","root":"/project","removed":false,"isGitRepo":false}]}"#;
+        fs::write(&path, raw).unwrap();
+        let mut config = Config::load(&path).unwrap();
+        fail_next_private_save(&path);
+        assert!(config.prepare_workspaces(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert!(config.workspace_catalog_generation.is_empty());
+        assert!(config.workspaces[0].folders.is_empty());
+
+        config.prepare_workspaces(&path).unwrap();
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.workspace_catalog_generation, config.workspace_catalog_generation);
+        assert_eq!(saved.workspaces[0].folders[0].root_handle, saved.workspace_roots[0].handle);
     }
 
     #[test]
@@ -1345,13 +1319,13 @@ mod tests {
             is_git_repo: false,
         });
 
-        config.refresh_workspace_catalog_facts(&path).unwrap();
+        config.prepare_workspaces(&path).unwrap();
         assert_eq!(config.workspace_catalog_revision, 0);
         std::fs::create_dir(project.join(".git")).unwrap();
-        config.refresh_workspace_catalog_facts(&path).unwrap();
+        config.prepare_workspaces(&path).unwrap();
         assert!(config.workspaces[0].is_git_repo);
         assert_eq!(config.workspace_catalog_revision, 1);
-        config.refresh_workspace_catalog_facts(&path).unwrap();
+        config.prepare_workspaces(&path).unwrap();
         assert_eq!(config.workspace_catalog_revision, 1);
     }
 
