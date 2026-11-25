@@ -1,4 +1,4 @@
-import { act } from "../../framework/drivers/client.ts";
+import { act, readSessionPage } from "../../framework/drivers/client.ts";
 import { defineSpecialty, daemonEndpoint, openWorkbenchPage, startSharedBottleneck } from "../../framework/public.ts";
 
 defineSpecialty({
@@ -36,10 +36,13 @@ defineSpecialty({
     await browser.close(); browser = undefined;
     await link.stop(); link = undefined;
     const next = await t.flows.main.createBuiltinSession(o.client, o.workspaceId);
-    await act(o.client, "session.updateMeta", { sessionId: next, title: "真实首读故障后恢复" });
+    await act(o.client, "session.updateMeta", { sessionId: next, title: "等待首次目录读取" });
     for (let i = 0; i < 50; i++) await Promise.all(Array.from({ length: 20 }, () => t.flows.main.createBuiltinSession(o.client, o.workspaceId)));
-    // Keep the recovery witness in the bounded first page, after seeding.
+    // An actual metadata change moves the witness into the bounded first page.
     await act(o.client, "session.updateMeta", { sessionId: next, title: "真实首读故障后恢复" });
+    const [head] = await readSessionPage(o.client, { requests: [{ workspaceId: null, cursor: null, limit: 1 }] });
+    t.assertions.assert(head?.sessions[0]?.id === next && !!head.nextCursor,
+      "the confirmed recovery witness is not at the head of a nonempty, paginated directory");
     // The current directory loads a bounded 100-row head rather than the
     // former whole catalog; constrain that real smaller response sufficiently
     // to exceed its existing read deadline, without extending any timeout.
