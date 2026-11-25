@@ -2222,12 +2222,6 @@ impl Store {
         Ok(cache.objects.page(since, limit, visible))
     }
 
-    pub(super) fn metadata_changes_since(
-        &self, after: Option<u64>,
-    ) -> (u64, Option<HashSet<CatalogSessionRef>>) {
-        self.page_catalog.lock().unwrap_or_else(|e| e.into_inner()).objects.touched(after)
-    }
-
     pub(super) fn confirmed_metadata(&self, key: &CatalogSessionRef) -> Option<Arc<SessionMeta>> {
         self.page_catalog.lock().ok()?.objects.get(key).cloned()
     }
@@ -2236,14 +2230,13 @@ impl Store {
         self.page_catalog.lock().unwrap_or_else(|e| e.into_inner()).objects.source(key)
     }
 
-    pub(super) fn catalog_metadata_keys(
-        &self,
-        keys: &HashSet<genehub_proto::CatalogSessionRef>,
-    ) -> Vec<Arc<SessionMeta>> {
-        let cache = self.page_catalog.lock().unwrap_or_else(|e| e.into_inner());
-        keys.iter()
-            .filter_map(|key| cache.objects.get(key).cloned())
-            .collect()
+    pub(super) fn confirmed_window(
+        &self, after: Option<u64>, known: Vec<(String, CatalogSessionRef, bool)>,
+        wanted: HashSet<CatalogSessionRef>, errors: &[genehub_proto::CatalogScopeError],
+    ) -> Result<crate::dataplane::object_versions::ObjectWindow<Arc<SessionMeta>>> {
+        Ok(self.catalog()?.objects.observe_window(after, known, wanted, |key| {
+            errors.iter().any(|error| error.workspace_id.as_ref().is_none_or(|id| id == &key.workspace_id))
+        }))
     }
 
     pub(super) async fn ensure_catalog(&self) -> Result<()> {

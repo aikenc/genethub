@@ -602,13 +602,18 @@ pub(crate) fn summary_row(summary: SessionSummary) -> Result<genehub_proto::Cata
     let version = format!("{}:{}", object_version(&stable)?, u8::from(active));
     Ok(genehub_proto::CatalogSessionRow { summary, active, version })
 }
-fn page_anchor(
-    last: &SessionMeta, workspace: Option<String>, archived: bool, active_only: bool,
-    activity_revision: Option<String>,
-) -> String {
-    crate::dataplane::sync::encode_cursor(crate::dataplane::sync::SessionPageAnchor {
-        version: 1, workspace, archived, active_only, activity_revision,
-        at: last.updated_at_ms, id: last.id.clone(), owner: last.workspace_id.clone(),
+fn finish_session_page<T>(
+    items: &mut Vec<T>, limit: usize, meta: impl FnOnce(&T) -> &SessionMeta,
+    workspace: Option<String>, archived: bool, active_only: bool, activity_revision: Option<String>,
+) -> Option<String> {
+    let more = items.len() > limit;
+    items.truncate(limit);
+    items.last().filter(|_| more).map(|last| {
+        let last = meta(last);
+        crate::dataplane::sync::encode_cursor(crate::dataplane::sync::SessionPageAnchor {
+            version: 1, workspace, archived, active_only, activity_revision,
+            at: last.updated_at_ms, id: last.id.clone(), owner: last.workspace_id.clone(),
+        })
     })
 }
 
@@ -1947,52 +1952,48 @@ impl SessionManager {
         use genehub_proto::CatalogSessionRef;
         use crate::dataplane::sync::Selection;
         let activity = self.activity_metadata(None, false).await?;
-        let (cursor, changed) = self.store.metadata_changes_since(after);
-        let mut candidates: HashSet<_> = activity.iter().map(SessionMeta::catalog_ref).collect();
-        let mut known = std::collections::BTreeMap::new();
+        let mut wanted: HashSet<_> = activity.iter().map(SessionMeta::catalog_ref).collect();
+        let mut known = Vec::new();
         for (raw, version) in keys {
             let parts: Vec<String> = serde_json::from_str(raw)?;
             match parts.as_slice() {
                 [kind, workspace_id, id] if kind == "session" && id.len() <= 200 && workspace_id.len() <= 200 => {
                     let key = CatalogSessionRef { workspace_id: workspace_id.clone(), id: id.clone() };
-                    if version.ends_with(":1") || changed.as_ref().is_none_or(|changed| changed.contains(&key)) {
-                        candidates.insert(key.clone());
-                    }
-                    known.insert(raw, key);
+                    known.push((raw.clone(), key, version.ends_with(":1")));
                 }
                 [kind, id] if kind == "workspace" && id.len() <= 200 => {}
                 [kind] if kind == "errors" || kind == "page" => {}
                 _ => anyhow::bail!("invalid directory cache reference"),
             }
         }
-        if let Some(changed) = changed { candidates.extend(changed); }
         let errors = self.store.catalog_scope_errors();
-        let mut selected = Selection::new(cursor);
         let mut head = HashSet::new();
-        if let Some(include_archived) = history {
-            let page = if errors.is_empty() {
+        let page = if let Some(include_archived) = history {
+            if errors.is_empty() {
                 let mut rows = self.store.metadata_window(None, include_archived, None, 101).await?;
-                let more = rows.len() > 100;
-                rows.truncate(100);
+                let cursor = finish_session_page(&mut rows, 100, |meta| meta, None, include_archived, false, None)
+                    .map(|raw| crate::dataplane::sync::SourceTokens::new(&state.machine).encode(&raw));
                 for meta in &rows {
                     let key = meta.catalog_ref();
                     let raw = serde_json::to_string(&["session", &key.workspace_id, &key.id])?;
                     if !keys.contains_key(&raw) {
-                        candidates.insert(key.clone());
+                        wanted.insert(key.clone());
                     }
                     head.insert(key);
                 }
-                more.then(|| {
-                    let raw = page_anchor(rows.last().unwrap(), None, include_archived, false, None);
-                    crate::dataplane::sync::SourceTokens::new(&state.machine).encode(&raw)
-                })
+                cursor
             } else {
                 None
-            };
+            }
+        } else { None };
+        let window = self.store.confirmed_window(after, known, wanted, &errors)?;
+        let mut selected = Selection::new(window.revision);
+        for key in window.retained { selected.retain(key); }
+        if history.is_some() {
             selected.put("[\"page\"]".into(), &page, object_version(&page)?)?;
         }
         let mut budget = crate::blocking::WorkBudget::new();
-        for meta in self.store.catalog_metadata_keys(&candidates) {
+        for meta in window.rows {
             budget.checkpoint().await;
             let identity = meta.catalog_ref();
             let row = self.project_catalog_row(&meta, head.contains(&identity)).await?;
@@ -2002,13 +2003,6 @@ impl SessionManager {
                 continue;
             }
             selected.put(key, &row, row.version.clone())?;
-        }
-        for (raw, key) in known {
-            if !candidates.contains(&key) || errors.iter().any(|error| {
-                error.workspace_id.as_ref().is_none_or(|id| id == &key.workspace_id)
-            }) {
-                selected.retain(raw.to_owned());
-            }
         }
         let workspaces = state.workspaces.summary_objects(&state.sync_objects).await?;
         for (key, row) in &workspaces.objects {
@@ -2113,17 +2107,10 @@ impl SessionManager {
         } else {
             metadata.into_iter().map(|meta| (meta, None)).collect()
         };
-        let more = records.len() > limit;
-        records.truncate(limit);
-        let next_cursor = more.then(|| {
-            page_anchor(
-                &records.last().unwrap().0,
-                request.workspace_id.clone(),
-                include_archived,
-                active_only,
-                activity_revision,
-            )
-        });
+        let next_cursor = finish_session_page(
+            &mut records, limit, |(meta, _)| meta, request.workspace_id.clone(),
+            include_archived, active_only, activity_revision,
+        );
         let mut rows = Vec::with_capacity(records.len());
         for (meta, summary) in records {
             budget.checkpoint().await;

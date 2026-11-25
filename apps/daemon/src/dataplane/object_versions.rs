@@ -59,6 +59,12 @@ impl<K, S, V> Default for ObjectRows<K, S, V> {
     }
 }
 
+pub(crate) struct ObjectWindow<V> {
+    pub(crate) revision: u64,
+    pub(crate) rows: Vec<V>,
+    pub(crate) retained: Vec<String>,
+}
+
 pub(crate) struct ChangePage<K, V> {
     pub(crate) changed: Vec<V>,
     pub(crate) removed: Vec<K>,
@@ -175,17 +181,26 @@ impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
             .map(|(_, key)| key)
     }
 
-    pub(crate) fn touched(&self, after: Option<u64>) -> (u64, Option<HashSet<K>>) {
-        let touched = after
-            .filter(|n| *n >= self.floor && *n <= self.revision)
-            .map(|after| {
-                self.updated(after)
-                    .map(|(_, key)| key)
-                    .chain(self.deleted(after, self.revision))
-                    .cloned()
-                    .collect()
-            });
-        (self.revision, touched)
+    /// Select required and changed objects at one confirmed index revision.
+    pub(crate) fn observe_window(
+        &self,
+        after: Option<u64>,
+        known: Vec<(String, K, bool)>,
+        mut wanted: HashSet<K>,
+        uncertain: impl Fn(&K) -> bool,
+    ) -> ObjectWindow<V> {
+        let after = after.filter(|n| (self.floor..=self.revision).contains(n));
+        if let Some(after) = after {
+            wanted.extend(self.updated(after).map(|(_, key)| key)
+                .chain(self.deleted(after, self.revision)).cloned());
+        }
+        let mut retained = Vec::new();
+        for (raw, key, active) in known {
+            if active || after.is_none() { wanted.insert(key.clone()); }
+            if !wanted.contains(&key) || uncertain(&key) { retained.push(raw); }
+        }
+        let rows = wanted.iter().filter_map(|key| self.get(key).cloned()).collect();
+        ObjectWindow { revision: self.revision, rows, retained }
     }
 
     pub(crate) fn page(
@@ -251,6 +266,25 @@ impl<K: Clone + Eq + Hash, V: Clone> ObjectRows<K, u64, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_confirmation_window_retains_unreadable_and_unrequested_keys() {
+        let mut rows = ObjectRows::default();
+        rows.put("unchanged", 1, "same");
+        rows.put("changed", 2, "old");
+        rows.put("removed", 3, "gone");
+        rows.put("unreadable", 4, "hidden");
+        let after = rows.revision;
+        rows.put("changed", 2, "new");
+        rows.remove("removed");
+        rows.remove("unreadable");
+        let known = ["unchanged", "changed", "removed", "unreadable"]
+            .map(|key| (key.to_owned(), key, false)).to_vec();
+        let window = rows.observe_window(Some(after), known, HashSet::new(), |key| *key == "unreadable");
+        assert_eq!(window.revision, rows.revision);
+        assert_eq!(window.rows, ["new"]);
+        assert_eq!(window.retained, ["unchanged", "unreadable"]);
+    }
 
     #[test]
     fn failed_persistence_leaves_both_confirmed_projections_unchanged() {
@@ -321,12 +355,16 @@ mod tests {
         assert_eq!(page.changed, [2]);
         assert_eq!(page.removed, [1]);
         assert!(page.complete && !page.reset);
-        assert_eq!(changes.touched(Some(1)).1.unwrap(), HashSet::from([1, 2]));
+        let window = changes.observe_window(Some(1), vec![("1".into(), 1, false)], HashSet::new(), |_| false);
+        assert_eq!(window.rows, [2]);
+        assert!(window.retained.is_empty());
 
         for key in 3..=REMOVALS_KEPT + 3 {
             changes.remove(key);
         }
-        assert!(changes.touched(Some(1)).1.is_none());
+        let window = changes.observe_window(Some(1), vec![("2".into(), 2, false)], HashSet::new(), |_| false);
+        assert_eq!(window.rows, [2]);
+        assert!(window.retained.is_empty());
         let reset = changes.page(Some(continuation(&begin.cursor).unwrap()), 1, |_| true);
         assert!(reset.reset && reset.complete && reset.removed.is_empty());
         assert_eq!(reset.changed, [2]);
