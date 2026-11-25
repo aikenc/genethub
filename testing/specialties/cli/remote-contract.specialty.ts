@@ -120,7 +120,7 @@ check("stale-identity","A changed paired identity is refused; forget removes loc
   const gone=await cli(["session","list","--active","--machine",machine]);const goneError=(parseJson(gone.stdout) as unknown as Reply).error;
   if(gone.code!==4||goneError?.code!=="internal"||goneError.details?.stage!=="hubTicket")throw new Error("forgotten credential reused instead of attempting account discovery");
 });
-check("background-replay","Remote Agent works after CLI exits and replays only missed events",async({opened,machine,cli,settled})=>{
+check("background-replay","Remote Agent works after CLI exits and settled rounds recover without repeating live output",async({opened,machine,cli,settled})=>{
   opened.mock.script({text:"first watched answer"},{text:"second unwatched answer",delayMs:200},{text:"third resumed answer"},{text:"fourth reset answer"});
   const first=await cli(["agent","run","--agent","genet","--model","deepseek/deepseek-v4-flash","--workspace",opened.workspaceId,"--machine",machine,"First answer"]);
   const firstRows=records(first.stdout);const session=firstRows.find(r=>typeof r.data?.sessionId==="string")?.data.sessionId as string;
@@ -128,11 +128,24 @@ check("background-replay","Remote Agent works after CLI exits and replays only m
   const seen=await settled(session);
   const background=await cli(["session","send",session,"Second answer","--machine",machine,"--no-wait"]);const backgroundResult=records(background.stdout).at(-1);
   if(background.code!==0||backgroundResult?.type!=="session.result"||backgroundResult.data.status!=="running"||backgroundResult.data.waited!==false)throw new Error("background send did not leave a running turn");
-  if(await settled(session)<=seen)throw new Error("background turn made no events");
-  const resumed=await cli(["session","send",session,"Third answer","--machine",machine,"--since-seq",String(seen)]);const rows=records(resumed.stdout);
-  if(resumed.code!==0||!resumed.stdout.includes("second unwatched answer")||!resumed.stdout.includes("third resumed answer")||rows.some(r=>r.type==="session.desync")||rows.filter(r=>r.type==="session.event").some(r=>r.data.seq<=seen)||rows.at(-1)?.data.status!=="completed")throw new Error("replay lost missed events or repeated known events");
-  const zero=await cli(["session","send",session,"Fourth answer","--machine",machine,"--since-seq","0"]);const zeroRows=records(zero.stdout);
-  if(zero.code!==0||zeroRows[0]?.type!=="session.attached"||zeroRows[1]?.type!=="session.desync"||zero.stdout.includes("second unwatched answer")||!zero.stdout.includes("fourth reset answer")||opened.mock.requests.length!==4)throw new Error("reset replay or model request count differs");
+  if(await settled(session)<=seen)throw new Error("background turn did not settle");
+  const resumed=await cli(["session","send",session,"Third answer","--machine",machine,"--since-seq",String(seen)]);
+  const rows=records(resumed.stdout);
+  const reset=rows.find(row=>row.type==="session.desync");
+  const boundary=reset?.data.throughRoundId;
+  if(resumed.code!==0||reset?.data.reset!==true||reset.data.resumeHint!==seen||typeof boundary!=="string"||
+     resumed.stdout.includes("second unwatched answer")||!resumed.stdout.includes("third resumed answer")||
+     rows.at(-1)?.data.status!=="completed")throw new Error("resume did not make the transition from settled history to live updates");
+  const history=await cli(["session","narrative",session,"--machine",machine,"--through-round",boundary]);
+  const page=(parseJson(history.stdout) as unknown as Reply).data;
+  const texts=(page.items as {text?:string}[]).map(item=>item.text);
+  if(history.code!==0||texts.filter(text=>text==="second unwatched answer").length!==1||
+     texts.includes("third resumed answer"))throw new Error("bounded history did not recover the missed answer exactly once");
+  const zero=await cli(["session","send",session,"Fourth answer","--machine",machine,"--since-seq","0"]);
+  const zeroRows=records(zero.stdout);
+  if(zero.code!==0||zeroRows[0]?.type!=="session.attached"||zeroRows[1]?.data.reset!==true||
+     zero.stdout.includes("second unwatched answer")||!zero.stdout.includes("fourth reset answer")||
+     opened.mock.requests.length!==4)throw new Error("explicit reset or model request count differs");
 },true);
 
 check("generic-protocol", "Generic CLI exchanges preserve source, guarded receipts and stream frames", async ({ opened, caller, machine, cli }) => {

@@ -1067,7 +1067,7 @@ commands! {
         description: Description = "--description" @ ["description" => "--description; one line, like a Skill description: what this session does and when to ask it. Set before the prompt is sent, at most 300 bytes", "maxLength" => 300, "minLength" => 1, "type" => json!(["string", "null"])],
         wait: Flag = "--wait" @ ["description" => "defaults to false with messageId, true otherwise; --wait is incompatible with messageId"],
         wait: InvertedFlag = "--no-wait" @ ["description" => "defaults to false with messageId, true otherwise; --wait is incompatible with messageId"],
-        sinceSeq: Count = "--since-seq" @ ["type" => json!(["integer", "null"])],
+        resumeHint: Count = "--since-seq" as sinceSeq @ ["type" => json!(["integer", "null"])],
         autoApprove: Flag = "--auto-approve" @ ["default" => false],
         timeout: Count = "--timeout" @ ["minimum" => 1, "type" => json!(["integer", "null"])],
         openWorkspace: Flag = "--open-workspace" @ ["default" => false],

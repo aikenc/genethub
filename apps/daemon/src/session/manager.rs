@@ -1,10 +1,10 @@
-//! Session lifecycle: create, run, persist, replay.
+//! Session lifecycle: create, run and persist.
 //!
 //! Everything here is agent-agnostic. The manager holds a `dyn AgentSession`
 //! and never learns which adapter produced it. Sessions persist across
 //! reloads, so a Live update swaps the binary under a running conversation.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -266,7 +266,7 @@ struct Live {
     last_activity_ms: AtomicI64,
     /// When activity was last reported to the change log.
     activity_noted_ms: AtomicI64,
-    replay: Mutex<VecDeque<SequencedEvent>>,
+    publish_order: std::sync::Mutex<()>,
     events: broadcast::Sender<SequencedEvent>,
     /// Shared rather than owned so a caller can take a handle to the agent and
     /// let go of the lock before awaiting it. Everything that reaches an agent
@@ -550,7 +550,6 @@ pub struct SessionManager {
     /// whose agent started it, and there is no such thing as one without a
     /// session to answer for it (`crate::processes`).
     processes: Arc<crate::processes::Processes>,
-    replay_window: usize,
     import_candidates: Mutex<HashMap<String, CachedImportCandidate>>,
     /// Daemon data-dir Skills root. Absent in unit tests that only need
     /// artifact-link guidance.
@@ -609,14 +608,13 @@ fn page_anchor(
 }
 
 impl SessionManager {
-    pub fn new(store: Store, registry: Arc<Registry>, replay_window: usize) -> Self {
-        Self::new_with_diagnostics(store, registry, replay_window, Arc::new(Diagnostics::new()))
+    pub fn new(store: Store, registry: Arc<Registry>) -> Self {
+        Self::new_with_diagnostics(store, registry, Arc::new(Diagnostics::new()))
     }
 
     pub fn new_with_diagnostics(
         store: Store,
         registry: Arc<Registry>,
-        replay_window: usize,
         diagnostics: Arc<Diagnostics>,
     ) -> Self {
         SessionManager {
@@ -628,7 +626,6 @@ impl SessionManager {
             live_load: Mutex::new(()),
             creation_gate: Mutex::new(()),
             processes: crate::processes::Processes::new(),
-            replay_window: replay_window.max(1),
             import_candidates: Mutex::new(HashMap::new()),
             skills_dir: None,
             front_door_cli: None,
@@ -2946,83 +2943,22 @@ impl SessionManager {
         Ok(payloads)
     }
 
-    /// Snapshot plus whatever the client missed, in one answer.
-    ///
-    /// `reset` tells the client the difference between "here is the gap" and
-    /// "start over" — silently returning a partial history would leave holes
-    /// nobody notices until a user asks where their message went.
-    pub async fn subscribe(
+    pub(crate) async fn open_live_view(
         &self,
         session_id: &str,
-        since_seq: Option<u64>,
-        expand_last_round: bool,
-    ) -> Result<(
-        SessionSnapshot,
-        Vec<SequencedEvent>,
-        bool,
-        broadcast::Receiver<SequencedEvent>,
-    )> {
-        self.subscribe_window(session_id, since_seq, expand_last_round, None)
-            .await
-    }
-
-    pub async fn subscribe_window(
-        &self,
-        session_id: &str,
-        since_seq: Option<u64>,
         expand_last_round: bool,
         recent_rounds: Option<u32>,
-    ) -> Result<(
-        SessionSnapshot,
-        Vec<SequencedEvent>,
-        bool,
-        broadcast::Receiver<SequencedEvent>,
-    )> {
+    ) -> Result<(SessionSnapshot, broadcast::Receiver<SequencedEvent>)> {
         let live = self.live(session_id).await?;
-        // Subscribe before snapshotting so nothing can slip through the gap
-        // between the two.
         let _owner = live.execution.lock().await;
+        // Register before snapshotting to include updates produced during the read.
         let receiver = live.events.subscribe();
-        let replay = live.replay.lock().await;
-
-        let (events, reset) = match since_seq {
-            Some(0) => {
-                // The snapshot already carries the session narrative and the
-                // last round's tail. Replaying the historical tool and
-                // reasoning stream here would defeat its byte budget.
-                (Vec::new(), true)
-            }
-            None => (Vec::new(), true),
-            Some(seq) => {
-                let oldest = replay.front().map(|event| event.seq);
-                let current = live.seq.load(Ordering::SeqCst);
-                if seq == current {
-                    (Vec::new(), false)
-                } else if seq > current
-                    || oldest.is_none_or(|oldest| seq.saturating_add(1) < oldest)
-                {
-                    // The gap starts before anything we still hold.
-                    (Vec::new(), true)
-                } else {
-                    (
-                        replay
-                            .iter()
-                            .filter(|event| event.seq > seq)
-                            .cloned()
-                            .collect(),
-                        false,
-                    )
-                }
-            }
-        };
-        drop(replay);
-
         let snapshot = self.snapshot_for_open(&live, expand_last_round).await?;
         let snapshot = match recent_rounds {
             Some(limit) => Self::window_snapshot(snapshot, limit, None)?,
             None => snapshot,
         };
-        Ok((snapshot, events, reset, receiver))
+        Ok((snapshot, receiver))
     }
 
     /// Hands a prompt to the agent, one turn at a time.
@@ -3737,7 +3673,6 @@ impl SessionManager {
             live.clone(),
             receiver,
             self.store.clone(),
-            self.replay_window,
             self.processes.clone(),
             self.diagnostics.clone(),
         ));
@@ -5540,7 +5475,7 @@ impl Live {
             seq: AtomicU64::new(0),
             last_activity_ms: AtomicI64::new(0),
             activity_noted_ms: AtomicI64::new(0),
-            replay: Mutex::new(VecDeque::new()),
+            publish_order: Default::default(),
             events,
             agent: Mutex::new(None),
             additional_system_prompt: Mutex::new(None),
@@ -5602,7 +5537,7 @@ impl Live {
         })
     }
 
-    /// Assigns a sequence number, retains for replay, and fans out.
+    /// Order transient updates on the live connection.
     async fn publish(&self, event: SessionEvent) -> SequencedEvent {
         // Every kind of event counts, deltas included: the question this
         // answers is "is anything still coming out of it", not "has it made
@@ -5634,38 +5569,18 @@ impl Live {
         ) {
             self.store.mark_catalog_dirty(&workspace_id, &session_id);
         }
-        // Numbering, retaining and fanning out are one step, not three.
-        //
-        // Several tasks publish to the same session at once — the event pump, a
-        // stop that escalated, the call that started the turn — and a sequence
-        // number taken outside this lock is a promise about ordering that
-        // nothing then keeps. Two publishers could take 5 and 6 and reach the
-        // replay buffer in the other order, leaving a client that asked to be
-        // caught up with the events in an order that never happened; the same
-        // inversion on the broadcast reaches live subscribers directly.
-        //
-        // Holding one lock across all three costs nothing here: there is no
-        // await inside it that leaves this process.
-        let mut replay = self.replay.lock().await;
+        let _order = self.publish_order.lock().expect("session publication order");
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let sequenced = SequencedEvent {
             seq,
             session_id,
             event,
         };
-        replay.push_back(sequenced.clone());
         // A send error only means nobody is listening, which is normal when a
         // task runs with every client disconnected.
         let _ = self.events.send(sequenced.clone());
         self.projections.changed(&sequenced.event);
         sequenced
-    }
-
-    async fn trim_replay(&self, window: usize) {
-        let mut replay = self.replay.lock().await;
-        while replay.len() > window {
-            replay.pop_front();
-        }
     }
 
     /// Opens or continues a round for a fresh `session.send`.
@@ -6788,8 +6703,7 @@ async fn flush_blob_writer(sender: &mpsc::UnboundedSender<BlobWrite>) {
 /// Everything passes through `overview` first: the daemon's answer to "what
 /// is the agent doing" is one sentence per tool call or thinking block, not
 /// the payload that sentence summarizes. Shedding it here — the one place
-/// every agent's events converge — lightens the wire, the replay buffer, the
-/// snapshot and the on-disk log in a single move.
+/// every agent's events converge — lightens the wire, snapshot and on-disk log.
 struct TrackedTurn {
     started_at_ms: i64,
     tools: HashSet<String>,
@@ -6818,7 +6732,6 @@ async fn pump_events(
     live: Arc<Live>,
     mut receiver: broadcast::Receiver<SessionEvent>,
     store: Store,
-    replay_window: usize,
     processes: Arc<crate::processes::Processes>,
     diagnostics: Arc<Diagnostics>,
 ) {
@@ -7419,7 +7332,6 @@ async fn pump_events(
             if let Err(error) = live.finish_execution(&mut owner, event, false).await {
                 tracing::error!(%error, "could not commit waiting execution");
             }
-            live.trim_replay(replay_window).await;
             break;
         }
 
@@ -7476,7 +7388,6 @@ async fn pump_events(
             };
             apply(&live, &summary_event).await;
             live.publish(summary_event).await;
-            live.trim_replay(replay_window).await;
         }
 
         let publish_title = match &event {
@@ -7551,7 +7462,6 @@ async fn pump_events(
             apply(&live, &progress).await;
             live.publish(progress).await;
         }
-        live.trim_replay(replay_window).await;
 
         drop(owner);
         if retire {
@@ -7891,7 +7801,7 @@ async fn apply(live: &Live, event: &SessionEvent) {
                 .insert(axis_id.clone(), value_id.clone());
         }
         // The mutation writes metadata before publishing. Subscribers use this
-        // event as invalidation; replay must not try to reconstruct payloads.
+        // event as invalidation and read the committed metadata.
         SessionEvent::SessionStatusChanged { status } => {
             *live.status.lock().await = *status;
         }
@@ -8315,7 +8225,7 @@ mod tests {
     /// A manager over a throwaway directory. Neither rename nor delete asks the
     /// registry anything, so an empty one is enough to exercise both.
     fn manager(root: &std::path::Path) -> SessionManager {
-        SessionManager::new(test_store(root), Arc::new(Registry::builtin_only()), 16)
+        SessionManager::new(test_store(root), Arc::new(Registry::builtin_only()))
     }
 
     async fn listed_sessions(
@@ -8514,7 +8424,7 @@ mod tests {
         );
         let info = spaces.open(&project, None).await.unwrap();
         let sessions =
-            SessionManager::new(Store::new(homes), Arc::new(Registry::builtin_only()), 16);
+            SessionManager::new(Store::new(homes), Arc::new(Registry::builtin_only()));
         let mut owned = meta();
         owned.workspace_id = info.id.clone();
         sessions.store.save_meta(&owned).unwrap();
@@ -8977,7 +8887,6 @@ mod tests {
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 starts: starts.clone(),
             })])),
-            16,
         );
         let created = sessions
             .create_routed(
@@ -9072,7 +8981,6 @@ mod tests {
                 prompts: prompts.clone(),
                 starts: starts.clone(),
             }))])),
-            16,
         );
         let created = sessions
             .create_routed(
@@ -9150,7 +9058,6 @@ mod tests {
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 starts: Arc::new(std::sync::Mutex::new(Vec::new())),
             })])),
-            16,
         );
         let summary = source
             .create(
@@ -9248,7 +9155,6 @@ mod tests {
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 starts: Arc::new(std::sync::Mutex::new(Vec::new())),
             })])),
-            16,
         );
         let forked = target
             .fork_import_with_routing(
@@ -9302,7 +9208,6 @@ mod tests {
                     starts: target_starts.clone(),
                 }),
             ])),
-            16,
         );
         let source = sessions
             .create(
@@ -9469,7 +9374,6 @@ mod tests {
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 starts: Arc::new(std::sync::Mutex::new(Vec::new())),
             })])),
-            16,
         );
         let summary = source
             .create(
@@ -9523,7 +9427,6 @@ mod tests {
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 starts: Arc::new(std::sync::Mutex::new(Vec::new())),
             })])),
-            16,
         );
         let mismatch = target
             .fork_import_with_routing(
@@ -9609,7 +9512,6 @@ mod tests {
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 starts: starts.clone(),
             })])),
-            16,
         );
         let source = sessions
             .create(
@@ -9663,7 +9565,6 @@ mod tests {
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 starts: Arc::new(std::sync::Mutex::new(Vec::new())),
             })])),
-            16,
         );
         let source = holder
             .create(
@@ -9694,7 +9595,6 @@ mod tests {
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 starts: starts.clone(),
             })])),
-            16,
         );
         listed_sessions(&other, None).await;
         let fork = other
@@ -9725,7 +9625,6 @@ mod tests {
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 starts: Arc::new(std::sync::Mutex::new(Vec::new())),
             })])),
-            16,
         );
         let source = sessions
             .create(
@@ -9787,7 +9686,6 @@ mod tests {
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 starts: Arc::new(std::sync::Mutex::new(Vec::new())),
             })])),
-            16,
         );
         let source = sessions
             .create(
@@ -9851,7 +9749,6 @@ mod tests {
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 starts: starts.clone(),
             })])),
-            16,
         );
         let source = sessions
             .create(
@@ -9917,7 +9814,6 @@ mod tests {
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 starts: Arc::new(std::sync::Mutex::new(Vec::new())),
             })])),
-            16,
         );
         let source = sessions
             .create(
@@ -9988,7 +9884,6 @@ mod tests {
         let sessions = SessionManager::new(
             test_store(dir.path()),
             Arc::new(Registry::of(vec![Arc::new(ImportHarness)])),
-            16,
         );
 
         let listing = sessions
@@ -10089,7 +9984,6 @@ mod tests {
         let sessions = SessionManager::new(
             test_store(dir.path()),
             Arc::new(Registry::of(vec![Arc::new(Amnesiac)])),
-            16,
         );
         let stale = PersistHandle {
             agent_id: "amnesiac".into(),
@@ -10143,7 +10037,6 @@ mod tests {
             Arc::new(Registry::of(vec![Arc::new(ContextRecorder(
                 captured.clone(),
             ))])),
-            16,
         );
         sessions
             .store
@@ -10200,7 +10093,6 @@ mod tests {
             Arc::new(Registry::of(vec![Arc::new(ContextRecorder(
                 captured.clone(),
             ))])),
-            16,
         )
         .with_builtin_skills(skills.path(), Some(PathBuf::from("/opt/genehub/genet-dev")));
         sessions
@@ -11560,25 +11452,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_replay_buffer_is_bounded() {
+    async fn live_read_does_not_replay_settled_events() {
         let (live, _store_dir) = live_session(meta());
-        for _ in 0..10 {
-            live.publish(SessionEvent::TurnStarted {
-                turn_id: "t".into(),
-                started_at_ms: 1,
-            })
-            .await;
-            live.trim_replay(4).await;
-        }
-        let replay = live.replay.lock().await;
-        let (length, newest, oldest) = (
-            replay.len(),
-            replay.back().unwrap().seq,
-            replay.front().unwrap().seq,
-        );
-        assert_eq!(length, 4);
-        assert_eq!(newest, 10, "the newest is kept");
-        assert_eq!(oldest, 7, "the oldest is dropped");
+        live.publish(SessionEvent::TurnStarted {
+            turn_id: "previous".into(),
+            started_at_ms: 1,
+        })
+        .await;
+
+        let mut events = live.events.subscribe();
+        assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        live.publish(SessionEvent::TurnStarted {
+            turn_id: "current".into(),
+            started_at_ms: 2,
+        })
+        .await;
+        assert_eq!(events.recv().await.unwrap().seq, 2);
     }
 
     #[tokio::test]
@@ -11629,7 +11518,6 @@ mod tests {
             live.clone(),
             agent_events.subscribe(),
             store.clone(),
-            64,
             crate::processes::Processes::new(),
             Arc::new(Diagnostics::new()),
         ));
@@ -12007,16 +11895,8 @@ mod tests {
         assert!(current.outcome.is_none());
     }
 
-    /// Sequence numbers are a promise about order, so something has to keep it.
-    ///
-    /// Several tasks publish to one session at once: the event pump, a stop
-    /// that escalated past a deaf agent, the call that started the turn. When
-    /// the number was taken outside the lock that orders the replay buffer, two
-    /// of them could take 5 and 6 and arrive in the other order — and a client
-    /// asking to be caught up would be handed the session's history in an order
-    /// that never happened.
     #[test]
-    fn concurrent_publishers_leave_the_replay_in_sequence() {
+    fn concurrent_publishers_preserve_live_update_order() {
         // Debug builds of `publish` use more stack than a Windows tokio
         // worker (2 MiB, with a smaller usable region) can hold. macOS and
         // Linux workers finish the same test. Give this runtime the 8 MiB
@@ -12030,6 +11910,7 @@ mod tests {
         runtime.block_on(async {
             let (live, _store_dir) = live_session(meta());
 
+            let mut events = live.events.subscribe();
             let mut publishers = Vec::new();
             for n in 0..256 {
                 let live = live.clone();
@@ -12045,15 +11926,9 @@ mod tests {
                 publisher.await.expect("a publisher panicked");
             }
 
-            let replay = live.replay.lock().await;
-            let seqs: Vec<u64> = replay.iter().map(|event| event.seq).collect();
-            let mut sorted = seqs.clone();
-            sorted.sort_unstable();
-            assert_eq!(
-                seqs, sorted,
-                "the replay buffer holds the session's own history out of order"
-            );
-            assert_eq!(seqs.len(), 256, "an event went missing");
+            for expected in 1..=256 {
+                assert_eq!(events.try_recv().expect("live update missing").seq, expected);
+            }
         });
     }
 
@@ -12271,7 +12146,6 @@ mod tests {
             live.clone(),
             events.subscribe(),
             sessions.store.clone(),
-            64,
             sessions.processes(),
             sessions.diagnostics.clone(),
         ));
@@ -12741,7 +12615,6 @@ mod tests {
             live.clone(),
             events.subscribe(),
             sessions.store.clone(),
-            64,
             sessions.processes(),
             sessions.diagnostics.clone(),
         ));
@@ -12888,12 +12761,7 @@ mod tests {
         })
         .await;
 
-        let (snapshot, replayed, reset, _) = sessions.subscribe("s1", Some(0), true).await.unwrap();
-        assert!(reset);
-        assert!(
-            replayed.is_empty(),
-            "layered open must not replay work history"
-        );
+        let (snapshot, _) = sessions.open_live_view("s1", true, None).await.unwrap();
         assert!(snapshot.items.iter().all(|item| !matches!(
             item,
             TimelineItem::ToolCall { .. } | TimelineItem::Reasoning { .. }
@@ -13174,7 +13042,6 @@ mod tests {
             live.clone(),
             events.subscribe(),
             sessions.store.clone(),
-            64,
             sessions.processes(),
             sessions.diagnostics.clone(),
         ));
@@ -13605,7 +13472,6 @@ mod tests {
                 Store::new(homes)
             },
             Arc::new(Registry::builtin_only()),
-            16,
         );
 
         let listed = listed_sessions(&release, Some("w_other")).await;
@@ -13830,7 +13696,6 @@ mod tests {
         let sessions = SessionManager::new(
             test_store(dir.path()),
             Arc::new(Registry::of(vec![Arc::new(Amnesiac)])),
-            16,
         );
         let summary = sessions
             .create(
@@ -13877,7 +13742,6 @@ mod tests {
             live,
             agent_events.subscribe(),
             store,
-            64,
             crate::processes::Processes::new(),
             diagnostics.clone(),
         ));
@@ -13950,7 +13814,6 @@ mod tests {
             live.clone(),
             agent_events.subscribe(),
             store,
-            64,
             crate::processes::Processes::new(),
             diagnostics.clone(),
         ));
@@ -14032,7 +13895,6 @@ mod tests {
                     starts: target_starts.clone(),
                 }),
             ])),
-            16,
         );
         let created = sessions
             .create_routed(
@@ -14132,7 +13994,6 @@ mod tests {
                 prompts: prompts.clone(),
                 starts: starts.clone(),
             })])),
-            16,
         );
         let created = sessions
             .create_routed(

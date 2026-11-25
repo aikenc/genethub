@@ -10,9 +10,6 @@ pub const LIVE_METHOD: &str = "live";
 #[ts(export, export_to = "index.ts")]
 pub struct LiveOpen {
     pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(type = "number", optional)]
-    pub since_seq: Option<u64>,
     #[serde(default)]
     pub expand_last_round: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

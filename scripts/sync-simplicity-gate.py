@@ -115,7 +115,7 @@ FORBIDDEN_WORDS = re.compile(r"\b(?:" + "|".join(FORBIDDEN_SYMBOLS) + r")\b")
 # The published CLI keeps `--since-seq` (schema baseline d3ac1303) as a resume
 # hint; its alias row is the one declaration allowed to carry the field name.
 FORBIDDEN_ALLOWED = {
-    "apps/daemon/src/cli_front/generic.rs": re.compile(r'\bsinceSeq: \w+ = "--since-seq"'),
+    "apps/daemon/src/cli_front/generic.rs": re.compile(r'\b(?:sinceSeq: \w+ = "--since-seq"|resumeHint: Count = "--since-seq" as sinceSeq)'),
 }
 FORBIDDEN_FILES = (
     "apps/daemon/src/session/catalog.rs",

@@ -1021,7 +1021,7 @@ images: Array<ToolImage>, };
 
 export type LiveFrame = { "type": "checkpoint", snapshot: SessionSnapshot, replayed: Array<SequencedEvent>, reset: boolean, } | { "type": "event", event: SequencedEvent, } | { "type": "gap", missed: number, };
 
-export type LiveOpen = { sessionId: string, sinceSeq?: number, expandLastRound: boolean, recentRounds?: number, };
+export type LiveOpen = { sessionId: string, expandLastRound: boolean, recentRounds?: number, };
 
 export type LogEntry = { name: string, 
 /**

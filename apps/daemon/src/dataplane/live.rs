@@ -14,12 +14,11 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             return send_error(stream, 400, ErrorCode::BadRequest, "invalid live scope").await
         }
     };
-    let (snapshot, replayed, reset, mut receiver) = match services
+    let (snapshot, mut receiver) = match services
         .state
         .sessions
-        .subscribe_window(
+        .open_live_view(
             &open.session_id,
-            open.since_seq,
             open.expand_last_round,
             open.recent_rounds,
         )
@@ -54,8 +53,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     stream
         .write_message(&LiveFrame::Checkpoint {
             snapshot: Box::new(snapshot),
-            replayed,
-            reset,
+            replayed: Vec::new(),
+            reset: true,
         })
         .await?;
     loop {

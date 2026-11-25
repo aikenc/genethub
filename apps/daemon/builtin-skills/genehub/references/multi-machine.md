@@ -105,8 +105,9 @@ Hub 查询失败会返回非零退出码和 `complete: false` 的已知条目，
 ```
 
 - 先 `agent list` 确认目标机器真有这个 Agent。就绪 Agent 的 `routes` 是该机器此刻可路由的模型、标签和成本，与 `--tag` 选路使用同一份候选；可用 Agent 与模型随机器而异。
-- 会话在**所属机器**上运行并保存；换设备或断线后，用 `--session` 与 `--since-seq` 续接，任务不会因客户端
-  断开而停止。
+- 会话在**所属机器**上运行并保存，客户端断开时任务仍继续。续接时 `--since-seq` 是一个旧序号提示。
+  收到 `session.desync` 且 `data.reset=true` 后，在同一台机器通过 `session rounds` 或 `session narrative`
+  读取已落盘的内容。若结果带 `throughRoundId`，可用 `--through-round` 固定读取边界。实时流继续发送当前执行的更新。
 - 无人值守时，权限请求默认被拒，除非显式 `--auto-approve`；Agent 提问总会停下等待回答
   （`session respond`）。不要为了让任务继续而默认加 `--auto-approve`，先确认任务范围。
 - 用 `--no-wait` 派发后，用 `session get <id>` 查原任务状态；目录用现有活动查询。`session get` 读取目标当前的状态摘要。需要正文时单独读指定会话；派发成功只说明请求已被接收。

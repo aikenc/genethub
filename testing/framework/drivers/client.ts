@@ -1,4 +1,4 @@
-import type { BlobRef, DeviceInventory, DeviceRemoteChange, HelloResult, LiveFrame, LiveOpen, RoundTrunk, SessionPageResult, SessionSummary } from "@genehub/proto";
+import type { BlobRef, DeviceInventory, DeviceRemoteChange, HelloResult, RoundTrunk, SessionPageResult, SessionSummary } from "@genehub/proto";
 import { WebSocket } from "ws";
 
 import {
@@ -25,28 +25,17 @@ export function actUnchecked(client: Client, name: string, args?: unknown) {
   return act(client, name as ActionName, args as never);
 }
 
-/** Read the actual first live frame on a fresh stream with an explicit cursor. */
-export async function readLiveCheckpoint(client: Client, query: LiveOpen) {
-  const body = Buffer.from(JSON.stringify(query));
+/** Obsolete wire cursors must be refused so callers recover from settled rounds. */
+export async function rejectLiveResumeCursor(client: Client, sessionId: string, sinceSeq: number) {
+  const body = Buffer.from(JSON.stringify({ sessionId, sinceSeq }));
   const stream = client.stream({ method: "live", metadata: null, bodyLength: body.byteLength, timeoutMs: 15_000 });
   try {
     await stream.write(body);
     await stream.finish();
     const head = await stream.responseHead;
-    if (head.error) throw new ProtocolError_(head.error);
-    if (head.status !== 200) throw new Error(`live exchange failed (${head.status})`);
-    let pending = Buffer.alloc(0);
-    for await (const chunk of stream.body()) {
-      pending = Buffer.concat([pending, chunk]);
-      if (pending.byteLength < 4) continue;
-      const length = pending.readUInt32BE();
-      if (length > 2_900_000) throw new Error("live checkpoint exceeds the frame limit");
-      if (pending.byteLength < length + 4) continue;
-      const frame = JSON.parse(pending.toString("utf8", 4, length + 4)) as LiveFrame;
-      if (frame.type !== "checkpoint") throw new Error("expected the live recovery checkpoint");
-      return frame;
+    if (head.status !== 400 || head.error?.code !== "badRequest") {
+      throw new Error(`obsolete cursor returned ${head.status} (${head.error?.code})`);
     }
-    throw new Error("missing live recovery checkpoint");
   } finally {
     stream.reset();
   }

@@ -188,7 +188,6 @@ impl AppState {
         let sessions = SessionManager::new_with_diagnostics(
             store,
             registry.clone(),
-            config.replay_window,
             diagnostics.clone(),
         )
         .with_builtin_skills(skills_dir, front_door_cli.clone());

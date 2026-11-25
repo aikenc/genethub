@@ -64,8 +64,6 @@ pub struct Config {
     /// Monotonically increases whenever the safe, path-free catalogue changes.
     /// The Hub uses it to reject a delayed snapshot after a newer one.
     pub workspace_catalog_revision: u64,
-    /// How many events per session stay replayable after a disconnect.
-    pub replay_window: usize,
     /// Where to look when someone asks whether there is a newer build.
     ///
     /// Empty turns the check off, which is the setting for a deployment that
@@ -90,7 +88,6 @@ impl Default for Config {
             agent_space_receipts: Default::default(),
             workspace_catalog_generation: String::new(),
             workspace_catalog_revision: 0,
-            replay_window: 2048,
             update_manifest_url: crate::channel::DEFAULT_MANIFEST_URL.to_string(),
         }
     }

@@ -1,4 +1,4 @@
-import { readLiveCheckpoint } from "../../framework/drivers/client.ts";
+import { rejectLiveResumeCursor } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { readTrunk } from "../../framework/public.ts";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync } from "node:fs";
@@ -237,17 +237,19 @@ contractCase(
 
 contractCase(
   "cursor-from-a-previous-daemon-resets",
-  "a subscribe cursor beyond the current daemon sequence explicitly returns a reset snapshot",
-  ["future cursor treated as an empty incremental replay after a daemon restart"],
+  "a stale live cursor is refused and the settled conversation can be recovered through history",
+  ["obsolete event cursor accepted", "settled data missing after a resume reset"],
   { profile: "normal" },
   async (t, session) => {
-    await t.flows.main.sendPrompt(session.client, session.sessionId, "Produce a nonempty replay window.");
+    const prompt = "Produce a settled round.";
+    await t.flows.main.sendPrompt(session.client, session.sessionId, prompt);
     await session.waitForTerminal();
     const current = await snapshot(session);
-    const checkpoint = await readLiveCheckpoint(session.client, {
-      sessionId: session.sessionId, sinceSeq: current.seq + 1000, expandLastRound: true,
-    });
-    t.assertions.assert(checkpoint.reset, "a cursor beyond the current daemon did not reset");
+    await rejectLiveResumeCursor(session.client, session.sessionId, current.seq + 1000);
+    const recovered = await snapshot(session);
+    const message = current.items.find((item) => item.type === "userMessage" && item.text === prompt);
+    t.assertions.assert(!!message && recovered.items.filter((item) => item.id === message.id).length === 1,
+      "history recovery lost or repeated the settled message");
   },
 );
 

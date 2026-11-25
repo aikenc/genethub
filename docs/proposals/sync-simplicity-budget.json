@@ -52,14 +52,14 @@
       "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
       "main": 193475,
       "adopted": 195708,
-      "ceiling": 188771,
+      "ceiling": 188672,
       "target": 178475
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
-      "ceiling": 193680,
+      "ceiling": 193581,
       "target": 183384
     },
     "lines.generated": {
@@ -73,14 +73,14 @@
       "description": "daemon 内 CLI 前端：只剩 argv→sync/call/流 的通用转发与别名表",
       "main": 10790,
       "adopted": 10890,
-      "ceiling": 7782,
+      "ceiling": 7781,
       "target": 6300
     },
     "lines.protocol": {
       "description": "协议包手写源：对象只定义一次，读取不再有逐族 Request/Reply",
       "main": 6817,
       "adopted": 7222,
-      "ceiling": 6778,
+      "ceiling": 6775,
       "target": 6000
     },
     "lines.daemon-sync": {
@@ -94,7 +94,7 @@
       "description": "daemon 各业务族的状态投影、变化发现与恢复",
       "main": 28967,
       "adopted": 29138,
-      "ceiling": 28267,
+      "ceiling": 28173,
       "target": 22000
     },
     "lines.workbench-state": {
@@ -192,7 +192,7 @@
       "description": "架构清单：会话目录专用路径（handle_directory、catalog_sync、CatalogPublication、followCatalog 等）和时间线序号重放（SequencedEvent、since_seq 等）的名字在产品代码中的出现次数。v9 §3.1",
       "main": 95,
       "adopted": 96,
-      "ceiling": 42,
+      "ceiling": 23,
       "target": 0
     },
     "arch.forbiddenFiles": {
@@ -213,7 +213,7 @@
       "description": "daemon 状态族（session/workspace/devices/hooks 等）自建的 broadcast 通道类型与构造次数。状态变化只经对象存储的变化流发布",
       "main": 19,
       "adopted": 11,
-      "ceiling": 5,
+      "ceiling": 4,
       "target": 0
     }
   },

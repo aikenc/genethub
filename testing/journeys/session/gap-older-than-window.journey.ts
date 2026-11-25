@@ -1,15 +1,12 @@
-import { readLiveCheckpoint } from "../../framework/drivers/client.ts";
-import { writeFileSync } from "node:fs";
-import path from "node:path";
-
+import type { SessionRoundPage } from "@genehub/proto";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
   {
     id: "journey.session.gap-older-than-window",
-    title: "Asking for a gap older than the window gets an honest full reset",
-    oracle: "first-start config replayWindow:1 plus subscribe sinceSeq:0 after a turn returns reset and a useful snapshot",
-    catches: ["overflow papered over as a continuation"],
+    title: "Reconnection can page settled rounds older than the latest round",
+    oracle: "two one-round reads recover the original two distinct rounds across the continuation boundary",
+    catches: ["recovery skips older rounds", "a round is repeated across adjacent pages"],
     tags: ["core", "session", "parity"],
     llm: { default: "mock" },
     expectedDurationMs: 35_000,
@@ -18,30 +15,30 @@ defineJourney(
     productInterfaces: ["@genehub/workbench/client"],
   },
   async (t) => {
-    writeFileSync(
-      path.join(t.env.data, "config.json"),
-      JSON.stringify({ port: 0, lanEnabled: false, replayWindow: 1 }, null, 2),
-    );
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
-    const returning = await t.flows.main.openSecondClient(opened, "gap-reset");
+    let returning: typeof opened.client | undefined;
     try {
       await t.flows.main.configureMockProvider(opened.client, opened.mock);
-      opened.mock.script({ text: "a reply long enough to produce several events" });
+      opened.mock.script({ text: "the older answer" }, { text: "the latest answer" });
       const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
-      await t.flows.main.sendPrompt(opened.client, sessionId, "Talk.");
-      await t.tools.waitUntil(() => events.some((item) => item.type === "turnCompleted"), 45_000);
-      const subscribed = await readLiveCheckpoint(returning, { sessionId, sinceSeq: 0, expandLastRound: false });
-      t.assertions.assert(
-        subscribed.reset,
-        `a gap we cannot fill must be admitted (snapshot seq ${subscribed.snapshot.seq}, replayed ${subscribed.replayed.map((event) => event.seq).join(",")})`,
-      );
-      t.assertions.assert(
-        subscribed.snapshot.items.length > 0,
-        "the reset has to carry the full history to be useful",
-      );
+      const total = () => events.filter((item) => item.type === "turnCompleted").length;
+      await t.flows.main.sendPrompt(opened.client, sessionId, "First.");
+      await t.tools.waitUntil(() => total() === 1, 45_000);
+      await t.flows.main.sendPrompt(opened.client, sessionId, "Second.");
+      await t.tools.waitUntil(() => total() === 2, 45_000);
+      const both = await opened.client.readScope<SessionRoundPage>("session.rounds", { sessionId, limit: 2 });
+      t.assertions.assert(both.rounds.length === 2, "two settled rounds are required");
+
+      returning = await t.flows.main.openSecondClient(opened, "after-old-gap");
+      const recent = await returning.readScope<SessionRoundPage>("session.rounds", { sessionId, limit: 1 });
+      t.assertions.assert(recent.rounds.length === 1 && !!recent.nextCursor, "latest page must offer an older continuation");
+      const earlier = await returning.readScope<SessionRoundPage>("session.rounds", { sessionId, limit: 1, cursor: recent.nextCursor });
+      t.assertions.assert(earlier.rounds.length === 1 && !earlier.nextCursor, "older page must exhaust the known history");
+      t.assertions.assert(earlier.rounds[0]?.roundId === both.rounds[0]?.roundId, "older round was skipped or duplicated");
+      t.assertions.assert(recent.rounds[0]?.roundId === both.rounds[1]?.roundId, "latest round changed across connections");
     } finally {
-      returning.close();
+      returning?.close();
       opened.client.close();
       opened.daemon.stop();
       await opened.mock.stop();

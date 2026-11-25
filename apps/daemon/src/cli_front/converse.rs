@@ -5,7 +5,7 @@
 //! ordinary session machinery — create, subscribe, send, resume — so a
 //! conversation started here is a real session: it persists, it appears in the
 //! workbench, another device can take it over, and a dropped connection can
-//! replay it. There is deliberately no one-shot stateless chat path, because a
+//! read its persisted rounds. There is deliberately no one-shot stateless chat path, because a
 //! second kind of session is a second set of rules for everything that reads
 //! one (`genet-remote-execution.md` §6.2).
 
@@ -74,7 +74,7 @@ pub struct Run {
     #[serde(rename = "media")]
     pub media_tags: Vec<String>,
     pub wait: Option<bool>,
-    pub since_seq: Option<u64>,
+    pub resume_hint: Option<u64>,
     pub auto_approve: bool,
     pub open_workspace: bool,
     pub timeout: Option<u64>,
@@ -634,34 +634,33 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
             .follow_live(genehub_proto::LiveOpen {
                 recent_rounds: None,
                 session_id: session.id.clone(),
-                since_seq: run.since_seq,
                 expand_last_round: false,
             })
             .await
             .map_err(query::rpc_error)?;
-        let genehub_proto::LiveFrame::Checkpoint {
-            snapshot,
-            replayed,
-            reset,
-        } = checkpoint
-        else {
+        let genehub_proto::LiveFrame::Checkpoint { snapshot, .. } = checkpoint else {
             return Err(CliFailure::protocol("missing live checkpoint"));
         };
-        let mut seq = snapshot.seq;
+        let seq = snapshot.seq;
         opened(&session, &snapshot, run.session_id.is_some());
-        // Only meaningful to a caller that asked to resume from a point: on a
-        // fresh subscription the daemon always reports a reset, and saying
-        // "desynced" there would train readers to ignore the one signal that
-        // means events were actually lost.
-        if reset && run.since_seq.is_some() {
+        if let Some(hint) = run.resume_hint {
+            // There can be one running round. Find the latest settled
+            // boundary so the recovered history never overlaps that round.
+            let history: genehub_proto::SessionRoundPage = rpc
+                .read_data("session.rounds", Some(json!({"sessionId": session.id, "limit": 2})))
+                .await
+                .map_err(query::rpc_error)?;
+            let settled = history.rounds.iter().rev().find(|round| {
+                round.outcome != genehub_proto::RoundLayerOutcome::Running
+            });
             emit(
                 "session.desync",
-                json!({"sessionId": session.id, "sinceSeq": run.since_seq, "seq": seq}),
+                json!({
+                    "sessionId": session.id, "resumeHint": hint, "seq": seq, "reset": true,
+                    "throughRoundId": settled.map(|round| &round.round_id),
+                    "recovery": ["session rounds", "session narrative"],
+                }),
             );
-        }
-        for event in replayed {
-            seq = seq.max(event.seq);
-            emit_event(&event);
         }
         live = Some((frames, seq));
     } else if !run.prepare_only {
