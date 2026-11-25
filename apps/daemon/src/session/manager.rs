@@ -2569,18 +2569,18 @@ impl SessionManager {
         views
     }
 
-    /// The trunk index for one round: closed trunks from its own index file,
-    /// plus the trunk still being built, which only memory knows about.
-    async fn trunk_index(&self, live: &Arc<Live>, view: &RoundView) -> Result<Vec<TrunkSummary>> {
+    /// Use the same open body for the index entry and later expansion.
+    async fn trunk_index(
+        &self, live: &Arc<Live>, view: &RoundView,
+    ) -> Result<(Vec<TrunkSummary>, Option<RoundTrunk>)> {
         let (workspace_id, session_id) = view.origin(live).await;
         let mut summaries = self.store.load_trunk_index(&workspace_id, &session_id, view.ord)?;
-        if let Some(open) = self.open_trunk(live, view).await {
-            match summaries
-                .iter_mut()
-                .find(|summary| summary.index == open.summary.index)
-            {
-                Some(existing) => *existing = open.summary,
-                None => summaries.push(open.summary),
+        let open = self.open_trunk(live, view).await;
+        if let Some(trunk) = &open {
+            let summary = &trunk.summary;
+            match summaries.iter_mut().find(|row| row.index == summary.index) {
+                Some(existing) => *existing = summary.clone(),
+                None => summaries.push(summary.clone()),
             }
         }
         // Codex builds that emitted both the started and completed
@@ -2600,7 +2600,7 @@ impl SessionManager {
             }
             !duplicate_marker_only
         });
-        Ok(summaries)
+        Ok((summaries, open))
     }
 
     /// The trunk currently being built for this round, if this round is the
@@ -2632,12 +2632,12 @@ impl SessionManager {
         limit: u32,
         expand_last_trunk: bool,
     ) -> Result<RoundLayer> {
-        let index = self.trunk_index(live, view).await?;
+        let (index, open) = self.trunk_index(live, view).await?;
         let mut round = view.summary.clone();
         round.trunk_count = index.len() as u32;
         let (trunks, next_cursor) = crate::dataplane::sync::before_page(index, cursor, limit)?;
         let expanded_trunk = match expand_last_trunk.then(|| trunks.last()).flatten() {
-            Some(summary) => Some(self.build_round_trunk(live, view, summary).await?),
+            Some(summary) => Some(self.build_round_trunk(live, view, summary, open).await?),
             None => None,
         };
         Ok(RoundLayer {
@@ -2655,11 +2655,10 @@ impl SessionManager {
         live: &Arc<Live>,
         view: &RoundView,
         summary: &TrunkSummary,
+        open: Option<RoundTrunk>,
     ) -> Result<RoundTrunk> {
         let (workspace_id, session_id) = view.origin(live).await;
-        let mut trunk = match self.open_trunk(live, view).await
-            .filter(|open| open.summary.index == summary.index)
-        {
+        let mut trunk = match open.filter(|open| open.summary.index == summary.index) {
             Some(open) => open,
             None => self.store.load_trunk(&workspace_id, &session_id, view.ord, summary)?,
         };
@@ -2767,13 +2766,11 @@ impl SessionManager {
                 .iter()
                 .find(|view| view.summary.round_id == locator.round_id)
                 .ok_or_else(|| anyhow!("no such round: {}", locator.round_id))?;
-            let summary = self
-                .trunk_index(&live, view)
-                .await?
-                .into_iter()
+            let (index, open) = self.trunk_index(&live, view).await?;
+            let summary = index.iter()
                 .find(|summary| summary.index == locator.trunk_index)
                 .ok_or_else(|| anyhow!("no such trunk: {}", locator.trunk_index))?;
-            trunks.push(self.build_round_trunk(&live, view, &summary).await?);
+            trunks.push(self.build_round_trunk(&live, view, summary, open).await?);
         }
         Ok(trunks)
     }
@@ -12402,10 +12399,12 @@ mod tests {
         for index in 0..25 {
             sessions
                 .store
-                .write_trunk(
+                .write_trunk_for_round(
                     "w1",
                     "s1",
                     0,
+                    None,
+                    &HashMap::new(),
                     &RoundTrunk {
                         summary: TrunkSummary {
                             index,
@@ -12471,10 +12470,12 @@ mod tests {
         for index in 0..3 {
             sessions
                 .store
-                .write_trunk(
+                .write_trunk_for_round(
                     "w1",
                     "s1",
                     0,
+                    None,
+                    &HashMap::new(),
                     &RoundTrunk {
                         summary: TrunkSummary {
                             index,

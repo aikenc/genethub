@@ -3224,16 +3224,6 @@ impl Store {
     /// and the last write is the settled one. At a hundred rows the rewrite is
     /// a few tens of kilobytes, which is cheaper than the bookkeeping needed to
     /// append safely across turn boundaries.
-    pub fn write_trunk(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        ord: u32,
-        trunk: &RoundTrunk,
-    ) -> Result<()> {
-        self.write_trunk_for_round(workspace_id, session_id, ord, None, &HashMap::new(), trunk)
-    }
-
     pub fn write_trunk_for_round(
         &self,
         workspace_id: &str,
