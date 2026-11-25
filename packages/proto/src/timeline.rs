@@ -97,40 +97,35 @@ impl ToolCallDetail {
     /// `Overview` with empty overview/input; when the call started with a
     /// typed detail, the typed shape wins and merely adopts the new output.
     pub fn fill_from(&mut self, previous: &ToolCallDetail) {
-        let (bare_overview, incoming_output) = match self {
-            ToolCallDetail::Overview {
-                overview,
-                input,
-                output,
-                ..
-            } => (
-                overview.trim().is_empty() && input.trim().is_empty(),
-                output.clone(),
-            ),
-            _ => (false, String::new()),
-        };
-        if bare_overview
-            && !matches!(
-                previous,
-                ToolCallDetail::Overview { .. } | ToolCallDetail::Unknown { .. }
-            )
+        if let Self::Overview {
+            overview,
+            input,
+            output,
+            ..
+        } = self
         {
-            let mut adopted = previous.clone();
-            if !incoming_output.is_empty() {
-                adopted.set_primary_output(incoming_output);
+            if overview.trim().is_empty()
+                && input.trim().is_empty()
+                && !matches!(previous, Self::Overview { .. } | Self::Unknown { .. })
+            {
+                let output = std::mem::take(output);
+                *self = previous.clone();
+                if !output.is_empty() {
+                    self.set_primary_output(output);
+                }
+                return;
             }
-            *self = adopted;
-            return;
         }
+
         match (self, previous) {
             (
-                ToolCallDetail::Overview {
+                Self::Overview {
                     tool_kind,
                     overview,
                     input,
                     output,
                 },
-                ToolCallDetail::Overview {
+                Self::Overview {
                     tool_kind: prev_kind,
                     overview: prev_overview,
                     input: prev_input,
@@ -140,114 +135,82 @@ impl ToolCallDetail {
                 if *tool_kind == ToolKind::Other {
                     *tool_kind = *prev_kind;
                 }
-                if overview.is_empty() {
-                    *overview = prev_overview.clone();
-                }
-                if input.is_empty() {
-                    *input = prev_input.clone();
-                }
-                if output.is_empty() {
-                    *output = prev_output.clone();
-                }
+                retain_text(overview, prev_overview);
+                retain_text(input, prev_input);
+                retain_text(output, prev_output);
             }
             (
-                ToolCallDetail::Shell {
+                Self::Shell {
                     command,
                     output,
                     exit_code,
                 },
-                ToolCallDetail::Shell {
+                Self::Shell {
                     command: prev_command,
                     output: prev_output,
                     exit_code: prev_exit,
                 },
             ) => {
-                if command.is_empty() {
-                    *command = prev_command.clone();
-                }
-                if output.is_empty() {
-                    *output = prev_output.clone();
-                }
-                if exit_code.is_none() {
-                    *exit_code = *prev_exit;
-                }
+                retain_text(command, prev_command);
+                retain_text(output, prev_output);
+                *exit_code = exit_code.or(*prev_exit);
             }
             (
-                ToolCallDetail::Read {
+                Self::Read {
                     path,
                     content,
                     truncated,
                 },
-                ToolCallDetail::Read {
+                Self::Read {
                     path: prev_path,
                     content: prev_content,
                     truncated: prev_truncated,
                 },
             ) => {
-                if path.is_empty() {
-                    *path = prev_path.clone();
-                }
-                if content.is_empty() {
-                    *content = prev_content.clone();
-                }
-                if !*truncated {
-                    *truncated = *prev_truncated;
-                }
+                retain_text(path, prev_path);
+                retain_text(content, prev_content);
+                *truncated |= *prev_truncated;
             }
             (
-                ToolCallDetail::Edit { path, diff },
-                ToolCallDetail::Edit {
+                Self::Edit { path, diff },
+                Self::Edit {
                     path: prev_path,
                     diff: prev_diff,
                 },
-            ) => {
-                if path.is_empty() {
-                    *path = prev_path.clone();
-                }
-                if diff.is_empty() {
-                    *diff = prev_diff.clone();
-                }
-            }
-            (
-                ToolCallDetail::Write { path, content },
-                ToolCallDetail::Write {
+            )
+            | (
+                Self::Write {
+                    path,
+                    content: diff,
+                },
+                Self::Write {
                     path: prev_path,
-                    content: prev_content,
+                    content: prev_diff,
+                },
+            )
+            | (
+                Self::Fetch {
+                    url: path,
+                    summary: diff,
+                },
+                Self::Fetch {
+                    url: prev_path,
+                    summary: prev_diff,
                 },
             ) => {
-                if path.is_empty() {
-                    *path = prev_path.clone();
-                }
-                if content.is_empty() {
-                    *content = prev_content.clone();
-                }
+                retain_text(path, prev_path);
+                retain_text(diff, prev_diff);
             }
             (
-                ToolCallDetail::Search { query, matches },
-                ToolCallDetail::Search {
+                Self::Search { query, matches },
+                Self::Search {
                     query: prev_query,
                     matches: prev_matches,
                 },
             ) => {
-                if query.is_empty() {
-                    *query = prev_query.clone();
-                }
+                retain_text(query, prev_query);
                 if matches.is_empty() {
-                    *matches = prev_matches.clone();
-                }
-            }
-            (
-                ToolCallDetail::Fetch { url, summary },
-                ToolCallDetail::Fetch {
-                    url: prev_url,
-                    summary: prev_summary,
-                },
-            ) => {
-                if url.is_empty() {
-                    *url = prev_url.clone();
-                }
-                if summary.is_empty() {
-                    *summary = prev_summary.clone();
+                    matches.clone_from(prev_matches);
                 }
             }
             _ => {}
@@ -257,14 +220,20 @@ impl ToolCallDetail {
     /// Replaces the field that holds this variant's result payload.
     fn set_primary_output(&mut self, output: String) {
         match self {
-            ToolCallDetail::Overview { output: slot, .. } => *slot = output,
-            ToolCallDetail::Shell { output: slot, .. } => *slot = output,
-            ToolCallDetail::Read { content, .. } => *content = output,
-            ToolCallDetail::Edit { diff, .. } => *diff = output,
-            ToolCallDetail::Write { content, .. } => *content = output,
-            ToolCallDetail::Fetch { summary, .. } => *summary = output,
+            Self::Overview { output: slot, .. }
+            | Self::Shell { output: slot, .. }
+            | Self::Read { content: slot, .. }
+            | Self::Edit { diff: slot, .. }
+            | Self::Write { content: slot, .. }
+            | Self::Fetch { summary: slot, .. } => *slot = output,
             _ => {}
         }
+    }
+}
+
+fn retain_text(incoming: &mut String, previous: &str) {
+    if incoming.is_empty() {
+        incoming.push_str(previous);
     }
 }
 
@@ -599,9 +568,7 @@ impl TimelineItem {
         else {
             return;
         };
-        if name.is_empty() {
-            *name = prev_name.clone();
-        }
+        retain_text(name, prev_name);
         if images.is_empty() {
             *images = prev_images.clone();
         }
