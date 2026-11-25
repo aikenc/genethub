@@ -1,3 +1,4 @@
+import { openTimeline } from "../../framework/drivers/client.ts";
 import { createHash } from "node:crypto";
 import { MachineSummaryDirectory, type Target, type WebSocketLike } from "@genehub/workbench/client";
 import { WebSocket } from "ws";
@@ -25,7 +26,7 @@ defineSpecialty({
     socketFactory:u=>{sockets++;const ws=new WebSocket(u);sourceSockets.add(ws);ws.on("open",()=>{liveSockets++;peakClosingSockets=Math.max(peakClosingSockets,liveSockets);peakSockets=Math.max(peakSockets,[...sourceSockets].filter(socket=>socket.readyState===WebSocket.OPEN).length);});ws.on("close",()=>{liveSockets--;sourceSockets.delete(ws);});return ws as unknown as WebSocketLike;},
     onDiagnostic(e){
       if(e.kind!=="operation")return;const op=e.detail.operation,phase=e.detail.phase,key=String(e.detail.connectionAttemptId);
-      if(op==="session.history"&&phase==="finish")gets++;if(op==="subscribe"&&phase==="finish")subscribes++;
+      if(op==="session.history"&&phase==="finish")gets++;if(op==="live"&&phase==="finish")subscribes++;
       if(op!=="session.page"&&op!=="workspace.list")return;
       if(phase==="start"){active.add(key);peak=Math.max(peak,active.size);}
       if(phase==="finish"){if(op==="session.page")lists++;else workspaces++;active.delete(key);}
@@ -48,7 +49,7 @@ defineSpecialty({
   let bodyEvents=0,repairs=0;const completed=new Set<string>();
   try{
     await measure();
-    for(const n of fleet.nodes)for(const id of n.sessions)await n.client.subscribe(id,{onEvent(e){bodyEvents++;if(e.event.type==="turnCompleted")completed.add(id);},onResync(snapshot,replayed){repairs++;const value=snapshot as {summary?:{status?:string;latestReply?:unknown}};if(value.summary?.status==="idle"&&value.summary.latestReply||replayed.some(e=>e.event.type==="turnCompleted"))completed.add(id);}});
+    for(const n of fleet.nodes)for(const id of n.sessions)await openTimeline(n.client, id, {onEvent(e){bodyEvents++;if(e.event.type==="turnCompleted")completed.add(id);},onResync(snapshot){repairs++;const value=snapshot as {summary?:{status?:string;latestReply?:unknown}};if(value.summary?.status==="idle"&&value.summary.latestReply)completed.add(id);}});
     fleet.link.setProfile({bandwidthMbps:5,rttMs:200});
     const sends=t.stage("load",()=>Promise.all(fleet.nodes.flatMap(n=>n.sessions.map(id=>t.flows.main.sendPrompt(n.control,id,"Emit the deterministic summary pressure trace.")))));
     void sends.catch(error=>t.note(`Load acknowledgement failed: ${error instanceof Error?error.message:String(error)}`));

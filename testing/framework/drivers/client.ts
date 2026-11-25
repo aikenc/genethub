@@ -12,6 +12,7 @@ import {
   type LocalServerProof,
   type ProtocolDial,
   type WebSocketLike,
+  type TimelineStreamRequest,
 } from "@genehub/workbench/client";
 
 type ActionName = Parameters<Client["act"]>[0];
@@ -23,6 +24,34 @@ export function act<Name extends ActionName>(client: Client, name: Name, args: A
 /** Deliberately bypass argument typing to verify the daemon's rejection. */
 export function actUnchecked(client: Client, name: string, args?: unknown) {
   return act(client, name as ActionName, args as never);
+}
+
+const timelineControllers = new WeakMap<Client, Map<string, AbortController>>();
+
+export async function openTimeline(
+  client: Client, sessionId: string, handlers: Pick<TimelineStreamRequest, "onEvent" | "onResync">,
+  options?: Omit<TimelineStreamRequest["timeline"], "sessionId">,
+) {
+  let active = timelineControllers.get(client);
+  if (!active) timelineControllers.set(client, active = new Map());
+  active.get(sessionId)?.abort();
+  const controller = new AbortController();
+  active.set(sessionId, controller);
+  try {
+    const snapshot = await client.stream({
+      method: "live", timeline: { sessionId, ...options }, signal: controller.signal, ...handlers,
+    });
+    return { snapshot };
+  } catch (error) {
+    if (active.get(sessionId) === controller) active.delete(sessionId);
+    throw error;
+  }
+}
+
+export function closeTimeline(client: Client, sessionId: string): void {
+  const active = timelineControllers.get(client);
+  active?.get(sessionId)?.abort();
+  active?.delete(sessionId);
 }
 
 /** Obsolete wire cursors must be refused so callers recover from settled rounds. */

@@ -1,3 +1,4 @@
+import { openTimeline } from "../../framework/drivers/client.ts";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
@@ -31,7 +32,7 @@ defineJourney(
       await t.tools.waitUntil(() => ownerEvents.some((item) => item.type === "turnCompleted"), 45_000);
       const returning = await t.flows.main.openSecondClient(opened, "testctl-3");
       try {
-        const { snapshot } = await returning.subscribe(sessionId, {
+        const { snapshot } = await openTimeline(returning, sessionId, {
           onEvent: () => {},
           onResync: () => {},
         });

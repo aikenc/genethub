@@ -1,3 +1,4 @@
+import { openTimeline } from "../../framework/drivers/client.ts";
 import { fetchPreview } from "../../framework/public.ts";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -54,11 +55,11 @@ for (const [runningPerMachine, watchedPerMachine] of [[5, 5], [8, 8], [20, 8]] a
   try {
     for (const node of fleet.nodes) {
       for (const sessionId of node.sessions.slice(0, watchedPerMachine)) {
-        await node.client.subscribe(sessionId, {
+        await openTimeline(node.client, sessionId, {
           onEvent(event) { if (event.event.type === "turnCompleted") seen.add(sessionId); },
-          onResync(snapshot, replayed) {
+          onResync(snapshot) {
             const summary = (snapshot as { summary?: { status?: string; latestReply?: unknown } }).summary;
-            if ((summary?.status === "idle" && summary.latestReply) || replayed.some(e => e.event.type === "turnCompleted")) seen.add(sessionId);
+            if (summary?.status === "idle" && summary.latestReply) seen.add(sessionId);
           },
         });
         subscribed++;

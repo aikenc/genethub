@@ -1,3 +1,4 @@
+import { fixtureTimeline } from "../fixtures/timeline";
 import type { HubStatus } from "@genehub/proto";
 import { render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -75,8 +76,8 @@ function stubClient(hub?: HubStatus) {
     onEvent: () => () => {},
     onPty: () => () => {},
     call: async () => null,
-    subscribe: async () => ({ replayed: [], reset: false }),
-    unsubscribe: async () => {},
+    stream: fixtureTimeline(async () => ({ snapshot: undefined }), async () => {}),
+
   } as never;
 }
 

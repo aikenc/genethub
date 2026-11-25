@@ -12,7 +12,7 @@ defineSpecialty({
   expectedDurationMs: 60000, timeoutMs: 180000,
   resources: { environments: 1, cpu: 2, memoryMb: 2048, io: 1, browser: 1, pool: "browser" },
   surfaces: ["workbench-ui", "daemon", "agent-sdk", "browser-lifecycle"],
-  productInterfaces: ["@genehub/workbench", "session.create", "subscribe", "unsubscribe", "session.page", "session.drafts.replace", "sync"],
+  productInterfaces: ["@genehub/workbench", "session.create", "live", "session.page", "session.drafts.replace", "sync"],
   requirements: [{ kind: "environment", env: "DISPLAY", format: "text" }],
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"], retention: true,
 }, async t => {
@@ -42,11 +42,10 @@ defineSpecialty({
     const page = browser.page;
     const consumers = () => page.evaluate(() => {
       const active = new Set<string>();
-      for (const e of window.sessionLifecycleEvidence) if (e.phase === "finish" && e.outcome === "ok" && e.sessionId) {
+      for (const e of window.sessionLifecycleEvidence) if (e.operation === "live" && e.sessionId) {
         const key = `${e.lane ?? "primary"}:${e.sessionId}`;
-        // A gap-repair subscribe replaces the same server-side consumer.
-        if (e.operation === "subscribe") active.add(key);
-        else if (e.operation === "unsubscribe") active.delete(key);
+        if (e.phase === "finish" && e.outcome === "ok") active.add(key);
+        else if (e.phase === "stop") active.delete(key);
       }
       return active.size;
     });
@@ -104,7 +103,7 @@ defineSpecialty({
     t.note(JSON.stringify({ phase: "real-hidden", visibility: await page.evaluate(() => document.visibilityState), consumers: await consumers() }));
     try { await t.tools.waitUntil(async () => await consumers() === 0, 10000); }
     catch (error) {
-      t.note(JSON.stringify({ phase: "hidden-consumer-timeout", consumers: await consumers(), events: await page.evaluate(() => window.sessionLifecycleEvidence.filter(e => e.visibility || ["subscribe", "unsubscribe"].includes(e.operation ?? "")).slice(-24)) }));
+      t.note(JSON.stringify({ phase: "hidden-consumer-timeout", consumers: await consumers(), events: await page.evaluate(() => window.sessionLifecycleEvidence.filter(e => e.visibility || ["live"].includes(e.operation ?? "")).slice(-24)) }));
       throw error;
     }
     const hiddenAt = Date.now();

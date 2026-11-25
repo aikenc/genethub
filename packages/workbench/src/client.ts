@@ -29,6 +29,7 @@ export type {
   LocalServerProof,
   ProtocolDial,
   RtcState,
+  TimelineStreamRequest,
   WebSocketLike,
 } from "./protocol/client";
 export type { DataStream } from "./dataplane";

@@ -1,3 +1,4 @@
+import { openTimeline, closeTimeline } from "../../framework/drivers/client.ts";
 import { writeWorkspaceFile } from "../../framework/public.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { existsSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from "node:fs";
@@ -472,23 +473,21 @@ defineSpecialty(meta("offline-cancel-no-side-effect", "Loss cancels its shell wh
 });
 
 defineSpecialty(meta("subscriptions-isolated-under-loss", "Business resubscription keeps two sessions isolated",
-  "Two business subscriptions recover their own ordered missed events on a new endpoint after TCP loss; unsubscribing one does not silence the other"), async t => {
+  "Two business subscriptions recover their own final committed titles on a new endpoint after TCP loss; unsubscribing one does not silence the other"), async t => {
   await withWorkspace(t, async o => {
     const link = await startFaultLink(daemonEndpoint(o.daemon).url);
     let peer: Client | undefined;
     try {
       peer = await connect(t, o, link);
       const ids = await Promise.all([0, 1].map(() => t.flows.main.createBuiltinSession(o.client, o.workspaceId)));
-      const observed: string[][] = [[], []]; let repairs = 0;
-      for (let n = 0; n < 2; n++) await peer.subscribe(ids[n]!, {
+      const observed: string[][] = [[], []], resumed: Array<string | undefined> = [];
+      for (let n = 0; n < 2; n++) await openTimeline(peer, ids[n]!, {
         onEvent(e) { if (e.event.type === "titleChanged") observed[n]!.push(e.event.title); },
-        onResync(_snapshot, replayed) {
-          repairs++;
-          for (const e of replayed) if (e.event.type === "titleChanged") observed[n]!.push(e.event.title);
+        onResync(snapshot) {
+          t.assertions.assert(snapshot.summary.id === ids[n], "recovery crossed sessions");
+          resumed[n] = snapshot.summary.title;
         },
       });
-      // Establish a real positive business cursor; cursor0 means an explicit
-      // initial snapshot in this API, not retained event history.
       for (const id of ids) await act(o.client, "session.updateMeta", {sessionId: id, title: "before-outage"});
       await t.tools.waitUntil(() => observed.every(events => events.includes("before-outage")), 5000);
       observed.forEach(events => { events.length = 0; });
@@ -498,15 +497,15 @@ defineSpecialty(meta("subscriptions-isolated-under-loss", "Business resubscripti
       }
       t.assertions.assert(observed.every(a => a.length === 0), "events bypassed blocked path");
       link.unblock();
-      await t.tools.waitUntil(() => observed.every(a => a.length >= 6), 15000);
-      for (let s = 0; s < 2; s++) t.assertions.assert(JSON.stringify(observed[s]) === JSON.stringify(Array.from({ length: 6 }, (_, n) => s + ":" + n)), "subscription contents crossed, duplicated or reordered");
-      t.assertions.assert(repairs > 0 && link.connections() > connections, "business did not rebuild on a new physical connection");
-      await peer.unsubscribe(ids[0]!);
+      await t.tools.waitUntil(() => resumed[0] === "0:5" && resumed[1] === "1:5", 15000);
+      t.assertions.assert(link.connections() > connections, "business did not rebuild on a new physical connection");
+      t.assertions.assert(observed.every(events => events.length === 0), "settled history was replayed as live updates");
+      await closeTimeline(peer, ids[0]!);
       await act(o.client, "session.updateMeta", { sessionId: ids[0]!, title: "forbidden-after-unsubscribe" });
       await act(o.client, "session.updateMeta", { sessionId: ids[1]!, title: "survivor" });
       await t.tools.waitUntil(() => observed[1]!.includes("survivor"), 5000);
       await new Promise(r => setTimeout(r, 1000));
-      t.assertions.assert(observed[0]!.length === 6 && observed[1]!.length === 7, "unsubscribe affected another subscription or leaked events");
+      t.assertions.assert(observed[0]!.length === 0 && observed[1]!.length === 1, "unsubscribe affected another subscription or leaked events");
     } finally { peer?.close(); await link.stop(); }
   });
 });

@@ -36,7 +36,7 @@ defineSpecialty({
     const workspaceReads = operations.filter(op => op === "workspace.list" || op === "workspace-list").length;
     t.note(JSON.stringify({ sockets, body, initialPublications, sessionPages, workspaceReads }));
     t.assertions.assert(sockets === 1 && body === 0 && initialPublications === 1 && sessionPages === 0 && workspaceReads === 0 &&
-      !operations.some(op => op === "session.list" || op === "subscribe" || op === "session.history"),
+      !operations.some(op => op === "session.list" || op === "live" || op === "session.history"),
       "summary refresh repeated the complete publication or opened a separate workspace, history or body stream");
     await act(o.client, "device.revoke", {deviceId:pool.credential.deviceId});
     await t.tools.waitUntil(()=>closed===1,5000);

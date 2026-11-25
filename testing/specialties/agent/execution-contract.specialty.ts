@@ -1,3 +1,4 @@
+import { openTimeline, closeTimeline } from "../../framework/drivers/client.ts";
 import { rejectLiveResumeCursor } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { readTrunk } from "../../framework/public.ts";
@@ -69,9 +70,9 @@ contractCase(
     let reset: boolean | undefined;
     let recovered = "";
     let liveCompletions = 0;
-    await observer.subscribe(session.sessionId, {
+    await openTimeline(observer, session.sessionId, {
       onEvent: (event) => { if (event.event.type === "turnCompleted") liveCompletions += 1; },
-      onResync: (state, _events, didReset) => { reset = didReset; recovered = JSON.stringify(state); },
+      onResync: (state) => { reset = true; recovered = JSON.stringify(state); },
     });
     let next: Awaited<ReturnType<CaseContext["flows"]["main"]["openWorkspace"]>> | undefined;
     try {
@@ -220,10 +221,10 @@ contractCase(
   async (t, session) => {
     await t.flows.main.sendPrompt(session.client, session.sessionId, "Finish the first execution.");
     await session.waitForTerminal();
-    await session.client.unsubscribe(session.sessionId);
+    await closeTimeline(session.client, session.sessionId);
     let terminals = 0;
     let resyncs = 0;
-    const subscribed = await session.client.subscribe(session.sessionId, {
+    const subscribed = await openTimeline(session.client, session.sessionId, {
       onEvent: (event) => { if (event.event.type === "turnCompleted") terminals += 1; },
       onResync: () => { resyncs += 1; },
     });

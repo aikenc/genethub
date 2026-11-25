@@ -1,3 +1,4 @@
+import { openTimeline } from "../../drivers/client.ts";
 import type { EnvironmentLease } from "../../../infrastructure/public.ts";
 import {
   readControlledAgentJournal,
@@ -84,13 +85,12 @@ export async function openControlledAgentSession(input: {
     };
     let resyncCount = 0;
     let lastResyncStatus: string | undefined;
-    await opened.client.subscribe(sessionId, {
+    await openTimeline(opened.client, sessionId, {
       onEvent: record,
-      onResync: (snapshot, replayed) => {
+      onResync: (snapshot) => {
         resyncCount += 1;
         const summary = (snapshot as { summary?: { status?: unknown } } | null)?.summary;
         if (summary?.status !== undefined) lastResyncStatus = String(summary.status);
-        for (const event of replayed) record(event);
       },
     });
     return {

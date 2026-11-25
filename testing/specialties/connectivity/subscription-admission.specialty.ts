@@ -1,3 +1,4 @@
+import { openTimeline, closeTimeline } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { ProtocolError_ } from "@genehub/workbench/client";
 import { defineSpecialty, registerControlledAgent } from "../../framework/public.ts";
@@ -28,7 +29,7 @@ defineSpecialty({
     const sessions: string[] = [];
     const seen = new Set<string>();
     const marker = "accepted-subscription-event";
-    const subscribe = (id: string) => client.subscribe(id, {
+    const subscribe = (id: string) => openTimeline(client, id, {
       onEvent(event) {
         if (event.event.type === "titleChanged" && event.event.title === marker) seen.add(id);
       },
@@ -70,7 +71,7 @@ defineSpecialty({
       await act(client, "session.updateMeta", { sessionId, title: marker });
     }
     await t.tools.waitUntil(() => accepted.every(id => seen.has(id)), 15_000);
-    await client.unsubscribe(accepted[0]!);
+    await closeTimeline(client, accepted[0]!);
     const recovered = refused[0]!;
     await subscribe(recovered);
     await act(client, "session.updateMeta", { sessionId: recovered, title: marker });

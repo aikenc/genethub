@@ -1,3 +1,4 @@
+import { openTimeline } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
 import type { SessionSnapshot } from "@genehub/proto";
 import { isDeepStrictEqual } from "node:util";
@@ -28,7 +29,7 @@ for (const count of [13, 1003]) defineSpecialty({
     const reader = await t.flows.main.openSecondClient(opened, "window-reader");
     try {
       const begun = performance.now();
-      const result = await reader.subscribe(sessionId, {onEvent() {}, onResync() {}}, {recentRounds: 10, expandLastRound: false});
+      const result = await openTimeline(reader, sessionId, {onEvent() {}, onResync() {}}, {recentRounds: 10, expandLastRound: false});
       const openMs = performance.now()-begun;
       const window = result.snapshot as SessionSnapshot;
       t.assertions.assert(window.historyWindowed === true && window.rounds?.length === 10, "subscribe did not window to ten business rounds");
@@ -66,7 +67,7 @@ for (const count of [13, 1003]) defineSpecialty({
       const cold = await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
       try {
         const coldStart=performance.now();
-        const restored=await cold.client.subscribe(sessionId,{onEvent(){},onResync(){}},{recentRounds:10,expandLastRound:false});
+        const restored=await openTimeline(cold.client, sessionId, {onEvent(){},onResync(){}}, {recentRounds:10,expandLastRound:false});
         const coldMs=performance.now()-coldStart;
         const snapshot=restored.snapshot as SessionSnapshot;
         t.assertions.assert(snapshot.rounds?.length===10 && snapshot.items.some(item=>item.type==="userMessage" && item.text==="NativeAction arriving while reading history"), "cold open lost the latest window");

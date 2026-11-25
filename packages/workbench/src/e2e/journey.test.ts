@@ -173,16 +173,13 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
         throw new Error("the session would not start");
 
       let timeline = emptyTimeline();
-      const { snapshot, replayed } = await client.subscribe(session.id, {
+      const snapshot = await client.stream({ method: "live", timeline: { sessionId: session.id },
         onEvent: (event) => {
           timeline = applySequenced(timeline, event);
         },
         onResync: () => {},
       });
-      timeline = replayed.reduce(
-        applySequenced,
-        fromSnapshot(snapshot as never),
-      );
+      timeline = fromSnapshot(snapshot);
 
       await client.act("session.send", {
           sessionId: session.id,
@@ -221,7 +218,7 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
         throw new Error("the session would not start");
 
       let timeline = emptyTimeline();
-      await client.subscribe(session.id, {
+      await client.stream({ method: "live", timeline: { sessionId: session.id },
         onEvent: (event) => {
           timeline = applySequenced(timeline, event);
         },

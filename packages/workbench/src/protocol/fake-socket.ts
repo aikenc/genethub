@@ -160,11 +160,11 @@ export class FakeSocket implements WebSocketLike {
   /** Answers an RPC captured by `lastOf`. */
   reply(id: string, payload: ClientReply | undefined): void {
     const stream = this.streams.get(id);
-    if (stream?.requestHead.method === "live" && payload?.type === "subscribed") {
+    if (stream?.requestHead.method === "live" && payload?.type === "history") {
       const source = [...this.live.values()].find(open => open.stream === stream);
       if (!source) throw new Error("the client has not opened the session stream");
       this.streams.delete(id);
-      source.history = new Map([["snapshot", payload.data.snapshot]]);
+      source.history = new Map([["snapshot", payload.data]]);
       source.pending = stream.respond({ status: 200, metadata: { codec: "json-u32be" } });
       this.background(source.pending);
       return;
@@ -300,7 +300,7 @@ export class FakeSocket implements WebSocketLike {
     }
     if (method === "live") {
       const payload = JSON.parse(new TextDecoder().decode(body)) as LiveOpen;
-      this.sent.push({ id, type: "subscribe", payload: { ...payload } });
+      this.sent.push({ id, type: "live", payload: { ...payload } });
       this.streams.set(id, stream);
       this.live.set(payload.sessionId, { stream, pending: Promise.resolve() });
       return;

@@ -1,3 +1,4 @@
+import { fixtureTimeline } from "../fixtures/timeline";
 import { fixtureAgentInventory } from "../fixtures/agent-inventory";
 import { fixtureSessionPage } from "../protocol/fake-socket";
 import type { AgentInfo, NativeAction, WorkspaceInfo } from "@genehub/proto";
@@ -62,7 +63,7 @@ function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: nev
       queueMicrotask(() => { connectionState = "ready"; onState?.("ready"); });
     },
     close: () => {},
-    subscribe: async () => ({
+    stream: fixtureTimeline(async () => ({
       snapshot: {
         seq: 0,
         items: [],
@@ -80,8 +81,8 @@ function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: nev
       },
       replayed: [],
       reset: false,
-    }),
-    unsubscribe: async () => {},
+    }), async () => {}),
+
     onPty: () => () => {},
     onNotice: () => () => {},
     observeView: () => () => {},
@@ -725,12 +726,10 @@ describe("the first run", () => {
       "hub-status": () => ({ type: "hubStatus", data: { state: "unpaired" } }),
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([session("older", 10), session("newest", 99), session("middle", 50)]) }),
     });
-    (client as unknown as { subscribe: (id: string) => Promise<unknown> }).subscribe = async (
-      id,
-    ) => {
+    (client as unknown as { stream: unknown }).stream = fixtureTimeline(async id => {
       subscribed.push(id);
-      return { snapshot: { seq: 0, items: [], summary: session(id, 0) }, replayed: [], reset: false };
-    };
+      return { snapshot: { seq: 0, items: [], summary: session(id, 0) } };
+    });
     await start(client, hostWith());
 
     await waitFor(() => expect(subscribed).toEqual(["newest"]));
@@ -750,12 +749,10 @@ describe("the first run", () => {
       "session.page": () => ({ type: "session.page", data: fixtureSessionPage([session("older", 10), session("newest", 99)]) }),
     });
     Object.assign(client, { identity: { machineId: "m_17ef85c530554af9bb7de6c19116aff0" } });
-    (client as unknown as { subscribe: (id: string) => Promise<unknown> }).subscribe = async (
-      id,
-    ) => {
+    (client as unknown as { stream: unknown }).stream = fixtureTimeline(async id => {
       subscribed.push(id);
-      return { snapshot: { seq: 0, items: [], summary: session(id, 0) }, replayed: [], reset: false };
-    };
+      return { snapshot: { seq: 0, items: [], summary: session(id, 0) } };
+    });
     await start(client, hostWith());
 
     await waitFor(() => expect(useWorkbench.getState().draft?.workspaceId).toBe("w1"));

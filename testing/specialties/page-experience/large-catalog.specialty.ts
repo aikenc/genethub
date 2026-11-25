@@ -12,7 +12,7 @@ defineSpecialty({
   tags: ["page-experience", "large-catalog", "team-scale"], runner: "playwright", llm: { default: "none" },
   expectedDurationMs: 120000, timeoutMs: 300000,
   resources: { environments: 1, cpu: 3, memoryMb: 4096, io: 1, browser: 1, pool: "browser" },
-  surfaces: ["workbench-ui", "daemon", "agent-sdk", "tcp"], productInterfaces: ["@genehub/workbench", "workspace.list", "session.page", "subscribe", "unsubscribe"],
+  surfaces: ["workbench-ui", "daemon", "agent-sdk", "tcp"], productInterfaces: ["@genehub/workbench", "workspace.list", "session.page", "live"],
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"], retention: true,
 }, async t => {
   const agent = registerControlledAgent(t.env, { id: "catalog-agent", profile: "flood-events", floods: 200, delayMs: 1000 });
@@ -84,10 +84,10 @@ defineSpecialty({
     }), 15000);
     const beforeCut = await page.evaluate(() => window.catalogEvidence);
     const activeConsumers = new Set<string>();
-    for (const e of beforeCut) if (e.phase === "finish" && e.outcome === "ok" && e.sessionId) {
+    for (const e of beforeCut) if (e.operation === "live" && e.sessionId) {
       const key = `${e.lane ?? "primary"}:${e.sessionId}`;
-      if (e.operation === "subscribe") activeConsumers.add(key);
-      else if (e.operation === "unsubscribe") activeConsumers.delete(key);
+      if (e.phase === "finish" && e.outcome === "ok") activeConsumers.add(key);
+      else if (e.phase === "stop") activeConsumers.delete(key);
     }
     const activeBody = activeConsumers.size;
     const peak = (events: Observed[], operation: string) => {

@@ -1,3 +1,4 @@
+import { openTimeline } from "../../framework/drivers/client.ts";
 import { readAllSessions, defineSpecialty, readControlledAgentJournal } from "../../framework/public.ts";
 import { readFileSync } from "node:fs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -32,7 +33,7 @@ for (const bodies of ["all", "focused", "focused-separate-control", "focused-bud
   try {
     for (const node of fleet.nodes) for (const id of bodies === "all" ? node.sessions : node.sessions.slice(0, 1)) {
       completions.set(id, 0);
-      await node.client.subscribe(id, { onEvent(event) {
+      await openTimeline(node.client, id, { onEvent(event) {
         events++;
         if ((event as { event?: { type?: string } }).event?.type === "turnCompleted") completions.set(id, completions.get(id)! + 1);
       }, onResync() {} });

@@ -1,3 +1,4 @@
+import { openTimeline } from "../../drivers/client.ts";
 import { act } from "../../drivers/client.ts";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -506,7 +507,7 @@ export async function attachEventLog(
   sessionId: string,
 ): Promise<Array<{ type?: string; raw: unknown }>> {
   const events: Array<{ type?: string; raw: unknown }> = [];
-  await client.subscribe(sessionId, {
+  await openTimeline(client, sessionId, {
     onEvent: (event) => {
       const inner = (event as { event?: { type?: string } }).event;
       events.push({ type: inner?.type ?? (event as { type?: string }).type, raw: event });

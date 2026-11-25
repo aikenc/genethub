@@ -4,7 +4,6 @@ import { spawn } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { Client } from "@genehub/workbench/client";
 import type { SessionSnapshot } from "@genehub/proto";
 import { defineSpecialty, openMultichannelBrowser, allocatePort, registerControlledAgent, readControlledAgentJournal } from "../../framework/public.ts";
 
@@ -42,7 +41,7 @@ defineSpecialty(meta("hosted-lease-renewal", "A legal Hosted client retains its 
     const sessionId = await t.flows.main.createBuiltinSession(stack.opened.client, stack.opened.workspaceId);
     await stack.page.evaluate(async id => {
       const m = (window as any).mc;
-      await m.client.subscribe(id, { onEvent(e: unknown) { m.events.push(e); }, onResync(_snapshot: unknown, replayed: unknown[]) { m.repairs++; m.events.push(...replayed); } });
+      await m.openTimeline(id, { onEvent(e: unknown) { m.events.push(e); }, onResync() { m.repairs++; } });
       m.id = m.client.logicalConnectionId;
     }, sessionId);
     await stack.rtc();
@@ -172,7 +171,7 @@ defineSpecialty(meta("both-paths-subscription", "An original subscription catche
     const sessionId = await t.flows.main.createBuiltinSession(stack.opened.client, stack.opened.workspaceId);
     await stack.page.evaluate(async id => {
       const m = (window as any).mc;
-      await m.client.subscribe(id, {
+      await m.openTimeline(id, {
         onEvent(event: unknown) { m.events.push(event); },
         onResync(snapshot: { summary: { title?: string } }) {
           m.repairs++;
@@ -207,7 +206,7 @@ defineSpecialty(meta("both-paths-subscription", "An original subscription catche
     await act(stack.opened.client, "session.updateMeta", { sessionId, title: "after-recovery" });
     await stack.page.waitForFunction(() => (window as any).mc.events.some((e: any) => e.event.title === "after-recovery"), null, { timeout: 10000 });
     t.assertions.assert(await stack.page.evaluate(() => (window as any).mc.events.filter((e: any) => e.event.title === "after-recovery").length === 1), "live publication after recovery was duplicated");
-    await stack.page.evaluate(async id => { const m = (window as any).mc; await m.client.unsubscribe(id); m.events.length = 0; }, sessionId);
+    await stack.page.evaluate(async id => { const m = (window as any).mc; await m.closeTimeline(id); m.events.length = 0; }, sessionId);
     await act(stack.opened.client, "session.updateMeta", { sessionId, title: "after-unsubscribe" });
     await stack.page.evaluate(() => (window as any).mc.client.readScope("workspace-list"));
     await new Promise(r => setTimeout(r, 500));
@@ -252,20 +251,18 @@ for (const rtc of [false, true]) {
         // A carrier change can deliver the event through cursor recovery.
         // At cursor zero, recovery returns a snapshot instead of old events.
         // Adopt both public sources, as the workbench session store does.
-        const handlers: Parameters<Client["subscribe"]>[1] = {
+        const handlers: Pick<import("@genehub/workbench/client").TimelineStreamRequest, "onEvent" | "onResync"> = {
           onEvent(e) {
             m.events.push(e);
             if (e.event.type === "titleChanged") m.observedTitles.push(e.event.title);
           },
-          onResync(snapshot, replayed) {
+          onResync(snapshot: SessionSnapshot) {
             m.repairs++;
             const title = (snapshot as SessionSnapshot).summary.title;
             if (title !== null) m.observedTitles.push(title);
-            m.events.push(...replayed);
-            for (const e of replayed) if (e.event.type === "titleChanged") m.observedTitles.push(e.event.title);
           },
         };
-        const initial = await m.client.subscribe(id, handlers);
+        const initial = await m.openTimeline(id, handlers);
         const title = (initial.snapshot as SessionSnapshot).summary.title;
         if (title !== null) m.observedTitles.push(title);
       }, id);
@@ -318,7 +315,7 @@ for (const useRtc of [false, true]) defineSpecialty({
     if (useRtc) await stack.rtc();
     await stack.page.evaluate(async id => {
       const m = (window as any).mc;
-      await m.client.subscribe(id, { onEvent(e: unknown) { m.events.push(e); }, onResync(_snapshot: unknown, replayed: unknown[]) { m.repairs++; m.events.push(...replayed); } });
+      await m.openTimeline(id, { onEvent(e: unknown) { m.events.push(e); }, onResync() { m.repairs++; } });
       m.originalId = m.client.logicalConnectionId; m.states.length = 0;
     }, id);
     const initial = stack.issued(), expected: string[] = [];
@@ -483,7 +480,7 @@ for (const path of ["fabric", "rtc"] as const) defineSpecialty({
     if (path === "rtc") await stack.rtc();
     await stack.page.evaluate(async id => {
       const m = (window as any).mc; m.floodSettled = false; m.id = m.client.logicalConnectionId; m.states = []; m.diagnostics = [];
-      await m.client.subscribe(id, {
+      await m.openTimeline(id, {
         onEvent(e: any) { m.events.push(e); if (["turnCompleted", "turnFailed"].includes(e.event.type)) m.floodSettled = true; },
         onResync(snapshot: any) { m.repairs++; if (snapshot.summary.status === "idle") m.floodSettled = true; },
       });

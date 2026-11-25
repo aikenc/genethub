@@ -1,3 +1,4 @@
+import { openTimeline } from "../../framework/drivers/client.ts";
 import { stripVTControlCharacters } from "node:util";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -33,8 +34,8 @@ for (const [browsers,nodes,automatic,members] of [[1,1,false,20],[2,1,false,20],
   try {
     for (const node of fleet.nodes) for (let i=0;i<node.sessions.length;i++) {
       const id=node.sessions[i]!,client=node.dataClients[i%node.dataClients.length]!;
-      await client.subscribe(id,{ onEvent(event) { if (event.event.type==="turnCompleted" && !seen.has(id)) { seen.add(id);liveCompletions++; } },
-        onResync(snapshot,replayed) { repairs++; const s=snapshot as { summary?:{status?:string;latestReply?:unknown} }; if (!seen.has(id) && (s.summary?.status==="idle" && s.summary.latestReply || replayed.some(e=>e.event.type==="turnCompleted"))) {seen.add(id);repairCompletions++;} } });
+      await openTimeline(client, id, { onEvent(event) { if (event.event.type==="turnCompleted" && !seen.has(id)) { seen.add(id);liveCompletions++; } },
+        onResync(snapshot) { repairs++; const s=snapshot as { summary?:{status?:string;latestReply?:unknown} }; if (!seen.has(id) && (s.summary?.status==="idle" && s.summary.latestReply)) {seen.add(id);repairCompletions++;} } });
     }
     fleet.link.setProfile({bandwidthMbps:5,rttMs:200});
     const rpc:number[]=[],replyBytes:number[]=[];let errors=0;

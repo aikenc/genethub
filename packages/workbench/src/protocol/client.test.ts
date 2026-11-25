@@ -197,30 +197,28 @@ describe("the logical peer connection", () => {
     }
   });
 
-  it("orders one session's subscription changes without blocking another session", async () => {
+  it("cancels a pending timeline independently of another session", async () => {
     const { client, socket } = await connected();
     const pending: Promise<unknown>[] = [];
-    const retain = (result: Promise<unknown>) => {
+    const open = (sessionId: string, signal?: AbortSignal) => {
+      const result = client.stream({
+        method: "live", timeline: { sessionId, expandLastRound: false, recentRounds: 1 },
+        onEvent: () => {}, onResync: () => {}, signal,
+      });
       void result.catch(() => {});
       pending.push(result);
       return result;
     };
-    const subscribe = (id: string) => retain(client.subscribe(id, { onEvent: () => {}, onResync: () => {} }, {
-      expandLastRound: false, recentRounds: 1,
-    }));
     try {
-      subscribe("s1");
-      await waitFor(() => socket.sent.some(r => r.type === "subscribe"));
-      const first = socket.lastOf("subscribe");
-      const cancel = retain(client.unsubscribe("s1"));
-      subscribe("s1");
-      subscribe("s2");
-      await waitFor(() => socket.sent.some(r => r.type === "subscribe" && r.payload?.sessionId === "s2"));
-      expect(socket.sent.filter(r => ["subscribe", "unsubscribe"].includes(r.type) && r.payload?.sessionId === "s1")).toEqual([first]);
-      socket.reply(first.id, { type: "subscribed", data: { snapshot: null as never, replayed: [], reset: false } });
-      await cancel;
-      expect(socket.sent.some(r => r.type === "unsubscribe")).toBe(false);
-      await waitFor(() => socket.sent.filter(r => r.type === "subscribe" && r.payload?.sessionId === "s1").length === 2);
+      const controller = new AbortController();
+      const first = open("s1", controller.signal);
+      await waitFor(() => socket.sent.some(r => r.type === "live"));
+      controller.abort();
+      open("s1");
+      open("s2");
+      await expect(first).rejects.toBeDefined();
+      await waitFor(() => socket.sent.some(r => r.type === "live" && r.payload?.sessionId === "s2"));
+      await waitFor(() => socket.sent.filter(r => r.type === "live" && r.payload?.sessionId === "s1").length === 2);
     } finally {
       client.close();
       await Promise.allSettled(pending);
@@ -723,17 +721,18 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
   it("delivers encrypted live updates once after a synchronized snapshot", async () => {
     const { client, socket } = await connected();
     const seen: SequencedEvent[] = [];
-    const subscribing = client.subscribe("s1", {
+    const subscribing = client.stream({
+      method: "live", timeline: { sessionId: "s1" },
       onEvent: (event) => seen.push(event),
       onResync: () => {},
     });
-    await waitFor(() => socket.sent.some((message) => message.type === "subscribe"));
+    await waitFor(() => socket.sent.some((message) => message.type === "live"));
     const snapshot = { seq: 4, items: [], summary: { id: "s1" } };
-    socket.reply(socket.lastOf("subscribe").id, {
-      type: "subscribed",
-      data: { snapshot: snapshot as never, replayed: [], reset: false },
+    socket.reply(socket.lastOf("live").id, {
+      type: "history",
+      data: snapshot as never,
     });
-    await expect(subscribing).resolves.toMatchObject({ snapshot });
+    await expect(subscribing).resolves.toMatchObject(snapshot);
     const event: SequencedEvent = {
       seq: 5,
       sessionId: "s1",

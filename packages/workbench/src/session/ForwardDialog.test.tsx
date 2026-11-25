@@ -1,3 +1,4 @@
+import { fixtureTimeline } from "../fixtures/timeline";
 import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type {
   AgentInfo,
@@ -110,12 +111,12 @@ function stubClient() {
       }
       return undefined;
     },
-    subscribe: async () => ({
+    stream: fixtureTimeline(async () => ({
       snapshot: { seq: 0, items: [], pendingPermission: undefined, summary: session("s2", "既有会话") },
       replayed: [],
       reset: false,
-    }),
-    unsubscribe: async () => {},
+    }), async () => {}),
+
   } as unknown as Client;
 }
 
@@ -276,12 +277,12 @@ describe("ForwardDialog", () => {
         }
         return undefined;
       },
-      subscribe: async () => ({
+      stream: fixtureTimeline(async () => ({
         snapshot: { seq: 0, items: [], pendingPermission: undefined, summary: session("s2", "既有会话") },
         replayed: [],
         reset: false,
-      }),
-      unsubscribe: async () => {},
+      }), async () => {}),
+
     } as unknown as Client;
     setAgentFixtureState({ client: countingClient, agents: [agent("codex", "Codex")], workspaces: [workspace("w1", "GeneHub")] });
 

@@ -91,10 +91,19 @@ const client = new Client({...input, rtcEnabled:false, heartbeatMs:1000, heartbe
 }});
 const handlers = {
   onEvent(e) { events.push(e); document.querySelector('#events').textContent=events.map(e=>e.event.type).join(' '); },
-  onResync(snapshot,replayed,reset) { repairs.push({snapshot,replayed,reset}); }
+  onResync(snapshot) { repairs.push(snapshot); }
 };
 client.onStateChange(state => states.push(state));
-window.probe = { client, events, repairs, operations, states, errors, rtcCandidates, rtcPairs, attach: id=>client.subscribe(id,handlers) };
+const timelines = new Map();
+const detach = id => { timelines.get(id)?.abort(); timelines.delete(id); };
+const attach = async id => {
+  detach(id);
+  const controller = new AbortController();
+  timelines.set(id, controller);
+  const snapshot = await client.stream({method:"live",timeline:{sessionId:id},signal:controller.signal,...handlers});
+  return {snapshot};
+};
+window.probe = {client,events,repairs,operations,states,errors,rtcCandidates,rtcPairs,attach,detach};
 client.connect();
 `);
       await page.exposeFunction("connectionInput", () => ({ url, credential }));
@@ -190,7 +199,7 @@ client.connect();
       // Reopening an existing conversation must load history AND remain live.
       const reopened = await page.evaluate(async (id) => {
         const p = (window as any).probe;
-        await p.client.unsubscribe(id);
+        p.detach(id);
         p.events.length = 0;
         return p.attach(id);
       }, sessionId);
@@ -239,7 +248,7 @@ client.connect();
       await page.waitForFunction(() => (window as any).probe.events.some((e: any) => e.event.type === "titleChanged" && e.event.title === "after-reconnect"));
       await page.evaluate(async (id) => {
         const p = (window as any).probe;
-        await p.client.unsubscribe(id);
+        p.detach(id);
         p.events.length = 0;
       }, sessionId);
       await act(opened.client, "session.updateMeta", { sessionId, title: "while-unsubscribed" });
@@ -250,8 +259,8 @@ client.connect();
       });
       t.assertions.assert(evidence.count === 0, "events delivered after unsubscribe");
       t.assertions.assert(evidence.operations.some((e: any) => e.operation === "workspace.list" && e.transport === "rtc" && e.outcome === "ok"), "ordinary RPC never used actual RTC");
-      t.assertions.assert(evidence.operations.filter((e: any) => ["subscribe", "unsubscribe"].includes(e.operation)).every((e: any) => e.outcome === "ok"), "subscription lifecycle failed");
-      t.assertions.assert(evidence.operations.some((e: any) => e.operation === "subscribe" && e.transport === "rtc" && e.outcome === "ok"), "subscription still used the temporary baseline selector");
+      t.assertions.assert(evidence.operations.filter((e: any) => e.operation === "live").every((e: any) => e.outcome === "ok"), "subscription lifecycle failed");
+      t.assertions.assert(evidence.operations.some((e: any) => e.operation === "live" && e.transport === "rtc" && e.outcome === "ok"), "subscription still used the temporary baseline selector");
       await page.evaluate(() => (window as any).probe.client.close());
       await page.close();
       t.note("Actual Chromium: native RTC stayed usable for 20 seconds with periodic RPCs; one logical identity for RPC/subscription/events; empty session, Agent completion, reopen, configured fallback, live events during relay pause, native RTC failure followed by business cursor repair on a fresh endpoint, and cancellation verified.");

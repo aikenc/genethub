@@ -257,19 +257,26 @@ type SyncWatch = {
 interface Subscription extends Recovery {
   seq: number;
   onEvent(event: SequencedEvent): void;
-  onResync(snapshot: unknown, replayed: SequencedEvent[], reset: boolean): void;
-  observeViews?(source: Client): () => void;
+  onResync(snapshot: SessionSnapshot): void;
   stopViews?: () => void;
-  expandLastRound: boolean;
-  recentRounds?: number;
+  query: LiveQuery;
+  id: number;
+  stop(): void;
 }
 
 type LiveQuery = LiveOpen & { expandLastRound: boolean; recentRounds?: number };
 
-type QueuedRequest = { type: "scope.read"; payload: SyncRead } | { type: "subscribe"; payload: LiveQuery } | { type: "unsubscribe"; payload: { sessionId: string } }
+export type TimelineStreamRequest = {
+  method: "live";
+  timeline: LiveOpen & { expandLastRound?: boolean; recentRounds?: number };
+  signal?: AbortSignal;
+  observeViews?(source: Client): () => void;
+} & Pick<Subscription, "onEvent" | "onResync">;
+
+type QueuedRequest = { type: "scope.read"; payload: SyncRead } | { type: "live"; payload: LiveQuery; id: number }
   | { type: "action"; envelope: Call } | { type: "transfer"; transfer: FiniteTransfer };
 type FiniteTransfer = Omit<ExchangeRequestHead, "version" | "bodyLength"> & { body: Uint8Array; response?: "json" };
-export type ClientReply = CallReply | { type: "ack" } | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "subscribed"; data: { snapshot: SessionSnapshot; replayed: SequencedEvent[]; reset: boolean } };
+export type ClientReply = CallReply | { type: "scope"; data: ReadonlyMap<string, unknown> } | { type: "history"; data: SessionSnapshot };
 export type RegisteredAction = keyof RegisteredActionResults;
 export type ActionArgs<Name extends RegisteredAction> = Extract<NativeAction, { type: Name }>["payload"];
 type CallOptions = { timeoutMs?: number };
@@ -301,7 +308,6 @@ export class Client {
   private bulkClient: Client | null = null;
   private bulkReady: Promise<Client | null> | null = null;
   private bulkRetryAt = 0;
-  private readonly bulkSubscriptions = new Map<string, symbol>();
   private socket: WebSocketLike | null = null;
   private fabricLink: FabricDataLink | null = null;
   private dialingTransport = false;
@@ -315,7 +321,8 @@ export class Client {
   private readonly active = new Set<PendingCall>();
   private pendingBytes = 0;
   private readonly subscriptions = new Map<string, Subscription>();
-  private readonly liveStreams = new Map<string, DataStream>();
+  private liveId = 0;
+  private readonly liveStreams = new Map<string, { updates: DataStream; history: DataStream }>();
   private readonly stateListeners = new Set<(state: ConnectionState) => void>();
   private readonly rtcListeners = new Set<(state: RtcState) => void>();
   private readonly scopes = new Map<string, ScopeWatch>();
@@ -406,7 +413,6 @@ export class Client {
     if (!enabled) {
       this.bulkClient?.close();
       this.bulkClient = null;
-      this.bulkSubscriptions.clear();
     } else {
       this.bulkRetryAt = 0;
       if (this.state === "ready") void this.prepareDataChannel();
@@ -680,10 +686,8 @@ export class Client {
   close(): void {
     if (this.stopped && this.state === "closed") return;
     this.stopped = true;
-    for (const sessionId of this.liveStreams.keys()) this.closeLive(sessionId);
     this.bulkClient?.close();
     this.bulkClient = null;
-    this.bulkSubscriptions.clear();
     this.renewalAbort?.abort();
     this.renewalAbort = null;
     this.redialGeneration += 1;
@@ -691,11 +695,7 @@ export class Client {
     this.redialAbort = null;
     this.redialing = false;
     this.clearTimers();
-    for (const subscription of this.subscriptions.values()) {
-      subscription.stopViews?.();
-      if (subscription.retry !== null) clearTimeout(subscription.retry);
-      subscription.retry = null;
-    }
+    for (const subscription of this.subscriptions.values()) subscription.stop();
     this.detachLifecycle();
     const endpoint = this.endpoint;
     const socket = this.socket;
@@ -800,6 +800,7 @@ export class Client {
     });
   }
 
+  stream(request: TimelineStreamRequest): Promise<SessionSnapshot>;
   stream(request: FiniteTransfer & { response: "json" }): Promise<unknown>;
   stream(request: FiniteTransfer & { response?: undefined }): Promise<void>;
   stream(
@@ -808,10 +809,11 @@ export class Client {
     observe?: (observation: StreamObservation) => void,
   ): DataStream;
   stream(
-    request: Omit<ExchangeRequestHead, "version"> | FiniteTransfer,
+    request: Omit<ExchangeRequestHead, "version"> | FiniteTransfer | TimelineStreamRequest,
     route: "control" | "bulk" | "direct" = "control",
     observe?: (observation: StreamObservation) => void,
   ): DataStream | Promise<unknown> {
+    if ("timeline" in request) return this.followTimeline(request);
     if ("body" in request) {
       const json = request.response === "json";
       return this.submit({ type: "transfer", transfer: request }, request).then(reply => {
@@ -835,68 +837,52 @@ export class Client {
     return endpoint.open({ ...request, version: DATA_PLANE_VERSION });
   }
 
-  async subscribe(
-    sessionId: string,
-    handlers: Pick<Subscription, "onEvent" | "onResync" | "observeViews">,
-    options: { expandLastRound?: boolean; recentRounds?: number } = {},
-  ): Promise<{ snapshot: unknown; replayed: SequencedEvent[]; reset: boolean }> {
-    const body = this.bulkSubscriptions.has(sessionId) && this.bulkClient
-      ? this.bulkClient : this.subscriptions.has(sessionId) ? this : await this.prepareDataChannel();
-    if (body !== this) {
-      const attempt = Symbol("body-subscription");
-      this.bulkSubscriptions.set(sessionId, attempt);
-      try { return await body.subscribe(sessionId, handlers, options); }
-      catch (error) {
-        if (this.bulkSubscriptions.get(sessionId) === attempt) this.bulkSubscriptions.delete(sessionId);
-        throw error;
-      }
-    }
+  private async followTimeline(request: TimelineStreamRequest): Promise<SessionSnapshot> {
+    const { signal, timeline, onEvent, onResync, observeViews } = request;
+    const { sessionId } = timeline;
+    signal?.throwIfAborted();
+    const owner = this.subscriptions.has(sessionId) ? this : this.bulkClient?.subscriptions.has(sessionId)
+      ? this.bulkClient : await this.prepareDataChannel();
+    if (owner !== this) return owner.followTimeline(request);
+    signal?.throwIfAborted();
+    this.subscriptions.get(sessionId)?.stop();
     const subscription: Subscription = {
-      seq: 0,
-      ...handlers,
-      resync: null,
-      needsResync: false,
-      initializing: true,
-      retry: null,
-      retryDelay: 250,
-      expandLastRound: options.expandLastRound ?? true,
-      recentRounds: options.recentRounds,
+      seq: 0, onEvent, onResync,
+      resync: null, needsResync: false, initializing: true, retry: null, retryDelay: 250,
+      query: { ...timeline, expandLastRound: timeline.expandLastRound ?? true },
+      id: ++this.liveId,
+      stop: () => {
+        this.subscriptions.delete(sessionId);
+        signal?.removeEventListener("abort", subscription.stop);
+        if (subscription.retry !== null) clearTimeout(subscription.retry);
+        subscription.stopViews?.();
+        this.closeLive(sessionId);
+        this.diagnostic("operation", { operation: "live", phase: "stop", sessionId });
+      },
     };
-    const previous = this.subscriptions.get(sessionId);
-    if (previous?.retry != null) clearTimeout(previous.retry);
-    previous?.stopViews?.();
     this.subscriptions.set(sessionId, subscription);
+    signal?.addEventListener("abort", subscription.stop, { once: true });
     const connection = this.connectionEpoch;
-    const reply = await this.submit({
-      type: "subscribe",
-      payload: { sessionId, expandLastRound: subscription.expandLastRound, recentRounds: subscription.recentRounds },
-    }).catch((error: unknown) => {
-      if (this.subscriptions.get(sessionId) === subscription) this.subscriptions.delete(sessionId);
+    try {
+      const snapshot = await this.readTimeline(subscription);
+      if (this.subscriptions.get(sessionId) !== subscription || connection !== this.connectionEpoch) {
+        throw new DataPlaneError("live stream admission was superseded");
+      }
+      this.acceptSnapshot(subscription, snapshot);
+      subscription.initializing = false;
+      if (subscription.needsResync) this.retrySubscription(sessionId, subscription, 0);
+      subscription.stopViews = observeViews?.(this);
+      return snapshot;
+    } catch (error) {
+      if (this.subscriptions.get(sessionId) === subscription) subscription.stop();
       throw error;
-    });
-    if (this.subscriptions.get(sessionId) !== subscription || connection !== this.connectionEpoch || reply?.type !== "subscribed") {
-      if (this.subscriptions.get(sessionId) === subscription) this.subscriptions.delete(sessionId);
-      throw new Error(`unexpected reply to subscribe: ${reply?.type ?? "none"}`);
     }
-    this.acceptSnapshot(subscription, reply.data.snapshot);
-    subscription.initializing = false;
-    // Let the caller install the initial snapshot before delivering a repair.
-    if (subscription.needsResync) this.retrySubscription(sessionId, subscription, 0);
-    subscription.stopViews = handlers.observeViews?.(this);
-    return reply.data;
   }
 
-  async unsubscribe(sessionId: string): Promise<void> {
-    if (this.bulkSubscriptions.delete(sessionId)) {
-      await this.bulkClient?.unsubscribe(sessionId);
-      return;
-    }
-    const subscription = this.subscriptions.get(sessionId);
-    if (!subscription) return;
-    if (subscription?.retry != null) clearTimeout(subscription.retry);
-    subscription.stopViews?.();
-    this.subscriptions.delete(sessionId);
-    await this.submit({ type: "unsubscribe", payload: { sessionId } });
+  private async readTimeline(subscription: Subscription): Promise<SessionSnapshot> {
+    const reply = await this.submit({ type: "live", payload: subscription.query, id: subscription.id });
+    if (reply?.type !== "history") throw new DataPlaneError("live history missing");
+    return reply.data;
   }
 
   /** Warm the advertised data lane. Admission is best effort and globally bounded. */
@@ -1330,10 +1316,11 @@ export class Client {
     requestId = diagnosticId("internal"),
   ): Promise<ClientReply | undefined> {
     const budget = timeoutMs ?? this.options.requestTimeoutMs ?? 60_000;
-    if (request.type === "subscribe") return this.openLive(endpoint, request.payload, budget);
-    if (request.type === "unsubscribe") {
-      this.closeLive(request.payload.sessionId);
-      return { type: "ack" };
+    if (request.type === "live") {
+      if (this.subscriptions.get(request.payload.sessionId)?.id !== request.id) {
+        throw new DOMException("Cancelled", "AbortError");
+      }
+      return this.openLive(endpoint, request.payload, budget);
     }
     const view = request.type === "scope.read" ? request.payload : undefined;
     const transfer = request.type === "transfer" ? request.transfer : undefined;
@@ -1413,16 +1400,17 @@ export class Client {
   }
 
   private closeLive(sessionId: string): void {
-    const stream = this.liveStreams.get(sessionId);
+    const streams = this.liveStreams.get(sessionId);
     this.liveStreams.delete(sessionId);
-    stream?.reset(DataReset.Cancelled);
+    streams?.updates.reset(DataReset.Cancelled);
+    streams?.history.reset(DataReset.Cancelled);
   }
 
   private async openLive(
     endpoint: DataEndpoint,
     query: LiveQuery,
     budget: number,
-  ): Promise<Extract<ClientReply, { type: "subscribed" }>> {
+  ): Promise<Extract<ClientReply, { type: "history" }>> {
     const { sessionId } = query;
     this.closeLive(sessionId);
     const full = () => new ProtocolError_({ code: "conflict", message: "live stream capacity reached" });
@@ -1437,9 +1425,9 @@ export class Client {
     const snapshotStream = endpoint.open({
       version: DATA_PLANE_VERSION, method: "sync", metadata: null, bodyLength: history.byteLength, timeoutMs: budget,
     });
-    this.liveStreams.set(sessionId, stream);
-    const current = () => this.liveStreams.get(sessionId) === stream && !this.stopped;
-    const operation = async (): Promise<Extract<ClientReply, { type: "subscribed" }>> => {
+    this.liveStreams.set(sessionId, { updates: stream, history: snapshotStream });
+    const current = () => this.liveStreams.get(sessionId)?.updates === stream && !this.stopped;
+    const operation = async (): Promise<Extract<ClientReply, { type: "history" }>> => {
       await stream.write(body);
       await stream.finish();
       const head = await stream.responseHead;
@@ -1454,13 +1442,12 @@ export class Client {
       setTimeout(() => {
         if (current()) void this.consumeLive(sessionId, stream);
       }, 0);
-      return { type: "subscribed", data: { snapshot, replayed: [], reset: true } };
+      return { type: "history", data: snapshot };
     };
     try {
       return await withTimeout(operation(), budget, "live history timed out", () => stream.reset(DataReset.Timeout));
     } catch (error) {
-      if (this.liveStreams.get(sessionId) === stream) this.closeLive(sessionId);
-      snapshotStream.reset(DataReset.Cancelled);
+      if (this.liveStreams.get(sessionId)?.updates === stream) this.closeLive(sessionId);
       throw error instanceof DataStreamResetError && error.code === DataReset.Refused ? full() : error;
     }
   }
@@ -1468,15 +1455,15 @@ export class Client {
   private async consumeLive(sessionId: string, stream: DataStream): Promise<void> {
     try {
       for await (const bytes of readMessages(stream.body(), MAX_SYNC_MESSAGE_BYTES)) {
-        if (this.liveStreams.get(sessionId) !== stream || this.stopped) return;
+        if (this.liveStreams.get(sessionId)?.updates !== stream || this.stopped) return;
         const event = JSON.parse(decoder.decode(bytes)) as SequencedEvent;
         if (event.sessionId !== sessionId) throw new DataPlaneError("invalid live event");
         this.receiveSessionEvent(sessionId, event);
       }
     } catch (error) {
-      if (this.liveStreams.get(sessionId) === stream && !this.stopped) this.report(error);
+      if (this.liveStreams.get(sessionId)?.updates === stream && !this.stopped) this.report(error);
     } finally {
-      if (this.liveStreams.get(sessionId) === stream) {
+      if (this.liveStreams.get(sessionId)?.updates === stream) {
         this.closeLive(sessionId);
         if (!this.stopped && this.state === "ready") void this.fillGap(sessionId);
       }
@@ -1510,24 +1497,15 @@ export class Client {
       while (this.subscriptions.get(sessionId) === subscription && subscription.needsResync) {
         subscription.needsResync = false;
         const connection = this.connectionEpoch;
-        const reply = await this.submit({
-          type: "subscribe",
-          payload: {
-            sessionId,
-            expandLastRound: subscription.expandLastRound,
-            recentRounds: subscription.recentRounds,
-          },
-        }).catch(() => undefined);
+        const snapshot = await this.readTimeline(subscription).catch(() => undefined);
         if (this.subscriptions.get(sessionId) !== subscription || this.stopped) return;
-        if (reply?.type !== "subscribed" || connection !== this.connectionEpoch) {
+        if (!snapshot || connection !== this.connectionEpoch) {
           subscription.needsResync = true;
           return;
         }
-        this.acceptSnapshot(subscription, reply.data.snapshot);
+        this.acceptSnapshot(subscription, snapshot);
         subscription.retryDelay = 250;
-        this.callListener(() =>
-          subscription.onResync(reply.data.snapshot, reply.data.replayed, reply.data.reset),
-        );
+        this.callListener(() => subscription.onResync(snapshot));
       }
     })();
     subscription.resync = repair;
@@ -1561,11 +1539,11 @@ export class Client {
   private canStartCall(pending: PendingCall): boolean {
     const request = pending.request;
 
-    if (request.type === "subscribe" || request.type === "unsubscribe") {
+    if (request.type === "live") {
       const sessionId = request.payload.sessionId;
       const sameSession = (other: PendingCall) => {
         const next = other.request;
-        return (next.type === "subscribe" || next.type === "unsubscribe") && next.payload.sessionId === sessionId;
+        return next.type === "live" && next.payload.sessionId === sessionId;
       };
       // These RPCs change one server-side consumer. Await its previous reply
       // before canceling or replacing it; independent streams can otherwise
@@ -2296,8 +2274,7 @@ function diagnosticContext(request: QueuedRequest): ClientDiagnosticDetail {
         path: typeof path === "string" ? path : null,
       };
     }
-    case "subscribe":
-    case "unsubscribe":
+    case "live":
       return { sessionId: request.payload.sessionId };
   }
 }

@@ -244,7 +244,7 @@ describe.skipIf(
     // what someone would have seen on screen.
     let timeline = emptyTimeline();
     let deltas = 0;
-    await guest.subscribe(sessionId, {
+    await guest.stream({ method: "live", timeline: { sessionId },
       onEvent: (event) => {
         if (event.event.type === "itemDelta") deltas += 1;
         timeline = applySequenced(timeline, event);
@@ -271,7 +271,7 @@ describe.skipIf(
     // And the history is on the machine, not in that browser: a second device
     // opening the same session sees the conversation that already happened.
     const second = await pairedClient("另一台设备");
-    const { snapshot } = await second.subscribe(sessionId, {
+    const snapshot = await second.stream({ method: "live", timeline: { sessionId },
       onEvent: () => {},
       onResync: () => {},
     });

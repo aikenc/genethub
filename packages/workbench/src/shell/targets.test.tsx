@@ -1,3 +1,4 @@
+import { fixtureTimeline } from "../fixtures/timeline";
 import { fixtureSessionPage } from "../protocol/fake-socket";
 import { Client } from "../protocol/client";
 import type {
@@ -74,8 +75,8 @@ function stubClient() {
     onEvent: () => () => {},
     onPty: () => () => {},
     call: async () => null,
-    subscribe: async () => ({ replayed: [], reset: false }),
-    unsubscribe: async () => {},
+    stream: fixtureTimeline(async () => ({ snapshot: undefined }), async () => {}),
+
   } as never;
 }
 
@@ -258,7 +259,21 @@ describe("switching from the sidebar", () => {
           : scope === "workspace-list" ? [remote ? remoteWorkspace : sourceWorkspace]
           : scope === "agents" ? [agent(remote ? "claude" : "codex", !remote)]
           : {presets: [], providers: [], lanEnabled: false, agentPreferences: preferencesFor(remote ? "claude" : "codex")},
-        stream: async (request: { method: string; body: Uint8Array }) => {
+
+        act: async (type: string, payload: unknown) => {
+          calls.push({ type, payload });
+          return type === "session.fork" ? forkedSession : null;
+        },
+        stream: fixtureTimeline(async () => ({
+          snapshot: {
+            seq: 0,
+            items,
+            pendingPermissions: [],
+            summary,
+          },
+          replayed: [],
+          reset: true,
+        }), async () => {}, async (request: { method: string; body: Uint8Array }) => {
           calls.push({ type: request.method, payload: JSON.parse(new TextDecoder().decode(request.body)) });
           if (request.method !== "session.forkExport") throw new Error("unexpected stream");
           return {
@@ -275,22 +290,8 @@ describe("switching from the sidebar", () => {
             },
             blobAppendix: [],
           };
-        },
-        act: async (type: string, payload: unknown) => {
-          calls.push({ type, payload });
-          return type === "session.fork" ? forkedSession : null;
-        },
-        subscribe: async () => ({
-          snapshot: {
-            seq: 0,
-            items,
-            pendingPermissions: [],
-            summary,
-          },
-          replayed: [],
-          reset: true,
         }),
-        unsubscribe: async () => {},
+
       } as never;
     };
     const connect = vi.fn((endpoint: Endpoint) => client(endpoint.url === REMOTE));
@@ -451,7 +452,7 @@ describe("switching from the sidebar", () => {
         calls.push({ type, payload });
         return type === "session.fork" ? forkedSession : null;
       },
-      subscribe: async (sessionId: string) => ({
+      stream: fixtureTimeline(async (sessionId: string) => ({
         snapshot: {
           seq: 0,
           items,
@@ -460,8 +461,8 @@ describe("switching from the sidebar", () => {
         },
         replayed: [],
         reset: true,
-      }),
-      unsubscribe: async () => {},
+      }), async () => {}),
+
     } as never;
     const connect = vi.fn(() => client);
     useWorkbench.setState({

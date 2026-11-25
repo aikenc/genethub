@@ -109,6 +109,15 @@ const endpoint=await connectionInput();
 const client=new Client({...endpoint,rtcEnabled:false,requestTimeoutMs:3000,onDiagnostic(e){if(['error','connection','rtc'].includes(e.kind)){mc.diagnostics.push(e);if(mc.diagnostics.length>64)mc.diagnostics.shift()}if(e.kind==='operation' && e.detail.phase==='finish'){mc.operations.push(e.detail);if(mc.operations.length>128)mc.operations.shift()}if(e.kind==='operation' && e.detail.operation==='rtc.negotiate'){mc.rtcUpgrades.push({phase:e.detail.phase,outcome:e.detail.outcome,durationMs:e.detail.durationMs});if(mc.rtcUpgrades.length>32)mc.rtcUpgrades.shift()}},redial:()=>connectionInput()});
 const mc={client,fetchPreview,ServicePreviewClient,writeWorkspaceFile:({workspaceId,path,content})=>client.stream({method:"file.write",metadata:{workspaceId,path},body:new TextEncoder().encode(content)}),loadWorkbench:()=>import('@genehub/workbench'),loadClient:()=>import('@genehub/workbench/client'),events:[],repairs:0,states:[],operations:[],diagnostics:[],rtcUpgrades:[]};
 client.onStateChange(s=>{mc.states.push(s);if(mc.states.length>128)mc.states.shift();document.querySelector('#status').textContent=s});
+const timelines = new Map();
+mc.openTimeline = async (sessionId, handlers, options) => {
+  timelines.get(sessionId)?.abort();
+  const controller = new AbortController();
+  timelines.set(sessionId, controller);
+  const snapshot = await client.stream({method:"live",timeline:{sessionId,...options},signal:controller.signal,...handlers});
+  return {snapshot};
+};
+mc.closeTimeline = sessionId => { timelines.get(sessionId)?.abort(); timelines.delete(sessionId); };
 window.mc=mc;client.connect();
 `);
     await page.exposeFunction("connectionInput", async () => {

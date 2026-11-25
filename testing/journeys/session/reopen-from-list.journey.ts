@@ -1,3 +1,4 @@
+import { closeTimeline, openTimeline } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions, defineJourney } from "../../framework/public.ts";
 
@@ -23,14 +24,14 @@ defineJourney(
       const events = await t.flows.main.attachEventLog(opened.client, sessionId);
       await t.flows.main.sendPrompt(opened.client, sessionId, "Remember the number 7.");
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnCompleted"), 45_000);
-      await opened.client.unsubscribe(sessionId);
+      await closeTimeline(opened.client, sessionId);
       await act(opened.client, "session.close", { sessionId });
       const listed = await readAllSessions(opened.client, opened.workspaceId, false);
       t.assertions.assert(Array.isArray(listed), "session.list failed");
       const found = Array.isArray(listed) ? listed.find((item) => item.id === sessionId) : undefined;
       t.assertions.assert(Boolean(found), "closed session vanished from the list");
       t.assertions.assert(Boolean(found?.title), "a session with no title is unfindable");
-      const { snapshot } = await opened.client.subscribe(found!.id, {
+      const { snapshot } = await openTimeline(opened.client, found!.id, {
         onEvent: () => {},
         onResync: () => {},
       });

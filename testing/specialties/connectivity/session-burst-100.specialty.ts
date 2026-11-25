@@ -1,3 +1,4 @@
+import { openTimeline } from "../../framework/drivers/client.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -45,17 +46,17 @@ defineSpecialty({
     let resyncs = 0;
 
     // One burst: every subscription opens before the link is shaped.
-    await Promise.all(node.sessions.map((id, index) => node.dataClients[index % node.dataClients.length]!.subscribe(id, {
+    await Promise.all(node.sessions.map((id, index) => openTimeline(node.dataClients[index % node.dataClients.length]!, id, {
       onEvent(event) {
         if (event.event.type === "turnCompleted" && !seen.has(id)) {
           seen.add(id);
           liveCompletions++;
         }
       },
-      onResync(snapshot, replayed) {
+      onResync(snapshot) {
         resyncs++;
         const summary = (snapshot as { summary?: { status?: string; latestReply?: unknown } }).summary;
-        if (!seen.has(id) && ((summary?.status === "idle" && summary.latestReply) || replayed.some(event => event.event.type === "turnCompleted"))) {
+        if (!seen.has(id) && summary?.status === "idle" && summary.latestReply) {
           seen.add(id);
           resyncCompletions++;
         }

@@ -1,7 +1,8 @@
+import { fixtureTimeline } from "../fixtures/timeline";
 import { normalizeAgentPreferences, resolveTagRoute } from "./capability-preferences";
 import { fixtureAgentInventory, publishWorkspaceFixture, setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
 import { fixtureSessionPage } from "../protocol/fake-socket";
-import type { AgentInfo, AgentSelectionPreferences, SequencedEvent, SessionSummary, WorkspaceInfo } from "@genehub/proto";
+import type { AgentInfo, AgentSelectionPreferences, SequencedEvent, SessionSnapshot, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Client } from "../protocol/client";
@@ -44,7 +45,7 @@ const SESSION: SessionSummary = {
 function stubClient() {
   let onEvent: ((event: SequencedEvent) => void) | null = null;
   const client = {
-    subscribe: async (_sessionId: string, handlers: { onEvent: (event: SequencedEvent) => void }) => {
+    stream: fixtureTimeline(async (_sessionId: string, handlers: { onEvent: (event: SequencedEvent) => void }) => {
       onEvent = handlers.onEvent;
       return {
         snapshot: {
@@ -56,8 +57,8 @@ function stubClient() {
         replayed: [],
         reset: false,
       };
-    },
-    unsubscribe: async () => {},
+    }, async () => {}),
+
   } as unknown as Client;
   fixtureAgentInventory(client);
   return { client, fire: (event: SequencedEvent) => onEvent?.(event) };
@@ -141,15 +142,15 @@ describe("warm chat tabs", () => {
     let subscriptions = 0;
     const released: string[] = [];
     const client = {
-      subscribe: async (sessionId: string) => {
+      stream: fixtureTimeline(async (sessionId: string) => {
         subscriptions += 1;
         return {
           snapshot: { seq: 0, items: [], summary: sessionId === "s2" ? other : SESSION },
           replayed: [],
           reset: false,
         };
-      },
-      unsubscribe: async (id: string) => { released.push(id); },
+      }, async (id: string) => { released.push(id); }),
+
     } as unknown as Client;
     useWorkbench.setState({ client, sessions: [SESSION, other] });
 
@@ -420,7 +421,7 @@ describe("a message that has been sent and not yet confirmed", () => {
       identity: { machineId: "m_send" },
       readScope: async () => ({ items: [] }),
       act(type: string, payload: { text?: string; messageId?: string }) { return submit({ type, payload }); },
-      subscribe: async (
+      stream: fixtureTimeline(async (
         _sessionId: string,
         handlers: { onEvent: (event: SequencedEvent) => void },
       ) => {
@@ -430,8 +431,8 @@ describe("a message that has been sent and not yet confirmed", () => {
           replayed: [],
           reset: false,
         };
-      },
-      unsubscribe: async () => {},
+      }, async () => {}),
+
       call: submit,
     } as unknown as Client;
     const pending = () => useWorkbench.getState().timeline.inputOutbox ?? [];
@@ -588,7 +589,7 @@ describe("a message that has been sent and not yet confirmed", () => {
     const client = {
       identity: { machineId: "m_send" },
       act: async () => undefined,
-      unsubscribe: async () => {},
+
     } as unknown as Client;
     // A draft, not a session: `session.create` is what fails here, so there is
     // no timeline to hold a failed bubble.
@@ -865,9 +866,9 @@ describe("opening a session that belongs to another project", () => {
       reset: true,
     });
     const client = {
-      subscribe: async (sessionId: string) =>
-        sessionId === "s1" ? first : snapshot(second, "second"),
-      unsubscribe: async () => {},
+      stream: fixtureTimeline(async (sessionId: string) =>
+        sessionId === "s1" ? first : snapshot(second, "second"), async () => {}),
+
     } as unknown as Client;
     useWorkbench.setState({ client, sessions: [SESSION, second] });
 
@@ -891,7 +892,7 @@ describe("forking a completed turn", () => {
         calls.push({ type, payload });
         return { ...SESSION, id: "s-native" };
       },
-      subscribe: async () => ({
+      stream: fixtureTimeline(async () => ({
         snapshot: {
           seq: 0,
           items: [],
@@ -900,8 +901,8 @@ describe("forking a completed turn", () => {
         },
         replayed: [],
         reset: false,
-      }),
-      unsubscribe: async () => {},
+      }), async () => {}),
+
     } as unknown as Client;
     useWorkbench.setState({ client, activeSessionId: SESSION.id });
 
@@ -927,7 +928,7 @@ describe("forking a completed turn", () => {
         calls.push({ type, payload });
         return forked;
       },
-      subscribe: async (sessionId: string) => ({
+      stream: fixtureTimeline(async (sessionId: string) => ({
         snapshot: {
           seq: 0,
           items: [],
@@ -936,8 +937,8 @@ describe("forking a completed turn", () => {
         },
         replayed: [],
         reset: false,
-      }),
-      unsubscribe: async () => {},
+      }), async () => {}),
+
     } as unknown as Client;
     useWorkbench.setState({ client, activeSessionId: SESSION.id });
 
@@ -966,12 +967,12 @@ describe("forking a completed turn", () => {
         calls.push({ type, payload });
         return forked;
       },
-      subscribe: async () => ({
+      stream: fixtureTimeline(async () => ({
         snapshot: { seq: 0, items: [], pendingPermissions: [], summary: forked },
         replayed: [],
         reset: false,
-      }),
-      unsubscribe: async () => {},
+      }), async () => {}),
+
     } as unknown as Client;
     useWorkbench.setState({ client, activeSessionId: SESSION.id });
 
@@ -999,8 +1000,8 @@ describe("an action the user asked for that fails", () => {
       identity: { machineId: "m_refused" },
       call: fail,
       act: fail,
-      subscribe: async () => ({ snapshot: { seq: 0, items: [], summary: SESSION }, replayed: [], reset: false }),
-      unsubscribe: async () => {},
+      stream: fixtureTimeline(async () => ({ snapshot: { seq: 0, items: [], summary: SESSION }, replayed: [], reset: false }), async () => {}),
+
     } as unknown as Client;
   }
 
@@ -1019,8 +1020,8 @@ describe("an action the user asked for that fails", () => {
     const client = {
       identity: { machineId: "m_send" },
       act: async () => null,
-      subscribe: async () => ({ snapshot: { seq: 0, items: [], summary: SESSION }, replayed: [], reset: false }),
-      unsubscribe: async () => {},
+      stream: fixtureTimeline(async () => ({ snapshot: { seq: 0, items: [], summary: SESSION }, replayed: [], reset: false }), async () => {}),
+
     } as unknown as Client;
     useWorkbench.setState({ client, activeSessionId: "s1", notice: "上一次的错误" });
 
@@ -1037,8 +1038,8 @@ describe("an action the user asked for that fails", () => {
         return null;
       },
       identity: { machineId: "m_device" },
-      subscribe: async () => ({ snapshot: { seq: 0, items: [], summary: SESSION }, replayed: [], reset: false }),
-      unsubscribe: async () => {},
+      stream: fixtureTimeline(async () => ({ snapshot: { seq: 0, items: [], summary: SESSION }, replayed: [], reset: false }), async () => {}),
+
     } as unknown as Client;
     setWorkspaceFixtureState({
       client,
@@ -1111,12 +1112,12 @@ describe("opening a new conversation", () => {
         calls.push(type);
         return type === "session.create" ? created : null;
       },
-      subscribe: async () => ({
+      stream: fixtureTimeline(async () => ({
         snapshot: { seq: 0, items: [], summary: created },
         replayed: [],
         reset: false,
-      }),
-      unsubscribe: async () => {},
+      }), async () => {}),
+
     } as unknown as Client;
     return { client, calls };
   }
@@ -1659,7 +1660,7 @@ describe("machine-global model selection", () => {
         sent.push({ type, payload });
         return type === "session.create" ? { ...SESSION, id: "s-ranked", agentId: "claude", modelId: "opus" } : null;
       },
-      subscribe: async () => ({
+      stream: fixtureTimeline(async () => ({
         snapshot: {
           seq: 0,
           items: [],
@@ -1667,8 +1668,8 @@ describe("machine-global model selection", () => {
         },
         replayed: [],
         reset: false,
-      }),
-      unsubscribe: async () => {},
+      }), async () => {}),
+
     } as unknown as Client;
     setAgentFixtureState({ agents: [claude, codex], client });
     useWorkbench.getState().newSession("w1");
@@ -1723,7 +1724,7 @@ describe("machine-global model selection", () => {
         return type === "session.create" ? { ...SESSION, id: "s-media", agentId: "claude", modelId: "opus" } : null;
       },
       identity: { machineId: "machine-1", features: ["agent-tag-routing.v1"] },
-      subscribe: async () => ({
+      stream: fixtureTimeline(async () => ({
         snapshot: {
           seq: 0,
           items: [],
@@ -1731,8 +1732,8 @@ describe("machine-global model selection", () => {
         },
         replayed: [],
         reset: false,
-      }),
-      unsubscribe: async () => {},
+      }), async () => {}),
+
     } as unknown as Client;
     setAgentFixtureState({
       agents: [claude, codex],
@@ -1969,12 +1970,12 @@ describe("renaming and deleting a conversation", () => {
           asked.push(name);
           return reply(name);
         },
-        subscribe: async () => ({
+        stream: fixtureTimeline(async () => ({
           snapshot: { seq: 0, items: [], summary: SESSION },
           replayed: [],
           reset: false,
-        }),
-        unsubscribe: async () => {},
+        }), async () => {}),
+
       } as unknown as Client,
     };
   }
@@ -2004,12 +2005,12 @@ describe("renaming and deleting a conversation", () => {
       },
       act: async (name: string, args: { title: string }) =>
         name === "session.updateMeta" ? { ...untitled, title: args.title } : undefined,
-      subscribe: async () => ({
+      stream: fixtureTimeline(async () => ({
         snapshot: { seq: 0, items: [], summary: untitled },
         replayed: [],
         reset: false,
-      }),
-      unsubscribe: async () => {},
+      }), async () => {}),
+
     } as unknown as Client;
     useWorkbench.setState({
       client,
@@ -2043,12 +2044,12 @@ describe("renaming and deleting a conversation", () => {
         if (request.type === "session.drafts.replace") return { type: "ack" };
         return undefined;
       },
-      subscribe: async () => ({
+      stream: fixtureTimeline(async () => ({
         snapshot: { seq: 0, items: [], summary: named },
         replayed: [],
         reset: false,
-      }),
-      unsubscribe: async () => {},
+      }), async () => {}),
+
     } as unknown as Client;
     useWorkbench.setState({ client, sessions: [named], activeSessionId: "s-old" });
 
@@ -2364,7 +2365,7 @@ describe("asking the machine about rounds", () => {
     const held: (() => void)[] = [];
     let holding = true;
     const client = {
-      subscribe: async (
+      stream: fixtureTimeline(async (
         _sessionId: string,
         handlers: { onEvent: (event: SequencedEvent) => void },
       ) => {
@@ -2374,8 +2375,8 @@ describe("asking the machine about rounds", () => {
           replayed: [],
           reset: false,
         };
-      },
-      unsubscribe: async () => {},
+      }, async () => {}),
+
       call: async () => {
         asked += 1;
         if (holding) await new Promise<void>((resolve) => held.push(resolve));
@@ -2523,9 +2524,12 @@ describe("removing a workspace registration", () => {
       folders: [{ name: "second", root: "/tmp/second", rootHandle: "r_second" }],
     };
     const other = { ...SESSION, id: "s2", workspaceId: "w2" };
-    const unsubscribe = vi.fn(async () => {});
+    const closed = vi.fn();
     const client = {
-      unsubscribe,
+      watchScope: () => ({ snapshot: () => undefined }),
+      stream: fixtureTimeline(async () => ({
+        snapshot: { seq: 0, items: [], pendingPermissions: [], summary: SESSION },
+      }), closed),
       act: async (name: string, args: { operation: string }) => {
         if (name !== "workspace.lifecycle" || args.operation !== "remove") return null;
         publishWorkspaceFixture(client, [second]);
@@ -2544,18 +2548,18 @@ describe("removing a workspace registration", () => {
         { id: "chat:s2", kind: "chat", title: "second", sessionId: "s2" },
       ],
       activeTabId: "chat:s2",
-      subscribedSessionIds: ["s1", "s2"],
     });
 
+    await useWorkbench.getState().selectSession("s1");
     await useWorkbench.getState().removeWorkspace("w1");
 
     expect(readWorkspaces(useWorkbench.getState().client)).toEqual([second]);
     // Removing registration clears presentation caches; durable history is
     // independently exercised through the real daemon/browser removal case.
     expect(useWorkbench.getState().sessions).toEqual([other]);
-    expect(useWorkbench.getState().tabs.map((tab) => tab.id)).toEqual(["chat:s2"]);
+    expect(useWorkbench.getState().tabs.filter(tab => tab.sessionId).map(tab => tab.id)).toEqual(["chat:s2"]);
     expect(useWorkbench.getState().activeWorkspaceId).toBe("w2");
-    expect(unsubscribe).toHaveBeenCalledWith("s1");
+    expect(closed).toHaveBeenCalledExactlyOnceWith("s1");
   });
 });
 
@@ -2574,12 +2578,12 @@ describe("landing from a bookmark", () => {
         if (scope === "workspace-list") return [docsWorkspace()];
         return scope === "session.page" ? fixtureSessionPage([older, newer]) : [];
       },
-      subscribe: async () => ({
+      stream: fixtureTimeline(async () => ({
         snapshot: { seq: 0, items: [], pendingPermission: undefined, summary: older },
         replayed: [],
         reset: false,
-      }),
-      unsubscribe: async () => {},
+      }), async () => {}),
+
     } as unknown as Client;
 
     await useWorkbench.getState().attach(client);
@@ -2610,12 +2614,12 @@ describe("landing from a bookmark", () => {
         if (scope === "workspace-list") return [docsWorkspace()];
         return scope === "session.page" ? fixtureSessionPage([talk]) : [];
       },
-      subscribe: async () => ({
+      stream: fixtureTimeline(async () => ({
         snapshot: { seq: 0, items: [], pendingPermission: undefined, summary: talk },
         replayed: [],
         reset: false,
-      }),
-      unsubscribe: async () => {},
+      }), async () => {}),
+
     } as unknown as Client;
 
     await useWorkbench.getState().attach(client);
@@ -2649,12 +2653,12 @@ describe("landing from a bookmark", () => {
           { workspaceId: "w1", nextCursor: null, sessions: [first, second] },
         ];
       }),
-      subscribe: async () => ({
+      stream: fixtureTimeline(async () => ({
         snapshot: { seq: 0, items: [], pendingPermission: undefined, summary: second },
         replayed: [],
         reset: false,
-      }),
-      unsubscribe: async () => {},
+      }), async () => {}),
+
     } as unknown as Client;
 
     await useWorkbench.getState().attach(client);
@@ -2733,7 +2737,7 @@ function catalogClient(
       if (scope === "workspace-list") return workspaces;
       return scope === "session.page" ? fixtureSessionPage(sessions) : [];
     },
-    subscribe: async () => ({
+    stream: fixtureTimeline(async () => ({
       snapshot: {
         seq: 0,
         items: [],
@@ -2742,8 +2746,8 @@ function catalogClient(
       },
       replayed: [],
       reset: false,
-    }),
-    unsubscribe: async () => {},
+    }), async () => {}),
+
   } as unknown as Client;
 }
 
@@ -2849,15 +2853,15 @@ describe("a reconnect the daemon could not fill in", () => {
   }
 
   function subscribingClient(summary: SessionSummary) {
-    let resync: ((snapshot: unknown, events: SequencedEvent[], reset: boolean) => void) | null =
+    let resync: ((snapshot: SessionSnapshot) => void) | null =
       null;
     let subscribes = 0;
     const client = {
-      subscribe: async (
+      stream: fixtureTimeline(async (
         _sessionId: string,
         handlers: {
           onEvent: (event: SequencedEvent) => void;
-          onResync: (snapshot: unknown, events: SequencedEvent[], reset: boolean) => void;
+          onResync: (snapshot: SessionSnapshot) => void;
         },
       ) => {
         subscribes += 1;
@@ -2867,8 +2871,8 @@ describe("a reconnect the daemon could not fill in", () => {
           replayed: [],
           reset: false,
         };
-      },
-      unsubscribe: async () => {},
+      }, async () => {}),
+
     } as unknown as Client;
     return {
       client,
@@ -2883,9 +2887,7 @@ describe("a reconnect the daemon could not fill in", () => {
        */
       resyncSayingNothingWasMissed: (nextSummary: SessionSummary) =>
         resync?.(
-          { seq: 7, items: [], pendingPermission: undefined, summary: nextSummary },
-          [],
-          false,
+          { seq: 7, items: [], pendingPermissions: [], summary: nextSummary },
         ),
     };
   }

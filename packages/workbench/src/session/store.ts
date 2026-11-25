@@ -667,7 +667,15 @@ function applyRoundLayer(sessionId: string, set: Setter, layer: RoundLayer): voi
 
 function createMachineStore() {
 let attachedListeners: (() => void)[] = [];
-let selectedSessionLoad: { client: Client; sessionId: string } | null = null;
+let selectedSessionLoad: { client: Client; sessionId: string; controller: AbortController } | null = null;
+
+function discardSubscriptions(client: Client | null, tabs: WorkbenchTab[]): void {
+  const selection = selectedSessionLoad;
+  if (!selection || selection.client !== client || !tabs.some(tab => tab.sessionId === selection.sessionId)) return;
+  selection.controller.abort();
+  selectedSessionLoad = null;
+}
+
 return create<WorkbenchState>((set, get) => ({
   client: null,
   connection: "connecting",
@@ -836,12 +844,10 @@ return create<WorkbenchState>((set, get) => ({
   },
 
   pauseSessionBody() {
-    const state = get(), client = state.client;
-    const ids = new Set(state.subscriptionOwner === client ? state.subscribedSessionIds : []);
-    if (selectedSessionLoad?.client === client) ids.add(selectedSessionLoad.sessionId);
+    selectedSessionLoad?.controller.abort();
     selectedSessionLoad = null;
+    const state = get();
     if (state.subscribedSessionIds.length || state.subscriptionOwner) set({ subscribedSessionIds: [], subscriptionOwner: null });
-    if (client) for (const id of ids) void Promise.resolve(client.unsubscribe(id)).catch(unattended(client, get, set));
   },
 
   resumeSessionBody() {
@@ -1036,16 +1042,13 @@ return create<WorkbenchState>((set, get) => ({
     const stateBefore = get();
     const warm = previousSelection?.client === client && previousSelection.sessionId === sessionId &&
       stateBefore.subscriptionOwner === client && stateBefore.subscribedSessionIds.includes(sessionId);
-    const selection = warm ? previousSelection : { client, sessionId };
+    if (!warm) previousSelection?.controller.abort();
+    const selection = warm ? previousSelection : { client, sessionId, controller: new AbortController() };
     selectedSessionLoad = selection;
     const ownsSelection = () => get().client === client && get().activeSessionId === sessionId && selectedSessionLoad === selection;
-    const leaving = new Set(stateBefore.subscriptionOwner === client ? stateBefore.subscribedSessionIds.filter(id => id !== sessionId) : []);
-    // Include an initializing subscription, whose snapshot has not landed yet.
-    if (previousSelection?.client === client && previousSelection.sessionId !== sessionId) leaving.add(previousSelection.sessionId);
     const summary = get().sessions.find((entry) => entry.id === sessionId);
     if (summary && client.identity) saveLocalValue(`last:${client.identity.machineId}:${summary.workspaceId}`, sessionId);
     const tabId = `chat:${sessionId}`;
-    let evicted: WorkbenchTab[] = [];
     set((state) => {
       // The unstarted conversation gives way to a real one, whether because it
       // just became this session or because the user went elsewhere. Keeping
@@ -1069,7 +1072,6 @@ return create<WorkbenchState>((set, get) => ({
             },
           ];
       const limited = limitTabs(opened, tabId, state.tabLimit, state.sessions);
-      evicted = limited.evicted;
       return {
         activeSessionId: sessionId,
         forwardDraft: recalledForward(forwardKey(state, sessionId)),
@@ -1089,28 +1091,27 @@ return create<WorkbenchState>((set, get) => ({
       };
     });
 
-    for (const id of tabSessionIds(evicted)) leaving.add(id);
-    for (const id of leaving) void Promise.resolve(client.unsubscribe(id)).catch(unattended(client, get, set));
     if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-      if (selectedSessionLoad === selection) selectedSessionLoad = null;
+      get().pauseSessionBody();
       return;
     }
     // Warm tabs retain their existing authorized state streams.
     if (warm) return;
 
-    const loaded = await client.subscribe(
-      sessionId,
-      {
-        observeViews: source => {
-          const options = { query: { sessionId }, onError: (problem: string) => {
-            if (ownsSelection()) reportError(set, problem);
-          } };
-          const stopRound = source.watchScope("round.latest", options).subscribe(layer => {
-            if (ownsSelection() && layer) applyRoundLayer(sessionId, set, layer);
-          });
-          return stopRound;
-        },
-        onEvent: (event) => {
+    const typedSnapshot = await client.stream({
+      method: "live",
+      timeline: { sessionId, expandLastRound: shouldExpandLastRound(summary), recentRounds: 10 },
+      signal: selection.controller.signal,
+      observeViews: source => {
+        const options = { query: { sessionId }, onError: (problem: string) => {
+          if (ownsSelection()) reportError(set, problem);
+        } };
+        const stopRound = source.watchScope("round.latest", options).subscribe(layer => {
+          if (ownsSelection() && layer) applyRoundLayer(sessionId, set, layer);
+        });
+        return stopRound;
+      },
+      onEvent: (event) => {
         if (!ownsSelection()) return;
         if (event.event.type === "titleChanged") {
           applyTitle(sessionId, event.event.title, set);
@@ -1120,32 +1121,23 @@ return create<WorkbenchState>((set, get) => ({
           void get().refreshAgents();
         }
         set((state) => timelineUpdate(state, sessionId, applySequenced(timelineOf(state, sessionId), event)));
-        },
-        onResync: (resnapshot) => {
-          if (!ownsSelection()) return;
-          const snapshot = resnapshot as SessionSnapshot;
-          const previous = timelineOf(get(), sessionId);
-          const timeline = fromSnapshot(snapshot, previous.pending, previous);
-          adoptSnapshotStatus(sessionId, snapshot, set);
-          set((state) => timelineUpdate(state, sessionId, timeline));
-        },
       },
-      { expandLastRound: shouldExpandLastRound(summary), recentRounds: 10 },
-    ).catch((error: unknown) => {
+      onResync: (snapshot) => {
+        if (!ownsSelection()) return;
+        const previous = timelineOf(get(), sessionId);
+        const timeline = fromSnapshot(snapshot, previous.pending, previous);
+        adoptSnapshotStatus(sessionId, snapshot, set);
+        set((state) => timelineUpdate(state, sessionId, timeline));
+      },
+    }).catch((error: unknown) => {
       if (ownsSelection()) { selectedSessionLoad = null; throw error; }
       return null;
     });
 
-    if (!loaded || !ownsSelection()) {
-      // Admission can finish after hiding the page or selecting another tab.
-      // Release that late consumer without touching a newer visit to this id.
-      if (selectedSessionLoad?.client !== client || selectedSessionLoad.sessionId !== sessionId) {
-        void Promise.resolve(client.unsubscribe(sessionId)).catch(unattended(client, get, set));
-      }
+    if (!typedSnapshot || !ownsSelection()) {
+      selection.controller.abort();
       return;
     }
-    const { snapshot } = loaded;
-    const typedSnapshot = snapshot as SessionSnapshot;
     const current = timelineOf(get(), sessionId);
     const saved = client.identity ? savedInputReceipts(client.identity.machineId, sessionId) : [];
     const previous = { ...current, inputOutbox: [...(current.inputOutbox ?? []), ...saved.filter(input => !current.inputOutbox?.some(existing => existing.messageId === input.messageId))] };
@@ -1844,7 +1836,10 @@ return create<WorkbenchState>((set, get) => ({
       activeTabId: state.activeTabId === tabId ? null : state.activeTabId,
       ...(wasOpen ? { activeSessionId: null, timeline: emptyTimeline() } : {}),
     }));
-    void client.unsubscribe(sessionId);
+    if (selectedSessionLoad?.client === client && selectedSessionLoad.sessionId === sessionId) {
+      selectedSessionLoad.controller.abort();
+      selectedSessionLoad = null;
+    }
     // Deleting what you were reading leaves a blank pane otherwise. `land`
     // picks the next conversation, or opens an empty one.
     if (wasOpen) await land(get);
@@ -2798,11 +2793,6 @@ function omit<T>(record: Record<string, T>, key: string): Record<string, T> {
 
 function omitMany<T>(record: Record<string, T>, keys: string[]): Record<string, T> {
   return keys.reduce((remaining, key) => omit(remaining, key), record);
-}
-
-/** An evicted tab must not keep a daemon stream or a snapshot alive invisibly. */
-function discardSubscriptions(client: Client | null, tabs: WorkbenchTab[]): void {
-  for (const sessionId of tabSessionIds(tabs)) void client?.unsubscribe(sessionId);
 }
 
 function upsertBy<T>(list: T[], item: T, key: (value: T) => string): T[] {
