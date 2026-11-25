@@ -1,4 +1,4 @@
-import { Client, type ClientOptions, type ProtocolDial } from "./client";
+import { Client, type ClientOptions, type ConnectionState, type ProtocolDial } from "./client";
 import type { Endpoint, Target } from "./target";
 
 export interface MachineRef extends Target {
@@ -36,7 +36,6 @@ interface Entry {
   timer?: ReturnType<typeof setTimeout>;
   stop?: () => void;
   removed: boolean;
-  failure?: Error;
 }
 export interface MachineConnectionOptions extends Pick<ClientOptions, "socketFactory" | "onDiagnostic"> {
   limit?: number;
@@ -239,29 +238,24 @@ export class MachineConnections {
       entry.client = client;
       client.setDataChannelEnabled(false);
       client.setRtcEnabled(false);
-      entry.stop = client.onStateChange(state => {
-        if (state === "reconnecting") this.rtc(entry);
-        if (state === "ready") {
-          try { this.verify(entry, entry.target); }
-          catch (error) { entry.failure = error as Error; this.remove(entry, true); }
-        } else if (state === "closed") this.remove(entry, accessDenied(client.failure));
-      });
-      // Install the waiter before connect; a loopback/test transport may become
-      // ready synchronously. This deadline belongs to opening, not to a reader.
-      const ready = new Promise<void>((resolve, reject) => {
-        let stop = () => {};
-        const finish = (error?: Error) => { clearTimeout(timer); stop(); error ? reject(error) : resolve(); };
-        const timer = setTimeout(() => finish(Object.assign(new Error("目标机器连接超时。"), { code: "timeout" })), this.options.timeoutMs ?? 10_000);
-        stop = client.onStateChange(state => {
-          if (state === "ready") finish();
-          if (state === "closed") finish(entry.failure ?? Object.assign(new Error(client.failure?.message ?? "目标机器连接已关闭。"), { code: client.failure?.code }));
-        });
-        client.connect();
-        if (client.connectionState === "ready") finish();
-        else if (client.connectionState === "closed") finish(new Error("目标机器连接已关闭。"));
-      });
-      await ready;
-      this.verify(entry, entry.target);
+      // Admission and reconnects verify the same peer before returning it to a reader.
+      await withDeadline(() => new Promise<void>((resolve, reject) => {
+        const closed = () => Object.assign(new Error(client.failure?.message ?? "目标机器连接已关闭。"), { code: client.failure?.code });
+        const changed = (state: ConnectionState) => {
+          if (state === "reconnecting") this.rtc(entry);
+          if (state === "ready") {
+            try { this.verify(entry, entry.target); resolve(); }
+            catch (error) { reject(error); this.remove(entry, true); }
+          } else if (state === "closed") {
+            reject(closed());
+            this.remove(entry, accessDenied(client.failure));
+          }
+        };
+        const stop = client.onStateChange(changed);
+        entry.stop = () => { stop(); reject(closed()); };
+        if (client.connectionState === "ready" || client.connectionState === "closed") changed(client.connectionState);
+        else client.connect();
+      }), this.options.timeoutMs ?? 10_000, "目标机器连接超时。");
     } catch (error) {
       this.remove(entry, accessDenied(error));
       throw error;

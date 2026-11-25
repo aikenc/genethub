@@ -48,18 +48,18 @@ export function observeCatalogSource(client: Client, reader: (row: MachineSummar
   const row = catalogSourceSnapshot(client); if (row) reader(row);
   return () => readers!.delete(reader);
 }
-export function readCatalogSource(client: Client): Promise<MachineSummary> {
+export function readCatalogSource(client: Client, signal?: AbortSignal): Promise<MachineSummary> {
   let stop = () => {};
   return withDeadline(() => new Promise<MachineSummary>((resolve, reject) => {
     stop = observeCatalogSource(client, row => {
       if (row.catalogRevision !== undefined && machineReady(row) && !row.refreshing) resolve(row);
       else if (["denied", "offline", "timeout", "unavailable"].includes(row.state)) reject(new Error("目录读取未完成，请重试。"));
     });
-  }), 45_000, "目录尚未就绪，请重试。").finally(() => stop());
+  }), 45_000, "目录尚未就绪，请重试。", signal).finally(() => stop());
 }
 /** Load history into the directory already used by the source's Workbench. */
 export async function readWorkspaceHistory(client: Client, workspaceId: string, complete: boolean, signal: AbortSignal) {
-  await readCatalogSource(client);
+  await readCatalogSource(client, signal);
   signal.throwIfAborted();
   const source = catalogSources.get(client);
   if (!source) throw new Error("目录连接尚未恢复。");
@@ -272,7 +272,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
   }
 
   protected observe(row: SourceRow, client: Client) {
-    const target = row.target, cache = cacheOf(row);
+    const cache = cacheOf(row);
     catalogSources.set(client, {
       current: summaryOf(row),
       pages: {
@@ -354,23 +354,23 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
         row.state = row.nextCursor || workspaces.length > MAX_ITEMS_PER_SOURCE || catalogErrors?.length ? "partial" : "ready";
         Object.assign(row, { cached: false, refreshing: false, stateSource: "daemon", observedAt: row.updatedAt, retry: undefined });
       }
-      if (initial || removedWorkspaces) this.repairVisible(target, client);
+      if (initial || removedWorkspaces) this.repairVisible(row, client);
       this.emit();
     });
     return { stop, ready: scope.ready(), refresh: scope.refresh };
   }
 
   /** Load only previews needed by the project list. */
-  private repairVisible(target: Target, client: Client): void {
-    const row = this.source(target);
-    const watch = row?.watch;
-    if (!row || watch?.client !== client || !this.canPublish(row)) return;
+  private repairVisible(row: SourceRow, client: Client): void {
+    const watch = row.watch;
+    if (watch?.client !== client || !this.canPublish(row)) return;
+    const target = row.target.deviceHandle ?? row.target.id;
     const pass = watch.pass = (watch.pass ?? 0) + 1;
     const live = () => this.canPublish(row) && row.watch === watch && watch.pass === pass;
     const fail = (error: unknown) => {
       if (!live()) return;
       if (classify(error) === "denied") {this.deny(row); this.emit();}
-      else this.diagnostic("summary.repair", classify(error), target.deviceHandle ?? target.id);
+      else this.diagnostic("summary.repair", classify(error), target);
     };
     void (async () => {
       const previewed = new Set<string>();
@@ -390,7 +390,7 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
           const pages = await readSessionPages(client, group.map(({ id }) => ({
             workspaceId: id, cursor: null, limit: previewed.has(id) ? 10 : 5,
           })), this.archived, live);
-          if (pages.some(page => page.error)) this.diagnostic("summary.repair", "partial", target.deviceHandle ?? target.id);
+          if (pages.some(page => page.error)) this.diagnostic("summary.repair", "partial", target);
         } catch (error) {
           if (accessDenied(error) || (error as Error)?.name === "AbortError") throw error;
           fail(error);

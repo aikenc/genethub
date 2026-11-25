@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { sameMachine, MachineConnections } from "./machine-connections";
-import { MachineSummaryDirectory } from "../workspace/directory";
+import { MachineSummaryDirectory, readWorkspaceHistory } from "../workspace/directory";
+import type { Client } from "./client";
 import type { Target } from "./target";
 
 describe("machine source identity", () => {
@@ -26,6 +27,16 @@ describe("machine source identity", () => {
       directory.close();
       pool.close();
     }
+  });
+
+  it("cancels a project read while its directory source is still arriving", async () => {
+    const readScope = vi.fn();
+    const client = { readScope } as unknown as Client;
+    const controller = new AbortController();
+    const ready = readWorkspaceHistory(client, "project", true, controller.signal);
+    controller.abort();
+    await expect(ready).rejects.toMatchObject({ name: "AbortError" });
+    expect(readScope).not.toHaveBeenCalled();
   });
 
   it("separates changed fingerprints while recognizing two routes to the same peer", () => {
