@@ -28,42 +28,29 @@ export function buildAgentSpaceTree(workspaces: WorkspaceInfo[]): AgentSpaceTree
   const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace]));
   const inputIndex = new Map(workspaces.map((workspace, index) => [workspace.id, index]));
   const validity = new Map<string, boolean>();
-  const visiting: string[] = [];
-
   const valid = (workspaceId: string): boolean => {
     const known = validity.get(workspaceId);
     if (known !== undefined) return known;
-    const cycleAt = visiting.indexOf(workspaceId);
-    if (cycleAt >= 0) {
-      for (const member of visiting.slice(cycleAt)) validity.set(member, false);
-      return false;
-    }
     const workspace = byId.get(workspaceId);
     if (!workspace) return false;
+    // A path that reaches a node still on its own ancestor walk is invalid.
+    validity.set(workspaceId, false);
     const parent = workspace.agentSpace?.parentWorkspaceId;
-    if (!parent) {
-      validity.set(workspaceId, true);
-      return true;
-    }
-    if (!byId.has(parent)) {
-      validity.set(workspaceId, false);
-      return false;
-    }
-    visiting.push(workspaceId);
-    const answer = valid(parent);
-    visiting.pop();
-    validity.set(workspaceId, answer && validity.get(workspaceId) !== false);
-    return validity.get(workspaceId) === true;
+    const confirmed = !parent || valid(parent);
+    validity.set(workspaceId, confirmed);
+    return confirmed;
   };
 
   for (const workspace of workspaces) valid(workspace.id);
 
-  const childIds = new Map<string, string[]>();
+  const members = new Map<string, WorkspaceInfo[]>();
   for (const workspace of workspaces) {
     if (!validity.get(workspace.id)) continue;
     const parent = workspace.agentSpace?.parentWorkspaceId;
     if (!parent) continue;
-    childIds.set(parent, [...(childIds.get(parent) ?? []), workspace.id]);
+    const children = members.get(parent);
+    if (children) children.push(workspace);
+    else members.set(parent, [workspace]);
   }
 
   const breadcrumbById: Record<string, string> = {};
@@ -71,7 +58,7 @@ export function buildAgentSpaceTree(workspaces: WorkspaceInfo[]): AgentSpaceTree
   const subtreePriority = (workspaceId: string): number =>
     Math.min(
       inputIndex.get(workspaceId) ?? Number.MAX_SAFE_INTEGER,
-      ...(childIds.get(workspaceId) ?? []).map(subtreePriority),
+      ...(members.get(workspaceId) ?? []).map(child => subtreePriority(child.id)),
     );
   const makeNode = (
     workspace: WorkspaceInfo,
@@ -79,14 +66,13 @@ export function buildAgentSpaceTree(workspaces: WorkspaceInfo[]): AgentSpaceTree
     projectRootId: string,
   ): AgentSpaceTreeNode => {
     const path = [...names, workspace.name];
-    breadcrumbById[workspace.id] = path.join(" / ");
+    const breadcrumb = path.join(" / ");
+    breadcrumbById[workspace.id] = breadcrumb;
     projectRootById[workspace.id] = projectRootId;
-    const children = (childIds.get(workspace.id) ?? [])
-      .map((id) => byId.get(id))
-      .filter((candidate): candidate is WorkspaceInfo => Boolean(candidate))
+    const children = (members.get(workspace.id) ?? [])
       .sort(byName)
       .map((child) => makeNode(child, path, projectRootId));
-    return { workspace, children, breadcrumb: path.join(" / ") };
+    return { workspace, children, breadcrumb };
   };
 
   const roots = workspaces
@@ -104,13 +90,10 @@ export function buildAgentSpaceTree(workspaces: WorkspaceInfo[]): AgentSpaceTree
     .filter((workspace) => !validity.get(workspace.id))
     .sort(byName)
     .map((workspace) => {
-      breadcrumbById[workspace.id] = `关系异常 / ${workspace.name}`;
+      const breadcrumb = `关系异常 / ${workspace.name}`;
+      breadcrumbById[workspace.id] = breadcrumb;
       projectRootById[workspace.id] = workspace.id;
-      return {
-        workspace,
-        children: [],
-        breadcrumb: `关系异常 / ${workspace.name}`,
-      };
+      return { workspace, children: [], breadcrumb };
     });
   return { roots, anomalies, breadcrumbById, projectRootById };
 }

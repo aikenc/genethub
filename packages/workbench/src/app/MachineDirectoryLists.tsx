@@ -168,7 +168,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     const tree = buildAgentSpaceTree(row.workspaces);
     return [...tree.roots,...tree.anomalies].filter(({workspace}) => (!references.has(keyOf(row.target,workspace.id)) || Boolean(workspace.agentSpace?.members?.length))).map(({workspace}) => {
       const key = keyOf(row.target,workspace.id);
-      const children = workspaceMembers(sources,row,workspace);
+      const children = workspaceMembers(sources,row,workspace,{ tree });
       const visibleChildren = children.filter(child => !machineId || child.row?.target.id === machineId);
       const front = row.sessions.filter(s => s.workspaceId === workspace.id);
       const allSessions = [...front,...children.flatMap(child => child.row?.sessions.filter(s => s.workspaceId === child.workspaceId) ?? [])];

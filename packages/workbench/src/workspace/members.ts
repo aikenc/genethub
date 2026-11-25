@@ -2,7 +2,7 @@ import { expandLocator } from "../location/locator";
 import type { WorkspaceInfo } from "@genehub/proto";
 import type { Target } from "../protocol/target";
 import type { MachineSummary } from "./directory";
-import { buildAgentSpaceTree } from "./agent-space-tree";
+import { buildAgentSpaceTree, type AgentSpaceTree } from "./agent-space-tree";
 
 export const spaceKey = (machine: Target, id: string) => JSON.stringify([machine.deviceHandle ?? machine.id, id]);
 export interface DirectorySpace {
@@ -16,10 +16,13 @@ export function memberSource(sources: MachineSummary[], machineId: string) {
   return handle ? sources.find(row => (row.target.deviceHandle ?? row.target.id) === handle) : undefined;
 }
 /** Display and navigation share the same machine-qualified relationships. */
-export function workspaceMembers(sources: MachineSummary[], row: MachineSummary, workspace: WorkspaceInfo, descendants = true): DirectorySpace[] {
-  const tree = buildAgentSpaceTree(row.workspaces);
-  const local = row.workspaces.filter(w => w.id !== workspace.id && (descendants
-    ? tree.projectRootById[w.id] === workspace.id : w.agentSpace?.parentWorkspaceId === workspace.id))
+export function workspaceMembers(
+  sources: MachineSummary[], row: MachineSummary, workspace: WorkspaceInfo,
+  { descendants = true, tree }: { descendants?: boolean; tree?: AgentSpaceTree } = {},
+): DirectorySpace[] {
+  const roots = descendants ? (tree ?? buildAgentSpaceTree(row.workspaces)).projectRootById : undefined;
+  const local = row.workspaces.filter(w => w.id !== workspace.id &&
+    (roots ? roots[w.id] : w.agentSpace?.parentWorkspaceId) === workspace.id)
     .map(w => ({key:spaceKey(row.target,w.id),workspaceId:w.id,name:w.name,machine:row.target.label,row,workspace:w}));
   const remote = (workspace.agentSpace?.members ?? []).map(member => {
     const owner = memberSource(sources,member.machineId), child = owner?.workspaces.find(w => w.id === member.workspaceId);

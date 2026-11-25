@@ -17,7 +17,7 @@ export function ExpertSquad({ workspace, onOpen, sources = [], onOpenRemote }: {
   const sessions = useSessions();
   const workspaces = useWorkspaces();
   const source = sources.find(row => row.target.deviceHandle === client?.identity?.machineId);
-  const remote = source ? workspaceMembers(sources,{...source,workspaces},workspace,false).filter(member => member.row?.target.deviceHandle !== client?.identity?.machineId || !member.row) : [];
+  const remote = source ? workspaceMembers(sources,{...source,workspaces},workspace,{ descendants: false }).filter(member => member.row?.target.deviceHandle !== client?.identity?.machineId || !member.row) : [];
   const children = workspaces.filter(w => w.agentSpace?.parentWorkspaceId === workspace.id);
   const candidates = workspaces.filter(w => w.agentSpace && w.id !== workspace.id && !w.agentSpace.parentWorkspaceId && !isDescendant(workspaces, workspace.id, w.id));
   const [selected, setSelected] = useState("");

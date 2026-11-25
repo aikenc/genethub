@@ -42,11 +42,13 @@ describe("AgentSpace Parent projection", () => {
       workspace("orphan", "missing"),
       workspace("cycle-a", "cycle-b"),
       workspace("cycle-b", "cycle-a"),
+      workspace("cycle-child", "cycle-b"),
     ]);
     expect(tree.roots.map(({ workspace }) => workspace.id)).toEqual(["healthy"]);
     expect(tree.anomalies.map(({ workspace }) => workspace.id)).toEqual([
       "cycle-a",
       "cycle-b",
+      "cycle-child",
       "orphan",
     ]);
   });
