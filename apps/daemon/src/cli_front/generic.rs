@@ -466,7 +466,7 @@ async fn call_alias(
         AliasResult::Agent => Err(query::unexpected_type("action", tag)),
         AliasResult::AgentTest => {
             let genehub_proto::AgentTestResult { passed, output } =
-                super::rpc::tagged_data(reply, "action").map_err(query::rpc_error)?;
+                super::rpc::action_data(reply).map_err(query::rpc_error)?;
             Ok(json!({"agentId": args["agentId"], "passed": passed, "output": output}))
         }
         AliasResult::Invite if tag == "action" => {

@@ -410,22 +410,7 @@ async fn update_meta(
 ) -> Result<SessionSummary, CliFailure> {
     let mut args = json!(patch);
     args["sessionId"] = json!(session_id);
-    call_data(rpc, "session.updateMeta", args, "action").await
-}
-
-async fn call_data<T: serde::de::DeserializeOwned>(
-    rpc: &Rpc,
-    name: &str,
-    args: Value,
-    expected: &str,
-) -> Result<T, CliFailure> {
-    super::rpc::tagged_data(invoke(rpc, name, args).await?, expected).map_err(query::rpc_error)
-}
-
-async fn invoke(rpc: &Rpc, name: &str, args: Value) -> Result<Value, CliFailure> {
-    let call = genehub_proto::Call::from_arguments(name, args)
-        .map_err(|error| CliFailure::protocol(error.to_string()))?;
-    rpc.call_envelope(&call).await.map_err(query::rpc_error)
+    rpc.action("session.updateMeta", args).await.map_err(query::rpc_error)
 }
 
 /// One line per route, in the shape the router uses, so an Agent can choose
@@ -459,12 +444,9 @@ fn routes_of(agents: &[genehub_proto::AgentInfo], tags: &[String], media_tags: &
 async fn set_model(rpc: &Rpc, args: ModelArgs) -> Result<Value, CliFailure> {
     let ModelArgs { ref session_id, model_id, effort_id, tags, media: media_tags } = args;
     if !tags.is_empty() {
-        let summary = call_data(
-            rpc,
-            "session.route",
-            json!({"sessionId": session_id, "tags": tags, "mediaTags": media_tags}),
-            "action",
-        ).await?;
+        let summary = rpc.action("session.route", json!({
+            "sessionId": session_id, "tags": tags, "mediaTags": media_tags,
+        })).await.map_err(query::rpc_error)?;
         return Ok(model_view(&summary));
     }
     let current = session_summary(rpc, session_id).await?;
@@ -479,12 +461,9 @@ async fn set_model(rpc: &Rpc, args: ModelArgs) -> Result<Value, CliFailure> {
         ));
     }
     if let Some(model_id) = model_id {
-        invoke(
-            rpc,
-            "session.configure",
-            json!({"sessionId": session_id, "modelId": model_id}),
-        )
-        .await?;
+        rpc.action::<Option<SessionSummary>>(
+            "session.configure", json!({"sessionId": session_id, "modelId": model_id}),
+        ).await.map_err(query::rpc_error)?;
     }
     if let Some(effort_id) = effort_id {
         set_effort(rpc, session_id, &effort_id).await?;
@@ -505,13 +484,9 @@ async fn session_snapshot(
 }
 
 async fn set_effort(rpc: &Rpc, session_id: &str, effort_id: &str) -> Result<(), CliFailure> {
-    invoke(
-        rpc,
-        "session.configure",
-        json!({"sessionId": session_id, "effortId": effort_id}),
-    )
-    .await?;
-    Ok(())
+    rpc.action::<Option<SessionSummary>>(
+        "session.configure", json!({"sessionId": session_id, "effortId": effort_id}),
+    ).await.map(drop).map_err(query::rpc_error)
 }
 
 fn model_view(summary: &SessionSummary) -> Value {
@@ -576,7 +551,7 @@ async fn respond(rpc: &Rpc, args: RespondArgs) -> Result<Value, CliFailure> {
         }
     };
     let args = json!({"sessionId": session_id, "requestId": request_id, "outcome": outcome});
-    invoke(rpc, "session.respondPermission", args).await?;
+    rpc.action::<()>("session.respondPermission", args).await.map_err(query::rpc_error)?;
     Ok(json!({
         "sessionId": session_id,
         "requestId": request_id,
@@ -684,13 +659,10 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
     } else {
         caller_origin()
     };
-    invoke(
-        rpc,
-        "session.send",
-        json!({"messageId": run.message_id, "taskRunId": run.task_run_id,
-        "sessionId": session.id, "text": run.prompt, "origin": origin}),
-    )
-    .await?;
+    rpc.action::<()>("session.send", json!({
+        "messageId": run.message_id, "taskRunId": run.task_run_id,
+        "sessionId": session.id, "text": run.prompt, "origin": origin,
+    })).await.map_err(query::rpc_error)?;
 
     let Some((mut frames, base, seq)) = live else {
         emit(
@@ -787,7 +759,7 @@ async fn create(rpc: &Rpc, run: &Run, here: bool) -> Result<SessionSummary, CliF
     args["workspaceId"] = json!(workspace_id);
     args["cwd"] = json!(cwd);
     args["title"] = json!(run.title);
-    call_data(rpc, "session.create", args, "action").await
+    rpc.action("session.create", args).await.map_err(query::rpc_error)
 }
 
 /// Turns `--workspace` or `--cwd` into the pair the daemon wants.
@@ -851,7 +823,7 @@ async fn pump(
                     super::emit_stderr(
                         "interrupting; press Ctrl-C again to leave the session running in the daemon",
                     );
-                    let _ = invoke(rpc, "session.interrupt", json!({"sessionId": session_id})).await;
+                    let _ = rpc.action::<()>("session.interrupt", json!({"sessionId": session_id})).await;
                     continue;
                 }
                 return Outcome::Detached;
@@ -886,8 +858,7 @@ async fn pump(
             }
             SessionEvent::PermissionRequested { request } => {
                 if let Some(option) = automatic_answer(request, auto_approve) {
-                    let _ = invoke(
-                        rpc,
+                    let _ = rpc.action::<()>(
                         "session.respondPermission",
                         json!({
                             "sessionId": session_id, "requestId": request.id,

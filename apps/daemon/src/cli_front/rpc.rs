@@ -224,9 +224,8 @@ impl Rpc {
         &self,
         name: &str,
         args: Value,
-        expected: &str,
     ) -> Result<T, RpcError> {
-        action(&self.endpoint, name, args, expected).await
+        action(&self.endpoint, name, args).await
     }
 
     pub(super) async fn pair_hub(
@@ -237,13 +236,12 @@ impl Rpc {
         self.action(
             "hub.pair",
             json!({"hubUrl": url, "displayName": display_name}),
-            "action",
         )
         .await
     }
 
     pub(super) async fn hub_claim(&self) -> Result<HubClaimResult, RpcError> {
-        self.action("hub.claimLink", Value::Null, "action").await
+        self.action("hub.claimLink", Value::Null).await
     }
 
     pub(super) async fn follow_live(
@@ -441,7 +439,6 @@ impl Pairing {
             &self.endpoint,
             "device.claim",
             json!({"code": invite_id, "deviceName": device_name}),
-            "action",
         )
         .await
     }
@@ -571,7 +568,6 @@ async fn action<T: serde::de::DeserializeOwned>(
     endpoint: &ClientEndpoint,
     name: &str,
     args: Value,
-    expected: &str,
 ) -> Result<T, RpcError> {
     let call = if args.is_null() {
         Call::new(name.into(), None, None, None)
@@ -580,18 +576,13 @@ async fn action<T: serde::de::DeserializeOwned>(
     };
     let reply =
         json_exchange(endpoint, genehub_proto::CALL_METHOD, &call).await?;
-    tagged_data(reply, expected)
+    action_data(reply)
 }
 
-pub(super) fn tagged_data<T: serde::de::DeserializeOwned>(
-    mut reply: Value,
-    expected: &str,
-) -> Result<T, RpcError> {
+pub(super) fn action_data<T: serde::de::DeserializeOwned>(mut reply: Value) -> Result<T, RpcError> {
     let actual = reply["type"].as_str().unwrap_or("unknown reply");
-    if actual != expected {
-        return Err(RpcError::Protocol(format!(
-            "the daemon returned {actual}, expected {expected}"
-        )));
+    if actual != "action" {
+        return Err(RpcError::Protocol(format!("the daemon returned {actual}, expected action")));
     }
     serde_json::from_value(reply["data"].take())
         .map_err(|error| RpcError::Protocol(error.to_string()))

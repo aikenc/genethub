@@ -1403,17 +1403,11 @@ mod tests {
 
     #[test]
     fn reply_extractors_accept_only_the_expected_variant() {
-        use super::super::rpc::tagged_data;
-        assert!(tagged_data::<Vec<WorkspaceInfo>>(
-            json!({"type": "workspaces", "data": []}),
-            "workspaces"
-        )
+        use super::super::rpc::action_data;
+        assert!(action_data::<Vec<WorkspaceInfo>>(json!({"type": "action", "data": []}))
         .is_ok());
         let mismatch = rpc_error(
-            tagged_data::<Vec<WorkspaceInfo>>(
-                json!({"type": "sessions", "data": []}),
-                "workspaces",
-            )
+            action_data::<Vec<WorkspaceInfo>>(json!({"type": "sessions", "data": []}))
             .unwrap_err(),
         );
         assert_eq!(mismatch.code, "protocolIncompatible");
