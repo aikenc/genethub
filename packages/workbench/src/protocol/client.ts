@@ -1,4 +1,4 @@
-import { cachedRecovery, identifyScopeCache, newerConfirmedObject, type ScopeCache } from "./scope-cache";
+import { cachedRecovery, identifyScopeCache, reconcileScopeObject, type ScopeCache } from "./scope-cache";
 import type {
   BlobPayload,
   BlobRead,
@@ -573,7 +573,7 @@ export class Client {
             });
             if (confirmed) {
               for (const key of entry.cache.observed?.keys() ?? []) {
-                const value = newerConfirmedObject(entry.cache, key, Number(batch.version));
+                const value = reconcileScopeObject(entry.cache, key, Number(batch.version));
                 if (value !== undefined) confirmed.set(key, value);
               }
               entry.value = confirmed.has("error") ? undefined : scopeValue(scope, confirmed);

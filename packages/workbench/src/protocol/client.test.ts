@@ -22,6 +22,7 @@ import {
   type FakeSocket,
 } from "./fake-socket";
 import { applySyncPart, confirmSyncBase } from "./sync";
+import { reconcileScopeObject, type ScopeCache } from "./scope-cache";
 
 describe("directory state updates", () => {
   it("replaces a whole row only against the immediately preceding version", () => {
@@ -179,6 +180,33 @@ describe("the logical peer connection", () => {
       await refreshed;
       expect(scope.snapshot()?.has(key)).toBe(false);
       expect(cache.observed.size).toBe(0);
+    } finally {
+      stop();
+      client.close();
+    }
+  });
+
+  it("preserves rows confirmed by a finite page ahead of its directory subscription", async () => {
+    const { client, socket } = await connected();
+    const key = JSON.stringify(["session", "w", "s"]);
+    const older = { summary: { title: "old" } }, newer = { summary: { title: "new" } };
+    const cache: ScopeCache = { objects: new Map(), version: "6" };
+    const scope = client.watchScope("directory", { cache });
+    const stop = scope.subscribe(() => {});
+    try {
+      await waitFor(() => socket.sent.some(message => message.type === "sync"));
+      const id = socket.lastOf("sync").id;
+      cache.objects = new Map([[key, reconcileScopeObject(cache, key, 8, newer)]]);
+      expect(cache.observed?.get(key)).toEqual({ revision: 8 });
+      socket.replyScope(id, new Map([[key, older]]), "7");
+      await scope.ready();
+      expect(scope.snapshot()?.get(key)).toBe(newer);
+
+      const refresh = scope.refresh();
+      await waitFor(() => socket.lastOf("sync").id !== id);
+      socket.replyScope(socket.lastOf("sync").id, new Map(), "9");
+      await refresh;
+      expect(scope.snapshot()?.has(key)).toBe(false);
     } finally {
       stop();
       client.close();

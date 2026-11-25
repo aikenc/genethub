@@ -1,10 +1,10 @@
 import type { CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SessionPageRequest, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Target } from "../protocol/target";
 import type { Client, ClientOptions } from "../protocol/client";
-import { accessDenied, type MachineConnections, type MachineSource } from "../protocol/machine-connections";
+import { accessDenied, withDeadline, type MachineConnections, type MachineSource } from "../protocol/machine-connections";
 import { MachineScopeSet, sourceError as classify, sourceReady as machineReady, type ScopeSource, type SourceStatus, type SourceState } from "../protocol/machine-scopes";
 import { readPages, readSessionPages } from "../protocol/scopes";
-import { forgetScope, identifyScopeCache, newerConfirmedObject, onScopeCachesCleared, persistScope, restoreScope, scopeCacheEpoch, scopeCacheKey, type ScopeCache, type ScopeObjects } from "../protocol/scope-cache";
+import { forgetScope, identifyScopeCache, reconcileScopeObject, onScopeCachesCleared, persistScope, restoreScope, scopeCacheEpoch, scopeCacheKey, type ScopeCache, type ScopeObjects } from "../protocol/scope-cache";
 
 export type SummarySource = MachineSource;
 export type SummaryState = SourceState;
@@ -57,16 +57,13 @@ export function observeCatalogSource(client: Client, reader: (row: MachineSummar
   return () => readers!.delete(reader);
 }
 export function readCatalogSource(client: Client): Promise<MachineSummary> {
-  const current = catalogSourceSnapshot(client);
-  if (current?.catalogRevision !== undefined && machineReady(current) && !current.refreshing) return Promise.resolve(current);
-  return new Promise((resolve,reject) => {
-    let stop = () => {};
-    const timer = setTimeout(() => {stop(); reject(new Error("目录尚未就绪，请重试。"));}, 45_000);
+  let stop = () => {};
+  return withDeadline(() => new Promise<MachineSummary>((resolve, reject) => {
     stop = observeCatalogSource(client, row => {
-      if (row.catalogRevision !== undefined && machineReady(row) && !row.refreshing) {clearTimeout(timer); queueMicrotask(() => stop()); resolve(row);}
-      else if (["denied","offline","timeout","unavailable"].includes(row.state)) {clearTimeout(timer); queueMicrotask(() => stop()); reject(new Error("目录读取未完成，请重试。"));}
+      if (row.catalogRevision !== undefined && machineReady(row) && !row.refreshing) resolve(row);
+      else if (["denied", "offline", "timeout", "unavailable"].includes(row.state)) reject(new Error("目录读取未完成，请重试。"));
     });
-  });
+  }), 45_000, "目录尚未就绪，请重试。").finally(() => stop());
 }
 /** Load history into the directory already used by the source's Workbench. */
 export async function readWorkspaceHistory(client: Client, workspaceId: string, complete: boolean, signal: AbortSignal) {
@@ -278,7 +275,8 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
             cache.instance !== client.identity?.daemonInstanceId || revision < Number(cache.version ?? 0)) return false;
         const key = sessionObject(summary.workspaceId, summary.id);
         const observed = cache.observed ??= new Map();
-        if (revision <= (observed.get(key)?.revision ?? -1)) return false;
+        const latest = observed.get(key);
+        if (latest && (latest.revision > revision || latest.revision === revision && latest.at !== undefined)) return false;
         observed.set(key, { revision, at: Date.now() });
         const objects = new Map(cache.objects);
         const known = objects.get(key) as CatalogSessionRow | undefined;
@@ -366,34 +364,33 @@ export class MachineSummaryDirectory extends MachineScopeSet<SourceRow, SummaryD
       if (!row || !this.canPublish(row) || !wanted()) throw new DOMException("Cancelled", "AbortError");
       const cache = cacheOf(row);
       const generation = row.generation, version = cache.version;
-      const views = requests.map(({ workspaceId, cursor, limit }) => {
-        const key = JSON.stringify([workspaceId, cursor, limit, this.catalog.includeArchived ?? false]);
+      const archived = this.catalog.includeArchived ?? false;
+      const views = requests.map(request => {
+        const key = JSON.stringify([request.workspaceId, request.cursor, request.limit, archived]);
         const cached = cache.confirmedReads?.[key];
-        const known = cached?.keys.every(key => cache.objects.has(key) && !cache.observed?.has(key)) ? cached : undefined;
-        return { key, known };
+        const known = cached?.keys.every(key => cache.objects.has(key) &&
+          (cache.observed?.get(key)?.revision ?? 0) <= cached.revision) ? cached : undefined;
+        return { key, known, query: known ? { ...request, ifNoneMatch: known.version } : request };
       });
-      const pages = await readSessionPages(client, requests.map((request, index) => {
-        const view = views[index]?.known;
-        return view ? { ...request, ifNoneMatch: view.version } : request;
-      }), this.catalog.includeArchived ?? false);
+      const pages = await readSessionPages(client, views.map(view => view.query), archived);
       if (!this.canPublish(row) || !wanted()) throw new DOMException("Cancelled", "AbortError");
       if (generation !== row.generation || version !== cache.version ||
           pages.some(page => !page.error && (page.catalogRevision ?? -1) < Number(version ?? 0))) continue;
 
+      if (pages.some((page, index) => page.notModified && !views[index]?.known)) throw new Error("会话页缺少已确认的缓存。");
       const objects = new Map(cache.objects);
       const confirmedReads = { ...cache.confirmedReads };
       for (const [index, page] of pages.entries()) {
         if (page.error) continue;
+        const revision = page.catalogRevision ?? 0;
         const keys = page.rows.map(item => {
           const key = sessionObject(item.summary.workspaceId, item.summary.id);
-          objects.set(key, newerConfirmedObject(cache, key, page.catalogRevision ?? 0) ?? item);
+          objects.set(key, reconcileScopeObject(cache, key, revision, item));
           return key;
         });
         const { key, known } = views[index]!;
-        if (page.notModified && !known) throw new Error("会话页缺少已确认的缓存。");
         if (page.etag) confirmedReads[key] = {
-          version: page.etag,
-          keys: page.notModified ? known!.keys : keys,
+          version: page.etag, revision, keys: page.notModified ? known!.keys : keys,
         };
       }
       useObjects(row, objects);

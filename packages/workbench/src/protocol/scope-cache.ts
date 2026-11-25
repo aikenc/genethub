@@ -8,8 +8,8 @@ export interface ScopeCache {
   instance?: string;
   version?: string;
   recoverObjects?: boolean;
-  observed?: Map<string, { revision: number; at: number }>;
-  confirmedReads?: Record<string, { version: string; keys: string[] }>;
+  observed?: Map<string, { revision: number; at?: number }>;
+  confirmedReads?: Record<string, { version: string; keys: string[]; revision: number }>;
 }
 
 export function identifyScopeCache(cache: ScopeCache, instance?: string): boolean {
@@ -20,11 +20,14 @@ export function identifyScopeCache(cache: ScopeCache, instance?: string): boolea
   return replaced;
 }
 
-export function newerConfirmedObject(cache: ScopeCache, key: string, revision: number) {
-  const observed = cache.observed?.get(key);
-  const retained = observed && observed.revision > revision ? cache.objects.get(key) : undefined;
-  if (retained === undefined) cache.observed?.delete(key);
-  return retained;
+/** Both finite pages and the watch respect the newest confirmed version of a key. */
+export function reconcileScopeObject(cache: ScopeCache, key: string, revision: number, incoming?: unknown) {
+  const confirmed = cache.observed?.get(key)?.revision ?? -1;
+  if (confirmed > revision && cache.objects.has(key)) return cache.objects.get(key);
+  if (incoming !== undefined && revision > Number(cache.version ?? 0)) {
+    (cache.observed ??= new Map()).set(key, { revision });
+  } else cache.observed?.delete(key);
+  return incoming;
 }
 
 export function sourceRecords<T>(initial: T) {
