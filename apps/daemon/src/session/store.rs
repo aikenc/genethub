@@ -676,6 +676,7 @@ impl Drop for SessionLock {
 }
 
 /// A registered workspace: where it is, and whether this daemon may write it.
+#[derive(Default)]
 struct Home {
     /// Shared compatibility lock excluding older workspace-locking builds.
     compatibility: Option<SessionLock>,
@@ -991,21 +992,6 @@ impl WorkspaceHomes {
     }
 }
 
-impl Home {
-    fn at() -> Self {
-        Home {
-            compatibility: None,
-            writers: BTreeMap::new(),
-        }
-    }
-}
-
-impl Default for Home {
-    fn default() -> Self {
-        Self::at()
-    }
-}
-
 fn prune_home(homes: &mut Homes, root: &Path) {
     if !homes
         .workspaces
@@ -1076,7 +1062,7 @@ fn home_owners(projects: &[(String, WorkspaceHome)]) -> HomeOwners {
 
 /// What the last look at one `sessions/` directory and its `tombstones/`
 /// sibling found.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct HomeSeen {
     owners: HomeOwners,
     listing: Option<MetadataStamp>,
@@ -1119,9 +1105,8 @@ enum Look {
     Changed(CatalogFile),
     /// Listed, but its `meta.json` is not there (yet).
     Missing,
-    /// No longer listed.
+    /// No longer listed or superseded by a tombstone.
     Gone,
-    Deleted,
 }
 
 #[derive(Clone)]
@@ -1129,7 +1114,7 @@ struct HomeLooked {
     sessions: PathBuf,
     scopes: Vec<String>,
     seen: HomeSeen,
-    listing_error: Option<(Vec<String>, String)>,
+    listing_error: Option<String>,
     /// A deleted session's files are still waiting for their writer.
     reap_pending: bool,
     /// Whether this pass looked at the listing and at the tombstones; a pass
@@ -1155,8 +1140,8 @@ impl HomeLooked {
 
     fn failures(&self) -> impl Iterator<Item = &str> {
         self.listing_error
-            .iter()
-            .map(|(_, error)| error.as_str())
+            .as_deref()
+            .into_iter()
             .chain(self.files().filter_map(|file| file.error.as_deref()))
     }
 }
@@ -1340,7 +1325,7 @@ impl PageCatalog {
         }
         match listing_error {
             Some(error) => {
-                self.errors.insert(sessions.clone(), error);
+                self.errors.insert(sessions.clone(), (scopes.clone(), error));
             }
             None => {
                 self.errors.remove(&sessions);
@@ -1354,11 +1339,12 @@ impl PageCatalog {
             {
                 continue;
             }
-            match look {
+            let (stamp, changed) = match look {
                 Look::Same => {
                     if let Some(watch) = self.watches.get_mut(&path) {
                         watch.looked(stamp.as_ref(), false, now, CATALOG_CADENCE);
                     }
+                    continue;
                 }
                 Look::Changed(mut file) => {
                     if file.error.is_some() && file.meta.is_none() {
@@ -1369,34 +1355,27 @@ impl PageCatalog {
                     if let Some(error) = failed {
                         self.errors.insert(path.clone(), (scopes.clone(), error));
                     }
-                    // A path seen for the first time is spread like a startup
-                    // find; only a known path whose stamp moved stays hot.
-                    match self.watches.get_mut(&path) {
-                        Some(watch) => watch.looked(stamp.as_ref(), true, now, CATALOG_CADENCE),
-                        None => {
-                            self.watches.insert(
-                                path.clone(),
-                                Watch::first(&path, stamp.as_ref(), now, CATALOG_CADENCE),
-                            );
-                        }
-                    }
+                    (stamp, true)
                 }
                 Look::Missing => {
                     let had = self.files.contains_key(&path);
                     self.drop_path(&path);
-                    match self.watches.get_mut(&path) {
-                        Some(watch) => watch.looked(None, had, now, CATALOG_CADENCE),
-                        None => {
-                            self.watches.insert(
-                                path.clone(),
-                                Watch::first(&path, None, now, CATALOG_CADENCE),
-                            );
-                        }
-                    }
+                    (None, had)
                 }
-                Look::Gone | Look::Deleted => {
+                Look::Gone => {
                     self.drop_path(&path);
                     self.watches.remove(&path);
+                    continue;
+                }
+            };
+            // First observations are spread across the cold cadence.
+            match self.watches.entry(path) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().looked(stamp.as_ref(), changed, now, CATALOG_CADENCE);
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let watch = Watch::first(entry.key(), stamp.as_ref(), now, CATALOG_CADENCE);
+                    entry.insert(watch);
                 }
             }
         }
@@ -2640,16 +2619,9 @@ impl Store {
         use crate::fs_stamp::settled;
         counts.homes += 1;
         let scopes: Vec<String> = plan.projects.iter().map(|(id, _)| id.clone()).collect();
-        let owners = home_owners(&plan.projects);
         let fresh = plan.prior.is_none();
-        let mut seen = plan.prior.unwrap_or_else(|| HomeSeen {
-            owners: owners.clone(),
-            listing: None,
-            sessions: Default::default(),
-            tombstones: None,
-            deleted: Default::default(),
-        });
-        seen.owners = owners;
+        let mut seen = plan.prior.unwrap_or_default();
+        seen.owners = home_owners(&plan.projects);
         let tombstones_dir = plan.sessions.with_file_name(TOMBSTONES_DIR);
         if fresh {
             if let Some(home) = plan.sessions.parent().filter(|home| home.exists()) {
@@ -2677,7 +2649,7 @@ impl Store {
                     .collect();
                 for id in waiting {
                     let dir = plan.sessions.join(&id);
-                    looked.push((dir.join("meta.json"), None, Look::Deleted));
+                    looked.push((dir.join("meta.json"), None, Look::Gone));
                     self.reap_tombstoned_session(workspace, &id, &dir);
                     if dir.exists() {
                         reap_pending = true;
@@ -2712,20 +2684,14 @@ impl Store {
                                     listed.insert(entry.file_name());
                                 }
                                 Err(error) => {
-                                    listing_error = Some((
-                                        scopes.clone(),
-                                        format!("reading session entry: {error}"),
-                                    ))
+                                    listing_error = Some(format!("reading session entry: {error}"));
                                 }
                             }
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
-                        listing_error = Some((
-                            scopes.clone(),
-                            format!("reading session directory: {error}"),
-                        ))
+                        listing_error = Some(format!("reading session directory: {error}"));
                     }
                 }
                 if listing_error.is_some() {
@@ -2758,7 +2724,7 @@ impl Store {
             }
             let id = name.to_string_lossy();
             if seen.deleted.contains(id.as_ref()) {
-                looked.push((path, None, Look::Deleted));
+                looked.push((path, None, Look::Gone));
                 continue;
             }
             counts.stats += 1;
@@ -2779,7 +2745,7 @@ impl Store {
             // A tombstone written since the last listing of tombstones/ wins.
             if tombstones_dir.join(format!("{id}.json")).exists() {
                 seen.deleted.insert(id.into_owned());
-                looked.push((path, None, Look::Deleted));
+                looked.push((path, None, Look::Gone));
                 continue;
             }
             counts.reads += 1;

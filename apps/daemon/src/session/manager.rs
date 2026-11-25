@@ -2050,46 +2050,45 @@ impl SessionManager {
                 Ok(cursor)
             })
             .transpose()?;
-        let mut metadata = crate::diagnostics::read::observe(
-            "page_metadata",
-            request.workspace_id.as_deref(),
-            None,
-            async {
-                if active_only {
-                    self.activity_metadata(request.workspace_id.as_deref(), true)
-                        .await
-                } else {
-                    self.store
-                        .metadata_window(
-                            request.workspace_id.as_deref(),
-                            include_archived,
-                            cursor
-                                .as_ref()
-                                .map(|c| (c.at, c.id.clone(), c.owner.clone())),
-                            request.limit as usize + 1,
-                        )
-                        .await
-                }
-            },
-        )
+        let workspace = request.workspace_id.as_deref();
+        let limit = request.limit as usize;
+        let metadata = crate::diagnostics::read::observe("page_metadata", workspace, None, async {
+            if active_only {
+                self.activity_metadata(workspace, true).await
+            } else {
+                self.store
+                    .metadata_window(
+                        workspace,
+                        include_archived,
+                        cursor
+                            .as_ref()
+                            .map(|c| (c.at, c.id.clone(), c.owner.clone())),
+                        limit + 1,
+                    )
+                    .await
+            }
+        })
         .await?;
-        let mut active_summaries = Vec::new();
+        let mut budget = crate::blocking::WorkBudget::new();
         let mut activity_revision = None;
-        if active_only {
-            metadata.retain(|meta| include_archived || !meta.archived);
+        let mut records = if active_only {
             let mut selected = Vec::new();
-            let mut budget = crate::blocking::WorkBudget::new();
-            for meta in metadata {
+            for meta in metadata
+                .into_iter()
+                .filter(|meta| include_archived || !meta.archived)
+            {
                 budget.checkpoint().await;
                 let summary = self.project_meta(&meta).await;
                 if summary_is_active(&summary) {
-                    selected.push((meta, summary));
+                    selected.push((meta, Some(summary)));
                 }
             }
-            let digest = object_version(&selected
-                .iter()
-                .map(|(m, _)| (&m.id, &m.workspace_id, m.updated_at_ms))
-                .collect::<Vec<_>>())?;
+            let digest = object_version(
+                &selected
+                    .iter()
+                    .map(|(meta, _)| (&meta.id, &meta.workspace_id, meta.updated_at_ms))
+                    .collect::<Vec<_>>(),
+            )?;
             if cursor
                 .as_ref()
                 .is_some_and(|c| c.activity_revision.as_deref() != Some(digest.as_str()))
@@ -2112,44 +2111,53 @@ impl SessionManager {
                 anyhow::bail!("activity changed; restart activity pages");
             }
             activity_revision = Some(digest);
-            let pairs = selected.into_iter().filter(|(meta, _)| {
-                cursor.as_ref().is_none_or(|c| {
-                    (
-                        meta.updated_at_ms,
-                        meta.id.as_str(),
-                        meta.workspace_id.as_str(),
-                    ) < (c.at, c.id.as_str(), c.owner.as_str())
-                })
-            });
-            (metadata, active_summaries) = pairs.unzip();
-        }
-        let more = metadata.len() > request.limit as usize;
-        metadata.truncate(request.limit as usize);
-        active_summaries.truncate(request.limit as usize);
+            if let Some(c) = &cursor {
+                selected.retain(|(meta, _)| {
+                    (meta.updated_at_ms, &meta.id, &meta.workspace_id) < (c.at, &c.id, &c.owner)
+                });
+            }
+            selected
+        } else {
+            metadata.into_iter().map(|meta| (meta, None)).collect()
+        };
+        let more = records.len() > limit;
+        records.truncate(limit);
         let next_cursor = more.then(|| {
-            page_anchor(metadata.last().unwrap(), request.workspace_id.clone(), include_archived, active_only, activity_revision)
+            page_anchor(
+                &records.last().unwrap().0,
+                request.workspace_id.clone(),
+                include_archived,
+                active_only,
+                activity_revision,
+            )
         });
         if active_only {
             tracing::debug!(
                 event = "session_activity_page_served",
                 continuation = cursor.is_some(),
                 more = next_cursor.is_some(),
-                rows = active_summaries.len(),
+                rows = records.len(),
                 "activity page prepared"
             );
         }
-        let mut sessions = active_summaries;
-        if !active_only {
-            let mut budget = crate::blocking::WorkBudget::new();
-            for mut meta in metadata {
-                budget.checkpoint().await;
-                sessions.push(self.project_list_row(&mut meta).await);
-            }
+        let mut rows = Vec::with_capacity(records.len());
+        for (mut meta, summary) in records {
+            let summary = match summary {
+                Some(summary) => summary,
+                None => {
+                    budget.checkpoint().await;
+                    self.project_list_row(&mut meta).await
+                }
+            };
+            rows.push(summary_row(summary)?);
         }
-        let mut rows = sessions.into_iter().map(summary_row).collect::<Result<Vec<_>>>()?;
         let etag = object_version(&(
-            &request.workspace_id, include_archived, &next_cursor,
-            rows.iter().map(|row| (&row.summary.id, &row.version)).collect::<Vec<_>>(),
+            &request.workspace_id,
+            include_archived,
+            &next_cursor,
+            rows.iter()
+                .map(|row| (&row.summary.id, &row.version))
+                .collect::<Vec<_>>(),
         ))?;
         let not_modified = request.if_none_match.as_ref() == Some(&etag);
         if not_modified {
