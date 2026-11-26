@@ -514,6 +514,42 @@ describe("the logical peer connection", () => {
     }
   });
 
+  it("keeps a data channel bound to its original machine after reconnect", async () => {
+    const credential = { deviceId: "test-device", secret: TEST_PEER_SECRET };
+    const identity = { machineId: "original", fingerprint: "FP-ORIGINAL", rtcSupported: false };
+    const queue = socketQueue({ secret: credential.secret, identity });
+    const client = new Client({
+      url: "wss://control.example/ws", bulk: { url: "wss://body.example/ws" }, credential,
+      socketFactory: queue.factory, rtcEnabled: false, backoffMs: () => 0,
+    });
+    const admit = async (index: number, fields?: Partial<typeof identity>) => {
+      await waitFor(() => queue.sockets.length > index);
+      const socket = queue.sockets[index]!;
+      socket.open();
+      await waitFor(() => socket.sent.some(message => message.type === "hello"));
+      socket.acceptHandshake(credential.secret, fields);
+      return socket;
+    };
+    try {
+      client.connect();
+      await admit(0);
+      const body = await admit(1);
+      const companion = await client.prepareDataChannel();
+      expect(companion).not.toBe(client);
+      expect(companion.identity?.machineId).toBe(identity.machineId);
+
+      body.close(1012, "route restarted");
+      await admit(2, { machineId: "different", fingerprint: "FP-DIFFERENT" });
+      await waitFor(() => companion.connectionState !== "reconnecting" && companion.connectionState !== "connecting");
+      expect(companion.failure?.code).toBe("unauthorized");
+      expect(companion.identity?.machineId).toBe(identity.machineId);
+      expect(client.connectionState).toBe("ready");
+      expect(await client.prepareDataChannel()).toBe(client);
+    } finally {
+      client.close();
+    }
+  });
+
   it("keeps escalating backoff while fresh encrypted carriers keep flapping", async () => {
     const attempts: number[] = [];
     const { client, queue } = await connected({

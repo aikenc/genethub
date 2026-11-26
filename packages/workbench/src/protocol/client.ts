@@ -305,6 +305,7 @@ interface PendingCall {
  * RPC, events and Preview each use independent E2EE logical streams.
  */
 export class Client {
+  private requiredMachine?: Pick<HelloResult, "machineId" | "fingerprint">;
   private bulkDial: ProtocolDial | undefined;
   private dataChannelEnabled: boolean;
   private bulkClient: Client | null = null;
@@ -331,10 +332,7 @@ export class Client {
   private revivedAt: number | null = null;
   private authorizationTimer: ReturnType<typeof setTimeout> | null = null;
   private renewalAbort: AbortController | null = null;
-  private redialTimer: ReturnType<typeof setTimeout> | null = null;
   private redialAbort: AbortController | null = null;
-  private redialGeneration = 0;
-  private redialing = false;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatInFlight = false;
   private lifecycleCleanup: (() => void) | null = null;
@@ -641,7 +639,7 @@ export class Client {
   }
 
   connect(): void {
-    if (this.stopped || this.epoch || this.redialing) return;
+    if (this.stopped || this.epoch || this.redialAbort) return;
     this.attachLifecycle();
     this.clearRetryTimer();
     // `attempt` is reset after a healthy grace period, so it cannot tell an
@@ -651,7 +649,7 @@ export class Client {
       this.dial(this.admission);
       return;
     }
-    this.redial();
+    void this.redial();
   }
 
   close(): void {
@@ -661,10 +659,8 @@ export class Client {
     this.bulkClient = null;
     this.renewalAbort?.abort();
     this.renewalAbort = null;
-    this.redialGeneration += 1;
     this.redialAbort?.abort();
     this.redialAbort = null;
-    this.redialing = false;
     this.clearTimers();
     this.clearHeartbeat();
     for (const subscription of this.subscriptions.values()) subscription.stop();
@@ -887,34 +883,26 @@ export class Client {
       },
       onDiagnostic: (event) => this.options.onDiagnostic?.({ ...event, detail: { ...event.detail, lane: "body" } }),
     });
+    child.requiredMachine = this.identity;
     this.bulkClient = child;
-    this.bulkReady = new Promise<Client | null>((resolve) => {
-      let finished = false;
-      let stop = () => {};
-      const finish = (ready: boolean) => {
-        if (finished) return;
-        finished = true; clearTimeout(timer); stop();
-        if (!ready) {
-          child.close();
-          if (this.bulkClient === child) this.bulkClient = null;
-          if (!this.stopped && this.dataChannelEnabled) {
-            this.bulkRetryAt = this.now() + 60_000;
-            this.diagnostic("transport", { phase: "data-fallback", cause: "admission-unavailable" });
-          }
-        }
-        resolve(ready ? child : null);
-      };
-      const timer = setTimeout(() => finish(false), 3000);
-      stop = child.onStateChange((state) => {
-        if (state === "ready") {
-          // A second route must terminate on the same authenticated machine.
-          finish(!this.stopped && !!this.identity && child.identity?.machineId === this.identity.machineId && child.identity?.fingerprint === this.identity.fingerprint);
-        } else if (state === "closed") finish(false);
-      });
-      child.connect();
+    const ready = deferred<boolean>();
+    const unbind = child.onStateChange(state => {
+      if (state === "ready" || state === "closed") ready.resolve(state === "ready");
     });
+    this.bulkReady = withTimeout(ready.promise, 3000, "data channel admission timed out")
+      .catch(() => false).then(admitted => {
+        if (admitted && this.bulkClient === child && !this.stopped) return child;
+        child.close();
+        if (this.bulkClient === child) this.bulkClient = null;
+        if (!this.stopped && this.dataChannelEnabled) {
+          this.bulkRetryAt = this.now() + 60_000;
+          this.diagnostic("transport", { phase: "data-fallback", cause: "admission-unavailable" });
+        }
+        return null;
+      });
+    child.connect();
     try { return (await this.bulkReady) ?? this; }
-    finally { this.bulkReady = null; }
+    finally { unbind(); this.bulkReady = null; }
   }
 
   private dial(dial: ProtocolDial): void {
@@ -1147,6 +1135,10 @@ export class Client {
         identity.fingerprint !== expected.fingerprint)
     ) {
       throw new PeerAuthenticationError("本地端口返回了不匹配的 daemon 身份");
+    }
+    const admitted = this.requiredMachine ?? this.identity;
+    if (admitted && (identity.machineId !== admitted.machineId || identity.fingerprint !== admitted.fingerprint)) {
+      throw new PeerAuthenticationError("replacement connection identity mismatch");
     }
   }
 
@@ -1519,50 +1511,38 @@ export class Client {
     return dial;
   }
 
-  private redial(): void {
+  private async redial(): Promise<void> {
     const redial = this.options.redial;
     if (!redial) return;
-    this.redialing = true;
-    const generation = ++this.redialGeneration;
-    const controller = new AbortController();
-    this.redialAbort = controller;
-    this.redialTimer = setTimeout(() => controller.abort(), this.options.redialTimeoutMs ?? 10_000);
-    void this.refreshRoute(redial, controller.signal).then(
-      (dial) => {
-        if (this.stopped || generation !== this.redialGeneration) return;
-        this.finishRedial();
-        if (!dial) {
-          this.failClosed("the control plane returned an invalid peer route");
-          return;
-        }
-        if (
-          (this.admission.channelCredential && !dial.channelCredential) ||
-          (this.admission.localServerProof && !dial.localServerProof) ||
-          (this.admission.fabricRouteTicket && !dial.fabricRouteTicket)
-        ) {
-          this.failClosed("the refreshed route omitted its one-use E2EE credential");
-          return;
-        }
-        this.dial(dial);
-      },
-      (error: unknown) => {
-        if (this.stopped || generation !== this.redialGeneration) return;
-        this.finishRedial();
-        const status = error && typeof error === "object" && "status" in error ? error.status : undefined;
-        if (status === 401 || status === 403) {
-          this.failClosed("the control plane denied renewed access");
-          return;
-        }
-        this.scheduleReconnect();
-      },
+    const controller = this.redialAbort = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), this.options.redialTimeoutMs ?? 10_000);
+    const result = await this.refreshRoute(redial, controller.signal).then(
+      dial => ({ dial }), error => ({ error: error as unknown }),
     );
-  }
-
-  private finishRedial(): void {
-    if (this.redialTimer !== null) clearTimeout(this.redialTimer);
-    this.redialTimer = null;
+    clearTimeout(deadline);
+    if (this.redialAbort !== controller || this.stopped) return;
     this.redialAbort = null;
-    this.redialing = false;
+    if ("error" in result) {
+      const { error } = result;
+      const status = error && typeof error === "object" && "status" in error ? error.status : undefined;
+      if (status === 401 || status === 403) this.failClosed("the control plane denied renewed access");
+      else this.scheduleReconnect();
+      return;
+    }
+    const { dial } = result;
+    if (!dial) {
+      this.failClosed("the control plane returned an invalid peer route");
+      return;
+    }
+    if (
+      (this.admission.channelCredential && !dial.channelCredential) ||
+      (this.admission.localServerProof && !dial.localServerProof) ||
+      (this.admission.fabricRouteTicket && !dial.fabricRouteTicket)
+    ) {
+      this.failClosed("the refreshed route omitted its one-use E2EE credential");
+      return;
+    }
+    this.dial(dial);
   }
 
   private scheduleReconnect(): void {
@@ -1570,7 +1550,7 @@ export class Client {
       this.stopped ||
       this.epoch ||
       this.retryTimer !== null ||
-      this.redialing
+      this.redialAbort
     ) return;
     if (!this.endpoint) this.setState("reconnecting");
     const now = this.now();
@@ -1731,7 +1711,6 @@ export class Client {
     if (next === base) throw new DataPlaneError("RTC provider must create a fresh endpoint");
     await next.ready();
     const identity = await this.identityOn(next);
-    if (identity.machineId !== this.identity?.machineId || identity.fingerprint !== this.identity.fingerprint) throw new PeerAuthenticationError("replacement connection identity mismatch");
     if (this.stopped || this.endpoint !== base || this.epoch !== epoch) return false;
     // Read-only observers can reopen on the authenticated replacement.
     // Finish in-flight commands and finite transfers before switching paths.
@@ -1855,7 +1834,7 @@ export class Client {
     const endpoint = this.endpoint, epoch = this.epoch, redial = this.options.redial;
     if (!endpoint || !epoch || !redial || this.stopped || this.state !== "ready") return;
     // Renew one physical connection at a time; do not race an RTC upgrade.
-    if (this.renewalAbort || this.redialing || this.rtcNegotiating) {
+    if (this.renewalAbort || this.redialAbort || this.rtcNegotiating) {
       this.scheduleAuthorizationRenewal(1000); return;
     }
     const controller = new AbortController();
@@ -1983,8 +1962,6 @@ export class Client {
     this.clearConnectTimer();
     this.clearRetryTimer();
     this.readyAt = null;
-    if (this.redialTimer !== null) clearTimeout(this.redialTimer);
-    this.redialTimer = null;
   }
 }
 
