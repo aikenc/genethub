@@ -166,6 +166,7 @@ export type ComposerDraftInsert = {
  * sent (proposal §3.5).
  */
 export type ForwardDraft = {
+  pendingId?: string;
   /** `null` is the unstarted conversation's composer. */
   sessionId: string | null;
   capsule: string;
@@ -1167,22 +1168,26 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
   },
 
   async setForwardDraft(draft) {
-    const key = forwardKey(get(), draft?.sessionId ?? undefined);
-    forwardMemory.set(key, draft);
+    const state = get();
+    const client = state.client;
+    const key = forwardKey(state, draft?.sessionId ?? undefined);
+    const saved = draft && savedDraft(draft.capsule, draft.attachments ?? [], draft);
+    const pending = draft && saved ? { ...draft, pendingId: saved.id } : null;
+    forwardMemory.set(key, pending);
     saveLocalValue(key, null);
-    set({ forwardDraft: draft });
-    if (!draft) return;
+    set({ forwardDraft: pending });
+    if (!pending || !saved) return;
     try {
-      let sessionId = draft.sessionId;
-      if (!sessionId) sessionId = await start(get, set, null);
+      const sessionId = pending.sessionId ?? await start(get, set);
+      if (get().client !== client) return;
       if (!sessionId) throw new Error("无法创建用于保存转发草稿的会话");
-      const client = require_(get().client);
-      const saved = savedDraft(draft.capsule, draft.attachments ?? [], draft);
-      await client.act("session.drafts.edit", { sessionId, operation: "save", draft: saved, nameSession: true });
-      if (forwardMemory.get(key) === draft) forwardMemory.delete(key);
-      if (get().client === client && get().forwardDraft === draft) set({ forwardDraft: null });
+      await require_(client).act("session.drafts.edit", { sessionId, operation: "save", draft: saved, nameSession: true });
+      for (const target of [key, forwardKey(state, sessionId)]) {
+        if (forwardMemory.get(target)?.pendingId === saved.id) forwardMemory.delete(target);
+      }
+      if (get().client === client && get().forwardDraft?.pendingId === saved.id) set({ forwardDraft: null });
     } catch (error) {
-      reportError(set, error);
+      if (get().client === client) reportError(set, error);
     }
   },
 
@@ -1193,16 +1198,14 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
       if (get().client !== client) return false;
       if (!sessionId) throw new Error("无法创建用于保存草稿的会话");
       const forward = get().forwardDraft;
-      const payload = forward
-        ? text.trim() ? `${forward.capsule}\n\n${text.trim()}` : forward.capsule
-        : text.trim();
+      const content = text.trim();
+      const payload = forward && content ? `${forward.capsule}\n\n${content}` : forward?.capsule ?? content;
       const saved = await commitComposerDraft(get, client, sessionId, videoFiles, files, uploaded => {
         const savedAttachments = [...(forward?.attachments ?? []), ...attachments, ...uploaded];
         if (payload || savedAttachments.length) return savedDraft(payload, savedAttachments, forward);
       });
-      if (!saved) return false;
-      if (forward && get().client === client && get().forwardDraft === forward) await get().setForwardDraft(null);
-      return true;
+      if (saved && forward && get().client === client && get().forwardDraft === forward) await get().setForwardDraft(null);
+      return saved;
     } catch (error) {
       reportError(set, error);
       return false;
@@ -1657,9 +1660,8 @@ export const catalogUnavailable = (row: MachineSummary | null) =>
   Boolean(row?.catalogRevision !== undefined && ["offline", "timeout", "unavailable", "rateLimited"].includes(row.state));
 
 const emptySessions: SessionSummary[] = [];
-export function readSessions(state: Pick<WorkbenchState, "client">): SessionSummary[] {
-  return catalogSourceSnapshot(state.client)?.sessions ?? emptySessions;
-}
+export const readSessions = ({ client }: Pick<WorkbenchState, "client">): SessionSummary[] =>
+  catalogSourceSnapshot(client)?.sessions ?? emptySessions;
 
 function mayCacheHistory(get: () => WorkbenchState, client: Client): boolean {
   const state = get();
@@ -1672,9 +1674,7 @@ export function useHistoryObjects<T>(select: (objects: ReturnType<typeof history
   return useStore(historyRecords(source), () => select(historyFor(source, id)));
 }
 
-export function useSessions(): SessionSummary[] {
-  return useCatalog()?.sessions ?? emptySessions;
-}
+export const useSessions = () => useCatalogValue(client => readSessions({ client }), emptySessions);
 
 /**
  * Puts the user on the page the address named, or continues the last thing
@@ -1871,24 +1871,27 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
   patchTimeline(sessionId, set, timeline => ({ pending: timeline.pending?.messageId === input.messageId ? null : timeline.pending,
     inputOutbox: [...(timeline.inputOutbox ?? []).filter(item => item.messageId !== input.messageId), { ...input, error: null }] }));
   saveInputReceipt(machine, sessionId, input);
+  const received = () => {
+    saveInputReceipt(machine, sessionId, input, true);
+    if (get().client === client) patchTimeline(sessionId, set, timeline => ({
+      inputOutbox: timeline.inputOutbox?.filter(item => item.messageId !== input.messageId),
+    }));
+    return true;
+  };
   try {
     if (retry) {
-      let received = false;
+      let confirmed = false;
       try {
         const lookup = await client.readScope<SessionNarrativePage>("session.narrative", { sessionId, itemId: input.messageId ?? null });
         if (!Array.isArray(lookup?.items)) throw new Error("未能核对原消息，请重试。");
-        received = lookup.items.some(item => item.id === input.messageId);
+        confirmed = lookup.items.some(item => item.id === input.messageId);
       } catch (error) {
         // Absence is the only lookup failure that permits an idempotent resend.
         // Transport and authorization failures leave the receipt unresolved.
         if (!(error instanceof ProtocolError_ && error.detail.code === "notFound")) throw error;
       }
       if (get().client !== client) return false;
-      if (received) {
-        saveInputReceipt(machine, sessionId, input, true);
-        if (get().client === client) patchTimeline(sessionId, set, timeline => ({ inputOutbox: timeline.inputOutbox?.filter(item => item.messageId !== input.messageId) }));
-        return true;
-      }
+      if (confirmed) return received();
       if (input.missingAttachments) throw new Error("本地附件已失效，原消息仍待核对；请检查服务端记录并重新附加图片。");
     }
     await ensureWorkbenchTagRoute(get, client, sessionId, input);
@@ -1906,9 +1909,7 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
     await client.act("session.send", {
       sessionId, messageId: input.messageId, taskRunId: input.taskRunId, text: input.text, attachments: input.attachments,
     });
-    saveInputReceipt(machine, sessionId, input, true);
-    if (get().client === client) patchTimeline(sessionId, set, timeline => ({ inputOutbox: timeline.inputOutbox?.filter(item => item.messageId !== input.messageId) }));
-    return true;
+    return received();
   } catch (error) {
     const message = error instanceof ConnectionOutcomeUnknownError ? "接收结果待核对；重试会使用原消息 ID。" : error instanceof Error ? error.message : String(error);
     if (get().client === client) {
@@ -1973,7 +1974,6 @@ async function start(
   if (!pending && draft.localId && state.client?.identity) forgetDraftIdentity(state.client.identity.machineId, draft.localId);
   // Only the originating draft may follow this late create response.
   if (get().draft?.localId === draft.localId && !get().activeSessionId) await get().selectSession(created.id, created);
-  if (pending) patchTimeline(created.id, set, () => ({ pending }));
   return created.id;
 }
 

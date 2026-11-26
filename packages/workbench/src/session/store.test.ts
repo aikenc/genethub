@@ -1234,6 +1234,23 @@ describe("opening a new conversation", () => {
     expect(useWorkbench.getState().draft).toBeNull();
   });
 
+  it("retires the local forward after its new session confirms the saved draft", async () => {
+    const { client, calls } = creatingClient();
+    setWorkbenchFixture({ client, sessions: [], activeWorkspaceId: "w1" });
+    useWorkbench.getState().newSession("w1", "genet");
+
+    await useWorkbench.getState().setForwardDraft({
+      sessionId: null, capsule: "Previously confirmed history", itemCount: 1, estimatedTokens: 10,
+      sourceSessionId: "s-source", sourceTitle: "Source conversation",
+    });
+
+    expect(calls).toEqual(["session.create", "session.drafts.edit"]);
+    expect(useWorkbench.getState().activeSessionId).toBe("s-new");
+    expect(useWorkbench.getState().forwardDraft).toBeNull();
+    await useWorkbench.getState().selectSession("s-new");
+    expect(useWorkbench.getState().forwardDraft).toBeNull();
+  });
+
   it("uses ready Codex when the built-in agent is unavailable", async () => {
     const { client } = creatingClient();
     const sent: Array<{ type: string; payload?: { agentId?: string } }> = [];
