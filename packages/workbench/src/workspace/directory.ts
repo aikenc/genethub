@@ -38,7 +38,8 @@ export function confirmSessionObservation(client: Client, summary: SessionSummar
 }
 export function notifyCatalogSource(client: Client, row: MachineSummary, failed?: () => void) {
   const source = catalogSources.get(client);
-  if (source) source.current = row;
+  if (row.state === "denied") catalogSources.set(client, { current: row });
+  else if (source) source.current = row;
   for (const read of sourceReaders.get(client) ?? []) try { read(row); } catch { failed?.(); }
 }
 export function observeCatalogSource(client: Client, reader: (row: MachineSummary) => void): () => void {

@@ -183,7 +183,7 @@ export async function readSessionPages(
   const binding = catalogSources.get(client), source = binding?.pages, cache = source?.cache;
   for (let attempt = 0; attempt < 3; attempt++) {
     const generation = source?.fence(), version = cache?.version;
-    if (generation === false || !wanted()) throw new DOMException("Cancelled", "AbortError");
+    if (binding?.current?.state === "denied" || generation === false || !wanted()) throw new DOMException("Cancelled", "AbortError");
     const views = requests.map(request => {
       const key = JSON.stringify([request.workspaceId, request.cursor, request.limit, includeArchived, request.activeOnly ?? false]);
       const cached = cache?.confirmedReads?.[key];
@@ -199,7 +199,7 @@ export async function readSessionPages(
     )) {
       throw new Error("目标机器没有返回所需的会话页。");
     }
-    const current = binding && catalogSources.get(client) !== binding ? false : source?.fence();
+    const current = catalogSources.get(client) === binding ? source?.fence() : false;
     if (current === false || !wanted()) throw new DOMException("Cancelled", "AbortError");
     if (!cache || !source) return pages;
     if (generation !== current || version !== cache.version ||
@@ -250,11 +250,9 @@ export async function readActivitySessions(client: Client, workspaceId: string |
 }
 async function scanPages(client: Client, workspaceId: string | null, limit: number, active: boolean, signal?: AbortSignal): Promise<SessionSummary[]> {
   const history: SessionSummary[] = [], activity = new Map<string, SessionSummary>();
-  for await (const page of readPages(async cursor => {
-    signal?.throwIfAborted();
-    const limitPerRead = active ? 100 : Math.min(100, limit - history.length);
-    return readSessionPage(client, { workspaceId, cursor, limit: limitPerRead, activeOnly: active }, active, () => !signal?.aborted);
-  })) {
+  for await (const page of readPages(cursor => readSessionPage(client, {
+    workspaceId, cursor, limit: active ? 100 : Math.min(100, limit - history.length), activeOnly: active,
+  }, active, () => !signal?.aborted))) {
     if (active) {
       for (const { summary } of page.rows) activity.set(summary.id, summary);
       if (activity.size > limit) throw new Error("活动会话超过读取预算，状态尚未完整确认。");
