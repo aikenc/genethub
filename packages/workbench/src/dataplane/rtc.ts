@@ -1,4 +1,4 @@
-import { RecordInbox, type RecordReader } from "./record-inbox";
+import { MessageRecordCarrier } from "./record-inbox";
 import type {
   PeerWelcome,
   RtcNegotiationRequest,
@@ -242,16 +242,12 @@ export async function openRtcDataLink(
   }
 }
 
-class RtcRecordCarrier implements RecordCarrier {
-  private recordHandler: RecordReader | null = null;
-  private readonly inbox = new RecordInbox(record => this.recordHandler?.(record), error => this.fail(error));
-  private readonly closeHandlers = new Set<(reason?: unknown) => void>();
-  private closed = false;
-
+class RtcRecordCarrier extends MessageRecordCarrier implements RecordCarrier {
   constructor(
     private readonly peer: RTCPeerConnection,
     private readonly channel: RTCDataChannel,
   ) {
+    super("RTC carrier");
     channel.bufferedAmountLowThreshold = BUFFERED_LOW;
     channel.onmessage = (event) => this.inbox.push(event.data);
     channel.onerror = (event) => this.fail(event);
@@ -276,23 +272,7 @@ class RtcRecordCarrier implements RecordCarrier {
     this.channel.send(record.slice());
   }
 
-  onRecord(handler: RecordReader): () => void {
-    if (this.recordHandler) throw new Error("RTC carrier already has a reader");
-    this.recordHandler = handler;
-    return () => {
-      if (this.recordHandler === handler) this.recordHandler = null;
-    };
-  }
-
-  onClose(handler: (reason?: unknown) => void): () => void {
-    this.closeHandlers.add(handler);
-    return () => this.closeHandlers.delete(handler);
-  }
-
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.inbox.close();
+  protected closeCarrier(): void {
     this.channel.close();
     this.peer.close();
   }
@@ -318,14 +298,6 @@ class RtcRecordCarrier implements RecordCarrier {
       10_000,
       "RTC DataChannel stayed backpressured",
     );
-  }
-
-  private fail(reason?: unknown): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.inbox.close();
-    this.channel.close(); this.peer.close();
-    for (const handler of this.closeHandlers) handler(reason);
   }
 }
 

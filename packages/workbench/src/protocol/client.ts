@@ -669,20 +669,14 @@ export class Client {
     this.redialAbort = null;
     this.redialing = false;
     this.clearTimers();
+    this.clearHeartbeat();
     for (const subscription of this.subscriptions.values()) subscription.stop();
     this.detachLifecycle();
-    const endpoint = this.endpoint;
-    const socket = this.socket;
-    const fabricLink = this.fabricLink;
-    this.endpoint = null;
-    this.socket = null;
-    this.fabricLink = null;
+    const releaseCarrier = this.takeCarrier();
+    const established = this.endpoint !== null;
     this.dialingTransport = false;
-    this.epoch = null;
-    this.closeRtc();
-    this.endpointLifecycleCleanup?.(); this.endpointLifecycleCleanup = null;
-    if (endpoint) endpoint.close("client closed");
-    else { socket?.close(1000, "client closed"); fabricLink?.close(); }
+    this.discardLogicalPeer("client closed");
+    if (!established) releaseCarrier(1000, "client closed");
     this.rejectQueued(new Error("the connection was closed"));
     this.setState("closed");
   }
@@ -1497,24 +1491,33 @@ export class Client {
     }
     this.clearConnectTimer();
     this.clearHeartbeat();
-    const socket = this.socket, fabric = this.fabricLink?.fabric;
-    this.socket = null;
-    this.fabricLink = null;
+    const releaseCarrier = this.takeCarrier();
     this.discardLogicalPeer("carrier ended; in-flight outcomes may be unknown");
-    socket?.close();
-    fabric?.close();
+    releaseCarrier();
+    if (this.rtcEnabled) this.setRtcState("standby");
     this.setState("reconnecting");
     this.scheduleReconnect();
   }
 
+  private takeCarrier() {
+    const { socket, fabricLink } = this;
+    this.socket = null;
+    this.fabricLink = null;
+    return (code?: number, reason?: string) => {
+      socket?.close(code, reason);
+      if (code === undefined) fabricLink?.fabric.close();
+      else fabricLink?.close();
+    };
+  }
+
   private discardLogicalPeer(reason: string): void {
-    this.endpointLifecycleCleanup?.(); this.endpointLifecycleCleanup = null;
+    this.endpointLifecycleCleanup?.();
+    this.endpointLifecycleCleanup = null;
     const endpoint = this.endpoint;
     this.endpoint = null;
     this.epoch = null;
     endpoint?.close(reason);
     this.closeRtc();
-    if (this.rtcEnabled) this.setRtcState("standby");
   }
 
   private async refreshRoute(redial: NonNullable<ClientOptions["redial"]>, signal: AbortSignal) {
@@ -1750,14 +1753,12 @@ export class Client {
       head.method !== "live" && head.method !== "pty" &&
       !(head.method === "sync" && asRecord(head.metadata).watch === true),
     )) return false;
-    const socket = this.socket, fabric = this.fabricLink;
-    this.endpointLifecycleCleanup?.(); this.endpointLifecycleCleanup = null;
+    const releaseCarrier = this.takeCarrier();
     const nextEpoch = Symbol("new-carrier-endpoint");
     this.endpoint = next; this.epoch = nextEpoch; this.connectionEpoch++;
-    this.socket = null; this.fabricLink = null;
     this.bindEndpoint(next, nextEpoch);
     base.close("connection path replaced; business subscriptions will rebuild");
-    socket?.close(); fabric?.fabric.close();
+    releaseCarrier();
     await this.activateEndpoint(next, nextEpoch, identity);
     return true;
   }
@@ -1817,10 +1818,11 @@ export class Client {
     }, delay);
   }
 
-  private closeRtc(increment = true): void {
+  private closeRtc(): void {
     if (this.rtcRetryTimer !== null) clearTimeout(this.rtcRetryTimer);
     this.rtcRetryTimer = null;
-    if (increment) { this.rtcGeneration += 1; this.rtcNegotiating = false; }
+    this.rtcGeneration += 1;
+    this.rtcNegotiating = false;
     const link = this.rtcLink;
     this.rtcLink = null;
     link?.endpoint.close("RTC disabled or client closed");
@@ -1886,7 +1888,6 @@ export class Client {
       if (!dial?.channelCredential || !dial.fabricRouteTicket) {
         this.failClosed("the renewed Hosted route omitted valid admission"); return;
       }
-      const previous = this.fabricLink;
       const link = await this.openFabric(
         dial, { kind: "hosted", ...dial.channelCredential }, controller.signal,
       );
@@ -1901,7 +1902,6 @@ export class Client {
       const { channelCredential, fabricRouteTicket, fabricAuthorizationExpiresAt } = dial;
       this.admission = { ...this.admission, channelCredential, fabricRouteTicket, fabricAuthorizationExpiresAt };
       this.fabricLink = link;
-      previous?.close();
       this.rtcLink?.close(); this.rtcLink = null;
       this.scheduleAuthorizationRenewal();
     } catch (error) {

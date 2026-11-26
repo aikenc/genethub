@@ -1,4 +1,4 @@
-import { RecordInbox, type RecordReader } from "./record-inbox";
+import { MessageRecordCarrier } from "./record-inbox";
 import type { PeerWelcome } from "@genehub/proto";
 
 import {
@@ -85,16 +85,12 @@ export async function openFabricDataLink(options: {
   }
 }
 
-class FabricRecordCarrier implements RecordCarrier {
-  private recordHandler: RecordReader | null = null;
-  private readonly inbox = new RecordInbox(record => this.recordHandler?.(record), error => this.fail(error));
-  private readonly closeHandlers = new Set<(reason?: unknown) => void>();
-  private closed = false;
-
+class FabricRecordCarrier extends MessageRecordCarrier implements RecordCarrier {
   constructor(
     private readonly fabric: FabricEndpoint,
     private readonly stream: FabricStream,
   ) {
+    super("Fabric peer carrier");
     stream.onData((record) => this.inbox.push(record));
     stream.onRemoteFinish(() => this.fail(new Error("Fabric peer finished the carrier")));
     void stream.done.then((result) => {
@@ -111,24 +107,8 @@ class FabricRecordCarrier implements RecordCarrier {
     return this.stream.sendAsync(record);
   }
 
-  onRecord(handler: RecordReader): () => void {
-    if (this.recordHandler) throw new Error("Fabric peer carrier already has a reader");
-    this.recordHandler = handler;
-    return () => {
-      if (this.recordHandler === handler) this.recordHandler = null;
-    };
-  }
-
-  onClose(handler: (reason?: unknown) => void): () => void {
-    this.closeHandlers.add(handler);
-    return () => this.closeHandlers.delete(handler);
-  }
-
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.inbox.close();
-    if (this.stream.phase !== "closed") {
+  protected closeCarrier(failed: boolean): void {
+    if (!failed && this.stream.phase !== "closed") {
       try {
         this.stream.reset(FabricReset.EndpointClosed);
       } catch {
@@ -136,14 +116,6 @@ class FabricRecordCarrier implements RecordCarrier {
       }
     }
     this.fabric.close();
-  }
-
-  private fail(reason?: unknown): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.inbox.close();
-    this.fabric.close();
-    for (const handler of this.closeHandlers) handler(reason);
   }
 }
 

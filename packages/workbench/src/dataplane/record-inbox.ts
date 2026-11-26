@@ -53,3 +53,42 @@ export class RecordInbox {
     }
   }
 }
+
+/** Owns the receive queue and listener lifetime for message-record carriers. */
+export abstract class MessageRecordCarrier {
+  private reader: RecordReader | null = null;
+  private readonly closeHandlers = new Set<(reason?: unknown) => void>();
+  protected readonly inbox = new RecordInbox(record => this.reader?.(record), error => this.fail(error));
+  protected closed = false;
+
+  protected constructor(private readonly label: string) {}
+
+  onRecord(handler: RecordReader): () => void {
+    if (this.reader) throw new Error(`${this.label} already has a reader`);
+    this.reader = handler;
+    return () => { if (this.reader === handler) this.reader = null; };
+  }
+
+  onClose(handler: (reason?: unknown) => void): () => void {
+    this.closeHandlers.add(handler);
+    return () => this.closeHandlers.delete(handler);
+  }
+
+  close(reason?: string): void {
+    this.stop(false, reason);
+  }
+
+  protected fail(reason?: unknown): void {
+    if (this.stop(true)) for (const notify of this.closeHandlers) notify(reason);
+  }
+
+  private stop(failed: boolean, reason?: string): boolean {
+    if (this.closed) return false;
+    this.closed = true;
+    this.inbox.close();
+    this.closeCarrier(failed, reason);
+    return true;
+  }
+
+  protected abstract closeCarrier(failed: boolean, reason?: string): void;
+}

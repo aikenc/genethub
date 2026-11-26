@@ -1,4 +1,4 @@
-import { RecordInbox, type RecordReader } from "./record-inbox";
+import { MessageRecordCarrier } from "./record-inbox";
 import { MAX_DATA_FRAME_BYTES } from "./frame";
 import type { RecordCarrier } from "./endpoint";
 
@@ -18,13 +18,9 @@ export interface BinaryWebSocketLike {
 }
 
 /** Ordered, message-preserving WebSocket adapter for secure records. */
-export class WebSocketRecordCarrier implements RecordCarrier {
-  private recordHandler: RecordReader | null = null;
-  private readonly inbox = new RecordInbox(record => this.recordHandler?.(record), error => this.fail(error));
-  private readonly closeHandlers = new Set<(reason?: unknown) => void>();
-  private closed = false;
-
+export class WebSocketRecordCarrier extends MessageRecordCarrier implements RecordCarrier {
   constructor(private readonly socket: BinaryWebSocketLike) {
+    super("WebSocket carrier");
     if ("binaryType" in socket) socket.binaryType = "arraybuffer";
     socket.onmessage = (event) => this.inbox.push(event.data);
     socket.onerror = (error) => this.fail(error);
@@ -53,32 +49,8 @@ export class WebSocketRecordCarrier implements RecordCarrier {
     this.socket.send(record);
   }
 
-  onRecord(handler: RecordReader): () => void {
-    if (this.recordHandler) throw new Error("WebSocket carrier already has a reader");
-    this.recordHandler = handler;
-    return () => {
-      if (this.recordHandler === handler) this.recordHandler = null;
-    };
-  }
-
-  onClose(handler: (reason?: unknown) => void): () => void {
-    this.closeHandlers.add(handler);
-    return () => this.closeHandlers.delete(handler);
-  }
-
-  close(reason = "data endpoint closed"): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.inbox.close();
-    this.socket.close(1000, reason.slice(0, 123));
-  }
-
-  private fail(reason?: unknown): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.inbox.close();
-    this.socket.close(1000, "carrier failed");
-    for (const handler of this.closeHandlers) handler(reason);
+  protected closeCarrier(failed: boolean, reason = "data endpoint closed"): void {
+    this.socket.close(1000, failed ? "carrier failed" : reason.slice(0, 123));
   }
 }
 
