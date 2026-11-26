@@ -10,10 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
-use genehub_proto::{
-    ErrorCode, ExchangeResponseHead, RtcNegotiationRequest, RtcNegotiationResponse, TransportKind,
-};
-use tokio::sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, OwnedSemaphorePermit};
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::RTCDataChannel;
@@ -23,13 +20,12 @@ use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 
-use crate::dataplane::endpoint::{self, PeerAccess, PeerServices, ServerStream};
-use crate::dataplane::handshake;
+use crate::dataplane::endpoint::{self, PeerAccess, PeerServices};
 use crate::transport::admission::Admission;
 
 use super::{
-    DATA_CHANNEL_LABEL, MAX_RTC_PEERS, RTC_ADMISSION_LIFETIME, RTC_CHANNEL_QUEUE,
-    RTC_GATHER_TIMEOUT, RTC_HELLO_TIMEOUT, RTC_SIGNAL_BYTES,
+    DATA_CHANNEL_LABEL, RTC_ADMISSION_LIFETIME, RTC_CHANNEL_QUEUE, RTC_GATHER_TIMEOUT,
+    RTC_HELLO_TIMEOUT,
 };
 
 struct RtcPeer {
@@ -39,14 +35,9 @@ struct RtcPeer {
 
 type Registry = Arc<Mutex<HashMap<String, RtcPeer>>>;
 static RTC_PEERS: OnceLock<Registry> = OnceLock::new();
-static RTC_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 fn peers() -> &'static Registry {
     RTC_PEERS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
-}
-
-fn slots() -> &'static Arc<Semaphore> {
-    RTC_SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_RTC_PEERS)))
 }
 
 fn peer_connection_is_dead(state: RTCPeerConnectionState) -> bool {
@@ -56,50 +47,16 @@ fn peer_connection_is_dead(state: RTCPeerConnectionState) -> bool {
     )
 }
 
-pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    match negotiate(stream, services).await {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            tracing::debug!(%error, "RTC negotiation refused");
-            endpoint::send_error(
-                stream,
-                503,
-                ErrorCode::Unsupported,
-                "a direct RTC channel could not be established",
-            )
-            .await
-        }
-    }
-}
-
-async fn negotiate(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    let body = stream.read_body(RTC_SIGNAL_BYTES).await?;
-    let request: RtcNegotiationRequest =
-        serde_json::from_slice(&body).context("invalid RTC negotiation request")?;
-    if request.sdp.is_empty() || request.sdp.len() > RTC_SIGNAL_BYTES {
-        anyhow::bail!("invalid RTC offer size");
-    }
-    let slot = slots()
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| anyhow!("RTC peer limit reached"))?;
-
-    let capability_id = format!("rtc_{}", crate::devices::random_token());
-    let secret = crate::devices::random_token();
-    let admission = Admission::Rtc {
-        capability_id: capability_id.clone(),
-        secret: secret.clone(),
-        expires_at: Instant::now() + RTC_ADMISSION_LIFETIME,
-    };
-    let inherited = match services.access.logical_id.as_deref() {
-        Some(id) => services.state.logical_connections.access(id)?,
-        None => services.access.clone(),
-    };
+pub(super) async fn negotiate(
+    services: &PeerServices,
+    offer: String,
+    slot: OwnedSemaphorePermit,
+    admission: Admission,
+    capability_id: &str,
+) -> Result<(String, serde_json::Value)> {
+    let inherited = super::inherited_access(services)?;
     let state = services.state.clone();
-
-    let config_started = Instant::now();
-    let ice_servers = super::stun_urls(&super::ice_config(&services.state).await);
-    let config_ms = config_started.elapsed().as_millis() as u64;
+    let (ice_servers, config_ms) = super::gathering_config(services).await;
     let api = APIBuilder::new().build();
     let connection = Arc::new(
         api.new_peer_connection(RTCConfiguration {
@@ -116,7 +73,7 @@ async fn negotiate(stream: &mut ServerStream, services: &PeerServices) -> Result
     let authenticated = Arc::new(AtomicBool::new(false));
     let authenticated_for_channel = authenticated.clone();
     let connection_for_channel = Arc::downgrade(&connection);
-    let registry_key = capability_id.clone();
+    let registry_key = capability_id.to_owned();
     connection.on_data_channel(Box::new(move |channel: Arc<RTCDataChannel>| {
         let state = state.clone();
         let inherited = inherited.clone();
@@ -146,7 +103,7 @@ async fn negotiate(stream: &mut ServerStream, services: &PeerServices) -> Result
         })
     }));
 
-    let registry_key = capability_id.clone();
+    let registry_key = capability_id.to_owned();
     let connection_for_state = Arc::downgrade(&connection);
     connection.on_peer_connection_state_change(Box::new(move |state| {
         let registry_key = registry_key.clone();
@@ -163,7 +120,7 @@ async fn negotiate(stream: &mut ServerStream, services: &PeerServices) -> Result
     }));
 
     connection
-        .set_remote_description(RTCSessionDescription::offer(request.sdp)?)
+        .set_remote_description(RTCSessionDescription::offer(offer)?)
         .await?;
     let answer = connection.create_answer(None).await?;
     let gather_started = Instant::now();
@@ -177,13 +134,13 @@ async fn negotiate(stream: &mut ServerStream, services: &PeerServices) -> Result
         .ok_or_else(|| anyhow!("RTC answer was not created"))?;
 
     peers().lock().await.insert(
-        capability_id.clone(),
+        capability_id.to_owned(),
         RtcPeer {
             _connection: connection.clone(),
             _slot: slot,
         },
     );
-    let expiry_key = capability_id.clone();
+    let expiry_key = capability_id.to_owned();
     let expiry_connection = Arc::downgrade(&connection);
     let expiry_authenticated = authenticated.clone();
     tokio::spawn(async move {
@@ -192,21 +149,8 @@ async fn negotiate(stream: &mut ServerStream, services: &PeerServices) -> Result
             remove_and_close(&expiry_key, expiry_connection).await;
         }
     });
-    let response = serde_json::to_vec(&RtcNegotiationResponse {
-        sdp: local.sdp,
-        capability_id,
-        secret,
-    })?;
-    stream
-        .respond(&ExchangeResponseHead {
-            status: 200,
-            metadata: serde_json::json!({"rtcTiming": {"configMs": config_ms, "gatherMs": gather_ms}}),
-            body_length: Some(response.len() as u64),
-            error: None,
-        })
-        .await?;
-    stream.write(&response).await?;
-    stream.finish().await
+    let metadata = serde_json::json!({"rtcTiming": {"configMs": config_ms, "gatherMs": gather_ms}});
+    Ok((local.sdp, metadata))
 }
 
 fn attach_channel(
@@ -276,20 +220,7 @@ async fn serve_channel(
         }
         _ = closed.changed() => return Err(anyhow!("RTC data channel closed before hello")),
     };
-    let mut accepted = handshake::accept(
-        &state,
-        TransportKind::Forwarded,
-        admission.clone(),
-        &hello,
-        inherited.workspace_id.clone(),
-        inherited.workspace_handle.clone(),
-    )?;
-    // The short-lived RTC secret is a transport upgrade, not new authority.
-    // Preserve the authenticated base peer's device and workspace scope.
-    accepted.access = PeerAccess {
-        transport: TransportKind::Forwarded,
-        ..inherited
-    };
+    let accepted = super::accept_peer(&state, inherited, admission, &hello)?;
     channel
         .send(&Bytes::from(serde_json::to_vec(&accepted.welcome)?))
         .await?;
@@ -318,17 +249,17 @@ async fn serve_channel(
         endpoint::CarrierKind::Rtc,
     ));
 
-    tokio::select! {
-        result = &mut endpoint => result.context("RTC endpoint task stopped")??,
-        result = &mut writer => result.context("RTC writer task stopped")??,
-        _ = &mut forward => {},
-        _ = closed.changed() => {},
-    }
+    let result = tokio::select! {
+        result = &mut endpoint => result.context("RTC endpoint task stopped").flatten(),
+        result = &mut writer => result.context("RTC writer task stopped").flatten(),
+        _ = &mut forward => Ok(()),
+        _ = closed.changed() => Ok(()),
+    };
     endpoint.abort();
     writer.abort();
     forward.abort();
     let _ = channel.close().await;
-    Ok(())
+    result
 }
 
 async fn remove_and_close(registry_key: &str, connection: std::sync::Weak<RTCPeerConnection>) {

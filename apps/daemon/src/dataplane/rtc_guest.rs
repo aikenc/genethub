@@ -5,72 +5,30 @@
 //! has to send before it is anything but a stranger — is decided here, exactly
 //! as it is there, because none of it is knowledge the shell has.
 
-use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
-use genehub_proto::{
-    ErrorCode, ExchangeResponseHead, RtcNegotiationRequest, RtcNegotiationResponse, TransportKind,
-};
 use genet_wasi::rtc::{Config, Session, State};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::OwnedSemaphorePermit;
 
-use crate::dataplane::endpoint::{self, PeerAccess, PeerServices, ServerStream};
-use crate::dataplane::handshake;
+use crate::dataplane::endpoint::{self, PeerAccess, PeerServices};
 use crate::transport::admission::Admission;
 
 use super::{
-    DATA_CHANNEL_LABEL, MAX_RTC_PEERS, RTC_ADMISSION_LIFETIME, RTC_CHANNEL_QUEUE,
-    RTC_GATHER_TIMEOUT, RTC_HELLO_TIMEOUT, RTC_SIGNAL_BYTES,
+    DATA_CHANNEL_LABEL, RTC_ADMISSION_LIFETIME, RTC_CHANNEL_QUEUE, RTC_GATHER_TIMEOUT,
+    RTC_HELLO_TIMEOUT,
 };
 
-static RTC_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-
-fn slots() -> &'static Arc<Semaphore> {
-    RTC_SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_RTC_PEERS)))
-}
-
-pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    match negotiate(stream, services).await {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            tracing::debug!(%error, "RTC negotiation refused");
-            endpoint::send_error(
-                stream,
-                503,
-                ErrorCode::Unsupported,
-                "a direct RTC channel could not be established",
-            )
-            .await
-        }
-    }
-}
-
-async fn negotiate(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    let body = stream.read_body(RTC_SIGNAL_BYTES).await?;
-    let request: RtcNegotiationRequest =
-        serde_json::from_slice(&body).context("invalid RTC negotiation request")?;
-    if request.sdp.is_empty() || request.sdp.len() > RTC_SIGNAL_BYTES {
-        anyhow::bail!("invalid RTC offer size");
-    }
-    let slot = slots()
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| anyhow!("RTC peer limit reached"))?;
-
-    let capability_id = format!("rtc_{}", crate::devices::random_token());
-    let secret = crate::devices::random_token();
-    let admission = Admission::Rtc {
-        capability_id: capability_id.clone(),
-        secret: secret.clone(),
-        expires_at: Instant::now() + RTC_ADMISSION_LIFETIME,
-    };
-
-    let config_started = Instant::now();
-    let ice_servers = super::stun_urls(&super::ice_config(&services.state).await);
-    let config_ms = config_started.elapsed().as_millis() as u64;
+pub(super) async fn negotiate(
+    services: &PeerServices,
+    offer: String,
+    slot: OwnedSemaphorePermit,
+    admission: Admission,
+    _capability_id: &str,
+) -> Result<(String, serde_json::Value)> {
+    let (ice_servers, config_ms) = super::gathering_config(services).await;
     let session = Session::accept(
-        &request.sdp,
+        &offer,
         &Config {
             ice_servers,
             channel_label: DATA_CHANNEL_LABEL.to_string(),
@@ -88,31 +46,15 @@ async fn negotiate(stream: &mut ServerStream, services: &PeerServices) -> Result
     let answer_ms = answer_started.elapsed().as_millis() as u64;
 
     let state = services.state.clone();
-    let inherited = match services.access.logical_id.as_deref() {
-        Some(id) => services.state.logical_connections.access(id)?,
-        None => services.access.clone(),
-    };
+    let inherited = super::inherited_access(services)?;
     tokio::spawn(async move {
         if let Err(error) = serve(session, slot, state, inherited, admission).await {
             tracing::debug!(%error, "RTC data channel stopped");
         }
     });
 
-    let response = serde_json::to_vec(&RtcNegotiationResponse {
-        sdp,
-        capability_id,
-        secret,
-    })?;
-    stream
-        .respond(&ExchangeResponseHead {
-            status: 200,
-            metadata: serde_json::json!({"rtcTiming": {"configMs": config_ms, "answerMs": answer_ms}}),
-            body_length: Some(response.len() as u64),
-            error: None,
-        })
-        .await?;
-    stream.write(&response).await?;
-    stream.finish().await
+    let metadata = serde_json::json!({"rtcTiming": {"configMs": config_ms, "answerMs": answer_ms}});
+    Ok((sdp, metadata))
 }
 
 async fn wait_until_open(session: &Session, patience: std::time::Duration) -> Result<()> {
@@ -148,20 +90,7 @@ async fn serve(
         .map_err(|_| anyhow!("RTC peer hello timed out"))?
         .ok_or_else(|| anyhow!("RTC data channel closed before hello"))?;
 
-    let mut accepted = handshake::accept(
-        &state,
-        TransportKind::Forwarded,
-        admission,
-        &hello,
-        inherited.workspace_id.clone(),
-        inherited.workspace_handle.clone(),
-    )?;
-    // The short-lived RTC secret is a transport upgrade, not new authority.
-    // Preserve the authenticated base peer's device and workspace scope.
-    accepted.access = PeerAccess {
-        transport: TransportKind::Forwarded,
-        ..inherited
-    };
+    let accepted = super::accept_peer(&state, inherited, admission, &hello)?;
     session.send(&serde_json::to_vec(&accepted.welcome)?)?;
 
     let (inbound, outbound, carrier) = endpoint::carrier_channels();
@@ -173,12 +102,12 @@ async fn serve(
         endpoint::CarrierKind::Rtc,
     ));
     let carried = carry(&session, inbound, outbound);
-    tokio::select! {
-        result = &mut endpoint => result.context("RTC endpoint task stopped")??,
-        result = carried => result?,
-    }
+    let result = tokio::select! {
+        result = &mut endpoint => result.context("RTC endpoint task stopped").flatten(),
+        result = carried => result,
+    };
     endpoint.abort();
-    Ok(())
+    result
 }
 
 /// Moves records between the channel and the endpoint until one of them ends.

@@ -12,7 +12,20 @@
 //! here, so "how long may a stranger hold a slot" has one answer per product
 //! rather than one per build.
 
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Context, Result};
+use genehub_proto::{
+    ErrorCode, ExchangeResponseHead, RtcNegotiationRequest, RtcNegotiationResponse, TransportKind,
+};
+use tokio::sync::Semaphore;
+
+use super::{
+    endpoint::{self, PeerAccess, PeerServices, ServerStream},
+    handshake,
+};
+use crate::{state::Shared, transport::admission::Admission};
 
 /// The largest signalling body either side will read: an offer is a page of
 /// SDP, not a payload.
@@ -55,7 +68,104 @@ mod carrier;
 #[path = "rtc_guest.rs"]
 mod carrier;
 
-pub(crate) use carrier::handle;
+static RTC_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+async fn negotiate(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
+    let request: RtcNegotiationRequest =
+        serde_json::from_slice(&stream.read_body(RTC_SIGNAL_BYTES).await?)
+            .context("invalid RTC negotiation request")?;
+    anyhow::ensure!(
+        !request.sdp.is_empty() && request.sdp.len() <= RTC_SIGNAL_BYTES,
+        "invalid RTC offer size"
+    );
+    let slot = RTC_SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(MAX_RTC_PEERS)))
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| anyhow!("RTC peer limit reached"))?;
+    let capability_id = format!("rtc_{}", crate::devices::random_token());
+    let secret = crate::devices::random_token();
+    let admission = Admission::Rtc {
+        capability_id: capability_id.clone(),
+        secret: secret.clone(),
+        expires_at: Instant::now() + RTC_ADMISSION_LIFETIME,
+    };
+    let (sdp, metadata) =
+        carrier::negotiate(services, request.sdp, slot, admission, &capability_id).await?;
+    let answer = RtcNegotiationResponse {
+        sdp,
+        capability_id,
+        secret,
+    };
+    respond(stream, serde_json::to_vec(&answer)?, metadata).await
+}
+
+pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
+    let result = negotiate(stream, services).await;
+    if let Err(error) = result {
+        tracing::debug!(%error, "RTC negotiation refused");
+        return endpoint::send_error(
+            stream,
+            503,
+            ErrorCode::Unsupported,
+            "a direct RTC channel could not be established",
+        )
+        .await;
+    }
+    Ok(())
+}
+
+fn inherited_access(services: &PeerServices) -> Result<PeerAccess> {
+    match services.access.logical_id.as_deref() {
+        Some(id) => services.state.logical_connections.access(id),
+        None => Ok(services.access.clone()),
+    }
+}
+
+fn accept_peer(
+    state: &Shared,
+    inherited: PeerAccess,
+    admission: Admission,
+    hello: &[u8],
+) -> Result<handshake::AcceptedPeer> {
+    let mut peer = handshake::accept(
+        state,
+        TransportKind::Forwarded,
+        admission,
+        hello,
+        inherited.workspace_id.clone(),
+        inherited.workspace_handle.clone(),
+    )?;
+    // The short-lived secret upgrades transport without widening the original authority.
+    peer.access = PeerAccess {
+        transport: TransportKind::Forwarded,
+        ..inherited
+    };
+    Ok(peer)
+}
+
+async fn gathering_config(services: &PeerServices) -> (Vec<String>, u64) {
+    let started = Instant::now();
+    let ice = stun_urls(&ice_config(&services.state).await);
+    (ice, started.elapsed().as_millis() as u64)
+}
+
+async fn respond(
+    stream: &mut ServerStream,
+    body: Vec<u8>,
+    metadata: serde_json::Value,
+) -> Result<()> {
+    stream
+        .respond(&ExchangeResponseHead {
+            status: 200,
+            metadata,
+            body_length: Some(body.len() as u64),
+            error: None,
+        })
+        .await?;
+    stream.write(&body).await?;
+    stream.finish().await
+}
 
 /// Channel-selected STUN, or explicit self-hosted local configuration. No public
 /// third-party server is silently substituted when configuration is unavailable.
@@ -107,14 +217,5 @@ pub(super) async fn config_handle(
     let body = serde_json::to_vec(
         &serde_json::json!({"version":1,"iceServers":stun_urls(&value).into_iter().map(|url|serde_json::json!({"urls":[url]})).collect::<Vec<_>>()}),
     )?;
-    stream
-        .respond(&genehub_proto::ExchangeResponseHead {
-            status: 200,
-            metadata: serde_json::Value::Null,
-            body_length: Some(body.len() as u64),
-            error: None,
-        })
-        .await?;
-    stream.write(&body).await?;
-    stream.finish().await
+    respond(stream, body, serde_json::Value::Null).await
 }
