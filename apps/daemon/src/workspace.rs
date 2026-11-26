@@ -1366,27 +1366,12 @@ fn removal_ids(
 /// termination covers it, so members added after a termination are covered
 /// too. A removed ancestor no longer covers anything.
 pub(crate) fn lineage(config: &Config, id: &str) -> Vec<(String, PathBuf)> {
-    let mut lineage = Vec::new();
-    let mut current = id;
-    while lineage.len() <= config.agent_spaces.len() {
-        let Some(entry) = workspace_entry(config, current) else {
-            break;
-        };
-        if !lineage.is_empty() && entry.removed {
-            break;
-        }
-        lineage.push((current.to_owned(), entry.root.clone()));
-        let Some(parent) = config
-            .agent_spaces
-            .iter()
-            .find(|space| space.workspace_id == current)
-            .and_then(|space| space.parent_workspace_id.as_deref())
-        else {
-            break;
-        };
-        current = parent;
-    }
-    lineage
+    crate::agent_space::ancestors(&config.agent_spaces, id)
+        .take(config.agent_spaces.len() + 1).enumerate()
+        .map_while(|(index, (id, _))| {
+            let entry = workspace_entry(config, id)?;
+            (index == 0 || !entry.removed).then(|| (id.to_owned(), entry.root.clone()))
+        }).collect()
 }
 
 /// The nearest Space in `lineage` the user terminated, and when.
@@ -1463,32 +1448,21 @@ fn apply_termination(
 
 /// Describe the current registration and its tree health from the same lookup.
 fn apply_agent_space(info: &mut WorkspaceInfo, config: &Config) {
-    let Some(space) = config.agent_spaces.iter().find(|space| space.workspace_id == info.id) else {
-        return;
-    };
-    // The retired builder no longer contributes a lock digest; the tree shape
-    // is still checked so a cycle or missing parent remains visible.
+    let mut chain = crate::agent_space::ancestors(&config.agent_spaces, &info.id);
+    let Some((mut root_id, Some(space))) = chain.next() else { return; };
     let mut reasons = Vec::new();
-    let mut seen = HashSet::new();
-    let mut cursor = space;
-    let root_id = loop {
-        if !seen.insert(cursor.workspace_id.as_str()) {
-            reasons.push("cycle: AgentSpace Parent relationship contains a cycle".to_string());
-            break cursor.workspace_id.as_str();
+    let mut seen = HashSet::from([root_id]);
+    for (id, parent) in chain {
+        if parent.is_none() {
+            reasons.push(format!("missingParent: {id}"));
+            break;
         }
-        let Some(parent_id) = cursor.parent_workspace_id.as_deref() else {
-            break cursor.workspace_id.as_str();
-        };
-        let Some(parent) = config
-            .agent_spaces
-            .iter()
-            .find(|candidate| candidate.workspace_id == parent_id)
-        else {
-            reasons.push(format!("missingParent: {parent_id}"));
-            break cursor.workspace_id.as_str();
-        };
-        cursor = parent;
-    };
+        root_id = id;
+        if !seen.insert(id) {
+            reasons.push("cycle: AgentSpace Parent relationship contains a cycle".to_string());
+            break;
+        }
+    }
     if !config.workspaces.iter().any(|workspace| workspace.id == root_id && !workspace.removed) {
         reasons.push(format!("missingProjectRoot: {root_id}"));
     }

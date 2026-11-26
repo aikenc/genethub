@@ -246,21 +246,15 @@ pub fn check_tree(registry: &[AgentSpaceEntry], proposed: &AgentSpaceEntry) -> R
     // Walking up from the proposed parent must terminate at a root without
     // passing through this Space. A cycle would leave ownership, project
     // scope and the scheduling boundary all unanswerable.
-    let mut cursor = Some(parent);
-    let mut depth = 0usize;
-    while let Some(space) = cursor {
-        depth += 1;
-        if depth > MAX_TREE_DEPTH {
+    for (depth, (id, _)) in ancestors(registry, &parent.workspace_id)
+        .take_while(|(_, entry)| entry.is_some()).enumerate()
+    {
+        if depth >= MAX_TREE_DEPTH {
             bail!("the AgentSpace tree is deeper than {MAX_TREE_DEPTH} levels");
         }
-        if space.workspace_id == workspace_id {
+        if id == workspace_id {
             bail!("this parent would create a cycle in the AgentSpace tree");
         }
-        cursor = space.parent_workspace_id.as_deref().and_then(|id| {
-            registry
-                .iter()
-                .find(|candidate| candidate.workspace_id == id)
-        });
     }
 
     check_same_project(registry, proposed, has_children)
@@ -302,18 +296,19 @@ fn check_same_project(
 /// belongs to. Falls back to the Space itself when the chain is broken, so a
 /// malformed registry compares unequal instead of silently matching.
 pub fn project_root(registry: &[AgentSpaceEntry], workspace_id: &str) -> String {
-    let mut current = workspace_id.to_string();
-    for _ in 0..MAX_TREE_DEPTH {
-        let Some(parent) = registry
-            .iter()
-            .find(|space| space.workspace_id == current)
-            .and_then(|space| space.parent_workspace_id.clone())
-        else {
-            return current;
-        };
-        current = parent;
-    }
-    current
+    ancestors(registry, workspace_id).take(MAX_TREE_DEPTH + 1).last()
+        .map_or(workspace_id, |(id, _)| id).to_owned()
+}
+
+/// Visit leaf to root and report a missing registration as the final entry.
+/// Callers bound the walk or detect cycles according to their policy.
+pub(crate) fn ancestors<'a>(
+    registry: &'a [AgentSpaceEntry], id: &'a str,
+) -> impl Iterator<Item = (&'a str, Option<&'a AgentSpaceEntry>)> {
+    let entry = |id| (id, registry.iter().find(|space| space.workspace_id == id));
+    std::iter::successors(Some(entry(id)), move |(_, current)| {
+        (*current)?.parent_workspace_id.as_deref().map(entry)
+    })
 }
 
 /// The Workers one Executor may dispatch to.
