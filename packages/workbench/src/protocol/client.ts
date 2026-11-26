@@ -37,7 +37,7 @@ import {
   type RtcDataLink,
   type RtcPhase,
 } from "../dataplane";
-import { deferred } from "../dataplane/deferred";
+import { deferred, raceDeadline } from "../dataplane/deferred";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncPart, confirmSyncBase, decodeSyncBatch, isBulkRead, MAX_SYNC_MESSAGE_BYTES, scopeValue } from "./sync";
 import {
@@ -2080,21 +2080,9 @@ export function withTimeout<T>(
   message: string,
   expired?: () => void,
 ): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      expired?.();
-      reject(new ClientRequestTimeoutError(message));
-    }, timeoutMs);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error: unknown) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
+  return raceDeadline(promise, timeoutMs, () => {
+    expired?.();
+    return new ClientRequestTimeoutError(message);
   });
 }
 

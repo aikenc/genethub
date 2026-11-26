@@ -7,3 +7,23 @@ export function deferred<T>() {
   });
   return { promise, resolve, reject };
 }
+
+export function raceDeadline<T>(
+  promise: Promise<T>, timeoutMs: number, onTimeout: () => Error,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(onTimeout());
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}

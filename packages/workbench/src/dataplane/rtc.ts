@@ -1,3 +1,4 @@
+import { raceDeadline } from "./deferred";
 import { MessageRecordCarrier } from "./record-inbox";
 import type {
   PeerWelcome,
@@ -502,20 +503,8 @@ function withDeadline<T>(
   message: string,
   expired?: () => void,
 ): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      expired?.();
-      reject(new Error(message));
-    }, timeoutMs);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error: unknown) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
+  return raceDeadline(promise, timeoutMs, () => {
+    expired?.();
+    return new Error(message);
   });
 }
