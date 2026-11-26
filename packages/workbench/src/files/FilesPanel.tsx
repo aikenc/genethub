@@ -1,12 +1,15 @@
 import type { FileNode } from "@genehub/proto";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useState } from "react";
 
 import { warnOp } from "../session/op-log";
 import { currentWorkspace, useWorkbench } from "../session/store";
 import { fileTreeFromSync } from "../protocol/sync";
-import { FileTree } from "./FileTree";
+import type { Client } from "../protocol/client";
+import { FileTree, fileTreeQuery, useFileTree } from "./FileTree";
 
 type Clipboard = {
+  client: Client;
+  workspaceId: string;
   mode: "copy" | "cut";
   items: Array<{ path: string; name: string }>;
 };
@@ -17,68 +20,26 @@ type SelectIntent = "copy" | "cut" | "delete";
 export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const { client, activeSessionId, openPreviewFloat } = useWorkbench();
   const activeWorkspaceId = useWorkbench(state => workspaceId ?? currentWorkspace(state));
-  const [views, setViews] = useState<{
-    client: typeof client; workspace: string; scopes: ReadonlyMap<string | null, FileNode>;
-  }>();
-  const scoped = views?.client === client && views?.workspace === activeWorkspaceId ? views.scopes : undefined;
-  const tree = useMemo(() => {
-    let root = scoped?.get(null);
-    if (!root || !scoped) return null;
-    const branches = [...scoped.entries()].filter(([path]) => path !== null)
-      .sort(([a], [b]) => a!.length - b!.length);
-    for (const [path, branch] of branches) root = graft(root, path!, branch);
-    return root;
-  }, [scoped]);
-  const owner = useRef({ client, workspace: activeWorkspaceId });
-  owner.current = { client, workspace: activeWorkspaceId };
   const [viewError, setViewError] = useState<string | null>(null);
+  const source = { client, workspaceId: activeWorkspaceId ?? "", report: setViewError };
+  const tree = useFileTree(source, null);
   const [focusPath, setFocusPath] = useState<string | null>(null);
   const [focusIsDir, setFocusIsDir] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [clipboard, setClipboard] = useState<Clipboard | null>(null);
+  const [savedClipboard, setClipboard] = useState<Clipboard | null>(null);
+  const clipboard = savedClipboard?.client === client && savedClipboard.workspaceId === activeWorkspaceId
+    ? savedClipboard : null;
   const [creating, setCreating] = useState(false);
   const [newFolderName, setNewFolderName] = useState("新建文件夹");
   const [selectIntent, setSelectIntent] = useState<SelectIntent | null>(null);
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
-  const accept = useCallback((path: string | null, subtree: FileNode) => {
-    if (!activeWorkspaceId || owner.current.client !== client || owner.current.workspace !== activeWorkspaceId) return;
-    setViews(previous => {
-      const scopes = new Map(previous?.client === client && previous.workspace === activeWorkspaceId ? previous.scopes : []);
-      scopes.set(path, subtree);
-      return { client, workspace: activeWorkspaceId, scopes };
-    });
-    setViewError(null);
-  }, [client, activeWorkspaceId]);
-
-  const observe = useCallback((path: string | null) => {
-    if (!client || !activeWorkspaceId) return;
-    const stop = client.watchScope("file-tree", {
-      query: { workspaceId: activeWorkspaceId, path, depth: 1 },
-      onError: problem => {
-        if (owner.current.client === client && owner.current.workspace === activeWorkspaceId) setViewError(problem);
-      },
-    }).subscribe(objects => accept(path, fileTreeFromSync(objects)));
-    return () => {
-      stop();
-      setViews(previous => {
-        if (previous?.client !== client || previous.workspace !== activeWorkspaceId || !previous.scopes.has(path)) return previous;
-        const scopes = new Map(previous.scopes);
-        scopes.delete(path);
-        return { ...previous, scopes };
-      });
-    };
-  }, [client, activeWorkspaceId, accept]);
-
-  useEffect(() => observe(null), [observe]);
-
   const refresh = async () => {
     if (!client || !activeWorkspaceId || refreshing) return;
     setRefreshing(true);
     try {
-      const objects = await client.readScope("file-tree", { workspaceId: activeWorkspaceId, path: null, depth: 1 });
-      accept(null, fileTreeFromSync(objects));
+      await client.watchScope("file-tree", { query: fileTreeQuery(activeWorkspaceId, null) }).refresh();
     } catch (cause) {
       setViewError(String(cause));
     } finally {
@@ -171,10 +132,17 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     }
     const moveSource = clipboard.mode === "cut";
     await run("file.edit", async () => {
+      const query = fileTreeQuery(activeWorkspaceId!, directory);
+      const snapshot = client!.watchScope("file-tree", { query }).snapshot();
+      const destination = tree?.path === directory ? tree
+        : fileTreeFromSync(snapshot ?? await client!.readScope("file-tree", query));
+      if (destination.path !== directory) throw new Error("文件树未返回目标文件夹");
+      const taken = new Set(destination.children?.map(child => child.name.toLowerCase()));
       let lastPath: string | null = null;
       for (const item of clipboard.items) {
-        const to = uniqueChildPath(directory, item.name, tree);
+        const to = uniqueChildPath(directory, item.name, taken);
         await client!.act("file.edit", { kind: "transfer", workspaceId: activeWorkspaceId!, from: item.path, to, moveSource });
+        taken.add(baseName(to).toLowerCase());
         lastPath = to;
       }
       if (clipboard.mode === "cut") {
@@ -194,8 +162,9 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     }
     const paths = [...checked];
     if (selectIntent === "copy" || selectIntent === "cut") {
+      if (!client || !activeWorkspaceId) return;
       setClipboard({
-        mode: selectIntent,
+        client, workspaceId: activeWorkspaceId, mode: selectIntent,
         items: paths.map((path) => ({ path, name: baseName(path) })),
       });
       cancelSelect();
@@ -367,7 +336,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
             checked={checked}
             selecting={selecting}
             onOpen={open}
-            observe={observe}
+            source={source}
             onActivate={activate}
             onToggle={toggleChecked}
           />
@@ -393,9 +362,7 @@ function baseName(path: string): string {
   return index < 0 ? path : path.slice(index + 1);
 }
 
-function uniqueChildPath(directory: string, name: string, tree: FileNode | null): string {
-  const taken = new Set<string>();
-  collectNamesUnder(tree, directory, taken);
+function uniqueChildPath(directory: string, name: string, taken: ReadonlySet<string>): string {
   if (!taken.has(name.toLowerCase())) return joinPath(directory, name);
   const dot = name.lastIndexOf(".");
   const stem = dot > 0 ? name.slice(0, dot) : name;
@@ -405,20 +372,4 @@ function uniqueChildPath(directory: string, name: string, tree: FileNode | null)
     if (!taken.has(candidate.toLowerCase())) return joinPath(directory, candidate);
   }
   return joinPath(directory, `${stem}-${Date.now()}${ext}`);
-}
-
-function collectNamesUnder(node: FileNode | null, directory: string, taken: Set<string>) {
-  if (!node) return;
-  if (node.path === directory) {
-    for (const child of node.children ?? []) taken.add(child.name.toLowerCase());
-    return;
-  }
-  for (const child of node.children ?? []) collectNamesUnder(child, directory, taken);
-}
-
-
-function graft(tree: FileNode, path: string, subtree: FileNode): FileNode {
-  if (tree.path === path) return subtree;
-  if (!tree.children) return tree;
-  return { ...tree, children: tree.children.map((child) => graft(child, path, subtree)) };
 }

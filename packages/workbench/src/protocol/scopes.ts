@@ -1,11 +1,12 @@
 import type { BlobPayload, BlobRef, CatalogSessionRow, RoundLayer, RoundSummary, RoundTrunk, SessionPageRequest, SessionPageResult, SessionSummary, TrunkLocator } from "@genehub/proto";
-import type { RegisteredViews } from "@genehub/proto/sync-types";
+import type { RegisteredRawScope, RegisteredViews } from "@genehub/proto/sync-types";
 import type { MachineSummary } from "../workspace/directory";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { readBlobs, type ActionArgs, type Client, type RegisteredAction } from "./client";
 import { reconcileScopeObject, sourceRecords, type ScopeCache } from "./scope-cache";
 
-type Scope = keyof RegisteredViews;
+type Scope = keyof RegisteredViews | RegisteredRawScope;
+type ScopeQuery<Name extends Scope> = Name extends keyof RegisteredViews ? RegisteredViews[Name]["query"] : unknown;
 
 const subscribeVisibility = (change: () => void) => {
   document.addEventListener("visibilitychange", change);
@@ -23,7 +24,7 @@ const absent = {
 };
 
 export function useScope<Name extends Scope>(
-  client: Client | null, name: Name, query?: RegisteredViews[Name]["query"], onError?: (message: string) => void,
+  client: Client | null, name: Name, query?: ScopeQuery<Name>, onError?: (message: string) => void,
 ) {
   const key = JSON.stringify(query ?? null);
   const subscription = useMemo(() => client?.watchScope(name, { query: JSON.parse(key), onError }) ?? absent, [client, name, key, onError]);

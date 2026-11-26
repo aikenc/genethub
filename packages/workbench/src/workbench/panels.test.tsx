@@ -290,7 +290,9 @@ describe("the files panel", () => {
   it("creates copies and deletes paths through the light file manager", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     const { client, calls } = stubDaemon({
-      "file.tree": () => ({
+      "file.tree": ({ path }: ScopeFixture["payload"] & { path?: string }) => path === "r_demo/docs"
+        ? { type: "fileTree", data: { name: "docs", path, isDir: true, children: [] } }
+        : ({
         type: "fileTree",
         data: {
           name: "demo",
@@ -416,9 +418,33 @@ describe("the files panel", () => {
     expect(screen.getByText(/单个预览上限 64 MiB/)).toBeInTheDocument();
   });
 
+  it("keeps cut paths bound to their original workspace", async () => {
+    const { client, calls } = stubDaemon({
+      "file.tree": () => ({
+        type: "fileTree",
+        data: {
+          name: "demo", path: "r_demo", isDir: true,
+          children: [{ name: "notes.md", path: "r_demo/notes.md", isDir: false }],
+        },
+      }),
+    });
+    install(client);
+    const { rerender } = render(<FilesPanel workspaceId="w1" />);
+    await screen.findByText("notes.md");
+    await userEvent.click(screen.getByRole("button", { name: "剪切" }));
+    await userEvent.click(screen.getByText("notes.md"));
+    await userEvent.click(screen.getByRole("button", { name: "确认剪切" }));
+    expect(screen.getByRole("button", { name: "粘贴" })).toBeEnabled();
+
+    rerender(<FilesPanel workspaceId="w2" />);
+    await screen.findByText("notes.md");
+    expect(screen.getByRole("button", { name: "粘贴" })).toBeDisabled();
+    expect(calls.some(call => call.type === "file.edit")).toBe(false);
+  });
+
   it("refreshes the root without requiring a page reload", async () => {
     let roots = 0;
-    const { client } = stubDaemon({
+    const { client, calls } = stubDaemon({
       "file.tree": () => {
         roots += 1;
         return {
@@ -443,6 +469,7 @@ describe("the files panel", () => {
     expect(await screen.findByText("after.md")).toBeInTheDocument();
     expect(screen.queryByText("before.md")).toBeNull();
     expect(roots).toBe(2);
+    expect(calls.filter(call => call.type === "file.tree")).toHaveLength(1);
   });
 });
 

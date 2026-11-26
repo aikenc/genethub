@@ -1,5 +1,40 @@
 import type { FileNode } from "@genehub/proto";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import type { Client } from "../protocol/client";
+import { useScope } from "../protocol/scopes";
+import { fileTreeFromSync } from "../protocol/sync";
+
+export const fileTreeQuery = (workspaceId: string, path: string | null) => ({ workspaceId, path, depth: 1 });
+
+type FileTreeSource = { client: Client | null; workspaceId: string; report(problem: string | null): void };
+
+export function useFileTree({ client, workspaceId, report }: FileTreeSource, path: string | null) {
+  const objects = useScope(workspaceId ? client : null, "file-tree", fileTreeQuery(workspaceId, path), report);
+  const decoded = useMemo(() => {
+    if (!objects) return { tree: null, problem: null };
+    try {
+      const tree = fileTreeFromSync(objects);
+      if (path !== null && tree.path !== path) throw new Error("file view answered for another path");
+      return { tree, problem: null };
+    } catch (error) {
+      return { tree: null, problem: String(error) };
+    }
+  }, [objects, path]);
+  useEffect(() => {
+    if (objects) report(decoded.problem);
+  }, [objects, decoded, report]);
+  return decoded.tree;
+}
+
+type TreeControls = {
+  selected?: string | null;
+  checked?: ReadonlySet<string>;
+  selecting: boolean;
+  onOpen(path: string): void;
+  /** Normal-mode focus for paste / new-folder targets (folders and files). */
+  onActivate?(path: string, node: FileNode): void;
+  onToggle?(path: string): void;
+};
 
 /**
  * The project tree.
@@ -11,26 +46,10 @@ import { useEffect, useState } from "react";
  * In `selecting` mode, row clicks toggle membership instead of opening a file,
  * so copy/cut/delete never race the Preview float.
  */
-export function FileTree({
-  root,
-  selected,
-  checked,
-  selecting = false,
-  onOpen,
-  observe,
-  onActivate,
-  onToggle,
-}: {
+export function FileTree({ root, source, ...controls }: {
   root: FileNode;
-  selected?: string | null;
-  checked?: ReadonlySet<string>;
-  selecting?: boolean;
-  onOpen(path: string): void;
-  observe(path: string): (() => void) | undefined;
-  /** Normal-mode focus for paste / new-folder targets (folders and files). */
-  onActivate?(path: string, node: FileNode): void;
-  onToggle?(path: string): void;
-}) {
+  source: FileTreeSource;
+} & TreeControls) {
   return (
     <ul className="select-none text-sm" role="tree" aria-label="文件树">
       {(root.children ?? []).map((child) => (
@@ -38,48 +57,21 @@ export function FileTree({
           key={child.path}
           node={child}
           depth={0}
-          selected={selected ?? null}
-          checked={checked}
-          selecting={selecting}
-          onOpen={onOpen}
-          observe={observe}
-          onActivate={onActivate}
-          onToggle={onToggle}
+          source={source}
+          {...controls}
         />
       ))}
     </ul>
   );
 }
 
-function Node({
-  node,
-  depth,
-  selected,
-  checked,
-  selecting,
-  onOpen,
-  observe,
-  onActivate,
-  onToggle,
-}: {
-  node: FileNode;
-  depth: number;
-  selected: string | null;
-  checked?: ReadonlySet<string>;
-  selecting: boolean;
-  onOpen(path: string): void;
-  observe(path: string): (() => void) | undefined;
-  onActivate?(path: string, node: FileNode): void;
-  onToggle?(path: string): void;
-}) {
+type TreeNodeProps = { node: FileNode; depth: number; source: FileTreeSource } & TreeControls;
+
+function Node({ node, depth, source, ...controls }: TreeNodeProps) {
+  const { selected, checked, selecting, onOpen, onActivate, onToggle } = controls;
   const [open, setOpen] = useState(false);
-  const children = node.children;
   const isChecked = checked?.has(node.path) ?? false;
   const highlighted = selecting ? isChecked : selected === node.path;
-
-  useEffect(() => {
-    if (node.isDir && open) return observe(node.path);
-  }, [node.isDir, node.path, observe, open]);
 
   return (
     <li role="none">
@@ -140,28 +132,19 @@ function Node({
         </button>
       </div>
 
-      {node.isDir && open ? (
-        children === undefined ? (
-          <p className="py-1 pl-8 text-xs text-muted">载入中…</p>
-        ) : (
-          <ul role="group">
-            {children.map((child) => (
-              <Node
-                key={child.path}
-                node={child}
-                depth={depth + 1}
-                selected={selected}
-                checked={checked}
-                selecting={selecting}
-                onOpen={onOpen}
-                observe={observe}
-                onActivate={onActivate}
-                onToggle={onToggle}
-              />
-            ))}
-          </ul>
-        )
-      ) : null}
+      {node.isDir && open ? <FolderChildren node={node} depth={depth} source={source} {...controls} /> : null}
     </li>
+  );
+}
+
+function FolderChildren({ node, depth, source, ...controls }: TreeNodeProps) {
+  const branch = useFileTree(source, node.path);
+  const children = branch?.children ?? node.children;
+  return children ? (
+    <ul role="group">
+      {children.map(child => <Node key={child.path} node={child} depth={depth + 1} source={source} {...controls} />)}
+    </ul>
+  ) : (
+    <p className="py-1 pl-8 text-xs text-muted">载入中…</p>
   );
 }
