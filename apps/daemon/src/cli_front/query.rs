@@ -15,17 +15,8 @@ use super::output::{self, CliFailure, CLI_SCHEMA};
 use super::rpc::{ConnectError, Refusal, Rpc, RpcError};
 use super::target::{Routing, Selection};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Query {
-    Schema { command: Option<String> },
-    Context,
-    Capabilities,
-    SessionList(SessionListArguments),
-}
-
 pub async fn run(args: &[String], selection: &Selection) -> i32 {
-    async { execute(parse(args)?, selection).await }
-        .await
+    execute(args, selection).await
         .map(|(kind, data)| output::succeed(kind, data))
         .unwrap_or_else(output::fail)
 }
@@ -67,21 +58,7 @@ pub(super) fn help(args: &[String]) -> Option<i32> {
     ))
 }
 
-fn parse(args: &[String]) -> Result<Query, CliFailure> {
-    match args {
-        [command, rest @ ..] if command == "schema" => parse_schema(rest),
-        [command] if command == "context" => Ok(Query::Context),
-        [command] if command == "capabilities" => Ok(Query::Capabilities),
-        [command, verb, rest @ ..] if command == "session" && verb == "list" => {
-            parse_session_list(rest)
-        }
-        _ => Err(CliFailure::invalid_args(
-            "use genet schema to find the command and accepted arguments",
-        )),
-    }
-}
-
-fn parse_schema(args: &[String]) -> Result<Query, CliFailure> {
+fn parse_schema(args: &[String]) -> Result<Option<String>, CliFailure> {
     let command = match args {
         [] => None,
         [one] => Some(one.clone()),
@@ -95,7 +72,7 @@ fn parse_schema(args: &[String]) -> Result<Query, CliFailure> {
             )));
         }
     }
-    Ok(Query::Schema { command })
+    Ok(command)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
@@ -112,7 +89,7 @@ struct SessionListArguments {
     cursor: Option<String>,
 }
 
-fn parse_session_list(words: &[String]) -> Result<Query, CliFailure> {
+fn parse_session_list(words: &[String]) -> Result<SessionListArguments, CliFailure> {
     let mut args: SessionListArguments = super::generic::command_arguments("session.list", words)?;
     if std::collections::HashSet::<_>::from_iter(&args.workspace_ids).len()
         != args.workspace_ids.len()
@@ -149,7 +126,7 @@ fn parse_session_list(words: &[String]) -> Result<Query, CliFailure> {
                 "--since combines only with --workspace, --include-archived and --lean",
             ));
         }
-        return Ok(Query::SessionList(args));
+        return Ok(args);
     }
     if args.workspace_ids.len() > 1 {
         return Err(CliFailure::invalid_args(
@@ -162,24 +139,24 @@ fn parse_session_list(words: &[String]) -> Result<Query, CliFailure> {
     if args.limit.is_some() && filtered {
         return Err(CliFailure::invalid_args("--label/--source-kind filter current work only: use session list --active --include-archived [--workspace <id>] with those filters, without --limit/--cursor. For history, read --limit pages and filter each returned page locally; continue nextCursor until complete:true before claiming no match."));
     }
-    Ok(Query::SessionList(args))
+    Ok(args)
 }
 
-async fn execute(
-    command: Query,
-    selection: &Selection,
-) -> Result<(&'static str, Value), CliFailure> {
-    match command {
-        Query::Schema { command } => Ok(("schema", schema_data(command.as_deref()))),
-        Query::Capabilities => Ok(("capabilities", capabilities_data())),
-        Query::Context => {
+async fn execute(args: &[String], selection: &Selection) -> Result<(&'static str, Value), CliFailure> {
+    match args {
+        [command, rest @ ..] if command == "schema" =>
+            Ok(("schema", schema_data(parse_schema(rest)?.as_deref()))),
+        [command] if command == "capabilities" => Ok(("capabilities", capabilities_data())),
+        [command] if command == "context" => {
             let rpc = connect_selected(selection).await?;
             let authority = rpc.read_object("caller.authority", None).await.map_err(rpc_error)?;
             Ok(("context", context_data(rpc.hello(), selection.machine.as_deref(), authority)))
         }
-        Query::SessionList(args) => session_list(args, selection)
-            .await
-            .map(|data| ("session.list", data)),
+        [command, verb, rest @ ..] if command == "session" && verb == "list" =>
+            session_list(parse_session_list(rest)?, selection).await.map(|data| ("session.list", data)),
+        _ => Err(CliFailure::invalid_args(
+            "use genet schema to find the command and accepted arguments",
+        )),
     }
 }
 
@@ -887,15 +864,11 @@ mod tests {
 
     #[test]
     fn parses_the_complete_read_only_command_surface() {
-        assert_eq!(
-            parse(&words(&["schema"])).unwrap(),
-            Query::Schema { command: None }
-        );
-        assert_eq!(parse(&words(&["context"])).unwrap(), Query::Context);
-        assert_eq!(
-            parse(&words(&["capabilities"])).unwrap(),
-            Query::Capabilities
-        );
+        assert_eq!(parse_schema(&[]).unwrap(), None);
+        for command in ["context", "capabilities"] {
+            assert_eq!(target::canonical(&words(&[command])).as_deref(), Some(command));
+            assert!(command_metadata(command).is_some());
+        }
         let workspace_list = super::super::generic::command_metadata("workspace.list").unwrap();
         assert_eq!(workspace_list.alias_target(), Some("workspace-list"));
         assert_eq!(
@@ -986,8 +959,8 @@ mod tests {
     #[test]
     fn session_list_has_an_optional_workspace_and_repeatable_labels() {
         assert_eq!(
-            parse(&words(&["session", "list"])).unwrap(),
-            Query::SessionList(SessionListArguments {
+            parse_session_list(&[]).unwrap(),
+            SessionListArguments {
                 labels: Vec::new(),
                 source_kind: None,
                 include_archived: false,
@@ -995,12 +968,10 @@ mod tests {
                 limit: Some(50),
                 cursor: None,
                 ..Default::default()
-            })
+            }
         );
         assert_eq!(
-            parse(&words(&[
-                "session",
-                "list",
+            parse_session_list(&words(&[
                 "--workspace",
                 "w_1",
                 "--label",
@@ -1012,7 +983,7 @@ mod tests {
                 "--include-archived"
             ]))
             .unwrap(),
-            Query::SessionList(SessionListArguments {
+            SessionListArguments {
                 workspace_ids: vec!["w_1".into()],
                 labels: vec!["4090".into(), "pm".into()],
                 source_kind: Some("system".into()),
@@ -1021,11 +992,9 @@ mod tests {
                 limit: None,
                 cursor: None,
                 ..Default::default()
-            })
+            }
         );
-        let duplicate = parse(&words(&[
-            "session",
-            "list",
+        let duplicate = parse_session_list(&words(&[
             "--workspace",
             "w_1",
             "--workspace",
@@ -1039,9 +1008,7 @@ mod tests {
     #[test]
     fn session_list_since_reads_changes_across_projects() {
         assert_eq!(
-            parse(&words(&[
-                "session",
-                "list",
+            parse_session_list(&words(&[
                 "--workspace",
                 "w_1",
                 "--workspace",
@@ -1051,31 +1018,29 @@ mod tests {
                 "--lean"
             ]))
             .unwrap(),
-            Query::SessionList(SessionListArguments {
+            SessionListArguments {
                 workspace_ids: vec!["w_1".into(), "w_2".into()],
                 since: Some("start".into()),
                 include_archived: false,
                 lean: true,
                 ..Default::default()
-            })
+            }
         );
         assert_eq!(
-            parse(&words(&[
-                "session",
-                "list",
+            parse_session_list(&words(&[
                 "--workspace",
                 "w_1",
                 "--since",
                 "abc"
             ]))
             .unwrap(),
-            Query::SessionList(SessionListArguments {
+            SessionListArguments {
                 workspace_ids: vec!["w_1".into()],
                 since: Some("abc".into()),
                 include_archived: false,
                 lean: false,
                 ..Default::default()
-            })
+            }
         );
         for wrong in [
             &["session", "list", "--since", "start"][..],
@@ -1110,7 +1075,7 @@ mod tests {
             ],
         ] {
             assert_eq!(
-                parse(&words(wrong)).unwrap_err().code,
+                parse_session_list(&words(wrong)[2..]).unwrap_err().code,
                 "invalidArgs",
                 "{wrong:?}"
             );
@@ -1119,7 +1084,7 @@ mod tests {
 
     #[test]
     fn a_device_selector_is_rejected_instead_of_silently_becoming_a_target() {
-        let error = parse(&words(&["session", "list", "--device", "node-a"])).unwrap_err();
+        let error = parse_session_list(&words(&["--device", "node-a"])).unwrap_err();
         assert_eq!(error.code, "invalidArgs");
         assert!(error.message.contains("--device"));
     }
@@ -1140,7 +1105,9 @@ mod tests {
             words(&["session", "trunk", "s_1", "--round", "r_1", "--index", "-1"]),
             words(&["session", "context", "s_1", "--unknown", "x"]),
         ] {
-            assert_eq!(parse(&args).unwrap_err().code, "invalidArgs");
+            let name = target::canonical(&args).unwrap();
+            let command = command_metadata(&name).unwrap();
+            assert_eq!(command.parse_alias(&name, &args[2..]).unwrap_err().code, "invalidArgs");
         }
     }
 
@@ -1158,8 +1125,8 @@ mod tests {
         assert_eq!(decode_blob_ref("not-json").unwrap_err().code, "invalidArgs");
     }
 
-    #[test]
-    fn missing_and_extra_arguments_have_the_same_stable_error_code() {
+    #[tokio::test]
+    async fn missing_and_extra_arguments_have_the_same_stable_error_code() {
         let command = command_metadata("workspace.show").unwrap();
         for words in [&[][..], &words(&["w_1", "extra"])[..]] {
             let failure = command.parse_alias("workspace.show", words).unwrap_err();
@@ -1171,10 +1138,14 @@ mod tests {
             words(&["workspace", "terminate"]),
             words(&["workspace", "remove", "w_1", "--force"]),
             words(&["session", "get"]),
-            words(&["context", "extra"]),
-            words(&["schema", "not.real"]),
         ] {
-            assert_eq!(parse(&args).unwrap_err().code, "invalidArgs");
+            let name = target::canonical(&args).unwrap();
+            let command = command_metadata(&name).unwrap();
+            assert_eq!(command.parse_alias(&name, &args[2..]).unwrap_err().code, "invalidArgs");
+        }
+        for args in [words(&["context", "extra"]), words(&["schema", "not.real"])] {
+            let error = execute(&args, &Selection::default()).await.unwrap_err();
+            assert_eq!(error.code, "invalidArgs");
         }
     }
 
@@ -1323,18 +1294,11 @@ mod tests {
     #[tokio::test]
     async fn static_introspection_executes_without_opening_an_rpc_connection() {
         let here = Selection::default();
-        let (schema_kind, schema) = execute(
-            Query::Schema {
-                command: Some("session.list".into()),
-            },
-            &here,
-        )
-        .await
-        .unwrap();
+        let (schema_kind, schema) = execute(&words(&["schema", "session.list"]), &here).await.unwrap();
         assert_eq!(schema_kind, "schema");
         assert_eq!(schema["command"]["name"], "session.list");
 
-        let (capability_kind, capabilities) = execute(Query::Capabilities, &here).await.unwrap();
+        let (capability_kind, capabilities) = execute(&words(&["capabilities"]), &here).await.unwrap();
         assert_eq!(capability_kind, "capabilities");
         assert_eq!(capabilities["remoteExec"], true);
     }
@@ -1383,18 +1347,9 @@ mod tests {
     }
     #[test]
     fn schema_accepts_both_dotted_and_command_path_names() {
-        assert_eq!(
-            parse(&words(&["schema", "workspace.list"])).unwrap(),
-            Query::Schema {
-                command: Some("workspace.list".into())
-            }
-        );
-        assert_eq!(
-            parse(&words(&["schema", "workspace", "list"])).unwrap(),
-            Query::Schema {
-                command: Some("workspace.list".into())
-            }
-        );
-        assert!(parse(&words(&["schema", "workflow.definition"])).is_err());
+        let expected = Some("workspace.list".into());
+        assert_eq!(parse_schema(&words(&["workspace.list"])).unwrap(), expected);
+        assert_eq!(parse_schema(&words(&["workspace", "list"])).unwrap(), expected);
+        assert!(parse_schema(&words(&["workflow.definition"])).is_err());
     }
 }
