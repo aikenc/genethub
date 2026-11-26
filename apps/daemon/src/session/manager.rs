@@ -3534,7 +3534,7 @@ impl SessionManager {
                 .as_ref()
                 .is_some_and(|current| current.phase == ExecutionPhase::Saving)
             {
-                flush_turn(&live, &self.store).await?;
+                flush_turn(&live, true).await?;
                 execution.take();
             }
             if execution.is_some() {
@@ -4261,7 +4261,7 @@ impl SessionManager {
                 },
             };
             live.apply_update(event).await;
-            if let Err(save_error) = flush_turn(live, &self.store).await {
+            if let Err(save_error) = flush_turn(live, false).await {
                 tracing::error!(%save_error, "could not persist continuation failure");
             }
         }
@@ -4827,19 +4827,18 @@ impl Live {
         if self.closing.load(Ordering::SeqCst) {
             bail!("this session is closing");
         }
-        if owner
-            .as_ref()
-            .is_some_and(|execution| execution.phase == ExecutionPhase::Saving)
-        {
-            flush_turn(self, &self.store).await?;
+        let saving = owner.as_ref().is_some_and(|execution| execution.phase == ExecutionPhase::Saving);
+        let waiting = (saving || owner.is_none()) && !resume
+            && *self.status.lock().await == SessionStatus::Waiting;
+        if saving || (owner.is_none() && !waiting) {
+            // Recovered data or a failed final write must reach the log before
+            // a new execution can replace its checkpoint.
+            flush_turn(self, true).await?;
             owner.take();
         }
-        if owner.is_some() || (!resume && *self.status.lock().await == SessionStatus::Waiting) {
+        if owner.is_some() || waiting {
             bail!("a turn is already running or awaiting a response in this session");
         }
-        // Recovered data or a failed final write must reach the log before a
-        // new execution can replace its checkpoint.
-        flush_turn(self, &self.store).await?;
         let execution = Execution::new(self.next_execution.fetch_add(1, Ordering::SeqCst));
         *owner = Some(execution.clone());
         *self.status.lock().await = SessionStatus::Running;
@@ -4885,7 +4884,7 @@ impl Live {
             execution.ready.send_replace(true);
             execution.terminal.send_replace(true);
         }
-        if let Err(error) = flush_turn(self, &self.store).await {
+        if let Err(error) = flush_turn(self, true).await {
             let notice = SessionEvent::Item {
                 turn_id: owner
                     .as_ref()
@@ -6419,19 +6418,15 @@ async fn pump_events(
             event,
             SessionEvent::Item { .. } | SessionEvent::ItemDelta { .. } | SessionEvent::TurnProgress { .. }
         );
-        // Preserve when the first response and the terminal arrived beside
-        // the conversation. Subsequent updates leave the durable marker alone.
-        if let Some(turn_id) = event_turn_id(&event).filter(|_| terminal || responds) {
+        if let Some(turn_id) = event_turn_id(&event).filter(|_| responds) {
             let mut meta = live.meta.lock().await;
-            if meta.open_turn.as_ref().is_some_and(|open| open.turn_id == turn_id
-                && (terminal || open.first_event_at_ms.is_none())) {
-                if terminal {
-                    meta.open_turn = None;
-                } else if let Some(open) = meta.open_turn.as_mut() {
-                    open.first_event_at_ms = Some(now_ms());
-                }
+            if meta.open_turn.as_ref().is_some_and(|open| {
+                open.turn_id == turn_id && open.first_event_at_ms.is_none()
+            }) {
+                meta.open_turn.as_mut().expect("matching open turn").first_event_at_ms =
+                    Some(now_ms());
                 if let Err(error) = meta.save(&live.store) {
-                    tracing::warn!("could not update the open turn {turn_id}: {error}");
+                    tracing::warn!("could not record the first response of {turn_id}: {error}");
                 }
             }
         }
@@ -6912,36 +6907,21 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
             *live.status.lock().await = SessionStatus::Running;
         }
         SessionEvent::TurnProgress { .. } => {}
-        SessionEvent::TurnCompleted { .. } | SessionEvent::TurnCanceled { .. } => {
-            let pending = !live.pending_permissions.lock().await.is_empty();
-            *live.status.lock().await = if pending {
-                SessionStatus::Waiting
+        SessionEvent::TurnCompleted { .. }
+        | SessionEvent::TurnCanceled { .. }
+        | SessionEvent::TurnFailed { .. } => {
+            let terminal = if let SessionEvent::TurnFailed { error, .. } = &event {
+                let meta = live.meta.lock().await;
+                tracing::warn!(
+                    "turn failed in {} ({}): {:?} {}",
+                    meta.id, meta.agent_id, error.code, error.message
+                );
+                SessionStatus::Failed
             } else {
                 SessionStatus::Idle
             };
-        }
-        SessionEvent::TurnFailed { error, .. } => {
-            // Logged here rather than in each adapter, because every agent's
-            // failures pass through this one place — and until they were written
-            // down, a log could show an agent starting cleanly and then nothing at
-            // all, while the user was looking at an error on screen.
-            let meta = live.meta.lock().await;
-            tracing::warn!(
-                "turn failed in {} ({}): {:?} {}",
-                meta.id,
-                meta.agent_id,
-                error.code,
-                error.message
-            );
-            drop(meta);
-            // Failed, not closed: the user can send again, but the sidebar must
-            // keep the abnormal completion visible until that next attempt.
             let pending = !live.pending_permissions.lock().await.is_empty();
-            *live.status.lock().await = if pending {
-                SessionStatus::Waiting
-            } else {
-                SessionStatus::Failed
-            };
+            *live.status.lock().await = if pending { SessionStatus::Waiting } else { terminal };
         }
         SessionEvent::ModelChanged { .. }
         | SessionEvent::ModeChanged { .. }
@@ -7077,33 +7057,42 @@ fn latest_reply(items: &[TimelineItem]) -> Option<genehub_proto::SessionReplyCur
     })
 }
 
-/// Writes what this turn produced, once, when the turn ends: narrative to the
-/// chat layer, work to the open trunk.
-async fn flush_turn(live: &Live, store: &Store) -> Result<()> {
+/// Save the narrative. Finishing an execution confirms its ended marker in the
+/// same metadata write; an incidental diagnostic flush leaves that marker open.
+async fn flush_turn(live: &Live, close_marker: bool) -> Result<()> {
+    let store = &live.store;
     let owner = live.meta.lock().await.catalog_ref();
     live.rounds.lock().await.flush(live, &owner)?;
     let ids = live.turn_items.lock().await.clone();
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let settled = live.turn_narrative(&ids).await;
-
     let (workspace_id, session_id) = (owner.workspace_id, owner.id);
-    live.persist_open_trunk().await;
-    store.append_chat_items(&workspace_id, &session_id, &settled)?;
-    live.turn_items.lock().await.retain(|id| !ids.contains(id));
-    store.clear_open_turn(&workspace_id, &session_id);
-    live.open_turn_written_ms.store(0, Ordering::SeqCst);
+    let mut meta;
+    if ids.is_empty() {
+        meta = live.meta.lock().await;
+    } else {
+        let settled = live.turn_narrative(&ids).await;
+        live.persist_open_trunk().await;
+        store.append_chat_items(&workspace_id, &session_id, &settled)?;
+        live.turn_items.lock().await.retain(|id| !ids.contains(id));
+        meta = live.meta.lock().await;
+        meta.updated_at_ms = now_ms();
+        if let Some(preview) = visible_message_preview(&settled) {
+            meta.message_preview = Some(preview);
+        }
+        if let Some(reply) = latest_reply(&settled) {
+            meta.latest_reply = Some(reply);
+        }
+    }
+    if close_marker && meta.open_turn.is_some() {
+        meta.open_turn = None;
+    }
+    if meta.dirty {
+        meta.save(store)?;
+    }
+    if live.open_turn_written_ms.swap(0, Ordering::SeqCst) != 0 || !ids.is_empty() {
+        store.clear_open_turn(&workspace_id, &session_id);
+    }
     live.open_turn_dirty.store(false, Ordering::SeqCst);
-    let mut meta = live.meta.lock().await;
-    meta.updated_at_ms = now_ms();
-    if let Some(preview) = visible_message_preview(&settled) {
-        meta.message_preview = Some(preview);
-    }
-    if let Some(reply) = latest_reply(&settled) {
-        meta.latest_reply = Some(reply);
-    }
-    meta.save(store)
+    Ok(())
 }
 
 /// Refuses a value the agent never offered.
@@ -10778,9 +10767,20 @@ mod tests {
 
     #[tokio::test]
     async fn only_settled_non_prompt_items_are_written_at_the_end_of_a_turn() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = test_store(dir.path());
         let (live, _store_dir) = live_session(meta());
+        let store = &live.store;
+        let mut initial = live.meta.lock().await;
+        initial.open_turn = Some(OpenTurnMarker {
+            turn_id: "t".into(),
+            agent_id: initial.agent_id.clone(),
+            model_id: None,
+            started_at_ms: 1,
+            first_event_at_ms: Some(2),
+        });
+        initial.save(store).unwrap();
+        drop(initial);
+        flush_turn(&live, false).await.unwrap();
+        assert!(store.load_meta("w1", "s1").unwrap().open_turn.is_some());
 
         for event in [
             SessionEvent::Item {
@@ -10799,7 +10799,17 @@ mod tests {
         ] {
             let _ = apply(&live, event).await;
         }
-        flush_turn(&live, &store).await.unwrap();
+        let path = store.session_dir("w1", "s1").unwrap();
+        crate::config::fail_next_private_save(&path.join("meta.json"));
+        assert!(flush_turn(&live, true).await.is_err());
+        assert!(store.load_meta("w1", "s1").unwrap().open_turn.is_some());
+        assert!(store.load_open_turn("w1", "s1").unwrap().iter().any(|row| row.id() == "a"));
+        assert!(live.turn_items.lock().await.is_empty(), "durable chat was already appended");
+        let before_retry = std::fs::read(path.join("chat.jsonl")).unwrap();
+        flush_turn(&live, true).await.unwrap();
+        assert!(store.load_meta("w1", "s1").unwrap().open_turn.is_none());
+        assert!(store.load_open_turn("w1", "s1").unwrap().is_empty());
+        assert_eq!(std::fs::read(path.join("chat.jsonl")).unwrap(), before_retry);
 
         let written = store.load_chat("w1", "s1").unwrap().items;
         assert_eq!(written.len(), 1, "the prompt was persisted on arrival");
