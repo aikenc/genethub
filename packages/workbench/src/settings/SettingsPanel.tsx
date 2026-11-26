@@ -596,9 +596,9 @@ function Version({
           </p>
         ) : null}
         {appUpdate && (!localBundle || appUpdate.newer) ? (
-          <AppAnswer status={appUpdate} subject={localBundle ? "应用" : "远程应用"} />
+          <Answer status={appUpdate} component="app" localBundle={localBundle} />
         ) : null}
-        <Answer status={update} subject={localBundle ? "整机" : "daemon"} />
+        <Answer status={update} component="daemon" localBundle={localBundle} />
       </div>
     </section>
   );
@@ -611,27 +611,37 @@ function Version({
  * nothing looks broken, and a check that reached nothing must never be allowed to
  * read as "you are up to date".
  */
-function Answer({ status, subject }: { status: UpdateStatus | null; subject: "整机" | "daemon" }) {
+function Answer({ status, component, localBundle }: {
+  status: UpdateStatus | null;
+  component: "daemon" | "app";
+  localBundle: boolean;
+}) {
   if (!status) return null;
+  const app = component === "app";
+  const guestSubject = localBundle ? "整机" : "daemon";
+  const subject = app ? (localBundle ? "应用" : "远程应用") : guestSubject;
   if (status.problem) {
     return (
       <p role="alert" className="text-danger">
-        没查到 {subject} 有没有新版本：{status.problem}
+        没查到{app ? subject : ` ${subject} `}有没有新版本：{status.problem}
       </p>
     );
   }
   // A build from source is neither behind nor "the latest": it is not on the
   // scale at all, and "已经是最新的了" would be a claim nobody can check.
   if (status.current === UNRELEASED) {
-    return (
-      <p className="text-muted">这是从源码构建的开发版，不跟发布版本比较。最新发布是 {status.latest ?? "未知"}。</p>
-    );
+    const release = status.latest ?? "未知";
+    const message = app ? `${subject}是源码构建的开发版，不跟发布版本比较。`
+      : `这是从源码构建的开发版，不跟发布版本比较。最新发布是 ${release}。`;
+    return <p className="text-muted">{message}</p>;
   }
   if (!status.newer) {
-    return <p className="text-muted">{subject} 已经是最新的了。</p>;
+    return <p className="text-muted">{app ? subject : `${subject} `}已经是最新的了。</p>;
   }
 
-  return <GuestUpdatePrompt latest={status.latest} subject={subject} />;
+  return app
+    ? <p className="text-muted">{subject}有新版本 {status.latest}。自动下载未启用，请使用上方官方发布页手动更新。</p>
+    : <GuestUpdatePrompt latest={status.latest} subject={guestSubject} />;
 }
 
 function GuestUpdatePrompt({
@@ -660,27 +670,6 @@ function GuestUpdatePrompt({
         更新并重载
       </button>
     </div>
-  );
-}
-
-function AppAnswer({ status, subject }: { status: UpdateStatus; subject: "应用" | "远程应用" }) {
-  if (status.problem) {
-    return (
-      <p role="alert" className="text-danger">
-        没查到{subject}有没有新版本：{status.problem}
-      </p>
-    );
-  }
-  if (status.current === UNRELEASED) {
-    return <p className="text-muted">{subject}是源码构建的开发版，不跟发布版本比较。</p>;
-  }
-  if (!status.newer) {
-    return <p className="text-muted">{subject}已经是最新的了。</p>;
-  }
-  return (
-    <p className="text-muted">
-      {subject}有新版本 {status.latest}。自动下载未启用，请使用上方官方发布页手动更新。
-    </p>
   );
 }
 
