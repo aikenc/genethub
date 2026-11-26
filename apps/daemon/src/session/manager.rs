@@ -2871,10 +2871,11 @@ impl SessionManager {
             items = item_count,
             "saved resume handle is not readable by this adapter; continuing from GeneHub history"
         );
-        meta.persist = None;
-        meta.agent_pid = None;
-        self.store.save_meta(meta)?;
-        **live.meta.lock().await = meta.clone();
+        *meta = live.edit_meta(|current| {
+            current.persist = None;
+            current.agent_pid = None;
+            current.clone()
+        }).await?;
         Ok(())
     }
 
@@ -3596,11 +3597,10 @@ impl SessionManager {
                 }
                 self.record_human_response(&live, &previous).await?;
                 if !previous.completed && *live.status.lock().await == SessionStatus::Failed {
-                    let mut meta = live.meta.lock().await;
-                    let mut next = meta.clone();
-                    next.inbox.paused = false;
-                    next.inbox.error = None;
-                    live.commit_meta(&mut meta, next)?;
+                    live.edit_meta(|next| {
+                        next.inbox.paused = false;
+                        next.inbox.error = None;
+                    }).await?;
                     live.continuation_dispatched.store(false, Ordering::SeqCst);
                     *live.status.lock().await = SessionStatus::Waiting;
                 }
@@ -3696,16 +3696,11 @@ impl SessionManager {
         }
 
         let _owner = live.execution.lock().await;
-        {
-            let mut pending = live.pending_permissions.lock().await;
-            pending.retain(|request| request.id != request_id);
-        }
-        {
-            let mut meta = live.meta.lock().await;
+        live.edit_meta(|meta| {
             meta.pending_permission = None;
             meta.updated_at_ms = now_ms();
-            self.store.save_meta(&meta)?;
-        }
+        }).await?;
+        live.pending_permissions.lock().await.retain(|request| request.id != request_id);
         let resolved = SessionEvent::PermissionResolved {
             request_id: request_id.to_string(),
             outcome,
@@ -4692,12 +4687,11 @@ impl Live {
                 // stop's inbox pause prevents the dispatcher from undoing it.
                 self.continuation_dispatched.store(false, Ordering::SeqCst);
                 if matches!(event, SessionEvent::TurnFailed { .. }) {
-                    let mut meta = self.meta.lock().await;
-                    let mut next = meta.clone();
-                    next.inbox.paused = true;
-                    next.inbox.error =
-                        Some("Human 决定已保存，PM 继续执行失败；发送新消息后核对并继续。".into());
-                    self.commit_meta(&mut meta, next)?;
+                    self.edit_meta(|next| {
+                        next.inbox.paused = true;
+                        next.inbox.error =
+                            Some("Human 决定已保存，PM 继续执行失败；发送新消息后核对并继续。".into());
+                    }).await?;
                 }
             }
         }
@@ -8033,6 +8027,11 @@ mod tests {
             sessions.store.save_meta(&meta).unwrap();
         }
 
+        let mut renamed = sessions.store.load_meta("w1", &created.id).unwrap();
+        renamed.title = Some("Confirmed while the Agent was stopped".into());
+        renamed.title_locked = true;
+        sessions.store.save_meta(&renamed).unwrap();
+
         sessions
             .send(
                 &created.id,
@@ -8058,7 +8057,10 @@ mod tests {
             assert!(sent[0].text.contains("Continue the investigation"));
         }
         let live = sessions.live(&created.id).await.unwrap();
+        let settled = sessions.store.load_meta("w1", &created.id).unwrap();
         assert!(live.meta.lock().await.persist.is_none());
+        assert_eq!(settled.title, renamed.title);
+        assert!(settled.title_locked);
         assert_eq!(
             sessions
                 .store
@@ -12264,17 +12266,23 @@ mod tests {
         })
         .await;
 
-        sessions
-            .respond_permission(
-                "s1",
-                &request.id,
-                PermissionOutcome::Selected {
-                    option_id: "no".into(),
-                },
-                &providers,
-            )
-            .await
-            .expect("a reject resolves without resuming");
+        let mut renamed = sessions.store.load_meta("w1", "s1").unwrap();
+        renamed.title = Some("Confirmed while waiting".into());
+        renamed.title_locked = true;
+        sessions.store.save_meta(&renamed).unwrap();
+
+        let respond = || sessions.respond_permission(
+            "s1", &request.id, PermissionOutcome::Selected { option_id: "no".into() }, &providers,
+        );
+        let meta_path = sessions.store.session_dir("w1", "s1").unwrap().join("meta.json");
+        crate::config::fail_next_private_save(&meta_path);
+        assert!(respond().await.is_err());
+        assert_eq!(live.pending_permissions.lock().await[0].id, request.id);
+        let previous = sessions.store.load_meta("w1", "s1").unwrap();
+        assert_eq!(previous.title, renamed.title);
+        assert_eq!(previous.pending_permission.unwrap().id, request.id);
+
+        respond().await.expect("a reject resolves without resuming");
 
         let round = live.active_round.lock().await.as_ref().unwrap().clone();
         assert_eq!(
@@ -12282,6 +12290,12 @@ mod tests {
             Some(RoundOutcome::Canceled),
             "no continuation means the round is done, not dangling"
         );
+
+        let settled = sessions.store.load_meta("w1", "s1").unwrap();
+        assert_eq!(settled.title, renamed.title);
+        assert!(settled.title_locked);
+        assert!(settled.pending_permission.is_none());
+        assert!(live.pending_permissions.lock().await.is_empty());
 
         let rounds = sessions.store.load_chat("w1", "s1").unwrap().rounds;
         assert_eq!(rounds.len(), 1);
