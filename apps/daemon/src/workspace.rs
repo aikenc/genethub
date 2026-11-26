@@ -607,37 +607,12 @@ impl Workspaces {
             known.as_ref(),
         )
         .await;
-        if !restore_removed {
-            let config = self.config.read().await;
-            if let Some(existing) = existing_project(&config.workspaces, &candidate) {
-                // The descriptor's folders and name are read again on every scan, so editing them takes effect without
-                // reopening by hand. A project registered another way (a plain folder, a `.code-workspace`)
-                // whose directory declares no folders is left as it is.
-                let declared_differently =
-                    candidate.workspace_file.is_some()
-                        && (existing.workspace_file != candidate.workspace_file
-                            || existing.folders.len() != candidate.folders.len()
-                            || existing.folders.iter().zip(&candidate.folders).any(
-                                |(left, right)| left.root != right.root || left.name != right.name,
-                            ));
-                let name_changed = found
-                    .descriptor
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| name != existing.name);
-                if existing.removed {
-                    return Scanned::Removed;
-                }
-                if !declared_differently && !name_changed {
-                    return Scanned::Id(existing.id.clone());
-                }
-            }
-        }
         match self.register_candidate(candidate, name, restore_removed).await {
-            Ok(info) => {
-                report.opened += 1;
+            Ok(Some((info, changed))) => {
+                report.opened += usize::from(changed);
                 Scanned::Id(info.id)
             }
+            Ok(None) => Scanned::Removed,
             Err(error) => {
                 tracing::warn!(dir = %found.dir.display(), %error, "opening a scanned Space failed");
                 Scanned::Failed
@@ -1148,7 +1123,10 @@ impl Workspaces {
             ));
         };
 
-        let mut info = self.register_candidate(candidate, name, true).await?;
+        let (mut info, _) = self
+            .register_candidate(candidate, name, true)
+            .await?
+            .expect("explicitly opening a project restores it");
         {
             let mut cache = self.descriptors.lock().expect("never poisoned");
             let dir = Self::descriptor_dir(&info);
@@ -1179,30 +1157,40 @@ impl Workspaces {
         candidate: WorkspaceEntry,
         explicit_or_descriptor_name: Option<String>,
         restore_removed: bool,
-    ) -> Result<WorkspaceInfo> {
-        // Keep the write lock from the source identity check through commit.
-        // A `.code-workspace` file belongs to the directory that contains it,
-        // not to whichever folder happens to be listed first and not to the
-        // file path as a third identity. Opening that directory and opening
-        // the file are the same project.
+    ) -> Result<Option<(WorkspaceInfo, bool)>> {
+        // A workspace file and its containing directory share one project ID.
+        // Recheck the discovered project under the same lock that commits it.
         let mut config = self.config.write().await;
+        let existing = existing_project(&config.workspaces, &candidate);
+        if let Some(existing) = existing.filter(|_| !restore_removed) {
+            if existing.removed {
+                return Ok(None);
+            }
+            // A descriptor with no usable folders leaves independently opened
+            // workspaces intact. A declared name can still update the label.
+            let folders_changed = candidate.workspace_file.is_some()
+                && (existing.workspace_file != candidate.workspace_file
+                    || !existing.folders.iter().map(|f| (&f.root, &f.name))
+                        .eq(candidate.folders.iter().map(|f| (&f.root, &f.name))));
+            let name_changed = explicit_or_descriptor_name.as_ref()
+                .is_some_and(|name| name != &existing.name);
+            if !folders_changed && !name_changed {
+                return Ok(Some((self.describe_with_space(existing, &config), false)));
+            }
+        }
         let mut next = config.clone();
         let mut candidate = candidate;
         for folder in &mut candidate.folders {
             folder.root_handle = next.ensure_workspace_root(&folder.root);
         }
-        let catalog_changed = if let Some(existing) = existing_project(&config.workspaces, &candidate) {
-            anyhow::ensure!(
-                restore_removed || !existing.removed,
-                "workspace was removed during discovery"
-            );
+        let catalog_changed = if let Some(existing) = existing {
             candidate.id = existing.id.clone();
             // The project label survives switching between a folder and a
             // .code-workspace view. A declared Space name can replace it.
             candidate.name = explicit_or_descriptor_name.unwrap_or_else(|| existing.name.clone());
             candidate.removed = false;
             if &candidate == existing {
-                return Ok(self.describe_with_space(existing, &config));
+                return Ok(Some((self.describe_with_space(existing, &config), false)));
             }
             existing.removed
                 || existing.name != candidate.name
@@ -1211,6 +1199,7 @@ impl Workspaces {
             true
         };
         self.commit_project(&mut config, next, candidate, catalog_changed)
+            .map(|info| Some((info, true)))
     }
 
     fn commit_project(
@@ -1787,42 +1776,18 @@ async fn descriptor_workspace(
     }
     // Roots have already been canonicalized and checked. Do not serialize them
     // into a workspace document and resolve the same paths for a second time.
-    let root = folders[0].root.clone();
-    Some(WorkspaceEntry {
-        id: format!("w_{}", uuid::Uuid::new_v4().simple()),
-        name: name.unwrap_or_else(|| {
-            dir.file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| dir.display().to_string())
-        }),
-        root: root.clone(),
+    Some(project_candidate(
+        name.unwrap_or_else(|| path_label(dir)),
         folders,
-        workspace_file: Some(dir.join(crate::space_descriptor::FILE)),
-        removed: false,
-        is_git_repo: known
-            .filter(|entry| entry.root == root)
-            .map_or_else(|| root.join(".git").exists(), |entry| entry.is_git_repo),
-    })
+        Some(dir.join(crate::space_descriptor::FILE)),
+        known,
+    ))
 }
 
 fn folder_workspace(root: PathBuf, name: Option<String>) -> WorkspaceEntry {
-    let folder_name = root
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| root.display().to_string());
-    WorkspaceEntry {
-        id: format!("w_{}", uuid::Uuid::new_v4().simple()),
-        name: name.unwrap_or_else(|| folder_name.clone()),
-        root: root.clone(),
-        folders: vec![WorkspaceFolderEntry {
-            name: folder_name,
-            root: root.clone(),
-            root_handle: String::new(),
-        }],
-        workspace_file: None,
-        removed: false,
-        is_git_repo: root.join(".git").exists(),
-    }
+    let folder_name = path_label(&root);
+    let folders = vec![WorkspaceFolderEntry { name: folder_name.clone(), root, root_handle: String::new() }];
+    project_candidate(name.unwrap_or(folder_name), folders, None, None)
 }
 
 /// Atomic replacement using the existing cross-platform rename primitive.
@@ -1946,28 +1911,41 @@ fn parse_code_workspace(path: &Path, source: &str) -> Result<WorkspaceEntry> {
         });
     }
 
-    let root = folders[0].root.clone();
     let name = path
         .file_stem()
         .map(|name| name.to_string_lossy().to_string())
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| folders[0].name.clone());
-    Ok(WorkspaceEntry {
+    Ok(project_candidate(name, folders, Some(path.to_owned()), None))
+}
+
+fn project_candidate(
+    name: String,
+    folders: Vec<WorkspaceFolderEntry>,
+    workspace_file: Option<PathBuf>,
+    known: Option<&WorkspaceEntry>,
+) -> WorkspaceEntry {
+    let root = folders[0].root.clone();
+    let is_git_repo = known
+        .filter(|entry| entry.root == root)
+        .map_or_else(|| root.join(".git").exists(), |entry| entry.is_git_repo);
+    WorkspaceEntry {
         id: format!("w_{}", uuid::Uuid::new_v4().simple()),
         name,
-        root: root.clone(),
+        root,
         folders,
-        workspace_file: Some(path.to_path_buf()),
+        workspace_file,
         removed: false,
-        is_git_repo: root.join(".git").exists(),
-    })
+        is_git_repo,
+    }
+}
+
+fn path_label(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
 }
 
 fn workspace_folder_name(configured: Option<&str>, root: &Path) -> Result<String> {
-    let fallback = root
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| root.display().to_string());
+    let fallback = path_label(root);
     let value = configured.unwrap_or(&fallback).trim();
     if value.is_empty()
         || value.chars().any(|character| {
