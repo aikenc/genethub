@@ -40,6 +40,7 @@ const ownershipCases = {
     "specialty.daemon.cached-catalog.background-reconciliation",
   ],
   "round-timeline": [
+    "journey.session.round-ledger-on-disk",
     "journey.session.reconnect-replays-gap",
     "journey.session.gap-older-than-window",
     "specialty.connectivity.paused-consumers-preserve-liveness",

@@ -13,6 +13,16 @@ const checks = [
 test("v9 requires each acceptance item and fixes where static and delivery checks run", () => {
   const policy = JSON.parse(readFileSync(new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url), "utf8"));
   const requirements = checksFromPolicy(policy);
+  for (const [id, caseId] of [
+    ["P2-directory-live", "specialty.daemon.catalog-io.idle-receipts"],
+    ["P2-directory-views", "specialty.daemon.catalog-io.project-descriptors"],
+    ["P2-cli-team", "specialty.daemon.activity-pages.complete-and-recovery"],
+    ["P5-streams", "journey.session.round-ledger-on-disk"],
+    ["S-ownership", "journey.session.round-ledger-on-disk"],
+  ]) {
+    assert.ok(requirements.find(item => item.id === id).cases.includes(caseId));
+    assert.ok(policy.localEngineeringCases.includes(caseId));
+  }
   for (const item of requirements) {
     assert.throws(
       () => checksFromPolicy({ ...policy, requirements: requirements.filter(row => row.id !== item.id) }),
