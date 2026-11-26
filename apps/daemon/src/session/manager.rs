@@ -308,6 +308,7 @@ struct Execution {
     cancel: tokio::sync::watch::Sender<bool>,
     ready: tokio::sync::watch::Sender<bool>,
     terminal: tokio::sync::watch::Sender<bool>,
+    pending_finish: Option<(SessionEvent, bool)>,
 }
 
 impl Execution {
@@ -322,6 +323,7 @@ impl Execution {
             cancel: tokio::sync::watch::channel(false).0,
             ready: tokio::sync::watch::channel(false).0,
             terminal: tokio::sync::watch::channel(false).0,
+            pending_finish: None,
         }
     }
 }
@@ -2352,9 +2354,8 @@ impl SessionManager {
         if view.source.is_some() {
             return None;
         }
-        // A terminal can record its outcome before its open items settle.
-        live.project_open_trunk(&view.summary.round_id, None, false)
-            .await.map(|(trunk, _)| trunk)
+        live.project_open_trunks(&view.summary.round_id, None, false)
+            .await.and_then(|(trunks, _)| trunks.into_iter().next())
     }
 
     async fn build_round_layer(
@@ -2796,7 +2797,7 @@ impl SessionManager {
         } else {
             if let Some(superseded) = live
                 .begin_round(continues_round.as_deref(), &turn_id, item.id())
-                .await
+                .await?
             {
                 tracing::info!(
                     "round {} superseded by a new message ({} adapter turn(s), {}ms blocked)",
@@ -3094,10 +3095,11 @@ impl SessionManager {
             let had_interaction = live.meta.lock().await.has_pending_interaction();
             if had_interaction {
                 cancel_human_continuation(&live).await?;
-                if live.execution.lock().await.is_none() {
+                let owner = live.execution.lock().await;
+                if owner.is_none() {
                     if let Some(round) = live
                         .settle_round(Settling::Kernel, RoundOutcome::Canceled)
-                        .await
+                        .await?
                     {
                         live.record_round(round).await;
                     }
@@ -3336,13 +3338,7 @@ impl SessionManager {
 
         {
             let mut execution = live.execution.lock().await;
-            if execution
-                .as_ref()
-                .is_some_and(|current| current.phase == ExecutionPhase::Saving)
-            {
-                flush_turn(&live, true).await?;
-                execution.take();
-            }
+            live.retry_execution_save(&mut execution).await?;
             if execution.is_some() {
                 bail!("wait for the current Agent turn to finish before switching Agent");
             }
@@ -3646,21 +3642,16 @@ impl SessionManager {
             },
         )
         .await?;
+        let canceled = continuation.is_none();
         if let Some(continuation) = continuation {
-            self.continue_after_human_response(&live, providers, continuation, None)
-                .await?;
-        } else {
-            // Denied or canceled: no more agent work is coming for this
-            // request, so the round it belonged to is done, not dangling.
-            if let Some(round) = live
-                .settle_round(Settling::Kernel, RoundOutcome::Canceled)
-                .await
-            {
+            self.continue_after_human_response(&live, providers, continuation, None).await?;
+        }
+        let _owner = live.execution.lock().await;
+        if canceled {
+            if let Some(round) = live.settle_round(Settling::Kernel, RoundOutcome::Canceled).await? {
                 live.record_round(round).await;
             }
         }
-
-        let _owner = live.execution.lock().await;
         live.edit_meta(|meta| {
             meta.pending_permission = None;
             meta.updated_at_ms = now_ms();
@@ -3897,13 +3888,11 @@ impl SessionManager {
         if let Some(continuation) = continuation_for(&decision.request, &decision.outcome)? {
             Ok(Some((decision.request.id, continuation)))
         } else {
-            finish_human_continuation(live, &decision.request.id).await?;
-            if let Some(round) = live
-                .settle_round(Settling::Kernel, RoundOutcome::Canceled)
-                .await
-            {
+            let _owner = live.execution.lock().await;
+            if let Some(round) = live.settle_round(Settling::Kernel, RoundOutcome::Canceled).await? {
                 live.record_round(round).await;
             }
+            finish_human_continuation(live, &decision.request.id).await?;
             *live.status.lock().await = SessionStatus::Idle;
             Ok(None)
         }
@@ -4595,18 +4584,13 @@ impl Live {
         if self.closing.load(Ordering::SeqCst) {
             bail!("this session is closing");
         }
-        let saving = owner.as_ref().is_some_and(|execution| execution.phase == ExecutionPhase::Saving);
-        let waiting = (saving || owner.is_none()) && !resume
-            && *self.status.lock().await == SessionStatus::Waiting;
-        if saving || (owner.is_none() && !waiting) {
-            // Recovered data or a failed final write must reach the log before
-            // a new execution can replace its checkpoint.
-            flush_turn(self, true).await?;
-            owner.take();
-        }
+        self.retry_execution_save(&mut owner).await?;
+        let waiting = !resume && *self.status.lock().await == SessionStatus::Waiting;
         if owner.is_some() || waiting {
             bail!("a turn is already running or awaiting a response in this session");
         }
+        // Recovered data must reach the log before a new turn can replace its checkpoint.
+        flush_turn(self, true).await?;
         let execution = Execution::new(self.next_execution.fetch_add(1, Ordering::SeqCst));
         *owner = Some(execution.clone());
         *self.status.lock().await = SessionStatus::Running;
@@ -4617,6 +4601,13 @@ impl Live {
         Ok(execution)
     }
 
+    async fn retry_execution_save(&self, owner: &mut Option<Execution>) -> Result<()> {
+        if let Some((event, closed)) = owner.as_ref().and_then(|execution| execution.pending_finish.clone()) {
+            self.finish_execution(owner, event, closed).await?;
+        }
+        Ok(())
+    }
+
     /// Called with the execution lock after event admission or resource
     /// retirement. This is the common commit for terminal paths.
     async fn finish_execution(
@@ -4625,6 +4616,14 @@ impl Live {
         event: SessionEvent,
         closed: bool,
     ) -> Result<()> {
+        let (event, closed) = owner.as_ref().and_then(|execution| execution.pending_finish.clone())
+            .map_or((event, closed), |(event, prior_close)| (event, prior_close || closed));
+        if let Some(execution) = owner.as_mut() {
+            execution.phase = ExecutionPhase::Saving;
+            execution.ready.send_replace(true);
+            execution.terminal.send_replace(true);
+            execution.pending_finish = Some((event.clone(), closed));
+        }
         let consultation = owner
             .as_ref()
             .is_some_and(|execution| execution.consultation);
@@ -4635,24 +4634,20 @@ impl Live {
             _ if closed => Some(RoundOutcome::Canceled),
             _ => None, // A user can explicitly continue an interrupted round.
         };
-        if let Some(outcome) = outcome {
-            let by = if closed {
-                Settling::Kernel
-            } else {
-                event_turn_id(&event)
-                    .map(Settling::Turn)
-                    .unwrap_or(Settling::Kernel)
-            };
-            if let Some(round) = self.settle_round(by, outcome).await {
-                self.record_round(round).await;
+        let saved = async {
+            if let Some(outcome) = outcome {
+                let by = if closed {
+                    Settling::Kernel
+                } else {
+                    event_turn_id(&event).map(Settling::Turn).unwrap_or(Settling::Kernel)
+                };
+                if let Some(round) = self.settle_round(by, outcome).await? {
+                    self.record_round(round).await;
+                }
             }
-        }
-        if let Some(execution) = owner.as_mut() {
-            execution.phase = ExecutionPhase::Saving;
-            execution.ready.send_replace(true);
-            execution.terminal.send_replace(true);
-        }
-        if let Err(error) = flush_turn(self, true).await {
+            flush_turn(self, true).await
+        }.await;
+        if let Err(error) = saved {
             let notice = SessionEvent::Item {
                 turn_id: owner
                     .as_ref()
@@ -4858,17 +4853,21 @@ impl Live {
         // Size boundaries close before the trigger; a compaction closes after it.
         let compaction = matches!(item, TimelineItem::Compaction { .. });
         if closed && !compaction {
-            self.finish_trunk(None).await;
+            if let Err(error) = self.finish_trunk(None).await {
+                tracing::error!(%error, "could not write closed trunk; retaining it for retry");
+            }
         }
         self.open_trunk.lock().await.items.push(item.id().to_string());
         if closed && compaction {
-            self.finish_trunk(None).await;
+            if let Err(error) = self.finish_trunk(None).await {
+                tracing::error!(%error, "could not write closed trunk; retaining it for retry");
+            }
         }
     }
 
-    async fn project_open_trunk(
+    async fn project_open_trunks(
         &self, expected_round: &str, finished_at_ms: Option<i64>, include_hints: bool,
-    ) -> Option<(RoundTrunk, HashMap<String, rounds::BlobSearchHint>)> {
+    ) -> Option<(Vec<RoundTrunk>, HashMap<String, rounds::BlobSearchHint>)> {
         let active = self.active_round.lock().await;
         let round = active.as_ref().filter(|round| round.record.round_id == expected_round)?;
         let items = self.items.lock().await;
@@ -4881,16 +4880,16 @@ impl Live {
         let index = round.record.trunk_count;
         let (round_deltas, blocked_intervals) = (round.round_deltas.clone(), round.blocked_intervals.clone());
         drop(active);
-        let mut trunk = rounds::trunks_from_items_with_rounds(&projected, &round_deltas)
-            .into_iter()
-            .next()?;
-        if let Some(finished_at_ms) = finished_at_ms {
-            rounds::extend_last_span(&mut trunk, finished_at_ms);
+        let mut trunks = rounds::trunks_from_items_with_rounds(&projected, &round_deltas);
+        if let Some((finished, trunk)) = finished_at_ms.zip(trunks.last_mut()) {
+            rounds::extend_last_span(trunk, finished);
         }
-        rounds::exclude_blocked(&mut trunk, &blocked_intervals);
-        trunk.summary.index = index;
-        for blob in trunk.batches.iter_mut().flat_map(|batch| &mut batch.blobs) {
-            blob.blob = open.refs.get(&blob.item_id).cloned();
+        for (offset, trunk) in trunks.iter_mut().enumerate() {
+            rounds::exclude_blocked(trunk, &blocked_intervals);
+            trunk.summary.index = index + offset as u32;
+            for blob in trunk.batches.iter_mut().flat_map(|batch| &mut batch.blobs) {
+                blob.blob = open.refs.get(&blob.item_id).cloned();
+            }
         }
         let mut hints = HashMap::new();
         if include_hints {
@@ -4906,7 +4905,7 @@ impl Live {
                 }
             }
         }
-        Some((trunk, hints))
+        Some((trunks, hints))
     }
 
     /// Writes the trunk that just closed and lets go of it.
@@ -4915,13 +4914,9 @@ impl Live {
     /// disk it is addressable by path, so its work items and their blob
     /// references are dropped. What stays behind is one summary line per
     /// closed trunk, which is what the round layer pages over.
-    async fn finish_trunk(&self, finished_at_ms: Option<i64>) {
-        match self.write_current_trunk(finished_at_ms).await {
-            Ok(false) => return,
-            // This path has already advanced the partition builder.
-            Err(error) => tracing::error!(error = %format_args!("{error:#}"), "could not write closed trunk"),
-            Ok(true) => {}
-        }
+    async fn finish_trunk(&self, finished_at_ms: Option<i64>) -> Result<()> {
+        let saved = self.write_current_trunk(finished_at_ms).await?;
+        if saved == 0 { return Ok(()); }
         let ids = {
             let mut open = self.open_trunk.lock().await;
             let ids = std::mem::take(&mut open.items);
@@ -4940,11 +4935,12 @@ impl Live {
             }
         }
         if let Some(round) = self.active_round.lock().await.as_mut() {
-            round.record.trunk_count += 1;
+            round.record.trunk_count += saved;
             for id in ids {
                 round.round_deltas.remove(&id);
             }
         }
+        Ok(())
     }
 
     /// What this turn has said so far, in the order it was said.
@@ -5014,19 +5010,21 @@ impl Live {
     }
 
     /// Confirm either a checkpoint or the final revision of the same trunk.
-    async fn write_current_trunk(&self, finished_at_ms: Option<i64>) -> Result<bool> {
+    async fn write_current_trunk(&self, finished_at_ms: Option<i64>) -> Result<u32> {
         let (ord, round_id) = {
             let active = self.active_round.lock().await;
-            let Some(round) = active.as_ref() else { return Ok(false); };
+            let Some(round) = active.as_ref() else { return Ok(0); };
             (round.record.ord, round.record.round_id.clone())
         };
-        let Some((trunk, hints)) = self.project_open_trunk(&round_id, finished_at_ms, true).await else {
-            return Ok(false);
+        let Some((trunks, hints)) = self.project_open_trunks(&round_id, finished_at_ms, true).await else {
+            return Ok(0);
         };
         let key = self.meta.lock().await.catalog_ref();
-        self.store.write_trunk_for_round(&key.workspace_id, &key.id, ord, Some(&round_id), &hints, &trunk)
-            .with_context(|| format!("writing trunk {} of session {}", trunk.summary.index, key.id))?;
-        Ok(true)
+        for trunk in &trunks {
+            self.store.write_trunk_for_round(&key.workspace_id, &key.id, ord, Some(&round_id), &hints, trunk)
+                .with_context(|| format!("writing trunk {} of session {}", trunk.summary.index, key.id))?;
+        }
+        Ok(trunks.len() as u32)
     }
 
     /// Rewrites the open trunk at most every thirty seconds.
@@ -5059,44 +5057,21 @@ impl Live {
         continues_round: Option<&str>,
         turn_id: &str,
         user_item_id: &str,
-    ) -> Option<RoundRecord> {
+    ) -> Result<Option<RoundRecord>> {
         {
             let mut active = self.active_round.lock().await;
             if let Some(current) = active.as_mut() {
                 if current.record.outcome.is_none() && continues_round == Some(current.record.round_id.as_str()) {
                     current.include_turn(turn_id);
-                    return None;
+                    return Ok(None);
                 }
             }
         }
-        // The dangling round's last trunk is written while that round is still
-        // the active one, so it lands in its own directory rather than in the
-        // one about to be created.
-        let has_open_trunk = {
-            let mut active = self.active_round.lock().await;
-            match active.as_mut() {
-                Some(round) if round.record.outcome.is_none() => {
-                    round.record.outcome = Some(RoundOutcome::Superseded);
-                    round.current_trunk.close().is_some()
-                }
-                _ => false,
-            }
-        };
-        if has_open_trunk {
-            // Supersession can happen after a long idle gap. Only a real
-            // terminal event can close the final LLM span at wall-clock now.
-            self.finish_trunk(None).await;
+        let superseded = self.settle_round(Settling::Kernel, RoundOutcome::Superseded).await?;
+        if superseded.is_none() {
+            *self.open_trunk.lock().await = OpenTrunk::default();
+            self.llm_rounds.lock().await.clear();
         }
-        *self.open_trunk.lock().await = OpenTrunk::default();
-        self.llm_rounds.lock().await.clear();
-
-        let superseded = self
-            .active_round
-            .lock()
-            .await
-            .take()
-            .map(|round| round.record)
-            .filter(|record| record.outcome == Some(RoundOutcome::Superseded));
         let round = ActiveRound::new(RoundRecord {
             schema_version: rounds::SCHEMA_VERSION,
             round_id: format!("r_{}", uuid::Uuid::new_v4().simple()),
@@ -5115,7 +5090,7 @@ impl Live {
         // still leaves proof the request happened.
         self.record_round(round.record.clone()).await;
         *self.active_round.lock().await = Some(round);
-        superseded
+        Ok(superseded)
     }
 
     /// Writes a round's current state to `chat.jsonl` and to the in-memory
@@ -5215,7 +5190,7 @@ impl Live {
         }
     }
 
-    /// Ends the open round, if the thing ending it is entitled to.
+    /// Ends the open round under the execution lock after its last trunk is durable.
     ///
     /// A round folds several adapter turns, and only the last of them is the
     /// one still running. A terminal naming an earlier turn is a straggler from
@@ -5227,12 +5202,12 @@ impl Live {
     /// so the adapter stamps whichever turn is current when the frame arrives,
     /// and genet's `agent_end` does the same. Whatever they stamp, the kernel
     /// knows which turn it is actually waiting on.
-    async fn settle_round(&self, by: Settling<'_>, outcome: RoundOutcome) -> Option<RoundRecord> {
-        let (round_id, has_open_trunk) = {
+    async fn settle_round(&self, by: Settling<'_>, outcome: RoundOutcome) -> Result<Option<RoundRecord>> {
+        let round_id = {
             let mut active = self.active_round.lock().await;
-            let round = active.as_mut()?;
+            let Some(round) = active.as_mut() else { return Ok(None); };
             if round.record.outcome.is_some() {
-                return None;
+                return Ok(None);
             }
             if let Settling::Turn(turn_id) = by {
                 let running = round.record.adapter_turn_ids.last().map(String::as_str);
@@ -5244,21 +5219,22 @@ impl Live {
                         named = %turn_id,
                         "a terminal named a turn this round is no longer running"
                     );
-                    return None;
+                    return Ok(None);
                 }
             }
-            round.resume_clock();
-            round.record.outcome = Some(outcome);
-            (round.record.round_id.clone(), round.current_trunk.close().is_some())
+            if outcome != RoundOutcome::Superseded { round.resume_clock(); }
+            round.record.round_id.clone()
         };
-        if has_open_trunk {
-            self.finish_trunk(Some(now_ms())).await;
-        }
+        self.finish_trunk((outcome != RoundOutcome::Superseded).then(now_ms)).await?;
         *self.open_trunk.lock().await = OpenTrunk::default();
         self.llm_rounds.lock().await.clear();
-        self.active_round.lock().await.as_ref()
+        Ok(self.active_round.lock().await.as_mut()
             .filter(|round| round.record.round_id == round_id)
-            .map(|round| round.record.clone())
+            .map(|round| {
+                round.current_trunk = TrunkBuilder::default();
+                round.record.outcome = Some(outcome);
+                round.record.clone()
+            }))
     }
 
     /// Stop receiving, then drain and join the pump's blob writer. The task
@@ -9899,7 +9875,7 @@ mod tests {
         let sessions = manager(workspace.path());
         sessions.store.save_meta(&meta()).unwrap();
         let live = sessions.live("s1").await.unwrap();
-        live.begin_round(None, "t-original", "u-original").await;
+        live.begin_round(None, "t-original", "u-original").await.unwrap();
         let request = interaction(PermissionRequestKind::PlanApproval);
         stop_agent_for_interaction(&live, &request).await.unwrap();
         let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -10516,11 +10492,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_terminal_trunk_is_not_reported_as_saved() {
+        let mut initial = meta();
+        initial.inbox.entries.push(store::InboxEntry {
+            message_id: "accepted".into(), digest: "durable".into(), source: "user".into(),
+            received_at_ms: 0, task_run_id: None, state: "sent".into(), turn_id: Some("terminal".into()),
+        });
+        let (live, _root) = live_session(initial.clone());
+        let store = &live.store;
+        store.save_meta(&initial).unwrap();
+        let first = live.claim_execution(false).await.unwrap().id;
+        live.begin_round(None, "terminal", "u0").await.unwrap();
+        for item in [tool_call("closed-tool", "test"), item("closed-answer", "answer")] {
+            let _ = apply(&live, SessionEvent::Item { item, turn_id: "terminal".into() }).await;
+        }
+        let path = store.session_dir("w1", "s1").unwrap().join("rounds/r-000/t-0000.jsonl");
+        crate::config::fail_next_private_save(&path);
+        {
+            let mut owner = live.execution.lock().await;
+            owner.as_mut().unwrap().input_ids.push("accepted".into());
+            let result = live.finish_execution(&mut owner, SessionEvent::TurnCompleted {
+                turn_id: "terminal".into(), usage: Usage::default(), fork_checkpoint: None,
+            }, false).await;
+            assert!(result.is_err(), "a failed durable trunk must not confirm the terminal round");
+            assert_eq!(owner.as_ref().unwrap().id, first);
+        }
+        assert!(live.items.lock().await.get("closed-tool").is_some());
+        assert!(store.load_trunk_index("w1", "s1", 0).unwrap().is_empty());
+        assert_eq!(store.load_chat("w1", "s1").unwrap().rounds.last().unwrap().outcome, None);
+        assert_eq!(store.load_meta("w1", "s1").unwrap().inbox.entries[0].state, "sent");
+
+        let next = live.claim_execution(false).await.unwrap();
+        assert_ne!(next.id, first);
+        assert_eq!(store.load_meta("w1", "s1").unwrap().inbox.entries[0].state, "handled");
+        let stored = store.load_chat("w1", "s1").unwrap();
+        let round = stored.rounds.last().unwrap();
+        assert_eq!(round.outcome, Some(RoundOutcome::Completed));
+        assert_eq!(round.trunk_count, 1);
+        assert_eq!(stored.items.iter().filter(|item| item.id() == "closed-answer").count(), 1);
+        let summaries = store.load_trunk_index("w1", "s1", 0).unwrap();
+        assert_eq!(summaries.len(), 1);
+        let trunk = store.load_trunk("w1", "s1", 0, &summaries[0]).unwrap();
+        assert!(trunk.batches.iter().flat_map(|batch| &batch.blobs).any(|blob| blob.item_id == "closed-tool"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_compaction_boundary_keeps_both_trunks_for_terminal_retry() {
+        let (live, _root) = live_session(meta());
+        let store = &live.store;
+        store.save_meta(&meta()).unwrap();
+        live.begin_round(None, "t", "u0").await.unwrap();
+        let path = store.session_dir("w1", "s1").unwrap().join("rounds/r-000/t-0000.jsonl");
+        crate::config::fail_next_private_save(&path);
+        for item in [
+            tool_call("before", "test"),
+            TimelineItem::Compaction { id: "split".into(), reason: "window".into(), received_at_ms: None },
+        ] {
+            let _ = apply(&live, SessionEvent::Item { item, turn_id: "t".into() }).await;
+        }
+        assert!(store.load_trunk_index("w1", "s1", 0).unwrap().is_empty());
+        let _ = apply(&live, SessionEvent::Item { item: tool_call("after", "test"), turn_id: "t".into() }).await;
+        let round = live.settle_round(Settling::Turn("t"), RoundOutcome::Completed).await.unwrap().unwrap();
+        assert_eq!(round.trunk_count, 2);
+        let summaries = store.load_trunk_index("w1", "s1", 0).unwrap();
+        assert_eq!(summaries.iter().map(|trunk| trunk.index).collect::<Vec<_>>(), [0, 1]);
+        for (summary, expected) in summaries.iter().zip(["before", "after"]) {
+            let trunk = store.load_trunk("w1", "s1", 0, summary).unwrap();
+            let ids: Vec<_> = trunk.batches.iter().flat_map(|batch| &batch.blobs).map(|blob| blob.item_id.as_str()).collect();
+            assert_eq!(ids, [expected]);
+        }
+    }
+
+    #[tokio::test]
     async fn an_open_trunk_failure_preserves_the_turn_until_the_save_retries() {
         let (live, _root) = live_session(meta());
         let store = &live.store;
         store.save_meta(&meta()).unwrap();
-        live.begin_round(None, "t", "u0").await;
+        live.begin_round(None, "t", "u0").await.unwrap();
         for item in [tool_call("call", "test"), item("a", "answer")] {
             let _ = apply(&live, SessionEvent::Item { item, turn_id: "t".into() }).await;
         }
@@ -10597,7 +10645,7 @@ mod tests {
         let live = Arc::new(Live::new(meta(), store.clone()));
         // Work only reaches disk through a round's trunk files, and in
         // production `session.send` always opens one before the agent runs.
-        live.begin_round(None, "t", "u0").await;
+        live.begin_round(None, "t", "u0").await.unwrap();
         let mut execution = live.claim_execution(false).await.unwrap();
         execution.turn_id = Some("t".into());
         execution.phase = ExecutionPhase::Running;
@@ -10845,7 +10893,7 @@ mod tests {
     #[tokio::test]
     async fn a_round_opens_on_the_first_adapter_turn() {
         let (live, _store_dir) = live_session(meta());
-        let superseded = live.begin_round(None, "t0", "u0").await;
+        let superseded = live.begin_round(None, "t0", "u0").await.unwrap();
         assert!(superseded.is_none(), "nothing was open to cut short");
 
         let round = live
@@ -10861,7 +10909,7 @@ mod tests {
     #[tokio::test]
     async fn a_send_without_continues_round_supersedes_the_dangling_round_it_replaces() {
         let (live, _store_dir) = live_session(meta());
-        live.begin_round(None, "t0", "u0").await;
+        live.begin_round(None, "t0", "u0").await.unwrap();
         let first_round_id = live
             .active_round
             .lock()
@@ -10872,7 +10920,7 @@ mod tests {
 
         let superseded = live
             .begin_round(None, "t1", "u1")
-            .await
+            .await.unwrap()
             .expect("the dangling round was cut short");
         assert_eq!(superseded.round_id, first_round_id);
         assert_eq!(superseded.outcome, Some(RoundOutcome::Superseded));
@@ -10894,7 +10942,7 @@ mod tests {
     #[tokio::test]
     async fn a_send_with_a_matching_continues_round_folds_into_the_same_round() {
         let (live, _store_dir) = live_session(meta());
-        live.begin_round(None, "t0", "u0").await;
+        live.begin_round(None, "t0", "u0").await.unwrap();
         let round_id = live
             .active_round
             .lock()
@@ -10903,7 +10951,7 @@ mod tests {
             .unwrap().record.round_id
             .clone();
 
-        let superseded = live.begin_round(Some(&round_id), "t1", "u1").await;
+        let superseded = live.begin_round(Some(&round_id), "t1", "u1").await.unwrap();
         assert!(
             superseded.is_none(),
             "a matching continuesRound must not cut the round short"
@@ -10930,7 +10978,7 @@ mod tests {
     #[tokio::test]
     async fn a_continues_round_naming_an_unknown_round_starts_a_fresh_one() {
         let (live, _store_dir) = live_session(meta());
-        live.begin_round(None, "t0", "u0").await;
+        live.begin_round(None, "t0", "u0").await.unwrap();
         let real_round_id = live
             .active_round
             .lock()
@@ -10941,7 +10989,7 @@ mod tests {
 
         let superseded = live
             .begin_round(Some("r_does_not_exist"), "t1", "u1")
-            .await
+            .await.unwrap()
             .expect("the real dangling round is still cut short");
         assert_eq!(superseded.round_id, real_round_id);
         assert_eq!(superseded.user_item_id.as_deref(), Some("u0"));
@@ -10957,7 +11005,7 @@ mod tests {
     #[tokio::test]
     async fn a_settled_round_is_replaced_quietly_not_marked_superseded_again() {
         let (live, _store_dir) = live_session(meta());
-        live.begin_round(None, "t0", "u0").await;
+        live.begin_round(None, "t0", "u0").await.unwrap();
         let round_id = live
             .active_round
             .lock()
@@ -10967,13 +11015,13 @@ mod tests {
             .clone();
         assert!(live
             .settle_round(Settling::Kernel, RoundOutcome::Completed)
-            .await
+            .await.unwrap()
             .is_some());
 
         // A stale continuesRound for a round that already finished on its own
         // must not reopen it, and must not be reported as "cut short" —
         // nothing was taken from it, it had already ended.
-        let superseded = live.begin_round(Some(&round_id), "t1", "u1").await;
+        let superseded = live.begin_round(Some(&round_id), "t1", "u1").await.unwrap();
         assert!(superseded.is_none());
 
         let current = live.active_round.lock().await.as_ref().unwrap().clone();
@@ -11034,12 +11082,12 @@ mod tests {
     #[tokio::test]
     async fn a_terminal_from_a_superseded_turn_does_not_end_the_one_running() {
         let (live, _store_dir) = live_session(meta());
-        live.begin_round(None, "t0", "u0").await;
+        live.begin_round(None, "t0", "u0").await.unwrap();
         live.continue_round("t1").await;
 
         assert!(
             live.settle_round(Settling::Turn("t0"), RoundOutcome::Completed)
-                .await
+                .await.unwrap()
                 .is_none(),
             "a terminal naming the superseded turn settled the round"
         );
@@ -11057,7 +11105,7 @@ mod tests {
         // freeze of its own.
         let settled = live
             .settle_round(Settling::Turn("t1"), RoundOutcome::Completed)
-            .await
+            .await.unwrap()
             .expect("the running turn must still be able to end its round");
         assert_eq!(settled.outcome, Some(RoundOutcome::Completed));
     }
@@ -11065,16 +11113,16 @@ mod tests {
     #[tokio::test]
     async fn settle_round_is_idempotent() {
         let (live, _store_dir) = live_session(meta());
-        live.begin_round(None, "t0", "u0").await;
+        live.begin_round(None, "t0", "u0").await.unwrap();
 
         let settled = live
             .settle_round(Settling::Kernel, RoundOutcome::Completed)
-            .await
+            .await.unwrap()
             .expect("the round was open");
         assert_eq!(settled.user_item_id.as_deref(), Some("u0"));
         assert!(
             live.settle_round(Settling::Kernel, RoundOutcome::Failed)
-                .await
+                .await.unwrap()
                 .is_none(),
             "a round cannot be settled twice"
         );
@@ -11110,7 +11158,7 @@ mod tests {
     #[tokio::test]
     async fn blocked_time_is_folded_in_when_the_round_resumes_or_ends() {
         let (live, _store_dir) = live_session(meta());
-        live.begin_round(None, "t0", "u0").await;
+        live.begin_round(None, "t0", "u0").await.unwrap();
         live.round_blocked().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         live.continue_round("t1").await;
@@ -11130,7 +11178,7 @@ mod tests {
         live.round_blocked().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         live.settle_round(Settling::Kernel, RoundOutcome::Canceled)
-            .await;
+            .await.unwrap();
         let round = live.active_round.lock().await.as_ref().unwrap().clone();
         assert!(
             round.record.blocked_ms >= 30,
@@ -12916,7 +12964,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = test_store(dir.path());
         let live = Arc::new(Live::new(meta(), store.clone()));
-        live.begin_round(None, "t", "u0").await;
+        live.begin_round(None, "t", "u0").await.unwrap();
         let mut execution = live.claim_execution(false).await.unwrap();
         execution.turn_id = Some("t".into());
         execution.phase = ExecutionPhase::Running;
@@ -12985,7 +13033,7 @@ mod tests {
         session_meta.agent_id = "codex".into();
         session_meta.model_id = Some("model-a".into());
         let live = Arc::new(Live::new(session_meta, store.clone()));
-        live.begin_round(None, "t1", "u0").await;
+        live.begin_round(None, "t1", "u0").await.unwrap();
         let mut execution = live.claim_execution(false).await.unwrap();
         execution.turn_id = Some("t1".into());
         execution.phase = ExecutionPhase::Running;
