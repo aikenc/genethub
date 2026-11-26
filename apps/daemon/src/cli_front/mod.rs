@@ -40,16 +40,14 @@ use crate::state::Shared;
 pub use genet_frontdoor::envelope::{EXIT_FAILED, EXIT_INVALID_ARGS, EXIT_OK, EXIT_UNREACHABLE};
 
 tokio::task_local! {
-    static LOCAL_STATE: Shared;
-    static CALLER_CWD: PathBuf;
-    static CALLER_STDIN: Vec<u8>;
-    static CALLER_PRINCIPAL: Principal;
-    static CLI_IO: CliIo;
+    static CALLER: Caller;
+    static COMMAND: (Invocation, mpsc::UnboundedSender<CliRecord>);
 }
 
 #[derive(Clone)]
-struct CliIo {
-    sink: mpsc::UnboundedSender<CliRecord>,
+struct Caller {
+    state: Shared,
+    principal: Principal,
 }
 
 pub struct Invocation {
@@ -82,45 +80,34 @@ pub enum CliRecord {
 pub async fn invoke(
     state: Shared,
     principal: Principal,
-    invocation: Invocation,
+    mut invocation: Invocation,
     sink: mpsc::UnboundedSender<CliRecord>,
 ) {
     // This is one ordered NDJSON stream. An earlier two-pump design waited
     // for task-local senders to be destroyed before emitting Exit; under the
     // Wasm host that made an Agent's CLI process hang after dispatch returned.
-    let io = CliIo { sink: sink.clone() };
-    let code = tokio::spawn(CALLER_PRINCIPAL.scope(
-        principal,
-        LOCAL_STATE.scope(
-            state,
-            CALLER_CWD.scope(
-                invocation.cwd,
-                CALLER_STDIN.scope(
-                    invocation.stdin,
-                    CLI_IO.scope(io, dispatch(invocation.argv)),
-                ),
-            ),
-        ),
-    ))
-    .await
-    .unwrap_or(EXIT_FAILED);
+    let args = std::mem::take(&mut invocation.argv);
+    let command = COMMAND.scope((invocation, sink.clone()), dispatch(args));
+    let code = tokio::spawn(CALLER.scope(Caller { state, principal }, command))
+        .await
+        .unwrap_or(EXIT_FAILED);
     let _ = sink.send(CliRecord::Exit { code });
 }
 
 pub(crate) fn local_state() -> Result<Shared, String> {
-    LOCAL_STATE
-        .try_with(Arc::clone)
+    CALLER
+        .try_with(|caller| Arc::clone(&caller.state))
         .map_err(|_| "cli front has no daemon state".to_string())
 }
 
 pub(crate) fn caller_cwd() -> PathBuf {
-    CALLER_CWD
-        .try_with(Clone::clone)
+    COMMAND
+        .try_with(|(invocation, _)| invocation.cwd.clone())
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
 pub(crate) fn caller_stdin() -> Vec<u8> {
-    CALLER_STDIN.try_with(Clone::clone).unwrap_or_default()
+    COMMAND.try_with(|(invocation, _)| invocation.stdin.clone()).unwrap_or_default()
 }
 
 /// Runs `future` past the end of the invocation that started it, keeping the
@@ -129,29 +116,22 @@ pub(crate) fn spawn_detached<F>(future: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let state = LOCAL_STATE.try_with(Arc::clone).ok();
-    let principal = caller_principal();
-    tokio::spawn(async move {
-        match state {
-            Some(state) => {
-                CALLER_PRINCIPAL
-                    .scope(principal, LOCAL_STATE.scope(state, future))
-                    .await
-            }
-            None => future.await,
-        }
-    });
+    if let Ok(caller) = CALLER.try_with(Clone::clone) {
+        tokio::spawn(CALLER.scope(caller, future));
+    } else {
+        tokio::spawn(future);
+    }
 }
 
 pub(crate) fn caller_principal() -> Principal {
-    CALLER_PRINCIPAL
-        .try_with(Clone::clone)
+    CALLER
+        .try_with(|caller| caller.principal.clone())
         .unwrap_or(Principal::LocalUser)
 }
 
 fn flow_output() -> Result<mpsc::UnboundedSender<CliRecord>, output::CliFailure> {
-    CLI_IO
-        .try_with(|io| io.sink.clone())
+    COMMAND
+        .try_with(|(_, sink)| sink.clone())
         .map_err(|_| output::CliFailure::daemon_unavailable("CLI output is closed"))
 }
 
@@ -161,10 +141,10 @@ async fn write_flow(sink: &mpsc::UnboundedSender<CliRecord>, line: String) -> bo
 }
 
 pub fn emit_stdout(line: impl AsRef<str>) {
-    let line = line.as_ref().to_string();
-    if CLI_IO
-        .try_with(|io| {
-            let _ = io.sink.send(CliRecord::Stdout { line: line.clone() });
+    let line = line.as_ref();
+    if COMMAND
+        .try_with(|(_, sink)| {
+            let _ = sink.send(CliRecord::Stdout { line: line.to_owned() });
         })
         .is_err()
     {
@@ -173,10 +153,10 @@ pub fn emit_stdout(line: impl AsRef<str>) {
 }
 
 pub fn emit_stderr(text: impl AsRef<str>) {
-    let text = text.as_ref().to_string();
-    if CLI_IO
-        .try_with(|io| {
-            let _ = io.sink.send(CliRecord::Stderr { text: text.clone() });
+    let text = text.as_ref();
+    if COMMAND
+        .try_with(|(_, sink)| {
+            let _ = sink.send(CliRecord::Stderr { text: text.to_owned() });
         })
         .is_err()
     {
@@ -252,18 +232,11 @@ async fn dispatch(args: Vec<String>) -> i32 {
         Some("schema" | "context" | "capabilities" | "workspace" | "file-access" | "access") => {
             Box::pin(query::run(&args, &selection)).await
         }
-        Some("preview") => match args.get(1).map(String::as_str) {
-            Some("feedback") => Box::pin(query::run(&args, &selection)).await,
-            _ => Box::pin(preview::preview(&args[1..], &selection)).await,
-        },
-        Some("session") => match args.get(1).map(String::as_str) {
-            Some(
-                "list" | "get" | "components" | "inspect" | "narrative" | "rounds" | "trunks"
-                | "trunk" | "blob" | "context",
-            )
-            | None => Box::pin(query::run(&args, &selection)).await,
-            Some(_) => Box::pin(converse::session(&args[1..], &selection)).await,
-        },
+        Some("preview") => Box::pin(preview::preview(&args[1..], &selection)).await,
+        Some("session") if args.get(1).is_none_or(|verb| verb == "list") => {
+            Box::pin(query::run(&args, &selection)).await
+        }
+        Some("session") => Box::pin(converse::session(&args[1..], &selection)).await,
         Some("provider") => output::fail(output::CliFailure::invalid_args(
             "genet provider <list|configure|get|verify>",
         )),
