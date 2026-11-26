@@ -4,7 +4,7 @@ import type { TimelineSnapshot, TimelineUpdate } from "../protocol/client";
 import { confirmationFixture, fixtureTimeline } from "../fixtures/timeline";
 import { normalizeAgentPreferences, resolveTagRoute } from "./capability-preferences";
 import { fixtureAgentInventory, publishWorkspaceFixture, setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
-import { fixtureSessionPage } from "../protocol/fake-socket";
+import { fixtureCatalogSnapshots, fixtureSessionPage } from "../protocol/fake-socket";
 import type { AgentInfo, AgentSelectionPreferences, RoundLayer, RoundTrunk, SessionSnapshot, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -2266,6 +2266,25 @@ describe("renaming and deleting a conversation", () => {
  * only that the outcome was unknown.
  */
 describe("asking the machine about rounds", () => {
+  it.each(["item", "page"] as const)("discards a late history %s after access is revoked", async kind => {
+    let deliver!: (value: Pick<SessionSnapshot, "items" | "historyWindowed">) => void;
+    const client = {
+      readScope: () => new Promise(resolve => { deliver = resolve; }),
+    } as unknown as Client;
+    const timeline = { ...emptyTimeline(), historyBefore: "current" };
+    useWorkbench.setState({ client, connection: "ready", activeSessionId: "s1", sessionTimelines: { s1: timeline } });
+    const confirmed = publishCatalogFixture(client, { sessions: [SESSION] });
+
+    const state = useWorkbench.getState();
+    const pending = kind === "item" ? state.loadNarrativeItem("older") : state.loadHistory();
+    fixtureCatalogSnapshots.set(client, { ...confirmed, state: "denied" });
+    deliver({ items: [{ id: "older", type: "userMessage", text: "No longer accessible", attachments: [] }], historyWindowed: true });
+    await pending;
+
+    expect(timelineOf(useWorkbench.getState(), "s1")).toBe(timeline);
+    expect(historyFor(client, "s1").rounds).toEqual([]);
+  });
+
   it("keeps older trunks in place when the live page refreshes", async () => {
     const round = {
       roundId: "r1",

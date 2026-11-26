@@ -551,6 +551,17 @@ function createMachineStore() {
 let attachedListeners: (() => void)[] = [];
 let selectedSessionLoad: { client: Client; sessionId: string; controller: AbortController; ready: boolean } | null = null;
 
+async function readSelectedHistory(
+  get: () => WorkbenchState, read: (client: Client, sessionId: string, current: () => boolean) => Promise<unknown>,
+): Promise<void> {
+  const { client, activeSessionId: sessionId } = get();
+  if (!client || !sessionId) return;
+  const selection = selectedSessionLoad;
+  const instance = client.identity?.daemonInstanceId;
+  await read(client, sessionId, () => mayCacheHistory(get, client) && get().activeSessionId === sessionId &&
+    selectedSessionLoad === selection && client.identity?.daemonInstanceId === instance);
+}
+
 function discardSubscriptions(client: Client | null, tabs: WorkbenchTab[]): void {
   if (client) historyRecords(client).setState(state => omitMany(state, tabTimelineKeys(tabs)), true);
   if (selectedSessionLoad?.client === client && tabs.some(tab => tab.sessionId === selectedSessionLoad?.sessionId)) releaseSelection();
@@ -997,43 +1008,31 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     if (!typedSnapshot || !installSnapshot(typedSnapshot)) selection.controller.abort();
   },
 
-  async loadNarrativeItem(itemId) {
-    const sessionId = get().activeSessionId;
-    const client = get().client;
-    if (!sessionId || !client) return;
+  loadNarrativeItem: itemId => readSelectedHistory(get, async (client, sessionId, current) => {
     const reply = await client.readScope<SessionNarrativePage>("session.narrative", { sessionId, itemId });
-    if (get().client !== client || !Array.isArray(reply?.items)) return;
-    patchTimeline(sessionId, set, timeline => confirmNarrative(timeline, reply));
-  },
+    if (current() && Array.isArray(reply?.items)) {
+      patchTimeline(sessionId, set, timeline => confirmNarrative(timeline, reply));
+    }
+  }),
 
-  async loadHistory() {
-    const sessionId = get().activeSessionId;
-    const client = get().client;
-    const beforeItemId = timelineOf(get(), sessionId).historyBefore;
-    if (!sessionId || !client || !beforeItemId) return;
+  loadHistory: () => readSelectedHistory(get, async (client, sessionId, current) => {
+    const beforeItemId = timelineOf(get()).historyBefore;
+    if (!beforeItemId) return;
     const page = await client.readScope<SessionSnapshot>("session.history", { sessionId, recentRounds: 10, beforeItemId });
-    if (get().client !== client || timelineOf(get(), sessionId).historyBefore !== beforeItemId) return;
+    if (!current() || timelineOf(get()).historyBefore !== beforeItemId) return;
     if (!page.historyWindowed) throw new Error("此服务尚不支持历史窗口，请更新服务后重试。");
     confirmHistoryRounds(client, sessionId, page.rounds ?? [], "earlier");
     patchTimeline(sessionId, set, timeline => ({
       ...confirmNarrative(timeline, page, true, beforeItemId),
       historyBefore: page.historyBefore ?? null,
     }));
-  },
+  }),
 
-  async loadRound(roundId, cursor) {
-    const { activeSessionId: sessionId, client } = get();
-    if (!sessionId || !client) return;
-    await readRoundPage(client, sessionId, roundId,
-      () => mayCacheHistory(get, client) && get().activeSessionId === sessionId, cursor);
-  },
+  loadRound: (roundId, cursor) => readSelectedHistory(get, (client, sessionId, current) =>
+    readRoundPage(client, sessionId, roundId, current, cursor)),
 
-  async loadTrunk(roundId, trunkIndex) {
-    const { activeSessionId: sessionId, client } = get();
-    if (!sessionId || !client) return;
-    await readTrunkObjects(client, sessionId, [{ roundId, trunkIndex }],
-      () => mayCacheHistory(get, client) && get().activeSessionId === sessionId, true);
-  },
+  loadTrunk: (roundId, trunkIndex) => readSelectedHistory(get, (client, sessionId, current) =>
+    readTrunkObjects(client, sessionId, [{ roundId, trunkIndex }], current, true)),
 
   restoreStrip(tokens) {
     if (tokens.length === 0) return;
