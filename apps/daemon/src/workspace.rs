@@ -1145,13 +1145,11 @@ impl Workspaces {
             "workspace file exceeds size limit"
         );
         // Read fresh disk contents: never replace external edits with our cached folders.
-        let current = parse_code_workspace(path, &original)?;
-        let mut document: serde_json::Value = json5::from_str(&original)?;
-        if !current.folders.iter().any(|folder| folder.root == root) {
-            anyhow::ensure!(
-                current.folders.len() < MAX_WORKSPACE_FOLDERS,
-                "workspace folder limit reached"
-            );
+        let mut updated = parse_code_workspace(path, &original)?;
+        let body = if updated.folders.iter().any(|folder| folder.root == root) {
+            None
+        } else {
+            anyhow::ensure!(updated.folders.len() < MAX_WORKSPACE_FOLDERS, "workspace folder limit reached");
             // The wire uses guest paths, but VS Code must also understand this
             // saved file on a Windows host. Convert mounted volumes at this
             // file-format boundary only; protocol paths stay unchanged.
@@ -1163,22 +1161,16 @@ impl Workspaces {
                     })
                 })
                 .unwrap_or_else(|| root.to_string_lossy().into_owned());
-            document
-                .get_mut("folders")
-                .and_then(serde_json::Value::as_array_mut)
+            let mut document: serde_json::Value = json5::from_str(&original)?;
+            document.get_mut("folders").and_then(serde_json::Value::as_array_mut)
                 .ok_or_else(|| anyhow!("workspace folders must be an array"))?
                 .push(serde_json::json!({"path": absolute}));
-        }
-        let body = if current.folders.iter().any(|folder| folder.root == root) {
-            original.clone()
-        } else {
-            format!("{}\n", serde_json::to_string_pretty(&document)?)
+            let body = format!("{}\n", serde_json::to_string_pretty(&document)?);
+            anyhow::ensure!(body.len() as u64 <= MAX_WORKSPACE_FILE_BYTES, "workspace file exceeds size limit");
+            updated = parse_code_workspace(path, &body)?;
+            replace_workspace_file(path, &original, &body)?;
+            Some(body)
         };
-        anyhow::ensure!(
-            body.len() as u64 <= MAX_WORKSPACE_FILE_BYTES,
-            "workspace file exceeds size limit"
-        );
-        let mut updated = parse_code_workspace(path, &body)?;
         updated.id = existing.id.clone();
         updated.name = existing.name.clone();
         let mut next = config.clone();
@@ -1186,11 +1178,8 @@ impl Workspaces {
             folder.root_handle = next.ensure_workspace_root(&folder.root);
         }
         let catalog_changed = updated != existing;
-        if body != original {
-            replace_workspace_file(path, &original, &body)?;
-        }
         let committed = self.commit_project(&mut config, next, updated, catalog_changed);
-        if committed.is_err() && body != original {
+        if let (Err(_), Some(body)) = (&committed, body) {
             replace_workspace_file(path, &body, &original)
                 .context("registry save failed; workspace file rollback also failed")?;
         }
