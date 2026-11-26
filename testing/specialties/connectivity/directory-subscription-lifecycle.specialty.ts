@@ -1,9 +1,9 @@
 import { act } from "../../framework/drivers/client.ts";
 import { knownScopeObjects, observeScope } from "../../framework/drivers/client.ts";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { WebSocket } from "ws";
-import { MachineConnections, MachineSummaryDirectory, type Target, type WebSocketLike } from "@genehub/workbench/client";
+import { MachineConnections, MachineSummaryDirectory, readWorkspaceHistory, type Target, type WebSocketLike } from "@genehub/workbench/client";
 import { allocatePort, createLease, daemonEndpoint, defineSpecialty, releaseLease, type CaseContext } from "../../framework/public.ts";
 
 type Node = Awaited<ReturnType<CaseContext["flows"]["main"]["openWorkspace"]>>;
@@ -66,21 +66,32 @@ defineSpecialty({
 
 defineSpecialty({
   id: "specialty.connectivity.retired-directory-page-recovery",
-  title: "Opening an evicted project's page repairs its catalog owner",
-  oracle: "Two real daemon sources and a one-client budget retire the first source; while retired it is shown as the last state rather than refreshing. A real project rename advances the daemon's catalog; the public workspacePage must then succeed once, within three seconds, without a separate refresh",
+  title: "Loading more sessions on an evicted source reopens its directory",
+  oracle: "Two real daemon sources and a one-client budget retire the first source; while retired it is shown as the last state rather than refreshing. A real project rename advances the daemon's catalog; the real load-more action must find the new and older sessions within three seconds, without a separate refresh",
   catches: ["new page client has no catalog subscription", "old directory revision makes successful RPCs look unusable", "a retired subscription is presented as refreshing"],
   tags: ["machine-policy-audit", "connectivity", "team-summary"], llm: { default: "none" },
   resources: { environments: 1, cpu: 4, memoryMb: 4096, io: 1, browser: 0 },
   expectedDurationMs: 20000, timeoutMs: 90000,
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   surfaces: ["daemon", "workbench-client", "tcp"],
-  productInterfaces: ["@genehub/workbench/client MachineSummaryDirectory.workspacePage", "catalog.sync", "session.page"],
+  productInterfaces: ["@genehub/workbench/client MachineSummaryDirectory.loadMore", "catalog.sync", "session.page"],
 }, async t => {
   const { nodes, extra } = await openNodes(t, 2, "retired-page-");
   let pool: MachineConnections | undefined, directory: MachineSummaryDirectory | undefined;
   let stopCatalog = () => {};
   try {
-    for (const node of nodes) await t.flows.main.createBuiltinSession(node.client, node.workspaceId);
+    const first = nodes[0]!;
+    const sessionId = await t.flows.main.createBuiltinSession(first.client, first.workspaceId);
+    await t.flows.main.createBuiltinSession(nodes[1]!.client, nodes[1]!.workspaceId);
+    const sessions = join(first.workspaceRoot, ".genethub", "sessions");
+    const example = JSON.parse(readFileSync(join(sessions, sessionId, "meta.json"), "utf8"));
+    const oldest = "s_retired_page_0";
+    for (let i = 0; i < 102; i++) {
+      const id = `s_retired_page_${i}`;
+      const directory = join(sessions, id);
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, "meta.json"), JSON.stringify({ ...example, id, createdAtMs: i, updatedAtMs: i }));
+    }
     const targets = targetsOf(nodes);
     let closes = 0;
     pool = new MachineConnections({ targets: async () => targets, openTarget: async id => ({ ...daemonEndpoint(nodes[Number(id)]!.daemon), via: "loopback", label: id }) }, {
@@ -91,7 +102,7 @@ defineSpecialty({
     await directory.refresh();
     await t.tools.waitUntil(() => closes > 0, 3000);
     const before = directory.value.sources[0]!;
-    t.assertions.assert(before.cached === true && before.state === "ready", "capacity retirement precondition missing");
+    t.assertions.assert(before.cached === true && before.state === "partial" && Boolean(before.nextCursor), "capacity retirement precondition missing");
     const retiredRefreshing = Boolean(before.refreshing);
     const oldRevision = before.catalogRevision!;
     const added = await t.flows.main.createBuiltinSession(nodes[0]!.client, nodes[0]!.workspaceId);
@@ -102,12 +113,17 @@ defineSpecialty({
     t.assertions.assert(daemonRevision > oldRevision, "real daemon catalog did not advance");
     const started = performance.now();
     let directError: string | null = null, directSuccess = false;
-    try { const page = await directory.workspacePage(targets[0]!, nodes[0]!.workspaceId); directSuccess = page.rows.some(row => row.summary.id === added); }
+    try {
+      await directory.loadMore(targets[0]!);
+      const confirmed = directory.value.sources[0]!;
+      directSuccess = !confirmed.cached && confirmed.nextCursor === null &&
+        [added, oldest].every(id => confirmed.sessions.some(row => row.id === id));
+    }
     catch (error) { directError = error instanceof Error ? error.message : String(error); }
     const directMs = Math.round(performance.now() - started);
     t.note(JSON.stringify({ oldRevision, daemonRevision, closes, retiredRefreshing, directMs, directSuccess, directError }));
     t.assertions.assert(!retiredRefreshing, "a retired source was presented as refreshing although no request was in progress");
-    t.assertions.assert(directSuccess && directMs < 3000, "direct project paging did not restore its directory subscription");
+    t.assertions.assert(directSuccess && directMs < 3000, "load-more did not restore the retired source or confirm both current and earlier sessions");
   } finally {
     stopCatalog(); directory?.close(); pool?.close(); await closeNodes(nodes, extra);
   }
@@ -147,7 +163,10 @@ defineSpecialty({
     });
     directory = new MachineSummaryDirectory(pool);
     await directory.refresh();
-    for (const id of projects) await directory.workspacePage(targets[0]!, id);
+    await pool.use(targets[0]!, async client => {
+      const signal = new AbortController().signal;
+      for (const id of projects) await readWorkspaceHistory(client, id, false, signal);
+    });
     const baseline = pages.length;
     let resyncing = false, pagesAtConfirm: number | undefined, historyAtConfirm = false;
     stop = directory.subscribe(value => {

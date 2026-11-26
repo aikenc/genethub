@@ -508,27 +508,22 @@ export class MachineSummaryDirectory {
     if (client) notifyCatalogSource(client, summaryOf(row), () => this.diagnostic("summary.reader", "failed"));
   }
 
-  async workspacePage(target: Target, workspaceId: string, cursor: string | null = null) {
-    const row = this.source(target);
-    if (!row) throw new DOMException("Cancelled", "AbortError");
-    return this.useSource(target, client => readSessionPage(client,
-      { workspaceId, cursor, limit: 10 }, this.archived, () => this.canPublish(row)));
-  }
-
   private get archived() { return this.options.includeArchived ?? false; }
 
   /** Continue a source's history without redialing or re-reading earlier pages. */
   async loadMore(target: Target, signal?: AbortSignal): Promise<void> {
     const row = this.source(target);
     if (!row?.nextCursor || !this.canPublish(row)) return;
-    const cursor = row.nextCursor;
     const wanted = () => !signal?.aborted && this.canPublish(row);
-    const page = await this.useSource(target, client =>
-      readSessionPage(client, { workspaceId: null, cursor, limit: 100 }, this.archived, wanted), signal);
-    if (!wanted() || row.nextCursor !== cursor) return;
-    row.nextCursor = page.nextCursor;
-    row.state = page.nextCursor ? "partial" : "ready";
-    this.emit();
+    await this.useSource(target, async client => {
+      const cursor = row.nextCursor;
+      if (!cursor || !wanted()) return;
+      const page = await readSessionPage(client, { workspaceId: null, cursor, limit: 100 }, this.archived, wanted);
+      if (!wanted() || row.nextCursor !== cursor) return;
+      row.nextCursor = page.nextCursor;
+      row.state = page.nextCursor ? "partial" : "ready";
+      this.emit();
+    }, signal);
   }
 
   private observe(row: SourceRow, client: Client) {
