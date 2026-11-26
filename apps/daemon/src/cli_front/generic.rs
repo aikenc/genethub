@@ -453,8 +453,7 @@ async fn call_alias(
     args: Value,
 ) -> Result<Value, CliFailure> {
     let call = Call::from_arguments(name, args.clone()).map_err(invalid_json)?;
-    let reply = rpc.call_envelope(&call).await.map_err(query::rpc_error)?;
-    let mut data: Value = super::rpc::action_data(reply).map_err(query::rpc_error)?;
+    let mut data: Value = rpc.call_result(&call).await.map_err(query::rpc_error)?;
     match result {
         AliasResult::Data(field) => Ok(project_data(field, data)),
         AliasResult::Echo => Ok(args),

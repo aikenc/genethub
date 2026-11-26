@@ -225,7 +225,16 @@ impl Rpc {
         name: &str,
         args: Value,
     ) -> Result<T, RpcError> {
-        action(&self.endpoint, name, args).await
+        let call = if args.is_null() {
+            Call::new(name.into(), None, None, None)
+        } else {
+            Call::from_arguments(name, args).map_err(encode_error)?
+        };
+        self.call_result(&call).await
+    }
+
+    pub(super) async fn call_result<T: serde::de::DeserializeOwned>(&self, call: &Call) -> Result<T, RpcError> {
+        action_result(&self.endpoint, call).await
     }
 
     pub(super) async fn pair_hub(
@@ -435,12 +444,9 @@ impl Pairing {
         invite_id: &str,
         device_name: &str,
     ) -> Result<genehub_proto::DeviceCredential, RpcError> {
-        action(
-            &self.endpoint,
-            "device.claim",
-            json!({"code": invite_id, "deviceName": device_name}),
-        )
-        .await
+        let call = Call::from_arguments("device.claim", json!({"code": invite_id, "deviceName": device_name}))
+            .map_err(encode_error)?;
+        action_result(&self.endpoint, &call).await
     }
 }
 
@@ -564,19 +570,10 @@ fn once(scope: &str, query: Option<Value>) -> SyncRead {
     }
 }
 
-async fn action<T: serde::de::DeserializeOwned>(
-    endpoint: &ClientEndpoint,
-    name: &str,
-    args: Value,
+async fn action_result<T: serde::de::DeserializeOwned>(
+    endpoint: &ClientEndpoint, call: &Call,
 ) -> Result<T, RpcError> {
-    let call = if args.is_null() {
-        Call::new(name.into(), None, None, None)
-    } else {
-        Call::from_arguments(name, args).map_err(encode_error)?
-    };
-    let reply =
-        json_exchange(endpoint, genehub_proto::CALL_METHOD, &call).await?;
-    action_data(reply)
+    action_data(json_exchange(endpoint, genehub_proto::CALL_METHOD, call).await?)
 }
 
 pub(super) fn action_data<T: serde::de::DeserializeOwned>(mut reply: Value) -> Result<T, RpcError> {

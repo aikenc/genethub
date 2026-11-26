@@ -701,35 +701,33 @@ fn output_schema(name: &str, streaming: bool) -> Value {
 }
 
 fn command_output() -> Value {
+    let mut schema = stream_schema(
+        &["shell.started", "shell.output", "shell.truncated", "shell.exit"],
+        "shell.exit",
+    );
+    schema["x-streams"] = json!(["stdout", "stderr"]);
+    schema["x-exitCode"] = json!("shell.exit.data.exitCode, not the exit code of this process");
+    schema["x-timedOut"] = json!("shell.exit.data.timedOut: the command was ended because it \
+                               reached --timeout rather than because it finished. Its exit \
+                               code is the one for being killed, which on its own would not \
+                               tell you that retrying with more time is the sensible thing.");
+    schema["x-truncated"] = json!("shell.truncated, if present, means the output did not fit in \
+                                --max-output: the records before it are the beginning and the \
+                                ones after it are the end, and droppedBytes is what was in \
+                                between. The kept end arrives after this record rather than \
+                                in its place in the stream.");
+    schema
+}
+
+fn stream_schema(types: &[&str], terminal: &str) -> Value {
+    let types = types.iter().copied().chain(["error"]).collect::<Vec<_>>();
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$comment": "JSON Lines: one envelope per line, in order",
         "type": "object",
         "required": ["schema", "type"],
-        "properties": {
-            "schema": {"const": CLI_SCHEMA},
-            "type": {
-                "enum": [
-                    "shell.started",
-                    "shell.output",
-                    "shell.truncated",
-                    "shell.exit",
-                    "error",
-                ],
-            },
-        },
-        "x-terminalTypes": ["shell.exit", "error"],
-        "x-streams": ["stdout", "stderr"],
-        "x-exitCode": "shell.exit.data.exitCode, not the exit code of this process",
-        "x-timedOut": "shell.exit.data.timedOut: the command was ended because it \
-                       reached --timeout rather than because it finished. Its exit \
-                       code is the one for being killed, which on its own would not \
-                       tell you that retrying with more time is the sensible thing.",
-        "x-truncated": "shell.truncated, if present, means the output did not fit in \
-                        --max-output: the records before it are the beginning and the \
-                        ones after it are the end, and droppedBytes is what was in \
-                        between. The kept end arrives after this record rather than \
-                        in its place in the stream.",
+        "properties": {"schema": {"const": CLI_SCHEMA}, "type": {"enum": types}},
+        "x-terminalTypes": [terminal, "error"],
     })
 }
 
@@ -775,28 +773,14 @@ fn session_summary_schema() -> Value {
 /// is always terminal so a reader knows it is done without relying on EOF —
 /// which could equally mean the pipe broke.
 fn stream_output() -> Value {
-    json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$comment": "JSON Lines: one envelope per line, in order",
-        "type": "object",
-        "required": ["schema", "type"],
-        "properties": {
-            "schema": {"const": CLI_SCHEMA},
-            "type": {"enum": [
-                "session.created",
-                "session.attached",
-                "session.desync",
-                "session.event",
-                "session.result",
-                "error",
-            ]},
-        },
-        "x-terminalTypes": ["session.result", "error"],
-        "x-resultStatuses": [
-            "completed", "failed", "canceled", "waiting",
-            "detached", "timedOut", "disconnected", "running", "accepted",
-        ],
-    })
+    let mut schema = stream_schema(
+        &["session.created", "session.attached", "session.desync", "session.event", "session.result"],
+        "session.result",
+    );
+    schema["x-resultStatuses"] = json!([
+        "completed", "failed", "canceled", "waiting", "detached", "timedOut", "disconnected", "running", "accepted",
+    ]);
+    schema
 }
 
 fn nullable_string() -> Value {
