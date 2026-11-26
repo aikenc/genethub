@@ -90,14 +90,10 @@ pub struct Workspaces {
     /// anything until it is told where each workspace is. Registration happens
     /// wherever an entry does, so the two can never disagree.
     homes: WorkspaceHomes,
-    /// Hold the discovery slot through each scan. Readers use the confirmed registry.
-    scanned_at: tokio::sync::Mutex<Option<tokio::time::Instant>>,
-    /// Derived descriptor fields for the registered projects. The existing
-    /// discovery owner refreshes them; listing never opens project files.
+    /// One discovery owner for the cadence, filesystem observations and confirmed tree.
+    discovery: tokio::sync::Mutex<Discovered>,
+    /// Derived descriptor fields for the registered projects.
     descriptors: std::sync::Mutex<DescriptorCache>,
-    /// What the last discovery pass saw, and whether registering it went
-    /// cleanly, so an unchanged tree is not registered again.
-    discovery: std::sync::Mutex<Discovered>,
     /// The termination markers of registered roots, as the discovery owner
     /// last read them, for listing. Gates read the markers themselves.
     terminations: std::sync::Mutex<HashMap<PathBuf, i64>>,
@@ -106,6 +102,7 @@ pub struct Workspaces {
 
 #[derive(Default)]
 struct Discovered {
+    scanned_at: Option<tokio::time::Instant>,
     cache: crate::space_descriptor::DiscoveryCache,
     last: Option<(Vec<crate::space_descriptor::Found>, Vec<String>)>,
     retired_at: Option<std::time::Instant>,
@@ -328,7 +325,6 @@ impl Workspaces {
             config_path,
             config,
             homes,
-            scanned_at: Default::default(),
             descriptors: Default::default(),
             terminations: Default::default(),
             discovery: Default::default(),
@@ -345,14 +341,13 @@ impl Workspaces {
     /// from the directory layout alone: `<root>/spaces/<name>` is a child of
     /// `<root>`, which must itself be a Space. `force` skips the throttle.
     pub async fn scan_spaces(&self, spaces_root: &Path, force: bool) -> ScanReport {
-        let Ok(mut last_scan) = self.scanned_at.try_lock() else {
+        let Ok(mut discovered) = self.discovery.try_lock() else {
             return ScanReport::default();
         };
-        if !force && last_scan.is_some_and(|last| last.elapsed() < SCAN_EVERY) {
+        if !force && discovered.scanned_at.is_some_and(|last| last.elapsed() < SCAN_EVERY) {
             return ScanReport::default();
         }
         let started = std::time::Instant::now();
-        let mut discovered = std::mem::take(&mut *self.discovery.lock().expect("never poisoned"));
         let discovery = crate::space_descriptor::discover_cached(
             spaces_root,
             &mut discovered.cache,
@@ -391,7 +386,6 @@ impl Workspaces {
             // on the next pass rather than remembered as done.
             discovered.last = clean.then_some((discovery.roots, discovery.problems));
         }
-        *self.discovery.lock().expect("never poisoned") = discovered;
         let projects: Vec<_> = self
             .config
             .read()
@@ -433,7 +427,7 @@ impl Workspaces {
                 .filter(|id| lineage(&config, id).iter().any(|(_, root)| fresh.contains(root)))
                 .collect();
         }
-        *last_scan = Some(tokio::time::Instant::now());
+        discovered.scanned_at = Some(tokio::time::Instant::now());
         if started.elapsed().as_secs() >= 1 {
             tracing::warn!(
                 event = "workspace_discovery_slow",
@@ -528,17 +522,7 @@ impl Workspaces {
                 clean = false;
                 continue;
             };
-            let existing = next
-                .workspaces
-                .iter()
-                .filter(|entry| project_directory(entry) == source)
-                .min_by_key(|entry| {
-                    (
-                        entry.removed,
-                        entry.workspace_file.is_none(),
-                        entry.id.as_str(),
-                    )
-                });
+            let existing = existing_project(&next.workspaces, &source);
             if !restore_removed && existing.is_some_and(|entry| entry.removed) {
                 continue;
             }
@@ -622,7 +606,7 @@ impl Workspaces {
         };
         let config = self.config.read().await;
         let candidate = folder_workspace(source, None);
-        existing_project(&config.workspaces, &candidate).is_some_and(|entry| entry.removed)
+        existing_project(&config.workspaces, project_directory(&candidate)).is_some_and(|entry| entry.removed)
     }
 
     /// Where a session in this project starts when nothing says otherwise: the
@@ -1315,7 +1299,7 @@ impl Workspaces {
     /// keep the file entry (it already has the richer view) and tombstone the
     /// rest so the sidebar stops listing the same project twice.
     fn collapse_same_directory_projects(&self, config: &mut Config) {
-        let mut groups: HashMap<PathBuf, Vec<&WorkspaceEntry>> = HashMap::new();
+        let mut groups: HashMap<&Path, Vec<&WorkspaceEntry>> = HashMap::new();
         for entry in config.workspaces.iter().filter(|entry| !entry.removed) {
             groups
                 .entry(project_directory(entry))
@@ -1326,7 +1310,7 @@ impl Workspaces {
             .into_values()
             .filter(|ids| ids.len() > 1)
             .flat_map(|mut projects| {
-                projects.sort_by_key(|entry| (entry.workspace_file.is_none(), entry.id.as_str()));
+                projects.sort_by_key(|entry| workspace_priority(entry));
                 projects.into_iter().skip(1).map(|entry| entry.id.clone())
             })
             .collect();
@@ -1542,7 +1526,7 @@ fn stage_candidate(
     name: Option<String>,
     restore_removed: bool,
 ) -> Option<(WorkspaceEntry, bool)> {
-    let existing = existing_project(&config.workspaces, &candidate).cloned();
+    let existing = existing_project(&config.workspaces, project_directory(&candidate)).cloned();
     if let Some(existing) = existing.as_ref().filter(|_| !restore_removed) {
         if existing.removed {
             return None;
@@ -2011,17 +1995,14 @@ fn attach_project_home(homes: &WorkspaceHomes, entry: &WorkspaceEntry) {
 
 fn existing_project<'a>(
     entries: &'a [WorkspaceEntry],
-    candidate: &WorkspaceEntry,
+    directory: &Path,
 ) -> Option<&'a WorkspaceEntry> {
-    entries.iter()
-        .filter(|entry| same_project_source(entry, candidate))
-        .min_by_key(|entry| {
-            (
-                entry.removed,
-                entry.workspace_file.is_none(),
-                entry.id.as_str(),
-            )
-        })
+    entries.iter().filter(|entry| project_directory(entry) == directory)
+        .min_by_key(|entry| workspace_priority(entry))
+}
+
+fn workspace_priority(entry: &WorkspaceEntry) -> (bool, bool, &str) {
+    (entry.removed, entry.workspace_file.is_none(), &entry.id)
 }
 
 const PREVIEW_ENTRIES_FILE: &str = "preview-entries.json";
@@ -2131,17 +2112,8 @@ fn read_preview_entries(entry: &WorkspaceEntry) -> Vec<PreviewEntryInfo> {
 ///
 /// A folder open is that folder. A `.code-workspace` file is the directory
 /// that contains the file, not the first root and not the file path.
-fn project_directory(entry: &WorkspaceEntry) -> PathBuf {
-    entry
-        .workspace_file
-        .as_deref()
-        .and_then(Path::parent)
-        .unwrap_or(&entry.root)
-        .to_path_buf()
-}
-
-fn same_project_source(left: &WorkspaceEntry, right: &WorkspaceEntry) -> bool {
-    project_directory(left) == project_directory(right)
+fn project_directory(entry: &WorkspaceEntry) -> &Path {
+    entry.workspace_file.as_deref().and_then(Path::parent).unwrap_or(&entry.root)
 }
 
 fn session_project_key(entry: &WorkspaceEntry) -> String {
@@ -2264,16 +2236,16 @@ mod tests {
         let workspaces = workspaces(dir.path()).await;
         assert_eq!(workspaces.scan_spaces(&spaces, true).await.opened, 1);
 
-        *workspaces.scanned_at.lock().await = None;
+        workspaces.discovery.lock().await.scanned_at = None;
         assert_eq!(workspaces.scan_spaces(&spaces, false).await.opened, 0);
-        assert!(workspaces.discovery.lock().unwrap().last.is_some());
+        assert!(workspaces.discovery.lock().await.last.is_some());
 
         write_verified_pipe_space(dir.path(), &spaces.join("beta"));
         {
-            let mut pending = workspaces.scanned_at.lock().await;
+            let mut pending = workspaces.discovery.lock().await;
             assert_eq!(workspaces.scan_spaces(&spaces, true).await, ScanReport::default());
             assert_eq!(workspaces.list().await.len(), 1);
-            *pending = None;
+            pending.scanned_at = None;
         }
         assert_eq!(workspaces.scan_spaces(&spaces, false).await.opened, 1);
         let names: Vec<_> = workspaces
@@ -2285,7 +2257,7 @@ mod tests {
         assert!(names.contains(&"alpha".to_string()) && names.contains(&"beta".to_string()));
 
         std::fs::remove_dir_all(spaces.join("beta")).unwrap();
-        *workspaces.scanned_at.lock().await = None;
+        workspaces.discovery.lock().await.scanned_at = None;
         workspaces.scan_spaces(&spaces, false).await;
         let names: Vec<_> = workspaces
             .list()
