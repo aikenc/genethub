@@ -667,6 +667,7 @@ pub fn sessions_dir(workspace_root: &Path) -> PathBuf {
 /// The per-workspace directory GeneHub owns inside the user's own project.
 const HOME_DIR_NAME: &str = ".genethub";
 const TOMBSTONES_DIR: &str = "tombstones";
+const OPEN_TURN_FILE: &str = "open-turn.jsonl";
 
 /// Compatibility gate for builds that still take one exclusive workspace
 /// lock. Current builds hold it shared, so they can coexist with each other
@@ -1685,15 +1686,7 @@ impl Store {
         session_id: &str,
         rows: &[genehub_proto::BlobOverview],
     ) -> Result<()> {
-        let path = self
-            .session_dir(workspace_id, session_id)?
-            .join("fork-appendix.jsonl");
-        self.prepare_write(
-            workspace_id,
-            session_id,
-            path.parent()
-                .expect("fork-appendix.jsonl always has a parent"),
-        )?;
+        let path = self.writable_session_file(workspace_id, session_id, "fork-appendix.jsonl")?;
         save_history_rows(&path, rows)
     }
 
@@ -1753,6 +1746,12 @@ impl Store {
         let dir = self.scratch_dir(workspace_id, session_id)?;
         self.prepare_write(workspace_id, session_id, &dir)?;
         Ok(dir)
+    }
+
+    fn writable_session_file(&self, workspace: &str, session: &str, name: &str) -> Result<PathBuf> {
+        let dir = self.session_dir(workspace, session)?;
+        self.prepare_write(workspace, session, &dir)?;
+        Ok(dir.join(name))
     }
 
     /// The one gate every session write passes through: establishes the
@@ -1834,12 +1833,7 @@ impl Store {
     }
 
     fn save_meta_checked(&self, meta: &SessionMeta, validate: impl FnOnce() -> Result<()>) -> Result<()> {
-        let path = self.session_dir(&meta.workspace_id, &meta.id)?.join("meta.json");
-        self.prepare_write(
-            &meta.workspace_id,
-            &meta.id,
-            path.parent().expect("meta.json always has a parent"),
-        )?;
+        let path = self.writable_session_file(&meta.workspace_id, &meta.id, "meta.json")?;
         let mut stamped = meta.clone();
         stamped.format = SESSION_FORMAT;
         let key = self.homes.project_key(&meta.workspace_id)?;
@@ -1957,12 +1951,7 @@ impl Store {
         session_id: &str,
         seed: &ContextSeed,
     ) -> Result<()> {
-        let path = self.session_dir(workspace_id, session_id)?.join("seed.json");
-        self.prepare_write(
-            workspace_id,
-            session_id,
-            path.parent().expect("seed.json always has a parent"),
-        )?;
+        let path = self.writable_session_file(workspace_id, session_id, "seed.json")?;
         crate::config::save_private(&path, serde_json::to_vec_pretty(seed)?.as_slice())
     }
 
@@ -2789,12 +2778,7 @@ impl Store {
         if rows.peek().is_none() {
             return Ok(());
         }
-        let path = self.session_dir(workspace_id, session_id)?.join("chat.jsonl");
-        self.prepare_write(
-            workspace_id,
-            session_id,
-            path.parent().expect("chat.jsonl always has a parent"),
-        )?;
+        let path = self.writable_session_file(workspace_id, session_id, "chat.jsonl")?;
         let mut file = crate::config::open_append(&path)?;
         crate::config::restrict_to_owner(&path)?;
         // Separate a previous interrupted append from this batch. Empty lines
@@ -2846,24 +2830,13 @@ impl Store {
     /// What it buys is a bound. Without it a daemon that dies mid-answer costs
     /// the reader everything they had already read; with it, the last moment
     /// of it.
-    fn open_turn_path(&self, workspace_id: &str, session_id: &str) -> Result<PathBuf> {
-        Ok(self
-            .session_dir(workspace_id, session_id)?
-            .join("open-turn.jsonl"))
-    }
-
     pub fn write_open_turn(
         &self,
         workspace_id: &str,
         session_id: &str,
         items: &[TimelineItem],
     ) -> Result<()> {
-        let path = self.open_turn_path(workspace_id, session_id)?;
-        self.prepare_write(
-            workspace_id,
-            session_id,
-            path.parent().expect("open-turn.jsonl always has a parent"),
-        )?;
+        let path = self.writable_session_file(workspace_id, session_id, OPEN_TURN_FILE)?;
         save_history_rows(&path, narrative_rows(items))
     }
 
@@ -2874,7 +2847,7 @@ impl Store {
         workspace_id: &str,
         session_id: &str,
     ) -> Result<Vec<TimelineItem>> {
-        let path = self.open_turn_path(workspace_id, session_id)?;
+        let path = self.session_dir(workspace_id, session_id)?.join(OPEN_TURN_FILE);
         let rows = read_history_rows::<ChatRow>(&path, true)
             .context("reading the interrupted answer before accepting new writes")?;
         rows.into_iter().flatten()
@@ -2886,8 +2859,8 @@ impl Store {
     }
 
     pub fn clear_open_turn(&self, workspace_id: &str, session_id: &str) {
-        if let Ok(path) = self.open_turn_path(workspace_id, session_id) {
-            let _ = std::fs::remove_file(path);
+        if let Ok(dir) = self.session_dir(workspace_id, session_id) {
+            let _ = std::fs::remove_file(dir.join(OPEN_TURN_FILE));
         }
     }
 
