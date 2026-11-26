@@ -138,6 +138,24 @@ pub struct ItemTiming {
     pub tool_duration_ms: Option<u64>,
 }
 
+fn elapsed_ms(start: Option<i64>, end: Option<i64>) -> Option<u64> {
+    u64::try_from(i128::from(end?) - i128::from(start?)).ok()
+}
+
+impl ItemTiming {
+    fn include(&mut self, item: Self) {
+        self.started_at_ms = self.started_at_ms.or(item.started_at_ms);
+        self.finished_at_ms = self.finished_at_ms.max(item.finished_at_ms);
+        if let Some(duration) = item.tool_duration_ms {
+            self.tool_duration_ms = Some(self.tool_duration_ms.unwrap_or_default().saturating_add(duration));
+        }
+    }
+
+    fn elapsed(self) -> Option<u64> {
+        elapsed_ms(self.started_at_ms, self.finished_at_ms)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct BatchBuilder {
     item_ids: Vec<String>,
@@ -146,24 +164,7 @@ struct BatchBuilder {
     first_reasoning_item_id: Option<String>,
     tool_count: u32,
     llm_rounds: u32,
-    started_at_ms: Option<i64>,
-    last_finished_at_ms: Option<i64>,
-    tool_duration_ms: u64,
-}
-
-impl BatchBuilder {
-    fn note_timing(&mut self, timing: ItemTiming) {
-        if self.started_at_ms.is_none() {
-            self.started_at_ms = timing.started_at_ms;
-        }
-        if let Some(end) = timing.finished_at_ms {
-            self.last_finished_at_ms =
-                Some(self.last_finished_at_ms.map_or(end, |last| last.max(end)));
-        }
-        if let Some(duration) = timing.tool_duration_ms {
-            self.tool_duration_ms = self.tool_duration_ms.saturating_add(duration);
-        }
-    }
+    timing: ItemTiming,
 }
 
 #[derive(Debug, Clone)]
@@ -290,9 +291,7 @@ pub struct TrunkBuilder {
     closed_batches: Vec<ClosedBatch>,
     blob_count: u32,
     llm_rounds: u32,
-    started_at_ms: Option<i64>,
-    last_finished_at_ms: Option<i64>,
-    tool_duration_ms: u64,
+    timing: ItemTiming,
     first_item_id: Option<String>,
     first_monologue_item_id: Option<String>,
 }
@@ -363,7 +362,7 @@ impl TrunkBuilder {
         if !self.current_batch.item_ids.iter().any(|id| id == item_id) {
             self.current_batch.item_ids.push(item_id.to_string());
         }
-        self.current_batch.note_timing(timing);
+        self.current_batch.timing.include(timing);
         match item {
             TrunkItem::Monologue => {
                 if self.current_batch.monologue_item_id.is_none() {
@@ -392,16 +391,7 @@ impl TrunkBuilder {
         // that closed the previous one into it.
         self.current_batch.llm_rounds = self.current_batch.llm_rounds.saturating_add(new_rounds);
         self.llm_rounds = self.llm_rounds.saturating_add(new_rounds);
-        if self.started_at_ms.is_none() {
-            self.started_at_ms = timing.started_at_ms;
-        }
-        if let Some(end) = timing.finished_at_ms {
-            self.last_finished_at_ms =
-                Some(self.last_finished_at_ms.map_or(end, |last| last.max(end)));
-        }
-        if let Some(duration) = timing.tool_duration_ms {
-            self.tool_duration_ms = self.tool_duration_ms.saturating_add(duration);
-        }
+        self.timing.include(timing);
         closed_trunk
     }
 
@@ -415,10 +405,6 @@ impl TrunkBuilder {
             return;
         }
         let batch = std::mem::take(&mut self.current_batch);
-        let duration_ms = match (batch.started_at_ms, batch.last_finished_at_ms) {
-            (Some(start), Some(end)) if end >= start => Some((end - start) as u64),
-            _ => None,
-        };
         self.closed_batches.push(ClosedBatch {
             first_item_id: batch.item_ids[0].clone(),
             blob_count: batch.blob_count,
@@ -427,9 +413,9 @@ impl TrunkBuilder {
             tool_count: batch.tool_count,
             marker: None,
             llm_rounds: batch.llm_rounds,
-            started_at_ms: batch.started_at_ms,
-            duration_ms,
-            tool_duration_ms: batch.tool_duration_ms,
+            started_at_ms: batch.timing.started_at_ms,
+            duration_ms: batch.timing.elapsed(),
+            tool_duration_ms: batch.timing.tool_duration_ms.unwrap_or_default(),
         });
     }
 
@@ -437,21 +423,17 @@ impl TrunkBuilder {
         if self.closed_batches.is_empty() {
             return None;
         }
-        let duration_ms = match (self.started_at_ms, self.last_finished_at_ms) {
-            (Some(start), Some(end)) if end >= start => Some((end - start) as u64),
-            _ => None,
-        };
+        let timing = std::mem::take(&mut self.timing);
         let closed = ClosedTrunk {
             first_item_id: self.first_item_id.take().unwrap_or_default(),
             blob_count: std::mem::take(&mut self.blob_count),
             first_monologue_item_id: self.first_monologue_item_id.take(),
             batches: std::mem::take(&mut self.closed_batches),
             llm_rounds: std::mem::take(&mut self.llm_rounds),
-            started_at_ms: self.started_at_ms.take(),
-            duration_ms,
-            tool_duration_ms: std::mem::take(&mut self.tool_duration_ms),
+            started_at_ms: timing.started_at_ms,
+            duration_ms: timing.elapsed(),
+            tool_duration_ms: timing.tool_duration_ms.unwrap_or_default(),
         };
-        self.last_finished_at_ms = None;
         Some(closed)
     }
 }
@@ -486,10 +468,7 @@ pub fn item_timing(item: &TimelineItem) -> ItemTiming {
             finished_at_ms,
             ..
         } => {
-            let duration_ms = match (*started_at_ms, *finished_at_ms) {
-                (Some(start), Some(end)) if end >= start => Some((end - start) as u64),
-                _ => None,
-            };
+            let duration_ms = elapsed_ms(*started_at_ms, *finished_at_ms);
             ItemTiming {
                 started_at_ms: *started_at_ms,
                 finished_at_ms: *finished_at_ms,
@@ -747,10 +726,7 @@ pub fn blob_overviews(item: &TimelineItem) -> Vec<BlobOverview> {
                 } => (overview.clone(), Some(*tool_kind)),
                 _ => (name.clone(), None),
             };
-            let duration_ms = match (*started_at_ms, *finished_at_ms) {
-                (Some(start), Some(end)) if end >= start => Some((end - start) as u64),
-                _ => None,
-            };
+            let duration_ms = elapsed_ms(*started_at_ms, *finished_at_ms);
             (
                 BlobKind::ToolCall,
                 overview,
