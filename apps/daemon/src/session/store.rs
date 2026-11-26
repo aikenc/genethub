@@ -599,9 +599,9 @@ fn open_history_file(path: &Path) -> Result<Option<File>> {
     }
 }
 
-/// Recover readable facts from settled history while propagating storage errors.
+/// Settled history can skip damaged rows; the interrupted answer must be complete.
 fn read_history_rows<T: serde::de::DeserializeOwned>(
-    path: &Path,
+    path: &Path, strict: bool,
 ) -> Result<Option<impl Iterator<Item = Result<T>> + '_>> {
     Ok(open_history_file(path)?.map(|file| {
         BufReader::new(file).lines().enumerate().filter_map(move |(index, line)| {
@@ -612,6 +612,7 @@ fn read_history_rows<T: serde::de::DeserializeOwned>(
             };
             match serde_json::from_str(&line) {
                 Ok(row) => Some(Ok(row)),
+                Err(error) if strict => Some(Err(error.into())),
                 Err(error) => {
                     tracing::warn!("skipping unreadable line {} of {}: {error}", index + 1, path.display());
                     None
@@ -1849,7 +1850,7 @@ impl Store {
         let body = serde_json::to_vec_pretty(&value)?;
         let owner = self.homes.session_dirs_for(Some(&meta.workspace_id)).into_iter()
             .find(|(_, dir)| path.parent().and_then(Path::parent) == Some(dir.as_path()))
-            .and_then(|(projects, _)| Self::metadata_owner(&projects, &key));
+            .and_then(|(projects, _)| Self::metadata_owner(&projects, &key).map(str::to_owned));
         let mut cache = self.catalog()?;
         self.ensure_not_deleted(&meta.workspace_id, &meta.id)?;
         self.summary_source.commit_confirmed(
@@ -1891,15 +1892,26 @@ impl Store {
 
     pub fn load_meta(&self, workspace_id: &str, session_id: &str) -> Result<SessionMeta> {
         let path = self.session_dir(workspace_id, session_id)?.join("meta.json");
-        let raw =
-            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let header: MetaHeader = serde_json::from_str(&raw)
-            .with_context(|| format!("reading the header of {}", path.display()))?;
-        self.load_meta_from(workspace_id, session_id, &raw, header)
+        self.read_metadata(&path, session_id, |_| Some(workspace_id))?
+            .ok_or_else(|| anyhow!("no metadata owner for session {session_id}"))
     }
 
-    /// Parses one already-read `meta.json`. `list_meta` reads and parses each
-    /// header once to find its owner, then reuses the same text here.
+    /// Both point reads and catalog observation check ownership against the
+    /// header from the same bytes they deserialize.
+    fn read_metadata<'a>(
+        &self,
+        path: &Path,
+        session_id: &str,
+        owner: impl FnOnce(&str) -> Option<&'a str>,
+    ) -> Result<Option<SessionMeta>> {
+        let raw = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let header: MetaHeader = serde_json::from_str(&raw)
+            .with_context(|| format!("reading the header of {}", path.display()))?;
+        owner(&header.project_key)
+            .map(|workspace_id| self.load_meta_from(workspace_id, session_id, &raw, header))
+            .transpose()
+    }
+
     fn load_meta_from(
         &self,
         workspace_id: &str,
@@ -2588,17 +2600,12 @@ impl Store {
         path: &Path,
         stamp: Option<MetadataStamp>,
     ) -> Result<Option<CatalogFile>> {
-        let raw = match fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("reading session metadata"),
-        };
-        let header: MetaHeader = serde_json::from_str(&raw).context("parsing session metadata header")?;
-        let meta = Self::metadata_owner(projects, &header.project_key).map(|owner| {
-            self.load_meta_from(&owner, session_id, &raw, header)
-                .context("parsing session metadata").map(Arc::new)
-        }).transpose()?;
-        Ok(Some(CatalogFile { stamp, meta, changed: 0 }))
+        match self.read_metadata(path, session_id, |key| Self::metadata_owner(projects, key)) {
+            Ok(meta) => Ok(Some(CatalogFile { stamp, meta: meta.map(Arc::new), changed: 0 })),
+            Err(error) if error.downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     async fn fresh_metadata_scan(&self, workspace: Option<&str>) -> Result<Arc<Vec<HomeLooked>>> {
@@ -2695,15 +2702,9 @@ impl Store {
         found
     }
 
-    fn metadata_owner(workspaces: &[(String, WorkspaceHome)], project_key: &str) -> Option<String> {
-        if project_key.is_empty() {
-            workspaces.first().map(|(id, _)| id.clone())
-        } else {
-            workspaces
-                .iter()
-                .find(|(_, home)| home.claims(project_key))
-                .map(|(id, _)| id.clone())
-        }
+    fn metadata_owner<'a>(workspaces: &'a [(String, WorkspaceHome)], project_key: &str) -> Option<&'a str> {
+        workspaces.iter().find(|(_, home)| project_key.is_empty() || home.claims(project_key))
+            .map(|(id, _)| id.as_str())
     }
 
     fn reap_tombstoned_session(&self, workspace_id: &str, session_id: &str, dir: &Path) {
@@ -2825,7 +2826,7 @@ impl Store {
         let mut log = ChatLog::default();
         let mut item_positions = HashMap::new();
         let mut round_positions = HashMap::new();
-        for row in read_history_rows::<ChatRow>(&path)?.into_iter().flatten() {
+        for row in read_history_rows::<ChatRow>(&path, false)?.into_iter().flatten() {
             // A retry can follow a partial append. Retain one fact per id in original order.
             match row? {
                 ChatRow::Item { item } => replace_history_row(&mut item_positions, &mut log.items, item, TimelineItem::id),
@@ -2881,18 +2882,10 @@ impl Store {
         session_id: &str,
     ) -> Result<Vec<TimelineItem>> {
         let path = self.open_turn_path(workspace_id, session_id)?;
-        let contents = match std::fs::read_to_string(&path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => {
-                return Err(error)
-                    .context("reading the interrupted answer before accepting new writes")
-            }
-        };
-        contents
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| match serde_json::from_str::<ChatRow>(line)? {
+        let rows = read_history_rows::<ChatRow>(&path, true)
+            .context("reading the interrupted answer before accepting new writes")?;
+        rows.into_iter().flatten()
+            .map(|row| match row? {
                 ChatRow::Item { item } => Ok(item),
                 _ => anyhow::bail!("unexpected row in the interrupted answer"),
             })
@@ -2992,7 +2985,7 @@ impl Store {
     ) -> Result<Vec<RoundTrunkSummary>> {
         let path = self.trunk_index_path(workspace_id, session_id, ord)?;
         let mut summaries = BTreeMap::new();
-        for row in read_history_rows::<RoundTrunkSummary>(&path)?.into_iter().flatten() {
+        for row in read_history_rows::<RoundTrunkSummary>(&path, false)?.into_iter().flatten() {
             let summary = row?;
             summaries.insert(summary.index, summary);
         }
@@ -3009,7 +3002,7 @@ impl Store {
         summary: &RoundTrunkSummary,
     ) -> Result<RoundTrunk> {
         let path = self.trunk_path(workspace_id, session_id, ord, summary.index)?;
-        let Some(rows) = read_history_rows::<TrunkRow>(&path)? else {
+        let Some(rows) = read_history_rows::<TrunkRow>(&path, false)? else {
             return Ok(RoundTrunk {
                 summary: summary.clone(),
                 batches: Vec::new(),
