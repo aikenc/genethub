@@ -289,12 +289,8 @@ pub(super) async fn open_workspace(
         None,
         None,
     );
-    let mut reply = rpc.call_envelope(&call).await.map_err(rpc_error)?;
-    if reply["type"] != "action" {
-        return Err(CliFailure::protocol(mismatch));
-    }
-    serde_json::from_value(reply["data"].take())
-        .map_err(|error| CliFailure::protocol(error.to_string()))
+    let reply = rpc.call_envelope(&call).await.map_err(rpc_error)?;
+    super::rpc::action_data(reply, Some(mismatch)).map_err(rpc_error)
 }
 
 /// The workspace catalogue, shared with the conversation surface so both
@@ -1313,10 +1309,13 @@ mod tests {
     #[test]
     fn reply_extractors_accept_only_the_expected_variant() {
         use super::super::rpc::action_data;
-        assert!(action_data::<Vec<WorkspaceInfo>>(json!({"type": "action", "data": []}))
+        let wrong = action_data::<WorkspaceInfo>(json!({"type": "sessions", "data": []}),
+            Some("workspace.open returned the wrong reply"));
+        assert_eq!(wrong.unwrap_err(), RpcError::Protocol("workspace.open returned the wrong reply".into()));
+        assert!(action_data::<Vec<WorkspaceInfo>>(json!({"type": "action", "data": []}), None)
         .is_ok());
         let mismatch = rpc_error(
-            action_data::<Vec<WorkspaceInfo>>(json!({"type": "sessions", "data": []}))
+            action_data::<Vec<WorkspaceInfo>>(json!({"type": "sessions", "data": []}), None)
             .unwrap_err(),
         );
         assert_eq!(mismatch.code, "protocolIncompatible");

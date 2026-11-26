@@ -547,13 +547,16 @@ fn once(scope: &str, query: Option<Value>) -> SyncRead {
 async fn action_result<T: serde::de::DeserializeOwned>(
     endpoint: &ClientEndpoint, call: &Call,
 ) -> Result<T, RpcError> {
-    action_data(json_exchange(endpoint, genehub_proto::CALL_METHOD, call).await?)
+    action_data(json_exchange(endpoint, genehub_proto::CALL_METHOD, call).await?, None)
 }
 
-pub(super) fn action_data<T: serde::de::DeserializeOwned>(mut reply: Value) -> Result<T, RpcError> {
+pub(super) fn action_data<T: serde::de::DeserializeOwned>(
+    mut reply: Value, wrong_kind: Option<&str>,
+) -> Result<T, RpcError> {
     let actual = reply["type"].as_str().unwrap_or("unknown reply");
     if actual != "action" {
-        return Err(RpcError::Protocol(format!("the daemon returned {actual}, expected action")));
+        let message = wrong_kind.map_or_else(|| format!("the daemon returned {actual}, expected action"), str::to_owned);
+        return Err(RpcError::Protocol(message));
     }
     serde_json::from_value(reply["data"].take())
         .map_err(|error| RpcError::Protocol(error.to_string()))
