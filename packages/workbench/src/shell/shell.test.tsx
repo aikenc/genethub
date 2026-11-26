@@ -1,7 +1,7 @@
 import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -9,6 +9,7 @@ import type { Endpoint, Host, WindowControls } from "../host";
 import { useSessions, useWorkbench, useWorkspaces } from "../session/store";
 import { useTheme } from "../theme/store";
 import { RecentSessions } from "./ConversationRows";
+import { SessionHeading } from "../session/SessionHeading";
 import { TitleBar } from "./TitleBar";
 
 /**
@@ -95,33 +96,29 @@ afterEach(() => {
   cleanup();
 });
 
-function sidebar() {
-  function Rows() {
-    const { activeSessionId, selectSession, renameSession, deleteSession } = useWorkbench();
-    const sessions = useSessions();
-    const workspaces = useWorkspaces();
-    return <RecentSessions
-      sessions={sessions.map(row => ({ ...row, unread: false }))}
-      workspaces={workspaces}
-      activeSessionId={activeSessionId}
-      onPickSession={id => void selectSession(id)}
-      onRename={(id, title) => void renameSession(id, title)}
-      onDelete={id => void deleteSession(id)}
-    />;
+function openConversation(id = "s2", listHistory = false) {
+  function OpenConversation() {
+    const sessions = useSessions(), workspaces = useWorkspaces();
+    const session = sessions.find(row => row.id === id)!;
+    return <>
+      <SessionHeading session={session} workspace={workspaces.find(row => row.id === session.workspaceId)}
+        onOpenExpert={vi.fn()} />
+      {listHistory && <RecentSessions sessions={sessions.map(row => ({ ...row, unread: false }))}
+        workspaces={workspaces} activeSessionId={id} onPickSession={vi.fn()} />}
+    </>;
   }
-  render(<Rows />);
+  render(<OpenConversation />);
 }
 
 describe("what can be done to one conversation", () => {
-  const openMenu = async (name: string) =>
-    userEvent.click(screen.getByRole("button", { name: `${name} 的更多操作` }));
+  const openMenu = () => userEvent.click(screen.getByRole("button", { name: "会话菜单" }));
 
-  it("renames it in place, and sends the new name to the machine", async () => {
-    sidebar();
-    await openMenu("更新流程");
+  it("renames it from the session heading and sends the new name to the machine", async () => {
+    openConversation();
+    await openMenu();
     await userEvent.click(screen.getByRole("menuitem", { name: "重命名" }));
 
-    const field = screen.getByLabelText("会话名称");
+    const field = screen.getByLabelText("会话标题");
     await userEvent.clear(field);
     await userEvent.type(field, "发布收尾{Enter}");
 
@@ -129,10 +126,10 @@ describe("what can be done to one conversation", () => {
   });
 
   it("leaves the name alone when the edit is abandoned", async () => {
-    sidebar();
-    await openMenu("更新流程");
+    openConversation();
+    await openMenu();
     await userEvent.click(screen.getByRole("menuitem", { name: "重命名" }));
-    await userEvent.type(screen.getByLabelText("会话名称"), "改一半{Escape}");
+    await userEvent.type(screen.getByLabelText("会话标题"), "改一半{Escape}");
 
     expect(useWorkbench.getState().renameSession).not.toHaveBeenCalled();
     expect(screen.getByText("更新流程")).toBeInTheDocument();
@@ -144,20 +141,21 @@ describe("what can be done to one conversation", () => {
       labelSession,
       sessions: [session("s1", "w1", "修复移动端横向拖动", true), session("s2", "w1", "更新流程"), { ...session("s4", "w1", "评审"), labels: ["4090", "pm"] }],
     });
-    sidebar();
+    openConversation("s4", true);
+    const history = within(screen.getByRole("list", { name: "最近会话" }));
     // Every row is three lines. Time and project stay on their own line; labels share a smaller line with the status icon.
-    const review = screen.getByText("评审").closest(".conversation-main");
+    const review = history.getByText("评审").closest(".conversation-main");
     expect(review?.querySelectorAll(".entity-title, .conversation-facts, .conversation-marks")).toHaveLength(3);
     expect(review?.querySelector(".entity-title")?.textContent).toBe("评审");
     expect(review?.querySelector(".conversation-facts")?.textContent).toContain("genethub");
     expect(review?.querySelector(".conversation-facts")?.textContent).not.toContain("4090");
     expect(review?.querySelector(".conversation-marks")?.textContent).toContain("4090");
-    const running = screen.getByText("修复移动端横向拖动").closest(".conversation-main");
+    const running = history.getByText("修复移动端横向拖动").closest(".conversation-main");
     expect(running?.querySelectorAll(".entity-title, .conversation-facts, .conversation-marks")).toHaveLength(3);
     expect(running?.querySelector(".conversation-marks")?.textContent).not.toContain("处理中");
     expect(running?.querySelector("[aria-label='Agent 处理中']")).not.toBeNull();
 
-    await openMenu("评审");
+    await openMenu();
     await userEvent.click(screen.getByRole("menuitem", { name: "标签" }));
     await userEvent.type(screen.getByLabelText("添加标签"), "  mac {Enter}");
     expect(labelSession).toHaveBeenLastCalledWith("s4", { add: ["mac"], remove: [] });
@@ -176,9 +174,9 @@ describe("what can be done to one conversation", () => {
     expect(labelSession).toHaveBeenCalledTimes(3);
   });
 
-  it("opens one conversation's process dialog from its own menu", async () => {
-    sidebar();
-    await openMenu("更新流程");
+  it("opens one conversation's process dialog from the session heading menu", async () => {
+    openConversation();
+    await openMenu();
     await userEvent.click(screen.getByRole("menuitem", { name: "后台进程" }));
 
     expect(screen.getByRole("dialog", { name: "会话的后台进程" })).toBeInTheDocument();
@@ -186,24 +184,24 @@ describe("what can be done to one conversation", () => {
   });
 
   it("asks once before deleting, because there is no way back", async () => {
-    sidebar();
-    await openMenu("更新流程");
-    await userEvent.click(screen.getByRole("menuitem", { name: "删除" }));
+    openConversation();
+    await openMenu();
+    await userEvent.click(screen.getByRole("menuitem", { name: "删除…" }));
 
     expect(useWorkbench.getState().deleteSession).not.toHaveBeenCalled();
 
-    await userEvent.click(screen.getByRole("menuitem", { name: "确认删除" }));
+    await userEvent.click(screen.getByRole("button", { name: "确认删除" }));
     expect(useWorkbench.getState().deleteSession).toHaveBeenCalledWith("s2");
   });
 
   it("lets the question be dropped", async () => {
-    sidebar();
-    await openMenu("更新流程");
-    await userEvent.click(screen.getByRole("menuitem", { name: "删除" }));
-    await userEvent.click(screen.getByRole("menuitem", { name: "取消" }));
+    openConversation();
+    await openMenu();
+    await userEvent.click(screen.getByRole("menuitem", { name: "删除…" }));
+    await userEvent.click(screen.getByRole("button", { name: "关闭删除会话" }));
 
     expect(useWorkbench.getState().deleteSession).not.toHaveBeenCalled();
-    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "删除会话" })).not.toBeInTheDocument();
   });
 });
 

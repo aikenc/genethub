@@ -5,28 +5,17 @@ import type {
 } from "@genehub/proto";
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
-import { markContentRead } from "../session/localConversation";
 import { sessionAttention } from "../session/attention";
-import { Hand, Loader2, Pin } from "lucide-react";
+import { Hand, Loader2 } from "lucide-react";
 import { pointCheckedAt } from "../workspace/directory";
 import { catalogUnavailable, useCatalog, useWorkbench } from "../session/store";
-import { sessionPinned, setSessionPinned, useSessionPreferences } from "../session/session-preferences";
-import { orderSessions, splitPinnedSessions } from "../session/session-order";
-import { SessionProcessesDialog } from "../processes/SessionProcessesDialog";
+import { orderSessions } from "../session/session-order";
 import { relativeTime } from "../ui/relativeTime";
 import { useAgentActivity } from "../workspace/useAgentActivity";
 import { AgentDetailsEnvironment } from "../workspace/AgentDetails";
 import { AgentAvatar } from "../workspace/AgentAvatar";
 import { SessionStatusIcon } from "./SessionStatusIcon";
 import { buildAgentSpaceTree } from "../workspace/agent-space-tree";
-
-interface RowActions {
-  rowActions?: boolean;
-  selection?: { ids: ReadonlySet<string>; toggle(id: string): void; disabled?: boolean };
-  onPickSession(sessionId: string): void;
-  onRename(sessionId: string, title: string): void;
-  onDelete(sessionId: string): void;
-}
 
 type ListedSession = SessionSummary & { unread: boolean };
 
@@ -138,15 +127,10 @@ export function WorkspaceRow({
   );
 }
 
-/**
- * The session view: one row per session, ordered only by that session's own
- * latest activity. Projects and teams are row metadata; they never form a
- * grouping or sorting unit here. A pinned row is only lifted into its own
- * block above that order.
- */
+/** Recent history and session selection share the same read-only rows. */
 export function RecentSessions({
   density = "auto", sessions, workspaces, activeSessionId, pick = false,
-  listLabel = "最近会话", paged = false, machine, onLoadMore, ...actions
+  listLabel = "最近会话", onPickSession,
 }: {
   density?: "auto" | "comfortable" | "compact";
   sessions: ListedSession[];
@@ -154,76 +138,27 @@ export function RecentSessions({
   activeSessionId: string | null;
   pick?: boolean;
   listLabel?: string;
-  paged?: boolean;
-  /** Present only in the session view; pickers stay pure recency. */
-  machine?: string;
-  onLoadMore?(): void;
-} & RowActions) {
-  useSessionPreferences();
-  const [pinnedClosed, setPinnedClosed] = useState(false);
+  onPickSession(id: string): void;
+}) {
   const { byId, breadcrumbById } = buildAgentSpaceTree(workspaces);
-  const sortedSessions = orderSessions(sessions);
-  const { pinned: pinnedSessions, normal: normalSessions } = splitPinnedSessions(
-    sortedSessions,
-    session => Boolean(machine && sessionPinned(machine, session.id)),
-  );
-  const renderRow = (session: ListedSession) => {
-    const project = byId.get(session.workspaceId);
-    const parentProject = project?.agentSpace?.parentWorkspaceId
-      ? byId.get(project.agentSpace.parentWorkspaceId) : undefined;
-    return <SessionRow key={session.id} session={session} pick={pick}
-      active={session.id === activeSessionId} project={project} parentProject={parentProject}
-      breadcrumb={breadcrumbById[session.workspaceId]}
-      machine={machine} pinned={Boolean(machine && sessionPinned(machine, session.id))} {...actions} />;
-  };
   return <ul data-density={density}
     className={`entity-list conversation-list w-full min-w-0 max-w-full space-y-1 ${pick ? "overflow-hidden" : ""}`}
     role={pick ? "listbox" : undefined} aria-label={listLabel}>
-    {pinnedSessions.length > 0 && <li className="pinned-sessions my-1 overflow-hidden rounded-lg border border-line/40 bg-raised/40">
-      <button type="button" aria-label={`${pinnedClosed ? "展开" : "折叠"}置顶会话`} aria-expanded={!pinnedClosed}
-        onClick={() => setPinnedClosed(value => !value)}
-        className="flex min-h-9 w-full items-center gap-1.5 px-2 text-left text-[11px] text-muted transition-colors hover:bg-raised/60">
-        <span aria-hidden className="text-[10px]">{pinnedClosed ? "▸" : "▾"}</span>
-        <Pin size={12} aria-hidden className="shrink-0 text-accent" />
-        <span className="min-w-0 flex-1">置顶</span>
-        <span className="shrink-0 text-faint">{pinnedSessions.length}</span>
-      </button>
-      {!pinnedClosed && <ul className="space-y-0.5 p-1 pt-0">{pinnedSessions.map(renderRow)}</ul>}
-    </li>}
-    {normalSessions.map(renderRow)}
-    {paged && onLoadMore && <li><button type="button" className="min-h-11 w-full px-3 text-xs text-accent" onClick={onLoadMore}>加载更早会话</button></li>}
+    {orderSessions(sessions).map(session =>
+      <SessionRow key={session.id} session={session} pick={pick} active={session.id === activeSessionId}
+        project={byId.get(session.workspaceId)} breadcrumb={breadcrumbById[session.workspaceId]}
+        onPickSession={onPickSession} />)}
   </ul>;
 }
 
-function SessionRow({
-  session,
-  active,
-  project,
-  parentProject,
-  breadcrumb,
-  pick = false,
-  machine,
-  pinned = false,
-  onPickSession,
-  onRename,
-  onDelete,
-  selection,
-  rowActions = true,
-}: {
+function SessionRow({ session, active, project, breadcrumb, pick, onPickSession }: {
   session: ListedSession;
   active: boolean;
   project?: WorkspaceInfo;
-  parentProject?: WorkspaceInfo;
   breadcrumb?: string;
-  pick?: boolean;
-  /** Session-view pinning; pickers omit it. */
-  machine?: string;
-  pinned?: boolean;
-} & RowActions) {
-  const [menu, setMenu] = useState<"shut" | "open" | "confirming">("shut");
-  const [editing, setEditing] = useState(false);
-  const [labeling, setLabeling] = useState(false);
-  const [processesOpen, setProcessesOpen] = useState(false);
+  pick: boolean;
+  onPickSession(id: string): void;
+}) {
   const catalog = useCatalog();
   const observedAtMs = Math.max(Date.parse(catalog?.updatedAt ?? "") || 0, pointCheckedAt(catalog, session));
   const disconnected = useWorkbench(state => state.connection !== "ready");
@@ -238,309 +173,47 @@ function SessionRow({
   const unsupported = session.unsupported;
   const historyOnly = session.historyOnly === true;
   const displayTitle = title(session, Boolean(project?.agentSpace?.parentWorkspaceId));
-  const projectPath = breadcrumb ?? (parentProject && project ? `${parentProject.name} / ${project.name}` : project?.name ?? "项目");
-
-  if (editing) {
-    return (
-      <li>
-        <Rename
-          initial={title(session)}
-          onCommit={(name) => {
-            setEditing(false);
-            if (name !== title(session)) onRename(session.id, name);
-          }}
-          onCancel={() => setEditing(false)}
-        />
-      </li>
-    );
-  }
+  const projectPath = breadcrumb ?? project?.name ?? "项目";
 
   return (
     <li className={`conversation-row group relative w-full min-w-0 max-w-full ${pick ? "overflow-hidden" : ""}`}>
       <div className="flex w-full min-w-0 items-center">
-        {selection && <input type="checkbox" aria-label={`选择 ${displayTitle}`} checked={selection.ids.has(session.id)} disabled={selection.disabled} onChange={() => selection.toggle(session.id)} className="ml-2 h-5 w-5 shrink-0 accent-[rgb(var(--accent))]" />}
         <div className="relative min-w-0 flex-1">
           <button
             type="button"
             role={pick ? "option" : undefined}
             aria-selected={pick ? active : undefined}
-            disabled={selection ? selection.disabled : Boolean(unsupported)}
+            disabled={Boolean(unsupported)}
             title={unsupported ? whyUnsupported(unsupported) : undefined}
             className={`entity-main conversation-main block min-h-16 w-full min-w-0 rounded-lg px-3 py-3 text-left text-sm transition-colors ${
               unsupported
                 ? "cursor-not-allowed text-faint"
                 : active
                   ? "bg-raised text-fg"
-                  : `text-muted hover:bg-sidebar-hover hover:text-fg ${pinned ? "bg-raised/30" : ""}`
+                  : "text-muted hover:bg-sidebar-hover hover:text-fg"
             }`}
-            onClick={() => selection ? selection.toggle(session.id) : onPickSession(session.id)}
+            onClick={() => onPickSession(session.id)}
           >
             {/* Always three lines: title, time and project, then a short status icon with labels. */}
             <span className="entity-copy block min-w-0">
               <span className="gh-conversation-title entity-title flex min-w-0 items-center gap-1.5 font-medium leading-5 text-fg">
                 {session.unread && <span role="img" aria-label="有未读新回复" title="有未读新回复" className="block h-2 w-2 shrink-0 rounded-full bg-accent" />}
                 <span className="truncate" title={displayTitle}>{displayTitle}</span>
-                {pinned && <Pin size={11} aria-label="已置顶" className="shrink-0 text-accent" />}
               </span>
-              <span className={`conversation-facts entity-secondary flex min-w-0 items-center gap-1 text-xs font-normal leading-4 text-muted ${!selection && !pick ? "conversation-row-meta" : ""}`} title={`${messageDate.toLocaleString()} · ${projectPath}`}>
+              <span className={`conversation-facts entity-secondary flex min-w-0 items-center gap-1 text-xs font-normal leading-4 text-muted ${!pick ? "conversation-row-meta" : ""}`} title={`${messageDate.toLocaleString()} · ${projectPath}`}>
                 <AgentAvatar id={session.workspaceId} name={project?.name ?? "项目"} size="small" />
                 <span className="min-w-0 truncate"><time dateTime={messageDate.toISOString()}>{relativeTime(messageDate.getTime())}</time> · {projectPath}{session.draftCount ? ` · ${session.draftCount} 个草稿` : ""}{historyOnly ? " · 只读" : ""}{session.archived ? " · 已归档" : ""}{unsupported ? " · 需升级" : ""}</span>
               </span>
-              <span className={`conversation-marks entity-secondary flex min-h-3.5 min-w-0 items-center gap-1 text-[10px] font-normal leading-[14px] ${!selection && !pick ? "conversation-row-meta" : ""}`}>
+              <span className={`conversation-marks entity-secondary flex min-h-3.5 min-w-0 items-center gap-1 text-[10px] font-normal leading-[14px] ${!pick ? "conversation-row-meta" : ""}`}>
                 {(facts.kind || stale) && <SessionStatusIcon session={session} stale={stale} disconnected={disconnected} observedAtMs={observedAtMs} showLabel={stale} />}
                 {session.labels?.filter(label => label !== "系统发起").map((label) => <span key={label} className="session-label shrink-0 rounded bg-accent/10 px-1 text-accent">{label}</span>)}
               </span>
             </span>
           </button>
 
-          {!selection && !pick && rowActions && <button
-            type="button"
-            aria-label={`${displayTitle} 的更多操作`}
-            aria-expanded={menu !== "shut"}
-            // Always there on a touch screen: hover is the one interaction a phone
-            // cannot perform, and hiding the only way to delete a conversation
-            // behind it is how this ended up missing entirely.
-            className="conversation-row-more absolute bottom-0.5 right-0.5 flex h-10 w-10 items-center justify-center rounded-lg text-muted hover:bg-sidebar-hover hover:text-fg"
-            onClick={() => setMenu((state) => (state === "shut" ? "open" : "shut"))}
-          >
-            <span aria-hidden>⋯</span>
-          </button>}
         </div>
       </div>
-
-      {menu === "shut" || selection ? null : (
-        <Menu
-          onMarkRead={session.latestReply ? () => {
-            markContentRead(useWorkbench.getState().client?.identity?.machineId ?? "", session.id, session.latestReply!);
-            setMenu("shut");
-          } : undefined}
-          confirming={menu === "confirming"}
-          readOnly={historyOnly}
-          archived={session.archived}
-          pinned={pinned}
-          onTogglePin={machine ? () => {
-            setSessionPinned(machine, session.id, !pinned);
-            setMenu("shut");
-          } : undefined}
-          onArchive={() => {
-            setMenu("shut");
-            void useWorkbench
-              .getState()
-              .archiveSession(session.id, !session.archived);
-          }}
-          onRename={() => {
-            setMenu("shut");
-            setEditing(true);
-          }}
-          onLabel={() => {
-            setMenu("shut");
-            setLabeling(true);
-          }}
-          onOpenProcesses={() => {
-            setMenu("shut");
-            setProcessesOpen(true);
-          }}
-          onAskDelete={() => setMenu("confirming")}
-          onDelete={() => {
-            setMenu("shut");
-            onDelete(session.id);
-          }}
-          onDismiss={() => setMenu("shut")}
-        />
-      )}
-      {labeling && (
-        <LabelEditor
-          labels={session.labels ?? []}
-          onChange={(change) => useWorkbench.getState().labelSession(session.id, change)}
-          onDone={() => setLabeling(false)}
-        />
-      )}
-      {processesOpen ? (
-        <SessionProcessesDialog
-          sessionId={session.id}
-          onClose={() => setProcessesOpen(false)}
-        />
-      ) : null}
     </li>
-  );
-}
-
-/**
- * Rename and delete for one conversation.
- *
- * Delete asks a second time in place rather than through `confirm()`: the
- * native dialog is the one piece of UI here that cannot be styled, cannot be
- * dismissed by tapping beside it, and on a phone arrives as a system alert over
- * an app that otherwise never shows one.
- */
-function Menu({
-  onMarkRead,
-  archived,
-  onArchive,
-  confirming,
-  readOnly,
-  onRename,
-  onLabel,
-  onOpenProcesses,
-  onAskDelete,
-  onDelete,
-  onDismiss,
-  pinned,
-  onTogglePin,
-}: {
-  onMarkRead?(): void;
-  archived: boolean;
-  onArchive(): void;
-  confirming: boolean;
-  readOnly: boolean;
-  onRename(): void;
-  onLabel(): void;
-  onOpenProcesses(): void;
-  onAskDelete(): void;
-  onDelete(): void;
-  onDismiss(): void;
-  pinned: boolean;
-  onTogglePin?(): void;
-}) {
-  return (
-    <>
-      <button
-        type="button"
-        aria-label="收起菜单"
-        className="fixed inset-0 z-40 cursor-default"
-        onClick={onDismiss}
-      />
-      <div
-        role="menu"
-        className="absolute right-0 top-full z-50 mt-1 w-40 overflow-hidden rounded-xl border border-line-strong bg-surface py-1 shadow-[0_8px_30px_rgb(0_0_0_/0.35)]"
-      >
-        {confirming && !readOnly ? (
-          <>
-            <p className="px-3 py-1.5 text-[11px] leading-snug text-muted">
-              删掉之后没有回收站，对话和 agent 那边的记录都会消失。
-            </p>
-            <button
-              type="button"
-              role="menuitem"
-              className="flex min-h-10 w-full items-center px-3 text-left text-sm text-danger hover:bg-raised md:min-h-0 md:py-1.5 md:text-xs"
-              onClick={onDelete}
-            >
-              确认删除
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="flex min-h-10 w-full items-center px-3 text-left text-sm text-muted hover:bg-raised md:min-h-0 md:py-1.5 md:text-xs"
-              onClick={onDismiss}
-            >
-              取消
-            </button>
-          </>
-        ) : (
-          <>
-            {!readOnly && (
-              <button
-                type="button"
-                role="menuitem"
-                className="flex min-h-10 w-full items-center px-3 text-left text-sm text-fg hover:bg-raised"
-                onClick={onArchive}
-              >
-                {archived ? "恢复会话" : "归档会话"}
-              </button>
-            )}
-            {onTogglePin && <button type="button" role="menuitem" className="flex min-h-10 w-full items-center px-3 text-left text-sm text-fg hover:bg-raised md:min-h-0 md:py-1.5 md:text-xs" onClick={onTogglePin}>{pinned ? "取消置顶" : "置顶会话"}</button>}
-            {onMarkRead && <button type="button" role="menuitem" className="flex min-h-10 w-full items-center px-3 text-left text-sm text-fg hover:bg-raised" onClick={onMarkRead}>标为已读</button>}
-            {!readOnly ? (
-              <button
-                type="button"
-                role="menuitem"
-                className="flex min-h-10 w-full items-center px-3 text-left text-sm text-fg hover:bg-raised md:min-h-0 md:py-1.5 md:text-xs"
-                onClick={onRename}
-              >
-                重命名
-              </button>
-            ) : null}
-            {!readOnly ? (
-              <button
-                type="button"
-                role="menuitem"
-                className="flex min-h-10 w-full items-center px-3 text-left text-sm text-fg hover:bg-raised md:min-h-0 md:py-1.5 md:text-xs"
-                onClick={onLabel}
-              >
-                标签
-              </button>
-            ) : null}
-            <button
-              type="button"
-              role="menuitem"
-              className="flex min-h-10 w-full items-center px-3 text-left text-sm text-fg hover:bg-raised md:min-h-0 md:py-1.5 md:text-xs"
-              onClick={onOpenProcesses}
-            >
-              后台进程
-            </button>
-            {!readOnly ? (
-              <button
-                type="button"
-                role="menuitem"
-                className="flex min-h-10 w-full items-center px-3 text-left text-sm text-danger hover:bg-raised md:min-h-0 md:py-1.5 md:text-xs"
-                onClick={onAskDelete}
-              >
-                删除
-              </button>
-            ) : null}
-          </>
-        )}
-      </div>
-    </>
-  );
-}
-
-/** The row itself becomes the field, so the name is edited where it is read. */
-function Rename({
-  initial,
-  label = "会话名称",
-  onCommit,
-  onCancel,
-}: {
-  initial: string;
-  label?: string;
-  onCommit(title: string): void;
-  onCancel(): void;
-}) {
-  const [value, setValue] = useState(initial);
-  const field = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    field.current?.select();
-  }, []);
-
-  const commit = () => {
-    const name = value.trim();
-    // An empty field means "I changed my mind", not "call it nothing": the
-    // daemon would refuse it anyway, and a row with no name is unusable.
-    if (!name) return onCancel();
-    onCommit(name);
-  };
-
-  return (
-    <input
-      ref={field}
-      aria-label={label}
-      className="min-h-11 w-full rounded-lg border border-accent bg-surface px-2 text-base text-fg outline-none md:min-h-0 md:rounded-md md:py-1.5 md:text-xs"
-      value={value}
-      onChange={(event) => setValue(event.target.value)}
-      onBlur={commit}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-          event.preventDefault();
-          commit();
-        }
-        if (event.key === "Escape") {
-          event.preventDefault();
-          onCancel();
-        }
-      }}
-    />
   );
 }
 

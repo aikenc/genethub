@@ -319,11 +319,6 @@ interface WorkbenchState {
    * written into the project.
    */
   removeWorkspace(workspaceId: string): Promise<void>;
-  /**
-   * Stops every session of a project and its members and keeps the platform
-   * from running anything there until `resume`. The mark lives in the project,
-   * so every channel that knows it honours it; resuming restarts nothing.
-   */
   /** Applies one Human-authored AgentSpace change under the displayed CAS revision. */
   configureAgentSpace(
     workspaceId: string,

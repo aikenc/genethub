@@ -83,8 +83,6 @@ export function SessionPicker({
             workspaces={workspaces}
             activeSessionId={selectedId}
             onPickSession={onSelect}
-            onRename={() => undefined}
-            onDelete={() => undefined}
           />
         </div>
       ) : (
