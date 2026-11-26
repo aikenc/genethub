@@ -170,7 +170,7 @@ fn main() -> Result<(), ts_rs::ExportError> {
     PtyInput::export_all_to(dir)?;
     PtyFrame::export_all_to(dir)?;
     SyncRead::export_all_to(dir)?;
-    SyncBatch::export_all_to(dir)?;
+    <SyncBatch as TS>::export_all_to(dir)?;
     ShellRunRequest::export_all_to(dir)?;
     Ok(())
 }

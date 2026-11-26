@@ -24,25 +24,13 @@ fn encoded_len(value: &impl Serialize) -> Result<usize> {
     Ok(bytes.0)
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Frame<'a> {
-    version: &'a str,
-    base_version: Option<&'a str>,
-    reset: bool,
-    complete: bool,
-    ops: &'a [SyncOp],
-}
-
-impl<'a> Frame<'a> {
-    fn new(batch: &'a SyncBatch, complete: bool, ops: &'a [SyncOp]) -> Self {
-        Self {
-            version: &batch.version,
-            base_version: batch.base_version.as_deref(),
-            reset: batch.reset,
-            complete,
-            ops,
-        }
+fn part<'a>(batch: &'a SyncBatch, complete: bool, ops: &'a [SyncOp]) -> SyncBatch<&'a str, &'a [SyncOp]> {
+    SyncBatch {
+        version: &batch.version,
+        base_version: batch.base_version.as_deref(),
+        reset: batch.reset,
+        complete,
+        ops,
     }
 }
 
@@ -54,7 +42,7 @@ pub(super) async fn prepare_frames(
     total_limit: usize,
     reconnect_limit: Option<usize>,
 ) -> Result<Option<impl Iterator<Item = Result<Vec<u8>>> + '_>> {
-    let header = encoded_len(&Frame::new(batch, false, &[]))?;
+    let header = encoded_len(&part(batch, false, &[]))?;
     ensure!(header <= frame_limit && header <= total_limit, "sync publication header exceeds byte budget");
     let target = TARGET_FRAME_BYTES.min(frame_limit);
     let mut from = 0;
@@ -85,7 +73,7 @@ pub(super) async fn prepare_frames(
     let last = ranges.len() - 1;
     Ok(Some(ranges.into_iter().enumerate().map(move |(index, range)| {
         let complete = batch.complete && index == last;
-        super::endpoint::encode_message(&Frame::new(batch, complete, &batch.ops[range]))
+        super::endpoint::encode_message(&part(batch, complete, &batch.ops[range]))
     })))
 }
 
