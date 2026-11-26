@@ -626,6 +626,18 @@ mod tests {
         );
         assert!(tokio_tungstenite::connect_async(wrong_url).await.is_err());
 
+        let wrong_pid = websocket_url(
+            listener.port,
+            &state.token,
+            crate::host_pid::current().wrapping_add(1),
+            &state.machine.machine_id,
+            &state.machine.fingerprint(),
+        );
+        assert!(
+            tokio_tungstenite::connect_async(wrong_pid).await.is_err(),
+            "a valid proof for another process must be refused"
+        );
+
         let legacy_url = format!("ws://127.0.0.1:{}/ws?token={}", listener.port, state.token);
         assert!(tokio_tungstenite::connect_async(legacy_url).await.is_err());
         listener.handle.abort();
