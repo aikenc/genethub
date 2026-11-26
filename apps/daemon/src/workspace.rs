@@ -2729,6 +2729,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_root_rollback_restores_the_original_workspace_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary");
+        let extra = dir.path().join("extra");
+        std::fs::create_dir(&primary).unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        let file = dir.path().join("project.code-workspace");
+        let original = "{ folders: [{ path: 'primary' }], settings: { 'editor.tabSize': 3 } }";
+        std::fs::write(&file, original).unwrap();
+        let spaces = workspaces(dir.path()).await;
+        let opened = spaces.open(&file, None).await.unwrap();
+        let version = spaces.projection.revision();
+
+        crate::config::fail_next_private_save(&spaces.config_path);
+        assert!(spaces.add_root(&opened.id, &extra).await.is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert_eq!(spaces.projection.revision(), version);
+        assert_eq!(spaces.get(&opened.id).await.unwrap().folders.len(), 1);
+
+        let saved = spaces.add_root(&opened.id, &extra).await.unwrap();
+        assert_eq!(saved.id, opened.id);
+        assert_eq!(saved.folders.len(), 2);
+        assert_eq!(spaces.projection.revision(), version + 1);
+        let document: serde_json::Value = json5::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(document["settings"]["editor.tabSize"], 3);
+    }
+
+    #[tokio::test]
     async fn a_code_workspace_exposes_ordered_roots_and_virtual_paths() {
         let dir = tempfile::tempdir().unwrap();
         let product = dir.path().join("product");
