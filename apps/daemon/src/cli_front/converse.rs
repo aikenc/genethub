@@ -49,39 +49,39 @@ enum Outcome {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct Run {
-    pub system: bool,
-    pub message_id: Option<String>,
-    pub creation_id: Option<String>,
-    pub prepare_only: bool,
-    pub task_run_id: Option<String>,
-    pub agent_id: Option<String>,
+struct Run {
+    system: bool,
+    message_id: Option<String>,
+    creation_id: Option<String>,
+    prepare_only: bool,
+    task_run_id: Option<String>,
+    agent_id: Option<String>,
     #[serde(deserialize_with = "prompt_words")]
-    pub prompt: String,
-    pub session_id: Option<String>,
-    pub workspace_id: Option<String>,
-    pub cwd: Option<String>,
-    pub model_id: Option<String>,
-    pub mode_id: Option<String>,
-    pub effort_id: Option<String>,
-    pub title: Option<String>,
-    pub labels: Vec<String>,
-    pub description: Option<String>,
+    prompt: String,
+    session_id: Option<String>,
+    workspace_id: Option<String>,
+    cwd: Option<String>,
+    model_id: Option<String>,
+    mode_id: Option<String>,
+    effort_id: Option<String>,
+    title: Option<String>,
+    labels: Vec<String>,
+    description: Option<String>,
     /// `--tag`: resolve the Agent and model from machine routing at creation
     /// instead of naming them. Empty means a concrete `--agent`.
-    pub tags: Vec<String>,
+    tags: Vec<String>,
     /// `--media`: the daemon's own media tags (`图片理解`, `视频理解`).
     #[serde(rename = "media")]
-    pub media_tags: Vec<String>,
-    pub wait: Option<bool>,
-    pub resume_hint: Option<u64>,
-    pub auto_approve: bool,
-    pub open_workspace: bool,
-    pub timeout: Option<u64>,
+    media_tags: Vec<String>,
+    wait: Option<bool>,
+    resume_hint: Option<u64>,
+    auto_approve: bool,
+    open_workspace: bool,
+    timeout: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command {
+enum Command {
     Run(Box<Run>),
     Respond(RespondArgs),
     Model(ModelArgs),
@@ -89,7 +89,7 @@ pub enum Command {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RespondArgs {
+struct RespondArgs {
     session_id: String,
     request_id: String,
     option_id: Option<String>,
@@ -99,7 +99,7 @@ pub struct RespondArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ModelArgs {
+struct ModelArgs {
     session_id: String,
     model_id: Option<String>,
     effort_id: Option<String>,
@@ -560,13 +560,6 @@ async fn pending_questions(
 }
 
 async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFailure> {
-    // A script may send the first input to a new session too. Its input needs
-    // a stable identity before creation. Creation is independently opt-in with --creation-id.
-    if run.system && run.session_id.is_none() && run.message_id.is_none() {
-        return Err(CliFailure::invalid_args(
-            "a --system notice sends to an existing session: use genet session send <id> ..., or give it a --message-id to open one with it",
-        ));
-    }
     let mut session = match run.session_id.as_deref() {
         Some(session_id) => attach(rpc, session_id, run.agent_id.as_deref()).await?,
         None => create(rpc, &run, here).await?,
