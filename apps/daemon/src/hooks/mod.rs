@@ -121,8 +121,9 @@ impl Run {
         self.stop.is_some() && !self.queued
     }
 
-    fn published(&self) -> RunStatus {
-        RunStatus { running: self.stop.is_some(), ..self.status.clone() }
+    fn published(&self, durable: Option<&RunStatus>) -> Option<RunStatus> {
+        durable.is_none_or(|other| self.status.last_started_at_ms >= other.last_started_at_ms)
+            .then(|| RunStatus { running: self.stop.is_some(), ..self.status.clone() })
     }
 }
 
@@ -184,8 +185,7 @@ impl Hooks {
                 let id = entry.id().to_owned();
                 let shared = persisted.get(&id);
                 let status = runs.get(&(workspace_id.to_owned(), id.clone()))
-                    .filter(|run| shared.is_none_or(|other| run.status.last_started_at_ms >= other.last_started_at_ms))
-                    .map(Run::published)
+                    .and_then(|run| run.published(shared))
                     .or_else(|| shared.cloned())
                     .unwrap_or_default();
                 let mut info = HookInfo {
@@ -489,7 +489,7 @@ impl Hooks {
         {
             let mut runs = self.runs.lock().expect("never poisoned");
             if let Some(run) = runs.get_mut(&key) {
-                if let Some(shared) = read_status_file(&hooks_dir(&project_root)).get(&id) {
+                if let Some(shared) = read_status_file(&directory).get(&id) {
                     run.status.runs = run.status.runs.max(shared.runs);
                     run.status.consecutive_failures = shared.consecutive_failures;
                 }
@@ -764,11 +764,8 @@ fn write_status_file(workspace_id: &str, project_root: &Path, runs: &HashMap<Key
             if workspace != workspace_id {
                 continue;
             }
-            if map
-                .get(id)
-                .is_none_or(|old| old.last_started_at_ms <= run.status.last_started_at_ms)
-            {
-                map.insert(id.clone(), run.published());
+            if let Some(status) = run.published(map.get(id)) {
+                map.insert(id.clone(), status);
             }
         }
         let bytes = serde_json::to_vec(&map).map_err(std::io::Error::other)?;
