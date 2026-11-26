@@ -398,7 +398,7 @@ fn publish_workspaces(
     let enrollment = enrollment.clone();
     tokio::spawn(async move {
         let client = hub::Client::new(&enrollment.hub_url);
-        let mut published: Option<(String, u64)> = None;
+        let mut published = None;
         let mut acknowledged_generation = enrollment.workspace_catalog_generation.clone();
         let mut retry_seconds = 5u64;
         loop {
@@ -406,10 +406,9 @@ fn publish_workspaces(
             let Some(state) = weak_state.upgrade() else {
                 return;
             };
-            let catalog = state.workspaces.catalog().await;
-            let version = (catalog.generation.clone(), catalog.revision);
+            let catalog = state.workspaces.catalog_after(acknowledged_generation.as_deref().zip(published)).await;
             drop(state);
-            if published.as_ref() != Some(&version) {
+            if let Some(catalog) = catalog {
                 if let Err(error) = sync_catalog_version(
                     &client,
                     &weak_state,
@@ -454,7 +453,7 @@ async fn sync_catalog_version(
     enrollment: &Enrollment,
     catalog: &crate::workspace::WorkspaceCatalog,
     acknowledged_generation: &mut Option<String>,
-    published: &mut Option<(String, u64)>,
+    published: &mut Option<u64>,
 ) -> Result<()> {
     let replaces_generation = acknowledged_generation
         .as_deref()
@@ -467,26 +466,16 @@ async fn sync_catalog_version(
         let state = weak_state
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("the daemon is shutting down"))?;
-        remember_catalog_generation(&state, enrollment, &catalog.generation).await?;
+        state.mutate_machine_state(|machine| set_catalog_generation(machine, enrollment, &catalog.generation)).await?;
     }
 
     *acknowledged_generation = Some(catalog.generation.clone());
-    *published = Some((catalog.generation.clone(), catalog.revision));
+    *published = Some(catalog.revision);
     Ok(())
 }
 
 /// Persists the catalogue CAS cursor without letting a stale background task
 /// overwrite a newer enrollment created while its HTTP request was in flight.
-async fn remember_catalog_generation(
-    state: &AppState,
-    expected: &Enrollment,
-    generation: &str,
-) -> Result<()> {
-    state
-        .mutate_machine_state(|machine| set_catalog_generation(machine, expected, generation))
-        .await
-}
-
 fn set_catalog_generation(
     machine: &mut crate::config::MachineState,
     expected: &Enrollment,
@@ -644,7 +633,6 @@ mod tests {
         let weak_state = Arc::downgrade(&state);
         let client = hub::Client::new(&hub_url);
         let catalog = state.workspaces.catalog().await;
-        let version = (catalog.generation.clone(), catalog.revision);
         let mut acknowledged_generation = Some("wcg_previous".to_string());
         let mut published = None;
 
@@ -693,7 +681,7 @@ mod tests {
             acknowledged_generation.as_deref(),
             Some(&*catalog.generation)
         );
-        assert_eq!(published.as_ref(), Some(&version));
+        assert_eq!(published, Some(catalog.revision));
         assert_eq!(
             MachineState::load(&state_path)
                 .unwrap()

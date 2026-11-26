@@ -90,11 +90,8 @@ pub struct Workspaces {
     /// anything until it is told where each workspace is. Registration happens
     /// wherever an entry does, so the two can never disagree.
     homes: WorkspaceHomes,
-    /// When the last scan for Spaces on disk finished; only a throttle, not state.
-    scanned_at: std::sync::Mutex<Option<tokio::time::Instant>>,
-    /// Discovery has one owner even when explicitly requested during startup.
-    /// Foreground workspace.list reads the registry and never waits for a scan.
-    scanning: std::sync::atomic::AtomicBool,
+    /// Hold the discovery slot through each scan. Readers use the confirmed registry.
+    scanned_at: tokio::sync::Mutex<Option<tokio::time::Instant>>,
     /// Derived descriptor fields for the registered projects. The existing
     /// discovery owner refreshes them; listing never opens project files.
     descriptors: std::sync::Mutex<DescriptorCache>,
@@ -117,15 +114,6 @@ struct Discovered {
 /// A scan looks at two directory levels, so asking more than this often only
 /// repeats the answer.
 const SCAN_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Releases the in-flight slot on every exit, including a panic in discovery.
-struct ScanGuard<'a>(&'a std::sync::atomic::AtomicBool);
-
-impl Drop for ScanGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
-    }
-}
 
 /// What one scan changed.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -340,8 +328,7 @@ impl Workspaces {
             config_path,
             config,
             homes,
-            scanned_at: std::sync::Mutex::new(None),
-            scanning: std::sync::atomic::AtomicBool::new(false),
+            scanned_at: Default::default(),
             descriptors: Default::default(),
             terminations: Default::default(),
             discovery: Default::default(),
@@ -358,18 +345,11 @@ impl Workspaces {
     /// from the directory layout alone: `<root>/spaces/<name>` is a child of
     /// `<root>`, which must itself be a Space. `force` skips the throttle.
     pub async fn scan_spaces(&self, spaces_root: &Path, force: bool) -> ScanReport {
-        if self
-            .scanning
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
+        let Ok(mut last_scan) = self.scanned_at.try_lock() else {
             return ScanReport::default();
-        }
-        let _inflight = ScanGuard(&self.scanning);
-        if !force {
-            let at = self.scanned_at.lock().expect("never poisoned");
-            if at.is_some_and(|last| last.elapsed() < SCAN_EVERY) {
-                return ScanReport::default();
-            }
+        };
+        if !force && last_scan.is_some_and(|last| last.elapsed() < SCAN_EVERY) {
+            return ScanReport::default();
         }
         let started = std::time::Instant::now();
         let mut discovered = std::mem::take(&mut *self.discovery.lock().expect("never poisoned"));
@@ -453,7 +433,7 @@ impl Workspaces {
                 .filter(|id| lineage(&config, id).iter().any(|(_, root)| fresh.contains(root)))
                 .collect();
         }
-        *self.scanned_at.lock().expect("never poisoned") = Some(tokio::time::Instant::now());
+        *last_scan = Some(tokio::time::Instant::now());
         if started.elapsed().as_secs() >= 1 {
             tracing::warn!(
                 event = "workspace_discovery_slow",
@@ -788,7 +768,14 @@ impl Workspaces {
 
     /// A stable, path-free snapshot suitable for account-wide discovery.
     pub async fn catalog(&self) -> WorkspaceCatalog {
+        self.catalog_after(None).await.expect("no previous catalog")
+    }
+
+    pub(crate) async fn catalog_after(&self, known: Option<(&str, u64)>) -> Option<WorkspaceCatalog> {
         let config = self.config.read().await;
+        if known == Some((config.workspace_catalog_generation.as_str(), config.workspace_catalog_revision)) {
+            return None;
+        }
         let mut workspaces: Vec<CatalogWorkspace> = config.workspaces.iter()
             .filter(|entry| !entry.removed)
             .map(|entry| CatalogWorkspace {
@@ -798,11 +785,11 @@ impl Workspaces {
             })
             .collect();
         workspaces.sort_by(|a, b| a.local_workspace_id.cmp(&b.local_workspace_id));
-        WorkspaceCatalog {
+        Some(WorkspaceCatalog {
             generation: config.workspace_catalog_generation.clone(),
             revision: config.workspace_catalog_revision,
             workspaces,
-        }
+        })
     }
 
     pub async fn get(&self, id: &str) -> Result<WorkspaceEntry> {
@@ -2288,12 +2275,17 @@ mod tests {
         let workspaces = workspaces(dir.path()).await;
         assert_eq!(workspaces.scan_spaces(&spaces, true).await.opened, 1);
 
-        *workspaces.scanned_at.lock().unwrap() = None;
+        *workspaces.scanned_at.lock().await = None;
         assert_eq!(workspaces.scan_spaces(&spaces, false).await.opened, 0);
         assert!(workspaces.discovery.lock().unwrap().last.is_some());
 
         write_verified_pipe_space(dir.path(), &spaces.join("beta"));
-        *workspaces.scanned_at.lock().unwrap() = None;
+        {
+            let mut pending = workspaces.scanned_at.lock().await;
+            assert_eq!(workspaces.scan_spaces(&spaces, true).await, ScanReport::default());
+            assert_eq!(workspaces.list().await.len(), 1);
+            *pending = None;
+        }
         assert_eq!(workspaces.scan_spaces(&spaces, false).await.opened, 1);
         let names: Vec<_> = workspaces
             .list()
@@ -2304,7 +2296,7 @@ mod tests {
         assert!(names.contains(&"alpha".to_string()) && names.contains(&"beta".to_string()));
 
         std::fs::remove_dir_all(spaces.join("beta")).unwrap();
-        *workspaces.scanned_at.lock().unwrap() = None;
+        *workspaces.scanned_at.lock().await = None;
         workspaces.scan_spaces(&spaces, false).await;
         let names: Vec<_> = workspaces
             .list()
@@ -3322,6 +3314,9 @@ mod tests {
         assert_eq!(spaces.catalog().await.revision, 1);
         spaces.rename(&opened.id, "renamed").await.unwrap();
         assert_eq!(spaces.catalog().await.revision, 2);
+        let current = spaces.catalog().await;
+        assert!(spaces.catalog_after(Some((&current.generation, current.revision))).await.is_none());
+        assert!(spaces.catalog_after(Some(("other-generation", current.revision))).await.is_some());
     }
 
     /// Opens the named directories as verified AgentSpaces and returns their
