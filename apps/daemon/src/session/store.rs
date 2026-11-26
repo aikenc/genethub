@@ -582,6 +582,12 @@ fn write_history_rows(mut out: impl Write, rows: impl IntoIterator<Item = impl S
     Ok(())
 }
 
+fn save_history_rows(path: &Path, rows: impl IntoIterator<Item = impl Serialize>) -> Result<()> {
+    let mut body = Vec::new();
+    write_history_rows(&mut body, rows)?;
+    crate::config::save_private(path, &body)
+}
+
 fn replace_history_row<T>(positions: &mut HashMap<String, usize>, rows: &mut Vec<T>, row: T, id: impl Fn(&T) -> &str) {
     if let Some(&position) = positions.get(id(&row)) {
         rows[position] = row;
@@ -1689,12 +1695,7 @@ impl Store {
             path.parent()
                 .expect("fork-appendix.jsonl always has a parent"),
         )?;
-        let mut encoded = Vec::new();
-        for row in rows {
-            encoded.extend_from_slice(&serde_json::to_vec(row)?);
-            encoded.push(b'\n');
-        }
-        crate::config::save_private(&path, &encoded)
+        save_history_rows(&path, rows)
     }
 
     pub fn load_fork_appendix(
@@ -1705,12 +1706,10 @@ impl Store {
         let path = self
             .session_dir(workspace_id, session_id)?
             .join("fork-appendix.jsonl");
-        let raw = match std::fs::read(&path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
+        let Some(file) = open_history_file(&path)? else {
+            return Ok(Vec::new());
         };
-        serde_json::Deserializer::from_slice(&raw)
+        serde_json::Deserializer::from_reader(BufReader::new(file))
             .into_iter::<genehub_proto::BlobOverview>()
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
@@ -2869,9 +2868,7 @@ impl Store {
             session_id,
             path.parent().expect("open-turn.jsonl always has a parent"),
         )?;
-        let mut body = Vec::new();
-        write_history_rows(&mut body, narrative_rows(items))?;
-        crate::config::save_private(&path, &body)
+        save_history_rows(&path, narrative_rows(items))
     }
 
     /// Missing is empty; unreadable is an error. An unreadable recovery copy
@@ -2969,10 +2966,8 @@ impl Store {
             });
             std::iter::once(header).chain(blobs)
         });
-        let mut body = Vec::new();
-        write_history_rows(&mut body, rows)?;
         let path = self.trunk_path(workspace_id, session_id, ord, trunk.summary.index)?;
-        crate::config::save_private(&path, &body)?;
+        save_history_rows(&path, rows)?;
         crate::config::save_private(&index_path, &index_body)
     }
 
