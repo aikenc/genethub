@@ -11,6 +11,7 @@
 //! (`docs/agent-analysis-substrate-proposal.md` §8 step 5) — an empty-looking
 //! field would be a false claim of completeness (rule D).
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 
 use genehub_proto::{
@@ -122,12 +123,24 @@ pub const TRUNK_MAX_BLOBS: u32 = 500;
 pub enum TrunkItem<'a> {
     Monologue,
     Reasoning,
-    ToolCall(&'a str),
+    ToolCall,
     /// A context-compaction marker, carrying the adapter's reason. It closes
     /// the batch in flight and then stands in the stream as its own zero-blob
     /// marker batch, so the compression line renders at the exact spot the
     /// work was interrupted instead of floating outside the batch flow.
     Compaction(&'a str),
+}
+
+impl<'a> TrunkItem<'a> {
+    pub(super) fn from_item(item: &'a TimelineItem) -> Option<Self> {
+        Some(match item {
+            TimelineItem::AssistantMessage { .. } => Self::Monologue,
+            TimelineItem::Reasoning { .. } => Self::Reasoning,
+            TimelineItem::ToolCall { .. } => Self::ToolCall,
+            TimelineItem::Compaction { reason, .. } => Self::Compaction(reason),
+            _ => return None,
+        })
+    }
 }
 
 /// Wall-clock and tool-time facts one item contributes to its batch/trunk.
@@ -213,7 +226,7 @@ pub struct ClosedTrunk {
 }
 
 impl ClosedTrunk {
-    pub fn into_summary(self, index: u32, texts: &HashMap<String, String>) -> TrunkSummary {
+    fn into_summary<'a>(self, index: u32, text: impl Fn(&str) -> Option<&'a str>) -> TrunkSummary {
         let batches: Vec<BatchSummary> = self
             .batches
             .into_iter()
@@ -227,15 +240,15 @@ impl ClosedTrunk {
                 } else {
                     batch
                         .monologue_item_id
-                        .as_ref()
-                        .and_then(|id| texts.get(id))
+                        .as_deref()
+                        .and_then(&text)
                         .map(|text| overview::shorten(text, 100))
                         .filter(|text| !text.is_empty())
                         .or_else(|| {
                             batch
                                 .first_reasoning_item_id
-                                .as_ref()
-                                .and_then(|id| texts.get(id))
+                                .as_deref()
+                                .and_then(&text)
                                 .map(|text| overview::shorten(text, 100))
                                 .filter(|text| !text.is_empty())
                         })
@@ -258,9 +271,9 @@ impl ClosedTrunk {
             .collect();
         let title = self
             .first_monologue_item_id
-            .as_ref()
-            .and_then(|id| texts.get(id))
-            .map(|text| first_sentence(text))
+            .as_deref()
+            .and_then(text)
+            .map(first_sentence)
             .filter(|text| !text.is_empty())
             .or_else(|| {
                 batches
@@ -337,7 +350,7 @@ impl TrunkBuilder {
                 batch_rounds_with_item > BATCH_REASONING_ROUND_THRESHOLD
                     || self.current_batch.blob_count >= BATCH_MAX_BLOBS
             }
-            TrunkItem::ToolCall(_) => {
+            TrunkItem::ToolCall => {
                 batch_rounds_with_item > BATCH_MAX_ROUNDS
                     || self.current_batch.blob_count >= BATCH_MAX_BLOBS
             }
@@ -372,7 +385,7 @@ impl TrunkBuilder {
                     self.first_monologue_item_id = Some(item_id.to_string());
                 }
             }
-            TrunkItem::ToolCall(_) => {
+            TrunkItem::ToolCall => {
                 self.current_batch.blob_count += 1;
                 self.current_batch.tool_count += 1;
                 self.blob_count += 1;
@@ -536,96 +549,59 @@ fn net_of_blocked(start: i64, duration: u64, intervals: &[(i64, i64)]) -> u64 {
     duration.saturating_sub(blocked)
 }
 
-/// `llm_round_deltas` maps an item id to the rounds attributed to that item
-/// (never a cumulative counter), so a rebuild needs no base value and sums to
-/// exactly what the live builder counted.
-pub fn summarize_trunks(
-    items: &[TimelineItem],
-    llm_round_deltas: &HashMap<String, u32>,
-) -> Vec<TrunkSummary> {
-    let texts: HashMap<String, String> = items
-        .iter()
-        .filter_map(|item| match item {
-            TimelineItem::AssistantMessage { id, text, .. }
-            | TimelineItem::Reasoning { id, text, .. } => Some((id.clone(), text.clone())),
-            _ => None,
-        })
-        .collect();
-    let mut builder = TrunkBuilder::default();
-    let mut trunks = Vec::new();
-    for item in items {
-        let kind = match item {
-            TimelineItem::AssistantMessage { .. } => TrunkItem::Monologue,
-            TimelineItem::Reasoning { .. } => TrunkItem::Reasoning,
-            TimelineItem::ToolCall { name, .. } => TrunkItem::ToolCall(name),
-            TimelineItem::Compaction { reason, .. } => TrunkItem::Compaction(reason),
-            _ => continue,
-        };
-        let rounds = llm_round_deltas.get(item.id()).copied().unwrap_or(0);
-        if let Some(trunk) = builder.push(item.id(), kind, item_timing(item), rounds) {
-            trunks.push(trunk);
-        }
-    }
-    if let Some(trunk) = builder.close() {
-        trunks.push(trunk);
-    }
-    trunks
-        .into_iter()
-        .enumerate()
-        .map(|(index, trunk)| trunk.into_summary(index as u32, &texts))
-        .collect()
-}
-
-/// Rebuilds a round's trunks, batches and blob rows from the items it owns.
-///
-/// The single place trunk shape is derived, used by the live round, by the
-/// storage writer and by the legacy migration — three callers that must agree
-/// exactly, because a disagreement shows up as a trunk whose stored rows do
-/// not match its summary. Blob references are left empty; only the writer
-/// knows where a payload landed.
+/// Rebuilds trunks, batches and blob rows from the items the round owns.
 pub fn trunks_from_items(items: &[TimelineItem]) -> Vec<RoundTrunk> {
     trunks_from_items_with_rounds(items, &HashMap::new())
 }
 
-/// The same rebuild with per-item LLM round deltas, so a live round's open
-/// trunk reports the same `llmRounds` the builder counted while streaming.
 pub fn trunks_from_items_with_rounds(
-    items: &[TimelineItem],
+    items: &[impl Borrow<TimelineItem>],
     llm_round_deltas: &HashMap<String, u32>,
 ) -> Vec<RoundTrunk> {
-    let summaries = summarize_trunks(items, llm_round_deltas);
-    let position = |id: &str| items.iter().position(|item| item.id() == id);
-    let mut trunks = Vec::new();
-    for (index, summary) in summaries.iter().enumerate() {
+    let mut locations = HashMap::new();
+    let mut builder = TrunkBuilder::default();
+    let mut closed = Vec::new();
+    for (position, item) in items.iter().map(Borrow::borrow).enumerate() {
+        let id = item.id();
+        let entry = locations.entry(id).or_insert((position, None));
+        if let TimelineItem::AssistantMessage { text, .. } | TimelineItem::Reasoning { text, .. } = item {
+            entry.1 = Some(text.as_str());
+        }
+        let Some(kind) = TrunkItem::from_item(item) else { continue; };
+        let rounds = llm_round_deltas.get(id).copied().unwrap_or_default();
+        closed.extend(builder.push(id, kind, item_timing(item), rounds));
+    }
+    closed.extend(builder.close());
+    let text = |id: &str| locations.get(id).and_then(|entry| entry.1);
+    let position = |id: &str| locations.get(id).map(|entry| entry.0);
+    let mut closed = closed.into_iter().enumerate().peekable();
+    let mut trunks = Vec::with_capacity(closed.len());
+    while let Some((index, trunk)) = closed.next() {
+        let mut summary = trunk.into_summary(index as u32, text);
         let start = position(&summary.first_item_id).unwrap_or(0);
-        let end = summaries
-            .get(index + 1)
-            .and_then(|next| position(&next.first_item_id))
+        let end = closed.peek()
+            .and_then(|(_, next)| position(&next.first_item_id))
             .unwrap_or(items.len());
-        let mut batches = Vec::new();
-        for (batch_index, batch) in summary.batches.iter().enumerate() {
+        let mut summaries = summary.batches.into_iter().peekable();
+        let mut batches = Vec::with_capacity(summaries.len());
+        while let Some(batch) = summaries.next() {
             let batch_start = position(&batch.first_item_id).unwrap_or(start).max(start);
-            let batch_end = summary
-                .batches
-                .get(batch_index + 1)
+            let batch_end = summaries.peek()
                 .and_then(|next| position(&next.first_item_id))
                 .unwrap_or(end);
-            let slice = &items[batch_start.min(items.len())..batch_end.min(items.len())];
-            let monologue = slice.iter().find_map(|item| match item {
-                TimelineItem::AssistantMessage { text, .. } if !text.is_empty() => {
-                    Some(text.clone())
-                }
+            let slice = items[batch_start.min(items.len())..batch_end.min(items.len())]
+                .iter().map(Borrow::borrow);
+            let monologue = slice.clone().find_map(|item| match item {
+                TimelineItem::AssistantMessage { text, .. } if !text.is_empty() => Some(text.clone()),
                 _ => None,
             });
-            let blobs = slice.iter().flat_map(blob_overviews).collect();
             batches.push(RoundBatch {
-                summary: batch.clone(),
+                summary: batch,
                 monologue,
-                blobs,
+                blobs: slice.flat_map(blob_overviews).collect(),
             });
         }
         let batches = split_produced_image_batches(batches);
-        let mut summary = summary.clone();
         summary.batches = batches.iter().map(|batch| batch.summary.clone()).collect();
         trunks.push(RoundTrunk { summary, batches });
     }
@@ -839,11 +815,8 @@ pub fn split_produced_image_batches(batches: Vec<RoundBatch>) -> Vec<RoundBatch>
 mod tests {
     use super::*;
 
-    fn texts(entries: &[(&str, &str)]) -> HashMap<String, String> {
-        entries
-            .iter()
-            .map(|(id, text)| ((*id).to_string(), (*text).to_string()))
-            .collect()
+    fn texts<'a>(entries: &'a [(&str, &'a str)]) -> impl Fn(&str) -> Option<&'a str> {
+        move |id| entries.iter().find_map(|(key, text)| (*key == id).then_some(*text))
     }
 
     fn push(builder: &mut TrunkBuilder, id: &str, item: TrunkItem<'_>) -> Option<ClosedTrunk> {
@@ -863,8 +836,8 @@ mod tests {
     fn monologues_split_batches_but_not_trunks() {
         let mut builder = TrunkBuilder::default();
         push(&mut builder, "a1", TrunkItem::Monologue);
-        push(&mut builder, "t1", TrunkItem::ToolCall("read"));
-        push(&mut builder, "t2", TrunkItem::ToolCall("read"));
+        push(&mut builder, "t1", TrunkItem::ToolCall);
+        push(&mut builder, "t2", TrunkItem::ToolCall);
         assert!(
             push(&mut builder, "a2", TrunkItem::Monologue).is_none(),
             "a monologue starts a batch, not a new trunk"
@@ -872,7 +845,7 @@ mod tests {
         push(&mut builder, "r1", TrunkItem::Reasoning);
         let summary = builder.close().unwrap().into_summary(
             0,
-            &texts(&[("a1", "先读取配置。再检查环境"), ("a2", "开始修改")]),
+            texts(&[("a1", "先读取配置。再检查环境"), ("a2", "开始修改")]),
         );
         assert_eq!(summary.blob_count, 3);
         assert_eq!(summary.title, "先读取配置。再检查环境");
@@ -887,12 +860,12 @@ mod tests {
         let mut builder = TrunkBuilder::default();
         push(&mut builder, "r1", TrunkItem::Reasoning);
         push(&mut builder, "a1", TrunkItem::Monologue);
-        push(&mut builder, "t1", TrunkItem::ToolCall("read"));
-        push(&mut builder, "t2", TrunkItem::ToolCall("search"));
+        push(&mut builder, "t1", TrunkItem::ToolCall);
+        push(&mut builder, "t2", TrunkItem::ToolCall);
         push(&mut builder, "a2", TrunkItem::Monologue);
         let summary = builder.close().unwrap().into_summary(
             0,
-            &texts(&[
+            texts(&[
                 ("r1", "先判断入口"),
                 ("a1", "开始核对网络边界"),
                 ("a2", "已经完成核对"),
@@ -919,11 +892,11 @@ mod tests {
             push_rounds(
                 &mut builder,
                 &format!("t{index}"),
-                TrunkItem::ToolCall("grep"),
+                TrunkItem::ToolCall,
                 1,
             );
         }
-        let summary = builder.close().unwrap().into_summary(0, &HashMap::new());
+        let summary = builder.close().unwrap().into_summary(0, |_| None);
         assert_eq!(summary.batches.len(), 2);
         assert_eq!(summary.batches[0].blob_count, 64);
         assert_eq!(summary.batches[0].timing.llm_rounds, Some(BATCH_MAX_ROUNDS as u64));
@@ -977,16 +950,16 @@ mod tests {
             push_rounds(
                 &mut builder,
                 &format!("t{index}"),
-                TrunkItem::ToolCall("grep"),
+                TrunkItem::ToolCall,
                 1,
             );
         }
         push_rounds(&mut builder, "r1", TrunkItem::Reasoning, 1);
-        push_rounds(&mut builder, "t16", TrunkItem::ToolCall("write"), 0);
+        push_rounds(&mut builder, "t16", TrunkItem::ToolCall, 0);
         let summary = builder
             .close()
             .unwrap()
-            .into_summary(0, &texts(&[("r1", "开始修改并验证结果")]));
+            .into_summary(0, texts(&[("r1", "开始修改并验证结果")]));
 
         assert_eq!(summary.batches.len(), 2);
         assert_eq!(summary.batches[0].blob_count, 16);
@@ -1008,7 +981,7 @@ mod tests {
             push_rounds(
                 &mut builder,
                 &format!("t{index}"),
-                TrunkItem::ToolCall("grep"),
+                TrunkItem::ToolCall,
                 1,
             );
         }
@@ -1016,7 +989,7 @@ mod tests {
         let summary = builder
             .close()
             .unwrap()
-            .into_summary(0, &texts(&[("r1", "继续确认剩余入口")]));
+            .into_summary(0, texts(&[("r1", "继续确认剩余入口")]));
 
         assert_eq!(summary.batches.len(), 1);
         assert_eq!(summary.batches[0].blob_count, 16);
@@ -1033,7 +1006,7 @@ mod tests {
         for index in 0..BATCH_MAX_BLOBS + 1 {
             push(&mut builder, &format!("r{index}"), TrunkItem::Reasoning);
         }
-        let summary = builder.close().unwrap().into_summary(0, &HashMap::new());
+        let summary = builder.close().unwrap().into_summary(0, |_| None);
         assert_eq!(summary.batches.len(), 2);
         assert_eq!(summary.batches[0].blob_count, BATCH_MAX_BLOBS);
         assert_eq!(summary.batches[1].blob_count, 1);
@@ -1089,7 +1062,7 @@ mod tests {
             closed = push(
                 &mut builder,
                 &format!("t{index}"),
-                TrunkItem::ToolCall("grep"),
+                TrunkItem::ToolCall,
             );
             assert!(closed.is_none());
         }
@@ -1098,7 +1071,7 @@ mod tests {
         closed = push(&mut builder, "a1", TrunkItem::Monologue);
         let summary = closed
             .expect("the first batch boundary past the backstop closes the trunk")
-            .into_summary(0, &HashMap::new());
+            .into_summary(0, |_| None);
         assert_eq!(summary.blob_count, TRUNK_MAX_BLOBS);
         assert_eq!(summary.timing.llm_rounds, Some(0));
     }
@@ -1113,7 +1086,7 @@ mod tests {
             closed = push_rounds(
                 &mut builder,
                 &format!("t{index}"),
-                TrunkItem::ToolCall("grep"),
+                TrunkItem::ToolCall,
                 1,
             );
             assert!(closed.is_none());
@@ -1123,12 +1096,12 @@ mod tests {
             closed.is_none(),
             "the monologue that opens the next batch belongs to the new trunk"
         );
-        closed = push_rounds(&mut builder, "t100", TrunkItem::ToolCall("grep"), 0);
+        closed = push_rounds(&mut builder, "t100", TrunkItem::ToolCall, 0);
         assert!(closed.is_none(), "the trunk closes once a new round begins");
         closed = push_rounds(&mut builder, "a101", TrunkItem::Monologue, 1);
         let summary = closed
             .expect("the round-102 monologue closes the over-budget trunk")
-            .into_summary(0, &texts(&[("a100", "开始收尾"), ("a101", "继续")]));
+            .into_summary(0, texts(&[("a100", "开始收尾"), ("a101", "继续")]));
         assert_eq!(summary.timing.llm_rounds, Some(101));
         assert_eq!(
             summary
@@ -1147,7 +1120,7 @@ mod tests {
         assert_eq!(summary.batches[1].timing.llm_rounds, Some(36));
         assert_eq!(summary.batches[2].first_item_id, "a100");
         assert_eq!(summary.batches[2].timing.llm_rounds, Some(1));
-        let rest = builder.close().unwrap().into_summary(1, &HashMap::new());
+        let rest = builder.close().unwrap().into_summary(1, |_| None);
         assert_eq!(rest.timing.llm_rounds, Some(1));
         assert_eq!(rest.batches.len(), 1);
         assert_eq!(rest.batches[0].first_item_id, "a101");
@@ -1166,11 +1139,11 @@ mod tests {
     fn no_monologue_uses_the_first_thinking_text_for_batch_and_trunk() {
         let mut builder = TrunkBuilder::default();
         push(&mut builder, "r1", TrunkItem::Reasoning);
-        push(&mut builder, "t1", TrunkItem::ToolCall("read"));
+        push(&mut builder, "t1", TrunkItem::ToolCall);
         let summary = builder
             .close()
             .unwrap()
-            .into_summary(0, &texts(&[("r1", "先确认数据结构，再开始修改")]));
+            .into_summary(0, texts(&[("r1", "先确认数据结构，再开始修改")]));
         assert_eq!(summary.batches[0].text, "先确认数据结构，再开始修改");
         assert_eq!(summary.title, "先确认数据结构，再开始修改");
     }
@@ -1183,7 +1156,7 @@ mod tests {
         let summary = builder
             .close()
             .unwrap()
-            .into_summary(0, &texts(&[("a1", "第一句"), ("a2", "第二句")]));
+            .into_summary(0, texts(&[("a1", "第一句"), ("a2", "第二句")]));
         assert_eq!(summary.batches.len(), 2);
         assert_eq!(summary.batches[0].text, "第一句");
         assert_eq!(summary.batches[1].text, "第二句");
@@ -1193,16 +1166,16 @@ mod tests {
     fn a_compaction_closes_the_trunk_as_its_last_marker_batch() {
         let mut builder = TrunkBuilder::default();
         push(&mut builder, "a1", TrunkItem::Monologue);
-        push(&mut builder, "t1", TrunkItem::ToolCall("read"));
+        push(&mut builder, "t1", TrunkItem::ToolCall);
         let closed = push(&mut builder, "c1", TrunkItem::Compaction("auto"))
             .expect("a compaction closes the trunk it lands in");
         push(&mut builder, "a2", TrunkItem::Monologue);
-        push(&mut builder, "t2", TrunkItem::ToolCall("write"));
-        let first = closed.into_summary(0, &texts(&[("a1", "先读取配置")]));
+        push(&mut builder, "t2", TrunkItem::ToolCall);
+        let first = closed.into_summary(0, texts(&[("a1", "先读取配置")]));
         let second = builder
             .close()
             .unwrap()
-            .into_summary(1, &texts(&[("a2", "再写入修改")]));
+            .into_summary(1, texts(&[("a2", "再写入修改")]));
 
         assert_eq!(first.batches.len(), 2);
         assert_eq!(first.batches[0].first_item_id, "a1");
@@ -1223,15 +1196,15 @@ mod tests {
     #[test]
     fn consecutive_compactions_close_one_trunk_each() {
         let mut builder = TrunkBuilder::default();
-        push(&mut builder, "t1", TrunkItem::ToolCall("read"));
+        push(&mut builder, "t1", TrunkItem::ToolCall);
         let first = push(&mut builder, "c1", TrunkItem::Compaction("auto"))
             .expect("first compaction closes its trunk");
         let second = push(&mut builder, "c2", TrunkItem::Compaction("manual"))
             .expect("a second compaction closes its own marker-only trunk");
-        push(&mut builder, "t2", TrunkItem::ToolCall("write"));
-        let first = first.into_summary(0, &HashMap::new());
-        let second = second.into_summary(1, &HashMap::new());
-        let third = builder.close().unwrap().into_summary(2, &HashMap::new());
+        push(&mut builder, "t2", TrunkItem::ToolCall);
+        let first = first.into_summary(0, |_| None);
+        let second = second.into_summary(1, |_| None);
+        let third = builder.close().unwrap().into_summary(2, |_| None);
 
         assert_eq!(first.batches.len(), 2);
         assert_eq!(first.batches[1].first_item_id, "c1");
@@ -1248,9 +1221,9 @@ mod tests {
         let mut builder = TrunkBuilder::default();
         let closed = push(&mut builder, "c1", TrunkItem::Compaction("auto"))
             .expect("a leading compaction still closes a trunk");
-        push(&mut builder, "t1", TrunkItem::ToolCall("read"));
-        let first = closed.into_summary(0, &HashMap::new());
-        let second = builder.close().unwrap().into_summary(1, &HashMap::new());
+        push(&mut builder, "t1", TrunkItem::ToolCall);
+        let first = closed.into_summary(0, |_| None);
+        let second = builder.close().unwrap().into_summary(1, |_| None);
 
         assert_eq!(first.first_item_id, "c1");
         assert_eq!(first.batches.len(), 1);
@@ -1268,7 +1241,7 @@ mod tests {
         let mut builder = TrunkBuilder::default();
         builder.push(
             "t1",
-            TrunkItem::ToolCall("read"),
+            TrunkItem::ToolCall,
             ItemTiming {
                 started_at_ms: Some(1_000),
                 finished_at_ms: Some(4_000),
@@ -1278,7 +1251,7 @@ mod tests {
         );
         builder.push(
             "t2",
-            TrunkItem::ToolCall("write"),
+            TrunkItem::ToolCall,
             ItemTiming {
                 started_at_ms: Some(5_000),
                 finished_at_ms: Some(9_500),
@@ -1286,7 +1259,7 @@ mod tests {
             },
             0,
         );
-        let summary = builder.close().unwrap().into_summary(0, &HashMap::new());
+        let summary = builder.close().unwrap().into_summary(0, |_| None);
         assert_eq!(summary.timing.started_at_ms, Some(1_000));
         assert_eq!(summary.timing.duration_ms, Some(8_500));
         assert_eq!(summary.timing.tool_duration_ms, Some(7_500));

@@ -564,24 +564,11 @@ impl ActiveRound {
         }
     }
 
-    /// Feeds one item into this round's trunk pagination, if the item is one
-    /// of the three kinds trunks track (`TrunkItem`). A no-op for every
-    /// other `TimelineItem` variant — user messages, permission requests,
-    /// plans, turn summaries, … never affect trunk boundaries. Returns a
-    /// just-closed trunk unresolved: its overview needs a live look at the
-    /// item store, which only `Live` has (`resolve_monologue_text`).
+    /// Assigns the newly observed LLM rounds to the item that opened them.
     fn record_trunk_item(
-        &mut self,
-        item: &TimelineItem,
-        cumulative_rounds: u32,
+        &mut self, item: &TimelineItem, cumulative_rounds: u32,
     ) -> Option<rounds::ClosedTrunk> {
-        let trunk_item = match item {
-            TimelineItem::AssistantMessage { .. } => TrunkItem::Monologue,
-            TimelineItem::Reasoning { .. } => TrunkItem::Reasoning,
-            TimelineItem::ToolCall { name, .. } => TrunkItem::ToolCall(name.as_str()),
-            TimelineItem::Compaction { reason, .. } => TrunkItem::Compaction(reason.as_str()),
-            _ => return None,
-        };
+        let kind = TrunkItem::from_item(item)?;
         // The rounds this item answers for are the counter's movement since
         // the previous recorded item; adapters emit progress before the item
         // that opens a round, so that item carries the round.
@@ -589,7 +576,7 @@ impl ActiveRound {
         self.last_attributed_rounds = cumulative_rounds;
         self.round_deltas.insert(item.id().to_string(), delta);
         self.current_trunk
-            .push(item.id(), trunk_item, rounds::item_timing(item), delta)
+            .push(item.id(), kind, rounds::item_timing(item), delta)
     }
 }
 
@@ -4871,7 +4858,7 @@ impl Live {
         let round = active.as_ref().filter(|round| round.record.round_id == expected_round)?;
         let items = self.items.lock().await;
         let open = self.open_trunk.lock().await;
-        let projected: Vec<_> = open.items.iter().filter_map(|id| items.get(id).map(|item| item.as_ref().clone())).collect();
+        let projected: Vec<_> = open.items.iter().filter_map(|id| items.get(id).cloned()).collect();
         if projected.is_empty() {
             return None;
         }
@@ -4892,7 +4879,7 @@ impl Live {
         }
         let mut hints = HashMap::new();
         if include_hints {
-            for item in &projected {
+            for item in projected.iter().map(Arc::as_ref) {
                 let mut hint = rounds::blob_search_hint(item).unwrap_or_default();
                 if let Some(saved) = open.hints.get(item.id()) {
                     hint.overview = saved.overview.clone().or(hint.overview);
