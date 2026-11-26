@@ -174,11 +174,7 @@ pub(crate) fn history_note(attachments: &[Attachment]) -> String {
     out
 }
 
-fn resolve_artifact_file(
-    path: &str,
-    workspace_root: &Path,
-    artifacts_root: &Path,
-) -> Result<PathBuf> {
+fn attachment_file(workspace_root: &Path, path: &str) -> Result<PathBuf> {
     let absolute = safe_join(workspace_root, path)?;
     let metadata = fs::symlink_metadata(&absolute)
         .with_context(|| format!("reading attachment path {path}"))?;
@@ -186,9 +182,17 @@ fn resolve_artifact_file(
     if !metadata.is_file() {
         bail!("attachment path {path} is not a regular file");
     }
-    let canonical = absolute
+    absolute
         .canonicalize()
-        .with_context(|| format!("resolving attachment path {path}"))?;
+        .with_context(|| format!("resolving attachment path {path}"))
+}
+
+fn resolve_artifact_file(
+    path: &str,
+    workspace_root: &Path,
+    artifacts_root: &Path,
+) -> Result<PathBuf> {
+    let canonical = attachment_file(workspace_root, path)?;
     let canonical_root = artifacts_root
         .canonicalize()
         .with_context(|| format!("resolving artifacts directory {}", artifacts_root.display()))?;
@@ -199,16 +203,7 @@ fn resolve_artifact_file(
 }
 
 fn validate_workspace_file(path: &str, workspace_root: &Path) -> Result<()> {
-    let absolute = safe_join(workspace_root, path)?;
-    let metadata = fs::symlink_metadata(&absolute)
-        .with_context(|| format!("reading attachment path {path}"))?;
-    crate::config::reject_link_or_reparse(&absolute, &metadata)?;
-    if !metadata.is_file() {
-        bail!("attachment path {path} is not a regular file");
-    }
-    let canonical = absolute
-        .canonicalize()
-        .with_context(|| format!("resolving attachment path {path}"))?;
+    let canonical = attachment_file(workspace_root, path)?;
     let canonical_root = workspace_root
         .canonicalize()
         .with_context(|| format!("resolving workspace {}", workspace_root.display()))?;
