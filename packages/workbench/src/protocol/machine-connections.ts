@@ -1,4 +1,4 @@
-import { Client, type ClientOptions, type ConnectionState, type ProtocolDial } from "./client";
+import { abortable, Client, type ClientOptions, type ConnectionState, type ProtocolDial } from "./client";
 import type { Endpoint, Target } from "./target";
 
 export interface MachineRef extends Target {
@@ -309,16 +309,6 @@ export function accessDenied(error: unknown): boolean {
   const value = error as { status?: number; code?: string; detail?: { code?: string } } | null;
   return [401, 403, 404].includes(value?.status ?? 0) || ["unauthorized", "unauthenticated", "forbidden"].includes(value?.code ?? value?.detail?.code ?? "");
 }
-export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  return new Promise((resolve, reject) => {
-    const cancel = () => reject(signal.reason ?? new DOMException("Cancelled", "AbortError"));
-    signal.addEventListener("abort", cancel, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", cancel));
-    if (signal.aborted) cancel();
-  });
-}
-
 export async function withDeadline<T>(
   read: (signal: AbortSignal) => Promise<T>, milliseconds: number, message: string, parent?: AbortSignal,
 ): Promise<T> {

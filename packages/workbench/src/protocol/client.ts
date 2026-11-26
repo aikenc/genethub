@@ -979,7 +979,7 @@ export class Client {
         }
       });
     };
-    socket.onclose = (event) => this.dropped(socket, epoch, asCloseReason(event));
+    socket.onclose = (event) => this.droppedTransport(epoch, asCloseReason(event));
     socket.onerror = () => this.dropSocket(socket, epoch);
   }
 
@@ -1488,15 +1488,6 @@ export class Client {
     }
   }
 
-  private dropped(
-    socket: WebSocketLike,
-    epoch: symbol,
-    close?: CloseReason,
-  ): void {
-    if (!this.isCurrent(socket, epoch) || this.stopped) return;
-    this.droppedTransport(epoch, close);
-  }
-
   private droppedTransport(epoch: symbol, close?: CloseReason): void {
     if (!this.isCurrentEpoch(epoch)) return;
     this.renewalAbort?.abort();
@@ -1540,8 +1531,18 @@ export class Client {
     socket.onclose = null;
     socket.onerror = null;
     socket.onmessage = null;
-    socket.close();
-    this.dropped(socket, epoch);
+    this.droppedTransport(epoch);
+  }
+
+  private async refreshRoute(redial: NonNullable<ClientOptions["redial"]>, signal: AbortSignal) {
+    const fresh = await abortable(Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return redial(signal);
+    }), signal);
+    const dial = typeof fresh === "string" ? { url: fresh } : { ...fresh };
+    if (!validDial(dial)) return null;
+    dial.fabricRouteTicket ??= embeddedFabricRoute(dial.url);
+    return dial;
   }
 
   private redial(): void {
@@ -1552,13 +1553,11 @@ export class Client {
     const controller = new AbortController();
     this.redialAbort = controller;
     this.redialTimer = setTimeout(() => controller.abort(), this.options.redialTimeoutMs ?? 10_000);
-    void redial(controller.signal).then(
-      (fresh) => {
+    void this.refreshRoute(redial, controller.signal).then(
+      (dial) => {
         if (this.stopped || generation !== this.redialGeneration) return;
         this.finishRedial();
-        const dial = typeof fresh === "string" ? { url: fresh } : { ...fresh };
-        if (typeof dial.url === "string") dial.fabricRouteTicket ??= embeddedFabricRoute(dial.url);
-        if (!validDial(dial)) {
+        if (!dial) {
           this.failClosed("the control plane returned an invalid peer route");
           return;
         }
@@ -1894,20 +1893,14 @@ export class Client {
     }
     const controller = new AbortController();
     this.renewalAbort = controller;
-    const timer = setTimeout(() => controller.abort(), this.options.redialTimeoutMs ?? 10_000);
+    const timer = setTimeout(() => controller.abort(new Error("authorization renewal timed out or was cancelled")),
+      this.options.redialTimeoutMs ?? 10_000);
     const current = () => !this.stopped && this.epoch === epoch && this.endpoint === endpoint
       && this.renewalAbort === controller && !controller.signal.aborted;
     try {
-      const fresh = await new Promise<string | ProtocolDial>((resolve, reject) => {
-        const abort = () => reject(new Error("authorization renewal timed out or was cancelled"));
-        controller.signal.addEventListener("abort", abort, { once: true });
-        Promise.resolve().then(() => redial(controller.signal)).then(resolve, reject)
-          .finally(() => controller.signal.removeEventListener("abort", abort));
-      });
+      const dial = await this.refreshRoute(redial, controller.signal);
       if (!current()) return;
-      const dial = typeof fresh === "string" ? { url: fresh } : { ...fresh };
-      if (typeof dial.url === "string") dial.fabricRouteTicket ??= embeddedFabricRoute(dial.url);
-      if (!validDial(dial) || !dial.channelCredential || !dial.fabricRouteTicket) {
+      if (!dial?.channelCredential || !dial.fabricRouteTicket) {
         this.failClosed("the renewed Hosted route omitted valid admission"); return;
       }
       const previous = this.fabricLink;
@@ -2085,6 +2078,16 @@ function nextBinaryMessage(socket: WebSocketLike, timeoutMs: number): Promise<Ui
     };
     socket.onerror = (error) => finish(() => reject(error));
     socket.onclose = (event) => finish(() => reject(new Error(`peer closed during handshake${describeClose(asCloseReason(event))}`)));
+  });
+}
+
+export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  return new Promise((resolve, reject) => {
+    const cancel = () => reject(signal.reason ?? new DOMException("Cancelled", "AbortError"));
+    if (signal.aborted) cancel();
+    else signal.addEventListener("abort", cancel, { once: true });
+    void promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", cancel));
   });
 }
 

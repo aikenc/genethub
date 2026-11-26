@@ -499,6 +499,21 @@ describe("the logical peer connection", () => {
     client.close();
   });
 
+  it("retries a route request that ignores its cancellation signal", async () => {
+    const redial = vi.fn()
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValue({ url: "ws://127.0.0.1:42124/ws", localServerProof: localProof() });
+    const { client, queue } = await connected({ redial, redialTimeoutMs: 20 });
+    try {
+      queue.latest().close(1012, "restart");
+      await waitFor(() => queue.sockets.length === 2);
+      expect(redial).toHaveBeenCalledTimes(2);
+      expect(new URL(queue.urls[1]!).port).toBe("42124");
+    } finally {
+      client.close();
+    }
+  });
+
   it("keeps escalating backoff while fresh encrypted carriers keep flapping", async () => {
     const attempts: number[] = [];
     const { client, queue } = await connected({
