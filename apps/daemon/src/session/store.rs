@@ -729,14 +729,14 @@ struct Home {
 #[derive(Default)]
 struct Homes {
     /// Project id to physical Agent/session root.
-    workspaces: BTreeMap<String, WorkspaceHome>,
+    workspaces: BTreeMap<String, Arc<WorkspaceHome>>,
     /// One entry per physical `.genethub`, shared by every project view rooted
     /// there. A folder and a `.code-workspace` file in that same folder share
     /// one project key so they never split one directory's history.
     roots: BTreeMap<PathBuf, Home>,
 }
 
-#[derive(Clone)]
+#[derive(PartialEq, Eq)]
 struct WorkspaceHome {
     root: PathBuf,
     /// Stable within this physical session home and independent of the local
@@ -794,11 +794,11 @@ impl WorkspaceHomes {
         }
         if let Some(previous) = homes.workspaces.insert(
             workspace_id.to_string(),
-            WorkspaceHome {
+            Arc::new(WorkspaceHome {
                 root: root.to_path_buf(),
                 project_key: project_key.to_string(),
                 aliases: aliases.to_vec(),
-            },
+            }),
         ) {
             prune_home(&mut homes, &previous.root);
         }
@@ -821,7 +821,7 @@ impl WorkspaceHomes {
 
     fn read_workspace<T>(&self, id: &str, read: impl FnOnce(&WorkspaceHome) -> T) -> Result<T> {
         let homes = self.homes.read().map_err(|_| anyhow!("the workspace registry is poisoned"))?;
-        homes.workspaces.get(id).map(read)
+        homes.workspaces.get(id).map(|home| read(home))
             .ok_or_else(|| anyhow!("no such workspace: {id}"))
     }
 
@@ -851,7 +851,7 @@ impl WorkspaceHomes {
     fn session_dirs_for(
         &self,
         workspace: Option<&str>,
-    ) -> Vec<(Vec<(String, WorkspaceHome)>, PathBuf)> {
+    ) -> Vec<(ProjectOwners, PathBuf)> {
         let Ok(homes) = self.homes.read() else {
             return Vec::new();
         };
@@ -1032,31 +1032,19 @@ const HOME_CADENCE: crate::fs_stamp::Cadence = crate::fs_stamp::Cadence {
 };
 const SCOPE_REUSE: std::time::Duration = std::time::Duration::from_secs(2);
 
-type HomeOwners = Vec<(String, String, Vec<String>)>;
-
-fn home_owners(projects: &[(String, WorkspaceHome)]) -> HomeOwners {
-    project_owners(projects).map(|(id, key, aliases)| (id.clone(), key.clone(), aliases.clone())).collect()
-}
-
-fn project_owners(projects: &[(String, WorkspaceHome)]) -> impl Iterator<Item = (&String, &String, &Vec<String>)> {
-    projects.iter().map(|(id, home)| (id, &home.project_key, &home.aliases))
-}
+type ProjectOwners = Vec<(String, Arc<WorkspaceHome>)>;
 
 /// What the last look at one `sessions/` directory and its `tombstones/`
 /// sibling found.
 #[derive(Clone, Default)]
 struct HomeSeen {
-    owners: HomeOwners,
+    owners: ProjectOwners,
     listing: DirectorySeen,
     tombstones: DirectorySeen,
     deleted: std::collections::BTreeSet<String>,
 }
 
 impl HomeSeen {
-    fn owns(&self, projects: &[(String, WorkspaceHome)]) -> bool {
-        self.owners.iter().map(|(id, key, aliases)| (id, key, aliases)).eq(project_owners(projects))
-    }
-
     fn error(&self) -> Option<&str> {
         self.tombstones.error.as_deref().or(self.listing.error.as_deref())
     }
@@ -1076,7 +1064,7 @@ type MetadataProbe = (Option<MetadataStamp>, bool);
 
 struct HomePlan {
     sessions: PathBuf,
-    projects: Vec<(String, WorkspaceHome)>,
+    projects: ProjectOwners,
     /// Never seen, or its owning projects changed: everything is read.
     prior: Option<HomeSeen>,
     list: bool,
@@ -1086,7 +1074,7 @@ struct HomePlan {
 }
 
 impl HomePlan {
-    fn fresh(sessions: PathBuf, projects: Vec<(String, WorkspaceHome)>) -> Self {
+    fn fresh(sessions: PathBuf, projects: ProjectOwners) -> Self {
         Self { sessions, projects, prior: None, list: true, tombstones: true, entries: BTreeMap::new() }
     }
 }
@@ -1299,7 +1287,7 @@ impl PageCatalog {
             .get(&sessions)
             .is_none_or(|known| known.seen.owners != seen.owners);
         let listing_error = seen.error().map(str::to_owned);
-        let scopes: Vec<_> = seen.owners.iter().map(|(id, _, _)| id.clone()).collect();
+        let scopes: Vec<_> = seen.owners.iter().map(|(id, _)| id.clone()).collect();
         if fresh && listing_error.is_some() {
             // A partial listing cannot establish the new owners' complete
             // view. Keep the next sweep eligible for fresh reconciliation.
@@ -2307,7 +2295,7 @@ impl Store {
                 // still acquires its physical lock and replans after waiting;
                 // final generation/registry fences also cover skipped homes.
                 if cache.homes.get(&sessions).is_some_and(|home| {
-                    home.seen.owns(&projects)
+                    home.seen.owners == projects
                         && !home.listing.due(started)
                         && !home.tombstones.due(started)
                         && home.metadata_due.is_none_or(|due| due > started)
@@ -2349,7 +2337,7 @@ impl Store {
                 let plan = if let Some(home) = cache
                     .homes
                     .get(&sessions)
-                    .filter(|home| validation.is_none() && home.seen.owns(&projects))
+                    .filter(|home| validation.is_none() && home.seen.owners == projects)
                 {
                     // Another reader of this home may have refreshed it while
                     // this request was waiting for the same directory.
@@ -2457,7 +2445,6 @@ impl Store {
         let fresh = plan.prior.is_none();
         let mut seen = plan.prior.unwrap_or_default();
         let mut entries = plan.entries;
-        seen.owners = home_owners(&plan.projects);
         let tombstones_dir = plan.sessions.with_file_name(TOMBSTONES_DIR);
         if fresh {
             if let Some(home) = plan.sessions.parent().filter(|home| home.exists()) {
@@ -2565,6 +2552,7 @@ impl Store {
             };
             looked.push((path, look));
         }
+        seen.owners = plan.projects;
         HomeLooked {
             sessions: plan.sessions,
             seen,
@@ -2579,7 +2567,7 @@ impl Store {
     /// Reads and normalizes one `meta.json`. `None` when it is not there.
     fn read_catalog_file(
         &self,
-        projects: &[(String, WorkspaceHome)],
+        projects: &[(String, Arc<WorkspaceHome>)],
         session_id: &str,
         path: &Path,
         stamp: Option<MetadataStamp>,
@@ -2651,7 +2639,7 @@ impl Store {
     async fn find_meta_in<'a>(
         &self,
         session_id: &str,
-        homes: impl IntoIterator<Item = &'a (Vec<(String, WorkspaceHome)>, PathBuf)>,
+        homes: impl IntoIterator<Item = &'a (ProjectOwners, PathBuf)>,
     ) -> Option<SessionMeta> {
         let mut found: Option<SessionMeta> = None;
         let mut budget = crate::blocking::WorkBudget::new();
@@ -2686,7 +2674,7 @@ impl Store {
         found
     }
 
-    fn metadata_owner<'a>(workspaces: &'a [(String, WorkspaceHome)], project_key: &str) -> Option<&'a str> {
+    fn metadata_owner<'a>(workspaces: &'a [(String, Arc<WorkspaceHome>)], project_key: &str) -> Option<&'a str> {
         workspaces.iter().find(|(_, home)| project_key.is_empty() || home.claims(project_key))
             .map(|(id, _)| id.as_str())
     }
