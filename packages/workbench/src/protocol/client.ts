@@ -885,12 +885,8 @@ export class Client {
     });
     child.requiredMachine = this.identity;
     this.bulkClient = child;
-    const ready = deferred<boolean>();
-    const unbind = child.onStateChange(state => {
-      if (state === "ready" || state === "closed") ready.resolve(state === "ready");
-    });
-    this.bulkReady = withTimeout(ready.promise, 3000, "data channel admission timed out")
-      .catch(() => false).then(admitted => {
+    this.bulkReady = waitForReady(child, 3000, "data channel admission timed out", "data channel closed")
+      .then(() => true).catch(() => false).then(admitted => {
         if (admitted && this.bulkClient === child && !this.stopped) return child;
         child.close();
         if (this.bulkClient === child) this.bulkClient = null;
@@ -902,7 +898,7 @@ export class Client {
       });
     child.connect();
     try { return (await this.bulkReady) ?? this; }
-    finally { unbind(); this.bulkReady = null; }
+    finally { this.bulkReady = null; }
   }
 
   private dial(dial: ProtocolDial): void {
@@ -2017,6 +2013,21 @@ function nextBinaryMessage(socket: WebSocketLike, timeoutMs: number): Promise<Ui
     socket.onerror = (error) => finish(() => reject(error));
     socket.onclose = (event) => finish(() => reject(new Error(`peer closed during handshake${describeClose(asCloseReason(event))}`)));
   });
+}
+
+/** Await admission without extending the lifetime of the connection. */
+export function waitForReady(client: Client, timeoutMs: number, timeout: string, closed: string): Promise<void> {
+  const closedError = () => new Error(client.failure?.message ?? closed);
+  if (client.connectionState === "ready") return Promise.resolve();
+  if (client.connectionState === "closed") return Promise.reject(closedError());
+  let stop: () => void;
+  const ready = new Promise<void>((resolve, reject) => {
+    stop = client.onStateChange(state => {
+      if (state === "ready") resolve();
+      else if (state === "closed") reject(closedError());
+    });
+  });
+  return raceDeadline(ready, timeoutMs, () => new Error(timeout)).finally(() => stop());
 }
 
 export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {

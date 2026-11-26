@@ -10,6 +10,7 @@ import {
   ClientRequestTimeoutError,
   ConnectionOutcomeUnknownError,
   WEB_PROTOCOL_VERSION,
+  waitForReady,
   type ClientDiagnosticDetail,
   type ClientDiagnosticEvent,
   type ClientOptions,
@@ -100,6 +101,26 @@ async function connected(options: Partial<ClientOptions> = {}, features?: string
 afterEach(() => vi.unstubAllGlobals());
 
 describe("the logical peer connection", () => {
+  it("ends admission waits when authentication finishes, a deadline expires, or the client closes", async () => {
+    const { client: admitted } = await connected();
+    await expect(waitForReady(admitted, 1_000, "preview timeout", "preview closed")).resolves.toBeUndefined();
+    admitted.close();
+    await expect(waitForReady(admitted, 1_000, "preview timeout", "preview closed")).rejects.toThrow("preview closed");
+
+    const client = new Client({ url: "ws://127.0.0.1:42123/ws" });
+    const observe = client.onStateChange.bind(client);
+    const removed = vi.fn();
+    vi.spyOn(client, "onStateChange").mockImplementation(listener => {
+      const stop = observe(listener);
+      return () => { stop(); removed(); };
+    });
+    await expect(waitForReady(client, 1, "preview timeout", "preview closed")).rejects.toThrow("preview timeout");
+    const refused = expect(waitForReady(client, 1_000, "invite timeout", "invite closed")).rejects.toThrow("invite closed");
+    client.close();
+    await refused;
+    expect(removed).toHaveBeenCalledTimes(2);
+  });
+
   it("requires the out-of-band loopback PSK and verifies encrypted identity", async () => {
     const proof = localProof();
     const queue = socketQueue({ secret: proof.proof, identity: localIdentity });

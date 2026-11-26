@@ -1,4 +1,4 @@
-import { Client, type WebSocketLike } from "../protocol/client";
+import { Client, waitForReady, type WebSocketLike } from "../protocol/client";
 import { act } from "../protocol/scopes";
 import type { PairedMachine } from "./machines";
 
@@ -30,7 +30,8 @@ export async function claimMachine(
     backoffMs: () => 60_000,
   });
   try {
-    const ready = waitForReady(client, deadlines.connectTimeoutMs ?? 10_000);
+    const ready = waitForReady(client, deadlines.connectTimeoutMs ?? 10_000,
+      "连接这台机器超时，链接可能已经过期", "配对通道已关闭");
     client.connect();
     await ready;
     const claimed = await act(client, "device.claim", { code: inviteId, deviceName });
@@ -57,27 +58,6 @@ export async function claimMachine(
   } finally {
     client.close();
   }
-}
-
-function waitForReady(client: Client, timeoutMs: number): Promise<void> {
-  return new Promise((resolve, reject) => {
-    let stop = () => {};
-    const timer = setTimeout(() => {
-      stop();
-      reject(new Error("连接这台机器超时，链接可能已经过期"));
-    }, timeoutMs);
-    stop = client.onStateChange((state) => {
-      if (state === "ready") {
-        clearTimeout(timer);
-        stop();
-        resolve();
-      } else if (state === "closed") {
-        clearTimeout(timer);
-        stop();
-        reject(new Error(client.failure?.message ?? "配对通道已关闭"));
-      }
-    });
-  });
 }
 
 /** What the machine's owner will see this device called. */

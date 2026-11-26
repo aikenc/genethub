@@ -4,7 +4,7 @@ import type { SessionArtifactBundle } from "@genehub/proto";
 
 import { emitClientDiagnostic, registerDiagnosticClient } from "../diagnostics";
 import type { Host } from "../host";
-import { Client } from "../protocol/client";
+import { Client, waitForReady } from "../protocol/client";
 import { readRtcEnabled } from "../settings/rtc";
 import { redeemPreviewShare, type PreviewShareCredential } from "./PreviewShareButton";
 import { AssetPreviewPage } from "./AssetPreviewPage";
@@ -96,7 +96,7 @@ export function PreviewPopoutPage({
         });
         unregisterDiagnosticClient = registerDiagnosticClient(owned);
         owned.connect();
-        await untilReady(owned);
+        await waitForReady(owned, 15_000, "连接超时", "设备拒绝了连接");
         if (owned.identity?.machineId !== source.deviceHandle) {
           throw new Error("链接指向的设备与当前连接不一致");
         }
@@ -205,28 +205,6 @@ export function PreviewPopoutPage({
     </>
     </PreviewProductFeedbackContext.Provider>
   );
-}
-
-function untilReady(client: Client): Promise<void> {
-  if (client.connectionState === "ready") return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    let stop = () => {};
-    const timer = setTimeout(() => {
-      stop();
-      reject(new Error("连接超时"));
-    }, 15_000);
-    stop = client.onStateChange((state) => {
-      if (state === "ready") {
-        clearTimeout(timer);
-        stop();
-        resolve();
-      } else if (state === "closed") {
-        clearTimeout(timer);
-        stop();
-        reject(new Error(client.failure?.message ?? "设备拒绝了连接"));
-      }
-    });
-  });
 }
 
 function RuntimeArtifactReceipt({

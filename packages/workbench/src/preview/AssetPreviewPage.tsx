@@ -23,6 +23,7 @@ import type { MachineLease } from "../protocol/machine-connections";
 import { detectHost, type Endpoint, type Host } from "../host";
 import {
   Client,
+  waitForReady,
   type ProtocolDial,
 } from "../protocol/client";
 import { HighlightedCode, languageForPath, Markdown } from "../session/Markdown";
@@ -212,7 +213,7 @@ export function AssetPreviewPage({
           if (!endpoint) throw new Error("这台浏览器尚未获准连接资源所在的设备");
           owned = connectPreview(endpoint, host, source.deviceHandle);
           unregisterDiagnosticClient = registerDiagnosticClient(owned);
-          await ready(owned);
+          await waitForReady(owned, 15_000, "连接资源所在设备超时", "资源所在设备拒绝了连接");
           if (owned.identity?.machineId !== source.deviceHandle) {
             throw new Error("链接指向的设备与当前连接不一致");
           }
@@ -1916,28 +1917,6 @@ function dial(endpoint: Endpoint): ProtocolDial {
     channelCredential: endpoint.channelCredential,
     localServerProof: endpoint.localServerProof,
   };
-}
-
-function ready(client: Client): Promise<void> {
-  if (client.connectionState === "ready") return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    let stop = () => {};
-    const timer = setTimeout(() => {
-      stop();
-      reject(new Error("连接资源所在设备超时"));
-    }, 15_000);
-    stop = client.onStateChange((state) => {
-      if (state === "ready") {
-        clearTimeout(timer);
-        stop();
-        resolve();
-      } else if (state === "closed") {
-        clearTimeout(timer);
-        stop();
-        reject(new Error(client.failure?.message ?? "资源所在设备拒绝了连接"));
-      }
-    });
-  });
 }
 
 function decodeText(bytes: Uint8Array): string {
