@@ -2696,10 +2696,15 @@ impl Store {
                 return;
             }
         }
-        if let Err(error) = self.homes.release(workspace_id, session_id) {
+        if let Err(error) = self.unlink_tombstoned_session(workspace_id, session_id, dir) {
             tracing::warn!(event = "session_cleanup_deferred", reason = "lock_release", workspace = %workspace_id, session = %session_id, %error, "could not release deleted session before cleanup");
-            return;
         }
+    }
+
+    fn unlink_tombstoned_session(&self, workspace_id: &str, session_id: &str, dir: &Path) -> Result<()> {
+        // Once the logical deletion is confirmed, future writers reject the
+        // tombstone after acquiring the lock. Windows needs it released here.
+        self.homes.release(workspace_id, session_id)?;
         match fs::remove_dir_all(dir) {
             Ok(()) => tracing::info!(
                 event = "session_cleanup_succeeded",
@@ -2707,12 +2712,10 @@ impl Store {
                 session = %session_id,
                 "removed files left by a logically deleted session"
             ),
-            Err(error) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(event = "session_cleanup_deferred", reason = "filesystem", workspace = %workspace_id, session = %session_id, %error, "deleted session is still awaiting physical cleanup");
-                }
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(event = "session_cleanup_deferred", reason = "filesystem", workspace = %workspace_id, session = %session_id, %error, "deleted session is still awaiting physical cleanup"),
         }
+        Ok(())
     }
 
     // -- chat layer ---------------------------------------------------------
@@ -3133,23 +3136,7 @@ impl Store {
             "session was logically deleted"
         );
 
-        // The durable marker is the atomic logical deletion. Releasing the
-        // Windows lock before unlinking is now safe: every future claimant
-        // rejects the tombstone after it acquires writer.lock.
-        self.homes.release(workspace_id, session_id)?;
-        if let Err(error) = fs::remove_dir_all(&dir) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(event = "session_cleanup_deferred", reason = "filesystem", workspace = %workspace_id, session = %session_id, %error, "session was deleted logically but awaits physical cleanup");
-            }
-        } else {
-            tracing::info!(
-                event = "session_cleanup_succeeded",
-                workspace = %workspace_id,
-                session = %session_id,
-                "removed files for a logically deleted session"
-            );
-        }
-        Ok(())
+        self.unlink_tombstoned_session(workspace_id, session_id, &dir)
     }
 }
 
