@@ -1030,23 +1030,14 @@ impl SessionManager {
             (Some(persist), ForkMethod::NativeCheckpoint, None, None)
         } else {
             let catalog = target_adapter.catalog(providers).await;
-            let context_window = model_id
-                .as_deref()
-                .and_then(|id| catalog.models.iter().find(|model| model.id == id))
-                .or_else(|| {
-                    catalog
-                        .default_model
-                        .as_deref()
-                        .and_then(|id| catalog.models.iter().find(|model| model.id == id))
-                })
-                .and_then(|model| model.context_window);
+            let window = seed_window(&catalog, [model_id.as_deref(), catalog.default_model.as_deref()]);
             let built = build_context_seed(
                 session_id,
                 turn_id,
                 source_round_id.as_deref(),
                 &source_meta.agent_id,
                 &items,
-                seed_token_budget(context_window),
+                seed_token_budget(window),
                 coverage_for_meta(&source_meta, items.len()).into(),
             );
             (
@@ -1213,17 +1204,14 @@ impl SessionManager {
         }
         let catalog = adapter.catalog(providers).await;
         let model_id = target.model_id.or_else(|| catalog.default_model.clone());
-        let context_window = model_id
-            .as_deref()
-            .and_then(|id| catalog.models.iter().find(|model| model.id == id))
-            .and_then(|model| model.context_window);
+        let window = seed_window(&catalog, [model_id.as_deref()]);
         let built = build_context_seed(
             &transfer.source_session_id,
             &transfer.source_turn_id,
             transfer.source_round_id.as_deref(),
             &transfer.source_agent_id,
             &items,
-            seed_token_budget(context_window),
+            seed_token_budget(window),
             ContextSeedOptions {
                 base_coverage: coverage,
                 source_accessible,
@@ -2999,33 +2987,15 @@ impl SessionManager {
         meta: &mut SessionMeta,
         catalog: &Catalog,
     ) -> Result<()> {
-        let items = migration_seed_history(meta, live.items.lock().await.ordered().map(Arc::as_ref));
-        if !items.is_empty() {
-            let (last_turn, source_round_id) = live.seed_boundary(&items).await;
-            let context_window = meta
-                .model_id
-                .as_deref()
-                .or(catalog.default_model.as_deref())
-                .and_then(|id| catalog.models.iter().find(|model| model.id == id))
-                .and_then(|model| model.context_window);
-            let mut seed = build_context_seed(
-                &meta.id,
-                last_turn.as_deref().unwrap_or("latest"),
-                source_round_id.as_deref(),
-                &meta.agent_id,
-                &items,
-                seed_token_budget(context_window),
-                coverage_for_meta(meta, items.len()).into(),
-            )
-            .seed;
-            seed.target_agent_id = Some(meta.agent_id.clone());
-            seed.target_model_id = meta.model_id.clone();
+        let window = seed_window(catalog, [meta.model_id.as_deref().or(catalog.default_model.as_deref())]);
+        let (seed, item_count) = live.binding_seed(meta, &meta.agent_id, meta.model_id.as_deref(), window).await;
+        if let Some(seed) = seed {
             self.store.save_seed(&meta.workspace_id, &meta.id, &seed)?;
         }
         tracing::info!(
             agent = %meta.agent_id,
             session = %meta.id,
-            items = items.len(),
+            items = item_count,
             "saved resume handle is not readable by this adapter; continuing from GeneHub history"
         );
         meta.persist = None;
@@ -3583,36 +3553,8 @@ impl SessionManager {
             bail!("the selected Agent runtime is no longer available; refresh the Agent list");
         }
 
-        let items = migration_seed_history(&source_meta, live.items.lock().await.ordered().map(Arc::as_ref));
-        let (last_turn, source_round_id) = live.seed_boundary(&items).await;
-        let target_seed = if items.is_empty() {
-            None
-        } else {
-            let context_window = target
-                .model_id
-                .as_deref()
-                .and_then(|id| catalog.models.iter().find(|model| model.id == id))
-                .or_else(|| {
-                    catalog
-                        .default_model
-                        .as_deref()
-                        .and_then(|id| catalog.models.iter().find(|model| model.id == id))
-                })
-                .and_then(|model| model.context_window);
-            let mut built = build_context_seed(
-                session_id,
-                last_turn.as_deref().unwrap_or("latest"),
-                source_round_id.as_deref(),
-                &source_meta.agent_id,
-                &items,
-                seed_token_budget(context_window),
-                coverage_for_meta(&source_meta, items.len()).into(),
-            )
-            .seed;
-            built.target_agent_id = Some(target.agent_id.clone());
-            built.target_model_id = target.model_id.clone();
-            Some(built)
-        };
+        let window = seed_window(&catalog, [target.model_id.as_deref(), catalog.default_model.as_deref()]);
+        let (target_seed, _) = live.binding_seed(&source_meta, &target.agent_id, target.model_id.as_deref(), window).await;
 
         // Stop the event pump before closing the old process so its channel
         // closure cannot be mistaken for a failed turn after the new binding
@@ -4710,9 +4652,9 @@ fn context_seed_targets_route(
 /// Durable inbox messages are already visible in `items`, but they have not
 /// yet been handed to an Agent. They must be the next current prompt, not also
 /// quoted inside the reconstructed history that precedes that prompt.
-fn migration_seed_history<'a>(
-    meta: &SessionMeta, items: impl IntoIterator<Item = &'a TimelineItem>,
-) -> Vec<TimelineItem> {
+fn migration_seed_history<'a, T: std::borrow::Borrow<TimelineItem> + Clone + 'a>(
+    meta: &SessionMeta, items: impl IntoIterator<Item = &'a T>,
+) -> Vec<T> {
     let pending = meta
         .inbox
         .entries
@@ -4721,9 +4663,15 @@ fn migration_seed_history<'a>(
         .map(|entry| entry.message_id.as_str())
         .collect::<HashSet<_>>();
     items.into_iter()
-        .filter(|item| !pending.contains(item.id()))
+        .filter(|item| !pending.contains(item.borrow().id()))
         .cloned()
         .collect()
+}
+
+fn seed_window<'a>(catalog: &Catalog, choices: impl IntoIterator<Item = Option<&'a str>>) -> Option<u64> {
+    choices.into_iter().flatten()
+        .find_map(|id| catalog.models.iter().find(|model| model.id == id))
+        .and_then(|model| model.context_window)
 }
 
 fn coverage_for_meta(meta: &SessionMeta, retained_items: usize) -> HistoryCoverage {
@@ -5389,16 +5337,37 @@ impl Live {
             .map(|round| round.round_id.clone())
     }
 
-    async fn seed_boundary(&self, items: &[TimelineItem]) -> (Option<String>, Option<String>) {
-        let last_turn = items.iter().rev().find_map(|item| match item {
-            TimelineItem::TurnSummary { stats, .. } => Some(stats.turn_id.clone()),
+    async fn binding_seed(
+        &self,
+        source: &SessionMeta,
+        agent_id: &str,
+        model_id: Option<&str>,
+        window: Option<u64>,
+    ) -> (Option<ContextSeed>, usize) {
+        let items = migration_seed_history(source, self.items.lock().await.ordered());
+        if items.is_empty() {
+            return (None, 0);
+        }
+        let turn = items.iter().rev().find_map(|item| match item.as_ref() {
+            TimelineItem::TurnSummary { stats, .. } => Some(stats.turn_id.as_str()),
             _ => None,
         });
-        let round_id = match &last_turn {
-            Some(turn_id) => self.round_for_turn(turn_id).await,
+        let round = match turn {
+            Some(id) => self.round_for_turn(id).await,
             None => None,
         };
-        (last_turn, round_id)
+        let mut seed = build_context_seed(
+            &source.id,
+            turn.unwrap_or("latest"),
+            round.as_deref(),
+            &source.agent_id,
+            &items.iter().map(Arc::as_ref).collect::<Vec<_>>(),
+            seed_token_budget(window),
+            coverage_for_meta(source, items.len()).into(),
+        ).seed;
+        seed.target_agent_id = Some(agent_id.to_owned());
+        seed.target_model_id = model_id.map(str::to_owned);
+        (Some(seed), items.len())
     }
 
     /// Folds a daemon-initiated continuation (approval granted, guidance
