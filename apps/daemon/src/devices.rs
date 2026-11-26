@@ -348,12 +348,16 @@ impl Devices {
         }
         let mut devices = state.devices.clone();
         change(&mut devices);
-        let body = serde_json::to_vec_pretty(&Persisted { authority_version: 1, devices: &devices })?;
         self.projection.commit_confirmed(
-            || crate::config::save_private(&self.path, &body),
-            |_| state.devices = devices,
+            || save_devices(&self.path, &devices).map(|()| devices),
+            |devices| state.devices = devices,
         )
     }
+}
+
+fn save_devices(path: &std::path::Path, devices: &[Device]) -> Result<()> {
+    let body = serde_json::to_vec_pretty(&Persisted { authority_version: 1, devices })?;
+    crate::config::save_private(path, &body)
 }
 
 /// Only the old on-disk reader knows grant names. Restricted or unknown old
@@ -370,10 +374,9 @@ fn migrate_devices(
             .ok_or_else(|| anyhow!("invalid device authority version"))?,
     };
     anyhow::ensure!(version <= 1, "unsupported device authority format");
-    let rows = file
-        .get_mut("devices")
-        .and_then(|v| v.as_array_mut())
-        .ok_or_else(|| anyhow!("invalid devices list"))?;
+    let Some(serde_json::Value::Array(rows)) = file.get_mut("devices").map(serde_json::Value::take) else {
+        anyhow::bail!("invalid devices list");
+    };
     let needs_migration = version == 0
         || rows
             .iter()
@@ -432,7 +435,7 @@ fn migrate_devices(
                 _ => false,
             };
         if full {
-            devices.push(serde_json::from_value::<Device>(row.clone())?);
+            devices.push(serde_json::from_value::<Device>(row)?);
         }
     }
     if needs_migration {
@@ -442,11 +445,7 @@ fn migrate_devices(
             uuid::Uuid::new_v4().simple()
         ));
         crate::config::save_private(&backup, raw.as_bytes())?;
-        let body = serde_json::to_vec_pretty(&Persisted {
-            authority_version: 1,
-            devices: &devices,
-        })?;
-        crate::config::save_private(path, &body)?;
+        save_devices(path, &devices)?;
         tracing::info!(
             retained = devices.len(),
             "device authority migrated; restricted legacy credentials require pairing again"
