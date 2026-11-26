@@ -1030,10 +1030,7 @@ describe("forking a completed turn", () => {
     } as unknown as Client;
     useWorkbench.setState({ client, activeSessionId: SESSION.id });
 
-    await useWorkbench.getState().forkSession("turn-7", {
-      agentId: "claude",
-      workspaceId: "w2",
-    });
+    await useWorkbench.getState().forkSession("turn-7", { target: { agentId: "claude", workspaceId: "w2" } });
 
     expect(calls).toContainEqual({
       type: "session.fork",
@@ -1064,7 +1061,7 @@ describe("forking a completed turn", () => {
     } as unknown as Client;
     useWorkbench.setState({ client, activeSessionId: SESSION.id });
 
-    await useWorkbench.getState().forkSessionRouted("turn-8", "w2", ["Max", "图片理解"]);
+    await useWorkbench.getState().forkSession("turn-8", { workspaceId: "w2", tags: ["Max", "图片理解"] });
 
     expect(calls[0]).toEqual({
       type: "session.fork",

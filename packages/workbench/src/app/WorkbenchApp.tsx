@@ -5,10 +5,7 @@ import "../ui/entity-lists.css";
 import { usePageNavigation } from "./usePageNavigation";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type {
-  ForkTransfer,
-  ForkTarget,
   HistoryCoverage,
-  SessionSummary,
   Settings,
 } from "@genehub/proto";
 
@@ -106,13 +103,7 @@ const openConnection = (
  * user asks — jump over to what was made. Fork and Forward both speak to
  * machines through this, so the dialing details live in exactly one place.
  */
-interface MachineBroker extends ForwardController {
-  createFork(
-    machine: ForkMachineOption,
-    transfer: ForkTransfer,
-    target: ForkTarget,
-  ): Promise<SessionSummary>;
-}
+type MachineBroker = ForkController & ForwardController;
 
 /**
  * The workbench shell: left session tree, closable tabs, chat in the middle,
@@ -691,6 +682,20 @@ export function App({
     const onMachine = <T,>(machine: ForkMachineOption, exchange: (client: Client) => Promise<T>): Promise<T> =>
       connections.use({ id: machine.routeId, deviceHandle: machine.id === "current" ? undefined : machine.id,
         label: machine.label, kind: machine.kind }, exchange);
+    const jumpTo: MachineBroker["jumpTo"] = (machine, sessionId) => {
+      // The one navigation cross-machine flows still perform — deliberately
+      // chosen from the completion banner, never a side effect of confirming.
+      void connections.acquire({ id: machine.routeId, deviceHandle: machine.id, label: machine.label, kind: machine.kind }).then(lease => {
+        const previous = useWorkbench.getState().client;
+        try {
+          pickTarget({ id: machine.routeId, deviceHandle: machine.id, label: machine.label, kind: machine.kind, online: true }, lease.endpoint);
+          setPendingJumpFrom(previous?.identity?.machineId === machine.id ? null : previous);
+          setPendingJumpSession(sessionId);
+        } finally {
+          lease.release();
+        }
+      }).catch((error: unknown) => useWorkbench.setState({ notice: error instanceof Error ? error.message : String(error) }));
+    };
     return {
       sourceMachine,
       async listMachines() {
@@ -750,53 +755,33 @@ export function App({
           return { sessionId };
         });
       },
-      createFork: (machine, transfer, target) =>
-        onMachine(machine, client => client.act("session.fork", { source: { kind: "transfer", data: transfer }, destination: { target } })),
-      jumpTo(machine, sessionId) {
-        // The one navigation cross-machine flows still perform — deliberately
-        // chosen from the completion banner, never a side effect of confirming.
-        void connections.acquire({ id: machine.routeId, deviceHandle: machine.id, label: machine.label, kind: machine.kind }).then(lease => {
-          const previous = useWorkbench.getState().client;
-          pickTarget({ id: machine.routeId, deviceHandle: machine.id, label: machine.label, kind: machine.kind, online: true }, lease.endpoint);
-          setPendingJumpFrom(previous?.identity?.machineId === machine.id ? null : previous);
-          setPendingJumpSession(sessionId);
-          lease.release();
-        }).catch((error: unknown) => useWorkbench.setState({ notice: error instanceof Error ? error.message : String(error) }));
-      },
-    };
-  }, [connections, host.openTarget, host.targets, pickTarget, sourceMachine]);
-
-
-  const forkController = useMemo<ForkController | undefined>(() => {
-    if (!machineBroker) return undefined;
-    const broker = machineBroker;
-    return {
-      sourceMachine: broker.sourceMachine,
-      listMachines: broker.listMachines,
-      loadCatalog: broker.loadCatalog,
       async fork(turnId, selection) {
         const state = useWorkbench.getState();
         const source = readSessions(state).find((entry) => entry.id === state.activeSessionId);
         if (!source || !state.client) return false;
-        if (selection.machine.id === broker.sourceMachine.id) {
-          return state.forkSession(turnId, selection.target ?? undefined);
+        if (selection.machine.id === sourceMachine.id) {
+          return state.forkSession(turnId, { target: selection.target ?? undefined });
         }
 
+        const { target, machine } = selection;
+        if (!target) throw new Error("跨机器 Fork 需要明确的 Agent 与模型");
         const transfer = await exportFork(state.client, { sessionId: source.id, turnId });
-        if (!selection.target) throw new Error("跨机器 Fork 需要明确的 Agent 与模型");
-        const created = await broker.createFork(selection.machine, transfer, selection.target);
+        const created = await onMachine(machine, client => client.act("session.fork", {
+          source: { kind: "transfer", data: transfer }, destination: { target },
+        }));
         // Stay where the user is. Being yanked onto another machine the moment
         // a Fork lands is what made cross-machine Fork feel broken; the jump
         // is offered on the completion banner, not forced.
         useWorkbench.getState().setCompletionNotice({
           text: `已在「${selection.machine.label}」创建 Fork 会话`,
           actionLabel: "前往查看",
-          onAction: () => broker.jumpTo(selection.machine, created.id),
+          onAction: () => jumpTo(machine, created.id),
         });
         return true;
       },
+      jumpTo,
     };
-  }, [machineBroker]);
+  }, [connections, host.openTarget, host.targets, pickTarget, sourceMachine]);
 
   if (claiming === "working") return <Splash>正在和这台机器配对…</Splash>;
   if (claiming !== "idle") {
@@ -1042,8 +1027,7 @@ export function App({
                             readingKey={`${deviceHandle ?? endpoint.label}:${session?.id ?? "empty"}`}
                             visible={section === "sessions" && (!sessionsOpen || window.innerWidth >= WORKBENCH_SPLIT_WIDTH)}
                             state={timeline}
-                            {...(forkController ? { forkController } : {})}
-                            {...(machineBroker ? { forwardController: machineBroker } : {})}
+                            {...(machineBroker ? { forkController: machineBroker, forwardController: machineBroker } : {})}
                             onForwardToNewSession={() => {
                               const workspaceId = useWorkbench.getState().draft?.workspaceId;
                               if (!workspaceId) return;

@@ -7,7 +7,7 @@ import type {
   AgentRuntimePreference,
   AgentSelectionPreferences,
   Attachment,
-  ForkTarget,
+  ForkDestination,
   HubClaim,
   LogTail,
   ModelCapabilities,
@@ -444,10 +444,7 @@ interface WorkbenchState {
   fetchTrunkDetails(sessionId: string, refs: TrunkLocator[]): Promise<RoundTrunk[] | null>;
   fetchBlobPayloads(sessionId: string, refs: BlobRef[]): Promise<BlobPayload[] | null>;
   /** Creates an independent Agent context through one completed turn. */
-  forkSession(turnId: string, target?: ForkTarget): Promise<boolean>;
-  /** Resolves a Fork target from fresh machine-global tag costs on the daemon. */
-  forkSessionRouted(turnId: string, workspaceId: string, tags: string[]): Promise<boolean>;
-  /** Lightweight provider discovery; full history is read only after selection. */
+  forkSession(turnId: string, destination?: ForkDestination): Promise<boolean>;
   listImportableSessions(workspaceId: string): Promise<SessionImportListing | null>;
   /** Imports one expiring candidate and opens the resulting GeneHub session. */
   importSessionCandidate(workspaceId: string, candidateId: string): Promise<boolean>;
@@ -1252,8 +1249,12 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     return await asked(set, () => readBlobObjects(client, sessionId, refs, () => mayCacheHistory(get, client))) ?? null;
   },
 
-  forkSession: (turnId, target) => openFork(get, set, turnId, { target }),
-  forkSessionRouted: (turnId, workspaceId, tags) => openFork(get, set, turnId, { workspaceId, tags }),
+  forkSession(turnId, destination = {}) {
+    const sessionId = get().activeSessionId;
+    return sessionId ? openCreated(get, set, client => client.act("session.fork", {
+      source: { kind: "local", data: { sessionId, turnId } }, destination,
+    })) : Promise.resolve(false);
+  },
 
   async listImportableSessions(workspaceId) {
     const client = get().client;
@@ -1817,13 +1818,6 @@ function openLandingPreview(get: () => WorkbenchState, set: Setter, intent: Land
     workspaceHandle: workspace,
     path,
   });
-}
-
-function openFork(get: () => WorkbenchState, set: Setter, turnId: string, destination: import("@genehub/proto").ForkDestination) {
-  const sessionId = get().activeSessionId;
-  return sessionId
-    ? openCreated(get, set, client => client.act("session.fork", { source: { kind: "local", data: { sessionId, turnId } }, destination }))
-    : Promise.resolve(false);
 }
 
 async function openCreated(get: () => WorkbenchState, set: Setter, create: (client: Client) => Promise<SessionSummary>) {

@@ -863,7 +863,7 @@ export function TimelineView({
             if (forkController) return forkController.fork(forkRequest.turnId, selection);
             return useWorkbench
               .getState()
-              .forkSession(forkRequest.turnId, selection.target ?? undefined);
+              .forkSession(forkRequest.turnId, { target: selection.target ?? undefined });
           }}
         />
       ) : null}
