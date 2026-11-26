@@ -6,7 +6,6 @@ import {
   type AgentSpaceTreeNode,
 } from "./agent-space-tree";
 import { useAgentActivities } from "./useAgentActivity";
-import { useWorkbench } from "../session/store";
 
 export type ListDensity = "auto" | "comfortable" | "compact";
 /** Shared contact list and new-conversation picker. Expanding never selects an Agent. */
@@ -17,7 +16,6 @@ export function AgentList({
   onPick,
   query = "",
   density = "auto",
-  actions = true,
   deviceName = "",
   rootIds,
   memberIds,
@@ -30,17 +28,14 @@ export function AgentList({
   sessions?: SessionSummary[];
   selectedId?: string | null;
   onPick(id: string): void;
-  onNewSession?(id: string): void;
   query?: string;
   density?: ListDensity;
-  actions?: boolean;
   deviceName?: string;
   /** Selection rows: same project list, without session activity or management. */
   pick?: boolean;
   listLabel?: string;
 }) {
   const tree = buildAgentSpaceTree(workspaces);
-  const wb = useWorkbench();
   const activity = useAgentActivities();
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const toggleExpand = (id: string) =>
@@ -80,21 +75,10 @@ export function AgentList({
         workspace={node.workspace}
         breadcrumb={node.breadcrumb}
         relationAnomaly={tree.anomalies.includes(node)}
-        running={
-          sessions.filter(
-            (s) =>
-              s.workspaceId === node.workspace.id &&
-              ["running", "waiting"].includes(s.status),
-          ).length
-        }
         active={selectedId === node.workspace.id}
         deviceName={deviceName}
         onPick={() => onPick(node.workspace.id)}
-        onRename={(name) => void wb.renameWorkspace(node.workspace.id, name).catch(() => { /* Store already displays the request failure. */ })}
-        onRemove={() => wb.removeWorkspace(node.workspace.id)}
-        onTerminate={!node.workspace.builtin && wb.client ? (resume) => wb.terminateWorkspace(node.workspace.id, resume) : undefined}
         density={density}
-        actions={actions}
         pick={pick}
         childCount={hasChildren ? node.children.length : 0}
         expanded={isExpanded}

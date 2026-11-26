@@ -324,7 +324,6 @@ interface WorkbenchState {
    * from running anything there until `resume`. The mark lives in the project,
    * so every channel that knows it honours it; resuming restarts nothing.
    */
-  terminateWorkspace(workspaceId: string, resume?: boolean): Promise<void>;
   /** Applies one Human-authored AgentSpace change under the displayed CAS revision. */
   configureAgentSpace(
     workspaceId: string,
@@ -754,12 +753,6 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     const client = require_(get().client);
     const renamed = await asked(set, () => client.act("workspace.rename", { workspaceId, name: wanted }));
     if (!renamed) throw new Error("项目重命名失败，请检查连接或错误提示。");
-  },
-
-  async terminateWorkspace(workspaceId, resume = false) {
-    const client = require_(get().client);
-    await changeWorkspaceLifecycle(client, workspaceId, resume ? "resume" : "terminate");
-    if (get().client !== client) throw new Error("设备已切换");
   },
 
   async removeWorkspace(workspaceId) {

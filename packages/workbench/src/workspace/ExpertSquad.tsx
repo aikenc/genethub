@@ -33,7 +33,7 @@ export function ExpertSquad({ workspace, onOpen, sources = [], onOpenRemote }: {
   };
   return <div className="space-y-4">
     <p className="text-xs text-muted">此处管理当前项目的本机和远程成员；任务分工通过团队 Skill 和会话协作完成。</p>
-    {children.length ? <><AgentList workspaces={workspaces} sessions={sessions} rootIds={children.map(w => w.id)} density="comfortable" actions={false} deviceName={source?.target.label ?? client?.identity?.machineName ?? "本机"} onPick={onOpen} />
+    {children.length ? <><AgentList workspaces={workspaces} sessions={sessions} rootIds={children.map(w => w.id)} density="comfortable" deviceName={source?.target.label ?? client?.identity?.machineName ?? "本机"} onPick={onOpen} />
       <details><summary className="min-h-11 cursor-pointer py-3 text-sm">调整成员归属</summary>{children.map(w => <div key={w.id} className="flex items-center gap-2 border-b border-line py-2"><span className="min-w-0 flex-1 truncate text-sm">{w.name}</span><button type="button" disabled={busy} className="min-h-11 px-3 text-sm text-muted disabled:opacity-40" onClick={() => void move(w, null)}>移出小队</button></div>)}</details></> : <p className="py-4 text-sm text-muted">还没有直属成员。</p>}
     {remote.map(member => <div key={member.key}>
       {member.row && member.workspace ? <button type="button" aria-label={member.workspace.name} aria-description={member.machine} className="flex min-h-14 w-full items-center gap-3 rounded-lg px-2 py-2 text-left hover:bg-raised" onClick={() => onOpenRemote?.(member.row!.target,member.workspaceId)}>

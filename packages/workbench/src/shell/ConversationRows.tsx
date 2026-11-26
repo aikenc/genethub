@@ -15,7 +15,7 @@ import { orderSessions, splitPinnedSessions } from "../session/session-order";
 import { SessionProcessesDialog } from "../processes/SessionProcessesDialog";
 import { relativeTime } from "../ui/relativeTime";
 import { useAgentActivity } from "../workspace/useAgentActivity";
-import { AgentDetailsDialog, AgentDetailsEnvironment } from "../workspace/AgentDetails";
+import { AgentDetailsEnvironment } from "../workspace/AgentDetails";
 import { AgentAvatar } from "../workspace/AgentAvatar";
 import { SessionStatusIcon } from "./SessionStatusIcon";
 import { buildAgentSpaceTree } from "../workspace/agent-space-tree";
@@ -35,20 +35,15 @@ export function WorkspaceRow({
   workspace,
   breadcrumb,
   relationAnomaly,
-  running,
   active,
   deviceName,
   onPick,
-  onRename,
-  onRemove,
-  onTerminate,
   children,
   pick = false,
   density = "auto",
   expanded,
   onExpand,
   childCount = 0,
-  actions = true,
 }: {
   /** Same row identity as the project list, used only to choose a project. */
   pick?: boolean;
@@ -56,30 +51,17 @@ export function WorkspaceRow({
   expanded?: boolean;
   onExpand?(): void;
   childCount?: number;
-  actions?: boolean;
   workspace: WorkspaceInfo;
   breadcrumb: string;
   relationAnomaly: boolean;
-  running: number;
   active: boolean;
   deviceName: string;
   onPick(): void;
-  onRename(name: string): void;
-  onRemove(): Promise<void>;
-  /** Absent when the machine cannot terminate projects. */
-  onTerminate?(resume: boolean): Promise<unknown>;
   children: ReactNode;
 }) {
   const environment = useContext(AgentDetailsEnvironment);
-  const openDetails = () => environment?.onOverview ? environment.onOverview(workspace.id, "details") : setDetails(true);
   const activity = useAgentActivity(workspace.id);
-  const [editing, setEditing] = useState(false);
-  const [menu, setMenu] = useState(false);
-  const [details, setDetails] = useState(false);
-  const [removing, setRemoving] = useState<"remove" | "terminate" | null>(null);
   const terminated = workspace.terminatedAtMs !== undefined;
-  const [removeBusy, setRemoveBusy] = useState(false);
-  const [removeError, setRemoveError] = useState("");
   if (pick) {
     return (
       <li data-density={density} className="entity-row">
@@ -107,43 +89,32 @@ export function WorkspaceRow({
   }
   return (
     <li data-density={density} className="entity-row group relative mb-1">
-      {editing ? (
-        <Rename
-          initial={workspace.name}
-          label="项目名称"
-          onCommit={(name) => {
-            setEditing(false);
-            onRename(name);
-          }}
-          onCancel={() => setEditing(false)}
-        />
-      ) : (
-        <div
-          className={`agent-row-body relative flex min-h-14 w-full items-center gap-1 rounded-md pr-1 text-sm ${active ? "bg-raised text-fg" : "text-fg"}`}
+      <div
+        className={`agent-row-body relative flex min-h-14 w-full items-center gap-1 rounded-md pr-1 text-sm ${active ? "bg-raised text-fg" : "text-fg"}`}
+      >
+        <button
+          type="button"
+          className="entity-main flex min-w-0 flex-1 items-center gap-3 py-2 text-left font-medium hover:text-fg"
+          aria-label={workspace.name}
+          title={`${breadcrumb}\n${workspace.root}`}
+          onClick={onPick}
         >
-          <button
-            type="button"
-            className="entity-main flex min-w-0 flex-1 items-center gap-3 py-2 text-left font-medium hover:text-fg"
-            aria-label={workspace.name}
-            title={`${breadcrumb}\n${workspace.root}`}
-            onClick={onPick}
-          >
-            <EntityAvatar id={workspace.id} name={workspace.name} badge={!activity.error && activity.running && !activity.pending ? <Loader2 aria-label="有执行活动" className="h-3 w-3 animate-spin text-ok" /> : undefined}/>
-            <EntityText title={workspace.name} hint="当前会话及仍有活动的归档会话；待办可进入具体处理位置">
-              {deviceName && <span className="block truncate text-[11px] text-muted">{deviceName}</span>}
-              {terminated && <span className="block truncate text-[11px] text-danger">已终止 · 恢复前不会运行</span>}
-              <span className="truncate">{activity.error ? "会话状态待同步" : activity.partial ? activity.count === undefined ? "展开后读取会话" : `已加载 ${activity.count} 条会话` : activity.count === undefined ? "正在读取会话…" : activity.label || `${relativeTime(activity.recent ?? 0)} · ${activity.count} 个会话`}</span>
-            </EntityText>
-          </button>
-          {!!activity.pending && <button type="button" aria-label={`查看 ${workspace.name} 的 ${activity.pending} 项待办`} title="打开完整待办列表"
-            className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-lg px-2 text-xs text-accent hover:bg-raised"
-            onClick={() => environment?.onOverview ? environment.onOverview(workspace.id, "attention") : onPick()}>
-            <Hand size={14} aria-hidden />{activity.pending}
-          </button>}
-          {!activity.pending && activity.tasks && <button type="button" aria-label={`查看 ${workspace.name} 的任务会话`}
-            className="min-h-11 shrink-0 rounded-lg px-2 text-xs text-accent hover:bg-raised"
-            onClick={() => environment?.onOverview ? environment.onOverview(workspace.id, "activity") : onPick()}>查看任务</button>}
-          <div className="agent-row-actions" data-open={menu || undefined}>
+          <EntityAvatar id={workspace.id} name={workspace.name} badge={!activity.error && activity.running && !activity.pending ? <Loader2 aria-label="有执行活动" className="h-3 w-3 animate-spin text-ok" /> : undefined}/>
+          <EntityText title={workspace.name} hint="当前会话及仍有活动的归档会话；待办可进入具体处理位置">
+            {deviceName && <span className="block truncate text-[11px] text-muted">{deviceName}</span>}
+            {terminated && <span className="block truncate text-[11px] text-danger">已终止 · 恢复前不会运行</span>}
+            <span className="truncate">{activity.error ? "会话状态待同步" : activity.partial ? activity.count === undefined ? "展开后读取会话" : `已加载 ${activity.count} 条会话` : activity.count === undefined ? "正在读取会话…" : activity.label || `${relativeTime(activity.recent ?? 0)} · ${activity.count} 个会话`}</span>
+          </EntityText>
+        </button>
+        {!!activity.pending && <button type="button" aria-label={`查看 ${workspace.name} 的 ${activity.pending} 项待办`} title="打开完整待办列表"
+          className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-lg px-2 text-xs text-accent hover:bg-raised"
+          onClick={() => environment?.onOverview ? environment.onOverview(workspace.id, "attention") : onPick()}>
+          <Hand size={14} aria-hidden />{activity.pending}
+        </button>}
+        {!activity.pending && activity.tasks && <button type="button" aria-label={`查看 ${workspace.name} 的任务会话`}
+          className="min-h-11 shrink-0 rounded-lg px-2 text-xs text-accent hover:bg-raised"
+          onClick={() => environment?.onOverview ? environment.onOverview(workspace.id, "activity") : onPick()}>查看任务</button>}
+        <div className="agent-row-actions">
           {relationAnomaly ? (
             <span className="text-[9px] text-danger" title="Parent 关系异常">
               !
@@ -160,133 +131,8 @@ export function WorkspaceRow({
               <span aria-hidden>{expanded ? "⌃" : "⌄"}</span>
             </button>
           )}
-          {actions && (
-            <button
-              type="button"
-              aria-label={`${workspace.name} 的项目操作`}
-              aria-expanded={menu}
-              className="entity-more flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-sidebar-hover hover:text-fg"
-              onClick={() => setMenu((open) => !open)}
-            >
-              <span aria-hidden>⋯</span>
-            </button>
-          )}
-          </div>
         </div>
-      )}
-      {menu ? (
-        <>
-          <button
-            type="button"
-            aria-label="收起项目操作"
-            className="fixed inset-0 z-40 cursor-default"
-            onClick={() => setMenu(false)}
-          />
-          <div
-            role="menu"
-            className="absolute right-1 top-9 z-50 min-w-28 overflow-hidden rounded-lg border border-line-strong bg-surface py-1 shadow-[0_8px_30px_rgb(0_0_0_/0.35)]"
-          >
-            <button
-              type="button"
-              role="menuitem"
-              className="flex min-h-10 w-full items-center px-3 text-left text-sm text-fg hover:bg-raised md:min-h-0 md:py-1.5 md:text-xs"
-              onClick={() => {
-                setMenu(false);
-                openDetails();
-              }}
-            >
-              详情
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="flex min-h-10 w-full items-center px-3 text-left text-sm text-fg hover:bg-raised md:min-h-0 md:py-1.5 md:text-xs"
-              onClick={() => {
-                setMenu(false);
-                setEditing(true);
-              }}
-            >
-              重命名
-            </button>
-            {onTerminate && (
-              <button
-                type="button"
-                role="menuitem"
-                className="flex min-h-10 w-full items-center px-3 text-left text-sm text-danger hover:bg-raised md:min-h-0 md:py-1.5 md:text-xs"
-                onClick={() => {
-                  setMenu(false);
-                  if (!terminated) { setRemoving("terminate"); return; }
-                  setRemoveError("");
-                  void onTerminate(true).catch(e => setRemoveError(e instanceof Error ? e.message : "恢复失败，请重试"));
-                }}
-              >
-                {terminated ? "恢复运行" : "终止运行"}
-              </button>
-            )}
-            <button
-              type="button"
-              role="menuitem"
-              disabled={running > 0 && !onTerminate}
-              title={
-                running > 0 && !onTerminate
-                  ? "先停止这个项目中正在运行或等待的会话"
-                  : undefined
-              }
-              className="flex min-h-10 w-full items-center px-3 text-left text-sm text-danger hover:bg-raised disabled:cursor-not-allowed disabled:opacity-40 md:min-h-0 md:py-1.5 md:text-xs"
-              onClick={() => {
-                setMenu(false);
-                setRemoving("remove");
-              }}
-            >
-              从列表移除
-            </button>
-          </div>
-        </>
-      ) : null}
-      {details && <AgentDetailsDialog workspace={workspace} deviceName={deviceName} onClose={() => setDetails(false)} />}
-      {!removing && removeError && <p role="alert" className="mx-1 mb-2 text-xs text-danger">{removeError}</p>}
-      {removing ? (
-        <div className="mx-1 mb-2 rounded-lg border border-line-strong bg-surface p-3 text-xs">
-          <p className="font-medium text-fg">
-            {removing === "terminate" ? "终止" : "从列表移除"}「{workspace.name}」及其成员？
-          </p>
-          <p className="mt-1 leading-relaxed text-muted">
-            {removing === "terminate"
-              ? "平台会立即停止其中全部会话、后台进程和定时任务，并取消等待中的提问。恢复之前平台不会在其中运行任何 Agent 或定时任务（未升级的旧版本 GeneHub 除外）；恢复需由你操作或明确要求 Agent 执行。文件和历史会话保留。"
-              : !onTerminate
-                ? "同时移除其下全部成员的列表登记。文件和历史会话不会删除；运行中或等待交互时会阻止移除。"
-                : running > 0
-                  ? `其中 ${running} 个会话正在运行或等待交互：确认后平台会先停止它们，再移除全部成员的列表登记。文件和历史会话保留。`
-                  : "同时移除其下全部成员的列表登记；仍在运行或等待交互的会话会先被平台停止。文件和历史会话保留。"}
-          </p>
-          {removeError && <p role="alert" className="mt-2 text-danger">{removeError}</p>}
-          <div className="mt-3 flex justify-end gap-2">
-            <button
-              type="button"
-              disabled={removeBusy}
-              className="rounded px-2 py-1 text-muted hover:bg-raised disabled:opacity-40"
-              onClick={() => { setRemoving(null); setRemoveError(""); }}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              disabled={removeBusy}
-              className="rounded bg-danger px-2 py-1 text-white disabled:opacity-40"
-              onClick={() => {
-                setRemoveBusy(true);
-                setRemoveError("");
-                const terminate = removing === "terminate";
-                void (terminate && onTerminate ? onTerminate(false) : onRemove()).then(() => setRemoving(null)).catch(e => {
-                  setRemoveError(e instanceof Error ? e.message : terminate ? "终止失败，请重试" : "移除失败，请重试");
-                }).finally(() => setRemoveBusy(false));
-              }}
-            >
-              {removing === "terminate" ? (removeBusy ? "终止中…" : "确认终止") : removeBusy ? "移除中…" : "确认移除"}
-            </button>
-          </div>
-        </div>
-      ) : null}
+      </div>
       {children}
     </li>
   );

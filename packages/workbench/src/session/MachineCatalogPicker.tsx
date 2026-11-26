@@ -327,7 +327,6 @@ export function WorkspaceList({
             workspaces={workspaces}
             selectedId={selectedWorkspaceId}
             density="compact"
-            actions={false}
             query={query}
             onPick={onSelect}
           />

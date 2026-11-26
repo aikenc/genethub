@@ -16,7 +16,7 @@ export function ExpertPicker({ selectedId, onPick, onClose, onCreate, allowedIds
     {onCreate && <button type="button" className="mb-2 min-h-11 rounded-lg bg-accent px-3 text-sm text-white" onClick={onCreate}>新建项目</button>}
     <div className="mb-2 flex items-center gap-2"><div className="min-w-0 flex-1"><ListSearch label="搜索项目" value={query} onChange={setQuery}/></div>{onClose && <button type="button" className="min-h-11 shrink-0 px-3 text-sm" onClick={onClose}>取消</button>}</div>
     {allowNone && <button type="button" className="min-h-11 w-full rounded-lg px-3 text-left text-sm hover:bg-raised" onClick={() => onPick("")}>{noneLabel}</button>}
-    <div className="max-h-64 min-h-0 overflow-y-auto"><AgentList workspaces={workspaces} sessions={sessions} memberIds={allowedIds} selectedId={selectedId} density="comfortable" actions={false} query={query} onPick={onPick} /></div>
+    <div className="max-h-64 min-h-0 overflow-y-auto"><AgentList workspaces={workspaces} sessions={sessions} memberIds={allowedIds} selectedId={selectedId} density="comfortable" query={query} onPick={onPick} /></div>
   </section>;
 }
 

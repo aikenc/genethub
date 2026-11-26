@@ -4,9 +4,7 @@ import { useCatalog, useWorkbench, useWorkspaces } from "../session/store";
 import { useScope } from "../protocol/scopes";
 import type { Host, Endpoint } from "../host";
 import { OpenProject } from "./OpenProject";
-import { AgentAdvancedSettings } from "./AgentAdvancedSettings";
 import { AgentAvatar, AgentAvatarPicker } from "./AgentAvatar";
-import { WorkspaceDetailsDialog } from "./WorkspaceDetailsDialog";
 
 export const AgentDetailsEnvironment = createContext<{ host: Host; endpoint: Endpoint; onCreateExpert?(): void; onOverview?(id: string, surface?: string, child?: boolean): void; workspaceTools?(id: string): ReactNode } | null>(null);
 
@@ -44,7 +42,7 @@ export function AgentDetails({ workspace, deviceName, compact = false }: { works
     <details className="border-t border-line pt-2"><summary className="cursor-pointer py-2 text-sm text-muted">更换头像</summary><AgentAvatarPicker id={workspace.id} /></details>
   </section>;
 }
-/** Root management shared by the expert page and legacy details. */
+/** Root management shared by project detail surfaces. */
 export function ExpertDirectories({ workspace }: { workspace: WorkspaceInfo }) {
   const environment = useContext(AgentDetailsEnvironment);
   const client = useWorkbench(s => s.client);
@@ -60,11 +58,4 @@ export function ExpertDirectories({ workspace }: { workspace: WorkspaceInfo }) {
 }
 function Fact({ label, children }: { label: string; children: ReactNode }) {
   return <div className="grid grid-cols-[5rem_minmax(0,1fr)] gap-3"><dt className="text-muted">{label}</dt><dd className="min-w-0 break-all">{children}</dd></div>;
-}
-export function AgentDetailsDialog({ workspace, deviceName, onClose, onBrowse }: { workspace: WorkspaceInfo; deviceName: string; onClose(): void; onBrowse?(): void }) {
-  return <WorkspaceDetailsDialog title="资料与配置" fullScreenOnMobile onClose={onClose}>
-    <AgentDetails key={workspace.id} workspace={workspace} deviceName={deviceName} />
-    <AgentAdvancedSettings key={workspace.id + ":advanced"} workspace={workspace} />
-    {onBrowse && <button type="button" className="mt-4 min-h-11 w-full rounded-lg bg-accent text-white" onClick={onBrowse}>打开项目面板</button>}
-  </WorkspaceDetailsDialog>;
 }
