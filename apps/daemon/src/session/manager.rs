@@ -6812,39 +6812,29 @@ fn pin_default_model(meta: &mut SessionMeta, catalog: &Catalog) -> bool {
     true
 }
 
+fn repair_runtime_choice<'a>(
+    current: &mut Option<String>,
+    preferred: Option<&'a String>,
+    offered: impl Iterator<Item = &'a String> + Clone,
+) -> bool {
+    let Some(first) = offered.clone().next() else { return false; };
+    let contains = |choice: &String| offered.clone().any(|id| id == choice);
+    if current.as_ref().is_none_or(contains) {
+        return false;
+    }
+    *current = Some(preferred.filter(|id| contains(id)).unwrap_or(first).clone());
+    true
+}
+
 /// Reconcile durable choices with what this Agent offers now.
 /// Catalog-less Agents remain opaque; declared catalogs are authoritative.
 fn normalize_runtime_selection(meta: &mut SessionMeta, catalog: &Catalog) -> bool {
-    let mut changed = false;
-
-    if !catalog.models.is_empty()
-        && meta
-            .model_id
-            .as_ref()
-            .is_some_and(|id| !catalog.models.iter().any(|model| &model.id == id))
-    {
-        changed = true;
-        meta.model_id = catalog
-            .default_model
-            .as_ref()
-            .filter(|id| catalog.models.iter().any(|model| &model.id == *id))
-            .cloned()
-            .or_else(|| catalog.models.first().map(|model| model.id.clone()));
-    }
-    if !catalog.modes.is_empty()
-        && meta
-            .mode_id
-            .as_ref()
-            .is_some_and(|id| !catalog.modes.iter().any(|mode| &mode.id == id))
-    {
-        changed = true;
-        meta.mode_id = catalog
-            .default_mode
-            .as_ref()
-            .filter(|id| catalog.modes.iter().any(|mode| &mode.id == *id))
-            .cloned()
-            .or_else(|| catalog.modes.first().map(|mode| mode.id.clone()));
-    }
+    let mut changed = repair_runtime_choice(
+        &mut meta.model_id, catalog.default_model.as_ref(), catalog.models.iter().map(|model| &model.id),
+    );
+    changed |= repair_runtime_choice(
+        &mut meta.mode_id, catalog.default_mode.as_ref(), catalog.modes.iter().map(|mode| &mode.id),
+    );
 
     if !catalog.models.is_empty() {
         let model = meta
@@ -12856,7 +12846,7 @@ mod tests {
             .runtime_values
             .insert("withdrawn-axis".into(), "on".into());
 
-        let catalog = Catalog {
+        let mut catalog = Catalog {
             models: vec![genehub_proto::ModelInfo {
                 id: "grok-4.6".into(),
                 label: "Grok 4.6".into(),
@@ -12909,6 +12899,11 @@ mod tests {
             Some("max")
         );
         assert!(!session.runtime_values.contains_key("withdrawn-axis"));
+        assert!(!normalize_runtime_selection(&mut session, &catalog));
+        catalog.default_mode = Some("missing-default".into());
+        session.mode_id = Some("withdrawn-other-mode".into());
+        assert!(normalize_runtime_selection(&mut session, &catalog));
+        assert_eq!(session.mode_id.as_deref(), Some("agent"));
     }
 
     #[test]
