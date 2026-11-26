@@ -47,6 +47,7 @@ mod build_support;
 pub use genet_frontdoor::channel;
 pub use genet_frontdoor::fs_lock;
 pub use genet_frontdoor::lifecycle;
+mod locked_file;
 #[cfg(target_family = "wasm")]
 pub mod background_worker;
 pub mod logs;

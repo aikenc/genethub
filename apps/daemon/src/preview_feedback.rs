@@ -918,11 +918,11 @@ pub(crate) async fn handle(
         .write(true)
         .open(&lock_path)?;
     crate::config::restrict_to_owner(&lock_path)?;
-    crate::fs_lock::try_lock_exclusive(&lock_file, &lock_path)?;
-    let _disk_lock = DiskLock {
-        file: lock_file,
-        path: lock_path,
-    };
+    let _disk_lock = crate::locked_file::LockedFile::take(
+        lock_file,
+        lock_path,
+        crate::fs_lock::try_lock_exclusive,
+    )?;
     let independent = matches!(&request.operation, Op::ShareStatic { .. });
     match request.operation {
         Op::Source { path } => {
@@ -1306,15 +1306,5 @@ pub(crate) async fn handle(
             save(&dir.join("draft.json"), &draft)?;
             Ok(Out::Draft(Box::new(draft.data)))
         }
-    }
-}
-
-struct DiskLock {
-    file: fs::File,
-    path: PathBuf,
-}
-impl Drop for DiskLock {
-    fn drop(&mut self) {
-        let _ = crate::fs_lock::unlock(&self.file, &self.path);
     }
 }

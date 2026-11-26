@@ -44,16 +44,7 @@ fn operation_lock(state: &Shared, path: &Path) -> Result<std::sync::Arc<tokio::s
     locks.insert(path.to_path_buf(), std::sync::Arc::downgrade(&lock));
     Ok(lock)
 }
-struct OperationFileLock {
-    file: std::fs::File,
-    path: std::path::PathBuf,
-}
-impl Drop for OperationFileLock {
-    fn drop(&mut self) {
-        let _ = crate::fs_lock::unlock(&self.file, &self.path);
-    }
-}
-fn file_lock(path: &Path) -> Result<OperationFileLock> {
+fn file_lock(path: &Path) -> Result<crate::locked_file::LockedFile> {
     let path = path.with_extension("lock");
     std::fs::create_dir_all(path.parent().expect("operation directory"))?;
     let file = std::fs::OpenOptions::new()
@@ -63,12 +54,11 @@ fn file_lock(path: &Path) -> Result<OperationFileLock> {
         .truncate(false)
         .open(&path)?;
     crate::config::restrict_to_owner(&path)?;
-    crate::fs_lock::try_lock_exclusive(&file, &path).map_err(|_| {
+    crate::locked_file::LockedFile::take(file, path, crate::fs_lock::try_lock_exclusive).map_err(|_| {
         anyhow!(
             "provider operation is active on another daemon; inspect its receipt before retrying"
         )
-    })?;
-    Ok(OperationFileLock { file, path })
+    })
 }
 
 fn now() -> i64 {

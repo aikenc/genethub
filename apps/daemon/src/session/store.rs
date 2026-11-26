@@ -41,6 +41,7 @@ use sha2::{Digest, Sha256};
 use super::rounds::{self, RoundRecord};
 use crate::adapter::PersistHandle;
 use crate::dataplane::object_versions::{continuation, ChangePage, ObjectRows, ObjectWindow};
+use crate::locked_file::LockedFile;
 
 #[derive(Debug)]
 pub struct SessionWriteContended {
@@ -640,32 +641,25 @@ const WRITER_LOCK: &str = "writer.lock";
 /// the kernel lock decides, and this file is merely the label on it.
 const WRITER_NAME: &str = "writer";
 
-/// Own both halves of a WASI lock: dropping File alone leaves the Host's
-/// path-addressed handle alive. Release on every owner removal and final drop.
-struct SessionLock {
-    file: File,
+fn claim_file(
     path: PathBuf,
-}
-
-impl SessionLock {
-    fn acquire(
-        path: PathBuf,
-        lock: fn(&File, &Path) -> std::io::Result<()>,
-        contended: impl FnOnce() -> anyhow::Error,
-    ) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        match lock(&file, &path) {
-            Ok(()) => Ok(Self { file, path }),
-            Err(error) if crate::lifecycle::lock_contended(&error) => Err(contended()),
-            Err(error) => Err(error).with_context(|| format!("locking {}", path.display())),
+    lock: fn(&File, &Path) -> std::io::Result<()>,
+    contended: impl FnOnce() -> anyhow::Error,
+) -> Result<LockedFile> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    LockedFile::take(file, path.clone(), lock).map_err(|error| {
+        if crate::lifecycle::lock_contended(&error) {
+            contended()
+        } else {
+            anyhow::Error::from(error).context(format!("locking {}", path.display()))
         }
-    }
+    })
 }
 
 fn lock_holder(path: &Path, fallback: &str) -> String {
@@ -676,22 +670,14 @@ fn lock_holder(path: &Path, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_owned())
 }
 
-impl Drop for SessionLock {
-    fn drop(&mut self) {
-        if let Err(error) = crate::fs_lock::unlock(&self.file, &self.path) {
-            tracing::warn!(%error, "could not release session home lock");
-        }
-    }
-}
-
 /// A registered workspace: where it is, and whether this daemon may write it.
 #[derive(Default)]
 struct Home {
     /// Shared compatibility lock excluding older workspace-locking builds.
-    compatibility: Option<SessionLock>,
+    compatibility: Option<LockedFile>,
     /// One write lock per session. Different channels may write different
     /// conversations in the same workspace at the same time.
-    writers: BTreeMap<String, SessionLock>,
+    writers: BTreeMap<String, LockedFile>,
 }
 
 #[derive(Default)]
@@ -878,7 +864,7 @@ impl WorkspaceHomes {
             if home.compatibility.is_some() {
                 return Ok(());
             }
-            home.compatibility = Some(SessionLock::acquire(
+            home.compatibility = Some(claim_file(
                 home_dir.join(LEGACY_OWNER_LOCK),
                 crate::fs_lock::try_lock_shared,
                 || {
@@ -913,7 +899,7 @@ impl WorkspaceHomes {
             if home.writers.contains_key(session_id) {
                 return Ok(());
             }
-            let writer = SessionLock::acquire(
+            let writer = claim_file(
                 session_dir.join(WRITER_LOCK),
                 crate::fs_lock::try_lock_exclusive,
                 || {

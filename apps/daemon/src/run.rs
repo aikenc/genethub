@@ -55,7 +55,7 @@ pub async fn run() -> Result<Exit> {
         pid = crate::host_pid::current(),
         "daemon diagnostic context"
     );
-    let _lock = SingleInstance::acquire(&paths)?;
+    let _lock = take_instance_lock(&paths)?;
 
     let daemon = Daemon::start(paths).await?;
     // Printed on stdout so the desktop shell can read the endpoint without
@@ -237,70 +237,50 @@ fn write_lock_pid(file: &mut std::fs::File) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// A lock file holding the current pid.
-///
-/// Two daemons on one data directory would fight over session files and both
-/// publish an endpoint, leaving clients connecting to whichever won the race.
-struct SingleInstance {
-    file: Option<std::fs::File>,
-    path: std::path::PathBuf,
-}
-
-impl SingleInstance {
-    fn acquire(paths: &Paths) -> Result<Self> {
-        let path = paths.lock_file();
-        let mut options = fs::OpenOptions::new();
-        options.create(true).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        crate::config::restrict_to_owner(&path)?;
-        if let Err(error) = crate::fs_lock::try_lock_exclusive(&file, &path) {
+/// The daemon retains the lock on one permanent inode for its whole lifetime.
+fn take_instance_lock(paths: &Paths) -> Result<crate::locked_file::LockedFile> {
+    let path = paths.lock_file();
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    crate::config::restrict_to_owner(&path)?;
+    let mut locked = match crate::locked_file::LockedFile::take(
+        file,
+        path.clone(),
+        crate::fs_lock::try_lock_exclusive,
+    ) {
+        Ok(locked) => locked,
+        Err(error) if crate::lifecycle::lock_contended(&error) => {
             let owner = crate::lifecycle::lock_pid(paths)
                 .map(|pid| format!(" (pid {pid})"))
                 .unwrap_or_default();
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                anyhow::bail!("another daemon is already running{owner}; stop it first");
-            }
-            return Err(error).with_context(|| format!("locking {}", path.display()));
+            anyhow::bail!("another daemon is already running{owner}; stop it first");
         }
-        // File contents are for human/CLI diagnostics only. The kernel-held
-        // lock is the authority: it is released on crash and cannot suffer pid
-        // reuse or the check-then-write race of the former pid probe.
-        //
-        // On WASI the host holds the lock on a second handle. Windows
-        // `LockFileEx` is mandatory, so `set_len` / `write` through the guest
-        // fd fails there as a bare `I/O error (os error 29)`; that must not
-        // abort first start, so the guest write is best-effort. Where the
-        // lock is advisory (Unix) the write lands and the CLI can name the
-        // daemon's pid; where it is refused the content stays empty and the
-        // kernel lock remains the running signal.
-        #[cfg(not(target_family = "wasm"))]
-        write_lock_pid(&mut file)?;
-        #[cfg(target_family = "wasm")]
-        let _ = write_lock_pid(&mut file);
-        Ok(SingleInstance {
-            file: Some(file),
-            path,
-        })
-    }
-}
-
-impl Drop for SingleInstance {
-    fn drop(&mut self) {
-        if let Some(file) = self.file.take() {
-            let _ = crate::fs_lock::unlock(&file, &self.path);
-            drop(file);
-        }
-        // Keep the inode permanently. Unlinking after unlock lets another
-        // process lock the old inode while a third creates and locks a new file
-        // at the same path, producing two live daemons.
-    }
+        Err(error) => return Err(error).with_context(|| format!("locking {}", path.display())),
+    };
+    // File contents are for human/CLI diagnostics only. The kernel-held
+    // lock is the authority: it is released on crash and cannot suffer pid
+    // reuse or the check-then-write race of the former pid probe.
+    //
+    // On WASI the host holds the lock on a second handle. Windows
+    // `LockFileEx` is mandatory, so `set_len` / `write` through the guest
+    // fd fails there as a bare `I/O error (os error 29)`; that must not
+    // abort first start, so the guest write is best-effort. Where the
+    // lock is advisory (Unix) the write lands and the CLI can name the
+    // daemon's pid; where it is refused the content stays empty and the
+    // kernel lock remains the running signal.
+    #[cfg(not(target_family = "wasm"))]
+    write_lock_pid(&mut locked.file)?;
+    #[cfg(target_family = "wasm")]
+    let _ = write_lock_pid(&mut locked.file);
+    Ok(locked)
 }
 
 #[cfg(test)]
@@ -313,8 +293,8 @@ mod instance_tests {
         let paths = Paths::new(dir.path());
         paths.ensure().unwrap();
 
-        let first = SingleInstance::acquire(&paths).unwrap();
-        assert!(SingleInstance::acquire(&paths).is_err());
+        let first = take_instance_lock(&paths).unwrap();
+        assert!(take_instance_lock(&paths).is_err());
         #[cfg(unix)]
         let inode = {
             use std::os::unix::fs::MetadataExt;
@@ -327,8 +307,8 @@ mod instance_tests {
         // different live process. With the kernel lock released, it must not
         // block recovery or authorize killing that process.
         std::fs::write(paths.lock_file(), crate::host_pid::current().to_string()).unwrap();
-        let recovered = SingleInstance::acquire(&paths).unwrap();
-        assert!(SingleInstance::acquire(&paths).is_err());
+        let recovered = take_instance_lock(&paths).unwrap();
+        assert!(take_instance_lock(&paths).is_err());
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
