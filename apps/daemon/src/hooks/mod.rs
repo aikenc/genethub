@@ -99,7 +99,7 @@ const HOOK_RECONCILIATION: Duration = Duration::from_secs(120);
 struct Registered {
     observer: Option<crate::fs_observe::FileObservation>,
     reconcile_at: std::time::Instant,
-    entries: Vec<file::Entry>,
+    entries: Arc<[file::Entry]>,
 }
 
 #[derive(Default)]
@@ -224,11 +224,9 @@ impl Hooks {
         state: Weak<crate::state::AppState>,
         notifications: bool,
     ) {
-        let Some(entries) = self.registered_hooks(workspace_id, project_root, notifications) else {
-            return;
-        };
+        let entries = self.registered_hooks(workspace_id, project_root, notifications);
         let now = Instant::now();
-        for entry in entries {
+        for entry in entries.iter() {
             let file::Entry::Valid { id, spec } = entry else {
                 continue;
             };
@@ -244,7 +242,7 @@ impl Hooks {
             let stop = {
                 let mut runs = self.runs.lock().expect("never poisoned");
                 let run = runs.entry(key.clone()).or_default();
-                if !due(now, run, &spec) {
+                if !due(now, run, spec) {
                     continue;
                 }
                 let (signal, stop) = watch::channel(false);
@@ -275,7 +273,7 @@ impl Hooks {
                     hooks.runs.lock().expect("never poisoned").remove(&key);
                     return;
                 }
-                hooks.run(key, id, root, python, stop).await;
+                hooks.run(key, root, python, stop).await;
             });
         }
     }
@@ -286,7 +284,7 @@ impl Hooks {
         workspace_id: &str,
         project_root: &Path,
         notifications: bool,
-    ) -> Option<Vec<file::Entry>> {
+    ) -> Arc<[file::Entry]> {
         let now = std::time::Instant::now();
         let key = (workspace_id.to_string(), project_root.to_path_buf());
         let directory = hooks_dir(project_root);
@@ -297,7 +295,7 @@ impl Hooks {
             Registered {
                 observer: None,
                 reconcile_at: now,
-                entries: Vec::new(),
+                entries: Arc::from([]),
             }
         });
         if let Some(observer) = known.observer.as_mut().filter(|_| notifications) {
@@ -320,15 +318,15 @@ impl Hooks {
                     }
                 };
             }
-            known.entries = file::snapshot(&directory);
+            known.entries = file::snapshot(&directory).into();
             known.reconcile_at = now + HOOK_RECONCILIATION;
             let entries = known.entries.clone();
             drop(registered);
             let present = entries.iter().map(|entry| entry.id().to_owned()).collect();
             self.forget_project(workspace_id, project_root, &present);
-            return (!entries.is_empty()).then_some(entries);
+            return entries;
         }
-        (!known.entries.is_empty()).then(|| known.entries.clone())
+        known.entries.clone()
     }
 
     fn retain_registrations(&self, roster: &[(String, PathBuf)]) {
@@ -365,14 +363,14 @@ impl Hooks {
     async fn run(
         self: Arc<Self>,
         key: Key,
-        id: String,
         project_root: PathBuf,
         python: Option<PathBuf>,
         mut stop: watch::Receiver<bool>,
     ) {
         // The task may have yielded after tick_project. Revalidate membership
         // and the current file before acquiring project execution ownership.
-        let Some(spec) = file::enabled(&hooks_dir(&project_root), &id) else {
+        let id = &key.1;
+        let Some(spec) = file::enabled(&hooks_dir(&project_root), id) else {
             if let Some(run) = self.runs.lock().expect("never poisoned").get_mut(&key) {
                 run.release();
             }
@@ -457,7 +455,7 @@ impl Hooks {
                 if let Some(run) = runs.get_mut(&key) {
                     run.release();
                     if recovered_completion {
-                        if let Some(shared) = read_status_file(&directory).get(&id) {
+                        if let Some(shared) = read_status_file(&directory).get(id) {
                             run.status.runs = run.status.runs.max(shared.runs);
                             run.status.last_started_at_ms = shared.last_started_at_ms;
                             run.status.consecutive_failures = shared.consecutive_failures;
@@ -489,7 +487,7 @@ impl Hooks {
         {
             let mut runs = self.runs.lock().expect("never poisoned");
             if let Some(run) = runs.get_mut(&key) {
-                if let Some(shared) = read_status_file(&directory).get(&id) {
+                if let Some(shared) = read_status_file(&directory).get(id) {
                     run.status.runs = run.status.runs.max(shared.runs);
                     run.status.consecutive_failures = shared.consecutive_failures;
                 }
@@ -504,7 +502,7 @@ impl Hooks {
         let outcome = tokio::select! {
             biased;
             _ = stop.wait_for(|requested| *requested) => Outcome::failed("ended because the user terminated the project".into()),
-            outcome = self.execute(&id, &spec, &project_root, python.as_deref()) => outcome,
+            outcome = self.execute(id, &spec, &project_root, python.as_deref()) => outcome,
         };
         let finished = Instant::now();
         let mut runs = self.runs.lock().expect("never poisoned");
@@ -979,23 +977,25 @@ mod tests {
     fn the_hook_registry_reconciles_when_due() {
         let root = tempfile::tempdir().unwrap();
         let hooks = Hooks::new(None);
-        assert!(hooks.registered_hooks("w", root.path(), true).is_none());
+        assert!(hooks.registered_hooks("w", root.path(), true).is_empty());
 
         let directory = hooks_dir(root.path());
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("team.genet.json"), HOOK).unwrap();
         come_due(&hooks);
-        let entries = hooks.registered_hooks("w", root.path(), true).unwrap();
+        let entries = hooks.registered_hooks("w", root.path(), true);
         assert_eq!(enabled(&entries), vec![true]);
+        let unchanged = hooks.registered_hooks("w", root.path(), false);
+        assert!(Arc::ptr_eq(&entries, &unchanged));
 
         let disabled = HOOK.replace("\"exec\"", "\"enabled\":false,\"exec\"");
         std::fs::write(directory.join("team.genet.json"), disabled).unwrap();
         come_due(&hooks);
-        let entries = hooks.registered_hooks("w", root.path(), true).unwrap();
+        let entries = hooks.registered_hooks("w", root.path(), true);
         assert_eq!(enabled(&entries), vec![false], "an in-place edit is seen");
 
         std::fs::remove_file(directory.join("team.genet.json")).unwrap();
         come_due(&hooks);
-        assert!(hooks.registered_hooks("w", root.path(), true).is_none());
+        assert!(hooks.registered_hooks("w", root.path(), true).is_empty());
     }
 }
