@@ -1,6 +1,6 @@
 import { act } from "../../framework/drivers/client.ts";
 import { knownScopeObjects, observeScope } from "../../framework/drivers/client.ts";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { WebSocket } from "ws";
 import { MachineConnections, MachineSummaryDirectory, readWorkspaceHistory, type Target, type WebSocketLike } from "@genehub/workbench/client";
@@ -81,17 +81,11 @@ defineSpecialty({
   let stopCatalog = () => {};
   try {
     const first = nodes[0]!;
-    const sessionId = await t.flows.main.createBuiltinSession(first.client, first.workspaceId);
-    await t.flows.main.createBuiltinSession(nodes[1]!.client, nodes[1]!.workspaceId);
-    const sessions = join(first.workspaceRoot, ".genethub", "sessions");
-    const example = JSON.parse(readFileSync(join(sessions, sessionId, "meta.json"), "utf8"));
-    const oldest = "s_retired_page_0";
-    for (let i = 0; i < 102; i++) {
-      const id = `s_retired_page_${i}`;
-      const directory = join(sessions, id);
-      mkdirSync(directory, { recursive: true });
-      writeFileSync(join(directory, "meta.json"), JSON.stringify({ ...example, id, createdAtMs: i, updatedAtMs: i }));
+    const oldest = await t.flows.main.createBuiltinSession(first.client, first.workspaceId);
+    for (let index = 0; index < 102; index++) {
+      await t.flows.main.createBuiltinSession(first.client, first.workspaceId);
     }
+    await t.flows.main.createBuiltinSession(nodes[1]!.client, nodes[1]!.workspaceId);
     const targets = targetsOf(nodes);
     let closes = 0;
     pool = new MachineConnections({ targets: async () => targets, openTarget: async id => ({ ...daemonEndpoint(nodes[Number(id)]!.daemon), via: "loopback", label: id }) }, {
