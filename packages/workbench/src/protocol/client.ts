@@ -8,7 +8,6 @@ import type {
   HelloResult,
   LiveOpen,
   SessionSnapshot,
-  PeerWelcome,
   ProtocolError,
   NativeAction,
   SessionEvent,
@@ -30,6 +29,7 @@ import {
   collectBody,
   readMessages,
   openRtcDataLink,
+  decodePeerWelcome,
   preparePeerHandshake,
   type DataStream,
   type FabricDataLink,
@@ -1027,11 +1027,11 @@ export class Client {
       socket,
       this.options.helloTimeoutMs ?? 10_000,
     );
-    socket.send(encoder.encode(JSON.stringify(prepared.hello)));
+    socket.send(prepared.helloBytes);
     const welcomeWire = await welcomeBytes;
-    let welcome: PeerWelcome;
+    let welcome: ReturnType<typeof decodePeerWelcome>;
     try {
-      welcome = JSON.parse(decoder.decode(welcomeWire)) as PeerWelcome;
+      welcome = decodePeerWelcome(welcomeWire);
     } catch (cause) {
       throw new PeerAuthenticationError("the daemon returned an invalid peer welcome", { cause });
     }

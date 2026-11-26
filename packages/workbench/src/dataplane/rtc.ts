@@ -1,7 +1,6 @@
 import { raceDeadline } from "./deferred";
 import { MessageRecordCarrier } from "./record-inbox";
 import type {
-  PeerWelcome,
   RtcNegotiationRequest,
   RtcNegotiationResponse,
 } from "@genehub/proto";
@@ -10,7 +9,7 @@ import type { ConnectionPolicy } from "./frame";
 import { DataEndpoint, type RecordCarrier } from "./endpoint";
 import { collectBody } from "./exchange";
 import { DATA_PLANE_VERSION, DataReset, MAX_DATA_FRAME_BYTES } from "./frame";
-import { preparePeerHandshake } from "./handshake";
+import { decodePeerWelcome, preparePeerHandshake } from "./handshake";
 import { binaryMessage } from "./websocket";
 
 const SIGNAL_LIMIT = 64 * 1024;
@@ -189,13 +188,9 @@ export async function openRtcDataLink(
       secret: answer.secret,
     });
     welcome = nextDataChannelMessage(channel);
-    channel.send(new TextEncoder().encode(JSON.stringify(prepared.hello)));
-    const welcomeValue = JSON.parse(
-      new TextDecoder("utf-8", { fatal: true }).decode(
-        await withDeadline(welcome, 10_000, "RTC E2EE handshake timed out").catch(fail),
-      ),
-    ) as PeerWelcome;
-    const handshake = await prepared.complete(welcomeValue);
+    channel.send(prepared.helloBytes);
+    const welcomeBytes = await withDeadline(welcome, 10_000, "RTC E2EE handshake timed out").catch(fail);
+    const handshake = await prepared.complete(decodePeerWelcome(welcomeBytes));
     finishStage("handshake");
     onDiagnostic?.({
       diagnosticId: diagnosticId ?? null,

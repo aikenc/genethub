@@ -1,3 +1,4 @@
+import type { PeerHello } from "@genehub/proto";
 import { describe, expect, it } from "vitest";
 
 import { channelServerProof } from "../devices/proof";
@@ -9,7 +10,8 @@ const SERVER_NONCE = "ffeeddccbbaa99887766554433221100";
 
 async function welcome() {
   const prepared = await preparePeerHandshake({ kind: "loopback", secret: SECRET });
-  const auth = prepared.hello.auth;
+  const hello = JSON.parse(new TextDecoder().decode(prepared.helloBytes)) as PeerHello;
+  const { auth } = hello;
   if (auth.type !== "loopback") throw new Error("unexpected auth kind");
   const proof = await channelServerProof(
     SECRET,
@@ -18,7 +20,7 @@ async function welcome() {
     SERVER_NONCE,
   );
   return {
-    prepared,
+    prepared, hello,
     value: {
       version: DATA_PLANE_VERSION,
       serverNonce: SERVER_NONCE,
@@ -34,7 +36,7 @@ describe("the strict peer authentication handshake", () => {
   });
   it("sends only identity and RTC capability, without a receive allowance", async () => {
     const fixture = await welcome();
-    expect(Object.keys(fixture.prepared.hello).sort()).toEqual(["auth", "clientName", "rtcSupported", "version"]);
+    expect(Object.keys(fixture.hello).sort()).toEqual(["auth", "clientName", "rtcSupported", "version"]);
   });
   it("authenticates the expected peer and derives its record key", async () => {
     const fixture = await welcome();

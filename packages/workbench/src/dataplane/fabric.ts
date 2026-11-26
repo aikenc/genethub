@@ -1,5 +1,4 @@
 import { MessageRecordCarrier } from "./record-inbox";
-import type { PeerWelcome } from "@genehub/proto";
 
 import {
   FabricEndpoint,
@@ -10,10 +9,8 @@ import {
 } from "../fabric";
 import { DataEndpoint, type DataEndpointOptions, type RecordCarrier } from "./endpoint";
 import { MAX_DATA_FRAME_BYTES } from "./frame";
-import { preparePeerHandshake, type PeerCredential } from "./handshake";
-
-const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true });
+import { raceDeadline } from "./deferred";
+import { decodePeerWelcome, preparePeerHandshake, type PeerCredential } from "./handshake";
 
 export interface FabricDataLink {
   endpoint: DataEndpoint;
@@ -49,14 +46,12 @@ export async function openFabricDataLink(options: {
       clientName: options.clientName,
       rtcSupported: options.rtcSupported,
     });
-    const hello = encoder.encode(JSON.stringify(prepared.hello));
-    const stream = fabric.open(options.routeTicket, hello);
-    const welcomeBytes = await deadline(stream.accepted, 10_000, "Fabric peer handshake timed out");
+    const stream = fabric.open(options.routeTicket, prepared.helloBytes);
+    const welcomeBytes = await raceDeadline(stream.accepted, 10_000, () => new Error("Fabric peer handshake timed out"));
     if (welcomeBytes.byteLength === 0 || welcomeBytes.byteLength > 8 * 1024) {
       throw new Error("the daemon returned an invalid Fabric peer welcome");
     }
-    const welcome = JSON.parse(decoder.decode(welcomeBytes)) as PeerWelcome;
-    const handshake = await prepared.complete(welcome);
+    const handshake = await prepared.complete(decodePeerWelcome(welcomeBytes));
     if (options.signal?.aborted) throw new Error("Fabric admission cancelled");
     const carrier = new FabricRecordCarrier(fabric, stream);
     const endpoint = new DataEndpoint({
@@ -117,20 +112,4 @@ class FabricRecordCarrier extends MessageRecordCarrier implements RecordCarrier 
     }
     this.fabric.close();
   }
-}
-
-function deadline<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error: unknown) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
-  });
 }

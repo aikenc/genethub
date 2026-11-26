@@ -11,6 +11,14 @@ import {
 } from "../devices/proof";
 import { DATA_PLANE_VERSION } from "./frame";
 
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+export function decodePeerWelcome(bytes: Uint8Array): PeerWelcome {
+  return JSON.parse(decoder.decode(bytes)) as PeerWelcome;
+}
+
+
 export type PeerCredential =
   | { kind: "loopback"; secret: string }
   | { kind: "device"; deviceId: string; secret: string }
@@ -18,7 +26,7 @@ export type PeerCredential =
   | { kind: "invite"; inviteId: string; secret: string };
 
 export interface PreparedPeerHandshake {
-  hello: PeerHello;
+  helloBytes: Uint8Array<ArrayBuffer>;
   complete(welcome: PeerWelcome): Promise<PeerHandshakeResult>;
 }
 
@@ -42,7 +50,7 @@ export async function preparePeerHandshake(
     rtcSupported: options.rtcSupported ?? supportsRtc(),
   };
   return {
-    hello,
+    helloBytes: encoder.encode(JSON.stringify(hello)),
     async complete(welcome) {
       if (
         Object.keys(welcome).some(key => !["version", "serverNonce", "proof"].includes(key)) ||
