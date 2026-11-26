@@ -46,7 +46,7 @@ mod tests {
         // implementation detail. Failing here is the prompt to also ship the
         // refusal path and say which peers are being cut off.
         //
-        assert_eq!(WEB_PROTOCOL_VERSION, 67);
+        assert_eq!(WEB_PROTOCOL_VERSION, 68);
         assert_eq!(DATA_PLANE_VERSION, 4);
     }
 
