@@ -252,6 +252,26 @@ describe("what the user sees in a session", () => {
     expect(screen.getByText("正在写下一答")).toBeInTheDocument();
   });
 
+  it("shows a confirmed answer once while its round layer is still pending", () => {
+    const state = showRounds({
+      ...emptyTimeline(),
+      items: [
+        { type: "userMessage", id: "u1", text: "核对回复", attachments: [] },
+        { type: "assistantMessage", id: "a1", text: "这是唯一的已确认回复。" },
+      ],
+    }, {
+      rounds: [{
+        roundId: "r1", userItemId: "u1", startedAtMs: 1, endedAtMs: 2,
+        outcome: "completed", trunkCount: 0,
+      }],
+      roundLayers: {},
+    });
+
+    render(<TimelineView state={state} />);
+    expect(screen.getAllByText("这是唯一的已确认回复。")).toHaveLength(1);
+    expect(screen.getByText("核对回复")).toBeInTheDocument();
+  });
+
   it("freezes the previous running trunk after a later user message and keeps the new reply inside a process card", () => {
     const now = Date.now();
     const round = {

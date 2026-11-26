@@ -350,10 +350,15 @@ export function TimelineView({
     const liveTurn = index === turns.length - 1 && Boolean(state.activeTurn) && !turn.stats;
     const processItems = turn.items.filter(isProcessItem);
     // The provisional card owns process items until the daemon confirms a layer.
+    const requestTurn = isRequestTurn(turn);
     const provisional = startedRounds.length === 0 && !layerReady &&
-      isRequestTurn(turn) && (liveTurn || processItems.length > 0);
-    const narrative = turnNarrativeItems(turn, Boolean(round), layerReady, absorbedCompactions)
-      .filter(item => !provisional || item.type !== "compaction");
+      requestTurn && (liveTurn || processItems.length > 0);
+    // The final answer has its own position below the process cards.
+    const narrative = turn.items.filter(item =>
+      item.id !== view.finalAssistant?.id &&
+      (!requestTurn && !layerReady || !isProcessItem(item)) &&
+      (item.type !== "assistantMessage" || !layerReady) &&
+      (item.type !== "compaction" || !provisional && (!layerReady || !absorbedCompactions.has(item.id))));
     return { ...view, key: turnSectionKey(turn, index), liveTurn, processItems, provisional, narrative };
   });
   const selectableByTurn = visibleTurns.map(({ narrative, finalAssistant }) => {
@@ -1312,23 +1317,6 @@ function provisionalProcessTitle(items: TimelineItem[], live: boolean): string {
   const firstTool = items.find((item) => item.type === "toolCall");
   if (firstTool?.type === "toolCall") return processRowOverview(firstTool);
   return live ? "进行中" : "工作过程";
-}
-
-/**
- * What a turn paints as its narrative flow. Process items live in the process
- * card (provisional or daemon-grouped). When the official layer is ready, all
- * but the final assistant message collapse into it as well.
- */
-function turnNarrativeItems(
-  turn: TurnBlock,
-  hasRound: boolean,
-  layerReady: boolean,
-  absorbedCompactions: ReadonlySet<string> = new Set(),
-): TimelineItem[] {
-  if (!layerReady && !isRequestTurn(turn)) return turn.items;
-  return turn.items.filter(item => !isProcessItem(item) && (!layerReady ||
-    ((!hasRound || item.type !== "assistantMessage") &&
-      (item.type !== "compaction" || !absorbedCompactions.has(item.id)))));
 }
 
 function turnBlocks(items: TimelineItem[]) {
