@@ -1104,7 +1104,6 @@ enum Look {
 #[derive(Clone)]
 struct HomeLooked {
     sessions: PathBuf,
-    scopes: Vec<String>,
     seen: HomeSeen,
     listing_changed: bool,
     /// A deleted session's files are still waiting for their writer.
@@ -1287,7 +1286,6 @@ impl PageCatalog {
         let observation_revision = self.observation_revision;
         let HomeLooked {
             sessions,
-            scopes,
             mut seen,
             listing_changed,
             reap_pending,
@@ -1300,6 +1298,7 @@ impl PageCatalog {
             .get(&sessions)
             .is_none_or(|known| known.seen.owners != seen.owners);
         let listing_error = seen.error().map(str::to_owned);
+        let scopes: Vec<_> = seen.owners.iter().map(|(id, _, _)| id.clone()).collect();
         if fresh && listing_error.is_some() {
             // A partial listing cannot establish the new owners' complete
             // view. Keep the next sweep eligible for fresh reconciliation.
@@ -2466,7 +2465,6 @@ impl Store {
     ) -> HomeLooked {
         use crate::fs_stamp::settled;
         counts.homes += 1;
-        let scopes: Vec<String> = plan.projects.iter().map(|(id, _)| id.clone()).collect();
         let fresh = plan.prior.is_none();
         let mut seen = plan.prior.unwrap_or_default();
         let mut entries = plan.entries;
@@ -2512,7 +2510,6 @@ impl Store {
             }
         }
         let mut listing_changed = false;
-        let mut added = Vec::new();
         let (listed, tombstones_looked) = (plan.list, plan.tombstones);
         if plan.list && seen.tombstones.error.is_none() {
             if let Some((listed, changed)) = seen.listing.observe(&plan.sessions, fresh, true, budget, counts).await {
@@ -2529,7 +2526,7 @@ impl Store {
                     let known = entries.contains_key(&name);
                     listing_changed |= !known;
                     if fresh || !known {
-                        added.push((name, Some((None, false))));
+                        entries.insert(name, Some((None, false)));
                     }
                 }
             }
@@ -2537,7 +2534,7 @@ impl Store {
         if seen.tombstones.error.is_some() {
             entries.clear();
         }
-        for (name, probe) in entries.into_iter().chain(added) {
+        for (name, probe) in entries {
             let Some((prior, trusted)) = probe else { continue; };
             counts.checkpoint(budget).await;
             let path = plan.sessions.join(&name).join("meta.json");
@@ -2581,7 +2578,6 @@ impl Store {
         }
         HomeLooked {
             sessions: plan.sessions,
-            scopes,
             seen,
             listing_changed,
             reap_pending,
