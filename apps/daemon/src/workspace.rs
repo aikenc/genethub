@@ -967,40 +967,36 @@ impl Workspaces {
     /// and, when it is a Space with child Spaces under `<dir>/spaces/*`, opens
     /// and links those child Spaces too so its Squad is immediately complete.
     pub async fn open_with_children(&self, root: &Path) -> Result<WorkspaceInfo> {
-        let info = self.open(root, None).await?;
-        let children = crate::space_descriptor::discover_children(
-            Self::descriptor_dir(&info),
-            &self.descriptors,
-        )
-        .await;
-        if children.is_empty() {
-            return Ok(info);
-        }
-        self.register_forest(&children, Some(&info.id), &mut ScanReport::default())
-            .await;
-        let config = self.config.read().await;
-        Ok(workspace_entry(&config, &info.id)
-            .map(|entry| self.describe_with_space(entry, &config))
-            .unwrap_or(info))
+        self.open_project(root, None, true).await
     }
 
-    /// Registers a root, or returns the existing entry if it is already known.
-    ///
-    /// Opening the same folder twice is a normal thing for a user to do and
-    /// should not produce two entries pointing at one directory.
+    /// Registers a root, reusing its persisted identity if already known.
     pub async fn open(&self, root: &Path, name: Option<String>) -> Result<WorkspaceInfo> {
+        self.open_project(root, name, false).await
+    }
+
+    async fn open_project(&self, root: &Path, name: Option<String>, with_children: bool) -> Result<WorkspaceInfo> {
         let (candidate, name) = self.open_candidate(root, name).await?;
-        let mut config = self.config.write().await;
-        let mut next = config.clone();
-        let (entry, changed) = stage_candidate(&mut next, candidate, name, true)
-            .expect("explicitly opening a project restores it");
-        if changed {
-            self.confirm_projects(&mut config, next, [&entry])?;
+        let entry = {
+            let mut config = self.config.write().await;
+            let mut next = config.clone();
+            let (entry, changed) = stage_candidate(&mut next, candidate, name, true)
+                .expect("explicitly opening a project restores it");
+            if changed { self.confirm_projects(&mut config, next, [&entry])?; }
+            entry
+        };
+        if with_children {
+            let directory = Self::workspace_descriptor_dir(&entry.root, entry.workspace_file.as_deref());
+            let children = crate::space_descriptor::discover_children(directory, &self.descriptors).await;
+            if !children.is_empty() {
+                self.register_forest(&children, Some(&entry.id), &mut ScanReport::default()).await;
+            }
         }
-        let mut info = self.describe_with_space(&entry, &config);
+        let config = self.config.read().await;
+        let entry = workspace_entry(&config, &entry.id).unwrap_or(&entry);
+        let mut info = self.describe_with_space(entry, &config);
         drop(config);
-        // Another channel may have terminated it since the last scan. Only
-        // the scan records that, because it is also what stops the project.
+        // Showing the marker now still leaves discovery to stop the project.
         if info.terminated_at_ms.is_none() {
             info.terminated_at_ms = read_termination(Path::new(&info.root));
         }
@@ -2195,7 +2191,9 @@ mod tests {
         .unwrap();
         let spaces = workspaces(dir.path()).await;
 
+        write_termination(&code, Some(17)).unwrap();
         let parent = spaces.open_with_children(&descriptor).await.unwrap();
+        assert_eq!(parent.terminated_at_ms, Some(17), "opening the child forest hid the external marker");
         assert_eq!(parent.name, "parent");
         assert_eq!(PathBuf::from(&parent.root), code.canonicalize().unwrap());
         let all = spaces.list().await;
