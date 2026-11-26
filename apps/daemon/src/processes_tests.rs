@@ -205,7 +205,7 @@ async fn what_an_agent_leaves_running_can_be_found_and_ended() {
     let agent_pid = agent.pid().expect("the agent has a pid");
 
     let processes = Processes::new();
-    processes.watch("s_test", agent_pid).await;
+    processes.set_owner("s_test", Some(agent_pid)).await;
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
     let (listed, services) = processes.inventory(&HashSet::from([agent_pid])).await;
@@ -244,6 +244,6 @@ async fn what_an_agent_leaves_running_can_be_found_and_ended() {
 async fn a_session_cannot_end_a_process_that_is_not_its_own() {
     let processes = Processes::new();
     // This process exists and is emphatically not the session's to end.
-    processes.watch("s_test", std::process::id()).await;
+    processes.set_owner("s_test", Some(std::process::id())).await;
     assert_eq!(processes.stop("s_test", 1).await, Stopped::NotThisSession);
 }

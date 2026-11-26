@@ -91,30 +91,18 @@ impl Processes {
         Arc::new(Processes::default())
     }
 
-    /// Records that this session's agent is running as `pid`.
-    ///
-    /// The group is the pid: the agent was started as a session leader, so it
-    /// is the group it leads. Reading it back from the operating system would
-    /// be the same number and one more thing that can fail.
-    pub async fn watch(&self, session_id: &str, pid: u32) {
-        tracing::debug!(session = %session_id, pid, "watching an agent for what it leaves running");
-        self.agents.write().await.insert(
-            session_id.to_string(),
-            Agent {
-                pid,
-                watched_at: std::time::Instant::now(),
-            },
-        );
-    }
-
-    /// Stops attributing anything to a session, without stopping anything.
-    ///
-    /// Ending the agent is the caller's business and has already happened by
-    /// the time this is called; what is left after that is left on purpose or
-    /// has detached on its own, and either way is no longer anybody's to
-    /// report.
-    pub async fn forget(&self, session_id: &str) {
-        if self.agents.write().await.remove(session_id).is_some() {
+    /// Bind or detach a session's running Agent and refresh the observed process census.
+    /// Each Agent is a process-group leader. Detaching never signals its group.
+    pub(crate) async fn set_owner(&self, session_id: &str, pid: Option<u32>) {
+        let mut agents = self.agents.write().await;
+        let changed = if let Some(pid) = pid {
+            tracing::debug!(session = %session_id, pid, "watching an agent for what it leaves running");
+            agents.insert(session_id.to_owned(), Agent { pid, watched_at: std::time::Instant::now() });
+            true
+        } else {
+            agents.remove(session_id).is_some()
+        };
+        if changed {
             self.projection.invalidate();
         }
     }
@@ -690,4 +678,26 @@ fn registered_trees(
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn attaching_and_detaching_an_owner_wakes_process_observers() {
+        let processes = Processes::new();
+        let mut changes = processes.projection.subscribe();
+
+        processes.set_owner("s_test", Some(std::process::id())).await;
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+
+        processes.set_owner("s_test", None).await;
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+
+        processes.set_owner("s_test", None).await;
+        assert!(!changes.has_changed().unwrap());
+    }
 }

@@ -3069,7 +3069,7 @@ impl SessionManager {
         // still finds an agent to attribute its leftovers to.
         if let Some(pid) = session.pid().await {
             let session_id = live.meta.lock().await.id.clone();
-            self.processes.watch(&session_id, pid).await;
+            self.processes.set_owner(&session_id, Some(pid)).await;
             let mut meta = live.meta.lock().await;
             if meta.agent_pid != Some(pid) {
                 meta.agent_pid = Some(pid);
@@ -4174,7 +4174,7 @@ impl SessionManager {
             self.end_what_it_left(session_id).await;
             live.shutdown().await?;
         }
-        self.processes.forget(session_id).await;
+        self.processes.set_owner(session_id, None).await;
         let Some(workspace_id) = workspace_id else {
             return Ok(());
         };
@@ -4222,7 +4222,7 @@ impl SessionManager {
         live.edit_meta(|next| next.execution_cleanup = Some(receipt))
             .await?;
         self.sessions.write().await.remove(session_id);
-        self.processes.forget(session_id).await;
+        self.processes.set_owner(session_id, None).await;
         Ok(())
     }
 
@@ -5988,7 +5988,7 @@ async fn pump_events(
                 if let Some(pid) = changed_pid {
                     let session_id = meta.id.clone();
                     drop(meta);
-                    processes.watch(&session_id, pid).await;
+                    processes.set_owner(&session_id, Some(pid)).await;
                 }
                 continue;
             }

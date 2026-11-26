@@ -1,8 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex, Weak,
-};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use genehub_proto::BackgroundProcess;
@@ -48,30 +45,34 @@ impl ObservedProcesses {
 }
 
 #[derive(Default)]
-pub(crate) struct Observation {
-    pids: Mutex<BTreeMap<u32, Option<ProcessExit>>>,
-    pending: AtomicBool,
+pub(crate) struct Observation(Mutex<WatchState>);
+
+#[derive(Default)]
+struct WatchState {
+    pids: BTreeMap<u32, Option<ProcessExit>>,
+    pending: bool,
 }
 
 impl Observation {
     fn published(&self, rows: &[BackgroundProcess]) {
-        let pids: BTreeSet<u32> = rows
+        let mut wanted: Vec<_> = rows
             .iter()
             .map(|row| row.pid)
             .filter(|pid| *pid != 0)
             .collect();
-        let wanted: BTreeSet<_> = pids.into_iter().take(512).collect();
-        let mut current = self.pids.lock().unwrap();
-        current.retain(|pid, _| wanted.contains(pid));
+        wanted.sort_unstable();
+        wanted.dedup();
+        wanted.truncate(512);
+        let WatchState { pids, pending } = &mut *self.0.lock().unwrap();
+        pids.retain(|pid, _| wanted.binary_search(pid).is_ok());
         for pid in wanted {
-            current
-                .entry(pid)
+            pids.entry(pid)
                 .or_insert_with(|| match ProcessExit::open(pid) {
                     Ok(watch) => Some(watch),
                     Err(_) => {
                         // The process could have exited between census and
                         // registration. Reconcile once without polling this PID.
-                        self.pending.store(true, Ordering::Release);
+                        *pending = true;
                         None
                     }
                 });
@@ -79,8 +80,8 @@ impl Observation {
     }
 
     fn changed(&self) -> bool {
-        let mut pids = self.pids.lock().unwrap();
-        let mut dirty = self.pending.swap(false, Ordering::AcqRel);
+        let WatchState { pids, pending } = &mut *self.0.lock().unwrap();
+        let mut dirty = std::mem::take(pending);
         for watch in pids.values_mut() {
             if watch.as_ref().is_some_and(ProcessExit::exited) {
                 *watch = None;
