@@ -2,6 +2,8 @@ import { stripSiteBase, withSiteBase } from "./base";
 import {
   encodeTabsQuery,
   locatorsMatch,
+  locatorSegment,
+  previewPath,
   NEW_SESSION_ID,
   parseTabsQuery,
   shortenLocator,
@@ -232,52 +234,12 @@ function isSessionToken(value: string): boolean {
   return value === "s-new" || /^s-[0-9a-f]{8}$/i.test(value) || /^s_/.test(value);
 }
 
-function locatorSegment(value: string, name: string): string {
-  if (
-    !value ||
-    value.length > 256 ||
-    value === "." ||
-    value === ".." ||
-    /[\0/\\:#?]/.test(value) ||
-    value.endsWith(".") ||
-    value.endsWith(" ")
-  ) {
-    throw new TypeError(`invalid ${name}`);
-  }
-  return value;
-}
-
 function decodeCanonical(raw: string, name: string): string {
   if (!raw) throw new TypeError(`empty ${name}`);
   const value = decodeURIComponent(raw);
   if (encodeURIComponent(value).toUpperCase() !== raw.toUpperCase()) {
     throw new TypeError(`non-canonical ${name}`);
   }
-  return value;
-}
-
-function previewPath(value: string): string {
-  const parts = value.split("/");
-  if (
-    !value ||
-    new TextEncoder().encode(value).byteLength > 4096 ||
-    value.startsWith("/") ||
-    value.includes("\\") ||
-    value.includes("\0") ||
-    parts.length < 2 ||
-    parts.some(
-      (part) =>
-        !part ||
-        part === "." ||
-        part === ".." ||
-        part.includes(":") ||
-        part.endsWith(".") ||
-        part.endsWith(" "),
-    )
-  ) {
-    throw new TypeError("preview path must be a canonical root-qualified file path");
-  }
-  locatorSegment(parts[0]!, "root handle");
   return value;
 }
 

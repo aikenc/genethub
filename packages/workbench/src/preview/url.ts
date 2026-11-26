@@ -1,3 +1,5 @@
+import { locatorSegment, previewPath } from "../location/locator";
+
 const PREVIEW_PATH = "assets/preview/v2/";
 
 export interface AssetPreviewLocation {
@@ -149,46 +151,6 @@ function previewPrefix(basePath: string): string {
   }
   const base = basePath === "/" ? "/" : `${basePath.replace(/\/+$/, "")}/`;
   return `${base}${PREVIEW_PATH}`;
-}
-
-export function previewPath(value: string): string {
-  const parts = value.split("/");
-  if (
-    !value ||
-    new TextEncoder().encode(value).byteLength > 4096 ||
-    value.startsWith("/") ||
-    value.includes("\\") ||
-    value.includes("\0") ||
-    parts.length < 2 ||
-    parts.some(
-      (part) =>
-        !part ||
-        part === "." ||
-        part === ".." ||
-        part.includes(":") ||
-        part.endsWith(".") ||
-        part.endsWith(" "),
-    )
-  ) {
-    throw new TypeError("preview path must be a canonical root-qualified file path");
-  }
-  locatorSegment(parts[0]!, "root handle");
-  return value;
-}
-
-function locatorSegment(value: string, name: string): string {
-  if (
-    !value ||
-    value.length > 256 ||
-    value === "." ||
-    value === ".." ||
-    /[\0/\\:#?]/.test(value) ||
-    value.endsWith(".") ||
-    value.endsWith(" ")
-  ) {
-    throw new TypeError(`invalid ${name}`);
-  }
-  return value;
 }
 
 function decodeCanonical(raw: string, name: string): string {

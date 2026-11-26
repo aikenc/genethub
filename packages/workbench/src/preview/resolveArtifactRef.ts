@@ -1,4 +1,5 @@
-import { assetPreviewUrl, parseAssetPreviewPath, previewPath, absoluteFilePath, isAbsoluteFilePath } from "./url";
+import { previewPath } from "../location/locator";
+import { assetPreviewUrl, parseAssetPreviewPath, absoluteFilePath, isAbsoluteFilePath } from "./url";
 
 export type ArtifactFolder = {
   root: string;

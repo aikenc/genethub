@@ -73,6 +73,46 @@ export function shortenLocator(id: string, kind?: LocatorKind): string {
   return id;
 }
 
+export function locatorSegment(value: string, name: string): string {
+  if (
+    !value ||
+    value.length > 256 ||
+    value === "." ||
+    value === ".." ||
+    /[\0/\\:#?]/.test(value) ||
+    value.endsWith(".") ||
+    value.endsWith(" ")
+  ) {
+    throw new TypeError(`invalid ${name}`);
+  }
+  return value;
+}
+
+export function previewPath(value: string): string {
+  const parts = value.split("/");
+  if (
+    !value ||
+    new TextEncoder().encode(value).byteLength > 4096 ||
+    value.startsWith("/") ||
+    value.includes("\\") ||
+    value.includes("\0") ||
+    parts.length < 2 ||
+    parts.some(
+      (part) =>
+        !part ||
+        part === "." ||
+        part === ".." ||
+        part.includes(":") ||
+        part.endsWith(".") ||
+        part.endsWith(" "),
+    )
+  ) {
+    throw new TypeError("preview path must be a canonical root-qualified file path");
+  }
+  locatorSegment(parts[0]!, "root handle");
+  return value;
+}
+
 export function shortenPreviewPath(path: string): string {
   const slash = path.indexOf("/");
   if (slash < 0) return shortenLocator(path, "r");
