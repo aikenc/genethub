@@ -249,7 +249,9 @@ fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliF
             if routed == (model.model_id.is_some() || model.effort_id.is_some())
                 || (!routed && !model.media.is_empty())
             {
-                return Err(CliFailure::invalid_args(super::generic::command_input("session.model").0));
+                return Err(CliFailure::invalid_args(super::generic::command_synopsis(
+                    "session.model",
+                )));
             }
             if routed {
                 model.tags = tiers(&model.tags)?;

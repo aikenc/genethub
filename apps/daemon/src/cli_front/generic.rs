@@ -241,7 +241,7 @@ pub(super) struct CommandMetadata {
     pub cwd: bool,
     pub requires_daemon: bool,
     behavior: CommandBehavior,
-    synopsis: &'static str,
+    pub(super) synopsis: &'static str,
     fields: &'static [Argument],
     required: &'static [&'static str],
     documented: &'static [&'static str],
@@ -261,6 +261,26 @@ impl CommandMetadata {
             self.behavior,
             CommandBehavior::ReadStream | CommandBehavior::WriteStream
         )
+    }
+
+    pub(super) fn input_schema(&self) -> Value {
+        let properties = self
+            .fields
+            .iter()
+            .map(|field| (field.published.into(), field.schema()))
+            .collect();
+        let required: Vec<_> = self
+            .documented
+            .iter()
+            .map(|name| {
+                self
+                    .fields
+                    .iter()
+                    .find(|field| field.name == *name)
+                    .map_or(*name, |field| field.published)
+            })
+            .collect();
+        query::object_input(Value::Object(properties), &required)
     }
 }
 
@@ -356,7 +376,7 @@ fn call_arguments(
 ) -> Result<Value, CliFailure> {
     match (name, command) {
         (_, "session.label") if args.len() == required.len() => {
-            return Err(CliFailure::invalid_args(command_input(command).0));
+            return Err(CliFailure::invalid_args(command_synopsis(command)));
         }
         ("client.debug", _) => return Ok(client_debug_args(&command["client.".len()..], args)),
         ("agent.restart", _) => {
@@ -606,7 +626,7 @@ impl CommandMetadata {
                 "genet session ask needs a session id",
             ));
         }
-        let mut args = alias_args(name, words, self.fields, self.required)?;
+        let mut args = alias_args(self, words)?;
         match self.alias {
             Some(Alias::Call(action, _) | Alias::Content(action, _)) => call_arguments(name, action, args, self.required),
             Some(Alias::Read(scope, _)) => {
@@ -671,18 +691,11 @@ pub(super) async fn run_alias(name: &str, words: &[String], selection: &Selectio
 }
 
 fn alias_args(
-    command: &str,
+    command: &CommandMetadata,
     words: &[String],
-    fields: &[Argument],
-    required: &[&str],
 ) -> Result<Map<String, Value>, CliFailure> {
-    let usage = || {
-        CliFailure::invalid_args(
-            command_metadata(command)
-                .expect("cataloged command")
-                .synopsis,
-        )
-    };
+    let (fields, required) = (command.fields, command.required);
+    let usage = || CliFailure::invalid_args(command.synopsis);
     let mut words = words.iter().peekable();
     let mut positionals = fields.iter().filter(|field| {
         field.flag.is_none()
@@ -852,30 +865,6 @@ macro_rules! optional {
     };
 }
 
-pub(super) fn command_input(name: &str) -> (&'static str, Value) {
-    let command = command_metadata(name).expect("cataloged command");
-    let properties = command
-        .fields
-        .iter()
-        .map(|field| (field.published.into(), field.schema()))
-        .collect();
-    let required: Vec<_> = command
-        .documented
-        .iter()
-        .map(|name| {
-            command
-                .fields
-                .iter()
-                .find(|field| field.name == *name)
-                .map_or(*name, |field| field.published)
-        })
-        .collect();
-    (
-        command.synopsis,
-        query::object_input(Value::Object(properties), &required),
-    )
-}
-
 macro_rules! field_name {
     ($field:ident as $published:ident) => {
         stringify!($published)
@@ -890,12 +879,16 @@ macro_rules! required_fields {
     ([$($required:ident),*]) => { &[$(stringify!($required)),*] as &[&str] };
 }
 
+pub(super) fn command_synopsis(name: &str) -> &'static str {
+    command_metadata(name).expect("cataloged command").synopsis
+}
+
 pub(super) fn command_arguments<T: serde::de::DeserializeOwned>(
     name: &str,
     words: &[String],
 ) -> Result<T, CliFailure> {
     let command = command_metadata(name).expect("cataloged command");
-    let args = alias_args(name, words, command.fields, command.required)?;
+    let args = alias_args(&command, words)?;
     serde_json::from_value(args.into()).map_err(invalid_json)
 }
 

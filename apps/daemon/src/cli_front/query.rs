@@ -4,7 +4,6 @@
 //! this module are deterministic reads; target selection and remote transport
 //! stay centralized in `target` and `connect_selected`.
 
-use base64::Engine;
 use genehub_proto::{
     BlobRef, ErrorCode, HelloResult, ProtocolError, RoundTrunk, SessionPageRequest,
     SessionPageResult, WorkspaceInfo,
@@ -12,7 +11,7 @@ use genehub_proto::{
 use serde_json::{json, Value};
 
 pub(super) use super::generic::command_metadata;
-use super::generic::{command_input, command_names};
+use super::generic::{command_names, command_synopsis, CommandMetadata};
 use super::output::{self, CliFailure, CLI_SCHEMA};
 use super::rpc::{ConnectError, Refusal, Rpc, RpcError};
 use super::target::{self, Routing, Selection};
@@ -54,8 +53,8 @@ pub(super) fn help(args: &[String]) -> Option<i32> {
         .iter()
         .filter(|command| command.starts_with(&prefix))
         .map(|command| {
-            let schema = command_schema(command);
-            json!({"name": command, "synopsis": schema["synopsis"]})
+            let synopsis = command_synopsis(command);
+            json!({"name": command, "synopsis": synopsis})
         })
         .collect();
     if commands.is_empty() {
@@ -343,16 +342,8 @@ pub(super) async fn require_workspace(rpc: &Rpc, id: &str) -> Result<WorkspaceIn
         .ok_or_else(|| CliFailure::target_not_found("workspace", id))
 }
 
-fn encode_blob_ref(blob: &BlobRef) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(serde_json::to_vec(blob).expect("BlobRef is always JSON serializable"))
-}
-
 pub(super) fn decode_blob_ref(encoded: &str) -> Result<BlobRef, CliFailure> {
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(encoded)
-        .map_err(|_| CliFailure::invalid_args("--ref is not a valid genet blob reference"))?;
-    serde_json::from_slice(&bytes)
+    crate::dataplane::sync::decode_cursor(encoded)
         .map_err(|_| CliFailure::invalid_args("--ref is not a valid genet blob reference"))
 }
 
@@ -366,7 +357,7 @@ pub(super) fn encoded_blob_refs(trunk: &RoundTrunk) -> Vec<Value> {
                 json!({
                     "itemId": blob.item_id,
                     "kind": blob.kind,
-                    "ref": encode_blob_ref(reference),
+                    "ref": crate::dataplane::sync::encode_cursor(reference),
                 })
             })
         })
@@ -610,12 +601,7 @@ fn capabilities_data() -> Value {
             "inferred": false,
         },
         "commands": command_names().iter().map(|name| {
-            let metadata = command_metadata(name).expect("cataloged command");
-            json!({
-                "name": name, "requiresDaemon": metadata.requires_daemon,
-                "mutation": metadata.mutates(), "routable": metadata.routing == Routing::Routable,
-                "streaming": metadata.streams(),
-            })
+            command_summary(name, &command_metadata(name).expect("cataloged command"))
         }).collect::<Vec<_>>(),
     })
 }
@@ -629,19 +615,22 @@ fn schema_data(command: Option<&str>) -> Value {
     }
 }
 
-fn command_schema(name: &str) -> Value {
-    let (synopsis, input) = command_input(name);
-    let metadata = command_metadata(name).expect("cataloged command");
+fn command_summary(name: &str, metadata: &CommandMetadata) -> Value {
     json!({
-        "name": name,
-        "synopsis": synopsis,
-        "requiresDaemon": metadata.requires_daemon,
-        "mutation": metadata.mutates(),
-        "routable": metadata.routing == Routing::Routable,
+        "name": name, "requiresDaemon": metadata.requires_daemon,
+        "mutation": metadata.mutates(), "routable": metadata.routing == Routing::Routable,
         "streaming": metadata.streams(),
-        "inputSchema": with_selectors(name, run_selection_schema(name, input)),
-        "outputSchema": output_schema(name, metadata.streams()),
     })
+}
+
+fn command_schema(name: &str) -> Value {
+    let metadata = command_metadata(name).expect("cataloged command");
+    let mut schema = command_summary(name, &metadata);
+    schema["synopsis"] = json!(metadata.synopsis);
+    schema["inputSchema"] =
+        with_selectors(name, run_selection_schema(name, metadata.input_schema()));
+    schema["outputSchema"] = output_schema(name, metadata.streams());
+    schema
 }
 
 fn output_schema(name: &str, streaming: bool) -> Value {
@@ -1191,7 +1180,8 @@ mod tests {
             bytes: 42,
             at: "3:100:42".into(),
         };
-        let encoded = encode_blob_ref(&reference);
+        let encoded = crate::dataplane::sync::encode_cursor(&reference);
+        assert_eq!(encoded, "eyJpZCI6IjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyIsImJ5dGVzIjo0MiwiYXQiOiIzOjEwMDo0MiJ9");
         assert!(!encoded.contains(['+', '/', '=']));
         assert_eq!(decode_blob_ref(&encoded).unwrap(), reference);
         assert_eq!(decode_blob_ref("not-json").unwrap_err().code, "invalidArgs");
