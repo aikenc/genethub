@@ -84,27 +84,8 @@ pub fn accept(
                 capability_id: expected,
                 secret,
                 expires_at,
-            },
-        ) if capability_id == expected && std::time::Instant::now() < *expires_at => {
-            let context = channel_auth::hosted_context(capability_id);
-            channel_auth::verify_proof(
-                &channel_auth::client_proof(secret, &context, nonce),
-                proof,
-            )?;
-            (
-                channel_auth::server_proof(secret, &context, nonce, &server_nonce),
-                channel_auth::derive_key(secret, &context, nonce, &server_nonce),
-                None,
-                None,
-            )
-        }
-        (
-            PeerAuth::Hosted {
-                capability_id,
-                nonce,
-                proof,
-            },
-            Admission::Fabric {
+            }
+            | Admission::Fabric {
                 capability_id: expected,
                 secret,
                 expires_at,
