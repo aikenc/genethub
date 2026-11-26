@@ -406,26 +406,10 @@ enum Settling<'a> {
 
 #[derive(Debug, Clone)]
 struct ActiveRound {
-    round_id: String,
-    /// Position in the session, and the round's directory name on disk.
-    ord: u32,
-    /// The user message that opened this round.
-    user_item_id: Option<String>,
-    /// One entry per adapter turn folded into this round, in the order they
-    /// started. Never empty once the round exists.
-    adapter_turn_ids: Vec<String>,
-    started_at_ms: i64,
-    /// Set while paused for an approval/guidance answer; folded into
-    /// `blocked_ms` and cleared the moment the round resumes or ends.
+    record: RoundRecord,
+    /// The current and completed Human waits are tracked while the round runs.
     blocked_since_ms: Option<i64>,
-    /// Total time this round spent waiting on a human, across every pause —
-    /// not counted as the agent's own working time.
-    blocked_ms: i64,
-    /// Every completed waiting interval, so trunk/batch durations can exclude
-    /// the time the round spent waiting on a human instead of working.
     blocked_intervals: Vec<(i64, i64)>,
-    /// `None` while the round is still open (running or blocked on a human).
-    outcome: Option<RoundOutcome>,
     /// This round's still-open trunk — a bounded slice of its tool-call-
     /// and-thinking stream (`docs/agent-analysis-substrate-proposal.md`
     /// §3.2 direction three, §8 step 3). Exists because a round can run
@@ -439,8 +423,6 @@ struct ActiveRound {
     /// The cumulative round counter as of the last recorded trunk item — the
     /// next item's delta is measured from here.
     last_attributed_rounds: u32,
-    /// Next index; the on-disk index owns the closed trunk summaries.
-    next_trunk: u32,
 }
 
 /// One round resolved far enough to answer session-layer questions, without
@@ -561,6 +543,31 @@ impl SessionReadView {
 }
 
 impl ActiveRound {
+    fn new(record: RoundRecord, blocked_since_ms: Option<i64>) -> Self {
+        Self {
+            record,
+            blocked_since_ms,
+            blocked_intervals: Vec::new(),
+            current_trunk: TrunkBuilder::default(),
+            round_deltas: HashMap::new(),
+            last_attributed_rounds: 0,
+        }
+    }
+
+    fn include_turn(&mut self, turn_id: &str) {
+        if !self.record.adapter_turn_ids.iter().any(|id| id == turn_id) {
+            self.record.adapter_turn_ids.push(turn_id.to_owned());
+        }
+    }
+
+    fn resume_clock(&mut self) {
+        if let Some(since) = self.blocked_since_ms.take() {
+            let now = now_ms();
+            self.record.blocked_ms += (now - since).max(0);
+            self.blocked_intervals.push((since, now));
+        }
+    }
+
     /// Feeds one item into this round's trunk pagination, if the item is one
     /// of the three kinds trunks track (`TrunkItem`). A no-op for every
     /// other `TimelineItem` variant — user messages, permission requests,
@@ -1425,21 +1432,10 @@ impl SessionManager {
             chat.rounds
                 .last()
                 .map(|record| -> Result<ActiveRound> {
-                    Ok(ActiveRound {
-                        round_id: record.round_id.clone(),
-                        ord: record.ord,
-                        user_item_id: record.user_item_id.clone(),
-                        adapter_turn_ids: record.adapter_turn_ids.clone(),
-                        started_at_ms: record.started_at_ms,
-                        blocked_since_ms: Some(meta.updated_at_ms),
-                        blocked_ms: record.blocked_ms,
-                        blocked_intervals: Vec::new(),
-                        outcome: None,
-                        current_trunk: TrunkBuilder::default(),
-                        round_deltas: HashMap::new(),
-                        last_attributed_rounds: 0,
-                        next_trunk: self.store.load_trunk_index(&meta.workspace_id, &meta.id, record.ord)?.len() as u32,
-                    })
+                    let mut record = record.clone();
+                    record.outcome = None;
+                    record.trunk_count = self.store.load_trunk_index(&meta.workspace_id, &meta.id, record.ord)?.len() as u32;
+                    Ok(ActiveRound::new(record, Some(meta.updated_at_ms)))
                 })
                 .transpose()?
         } else {
@@ -2263,13 +2259,13 @@ impl SessionManager {
         let has_open_trunk = !live.open_trunk.lock().await.items.is_empty();
         let mut views = {
             let active = live.active_round.lock().await;
-            let running = active.as_ref().filter(|round| round.outcome.is_none());
+            let running = active.as_ref().filter(|round| round.record.outcome.is_none());
             // Opening and recovery install the round record before admitting it as active.
             live.rounds.lock().await.confirmed.ordered().map(|record| {
                 let mut view = RoundView::from_record(record);
-                if let Some(round) = running.filter(|round| round.round_id == record.round_id) {
+                if let Some(round) = running.filter(|round| round.record.round_id == record.round_id) {
                     view.summary.outcome = RoundLayerOutcome::Running;
-                    view.summary.trunk_count = round.next_trunk + u32::from(has_open_trunk);
+                    view.summary.trunk_count = round.record.trunk_count + u32::from(has_open_trunk);
                 }
                 view
             }).collect::<Vec<_>>()
@@ -2831,7 +2827,7 @@ impl SessionManager {
                     superseded.adapter_turn_ids.len(),
                     superseded.blocked_ms
                 );
-                persist_round(live, superseded).await;
+                live.record_round(superseded).await;
             }
         }
         if prepared.is_some() {
@@ -3125,7 +3121,7 @@ impl SessionManager {
                         .settle_round(Settling::Kernel, RoundOutcome::Canceled)
                         .await
                     {
-                        persist_round(&live, round).await;
+                        live.record_round(round).await;
                     }
                     *live.status.lock().await = SessionStatus::Idle;
                     live.publish(SessionEvent::SessionStatusChanged {
@@ -3704,7 +3700,7 @@ impl SessionManager {
                 .settle_round(Settling::Kernel, RoundOutcome::Canceled)
                 .await
             {
-                persist_round(&live, round).await;
+                live.record_round(round).await;
             }
         }
 
@@ -3809,8 +3805,8 @@ impl SessionManager {
                 .filter(|current| current.id == execution.id)
                 .ok_or_else(|| anyhow!("this continuation no longer owns the session"))?;
             live.continue_round(&turn_id).await;
-            if let Some(round) = live.active_round.lock().await.clone() {
-                live.record_round(&round).await;
+            if let Some(record) = live.active_round.lock().await.as_ref().map(|round| round.record.clone()) {
+                live.record_round(record).await;
             }
             current.turn_id = Some(turn_id);
             current.phase = ExecutionPhase::Running;
@@ -3955,7 +3951,7 @@ impl SessionManager {
                 .settle_round(Settling::Kernel, RoundOutcome::Canceled)
                 .await
             {
-                persist_round(live, round).await;
+                live.record_round(round).await;
             }
             *live.status.lock().await = SessionStatus::Idle;
             Ok(None)
@@ -4656,7 +4652,7 @@ impl Live {
                     .unwrap_or(Settling::Kernel)
             };
             if let Some(round) = self.settle_round(by, outcome).await {
-                persist_round(self, round).await;
+                self.record_round(round).await;
             }
         }
         if let Some(execution) = owner.as_mut() {
@@ -4866,7 +4862,7 @@ impl Live {
         }
         let llm_rounds = self.llm_rounds.lock().await.cumulative();
         let closed = self.active_round.lock().await.as_mut()
-            .filter(|round| round.outcome.is_none())
+            .filter(|round| round.record.outcome.is_none())
             .and_then(|round| round.record_trunk_item(item, llm_rounds)).is_some();
         // Size boundaries close before the trigger; a compaction closes after it.
         let compaction = matches!(item, TimelineItem::Compaction { .. });
@@ -4883,7 +4879,7 @@ impl Live {
         &self, expected_round: &str, finished_at_ms: Option<i64>, include_hints: bool,
     ) -> Option<(RoundTrunk, HashMap<String, rounds::BlobSearchHint>)> {
         let active = self.active_round.lock().await;
-        let round = active.as_ref().filter(|round| round.round_id == expected_round)?;
+        let round = active.as_ref().filter(|round| round.record.round_id == expected_round)?;
         let items = self.items.lock().await;
         let open = self.open_trunk.lock().await;
         let projected: Vec<_> = open.items.iter().filter_map(|id| items.get(id).map(|item| item.as_ref().clone())).collect();
@@ -4891,7 +4887,7 @@ impl Live {
             return None;
         }
         drop(items);
-        let index = round.next_trunk;
+        let index = round.record.trunk_count;
         let (round_deltas, blocked_intervals) = (round.round_deltas.clone(), round.blocked_intervals.clone());
         drop(active);
         let mut trunk = rounds::trunks_from_items_with_rounds(&projected, &round_deltas)
@@ -4956,7 +4952,7 @@ impl Live {
             }
         }
         if let Some(round) = self.active_round.lock().await.as_mut() {
-            round.next_trunk += 1;
+            round.record.trunk_count += 1;
             for id in ids {
                 round.round_deltas.remove(&id);
             }
@@ -5037,7 +5033,7 @@ impl Live {
         let (ord, round_id) = {
             let active = self.active_round.lock().await;
             let round = active.as_ref()?;
-            (round.ord, round.round_id.clone())
+            (round.record.ord, round.record.round_id.clone())
         };
         let (trunk, hints) = self.project_open_trunk(&round_id, finished_at_ms, true).await?;
         let key = self.meta.lock().await.catalog_ref();
@@ -5088,14 +5084,12 @@ impl Live {
         continues_round: Option<&str>,
         turn_id: &str,
         user_item_id: &str,
-    ) -> Option<ActiveRound> {
+    ) -> Option<RoundRecord> {
         {
             let mut active = self.active_round.lock().await;
             if let Some(current) = active.as_mut() {
-                if current.outcome.is_none() && continues_round == Some(current.round_id.as_str()) {
-                    if !current.adapter_turn_ids.iter().any(|id| id == turn_id) {
-                        current.adapter_turn_ids.push(turn_id.to_string());
-                    }
+                if current.record.outcome.is_none() && continues_round == Some(current.record.round_id.as_str()) {
+                    current.include_turn(turn_id);
                     return None;
                 }
             }
@@ -5106,8 +5100,8 @@ impl Live {
         let has_open_trunk = {
             let mut active = self.active_round.lock().await;
             match active.as_mut() {
-                Some(round) if round.outcome.is_none() => {
-                    round.outcome = Some(RoundOutcome::Superseded);
+                Some(round) if round.record.outcome.is_none() => {
+                    round.record.outcome = Some(RoundOutcome::Superseded);
                     round.current_trunk.close().is_some()
                 }
                 _ => false,
@@ -5126,33 +5120,33 @@ impl Live {
             .lock()
             .await
             .take()
-            .filter(|round| round.outcome == Some(RoundOutcome::Superseded));
-        let round = ActiveRound {
+            .map(|round| round.record)
+            .filter(|record| record.outcome == Some(RoundOutcome::Superseded));
+        let round = ActiveRound::new(RoundRecord {
+            schema_version: rounds::SCHEMA_VERSION,
             round_id: format!("r_{}", uuid::Uuid::new_v4().simple()),
             ord: self.rounds.lock().await.next_ordinal(),
-            user_item_id: Some(user_item_id.to_string()),
-            adapter_turn_ids: vec![turn_id.to_string()],
+            user_item_id: Some(user_item_id.to_owned()),
+            adapter_turn_ids: vec![turn_id.to_owned()],
             started_at_ms: now_ms(),
-            blocked_since_ms: None,
+            ended_at_ms: 0,
             blocked_ms: 0,
-            blocked_intervals: Vec::new(),
             outcome: None,
-            current_trunk: TrunkBuilder::default(),
-            round_deltas: HashMap::new(),
-            last_attributed_rounds: 0,
-            next_trunk: 0,
-        };
+            synthesized: false,
+            trunk_count: 0,
+            user_preview: None,
+        }, None);
         // Recorded before the agent runs, so a daemon that dies mid-request
         // still leaves proof the request happened.
-        self.record_round(&round).await;
+        self.record_round(round.record.clone()).await;
         *self.active_round.lock().await = Some(round);
         superseded
     }
 
     /// Writes a round's current state to `chat.jsonl` and to the in-memory
     /// list the session layer answers from. Last write per round wins in both.
-    async fn record_round(&self, round: &ActiveRound) {
-        let user_preview = if let Some(user_id) = round.user_item_id.as_deref() {
+    async fn record_round(&self, mut record: RoundRecord) {
+        let user_preview = if let Some(user_id) = record.user_item_id.as_deref() {
             match self.items.lock().await.get(user_id).map(Arc::as_ref) {
                 Some(TimelineItem::UserMessage { text, .. }) => {
                     let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -5163,20 +5157,10 @@ impl Live {
         } else {
             None
         };
-        let record = RoundRecord {
-            schema_version: rounds::SCHEMA_VERSION,
-            round_id: round.round_id.clone(),
-            ord: round.ord,
-            user_item_id: round.user_item_id.clone(),
-            started_at_ms: round.started_at_ms,
-            ended_at_ms: if round.outcome.is_some() { now_ms() } else { 0 },
-            outcome: round.outcome,
-            adapter_turn_ids: round.adapter_turn_ids.clone(),
-            blocked_ms: round.blocked_ms,
-            synthesized: false,
-            trunk_count: round.next_trunk,
-            user_preview,
-        };
+        record.schema_version = rounds::SCHEMA_VERSION;
+        record.synthesized = false;
+        record.ended_at_ms = if record.outcome.is_some() { now_ms() } else { 0 };
+        record.user_preview = user_preview;
         let owner = self.meta.lock().await.catalog_ref();
         let mut ledger = self.rounds.lock().await;
         ledger.stage(record);
@@ -5229,18 +5213,9 @@ impl Live {
     /// started — never mints a new round, since the daemon itself decided to
     /// resume rather than being told to by the client.
     async fn continue_round(&self, turn_id: &str) {
-        let mut active = self.active_round.lock().await;
-        if let Some(round) = active.as_mut() {
-            if round.outcome.is_none() {
-                if let Some(since) = round.blocked_since_ms.take() {
-                    let now = now_ms();
-                    round.blocked_ms += (now - since).max(0);
-                    round.blocked_intervals.push((since, now));
-                }
-                if !round.adapter_turn_ids.iter().any(|id| id == turn_id) {
-                    round.adapter_turn_ids.push(turn_id.to_string());
-                }
-            }
+        if let Some(round) = self.active_round.lock().await.as_mut().filter(|round| round.record.outcome.is_none()) {
+            round.resume_clock();
+            round.include_turn(turn_id);
         }
     }
 
@@ -5259,17 +5234,12 @@ impl Live {
     async fn round_blocked(&self) {
         let mut active = self.active_round.lock().await;
         if let Some(round) = active.as_mut() {
-            if round.outcome.is_none() && round.blocked_since_ms.is_none() {
+            if round.record.outcome.is_none() && round.blocked_since_ms.is_none() {
                 round.blocked_since_ms = Some(now_ms());
             }
         }
     }
 
-    /// Ends the open round, if there is one, returning it together with the
-    /// item ids it accumulated so the caller can append a `RoundRecord`
-    /// (`session/rounds.rs`). `None` when there was nothing open to settle —
-    /// this is also how a caller like the channel-closed fallback tells
-    /// "there was a dangling round to clean up" from "there was nothing to do".
     /// Ends the open round, if the thing ending it is entitled to.
     ///
     /// A round folds several adapter turns, and only the last of them is the
@@ -5282,19 +5252,19 @@ impl Live {
     /// so the adapter stamps whichever turn is current when the frame arrives,
     /// and genet's `agent_end` does the same. Whatever they stamp, the kernel
     /// knows which turn it is actually waiting on.
-    async fn settle_round(&self, by: Settling<'_>, outcome: RoundOutcome) -> Option<ActiveRound> {
-        let has_open_trunk = {
+    async fn settle_round(&self, by: Settling<'_>, outcome: RoundOutcome) -> Option<RoundRecord> {
+        let (round_id, has_open_trunk) = {
             let mut active = self.active_round.lock().await;
             let round = active.as_mut()?;
-            if round.outcome.is_some() {
+            if round.record.outcome.is_some() {
                 return None;
             }
             if let Settling::Turn(turn_id) = by {
-                let running = round.adapter_turn_ids.last().map(String::as_str);
+                let running = round.record.adapter_turn_ids.last().map(String::as_str);
                 if running != Some(turn_id) {
                     tracing::warn!(
                         event = "session_stale_terminal_ignored",
-                        round = %round.round_id,
+                        round = %round.record.round_id,
                         running = running.unwrap_or("<none>"),
                         named = %turn_id,
                         "a terminal named a turn this round is no longer running"
@@ -5302,20 +5272,18 @@ impl Live {
                     return None;
                 }
             }
-            if let Some(since) = round.blocked_since_ms.take() {
-                let now = now_ms();
-                round.blocked_ms += (now - since).max(0);
-                round.blocked_intervals.push((since, now));
-            }
-            round.outcome = Some(outcome);
-            round.current_trunk.close().is_some()
+            round.resume_clock();
+            round.record.outcome = Some(outcome);
+            (round.record.round_id.clone(), round.current_trunk.close().is_some())
         };
         if has_open_trunk {
             self.finish_trunk(Some(now_ms())).await;
         }
         *self.open_trunk.lock().await = OpenTrunk::default();
         self.llm_rounds.lock().await.clear();
-        self.active_round.lock().await.clone()
+        self.active_round.lock().await.as_ref()
+            .filter(|round| round.record.round_id == round_id)
+            .map(|round| round.record.clone())
     }
 
     /// Stop receiving, then drain and join the pump's blob writer. The task
@@ -6806,13 +6774,6 @@ async fn finalize_after_channel_closed(live: &Arc<Live>) {
     };
     if let Err(error) = live.finish_execution(&mut owner, event, false).await {
         tracing::error!(%error, "could not commit closed event channel");
-    }
-}
-
-/// Stages a finished round; failures stay pending in its ledger.
-async fn persist_round(live: &Live, round: ActiveRound) {
-    if round.outcome.is_some() {
-        live.record_round(&round).await;
     }
 }
 
@@ -9955,9 +9916,9 @@ mod tests {
             .deliver_human_continuation(&live, &ProviderMap::new())
             .await;
         assert_eq!(prompts.lock().unwrap().len(), 1);
-        let round = live.active_round.lock().await.clone().unwrap();
-        assert_eq!(round.adapter_turn_ids, vec!["t-original", "t-resumed"]);
-        assert!(round.outcome.is_none());
+        let round = live.active_round.lock().await.as_ref().unwrap().clone();
+        assert_eq!(round.record.adapter_turn_ids, vec!["t-original", "t-resumed"]);
+        assert!(round.record.outcome.is_none());
     }
 
     #[tokio::test]
@@ -10848,8 +10809,8 @@ mod tests {
             .await
             .clone()
             .expect("a round was opened");
-        assert_eq!(round.adapter_turn_ids, vec!["t0".to_string()]);
-        assert!(round.outcome.is_none());
+        assert_eq!(round.record.adapter_turn_ids, vec!["t0".to_string()]);
+        assert!(round.record.outcome.is_none());
     }
 
     #[tokio::test]
@@ -10861,8 +10822,7 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .unwrap()
-            .round_id
+            .unwrap().record.round_id
             .clone();
 
         let superseded = live
@@ -10878,12 +10838,12 @@ mod tests {
             "the superseded round keeps the message that opened it"
         );
 
-        let current = live.active_round.lock().await.clone().unwrap();
+        let current = live.active_round.lock().await.as_ref().unwrap().clone();
         assert_ne!(
-            current.round_id, first_round_id,
+            current.record.round_id, first_round_id,
             "a fresh round must replace the superseded one"
         );
-        assert_eq!(current.adapter_turn_ids, vec!["t1".to_string()]);
+        assert_eq!(current.record.adapter_turn_ids, vec!["t1".to_string()]);
     }
 
     #[tokio::test]
@@ -10895,8 +10855,7 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .unwrap()
-            .round_id
+            .unwrap().record.round_id
             .clone();
 
         let superseded = live.begin_round(Some(&round_id), "t1", "u1").await;
@@ -10905,15 +10864,15 @@ mod tests {
             "a matching continuesRound must not cut the round short"
         );
 
-        let round = live.active_round.lock().await.clone().unwrap();
-        assert_eq!(round.round_id, round_id, "the round id must not change");
+        let round = live.active_round.lock().await.as_ref().unwrap().clone();
+        assert_eq!(round.record.round_id, round_id, "the round id must not change");
         assert_eq!(
-            round.adapter_turn_ids,
+            round.record.adapter_turn_ids,
             vec!["t0".to_string(), "t1".to_string()],
             "the new adapter turn must fold into the same round"
         );
         assert_eq!(
-            round.user_item_id.as_deref(),
+            round.record.user_item_id.as_deref(),
             Some("u0"),
             "the round is still the one the first message opened"
         );
@@ -10932,8 +10891,7 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .unwrap()
-            .round_id
+            .unwrap().record.round_id
             .clone();
 
         let superseded = live
@@ -10943,12 +10901,12 @@ mod tests {
         assert_eq!(superseded.round_id, real_round_id);
         assert_eq!(superseded.user_item_id.as_deref(), Some("u0"));
 
-        let current = live.active_round.lock().await.clone().unwrap();
+        let current = live.active_round.lock().await.as_ref().unwrap().clone();
         assert_ne!(
-            current.round_id, real_round_id,
+            current.record.round_id, real_round_id,
             "an unrecognized continuesRound must not be trusted"
         );
-        assert_eq!(current.adapter_turn_ids, vec!["t1".to_string()]);
+        assert_eq!(current.record.adapter_turn_ids, vec!["t1".to_string()]);
     }
 
     #[tokio::test]
@@ -10960,8 +10918,7 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .unwrap()
-            .round_id
+            .unwrap().record.round_id
             .clone();
         assert!(live
             .settle_round(Settling::Kernel, RoundOutcome::Completed)
@@ -10974,9 +10931,9 @@ mod tests {
         let superseded = live.begin_round(Some(&round_id), "t1", "u1").await;
         assert!(superseded.is_none());
 
-        let current = live.active_round.lock().await.clone().unwrap();
-        assert_ne!(current.round_id, round_id);
-        assert!(current.outcome.is_none());
+        let current = live.active_round.lock().await.as_ref().unwrap().clone();
+        assert_ne!(current.record.round_id, round_id);
+        assert!(current.record.outcome.is_none());
     }
 
     #[test]
@@ -11046,8 +11003,7 @@ mod tests {
                 .lock()
                 .await
                 .as_ref()
-                .expect("the round is still there")
-                .outcome
+                .expect("the round is still there").record.outcome
                 .is_none(),
             "the round was closed by a turn it is no longer running"
         );
@@ -11078,9 +11034,9 @@ mod tests {
             "a round cannot be settled twice"
         );
 
-        let round = live.active_round.lock().await.clone().unwrap();
+        let round = live.active_round.lock().await.as_ref().unwrap().clone();
         assert_eq!(
-            round.outcome,
+            round.record.outcome,
             Some(RoundOutcome::Completed),
             "the first outcome wins"
         );
@@ -11114,15 +11070,15 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         live.continue_round("t1").await;
 
-        let round = live.active_round.lock().await.clone().unwrap();
+        let round = live.active_round.lock().await.as_ref().unwrap().clone();
         assert!(round.blocked_since_ms.is_none(), "the pause is over");
         assert!(
-            round.blocked_ms >= 15,
+            round.record.blocked_ms >= 15,
             "the wait should be counted, got {}ms",
-            round.blocked_ms
+            round.record.blocked_ms
         );
         assert_eq!(
-            round.adapter_turn_ids,
+            round.record.adapter_turn_ids,
             vec!["t0".to_string(), "t1".to_string()]
         );
 
@@ -11130,11 +11086,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         live.settle_round(Settling::Kernel, RoundOutcome::Canceled)
             .await;
-        let round = live.active_round.lock().await.clone().unwrap();
+        let round = live.active_round.lock().await.as_ref().unwrap().clone();
         assert!(
-            round.blocked_ms >= 30,
+            round.record.blocked_ms >= 30,
             "a second pause must add to the running total, got {}ms",
-            round.blocked_ms
+            round.record.blocked_ms
         );
     }
 
@@ -11375,7 +11331,7 @@ mod tests {
                 .lock()
                 .await
                 .as_ref()
-                .is_some_and(|round| round.outcome.is_some())
+                .is_some_and(|round| round.record.outcome.is_some())
         })
         .await;
 
@@ -11385,8 +11341,8 @@ mod tests {
             .await
             .clone()
             .expect("a round was opened");
-        assert_eq!(round.adapter_turn_ids, vec![turn_id.clone()]);
-        assert_eq!(round.outcome, Some(RoundOutcome::Completed));
+        assert_eq!(round.record.adapter_turn_ids, vec![turn_id.clone()]);
+        assert_eq!(round.record.outcome, Some(RoundOutcome::Completed));
 
         let on_disk = sessions.store.load_chat("w1", "s1").unwrap().items;
         let user_item_id = on_disk
@@ -11399,7 +11355,7 @@ mod tests {
 
         let rounds = sessions.store.load_chat("w1", "s1").unwrap().rounds;
         assert_eq!(rounds.len(), 1, "one settled round must be ledgered");
-        assert_eq!(rounds[0].round_id, round.round_id);
+        assert_eq!(rounds[0].round_id, round.record.round_id);
         assert_eq!(rounds[0].outcome, Some(RoundOutcome::Completed));
         assert_eq!(rounds[0].adapter_turn_ids, vec![turn_id]);
         assert_eq!(rounds[0].user_item_id.as_ref(), Some(&user_item_id));
@@ -11688,8 +11644,7 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .expect("the interrupted round is left dangling")
-            .round_id
+            .expect("the interrupted round is left dangling").record.round_id
             .clone();
         // The cancel retired the agent together with its pump — the interrupt
         // teardown owns both now. A continued round would start a fresh agent
@@ -12170,9 +12125,9 @@ mod tests {
         let round_id_before = {
             let round = live.active_round.lock().await;
             let round = round.as_ref().expect("a round is open, just blocked");
-            assert_eq!(round.adapter_turn_ids, vec![first_turn.clone()]);
-            assert!(round.outcome.is_none(), "blocked is not settled");
-            round.round_id.clone()
+            assert_eq!(round.record.adapter_turn_ids, vec![first_turn.clone()]);
+            assert!(round.record.outcome.is_none(), "blocked is not settled");
+            round.record.round_id.clone()
         };
 
         // The real pump broke its loop for the interaction, same as
@@ -12208,16 +12163,16 @@ mod tests {
             let round = live.active_round.lock().await;
             let round = round.as_ref().unwrap();
             assert_eq!(
-                round.round_id, round_id_before,
+                round.record.round_id, round_id_before,
                 "an approval must not cut a new round"
             );
             assert_eq!(
-                round.adapter_turn_ids.len(),
+                round.record.adapter_turn_ids.len(),
                 2,
                 "the resumed turn must fold into the same round"
             );
             assert!(round.blocked_since_ms.is_none(), "resumed, so unblocked");
-            round.adapter_turn_ids[1].clone()
+            round.record.adapter_turn_ids[1].clone()
         };
         assert_ne!(second_turn, first_turn);
 
@@ -12239,15 +12194,15 @@ mod tests {
                 .lock()
                 .await
                 .as_ref()
-                .is_some_and(|round| round.outcome.is_some())
+                .is_some_and(|round| round.record.outcome.is_some())
         })
         .await;
 
-        let round = live.active_round.lock().await.clone().unwrap();
-        assert_eq!(round.round_id, round_id_before);
-        assert_eq!(round.outcome, Some(RoundOutcome::Completed));
+        let round = live.active_round.lock().await.as_ref().unwrap().clone();
+        assert_eq!(round.record.round_id, round_id_before);
+        assert_eq!(round.record.outcome, Some(RoundOutcome::Completed));
         assert!(
-            round.blocked_ms >= 0,
+            round.record.blocked_ms >= 0,
             "the wait for the approval was tracked"
         );
 
@@ -12302,9 +12257,9 @@ mod tests {
             .await
             .expect("a reject resolves without resuming");
 
-        let round = live.active_round.lock().await.clone().unwrap();
+        let round = live.active_round.lock().await.as_ref().unwrap().clone();
         assert_eq!(
-            round.outcome,
+            round.record.outcome,
             Some(RoundOutcome::Canceled),
             "no continuation means the round is done, not dangling"
         );
@@ -12354,8 +12309,7 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .expect("the round from the interrupted turn is left dangling")
-            .round_id
+            .expect("the round from the interrupted turn is left dangling").record.round_id
             .clone();
 
         // Cancellation retires the process. Install the next fake instance,
@@ -12373,12 +12327,12 @@ mod tests {
             .await
             .expect("accepted");
 
-        let round = live.active_round.lock().await.clone().unwrap();
+        let round = live.active_round.lock().await.as_ref().unwrap().clone();
         assert_eq!(
-            round.round_id, dangling_round_id,
+            round.record.round_id, dangling_round_id,
             "the same round continues"
         );
-        assert_eq!(round.adapter_turn_ids, vec![first_turn, second_turn]);
+        assert_eq!(round.record.adapter_turn_ids, vec![first_turn, second_turn]);
 
         let recorded = sessions.store.load_chat("w1", "s1").unwrap().rounds;
         assert_eq!(
@@ -12428,8 +12382,7 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .unwrap()
-            .round_id
+            .unwrap().record.round_id
             .clone();
 
         // Cancellation retires the process. Install the next fake instance,
@@ -12447,12 +12400,12 @@ mod tests {
             .await
             .expect("accepted");
 
-        let round = live.active_round.lock().await.clone().unwrap();
+        let round = live.active_round.lock().await.as_ref().unwrap().clone();
         assert_ne!(
-            round.round_id, dangling_round_id,
+            round.record.round_id, dangling_round_id,
             "no continuesRound means a fresh round, not a guess"
         );
-        assert_eq!(round.adapter_turn_ids, vec![second_turn]);
+        assert_eq!(round.record.adapter_turn_ids, vec![second_turn]);
 
         let rounds = sessions.store.load_chat("w1", "s1").unwrap().rounds;
         assert_eq!(
@@ -12466,7 +12419,7 @@ mod tests {
             Some(RoundOutcome::Superseded),
             "the superseded round must be recorded even though it never got a terminal adapter event"
         );
-        assert_eq!(rounds[1].round_id, round.round_id);
+        assert_eq!(rounds[1].round_id, round.record.round_id);
         assert_eq!(rounds[1].outcome, None, "the replacement is still running");
     }
 
@@ -12504,7 +12457,7 @@ mod tests {
                 .lock()
                 .await
                 .as_ref()
-                .is_some_and(|round| round.outcome.is_some())
+                .is_some_and(|round| round.record.outcome.is_some())
         })
         .await;
 
@@ -12514,7 +12467,7 @@ mod tests {
             .await
             .clone()
             .expect("the round from `send` is still there");
-        assert_eq!(round.outcome, Some(RoundOutcome::Failed));
+        assert_eq!(round.record.outcome, Some(RoundOutcome::Failed));
         assert_eq!(
             *live.status.lock().await,
             genehub_proto::SessionStatus::Failed,
