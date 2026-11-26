@@ -3450,12 +3450,12 @@ impl SessionManager {
             );
         }
         let agent = live.agent().await;
-        let offered = if matches!(change, Mode { .. }) && agent.is_some() {
+        let catalog = if matches!(change, Mode { .. }) && agent.is_some() {
             None
         } else {
             Some(self.offered(&live, providers).await?)
         };
-        let offered = || offered.as_ref().expect("catalog required for this control");
+        let offered = || catalog.as_ref().expect("catalog required for this control");
         let event = match change {
             Model { model_id } => {
                 listed(
@@ -3541,27 +3541,7 @@ impl SessionManager {
                 SessionEvent::RuntimeAxisChanged { axis_id, value_id }
             }
         };
-        live.edit_meta(|next| {
-            apply_runtime_event(next, &event);
-            if let SessionEvent::ModelChanged { model_id } = &event {
-                let model = offered().models.iter().find(|model| &model.id == model_id);
-                if let Some(model) = model {
-                    if !model.supports_fast && next.fast == Some(true) {
-                        next.fast = Some(false);
-                    }
-                    if next
-                        .effort_id
-                        .as_ref()
-                        .is_some_and(|level| !model.efforts.contains(level))
-                    {
-                        next.effort_id = offered().default_effort.clone();
-                    }
-                }
-            }
-            next.updated_at_ms = now_ms();
-        })
-        .await?;
-        Ok(())
+        live.confirm_runtime(&event, catalog.as_ref(), Some(now_ms())).await
     }
 
     pub async fn respond_permission(
@@ -4540,6 +4520,43 @@ impl Live {
         let result = edit(&mut next);
         self.commit_meta(&mut current, next)?;
         Ok(result)
+    }
+
+    /// User controls and native observations install the same durable binding.
+    async fn confirm_runtime(
+        &self, event: &SessionEvent, catalog: Option<&Catalog>, confirmed_at: Option<i64>,
+    ) -> Result<()> {
+        let mut current = self.meta.lock().await;
+        let (_, mut next) = current.editing(&self.store);
+        match event {
+            SessionEvent::ModelChanged { model_id } => {
+                next.model_id = Some(model_id.clone());
+                if let Some((catalog, model)) = catalog.and_then(|catalog| {
+                    catalog.models.iter().find(|model| &model.id == model_id).map(|model| (catalog, model))
+                }) {
+                    if !model.supports_fast && next.fast == Some(true) {
+                        next.fast = Some(false);
+                    }
+                    if next.effort_id.as_ref().is_some_and(|level| !model.efforts.contains(level)) {
+                        next.effort_id.clone_from(&catalog.default_effort);
+                    }
+                }
+            }
+            SessionEvent::ModeChanged { mode_id } => next.mode_id = Some(mode_id.clone()),
+            SessionEvent::EffortChanged { effort_id } => next.effort_id = Some(effort_id.clone()),
+            SessionEvent::FastChanged { fast } => next.fast = Some(*fast),
+            SessionEvent::RuntimeAxisChanged { axis_id, value_id } => {
+                next.runtime_values.insert(axis_id.clone(), value_id.clone());
+            }
+            _ => return Ok(()),
+        }
+        if next != **current {
+            if let Some(at) = confirmed_at {
+                next.updated_at_ms = at;
+            }
+            self.commit_meta(&mut current, next)?;
+        }
+        Ok(())
     }
 
     async fn commit_agent_binding(
@@ -6569,29 +6586,6 @@ fn turn_summary<'a>(
     })
 }
 
-/// Runtime controls and adapter reports project the same binding fields.
-fn apply_runtime_event(meta: &mut SessionMeta, event: &SessionEvent) {
-    match event {
-        SessionEvent::ModelChanged { model_id } => {
-            meta.model_id = Some(model_id.clone());
-        }
-        SessionEvent::ModeChanged { mode_id } => {
-            meta.mode_id = Some(mode_id.clone());
-        }
-        SessionEvent::EffortChanged { effort_id } => {
-            meta.effort_id = Some(effort_id.clone());
-        }
-        SessionEvent::FastChanged { fast } => {
-            meta.fast = Some(*fast);
-        }
-        SessionEvent::RuntimeAxisChanged { axis_id, value_id } => {
-            meta.runtime_values
-                .insert(axis_id.clone(), value_id.clone());
-        }
-        _ => {}
-    }
-}
-
 /// Applies an event to the in-memory timeline.
 async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
     match &mut event {
@@ -6672,13 +6666,8 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
         | SessionEvent::EffortChanged { .. }
         | SessionEvent::FastChanged { .. }
         | SessionEvent::RuntimeAxisChanged { .. } => {
-            let mut current = live.meta.lock().await;
-            let mut next = current.clone();
-            apply_runtime_event(&mut next, &event);
-            if next != **current {
-                if let Err(error) = live.commit_meta(&mut current, next) {
-                    tracing::warn!(%error, "failed to persist Agent runtime selection");
-                }
+            if let Err(error) = live.confirm_runtime(&event, None, None).await {
+                tracing::warn!(%error, "failed to persist Agent runtime selection");
             }
             return None;
         }
@@ -7169,6 +7158,47 @@ mod tests {
             .await;
         assert!(write.is_err());
         assert_eq!(live.meta.lock().await.title, confirmed.title);
+    }
+
+    #[tokio::test]
+    async fn runtime_acknowledgments_and_agent_reports_publish_one_confirmed_edit() {
+        for report_first in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let sessions = SessionManager::new(test_store(root.path()), Arc::new(Registry::of(vec![Arc::new(Amnesiac)])));
+            let saved = SessionMeta { agent_id: "amnesiac".into(), cwd: root.path().into(), ..meta() };
+            sessions.store.save_meta(&saved).unwrap();
+            let owner = saved.catalog_ref();
+            let live = sessions.live(&owner.id).await.unwrap();
+            let projection = sessions.store.metadata_source(owner.clone());
+            let change = || SessionRuntimeChange::Fast { fast: false };
+            let event = || SessionEvent::FastChanged { fast: false };
+            let original = projection.revision();
+
+            let path = sessions.store.session_dir(&owner.workspace_id, &owner.id).unwrap().join("meta.json");
+            let backup = path.with_extension("saved");
+            std::fs::rename(&path, &backup).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            assert!(sessions.configure_runtime(&owner.id, change(), &ProviderMap::new()).await.is_err());
+            assert_eq!(projection.revision(), original);
+            assert_eq!(live.meta.lock().await.fast, None);
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(backup, path).unwrap();
+
+            if report_first {
+                live.apply_update(event()).await;
+            } else {
+                sessions.configure_runtime(&owner.id, change(), &ProviderMap::new()).await.unwrap();
+            }
+            let revision = projection.revision();
+            assert_ne!(revision, original);
+            let confirmed = sessions.store.load_meta(&owner.workspace_id, &owner.id).unwrap();
+            assert_eq!(confirmed.fast, Some(false));
+
+            live.apply_update(event()).await;
+            sessions.configure_runtime(&owner.id, change(), &ProviderMap::new()).await.unwrap();
+            assert_eq!(projection.revision(), revision);
+            assert_eq!(sessions.store.load_meta(&owner.workspace_id, &owner.id).unwrap(), confirmed);
+        }
     }
 
     #[tokio::test]
