@@ -23,6 +23,7 @@ defineSpecialty({ ...shared,
   resources: { environments: 1, cpu: 1, memoryMb: 768, io: 2, browser: 0, pool: "standard" },
 }, async t => {
   const o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+  const stops: Array<() => void> = [];
   try {
     const seed = await t.flows.main.createBuiltinSession(o.client, o.workspaceId);
     const home = join(o.workspaceRoot, ".genethub", "sessions");
@@ -78,13 +79,27 @@ defineSpecialty({ ...shared,
     await act(o.client, "session.updateMeta", { sessionId: target, title: "committed rename" });
     t.assertions.assert((await listed()).some(s => s.id === target && s.title === "committed rename"),
       "warm catalog hid a committed rename");
+    await t.assertions.expectProtocolCode(() =>
+      o.client.readScope("workspace.sessionCounts", { workspaceId: [] }), "badRequest");
+    const other = join(t.env.root, "empty-project");
+    mkdirSync(other);
+    const project = await act(o.client, "workspace.open", { root: other });
+    const primary = o.client.watchScope("workspace.sessionCounts", { query: { workspaceId: o.workspaceId } });
+    const separate = o.client.watchScope("workspace.sessionCounts", { query: { workspaceId: project.id } });
+    stops.push(primary.subscribe(() => {}), separate.subscribe(() => {}));
+    await Promise.all([primary.ready(), separate.ready()]);
+    t.assertions.assert(primary.snapshot()?.unarchived === 1501 && separate.snapshot()?.unarchived === 0,
+      "two project counts shared the wrong query result");
     await act(o.client, "session.updateMeta", { sessionId: target, archived: true });
+    await t.tools.waitUntil(() => primary.snapshot()?.archived === 1, 5000);
+    t.assertions.assert(separate.snapshot()?.archived === 0, "one project's archive updated another project's count");
     const archived = await counts();
     t.assertions.assert(archived.unarchived === 1500 && archived.archived === 1, "archiving did not move the same session between counts");
     await act(o.client, "session.delete", { sessionId: target });
+    await t.tools.waitUntil(() => primary.snapshot()?.archived === 0, 5000);
     t.assertions.assert(!(await listed()).some(s => s.id === target) && (await counts()).archived === 0, "a deleted session reappeared in a warm catalog");
     t.note(`1500 external records: cold=${Math.round(coldMs)}ms warm=${Math.round(warmMs)}ms; external reconciliation and immediate mutations verified`);
-  } finally { o.client.close(); o.daemon.stop(); await o.mock.stop(); }
+  } finally { stops.forEach(stop => stop()); o.client.close(); o.daemon.stop(); await o.mock.stop(); }
 });
 
 defineSpecialty({ ...shared,

@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 macro_rules! projection {
     ($state:ident) => { None };
     ($state:ident, SessionWatch: $view:ident) => { None };
+    ($state:ident, NativeWatch: session_catalog) => { Some($state.sessions.summary_source()) };
     ($state:ident, $mode:ident: $($source:ident).+) => { Some(&$state.$($source).+) };
 }
 

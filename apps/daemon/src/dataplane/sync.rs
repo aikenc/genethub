@@ -313,12 +313,10 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 ).await,
             }
         }
-        mode if request.query.is_none()
-            && (mode == ViewMode::NativeWatch || mode == ViewMode::Processes && request.watch) =>
+        mode if mode == ViewMode::NativeWatch
+            || mode == ViewMode::Processes && request.watch && request.query.is_none() =>
         {
-            let source = crate::router::views::registered_projection(state, &request.scope)
-                .expect("a registered watch supplies its source");
-            (None, Some(source.clone()))
+            (None, crate::router::views::registered_projection(state, &request.scope).cloned())
         }
         ViewMode::NativeRead | ViewMode::SessionWatch if !request.watch => (None, None),
         ViewMode::Processes if !request.watch && request.known.is_none() => (None, None),
@@ -341,7 +339,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             return state.sessions.directory_snapshot(state, &refs, after, request.query.as_ref().and_then(Value::as_bool))
                 .await.map(Arc::new).map_err(crate::router::protocol_failure);
         }
-        state.sync_objects.snapshot(source.map(|source| (source, view.scope)), async {
+        let unscoped = request.query.is_none() || view.mode != ViewMode::NativeWatch;
+        state.sync_objects.snapshot(source.filter(|_| unscoped).map(|source| (source, view.scope)), async {
             let objects = match workspace {
                 Some((scope, lease)) => match scope.snapshot(state, lease.as_deref()).await {
                     Ok(objects) => Ok(objects),
@@ -379,7 +378,7 @@ where
         let revision = changes.as_mut().map_or(0, |changes| *changes.borrow_and_update());
         let projected = match read(cursor, known.clone()).await {
             Ok(value) => value,
-            Err(error) if source.is_none() => {
+            Err(error) if !request.watch || source.is_none() => {
                 return super::endpoint::send_protocol_error(stream, error).await;
             }
             Err(error) if initial => {

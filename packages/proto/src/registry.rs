@@ -62,7 +62,7 @@ macro_rules! native_sync_views {
             "session.context" => (HistoryQuery, history_context, "context", true);
             "round.trunk.read" => (TrunksQuery, round_trunks, "trunks", true; &[("", &["/summary/index"])]);
             "session.importList" => (ImportQuery, session_import_candidates, "listing", true; &[("sources", &["/agentId"])]);
-            "workspace.sessionCounts" => (WorkspaceQuery, (sessions session_counts, workspace_id), "counts", false);
+            "workspace.sessionCounts" => (WorkspaceQuery, (sessions session_counts, workspace_id) => $crate::SessionCounts, "counts", false, NativeWatch: session_catalog);
             "session.drafts" => (SessionQuery, (sessions drafts, session_id) => Vec<$crate::SessionDraftRow>, "drafts", true, SessionWatch: session; &[("", &["/id"])]);
             "session.previewAnnotations.get" => (SessionQuery, (sessions preview_annotations, session_id) => PreviewReviewDraft, "review", true, SessionWatch: session; &[("annotations", &["/id"])]);
             "round.trunk.list" => (RoundLayerQuery, round_layer, "layer", true; &[("trunks", &["/index"])]);
