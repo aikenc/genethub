@@ -50,9 +50,10 @@ for (const hubEnabled of [false, true]) {
           t.assertions.assert(result.code === 0, "CLI did not observe confirmed pairing");
           const answer = parseJson(result.stdout);
           const state = await opened.client.readScope<HubStatus>("hub-status");
-          const data = answer.data as { state?: string; machineId?: string; url?: string | null };
-          t.assertions.assert(answer.schema === "genet.cli/v1" && state.state === "paired" &&
-            data.state === "paired" && data.machineId === state.machineId && data.url === null,
+          t.assertions.assert(answer.kind === "pair" && state.state === "paired" &&
+            answer.status === "paired" && answer.machineId === state.machineId &&
+            answer.url === null && answer.userCode === null && answer.expiresAt === null &&
+            result.stderr.includes("open this URL in a browser to approve the machine:"),
           "CLI pairing result disagreed with the registered Hub status");
         } finally {
           cancellation.abort();
