@@ -82,7 +82,10 @@ const input = await window.connectionInput();
 const operations = [], events = [], repairs = [], states = [], errors = [], rtcCandidates = [], rtcPairs = [];
 const client = new Client({...input, rtcEnabled:false, heartbeatMs:1000, heartbeatTimeoutMs:1500, onDiagnostic(e) {
   if(e.kind==='error') { errors.push(e.detail.message); if(errors.length>8) errors.shift(); }
-  if(e.kind==='operation' && e.detail.phase==='finish') operations.push({operation:e.detail.operation,transport:e.detail.transport,outcome:e.detail.outcome});
+  if(e.kind==='operation' && e.detail.phase==='finish') operations.push({
+    operation:e.detail.operation, transport:e.detail.transport, outcome:e.detail.outcome,
+    streamResetCode:e.detail.streamResetCode,
+  });
   if(e.kind==='rtc' && e.detail.milestone==='remoteCandidates') rtcCandidates.push({
     host:e.detail.remoteCandidateHost, srflx:e.detail.remoteCandidateSrflx,
     prflx:e.detail.remoteCandidatePrflx, relay:e.detail.remoteCandidateRelay,

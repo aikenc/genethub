@@ -102,12 +102,12 @@ async fn serve(
         endpoint::CarrierKind::Rtc,
     ));
     let carried = carry(&session, inbound, outbound);
-    let result = tokio::select! {
-        result = &mut endpoint => result.context("RTC endpoint task stopped").flatten(),
-        result = carried => result,
+    tokio::select! {
+        result = &mut endpoint => result.context("RTC endpoint task stopped")??,
+        result = carried => result?,
     };
     endpoint.abort();
-    result
+    Ok(())
 }
 
 /// Moves records between the channel and the endpoint until one of them ends.

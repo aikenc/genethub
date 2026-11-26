@@ -31,7 +31,6 @@ import {
   readMessages,
   openRtcDataLink,
   preparePeerHandshake,
-  RtcUpgradeError,
   type DataStream,
   type FabricDataLink,
   type PeerCredential,
@@ -1211,6 +1210,7 @@ export class Client {
           ...context,
           phase: "finish",
           outcome: errorName(rejected),
+          ...(rejected instanceof DataStreamResetError ? { streamResetCode: rejected.code } : {}),
           durationMs: Math.round(this.now() - started),
           closeCode: this.lastClose?.code ?? null,
           hasCloseReason: Boolean(this.lastClose?.reason),
@@ -2107,7 +2107,6 @@ export function diagnosticId(prefix: string): string {
 }
 
 function rtcPhaseOf(error: unknown): RtcFailure["phase"] {
-  if (error instanceof RtcUpgradeError) return error.phase;
   if (error && typeof error === "object" && "phase" in error) {
     const phase = (error as { phase?: unknown }).phase;
     if (

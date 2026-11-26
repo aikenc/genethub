@@ -249,17 +249,17 @@ async fn serve_channel(
         endpoint::CarrierKind::Rtc,
     ));
 
-    let result = tokio::select! {
-        result = &mut endpoint => result.context("RTC endpoint task stopped").flatten(),
-        result = &mut writer => result.context("RTC writer task stopped").flatten(),
-        _ = &mut forward => Ok(()),
-        _ = closed.changed() => Ok(()),
+    tokio::select! {
+        result = &mut endpoint => result.context("RTC endpoint task stopped")??,
+        result = &mut writer => result.context("RTC writer task stopped")??,
+        _ = &mut forward => {},
+        _ = closed.changed() => {},
     };
     endpoint.abort();
     writer.abort();
     forward.abort();
     let _ = channel.close().await;
-    result
+    Ok(())
 }
 
 async fn remove_and_close(registry_key: &str, connection: std::sync::Weak<RTCPeerConnection>) {
