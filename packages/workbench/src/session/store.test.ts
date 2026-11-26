@@ -2265,6 +2265,17 @@ describe("renaming and deleting a conversation", () => {
  * outrun it ended the same way: a turn cut off mid-flight, and a person told
  * only that the outcome was unknown.
  */
+it.each([
+  { id: "other", archived: true },
+  { id: "s1", archived: false },
+  { id: "s1" },
+])("does not confirm an archive with the wrong receipt: %j", async receipt => {
+  const client = { act: vi.fn(async () => receipt) } as unknown as Client;
+  setWorkbenchFixture({ client, sessions: [SESSION] });
+  await expect(useWorkbench.getState().archiveSession("s1", true)).resolves.toBe(false);
+  expect(client.act).toHaveBeenCalledWith("session.updateMeta", { sessionId: "s1", archived: true });
+});
+
 describe("asking the machine about rounds", () => {
   it.each(["item", "page"] as const)("discards a late history %s after access is revoked", async kind => {
     let deliver!: (value: Pick<SessionSnapshot, "items" | "historyWindowed">) => void;

@@ -2086,13 +2086,14 @@ function newest(sessions: SessionSummary[]): SessionSummary | null {
   );
 }
 
-async function updateSessionSummary(
-  get: () => WorkbenchState, set: Setter, patch: ActionArgs<"session.updateMeta">,
-): Promise<boolean> {
+export async function updateSessionMetadata(client: Client, patch: ActionArgs<"session.updateMeta">): Promise<boolean> {
+  const reply = await client.act("session.updateMeta", patch);
+  return Boolean(reply?.id === patch.sessionId && (patch.archived === undefined || reply.archived === patch.archived));
+}
+
+async function updateSessionSummary(get: () => WorkbenchState, set: Setter, patch: ActionArgs<"session.updateMeta">) {
   const client = require_(get().client);
-  const reply = await asked(set, () => client.act("session.updateMeta", patch));
-  return Boolean(reply?.id === patch.sessionId && get().client === client &&
-    (patch.archived === undefined || reply.archived === patch.archived));
+  return Boolean(await asked(set, () => updateSessionMetadata(client, patch))) && get().client === client;
 }
 
 export function currentWorkspace(state: WorkbenchState): string | null {

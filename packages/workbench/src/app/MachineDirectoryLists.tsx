@@ -4,7 +4,7 @@ import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Endpoint, Target } from "../host";
 import { MachineConnections } from "../protocol/machine-connections";
 import { MachineSummaryDirectory, pointCheckedAt, type MachineSummary, type SummaryDirectory } from "../workspace/directory";
-import { changeWorkspaceLifecycle, useWorkbench, workbenchForClient } from "../session/store";
+import { changeWorkspaceLifecycle, updateSessionMetadata, useWorkbench, workbenchForClient } from "../session/store";
 import { hasUnreadReply, initializeReplyReads, useConversationLocalChanges } from "../session/localConversation";
 import { hasCurrentWork, matchesAttention } from "../session/attention";
 import { initialListViews, patchListView, projectFrontTime, projectSearchMatches, type ListViewState, type ListViews } from "../session/project-view";
@@ -241,20 +241,14 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
         try {
           if (!fresh(row)) throw new Error("状态未确认，请先刷新");
           await connections.use(row.target, async target => {
-            const state = workbenchForClient(target);
             if (section === "projects") {
               const operation = action === "apply" ? "remove" : action;
-              if (state && operation === "remove") { await state.removeWorkspace(item.id); return; }
-              if (state) await state.terminateWorkspace(item.id, operation === "resume");
-              else await changeWorkspaceLifecycle(target, item.id, operation);
-              return;
+              const state = workbenchForClient(target);
+              if (state && operation === "remove") return state.removeWorkspace(item.id);
+              await changeWorkspaceLifecycle(target, item.id, operation);
+            } else if (!await updateSessionMetadata(target, { sessionId: item.id, archived: !includeArchived })) {
+              throw new Error("未收到归档结果，请核对后再操作");
             }
-            if (state) {
-              if (!await state.archiveSession(item.id, !includeArchived)) throw new Error("未收到归档结果，请核对后再操作");
-              return;
-            }
-            const reply = await target.act("session.updateMeta", { sessionId: item.id, archived: !includeArchived });
-            if (reply.archived === includeArchived) throw new Error("未收到确认，请核对后再操作");
           });
           succeeded++;
         } catch (e) { failures.push(`${"name" in item ? item.name : item.title}: ${e instanceof Error ? e.message : String(e)}`); }
