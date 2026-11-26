@@ -29,10 +29,11 @@ type BatchAction = "apply" | "terminate" | "resume";
 
 // A member is resumed by its terminated ancestor, so ancestors go first.
 function ancestorsFirst(workspaces: WorkspaceInfo[]) {
+  const { byId } = buildAgentSpaceTree(workspaces);
   const depth = (workspace: WorkspaceInfo) => {
     let count = 0;
     for (let parent = workspace.agentSpace?.parentWorkspaceId; parent && count < workspaces.length; count++) {
-      parent = workspaces.find(candidate => candidate.id === parent)?.agentSpace?.parentWorkspaceId;
+      parent = byId.get(parent)?.agentSpace?.parentWorkspaceId;
     }
     return count;
   };
@@ -149,7 +150,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   };
   const q = query.trim().toLocaleLowerCase(), narrowed = Boolean(q || filter !== "all");
   const matches = (row: MachineSummary, s: SessionSummary) => {
-    const workspace = row.workspaces.find(w => w.id === s.workspaceId);
+    const workspace = buildAgentSpaceTree(row.workspaces).byId.get(s.workspaceId);
     return (Boolean(s.archived) === includeArchived || !includeArchived && hasCurrentWork(s,row.sessions)) && `${s.title} ${s.description ?? ""} ${workspace?.name ?? ""}`.toLocaleLowerCase().includes(q)
       && matchesAttention(s, filter, hasUnreadReply(row.target.deviceHandle ?? row.target.id, s), row.sessions);
   };
@@ -269,7 +270,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     // fresh authenticated connection before it can read the selected body.
     const canOpen = fresh(row) || Boolean(row.cached) && row.target.online !== false
       && row.state !== "denied" && row.state !== "offline";
-    const workspace = row.workspaces.find(w => w.id === session.workspaceId), key = keyOf(row.target, session.id);
+    const workspace = buildAgentSpaceTree(row.workspaces).byId.get(session.workspaceId), key = keyOf(row.target, session.id);
     const machineKey = row.target.deviceHandle ?? row.target.id;
     const pinned = sessionPinned(machineKey, session.id);
     const unread = hasUnreadReply(machineKey, session);

@@ -25,7 +25,7 @@ export function workspaceMembers(
     (roots ? roots[w.id] : w.agentSpace?.parentWorkspaceId) === workspace.id)
     .map(w => ({key:spaceKey(row.target,w.id),workspaceId:w.id,name:w.name,machine:row.target.label,row,workspace:w}));
   const remote = (workspace.agentSpace?.members ?? []).map(member => {
-    const owner = memberSource(sources,member.machineId), child = owner?.workspaces.find(w => w.id === member.workspaceId);
+    const owner = memberSource(sources,member.machineId), child = owner && buildAgentSpaceTree(owner.workspaces).byId.get(member.workspaceId);
     return {key:owner ? spaceKey(owner.target,member.workspaceId) : JSON.stringify([member.machineId,member.workspaceId]),
       workspaceId:member.workspaceId,name:child?.name ?? member.name ?? "Space",machine:owner?.target.label ?? "未连接的机器",row:owner,workspace:child};
   });

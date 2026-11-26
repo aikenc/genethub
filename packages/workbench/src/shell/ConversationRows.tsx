@@ -315,8 +315,7 @@ export function RecentSessions({
 } & RowActions) {
   useSessionPreferences();
   const [pinnedClosed, setPinnedClosed] = useState(false);
-  const tree = buildAgentSpaceTree(workspaces);
-  const byId = new Map(workspaces.map(w => [w.id, w]));
+  const { byId, breadcrumbById } = buildAgentSpaceTree(workspaces);
   const sortedSessions = orderSessions(sessions);
   const { pinned: pinnedSessions, normal: normalSessions } = splitPinnedSessions(
     sortedSessions,
@@ -328,7 +327,7 @@ export function RecentSessions({
       ? byId.get(project.agentSpace.parentWorkspaceId) : undefined;
     return <SessionRow key={session.id} session={session} pick={pick}
       active={session.id === activeSessionId} project={project} parentProject={parentProject}
-      breadcrumb={tree.breadcrumbById[session.workspaceId]}
+      breadcrumb={breadcrumbById[session.workspaceId]}
       machine={machine} pinned={Boolean(machine && sessionPinned(machine, session.id))} {...actions} />;
   };
   return <ul data-density={density}

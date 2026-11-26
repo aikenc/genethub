@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type { WorkspaceInfo, SessionSummary } from "@genehub/proto";
 import { WorkspaceRow } from "../shell/ConversationRows";
 import {
@@ -39,7 +39,7 @@ export function AgentList({
   pick?: boolean;
   listLabel?: string;
 }) {
-  const tree = useMemo(() => buildAgentSpaceTree(workspaces), [workspaces]);
+  const tree = buildAgentSpaceTree(workspaces);
   const wb = useWorkbench();
   const activity = useAgentActivities();
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
