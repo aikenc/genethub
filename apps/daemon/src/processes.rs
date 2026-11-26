@@ -68,9 +68,24 @@ struct CleanupIdentity {
     running_for_seconds: u64,
 }
 
+impl CleanupIdentity {
+    fn from_row(row: &Row) -> Self {
+        Self { pid: row.pid, group: row.group, running_for_seconds: row.running_for_seconds }
+    }
+
+    fn present_in(&self, rows: &[Row], elapsed: u64) -> bool {
+        rows.iter().any(|row| self.pid == row.pid && self.group == row.group &&
+            old_enough(row, self.running_for_seconds.saturating_add(elapsed)))
+    }
+}
+
 /// How much disagreement to allow between our clock and `ps` rounding its
 /// answer down to whole seconds.
 const CLOCK_SLACK: u64 = 5;
+
+fn old_enough(row: &Row, seconds: u64) -> bool {
+    row.running_for_seconds.saturating_add(CLOCK_SLACK) >= seconds
+}
 
 /// Which session each running agent belongs to.
 ///
@@ -121,13 +136,9 @@ impl Processes {
             receipt.error = Some("process census unavailable before shutdown; descendant cleanup remains unconfirmed".into());
             return receipt;
         };
-        let mut owned = claimed_by(&rows, agent, agent.watched_at.elapsed().as_secs());
-        if let Some(parent) = rows.iter().find(|row| {
-            row.pid == agent.pid
-                && row.running_for_seconds + CLOCK_SLACK >= agent.watched_at.elapsed().as_secs()
-        }) {
-            owned.push(parent);
-        }
+        let watched_for = agent.watched_at.elapsed().as_secs();
+        let mut owned = claimed_by(&rows, agent, watched_for);
+        owned.extend(owner(&rows, agent, watched_for));
         if owned.len() > 4096 {
             receipt.error =
                 Some("process cleanup exceeds the 4096-process observation bound".into());
@@ -135,11 +146,7 @@ impl Processes {
         receipt.processes = owned
             .into_iter()
             .take(4096)
-            .map(|row| CleanupIdentity {
-                pid: row.pid,
-                group: row.group,
-                running_for_seconds: row.running_for_seconds,
-            })
+            .map(CleanupIdentity::from_row)
             .collect();
         receipt
     }
@@ -162,14 +169,7 @@ impl Processes {
         let remaining = receipt
             .processes
             .iter()
-            .filter(|old| {
-                rows.iter().any(|now| {
-                    old.pid == now.pid
-                        && old.group == now.group
-                        && now.running_for_seconds.saturating_add(CLOCK_SLACK)
-                            >= old.running_for_seconds.saturating_add(elapsed)
-                })
-            })
+            .filter(|old| old.present_in(&rows, elapsed))
             .map(|old| old.pid)
             .collect::<Vec<_>>();
         if !remaining.is_empty() {
@@ -273,7 +273,7 @@ impl Processes {
         let remaining = claimed_by(&after, agent, agent.watched_at.elapsed().as_secs());
         let known_remaining = claimed
             .iter()
-            .filter(|old| after.iter().any(|now| same_process(old, now)))
+            .filter(|old| CleanupIdentity::from_row(old).present_in(&after, 0))
             .count();
         if !remaining.is_empty() || known_remaining > 0 {
             anyhow::bail!(
@@ -393,10 +393,8 @@ impl Row {
     }
 }
 
-fn same_process(before: &Row, after: &Row) -> bool {
-    before.pid == after.pid
-        && before.group == after.group
-        && after.running_for_seconds + CLOCK_SLACK >= before.running_for_seconds
+fn owner(census: &[Row], agent: Agent, watched_for: u64) -> Option<&Row> {
+    census.iter().find(|row| row.pid == agent.pid && old_enough(row, watched_for))
 }
 
 /// The processes of a session's agent, excluding the agent.
@@ -413,10 +411,7 @@ fn same_process(before: &Row, after: &Row) -> bool {
 /// visibility of its leftovers with it; the alternative cost is ending
 /// processes that were never ours, which is not a trade.
 fn claimed_by(census: &[Row], agent: Agent, watched_for: u64) -> Vec<&Row> {
-    let still_the_agent = census
-        .iter()
-        .any(|row| row.pid == agent.pid && row.running_for_seconds + CLOCK_SLACK >= watched_for);
-    if !still_the_agent {
+    if owner(census, agent, watched_for).is_none() {
         return Vec::new();
     }
 
@@ -683,6 +678,16 @@ fn registered_trees(
 #[cfg(test)]
 mod projection_tests {
     use super::*;
+
+    #[test]
+    fn cleanup_receipts_distinguish_reused_pids_and_keep_elapsed_time() {
+        let row = Row { pid: 42, parent: 1, group: 9, running_for_seconds: 60, command: "agent".into() };
+        let receipt = CleanupIdentity::from_row(&row);
+        assert!(receipt.present_in(std::slice::from_ref(&row), CLOCK_SLACK));
+        assert!(!receipt.present_in(std::slice::from_ref(&row), CLOCK_SLACK + 1));
+        assert!(!receipt.present_in(&[Row { group: 42, ..row.clone() }], 0));
+        assert!(!receipt.present_in(&[Row { running_for_seconds: 1, ..row }], 0));
+    }
 
     #[tokio::test]
     async fn attaching_and_detaching_an_owner_wakes_process_observers() {
