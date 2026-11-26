@@ -26,6 +26,7 @@ pub mod env;
 pub mod file;
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -112,25 +113,31 @@ struct Run {
 
 impl Run {
     fn release(&mut self) {
-        self.status.running = false;
         self.queued = false;
         self.stop = None;
+    }
+
+    fn running(&self) -> bool {
+        self.stop.is_some() && !self.queued
+    }
+
+    fn published(&self) -> RunStatus {
+        RunStatus { running: self.stop.is_some(), ..self.status.clone() }
     }
 }
 
 /// The first run is immediate. Subsequent runs default to a full interval
 /// after completion; start-based timing is an explicit, short-command opt-in.
 fn due(now: Instant, run: &Run, spec: &file::Spec) -> bool {
-    if run.status.running {
-        return false;
-    }
+    let elapsed = |at| now.saturating_duration_since(at);
+    run.stop.is_none() && ready(spec, run.last_started.map(elapsed), run.last_finished.map(elapsed))
+}
+
+fn ready(spec: &file::Spec, started: Option<Duration>, finished: Option<Duration>) -> bool {
     match spec.schedule {
-        file::Schedule::FixedDelay => run
-            .last_finished
-            .is_none_or(|finished| now >= finished + spec.every),
-        file::Schedule::Interval => run.last_started.is_none_or(|started| {
-            let finished = run.last_finished.unwrap_or(started);
-            now >= (started + spec.every).max(finished + MIN_GAP)
+        file::Schedule::FixedDelay => finished.is_none_or(|elapsed| elapsed >= spec.every),
+        file::Schedule::Interval => started.is_none_or(|started| {
+            started >= spec.every && finished.unwrap_or(started) >= MIN_GAP
         }),
     }
 }
@@ -177,12 +184,9 @@ impl Hooks {
                 let id = entry.id().to_owned();
                 let shared = persisted.get(&id);
                 let status = runs.get(&(workspace_id.to_owned(), id.clone()))
-                    .map(|run| &run.status)
-                    .filter(|local| {
-                        shared.is_none_or(|other| local.last_started_at_ms >= other.last_started_at_ms)
-                    })
-                    .or(shared)
-                    .cloned()
+                    .filter(|run| shared.is_none_or(|other| run.status.last_started_at_ms >= other.last_started_at_ms))
+                    .map(Run::published)
+                    .or_else(|| shared.cloned())
                     .unwrap_or_default();
                 let mut info = HookInfo {
                     id,
@@ -245,7 +249,6 @@ impl Hooks {
                 }
                 let (signal, stop) = watch::channel(false);
                 run.stop = Some(signal);
-                run.status.running = true;
                 run.queued = true;
                 stop
             };
@@ -345,7 +348,7 @@ impl Hooks {
         let mut runs = self.runs.lock().expect("never poisoned");
         let before = runs.len();
         runs.retain(|(workspace, id), run| {
-            workspace != workspace_id || present.contains(id) || (run.status.running && !run.queued)
+            workspace != workspace_id || present.contains(id) || run.running()
         });
         if runs.len() != before {
             write_status_file(workspace_id, project_root, &runs);
@@ -355,7 +358,7 @@ impl Hooks {
     fn forget_projects_except(&self, workspace_ids: &HashSet<String>) {
         let mut runs = self.runs.lock().expect("never poisoned");
         runs.retain(|(workspace, _), run| {
-            workspace_ids.contains(workspace) || (run.status.running && !run.queued)
+            workspace_ids.contains(workspace) || run.running()
         });
     }
 
@@ -405,7 +408,6 @@ impl Hooks {
             let Some(mut guard) = guard else {
                 return Ok(None);
             };
-            use std::io::{Read, Seek, SeekFrom, Write};
             let mut timestamp = Vec::new();
             guard.file.read_to_end(&mut timestamp)?;
             let (previous, finished) = match timestamp.len() {
@@ -430,30 +432,17 @@ impl Hooks {
                 // wrote the legacy start-only format). The lock proves it no
                 // longer owns execution. Observe that fact once, then honor a
                 // complete cooldown instead of immediately replaying its work.
-                guard.file.seek(SeekFrom::Start(8))?;
-                guard.file.write_all(&now.to_le_bytes())?;
-                guard.file.set_len(16)?;
-                guard.file.sync_all()?;
+                write_timestamps(&mut guard.file, 8, &[now])?;
                 recovered_completion = true;
                 return Ok(None);
             }
-            let cooling = match spec.schedule {
-                file::Schedule::FixedDelay => {
-                    previous > 0 && now.saturating_sub(finished) < spec.every.as_millis() as i64
-                }
-                file::Schedule::Interval => {
-                    now.saturating_sub(previous) < spec.every.as_millis() as i64
-                        || now.saturating_sub(finished) < MIN_GAP.as_millis() as i64
-                }
-            };
-            if cooling {
+            let elapsed = |then| Duration::from_millis(now.saturating_sub(then).max(0) as u64);
+            let finished = (spec.schedule == file::Schedule::Interval || previous > 0)
+                .then(|| elapsed(finished));
+            if !ready(&spec, Some(elapsed(previous)), finished) {
                 return Ok(None);
             }
-            guard.file.seek(SeekFrom::Start(0))?;
-            guard.file.write_all(&now.to_le_bytes())?;
-            guard.file.write_all(&0i64.to_le_bytes())?;
-            guard.file.set_len(16)?;
-            guard.file.sync_all()?;
+            write_timestamps(&mut guard.file, 0, &[now, 0])?;
             Ok(Some(guard))
         });
         let mut ownership = match ownership {
@@ -504,7 +493,6 @@ impl Hooks {
                     run.status.runs = run.status.runs.max(shared.runs);
                     run.status.consecutive_failures = shared.consecutive_failures;
                 }
-                run.status.running = true;
                 run.queued = false;
                 run.last_started = Some(started);
                 run.status.last_started_at_ms = Some(started_at_ms);
@@ -780,7 +768,7 @@ fn write_status_file(workspace_id: &str, project_root: &Path, runs: &HashMap<Key
                 .get(id)
                 .is_none_or(|old| old.last_started_at_ms <= run.status.last_started_at_ms)
             {
-                map.insert(id.clone(), run.status.clone());
+                map.insert(id.clone(), run.published());
             }
         }
         let bytes = serde_json::to_vec(&map).map_err(std::io::Error::other)?;
@@ -792,6 +780,15 @@ fn write_status_file(workspace_id: &str, project_root: &Path, runs: &HashMap<Key
     }
 }
 
+fn write_timestamps(file: &mut std::fs::File, offset: u64, stamps: &[i64]) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    for stamp in stamps {
+        file.write_all(&stamp.to_le_bytes())?;
+    }
+    file.set_len(16)?;
+    file.sync_all()
+}
+
 struct FileGuard {
     file: std::fs::File,
     path: PathBuf,
@@ -800,13 +797,7 @@ struct FileGuard {
 impl Drop for FileGuard {
     fn drop(&mut self) {
         if self.local.is_some() {
-            use std::io::{Seek, SeekFrom, Write};
-            let saved = (|| -> std::io::Result<()> {
-                self.file.seek(SeekFrom::Start(8))?;
-                self.file.write_all(&now_ms().to_le_bytes())?;
-                self.file.sync_all()
-            })();
-            if let Err(error) = saved {
+            if let Err(error) = write_timestamps(&mut self.file, 8, &[now_ms()]) {
                 tracing::warn!(%error, "could not persist hook finish time");
             }
         }
@@ -914,7 +905,6 @@ mod tests {
                 Run {
                     stop: Some(signal),
                     queued: true,
-                    status: RunStatus { running: true, ..RunStatus::default() },
                     ..Run::default()
                 },
             );
