@@ -1,6 +1,6 @@
 import type { HubStatus } from "@genehub/proto";
 import path from "node:path";
-import { act, defineSpecialty, parseJson, runGenetAsync, startHub, type CaseContext } from "../../framework/public.ts";
+import { defineSpecialty, parseJson, runGenetAsync, startHub, type CaseContext } from "../../framework/public.ts";
 
 type Opened = Awaited<ReturnType<CaseContext["flows"]["main"]["openWorkspace"]>>;
 type Row = { machineId: string; deviceHandle?: string; local: boolean; sources: string[]; online: boolean | null };
@@ -34,13 +34,30 @@ for (const hubEnabled of [false, true]) {
       if (hub) {
         const owner = hub.browser();
         await hub.signInOwner(owner);
-        const pairing = await act(opened.client, "hub.pair", { hubUrl: hub.origin, displayName: "directory-machine" });
-        if (pairing.state !== "pairing") throw new Error("Hub pairing did not start");
-        await hub.approvePairing(owner, pairing.userCode);
-        await t.tools.waitUntil(async () => {
+        const cancellation = new AbortController();
+        const login = runGenetAsync(opened.daemon.genet, ["hub", "login", "--hub", hub.origin, "--name", "directory-machine", "--wait"],
+          opened.daemon.env, { signal: cancellation.signal });
+        try {
+          let userCode = "";
+          await t.tools.waitUntil(async () => {
+            const status = await opened.client.readScope<HubStatus>("hub-status");
+            if (status.state !== "pairing") return false;
+            userCode = status.userCode;
+            return true;
+          }, 30_000);
+          await hub.approvePairing(owner, userCode);
+          const result = await login;
+          t.assertions.assert(result.code === 0, "CLI did not observe confirmed pairing");
+          const answer = parseJson(result.stdout);
           const state = await opened.client.readScope<HubStatus>("hub-status");
-          return state.state === "paired";
-        }, 30000);
+          const data = answer.data as { state?: string; machineId?: string; url?: string | null };
+          t.assertions.assert(answer.schema === "genet.cli/v1" && state.state === "paired" &&
+            data.state === "paired" && data.machineId === state.machineId && data.url === null,
+          "CLI pairing result disagreed with the registered Hub status");
+        } finally {
+          cancellation.abort();
+          await login.catch(() => {});
+        }
       }
       const listed = (await json(opened, ["machine", "list"])).data;
       const legacy = (await json(opened, ["machine", "list", "--reachable"])).data;

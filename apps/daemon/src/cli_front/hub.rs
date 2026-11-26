@@ -4,15 +4,14 @@
 //! enroll without a tray: `hub login` prints a browser URL; a human opens it
 //! elsewhere; `--wait` blocks until the daemon is paired.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::channel;
-use genehub_proto::{HubClaim, HubStatus};
+use genehub_proto::{HubClaim, HubStatus, SyncBatch, SyncOp, SyncRead, SYNC_METHOD};
 
-use super::rpc::Rpc;
+use super::rpc::{JsonFrames, Rpc};
 use super::{fail, ok, EXIT_FAILED, EXIT_INVALID_ARGS};
 
-const WAIT_POLL: Duration = Duration::from_secs(2);
 /// Pairing codes expire on the Hub side in minutes; this is how long the CLI
 /// will sit for `--wait` before giving up and telling the caller to retry.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -31,15 +30,17 @@ pub async fn hub(args: &[String]) -> i32 {
         Ok(rpc) => rpc,
         Err(code) => return code,
     };
-    match verb {
-        "status" => status(&rpc).await,
-        "link" => link(&rpc).await,
-        _ => unpair(&rpc).await,
+    if verb == "link" {
+        return link(&rpc).await;
     }
-}
-
-async fn status(rpc: &Rpc) -> i32 {
-    match rpc.read_object("hub-status", None).await {
+    let status = if verb == "status" {
+        rpc.read_object("hub-status", None).await
+    } else {
+        rpc.action::<HubStatus>("hub.unpair", serde_json::Value::Null)
+            .await
+            .map(|status| serde_json::to_value(status).unwrap_or_default())
+    };
+    match status {
         Ok(status) => ok(status),
         Err(error) => fail("internal", &format!("{error:#}"), EXIT_FAILED),
     }
@@ -50,19 +51,24 @@ async fn status(rpc: &Rpc) -> i32 {
 /// Prints a frozen JSON object with `url` = the Hub's
 /// `verificationUriComplete` — never assembled by us (`genethub-cli.md` §4.1).
 async fn login(args: &[String]) -> i32 {
-    let options = match LoginOptions::parse(args) {
+    let options: LoginOptions = match super::generic::command_arguments("hub.login", args) {
         Ok(options) => options,
+        Err(error) => return fail("invalid_args", &error.message, EXIT_INVALID_ARGS),
+    };
+    let hub_url = match resolve_hub_url(options.hub_url) {
+        Ok(url) => url,
         Err(message) => return fail("invalid_args", &message, EXIT_INVALID_ARGS),
     };
-    warn_if_cross_channel(&options.hub_url);
+    warn_if_cross_channel(&hub_url);
 
     let rpc = match Rpc::connect_or_exit().await {
         Ok(rpc) => rpc,
         Err(code) => return code,
     };
-    let current = match fetch_status(&rpc).await {
+    let fetch_status = || rpc.read_data::<HubStatus>("hub-status", None);
+    let current = match fetch_status().await {
         Ok(status) => status,
-        Err(error) => return fail("internal", &error, EXIT_FAILED),
+        Err(error) => return fail("internal", &format!("{error:#}"), EXIT_FAILED),
     };
 
     // Already paired: no-op that returns the current status, so a script can
@@ -77,17 +83,14 @@ async fn login(args: &[String]) -> i32 {
             super::emit_stderr("pairing already in progress; reusing the open code");
             current
         }
-        _ => match rpc
-            .pair_hub(&options.hub_url, options.name.as_deref())
-            .await
-        {
+        _ => match rpc.pair_hub(&hub_url, options.name.as_deref()).await {
             Ok(status) => status,
             Err(error) => {
                 let message = error.to_string();
                 if message.contains("already paired") {
-                    match fetch_status(&rpc).await {
+                    match fetch_status().await {
                         Ok(status) => return ok(login_payload(&status, None)),
-                        Err(error) => return fail("internal", &error, EXIT_FAILED),
+                        Err(error) => return fail("internal", &format!("{error:#}"), EXIT_FAILED),
                     }
                 }
                 let message = bare(&message);
@@ -107,7 +110,7 @@ async fn login(args: &[String]) -> i32 {
         return ok(payload);
     }
 
-    wait_until_settled(&rpc, payload).await
+    wait_until_settled(&rpc, status, payload).await
 }
 
 async fn link(rpc: &Rpc) -> i32 {
@@ -146,42 +149,12 @@ fn bare(message: &str) -> &str {
     }
 }
 
-async fn unpair(rpc: &Rpc) -> i32 {
-    match rpc
-        .action::<HubStatus>("hub.unpair", serde_json::Value::Null)
-        .await
-    {
-        Ok(status) => ok(serde_json::to_value(status).unwrap_or_default()),
-        Err(error) => fail("internal", &format!("{error:#}"), EXIT_FAILED),
-    }
-}
-
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct LoginOptions {
-    hub_url: String,
+    hub_url: Option<String>,
     name: Option<String>,
     wait: bool,
-}
-
-impl LoginOptions {
-    fn parse(args: &[String]) -> Result<Self, String> {
-        #[derive(Default, serde::Deserialize)]
-        #[serde(default, rename_all = "camelCase")]
-        struct Args {
-            hub_url: Option<String>,
-            name: Option<String>,
-            wait: bool,
-        }
-        let Args {
-            hub_url,
-            name,
-            wait,
-        } = super::generic::command_arguments("hub.login", args).map_err(|error| error.message)?;
-        Ok(Self {
-            hub_url: resolve_hub_url(hub_url)?,
-            name,
-            wait,
-        })
-    }
 }
 
 pub(super) fn resolve_hub_url(explicit: Option<String>) -> Result<String, String> {
@@ -220,12 +193,6 @@ fn warn_if_cross_channel(hub_url: &str) {
         }
         _ => {}
     }
-}
-
-async fn fetch_status(rpc: &Rpc) -> Result<HubStatus, String> {
-    rpc.read_data("hub-status", None)
-        .await
-        .map_err(|error| format!("{error:#}"))
 }
 
 /// Frozen stdout shape for `hub login` / `hub link` (`genethub-cli.md` §4.1).
@@ -280,35 +247,65 @@ fn login_payload(status: &HubStatus, claim: Option<&HubClaim>) -> serde_json::Va
     payload
 }
 
-async fn wait_until_settled(rpc: &Rpc, initial: serde_json::Value) -> i32 {
-    let deadline = Instant::now() + WAIT_TIMEOUT;
-    loop {
-        match fetch_status(rpc).await {
-            Ok(status @ HubStatus::Paired { .. }) => {
-                return ok(login_payload(&status, None));
-            }
-            Ok(HubStatus::Failed { message, .. }) => {
-                return fail("hub_unreachable", &message, EXIT_FAILED)
-            }
-            Ok(HubStatus::Pairing { expires_at, .. }) => {
-                if Instant::now() >= deadline {
-                    return fail(
-                        "hub_unreachable",
-                        &format!("pairing timed out (code expires at {expires_at})"),
-                        EXIT_FAILED,
-                    );
+async fn wait_until_settled(rpc: &Rpc, mut status: HubStatus, initial: serde_json::Value) -> i32 {
+    let watch = async {
+        let read = SyncRead {
+            scope: "hub-status".into(),
+            query: None,
+            watch: true,
+            known: None,
+            known_items: None,
+        };
+        let (head, stream) = rpc
+            .open_exchange(
+                SYNC_METHOD,
+                serde_json::Value::Null,
+                serde_json::to_vec(&read)?,
+            )
+            .await?;
+        anyhow::ensure!(
+            head.metadata["codec"] == "json-u32be",
+            "invalid hub status response"
+        );
+        let mut frames = JsonFrames::new(stream);
+        let mut version = None;
+        while let Some(batch) = frames.next::<SyncBatch>().await? {
+            // Hub status is one object and fits in a single publication.
+            anyhow::ensure!(
+                batch.complete && batch.base_version == version,
+                "invalid hub status version"
+            );
+            version = Some(batch.version);
+            let [SyncOp::Put { key, value }] = batch.ops.as_slice() else {
+                anyhow::bail!("hub status object missing");
+            };
+            anyhow::ensure!(key == "status", "unexpected hub status object");
+            status = serde::Deserialize::deserialize(value)?;
+            match &status {
+                HubStatus::Paired { .. } => return Ok(ok(login_payload(&status, None))),
+                HubStatus::Failed { message, .. } => {
+                    return Ok(fail("hub_unreachable", message, EXIT_FAILED))
                 }
+                _ => {}
             }
-            Ok(HubStatus::Unpaired) => {
-                // Race: we saw pairing, then it flipped briefly — keep waiting
-                // until the deadline rather than pretending success.
-                if Instant::now() >= deadline {
-                    return ok(initial);
-                }
-            }
-            Err(error) => return fail("daemon_unreachable", &error, super::EXIT_UNREACHABLE),
         }
-        tokio::time::sleep(WAIT_POLL).await;
+        anyhow::bail!("the daemon stopped publishing hub status")
+    };
+    match tokio::time::timeout(WAIT_TIMEOUT, watch).await {
+        Ok(Ok(code)) => code,
+        Ok(Err(error)) => fail(
+            "daemon_unreachable",
+            &format!("{error:#}"),
+            super::EXIT_UNREACHABLE,
+        ),
+        Err(_) => match status {
+            HubStatus::Pairing { expires_at, .. } => fail(
+                "hub_unreachable",
+                &format!("pairing timed out (code expires at {expires_at})"),
+                EXIT_FAILED,
+            ),
+            _ => ok(initial),
+        },
     }
 }
 
