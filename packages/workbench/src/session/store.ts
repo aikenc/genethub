@@ -222,6 +222,7 @@ export interface AgentConfigState {
 
 type ProviderFields = Omit<Extract<ActionArgs<"settings.provider">, { operation: "set" }>, "operation">;
 export type ProviderInput = Pick<ProviderFields, "providerId"> & Partial<ProviderFields>;
+export type SpeechInput = ActionArgs<"speech.settings.setQwen3"> & { stubEnabled: boolean };
 
 interface WorkbenchState {
   client: Client | null;
@@ -344,14 +345,7 @@ interface WorkbenchState {
    */
   downloadUpdate(): Promise<void>;
   setProvider(input: ProviderInput): Promise<void>;
-  setSpeechQwen3(input: {
-    stubEnabled: boolean;
-    contextEnabled: boolean;
-    pinnedTerms: string[];
-    languageHints: string[];
-    collectCorrections: boolean;
-    workspaceId?: string;
-  }): Promise<void>;
+  setSpeechQwen3(input: SpeechInput): Promise<void>;
   probeSpeechRuntime(): Promise<SpeechRuntimeStatus | null>;
   /** Removes a provider the user added (a shipped one is cleared with an empty key). */
   forgetProvider(providerId: string): Promise<void>;

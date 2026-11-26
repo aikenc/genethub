@@ -14,7 +14,7 @@ import type { Endpoint, Host } from "../host";
 import { Pairing } from "../hub/Pairing";
 import type { RtcFailure, RtcState } from "../protocol/client";
 import { useAction, useScope } from "../protocol/scopes";
-import { useWorkbench } from "../session/store";
+import { useWorkbench, type SpeechInput } from "../session/store";
 import { UI_SCALE_OPTIONS, useUiScale } from "../theme/scale";
 import { THEME_OPTIONS, useTheme } from "../theme/store";
 import { readRtcEnabled, writeRtcEnabled } from "./rtc";
@@ -106,14 +106,7 @@ function SpeechSettingsCard({
   host: Host;
   speech?: SpeechSettings;
   workspaceId?: string;
-  onSave(input: {
-    stubEnabled: boolean;
-    contextEnabled: boolean;
-    pinnedTerms: string[];
-    languageHints: string[];
-    collectCorrections: boolean;
-    workspaceId?: string;
-  }): Promise<void>;
+  onSave(input: SpeechInput): Promise<void>;
   onProbe(): Promise<SpeechRuntimeStatus | null>;
 }) {
   const [stubEnabled, setStubEnabled] = useState(speech?.stubEnabled ?? false);
