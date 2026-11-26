@@ -1,5 +1,3 @@
-import { useEffect, useState } from "react";
-
 /**
  * Compact age for tab titles: `3m` / `2h` / `3d`.
  *
@@ -14,13 +12,4 @@ export function compactAge(atMs: number | undefined, nowMs: number): string | nu
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours}h`;
   return `${Math.floor(hours / 24)}d`;
-}
-
-export function useNow(intervalMs = 30_000): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const id = window.setInterval(() => setNow(Date.now()), intervalMs);
-    return () => window.clearInterval(id);
-  }, [intervalMs]);
-  return now;
 }
