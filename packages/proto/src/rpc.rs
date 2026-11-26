@@ -478,10 +478,9 @@ pub struct SessionCreationReceipt {
 
 /// Resolves an explicit configuration or tags against current machine settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(untagged, deny_unknown_fields)]
-#[ts(export, export_to = "index.ts", untagged)]
+#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
+#[ts(export, export_to = "index.ts", untagged, rename_all_fields = "camelCase")]
 pub enum SessionCreationRoute {
-    #[serde(rename_all = "camelCase")]
     Concrete {
         agent_id: String,
         model_id: Option<String>,
@@ -493,7 +492,6 @@ pub enum SessionCreationRoute {
         #[ts(optional)]
         runtime_values: Option<std::collections::BTreeMap<String, String>>,
     },
-    #[serde(rename_all = "camelCase")]
     Tags {
         tags: Vec<String>,
         #[serde(default)]
@@ -568,12 +566,11 @@ pub struct SessionMetaPatch {
 /// reviewable contract: the daemon can state exactly which invariants each
 /// operation must re-check instead of diffing arbitrary fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[ts(export, export_to = "index.ts")]
 pub enum AgentSpaceOperation {
     /// Mounts a component, or reconfigures one that is already mounted.
     /// Registers the Space itself when it is still at revision `0`.
-    #[serde(rename_all = "camelCase")]
     SetComponent {
         component_id: String,
         enabled: bool,
@@ -581,13 +578,10 @@ pub enum AgentSpaceOperation {
     },
     /// Unmounts a component. Its session-scope history stays on disk; only
     /// the registration goes away.
-    #[serde(rename_all = "camelCase")]
     RemoveComponent { component_id: String },
     /// Moves the Space in the ownership tree, or detaches it into a project
     /// root when the parent is absent.
-    #[serde(rename_all = "camelCase")]
     SetParent { parent_workspace_id: Option<String> },
-    #[serde(rename_all = "camelCase")]
     SetLifecycle { lifecycle: String },
 }
 

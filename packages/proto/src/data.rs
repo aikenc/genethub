@@ -45,28 +45,24 @@ pub enum ConnectionAdmission {
 /// secret.  Loopback uses the one-use proof delivered by the owner-only shell
 /// as its short-lived PSK.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[ts(export, export_to = "index.ts")]
 pub enum PeerAuth {
-    #[serde(rename_all = "camelCase")]
     Loopback {
         context: String,
         nonce: String,
         proof: String,
     },
-    #[serde(rename_all = "camelCase")]
     Device {
         device_id: String,
         nonce: String,
         proof: String,
     },
-    #[serde(rename_all = "camelCase")]
     Hosted {
         capability_id: String,
         nonce: String,
         proof: String,
     },
-    #[serde(rename_all = "camelCase")]
     Invite {
         invite_id: String,
         nonce: String,
@@ -147,15 +143,13 @@ pub struct ExchangeResponseHead {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[ts(export, export_to = "index.ts")]
 pub enum WorkspaceFileSource {
-    #[serde(rename_all = "camelCase")]
     WorkspaceFile {
         workspace_handle: String,
         path: String,
     },
-    #[serde(rename_all = "camelCase")]
     MachineFile { absolute_path: String },
 }
 

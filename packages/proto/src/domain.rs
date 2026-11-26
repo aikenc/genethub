@@ -985,15 +985,13 @@ pub struct PreviewAnnotationSource {
 
 /// Where on a preview the person pointed. Coordinates are original-image pixels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[ts(export, export_to = "index.ts")]
 pub enum PreviewAnnotationTarget {
-    #[serde(rename_all = "camelCase")]
     VideoTime {
         #[ts(type = "number")]
         time_ms: u64,
     },
-    #[serde(rename_all = "camelCase")]
     MarkdownLines {
         #[ts(type = "number")]
         start_line: u32,
@@ -1001,14 +999,12 @@ pub enum PreviewAnnotationTarget {
         end_line: u32,
         excerpt: String,
     },
-    #[serde(rename_all = "camelCase")]
     HtmlElement {
         selector: String,
         tag: String,
         excerpt: String,
         dom_fingerprint: String,
     },
-    #[serde(rename_all = "camelCase")]
     ImageRect {
         #[ts(type = "number")]
         x: u32,
@@ -2115,13 +2111,12 @@ pub struct SupportDiagnosticEvent {
 /// renders from what it gets back, rather than tracking the flow itself and
 /// getting out of step with the daemon after a restart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "state", rename_all = "camelCase")]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[ts(export, export_to = "index.ts")]
 pub enum HubStatus {
     /// No Hub. Everything still works on this machine over loopback.
     Unpaired,
     /// A code is on screen, waiting for someone to approve it in a browser.
-    #[serde(rename_all = "camelCase")]
     Pairing {
         hub_url: String,
         user_code: String,
@@ -2138,7 +2133,6 @@ pub enum HubStatus {
         #[serde(default)]
         pair_proof: String,
     },
-    #[serde(rename_all = "camelCase")]
     Paired {
         hub_url: String,
         /// The Hub's id for this machine, which is what the owner sees listed.
@@ -2149,7 +2143,6 @@ pub enum HubStatus {
     },
     /// Pairing was attempted and did not finish. Kept until the next attempt so
     /// the reason stays on screen instead of reverting to "unpaired".
-    #[serde(rename_all = "camelCase")]
     Failed { hub_url: String, message: String },
 }
 
