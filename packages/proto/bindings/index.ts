@@ -2134,12 +2134,6 @@ export type SpeechSettings = { runtime: SpeechRuntimeDescriptor,
  */
 stubEnabled: boolean, contextEnabled: boolean, pinnedTerms: Array<string>, languageHints: Array<string>, 
 /**
- * Legacy machine-wide flag retained on the wire for clients that predate
- * project-scoped consent. New daemons always return false and use
- * `correction_workspaces` instead.
- */
-collectCorrections: boolean, 
-/**
  * Stable workspace ids for which the user explicitly enabled local
  * preference collection. Consent for one project must never silently
  * enable collection in another project on the same machine.

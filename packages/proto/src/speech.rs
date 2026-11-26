@@ -79,10 +79,6 @@ pub struct SpeechSettings {
     pub context_enabled: bool,
     pub pinned_terms: Vec<String>,
     pub language_hints: Vec<String>,
-    /// Legacy machine-wide flag retained on the wire for clients that predate
-    /// project-scoped consent. New daemons always return false and use
-    /// `correction_workspaces` instead.
-    pub collect_corrections: bool,
     /// Stable workspace ids for which the user explicitly enabled local
     /// preference collection. Consent for one project must never silently
     /// enable collection in another project on the same machine.

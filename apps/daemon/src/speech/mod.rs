@@ -368,9 +368,6 @@ pub fn settings(config: &SpeechConfig) -> SpeechSettings {
         context_enabled: config.context_enabled,
         pinned_terms: config.pinned_terms.clone(),
         language_hints: config.language_hints.clone(),
-        // Never project a legacy machine-wide opt-in back to clients. A user
-        // must choose every project explicitly in the new UI.
-        collect_corrections: false,
         correction_workspaces: config.correction_workspaces.clone(),
     }
 }

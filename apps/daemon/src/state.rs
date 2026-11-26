@@ -447,10 +447,6 @@ impl AppState {
             config.speech.context_enabled = context_enabled;
             config.speech.pinned_terms = pinned_terms;
             config.speech.language_hints = language_hints;
-            // Old releases had one machine-wide switch. Clearing it prevents a
-            // previously saved true value from acting as a wildcard after this
-            // project-scoped migration.
-            config.speech.collect_corrections = false;
             if let Some(workspace_id) = workspace_id {
                 config
                     .speech

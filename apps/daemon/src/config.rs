@@ -121,10 +121,6 @@ pub struct SpeechConfig {
     pub context_enabled: bool,
     pub pinned_terms: Vec<String>,
     pub language_hints: Vec<String>,
-    /// Deprecated machine-wide consent. Kept only so old config files can be
-    /// read and rewritten without accidentally turning that consent into a
-    /// project-wide wildcard.
-    pub collect_corrections: bool,
     /// Explicit project-local correction consent, keyed by stable workspace id.
     pub correction_workspaces: Vec<String>,
 }
@@ -137,7 +133,6 @@ impl Default for SpeechConfig {
             context_enabled: true,
             pinned_terms: Vec::new(),
             language_hints: Vec::new(),
-            collect_corrections: false,
             correction_workspaces: Vec::new(),
         }
     }
@@ -996,6 +991,17 @@ mod tests {
         assert_eq!(loaded.workspaces[0].name, "demo");
         assert_eq!(loaded.speech.runtime, config.speech.runtime);
         assert!(loaded.speech.stub_enabled);
+    }
+
+    #[test]
+    fn legacy_speech_consent_never_grants_project_access() {
+        let config: SpeechConfig = serde_json::from_value(serde_json::json!({
+            "collectCorrections": true
+        })).unwrap();
+        let observed = crate::speech::settings(&config);
+        assert!(observed.correction_workspaces.is_empty());
+        assert!(!serde_json::to_value(observed).unwrap().as_object().unwrap()
+            .contains_key("collectCorrections"));
     }
 
     #[test]

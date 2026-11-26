@@ -122,6 +122,10 @@ defineSpecialty(
         stubEnabled: true, contextEnabled: true, pinnedTerms: ["GeneHub"], languageHints: ["zh"],
         collectCorrections: false,
       });
+      const voice = (await opened.client.readScope("settings")).speech;
+      t.assertions.assert(voice && !Object.hasOwn(voice, "collectCorrections") &&
+        voice.correctionWorkspaces.length === 0,
+      "the settings view exposed obsolete machine-wide consent");
       const stub = await opened.client.readScope<SpeechCapabilities>("speech-capabilities");
       t.assertions.assert(stub.runtime.implementation === "stub", "live preference change did not select the Stub");
       const context = await opened.client.readScope<SpeechContextPack>("speech.context.preview", {

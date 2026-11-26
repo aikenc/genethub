@@ -822,7 +822,6 @@ describe("speech settings", () => {
       contextEnabled: true,
       pinnedTerms: [] as string[],
       languageHints: ["zh"],
-      collectCorrections: false,
       correctionWorkspaces,
     });
     const { client, calls } = stubDaemon({
