@@ -260,13 +260,15 @@ mod tests {
             }),
             destination: ForkDestination::Explicit {
                 target: Some(ForkTarget {
-                    agent_id: "claude".into(),
                     workspace_id: Some("target-workspace".into()),
-                    model_id: Some("sonnet".into()),
-                    mode_id: None,
-                    effort_id: None,
-                    fast: None,
-                    runtime_values: Default::default(),
+                    runtime: SessionAgentTarget {
+                        agent_id: "claude".into(),
+                        model_id: Some("sonnet".into()),
+                        mode_id: None,
+                        effort_id: None,
+                        fast: None,
+                        runtime_values: Default::default(),
+                    },
                 }),
             },
         });

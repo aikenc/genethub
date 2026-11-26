@@ -759,15 +759,13 @@ export type ForkSource = { "kind": "local", "data": ForkRead } | { "kind": "tran
  * explicitly switches any destination dimension, which is the opt-in boundary
  * for reconstructed context.
  */
-export type ForkTarget = { agentId: string, 
+export type ForkTarget = { 
 /**
- * Required destination workspace for a directed fork. Older clients omit
- * it and keep the source workspace on the current machine.
+ * Directed forks identify a destination. An omitted workspace keeps the source workspace.
  */
-workspaceId?: string, modelId?: string, modeId?: string, effortId?: string, fast?: boolean, 
+workspaceId?: string, agentId: string, modelId?: string, modeId?: string, effortId?: string, fast?: boolean, 
 /**
- * Runtime axes selected for this exact Agent. Routed forks fill these
- * from the machine-global remembered choices at execution time.
+ * Routed changes use the machine's remembered values for the selected Agent.
  */
 runtimeValues?: { [key in string]?: string }, };
 
@@ -1521,11 +1519,13 @@ export type RuntimeAxisValue = { id: string, label: string, description?: string
 export type SearchMatch = { path: string, line?: number, preview: string, };
 
 /**
- * One complete runtime destination for changing the Agent behind an existing
- * GeneHub Session. Unlike a Fork target it cannot change workspace identity:
- * the conversation stays put while its Agent-native context is reconstructed.
+ * The validated runtime destination shared by session creation, rebinding and forks.
  */
-export type SessionAgentTarget = { agentId: string, modelId?: string, modeId?: string, effortId?: string, fast?: boolean, runtimeValues: { [key in string]?: string }, };
+export type SessionAgentTarget = { agentId: string, modelId?: string, modeId?: string, effortId?: string, fast?: boolean, 
+/**
+ * Routed changes use the machine's remembered values for the selected Agent.
+ */
+runtimeValues?: { [key in string]?: string }, };
 
 /**
  * Stage an artifact with daemon-selected names and declared lengths.

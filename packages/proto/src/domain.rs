@@ -635,34 +635,15 @@ pub struct SessionLineage {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "index.ts")]
 pub struct ForkTarget {
-    pub agent_id: String,
-    /// Required destination workspace for a directed fork. Older clients omit
-    /// it and keep the source workspace on the current machine.
+    #[serde(flatten)]
+    pub runtime: SessionAgentTarget,
+    /// Directed forks identify a destination. An omitted workspace keeps the source workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub model_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub mode_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub effort_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub fast: Option<bool>,
-    /// Runtime axes selected for this exact Agent. Routed forks fill these
-    /// from the machine-global remembered choices at execution time.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    #[ts(optional, as = "Option<_>")]
-    pub runtime_values: std::collections::BTreeMap<String, String>,
 }
 
-/// One complete runtime destination for changing the Agent behind an existing
-/// GeneHub Session. Unlike a Fork target it cannot change workspace identity:
-/// the conversation stays put while its Agent-native context is reconstructed.
+/// The validated runtime destination shared by session creation, rebinding and forks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "index.ts")]
@@ -680,7 +661,9 @@ pub struct SessionAgentTarget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub fast: Option<bool>,
+    /// Routed changes use the machine's remembered values for the selected Agent.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[ts(optional, as = "Option<_>")]
     pub runtime_values: std::collections::BTreeMap<String, String>,
 }
 
@@ -2394,6 +2377,26 @@ pub struct InviteAuth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_targets_preserve_the_flat_wire_shape_and_optional_runtime_axes() {
+        use serde_json::json;
+        for input in [
+            json!({ "agentId": "agent" }),
+            json!({
+                "agentId": "agent", "workspaceId": "w1", "modelId": "model",
+                "modeId": "mode", "effortId": "effort", "fast": true,
+                "runtimeValues": { "thinking": "high" },
+            }),
+        ] {
+            let fork: ForkTarget = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&fork).unwrap(), input);
+
+            let mut runtime = input;
+            runtime.as_object_mut().unwrap().remove("workspaceId");
+            assert_eq!(serde_json::to_value(fork.runtime).unwrap(), runtime);
+        }
+    }
 
     #[test]
     fn text_only_session_draft_serializes_an_empty_attachment_list() {

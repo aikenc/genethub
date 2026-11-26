@@ -193,15 +193,7 @@ async fn fork_session(
         let media_tags = media_tags_for_timeline(&transfer.items);
         let required = normalize_tags(routing_tags.iter().chain(media_tags.iter()).cloned());
         let (route, providers) = resolve_live_route(state, &required).await?;
-        let mut target = ForkTarget {
-            agent_id: route.agent_id,
-            workspace_id: Some(workspace_id.clone()),
-            model_id: route.model_id,
-            mode_id: route.mode_id,
-            effort_id: route.effort_id,
-            fast: route.fast,
-            runtime_values: route.runtime_values,
-        };
+        let mut target = ForkTarget { workspace_id: Some(workspace_id.clone()), runtime: route };
         let routing = Some((routing_tags, media_tags));
         if let Some((session, turn)) = local {
             if state.sessions.metadata_summary(session).await?.workspace_id == workspace_id {

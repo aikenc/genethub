@@ -44,7 +44,7 @@ use super::store::{
 };
 use crate::adapter::registry::Registry;
 use crate::adapter::usage::{self as token_usage};
-use crate::adapter::{AgentSession, PersistHandle, PromptInput, ProviderMap, SessionConfig};
+use crate::adapter::{AgentAdapter, AgentSession, PersistHandle, PromptInput, ProviderMap, SessionConfig};
 use crate::diagnostics::Diagnostics;
 
 #[path = "activity.rs"]
@@ -859,14 +859,16 @@ impl SessionManager {
         };
 
         let explicit_target = target.is_some() || source_meta.history_only;
-        let target = target.unwrap_or_else(|| ForkTarget {
-            agent_id: source_meta.agent_id.clone(),
+        let ForkTarget { runtime: target, workspace_id } = target.unwrap_or_else(|| ForkTarget {
             workspace_id: None,
-            model_id: source_meta.model_id.clone(),
-            mode_id: source_meta.mode_id.clone(),
-            effort_id: source_meta.effort_id.clone(),
-            fast: source_meta.fast,
-            runtime_values: source_meta.runtime_values.clone(),
+            runtime: SessionAgentTarget {
+                agent_id: source_meta.agent_id.clone(),
+                model_id: source_meta.model_id.clone(),
+                mode_id: source_meta.mode_id.clone(),
+                effort_id: source_meta.effort_id.clone(),
+                fast: source_meta.fast,
+                runtime_values: source_meta.runtime_values.clone(),
+            },
         });
         let same_agent = target.agent_id == source_meta.agent_id;
         // A live turn still has usable history, but the agent is mid-prompt.
@@ -913,15 +915,7 @@ impl SessionManager {
 
         let target_adapter = self.registry.require(&target.agent_id)?;
         if !native {
-            match target_adapter.probe().await {
-                ProbeState::Ready => {}
-                ProbeState::NotInstalled => {
-                    anyhow::bail!("the {} agent is not installed", target.agent_id)
-                }
-                ProbeState::Unavailable { reason } => {
-                    anyhow::bail!("the {} agent is unavailable: {reason}", target.agent_id)
-                }
-            }
+            require_available_agent(target_adapter.as_ref(), &target.agent_id).await?;
         }
 
         let model_id = target
@@ -1001,7 +995,7 @@ impl SessionManager {
             }),
             ..SessionMeta::initial(
                 format!("s_{}", uuid::Uuid::new_v4().simple()),
-                target.workspace_id.unwrap_or(source_meta.workspace_id),
+                workspace_id.unwrap_or(source_meta.workspace_id),
                 target.agent_id,
                 source_meta.cwd,
                 now,
@@ -1075,6 +1069,7 @@ impl SessionManager {
         if target.workspace_id.as_deref() != Some(workspace_id) {
             anyhow::bail!("the fork target workspace does not match the validated workspace");
         }
+        let target = target.runtime;
         if !matches!(
             transfer.items.last(),
             Some(TimelineItem::TurnSummary { stats, .. })
@@ -1111,15 +1106,7 @@ impl SessionManager {
             }
         }
         let adapter = self.registry.require(&target.agent_id)?;
-        match adapter.probe().await {
-            ProbeState::Ready => {}
-            ProbeState::NotInstalled => {
-                anyhow::bail!("the {} agent is not installed", target.agent_id)
-            }
-            ProbeState::Unavailable { reason } => {
-                anyhow::bail!("the {} agent is unavailable: {reason}", target.agent_id)
-            }
-        }
+        require_available_agent(adapter.as_ref(), &target.agent_id).await?;
         let catalog = adapter.catalog(providers).await;
         let model_id = target.model_id.or_else(|| catalog.default_model.clone());
         let window = seed_window(&catalog, [model_id.as_deref()]);
@@ -3451,15 +3438,7 @@ impl SessionManager {
         }
 
         let adapter = self.registry.require(&target.agent_id)?;
-        match adapter.probe().await {
-            ProbeState::Ready => {}
-            ProbeState::NotInstalled => {
-                bail!("the {} agent is not installed", target.agent_id)
-            }
-            ProbeState::Unavailable { reason } => {
-                bail!("the {} agent is unavailable: {reason}", target.agent_id)
-            }
-        }
+        require_available_agent(adapter.as_ref(), &target.agent_id).await?;
         let catalog = adapter.catalog(providers).await;
         next.agent_id = target.agent_id.clone();
         next.model_id = target.model_id.clone();
@@ -4421,6 +4400,14 @@ impl SessionManager {
                 ),
             }
         }
+    }
+}
+
+async fn require_available_agent(adapter: &dyn AgentAdapter, agent_id: &str) -> Result<()> {
+    match adapter.probe().await {
+        ProbeState::Ready => Ok(()),
+        ProbeState::NotInstalled => bail!("the {agent_id} agent is not installed"),
+        ProbeState::Unavailable { reason } => bail!("the {agent_id} agent is unavailable: {reason}"),
     }
 }
 
@@ -8260,15 +8247,7 @@ mod tests {
                 "target-workspace",
                 target_dir.path().to_path_buf(),
                 transfer,
-                ForkTarget {
-                    agent_id: "target".into(),
-                    workspace_id: Some("target-workspace".into()),
-                    model_id: None,
-                    mode_id: None,
-                    effort_id: None,
-                    fast: None,
-                    runtime_values: Default::default(),
-                },
+                ForkTarget { workspace_id: Some("target-workspace".into()), runtime: test_target("target", None) },
                 &ProviderMap::new(),
                 false,
                 None,
@@ -8355,15 +8334,7 @@ mod tests {
             .fork(
                 &source.id,
                 "source-turn",
-                Some(ForkTarget {
-                    agent_id: "target".into(),
-                    workspace_id: None,
-                    model_id: None,
-                    mode_id: None,
-                    effort_id: None,
-                    fast: None,
-                    runtime_values: Default::default(),
-                }),
+                Some(ForkTarget { workspace_id: None, runtime: test_target("target", None) }),
                 &ProviderMap::new(),
             )
             .await
@@ -8530,15 +8501,7 @@ mod tests {
                 "other-workspace",
                 target_dir.path().to_path_buf(),
                 transfer.clone(),
-                ForkTarget {
-                    agent_id: "target".into(),
-                    workspace_id: Some("target-workspace".into()),
-                    model_id: None,
-                    mode_id: None,
-                    effort_id: None,
-                    fast: None,
-                    runtime_values: Default::default(),
-                },
+                ForkTarget { workspace_id: Some("target-workspace".into()), runtime: test_target("target", None) },
                 &ProviderMap::new(),
                 false,
                 None,
@@ -8552,15 +8515,7 @@ mod tests {
                 "target-workspace",
                 target_dir.path().to_path_buf(),
                 transfer,
-                ForkTarget {
-                    agent_id: "target".into(),
-                    workspace_id: Some("target-workspace".into()),
-                    model_id: None,
-                    mode_id: None,
-                    effort_id: None,
-                    fast: None,
-                    runtime_values: Default::default(),
-                },
+                ForkTarget { workspace_id: Some("target-workspace".into()), runtime: test_target("target", None) },
                 &ProviderMap::new(),
                 false,
                 None,
@@ -8628,15 +8583,7 @@ mod tests {
             .fork(
                 &source.id,
                 "source-turn",
-                Some(ForkTarget {
-                    agent_id: "source".into(),
-                    workspace_id: None,
-                    model_id: None,
-                    mode_id: None,
-                    effort_id: None,
-                    fast: None,
-                    runtime_values: Default::default(),
-                }),
+                Some(ForkTarget { workspace_id: None, runtime: test_target("source", None) }),
                 &ProviderMap::new(),
             )
             .await
@@ -8735,15 +8682,7 @@ mod tests {
             .fork(
                 &source.id,
                 "source-turn",
-                Some(ForkTarget {
-                    agent_id: "source".into(),
-                    workspace_id: None,
-                    model_id: None,
-                    mode_id: None,
-                    effort_id: None,
-                    fast: None,
-                    runtime_values: Default::default(),
-                }),
+                Some(ForkTarget { workspace_id: None, runtime: test_target("source", None) }),
                 &ProviderMap::new(),
             )
             .await
@@ -8793,15 +8732,7 @@ mod tests {
             .fork(
                 &source.id,
                 "source-turn",
-                Some(ForkTarget {
-                    agent_id: "cursor".into(),
-                    workspace_id: Some("w1".into()),
-                    model_id: None,
-                    mode_id: None,
-                    effort_id: None,
-                    fast: None,
-                    runtime_values: Default::default(),
-                }),
+                Some(ForkTarget { workspace_id: Some("w1".into()), runtime: test_target("cursor", None) }),
                 &ProviderMap::new(),
             )
             .await
@@ -8854,15 +8785,7 @@ mod tests {
             .fork(
                 &source.id,
                 "source-turn",
-                Some(ForkTarget {
-                    agent_id: "source".into(),
-                    workspace_id: None,
-                    model_id: None,
-                    mode_id: None,
-                    effort_id: None,
-                    fast: None,
-                    runtime_values: Default::default(),
-                }),
+                Some(ForkTarget { workspace_id: None, runtime: test_target("source", None) }),
                 &ProviderMap::new(),
             )
             .await
@@ -8928,15 +8851,7 @@ mod tests {
             .fork(
                 &source.id,
                 "live-turn",
-                Some(ForkTarget {
-                    agent_id: "cursor".into(),
-                    workspace_id: Some("w1".into()),
-                    model_id: None,
-                    mode_id: None,
-                    effort_id: None,
-                    fast: None,
-                    runtime_values: Default::default(),
-                }),
+                Some(ForkTarget { workspace_id: Some("w1".into()), runtime: test_target("cursor", None) }),
                 &ProviderMap::new(),
             )
             .await
