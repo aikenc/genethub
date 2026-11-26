@@ -528,21 +528,15 @@ fn parse_elapsed(field: &str) -> Option<u64> {
         Some((days, rest)) => (days.parse::<u64>().ok()?, rest),
         None => (0, field),
     };
-    let parts: Vec<&str> = clock.split(':').collect();
-    let (hours, minutes, seconds) = match parts.as_slice() {
-        [minutes, seconds] => (
-            0,
-            minutes.parse::<u64>().ok()?,
-            seconds.parse::<u64>().ok()?,
-        ),
-        [hours, minutes, seconds] => (
-            hours.parse::<u64>().ok()?,
-            minutes.parse::<u64>().ok()?,
-            seconds.parse::<u64>().ok()?,
-        ),
-        _ => return None,
-    };
-    Some(((days * 24 + hours) * 60 + minutes) * 60 + seconds)
+    let mut fields = clock.rsplit(':');
+    let seconds = fields.next()?.parse::<u64>().ok()?;
+    let minutes = fields.next()?.parse::<u64>().ok()?;
+    let hours = fields.next().map(str::parse::<u64>).transpose().ok()?.unwrap_or(0);
+    if fields.next().is_some() {
+        return None;
+    }
+    days.checked_mul(24)?.checked_add(hours)?.checked_mul(60)?
+        .checked_add(minutes)?.checked_mul(60)?.checked_add(seconds)
 }
 
 #[cfg(test)]
@@ -678,6 +672,13 @@ fn registered_trees(
 #[cfg(test)]
 mod projection_tests {
     use super::*;
+
+    #[test]
+    fn elapsed_fields_overflow_as_an_unreadable_row() {
+        assert!(parse_elapsed("18446744073709551615-01:02:03").is_none());
+        assert!(parse_elapsed("18446744073709551615:02:03").is_none());
+        assert!(parse_elapsed("01:02:03:04").is_none());
+    }
 
     #[test]
     fn cleanup_receipts_distinguish_reused_pids_and_keep_elapsed_time() {
