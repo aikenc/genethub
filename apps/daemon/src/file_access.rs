@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Result};
 use genehub_proto::{FileAccessDirectory, FileAccessInfo, WorkspaceFileSource};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
 };
 
@@ -91,41 +91,27 @@ fn relative_to(path: &Path, root: &Path) -> Option<PathBuf> {
 }
 
 pub fn info(config: &Config) -> FileAccessInfo {
-    let mut directories = BTreeMap::<String, FileAccessDirectory>::new();
+    #[derive(Default)]
+    struct Usage {
+        workspaces: BTreeSet<String>,
+        additional: bool,
+    }
+    let mut roots = BTreeMap::<String, Usage>::new();
     for workspace in config.registered_workspaces() {
         for folder in &workspace.folders {
-            let path = display(&folder.root);
-            let entry = directories
-                .entry(path.clone())
-                .or_insert(FileAccessDirectory {
-                    absolute_path: path,
-                    workspace_ids: Vec::new(),
-                    additional: false,
-                });
-            entry.workspace_ids.push(workspace.id.clone());
+            roots.entry(display(&folder.root)).or_default().workspaces.insert(workspace.id.clone());
         }
     }
-    let additional_directories: Vec<_> = config
-        .file_access
-        .additional_directories
-        .iter()
-        .map(|p| display(p))
-        .collect();
+    let additional_directories: Vec<_> = config.file_access.additional_directories.iter()
+        .map(|path| display(path)).collect();
     for path in &additional_directories {
-        directories
-            .entry(path.clone())
-            .or_insert(FileAccessDirectory {
-                absolute_path: path.clone(),
-                workspace_ids: Vec::new(),
-                additional: false,
-            })
-            .additional = true;
+        roots.entry(path.clone()).or_default().additional = true;
     }
-    let mut directories: Vec<_> = directories.into_values().collect();
-    for entry in &mut directories {
-        entry.workspace_ids.sort();
-        entry.workspace_ids.dedup();
-    }
+    let directories: Vec<_> = roots.into_iter().map(|(absolute_path, usage)| FileAccessDirectory {
+        absolute_path,
+        workspace_ids: usage.workspaces.into_iter().collect(),
+        additional: usage.additional,
+    }).collect();
     let digest = Sha256::digest(
         serde_json::to_vec(&(config.file_access.revision, &directories))
             .expect("serializable directory catalogue"),
@@ -332,6 +318,11 @@ mod tests {
         })).unwrap();
         let mut config = Config { workspaces: vec![workspace], ..Default::default() };
         config.file_access.additional_directories = vec![nested.clone()];
+        let observed = info(&config);
+        let nested_policy = observed.directories.iter().find(|directory| directory.absolute_path == display(&nested)).unwrap();
+        assert_eq!(nested_policy.workspace_ids, ["w"]);
+        assert!(nested_policy.additional);
+        assert_eq!(observed.additional_directories, [display(&nested)]);
         let selected = resolve_registered(&config, nested.join("visible.txt"), None).unwrap();
         assert_eq!(selected.root_handle, "inner");
         assert_eq!(selected.relative, Path::new("visible.txt"));
