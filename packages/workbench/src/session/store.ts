@@ -544,9 +544,8 @@ async function readSelectedHistory(
   const { client, activeSessionId: sessionId } = get();
   if (!client || !sessionId) return;
   const selection = selectedSessionLoad;
-  const instance = client.identity?.daemonInstanceId;
-  await read(client, sessionId, () => mayCacheHistory(get, client) && get().activeSessionId === sessionId &&
-    selectedSessionLoad === selection && client.identity?.daemonInstanceId === instance);
+  const source = historySource(get, client);
+  await read(client, sessionId, () => source() && get().activeSessionId === sessionId && selectedSessionLoad === selection);
 }
 
 function discardSubscriptions(client: Client | null, tabs: WorkbenchTab[]): void {
@@ -1217,17 +1216,8 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     set({ completionNotice: notice });
   },
 
-  async fetchTrunkDetails(sessionId, refs) {
-    if (refs.length === 0) return [];
-    const client = require_(get().client);
-    return await asked(set, () => readTrunkObjects(client, sessionId, refs, () => mayCacheHistory(get, client))) ?? null;
-  },
-
-  async fetchBlobPayloads(sessionId, refs) {
-    if (refs.length === 0) return [];
-    const client = require_(get().client);
-    return await asked(set, () => readBlobObjects(client, sessionId, refs, () => mayCacheHistory(get, client))) ?? null;
-  },
+  fetchTrunkDetails: (sessionId, refs) => fetchHistory(get, set, sessionId, refs, readTrunkObjects),
+  fetchBlobPayloads: (sessionId, refs) => fetchHistory(get, set, sessionId, refs, readBlobObjects),
 
   forkSession(turnId, destination = {}) {
     const sessionId = get().activeSessionId;
@@ -1632,9 +1622,19 @@ const emptySessions: SessionSummary[] = [];
 export const readSessions = ({ client }: Pick<WorkbenchState, "client">): SessionSummary[] =>
   catalogSourceSnapshot(client)?.sessions ?? emptySessions;
 
-function mayCacheHistory(get: () => WorkbenchState, client: Client): boolean {
-  const state = get();
-  return state.client === client && state.connection !== "closed" && catalogSourceSnapshot(client)?.state !== "denied";
+function historySource(get: () => WorkbenchState, client: Client): () => boolean {
+  const instance = client.identity?.daemonInstanceId;
+  return () => get().client === client && client.identity?.daemonInstanceId === instance &&
+    get().connection !== "closed" && catalogSourceSnapshot(client)?.state !== "denied";
+}
+
+async function fetchHistory<Ref, Body>(
+  get: () => WorkbenchState, set: Setter, id: string, refs: Ref[],
+  read: (client: Client, id: string, refs: Ref[], current: () => boolean) => Promise<Body[] | null>,
+): Promise<Body[] | null> {
+  if (!refs.length) return [];
+  const client = require_(get().client);
+  return await asked(set, () => read(client, id, refs, historySource(get, client))) ?? null;
 }
 
 export function useHistoryObjects<T>(select: (objects: ReturnType<typeof historyFor>) => T): T {

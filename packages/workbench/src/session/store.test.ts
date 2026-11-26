@@ -3040,6 +3040,26 @@ describe("batch content reads", () => {
     expect(historyFor(next, "s1").trunks).toEqual({});
   });
 
+  it.each(["trunk", "blob"] as const)("discards a %s body from the daemon instance that was replaced", async kind => {
+    let deliver!: (value: unknown) => void;
+    const source = {
+      identity: { daemonInstanceId: "before-restart" },
+      [kind === "trunk" ? "readScope" : "stream"]: () => new Promise(resolve => { deliver = resolve; }),
+    };
+    const client = source as unknown as Client;
+    useWorkbench.setState({ client, connection: "ready" });
+    const pending = kind === "trunk"
+      ? useWorkbench.getState().fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }])
+      : useWorkbench.getState().fetchBlobPayloads("s1", [{ id: "b1", bytes: 1, at: "01:0:1" }]);
+    await Promise.resolve();
+    source.identity = { daemonInstanceId: "after-restart" };
+    deliver(kind === "trunk" ? [TRUNK] : [{ id: "b1", value: 1 }]);
+
+    expect(await pending).toBeNull();
+    expect(historyFor(client, "s1").trunks).toEqual({});
+    expect(historyFor(client, "s1").blobs).toEqual({});
+  });
+
   it("reports a connection failure during the batch", async () => {
     const calls: string[] = [];
     const client = {
