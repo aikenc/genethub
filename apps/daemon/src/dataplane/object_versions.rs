@@ -2,7 +2,7 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::ops::Bound::{Excluded, Unbounded};
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
 
 use super::sync::Projection;
 
@@ -97,13 +97,7 @@ impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
     }
 
     pub(crate) fn source(&mut self, key: K) -> Projection {
-        if let Some(invalidation) = self.watchers.get(&key).and_then(Weak::upgrade) {
-            return Projection { invalidation };
-        }
-        self.watchers.retain(|_, source| source.strong_count() > 0);
-        let source = Projection::default();
-        self.watchers.insert(key, Arc::downgrade(&source.invalidation));
-        source
+        Projection { invalidation: crate::blocking::shared_entry(&mut self.watchers, key) }
     }
 
     fn publish(&self, key: &K) {

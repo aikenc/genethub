@@ -2305,16 +2305,7 @@ impl Store {
             }
             let gate = {
                 let mut cache = self.catalog()?;
-                cache.home_sweeps.retain(|_, gate| gate.strong_count() > 0);
-                let gate = cache
-                    .home_sweeps
-                    .get(&sessions)
-                    .and_then(std::sync::Weak::upgrade)
-                    .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())));
-                cache
-                    .home_sweeps
-                    .insert(sessions.clone(), Arc::downgrade(&gate));
-                gate
+                crate::blocking::shared_entry(&mut cache.home_sweeps, sessions.clone())
             };
             let lock_started = std::time::Instant::now();
             let _home = crate::diagnostics::read::observe(
