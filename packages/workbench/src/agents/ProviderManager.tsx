@@ -3,7 +3,7 @@ import type { ModelCapabilities, ProviderInfo, ProviderPreset } from "@genehub/p
 import { Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { useWorkbench } from "../session/store";
+import { useWorkbench, type ProviderInput } from "../session/store";
 import { configuredProviders, DIALECT_LABEL, presetsToAdd } from "./providers";
 
 const FIELD =
@@ -73,20 +73,13 @@ export function ProviderManager() {
   );
 }
 
-interface Edit {
-  apiKey?: string;
-  baseUrl?: string;
-  modelInputs?: Record<string, string[]>;
-  modelCapabilities?: Record<string, ModelCapabilities>;
-}
-
 function ProviderRow({
   provider,
   onSave,
   onRemove,
 }: {
   provider: ProviderInfo;
-  onSave(input: Edit): Promise<void>;
+  onSave(input: Omit<ProviderInput, "providerId">): Promise<void>;
   onRemove(): Promise<void>;
 }) {
   const [key, setKey] = useState("");
@@ -411,14 +404,7 @@ function AddProvider({
 }: {
   taken: string[];
   presets: ProviderPreset[];
-  onAdd(input: {
-    providerId: string;
-    apiKey: string;
-    baseUrl: string;
-    label: string;
-    dialect: string;
-    models: string[];
-  }): Promise<void>;
+  onAdd(input: ProviderInput): Promise<void>;
   onCancel?(): void;
 }) {
   const [choice, setChoice] = useState<string>(CUSTOM);

@@ -9,7 +9,6 @@ import type {
   ForkDestination,
   HubClaim,
   LogTail,
-  ModelCapabilities,
   PermissionOutcome,
   BlobPayload,
   BlobRef,
@@ -221,6 +220,9 @@ export interface AgentConfigState {
   target: string | null;
 }
 
+type ProviderFields = Omit<Extract<ActionArgs<"settings.provider">, { operation: "set" }>, "operation">;
+export type ProviderInput = Pick<ProviderFields, "providerId"> & Partial<ProviderFields>;
+
 interface WorkbenchState {
   client: Client | null;
   connection: ConnectionState;
@@ -341,22 +343,7 @@ interface WorkbenchState {
    * once it has finished: what happens after that arrives as pushes.
    */
   downloadUpdate(): Promise<void>;
-  /** Stops the prompt asking, without throwing the downloaded file away. */
-  setProvider(input: {
-    providerId: string;
-    apiKey?: string;
-    baseUrl?: string;
-    label?: string;
-    dialect?: string;
-    /** Written by hand, for an endpoint that cannot list its own models. */
-    models?: string[];
-    modelInputs?: Record<string, string[]>;
-    /**
-     * Per model, the whole of what the user sets for it; it replaces the
-     * stored entry, and an empty object removes it.
-     */
-    modelCapabilities?: Record<string, ModelCapabilities>;
-  }): Promise<void>;
+  setProvider(input: ProviderInput): Promise<void>;
   setSpeechQwen3(input: {
     stubEnabled: boolean;
     contextEnabled: boolean;
@@ -1377,10 +1364,9 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     await asked(set, () => require_(get().client).act("update.download", null));
   },
 
-  async setProvider(input) {
+  setProvider(input) {
     const { apiKey = null, baseUrl = null, label = null, dialect = null, models = null } = input;
-    set({ notice: null });
-    await asked(set, () => require_(get().client).act("settings.provider", {
+    return withNotice(set, () => require_(get().client).act("settings.provider", {
       operation: "set", ...input, apiKey, baseUrl, label, dialect, models,
     }));
   },
@@ -1392,10 +1378,8 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     return await asked(set, () => require_(get().client).readScope<SpeechRuntimeStatus>("speech.runtime.probe")) ?? null;
   },
 
-  async forgetProvider(providerId) {
-    set({ notice: null });
-    await asked(set, () => require_(get().client).act("settings.provider", { operation: "forget", providerId }));
-  },
+  forgetProvider: providerId => withNotice(set, () =>
+    require_(get().client).act("settings.provider", { operation: "forget", providerId })),
 
   async refreshAgents() {
     const client = get().client;
