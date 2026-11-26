@@ -121,7 +121,6 @@ fn stored_transfer(registry: &Registry, id: &str) -> Option<Transfer> {
     if transfer.state.active() {
         transfer.state = TransferState::Interrupted;
         transfer.error = Some("the daemon stopped during this transfer".into());
-        let _ = persist(registry, &transfer);
     }
     Some(transfer)
 }
@@ -269,13 +268,7 @@ fn start(ask: Ask) -> Result<(Transfer, Arc<Live>), CliFailure> {
             }
         }
     };
-    persist(registry, &transfer).map_err(|error| {
-        CliFailure::business(
-            "transferStateUnwritable",
-            format!("cannot record the transfer: {error}"),
-            None,
-        )
-    })?;
+    persist(registry, &transfer).map_err(record_unwritable)?;
     let live = Arc::new(Live {
         record: tokio::sync::watch::channel(transfer.clone()).0,
         cancel: tokio::sync::watch::channel(false).0,
@@ -599,9 +592,6 @@ fn publish(partial: &Path, destination: &Path, overwrite: bool) -> Result<(), St
 
 impl Transfer {
     fn stop(&mut self, stop: Stop) {
-        if matches!(&stop, Stop::Canceled | Stop::SourceChanged) {
-            let _ = std::fs::remove_file(&self.partial);
-        }
         (self.state, self.error) = match stop {
             Stop::Canceled => (TransferState::Canceled, None),
             Stop::SourceChanged => (TransferState::Failed, Some(
@@ -614,7 +604,14 @@ impl Transfer {
 }
 
 fn settle(registry: &Registry, live: &Live, stop: Stop) {
+    if matches!(stop, Stop::Canceled | Stop::SourceChanged) {
+        discard_partial(live);
+    }
     update(registry, live, |record| record.stop(stop));
+}
+
+fn record_unwritable(error: anyhow::Error) -> CliFailure {
+    CliFailure::business("transferStateUnwritable", format!("cannot record the transfer: {error}"), None)
 }
 
 // ---------------------------------------------------------------- verbs
@@ -778,38 +775,81 @@ fn cancel(args: &[String]) -> i32 {
     if id.starts_with('-') || id.is_empty() {
         return output::fail(CliFailure::invalid_args("name the transfer to cancel"));
     }
-    let registry = match registry() {
-        Ok(registry) => registry,
-        Err(error) => return output::fail(error),
-    };
-    let running = registry.live.lock().expect("transfer registry");
-    match running.get(id) {
-        Some(live) if live.record.borrow().state.active() => {
-            live.cancel.send_replace(true);
-        }
-        // Known to this daemon but no longer moving: settle it here, where
-        // `status` reads it, rather than only on disk.
-        Some(live) if live.record.borrow().state == TransferState::Interrupted => {
-            settle(registry, live, Stop::Canceled);
-        }
-        _ => match lookup_transfer(registry, &running, id) {
-            Some(mut transfer) if transfer.state == TransferState::Interrupted => {
-                transfer.stop(Stop::Canceled);
-                transfer.updated_at_ms = now_ms();
-                let _ = persist(registry, &transfer);
-            }
-            Some(transfer) => {
-                return output::fail(CliFailure::business(
-                    "transferNotActive",
-                    format!("the transfer already ended {:?}", transfer.state),
-                    Some(json!({"transfer": transfer})),
-                ))
-            }
-            None => return output::fail(CliFailure::target_not_found("transfer", id)),
-        },
+    if let Err(error) = registry().and_then(|registry| cancel_transfer(registry, id)) {
+        return output::fail(error);
     }
-    output::succeed(
-        "transfer.cancel",
-        json!({"transferId": id, "requested": true}),
-    )
+    output::succeed("transfer.cancel", json!({"transferId": id, "requested": true}))
+}
+
+fn cancel_transfer(registry: &Registry, id: &str) -> Result<(), CliFailure> {
+    let running = registry.live.lock().expect("transfer registry");
+    let live = running.get(id);
+    let mut transfer = lookup_transfer(registry, &running, id)
+        .ok_or_else(|| CliFailure::target_not_found("transfer", id))?;
+    if transfer.state.active() {
+        live.expect("only a live transfer is active").cancel.send_replace(true);
+    } else if transfer.state == TransferState::Interrupted {
+        transfer.stop(Stop::Canceled);
+        transfer.updated_at_ms = now_ms();
+        persist(registry, &transfer).map_err(record_unwritable)?;
+        let _ = std::fs::remove_file(&transfer.partial);
+        if let Some(live) = live {
+            live.record.send_replace(transfer);
+        }
+    } else {
+        return Err(CliFailure::business(
+            "transferNotActive", format!("the transfer already ended {:?}", transfer.state),
+            Some(json!({"transfer": transfer})),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_interrupted_transfer_cancels_only_after_the_receipt_is_durable() {
+        for in_memory in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let dir = directory.path();
+            let registry = Registry { dir: dir.join("transfers"), live: Mutex::new(HashMap::new()) };
+            let partial = dir.join("partial");
+            std::fs::write(&partial, b"already-received bytes").unwrap();
+            let id = "tr_0123456789abcdef0123456789abcdef";
+            let previous = if in_memory { TransferState::Interrupted } else { TransferState::Running };
+            let record = Transfer {
+                transfer_id: id.into(), from_machine_id: "source".into(), source: "/example".into(),
+                destination: dir.join("destination").to_string_lossy().into_owned(),
+                partial: partial.to_string_lossy().into_owned(), overwrite: false,
+                state: previous, source_identity: None,
+                received_bytes: b"already-received bytes".len() as u64, resumed_from: 0, retries: 0, sha256: None,
+                error: Some("connection interrupted".into()), started_at_ms: 1, updated_at_ms: 1,
+            };
+            persist(&registry, &record).unwrap();
+            if in_memory {
+                registry.live.lock().unwrap().insert(id.into(), Arc::new(Live {
+                    record: tokio::sync::watch::channel(record).0,
+                    cancel: tokio::sync::watch::channel(false).0,
+                }));
+            }
+            let path = registry.dir.join(format!("{id}.json"));
+            let saved = std::fs::read(&path).unwrap();
+            crate::config::fail_next_private_save(&path);
+            assert!(cancel_transfer(&registry, id).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
+            assert_eq!(std::fs::read(&partial).unwrap(), b"already-received bytes");
+            let current = || lookup_transfer(&registry, &registry.live.lock().unwrap(), id).unwrap();
+            assert_eq!(current().state, TransferState::Interrupted);
+            let prior_error = if in_memory { "connection interrupted" } else { "the daemon stopped during this transfer" };
+            assert_eq!(current().error.as_deref(), Some(prior_error));
+
+            cancel_transfer(&registry, id).unwrap();
+            assert!(!partial.exists());
+            assert_eq!(current().state, TransferState::Canceled);
+            assert!(current().error.is_none());
+            assert_eq!(stored_transfer(&registry, id).unwrap().state, TransferState::Canceled);
+        }
+    }
 }
