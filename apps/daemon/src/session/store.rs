@@ -647,6 +647,35 @@ struct SessionLock {
     path: PathBuf,
 }
 
+impl SessionLock {
+    fn acquire(
+        path: PathBuf,
+        lock: fn(&File, &Path) -> std::io::Result<()>,
+        contended: impl FnOnce() -> anyhow::Error,
+    ) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        match lock(&file, &path) {
+            Ok(()) => Ok(Self { file, path }),
+            Err(error) if crate::lifecycle::lock_contended(&error) => Err(contended()),
+            Err(error) => Err(error).with_context(|| format!("locking {}", path.display())),
+        }
+    }
+}
+
+fn lock_holder(path: &Path, fallback: &str) -> String {
+    fs::read_to_string(path)
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
 impl Drop for SessionLock {
     fn drop(&mut self) {
         if let Err(error) = crate::fs_lock::unlock(&self.file, &self.path) {
@@ -849,35 +878,20 @@ impl WorkspaceHomes {
             if home.compatibility.is_some() {
                 return Ok(());
             }
-            let path = home_dir.join(LEGACY_OWNER_LOCK);
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)
-                .with_context(|| format!("opening {}", path.display()))?;
-            match crate::fs_lock::try_lock_shared(&file, &path) {
-                Ok(()) => {}
-                Err(error) if crate::lifecycle::lock_contended(&error) => {
-                    let holder = fs::read_to_string(home_dir.join(LEGACY_OWNER_NAME))
-                        .ok()
-                        .map(|text| text.trim().to_string())
-                        .filter(|text| !text.is_empty())
-                        .unwrap_or_else(|| "an older GeneHub".to_string());
+            home.compatibility = Some(SessionLock::acquire(
+                home_dir.join(LEGACY_OWNER_LOCK),
+                crate::fs_lock::try_lock_shared,
+                || {
+                    let holder = lock_holder(&home_dir.join(LEGACY_OWNER_NAME), "an older GeneHub");
                     tracing::warn!(
                         event = "legacy_workspace_writer_contended",
                         workspace = %workspace_id,
                         %holder,
                         "an older GeneHub is holding the workspace-wide session lock"
                     );
-                    return Err(anyhow!(
-                        "{holder} uses the older workspace-wide session lock; close or upgrade it before writing here"
-                    ));
-                }
-                Err(error) => return Err(error).with_context(|| format!("locking {}", path.display())),
-            }
-            home.compatibility = Some(SessionLock { file, path });
+                    anyhow!("{holder} uses the older workspace-wide session lock; close or upgrade it before writing here")
+                },
+            )?);
             Ok(())
         })
     }
@@ -899,22 +913,11 @@ impl WorkspaceHomes {
             if home.writers.contains_key(session_id) {
                 return Ok(());
             }
-            let path = session_dir.join(WRITER_LOCK);
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)
-                .with_context(|| format!("opening {}", path.display()))?;
-            match crate::fs_lock::try_lock_exclusive(&file, &path) {
-                Ok(()) => {}
-                Err(error) if crate::lifecycle::lock_contended(&error) => {
-                    let holder = fs::read_to_string(session_dir.join(WRITER_NAME))
-                        .ok()
-                        .map(|text| text.trim().to_string())
-                        .filter(|text| !text.is_empty())
-                        .unwrap_or_else(|| "another GeneHub".to_string());
+            let writer = SessionLock::acquire(
+                session_dir.join(WRITER_LOCK),
+                crate::fs_lock::try_lock_exclusive,
+                || {
+                    let holder = lock_holder(&session_dir.join(WRITER_NAME), "another GeneHub");
                     tracing::warn!(
                         event = "session_writer_contended",
                         workspace = %workspace_id,
@@ -922,18 +925,16 @@ impl WorkspaceHomes {
                         %holder,
                         "another daemon is writing this session"
                     );
-                    return Err(SessionWriteContended { holder }.into());
-                }
-                Err(error) => return Err(error).with_context(|| format!("locking {}", path.display())),
-            }
+                    SessionWriteContended { holder }.into()
+                },
+            )?;
             let stamp = format!(
                 "{} (pid {})\n",
                 crate::channel::PRODUCT,
                 crate::host_pid::current()
             );
             let _ = fs::write(session_dir.join(WRITER_NAME), stamp);
-            home.writers
-                .insert(session_id.to_string(), SessionLock { file, path });
+            home.writers.insert(session_id.to_string(), writer);
             Ok(())
         })
     }
@@ -1086,17 +1087,11 @@ struct HomeLooked {
 }
 
 impl HomeLooked {
-    fn files(&self) -> impl Iterator<Item = &CatalogFile> {
-        self.looked
-            .iter()
-            .filter_map(|(_, looked)| match looked {
-                Look::Changed(file) => Some(file),
-                _ => None,
-            })
-    }
-
     fn metadata(&self) -> impl Iterator<Item = &SessionMeta> {
-        self.files().filter_map(|file| file.meta.as_deref())
+        self.looked.iter().filter_map(|(_, look)| match look {
+            Look::Changed(file) => file.meta.as_deref(),
+            _ => None,
+        })
     }
 
     fn failures(&self) -> impl Iterator<Item = &str> {
@@ -2209,7 +2204,7 @@ impl Store {
             };
             let operation = if workspace.is_some() { "catalog_scope_refresh" } else { "catalog_global_refresh" };
             if crate::diagnostics::read::observe(
-                operation, workspace, None, self.sweep_catalog(workspace, revision, generation),
+                operation, workspace, None, self.sweep_catalog(workspace, revision, generation, None),
             ).await? {
                 return Ok(());
             }
@@ -2262,11 +2257,12 @@ impl Store {
         scope: Option<&str>,
         revision: u64,
         generation: u64,
+        mut validation: Option<&mut Vec<HomeLooked>>,
     ) -> Result<bool> {
         let started = std::time::Instant::now();
         let workload = crate::diagnostics::work::Window::start();
         let registered = self.homes.session_dirs_for(scope);
-        let registered_dirs = scope.is_none().then(|| registered
+        let registered_dirs = (scope.is_none() && validation.is_none()).then(|| registered
             .iter().map(|(_, sessions)| sessions.clone()).collect());
         let mut budget = crate::blocking::WorkBudget::new();
         let mut lock_wait = std::time::Duration::ZERO;
@@ -2274,7 +2270,7 @@ impl Store {
         let mut looked = Vec::new();
         for (projects, sessions) in registered {
             counts.checkpoint(&mut budget).await;
-            if scope.is_none() {
+            if scope.is_none() && validation.is_none() {
                 let cache = self.catalog()?;
                 // Most registered homes are cold and have no work this tick.
                 // Avoid allocating a mutex and timed span for them. A due home
@@ -2323,7 +2319,7 @@ impl Store {
                 let plan = if let Some(home) = cache
                     .homes
                     .get(&sessions)
-                    .filter(|home| home.seen.owns(&projects))
+                    .filter(|home| validation.is_none() && home.seen.owns(&projects))
                 {
                     // Another reader of this home may have refreshed it while
                     // this request was waiting for the same directory.
@@ -2358,8 +2354,10 @@ impl Store {
                     }
                 } else {
                     let mut plan = HomePlan::fresh(sessions, projects);
-                    plan.names = cache.home_files(&plan.sessions)
-                        .map(|(_, id, _)| id.to_os_string()).collect();
+                    if validation.is_none() {
+                        plan.names = cache.home_files(&plan.sessions)
+                            .map(|(_, id, _)| id.to_os_string()).collect();
+                    }
                     plan
                 };
                 let observation_revision = cache
@@ -2384,19 +2382,28 @@ impl Store {
                 observations = home.looked.len(),
                 "session directory observation ready for publication"
             );
-            let observation = (home, write_revision, observation_revision);
-            if scope.is_none() {
-                looked.push(observation);
-            } else if !self.publish_catalog(revision, generation, [observation], None)? {
-                return Ok(false);
+            if let Some(validation) = validation.as_mut() {
+                validation.push(home);
+            } else {
+                let observation = (home, write_revision, observation_revision);
+                if scope.is_none() {
+                    looked.push(observation);
+                } else if !self.publish_catalog(revision, generation, [observation], None)? {
+                    return Ok(false);
+                }
             }
         }
-        if !self.publish_catalog(revision, generation, looked, registered_dirs)? {
+        if validation.is_some() {
+            let catalog = self.catalog()?;
+            if !self.catalog_generation_matches(&catalog, revision, generation) {
+                return Ok(false);
+            }
+        } else if !self.publish_catalog(revision, generation, looked, registered_dirs)? {
             return Ok(false);
         }
         let elapsed = started.elapsed();
         tracing::debug!(
-            event = "session_catalog_swept",
+            event = if validation.is_some() { "session_catalog_reconciled" } else { "session_catalog_swept" },
             scoped = scope.is_some(),
             homes = counts.homes,
             listings = counts.listings,
@@ -2582,41 +2589,17 @@ impl Store {
     }
 
     async fn fresh_metadata_scan(&self, workspace: Option<&str>) -> Result<Arc<Vec<HomeLooked>>> {
-        crate::blocking::coalesce(
-            &self.catalog_reads,
-            (self.homes_revision(), workspace.map(str::to_owned)),
-            || async { Ok(Arc::new(self.scan_metadata(workspace).await)) },
-        )
-        .await
-    }
-
-    async fn scan_metadata(&self, workspace: Option<&str>) -> Vec<HomeLooked> {
-        let started = std::time::Instant::now();
-        let workload = crate::diagnostics::work::Window::start();
-        let mut counts = SweepCounts::default();
-        let mut budget = crate::blocking::WorkBudget::new();
-        let mut observations = Vec::new();
-        for (projects, sessions) in self.homes.session_dirs_for(workspace) {
-            counts.checkpoint(&mut budget).await;
-            // A recovery read starts with no saved stamps or directory names.
-            let plan = HomePlan::fresh(sessions, projects);
-            observations.push(self.sweep_home(plan, &mut budget, &mut counts).await);
-        }
-        let count = observations.iter().flat_map(HomeLooked::metadata).count();
-        let failures = observations.iter().flat_map(HomeLooked::failures).count();
-        tracing::debug!(
-            event = "session_catalog_reconciled",
-            scoped = workspace.is_some(),
-            directories = counts.homes,
-            entries_read = counts.entries,
-            metadata_read = counts.reads,
-            sessions = count,
-            errors = failures,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "reconciled session metadata signatures"
-        );
-        counts.report_slow(started.elapsed(), workspace.is_some(), std::time::Duration::ZERO, workload);
-        observations
+        let revision = self.homes_revision();
+        crate::blocking::coalesce(&self.catalog_reads, (revision, workspace.map(str::to_owned)), || async {
+            loop {
+                let generation = self.catalog()?.generation;
+                let mut observations = Vec::new();
+                if self.sweep_catalog(workspace, revision, generation, Some(&mut observations)).await? {
+                    return Ok(Arc::new(observations));
+                }
+                anyhow::ensure!(self.homes_revision() == revision, "workspace registration changed; retry");
+            }
+        }).await
     }
 
     /// Locate the requested conversation by its directory, without reading
