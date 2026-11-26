@@ -167,8 +167,7 @@ pub async fn resolve(
     scope: Option<&str>,
 ) -> Result<ResolvedWorkspacePath> {
     let path = absolute(raw)?;
-    let config = state.config.read().await;
-    resolve_registered(&config, path, scope)
+    resolve_registered(&*state.config.read().await, path, scope)
 }
 
 fn resolve_registered(config: &Config, path: PathBuf, scope: Option<&str>) -> Result<ResolvedWorkspacePath> {
@@ -205,10 +204,10 @@ pub(crate) async fn resolve_source(
     workspace: &str,
     path: &str,
 ) -> Result<ResolvedWorkspacePath> {
-    if absolute(path).is_ok() {
-        resolve(state, path, (!workspace.is_empty()).then_some(workspace)).await
-    } else {
-        state.workspaces.resolve(workspace, path).await
+    let scope = (!workspace.is_empty()).then_some(workspace);
+    match absolute(path) {
+        Ok(path) => resolve_registered(&*state.config.read().await, path, scope),
+        Err(_) => state.workspaces.resolve(workspace, path).await,
     }
 }
 
