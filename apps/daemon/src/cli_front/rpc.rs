@@ -124,44 +124,38 @@ impl Rpc {
     /// learns whether this device is allowed in, because it could not answer:
     /// the authorized-device list lives on the machine being called.
     async fn dial_paired(machine: &PairedMachine) -> Result<Self, ConnectError> {
-        let nonce = fresh_nonce();
-        let context = crate::channel_auth::device_context(&machine.device_id);
-        let auth = PeerAuth::Device {
-            device_id: machine.device_id.clone(),
-            nonce: nonce.clone(),
-            proof: crate::channel_auth::client_proof(&machine.secret, &context, &nonce),
-        };
-        let rpc = Self::over_fabric(
+        let (endpoint, monitor) = link_up(
             &machine.endpoint,
             route_of(&machine.endpoint)?,
-            auth,
             &machine.secret,
-            &context,
-            &nonce,
+            crate::channel_auth::device_context(&machine.device_id),
+            |nonce, proof| PeerAuth::Device {
+                device_id: machine.device_id.clone(),
+                nonce,
+                proof,
+            },
         )
         .await?;
+        let rpc = Self::connected(endpoint, monitor).await?;
         verify_remote_identity(&rpc.hello, machine)?;
         Ok(rpc)
     }
 
     /// Connects with a capability a Hub issued for this machine.
     async fn connect_hosted(ticket: &HubTicket, dedicated: bool) -> Result<Self, ConnectError> {
-        let nonce = fresh_nonce();
-        let context = crate::channel_auth::hosted_context(&ticket.channel_capability);
-        let auth = PeerAuth::Hosted {
-            capability_id: ticket.channel_capability.clone(),
-            nonce: nonce.clone(),
-            proof: crate::channel_auth::client_proof(&ticket.channel_secret, &context, &nonce),
-        };
-        let mut rpc = Self::over_fabric(
+        let (endpoint, monitor) = link_up(
             &ticket.url,
             &ticket.fabric_route_ticket,
-            auth,
             &ticket.channel_secret,
-            &context,
-            &nonce,
+            crate::channel_auth::hosted_context(&ticket.channel_capability),
+            |nonce, proof| PeerAuth::Hosted {
+                capability_id: ticket.channel_capability.clone(),
+                nonce,
+                proof,
+            },
         )
         .await?;
+        let mut rpc = Self::connected(endpoint, monitor).await?;
         // Hub tickets hash the enrollment public key (`publicKeyFingerprint`).
         // `Hello.fingerprint` hashes `machine_id:secret` for local display.
         // Those strings never match; treating them as the same identity key
@@ -171,18 +165,6 @@ impl Rpc {
         // this comparison without blocking remote shell.
         rpc.live_allowed = dedicated;
         Ok(rpc)
-    }
-
-    async fn over_fabric(
-        endpoint: &str,
-        route_ticket: &str,
-        auth: PeerAuth,
-        secret: &str,
-        context: &str,
-        nonce: &str,
-    ) -> Result<Self, ConnectError> {
-        let (data, monitor) = link_up(endpoint, route_ticket, auth, secret, context, nonce).await?;
-        Self::connected(data, monitor).await
     }
 
     async fn connected(
@@ -410,20 +392,16 @@ pub struct Pairing {
 impl Pairing {
     /// Opens the narrow bootstrap connection an invitation authenticates.
     pub async fn open(endpoint: &str, invite_id: &str, secret: &str) -> Result<Self, ConnectError> {
-        let nonce = fresh_nonce();
-        let context = format!("invite:{invite_id}");
-        let auth = PeerAuth::Invite {
-            invite_id: invite_id.to_string(),
-            nonce: nonce.clone(),
-            proof: crate::channel_auth::client_proof(secret, &context, &nonce),
-        };
         let (endpoint, link) = link_up(
             endpoint,
             route_of(endpoint)?,
-            auth,
             secret,
-            &context,
-            &nonce,
+            format!("invite:{invite_id}"),
+            |nonce, proof| PeerAuth::Invite {
+                invite_id: invite_id.to_string(),
+                nonce,
+                proof,
+            },
         )
         .await?;
         Ok(Pairing {
@@ -453,35 +431,30 @@ impl Pairing {
 async fn link_up(
     endpoint: &str,
     route_ticket: &str,
-    auth: PeerAuth,
     secret: &str,
-    context: &str,
-    nonce: &str,
+    context: String,
+    authenticate: impl FnOnce(String, String) -> PeerAuth,
 ) -> Result<(ClientEndpoint, tokio::task::JoinHandle<()>), ConnectError> {
+    let nonce = fresh_nonce();
+    let proof = crate::channel_auth::client_proof(secret, &context, &nonce);
     let hello = PeerHello {
         version: genehub_proto::DATA_PLANE_VERSION,
         client_name: format!("{}-cli", crate::channel::CLI_BINARY),
-        auth,
+        auth: authenticate(nonce.clone(), proof),
         rtc_supported: false,
     };
     let mut transport_url = crate::http::Url::parse(endpoint)
         .map_err(|error| ConnectError::Protocol(error.to_string()))?;
-    let routes: Vec<_> = transport_url
+    let (routes, other): (Vec<_>, Vec<_>) = transport_url
         .query_pairs()
-        .filter(|(name, _)| name == "route")
-        .map(|(_, value)| value.into_owned())
-        .collect();
-    if routes.len() > 1 || routes.first().is_some_and(|value| value != route_ticket) {
+        .into_owned()
+        .partition(|(name, _)| name == "route");
+    if routes.len() > 1 || routes.first().is_some_and(|(_, value)| value != route_ticket) {
         return Err(ConnectError::Protocol("ambiguous rendezvous route".into()));
     }
-    let query: Vec<_> = transport_url
-        .query_pairs()
-        .filter(|(name, _)| name != "route")
-        .map(|(name, value)| (name.into_owned(), value.into_owned()))
-        .collect();
     transport_url.set_query(None);
-    for (name, value) in query {
-        transport_url.query_pairs_mut().append_pair(&name, &value);
+    if !other.is_empty() {
+        transport_url.query_pairs_mut().extend_pairs(other);
     }
     let link = crate::transport::fabric::dial(transport_url.as_str(), route_ticket, &hello)
         .await
@@ -495,13 +468,13 @@ async fn link_up(
     // other end of this route either knows the secret or does not, and
     // occupying the slot in front of the machine proves nothing.
     let expected =
-        crate::channel_auth::server_proof(secret, context, nonce, &link.welcome.server_nonce);
+        crate::channel_auth::server_proof(secret, &context, &nonce, &link.welcome.server_nonce);
     crate::channel_auth::verify_proof(&expected, &link.welcome.proof).map_err(|_| {
         ConnectError::Protocol(
             "whoever answered at that address could not prove the expected secret".into(),
         )
     })?;
-    let key = crate::channel_auth::derive_key(secret, context, nonce, &link.welcome.server_nonce);
+    let key = crate::channel_auth::derive_key(secret, &context, &nonce, &link.welcome.server_nonce);
     let crate::transport::fabric::FabricLink { carrier, pump, .. } = link;
     let (data, endpoint_task) = ClientEndpoint::start(key, carrier);
     let monitor = tokio::spawn(async move {
