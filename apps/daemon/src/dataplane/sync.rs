@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tokio::sync::{watch, Mutex};
 
 use super::endpoint::{send_error, PeerServices, ServerStream};
-use super::sync_publication::Publication;
+use super::sync_publication::prepare_frames;
 use crate::authz::StreamMethod;
 
 pub(crate) const FOREIGN_CURSOR: &str = "use an unchanged nextCursor returned by session list on this machine";
@@ -427,14 +427,8 @@ where
         } else { Vec::new() };
         let batch = confirmed_batch(version, published_version.clone(), reset, ops);
         if initial || !batch.ops.is_empty() {
-            // An oversized change starts a fresh snapshot on the same carrier.
-            // A slow observer never holds a publisher's queue.
-            if cursor.is_some() && !initial
-                && super::sync_publication::encoded_len(&batch)? > 16 * (128 * 1024 - 4096)
-            {
-                break;
-            }
-            if !publish(stream, services, &batch, maximum, initial).await? {
+            let reconnect_limit = (cursor.is_some() && !initial).then_some(16 * (128 * 1024 - 4096));
+            if !publish(stream, services, &batch, maximum, initial, reconnect_limit).await? {
                 return Ok(());
             }
             published_version = Some(batch.version);
@@ -460,10 +454,15 @@ async fn publish(
     batch: &SyncBatch,
     maximum: usize,
     initial: bool,
+    reconnect_limit: Option<usize>,
 ) -> Result<bool> {
-    let publication =
-        match Publication::prepare(batch, maximum, genehub_proto::MAX_SYNC_READ_BYTES).await {
-            Ok(publication) => publication,
+    let frames =
+        match prepare_frames(batch, maximum, genehub_proto::MAX_SYNC_READ_BYTES, reconnect_limit).await {
+            Ok(Some(frames)) => frames,
+            Ok(None) => {
+                stream.finish().await?;
+                return Ok(false);
+            }
             Err(error) if initial => {
                 send_error(stream, 413, ErrorCode::BadRequest, error.to_string()).await?;
                 return Ok(false);
@@ -482,7 +481,7 @@ async fn publish(
             error: None,
         }).await?;
     }
-    for body in publication.frames() {
+    for body in frames {
         anyhow::ensure!(may_publish(services), "sync authorization revoked");
         stream.write(&body?).await?;
     }

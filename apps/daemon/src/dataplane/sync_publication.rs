@@ -1,5 +1,4 @@
 use std::io::{self, Write};
-use std::ops::Range;
 
 use anyhow::{ensure, Result};
 use genehub_proto::{SyncBatch, SyncOp};
@@ -19,7 +18,7 @@ impl Write for ByteCount {
     }
 }
 
-pub(crate) fn encoded_len(value: &impl Serialize) -> Result<usize> {
+fn encoded_len(value: &impl Serialize) -> Result<usize> {
     let mut bytes = ByteCount(0);
     serde_json::to_writer(&mut bytes, value)?;
     Ok(bytes.0)
@@ -47,61 +46,47 @@ impl<'a> Frame<'a> {
     }
 }
 
-pub(crate) struct Publication<'a> {
-    batch: &'a SyncBatch,
-    ranges: Vec<Range<usize>>,
-}
-
-impl<'a> Publication<'a> {
-    /// Check both capacity limits before writing the first frame. All ranges
-    /// describe the same immutable version and base.
-    pub(crate) async fn prepare(
-        batch: &'a SyncBatch,
-        frame_limit: usize,
-        total_limit: usize,
-    ) -> Result<Self> {
-        let header = encoded_len(&Frame::new(batch, false, &[]))?;
-        ensure!(
-            header <= frame_limit && header <= total_limit,
-            "sync publication header exceeds byte budget"
-        );
-        let target = TARGET_FRAME_BYTES.min(frame_limit);
-        let mut from = 0;
-        let mut size = header;
-        let mut total = 0;
-        let mut ranges = Vec::new();
-        let mut budget = crate::blocking::WorkBudget::new();
-        for (index, op) in batch.ops.iter().enumerate() {
-            budget.checkpoint().await;
-            let length = encoded_len(op)?;
-            ensure!(
-                header + length <= frame_limit,
-                "sync object exceeds frame budget"
-            );
-            if index > from && size + length + 1 > target {
-                ranges.push(from..index);
-                total += size;
-                from = index;
-                size = header;
-            }
-            size += length + usize::from(index > from);
-            ensure!(
-                total + size <= total_limit,
-                "sync publication exceeds total budget"
-            );
+/// Check both capacity limits before producing any frame. Large directory
+/// changes can end cleanly so the next stream reopens from its confirmed base.
+pub(super) async fn prepare_frames(
+    batch: &SyncBatch,
+    frame_limit: usize,
+    total_limit: usize,
+    reconnect_limit: Option<usize>,
+) -> Result<Option<impl Iterator<Item = Result<Vec<u8>>> + '_>> {
+    let header = encoded_len(&Frame::new(batch, false, &[]))?;
+    ensure!(header <= frame_limit && header <= total_limit, "sync publication header exceeds byte budget");
+    let target = TARGET_FRAME_BYTES.min(frame_limit);
+    let mut from = 0;
+    let mut size = header;
+    let mut total = 0;
+    // "true" is one byte shorter than the conservative multipart header.
+    let mut unframed = header - usize::from(batch.complete);
+    let mut ranges = Vec::new();
+    let mut budget = crate::blocking::WorkBudget::new();
+    for (index, op) in batch.ops.iter().enumerate() {
+        budget.checkpoint().await;
+        let length = encoded_len(op)?;
+        unframed += length + usize::from(index > 0);
+        if reconnect_limit.is_some_and(|limit| unframed > limit) {
+            return Ok(None);
         }
-        ranges.push(from..batch.ops.len());
-        Ok(Self { batch, ranges })
+        ensure!(header + length <= frame_limit, "sync object exceeds frame budget");
+        if index > from && size + length + 1 > target {
+            ranges.push(from..index);
+            total += size;
+            from = index;
+            size = header;
+        }
+        size += length + usize::from(index > from);
+        ensure!(total + size <= total_limit, "sync publication exceeds total budget");
     }
-
-    pub(crate) fn frames(&self) -> impl Iterator<Item = Result<Vec<u8>>> + '_ {
-        self.ranges.iter().enumerate().map(|(index, range)| {
-            let complete = self.batch.complete && index == self.ranges.len() - 1;
-            super::endpoint::encode_message(&Frame::new(
-                self.batch, complete, &self.batch.ops[range.clone()],
-            ))
-        })
-    }
+    ranges.push(from..batch.ops.len());
+    let last = ranges.len() - 1;
+    Ok(Some(ranges.into_iter().enumerate().map(move |(index, range)| {
+        let complete = batch.complete && index == last;
+        super::endpoint::encode_message(&Frame::new(batch, complete, &batch.ops[range]))
+    })))
 }
 
 #[cfg(test)]
@@ -128,8 +113,8 @@ mod tests {
     async fn encoded_frames_share_a_version_and_preserve_multibyte_objects() {
         let input = batch(15_000);
         let limit = 160_000;
-        let publication = Publication::prepare(&input, limit, 400_000).await.unwrap();
-        let frames = publication.frames().collect::<Result<Vec<_>>>().unwrap();
+        let frames = prepare_frames(&input, limit, 400_000, None).await
+            .unwrap().unwrap().collect::<Result<Vec<_>>>().unwrap();
         assert_eq!(frames.len(), 3);
         assert!(frames.iter().all(|message| message.len() <= limit + 4));
         let mut ops = Vec::new();
@@ -150,9 +135,12 @@ mod tests {
     #[tokio::test]
     async fn admission_rejects_an_oversize_object_or_publication_before_a_frame_exists() {
         let input = batch(15_000);
-        assert!(Publication::prepare(&input, 90_000, 400_000).await.is_err());
-        assert!(Publication::prepare(&input, 160_000, 200_000)
+        assert!(prepare_frames(&input, 90_000, 400_000, None).await.is_err());
+        assert!(prepare_frames(&input, 160_000, 200_000, None)
             .await
             .is_err());
+        let exact = serde_json::to_vec(&input).unwrap().len();
+        assert!(prepare_frames(&input, 160_000, 400_000, Some(exact - 1)).await.unwrap().is_none());
+        assert!(prepare_frames(&input, 160_000, 400_000, Some(exact)).await.unwrap().is_some());
     }
 }
