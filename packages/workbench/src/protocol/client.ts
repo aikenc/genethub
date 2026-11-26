@@ -963,24 +963,16 @@ export class Client {
     this.epoch = epoch;
     this.endpoint = null;
     this.connectTimer = setTimeout(
-      () => this.dropSocket(socket, epoch),
+      () => this.droppedTransport(epoch),
       this.options.connectTimeoutMs ?? 5_000,
     );
     socket.onopen = () => {
       if (!this.isCurrent(socket, epoch)) return;
       this.clearConnectTimer();
-      void this.establish(socket, epoch).catch((error: unknown) => {
-        if (!this.isCurrent(socket, epoch)) return;
-        if (fatalConnectionError(error)) {
-          this.failClosed(error.message);
-        } else {
-          this.report(error);
-          this.dropSocket(socket, epoch);
-        }
-      });
+      void this.establish(socket, epoch).catch(error => this.failedAdmission(epoch, error));
     };
     socket.onclose = (event) => this.droppedTransport(epoch, asCloseReason(event));
-    socket.onerror = () => this.dropSocket(socket, epoch);
+    socket.onerror = () => this.droppedTransport(epoch);
   }
 
   private dialFabric(dial: ProtocolDial): void {
@@ -1008,20 +1000,7 @@ export class Client {
           return;
         }
         this.fabricLink = link;
-        this.endpoint = link.endpoint;
-        this.bindEndpoint(link.endpoint, epoch);
-        try {
-          await this.activateEndpoint(link.endpoint, epoch);
-        } catch (error) {
-          if (!this.isCurrentEpoch(epoch)) return;
-          if (fatalConnectionError(error)) this.failClosed(error.message);
-          else {
-            this.report(error);
-            link.close();
-            // Failed activation ends this endpoint; a later dial starts fresh.
-            this.droppedTransport(epoch);
-          }
-        }
+        await this.admitEndpoint(link.endpoint, epoch).catch(error => this.failedAdmission(epoch, error));
       },
       (error: unknown) => {
         if (!this.finishFabricDial(epoch)) return;
@@ -1094,11 +1073,23 @@ export class Client {
       onError: (error) => this.report(error),
       onDiagnostic: this.options.onDiagnostic ? detail => this.diagnostic("transport", detail) : undefined,
     });
+    await this.admitEndpoint(endpoint, epoch);
+  }
+
+  private async admitEndpoint(endpoint: DataEndpoint, epoch: symbol): Promise<void> {
     this.endpoint = endpoint;
     this.bindEndpoint(endpoint, epoch);
-
     await endpoint.ready();
-    await this.activateEndpoint(endpoint, epoch);
+    if (this.isCurrentEpoch(epoch)) await this.activateEndpoint(endpoint, epoch);
+  }
+
+  private failedAdmission(epoch: symbol, error: unknown): void {
+    if (!this.isCurrentEpoch(epoch)) return;
+    if (fatalConnectionError(error)) this.failClosed(error.message);
+    else {
+      this.report(error);
+      this.droppedTransport(epoch);
+    }
   }
 
   private bindEndpoint(endpoint: DataEndpoint, epoch: symbol): void {
@@ -1509,29 +1500,21 @@ export class Client {
     const socket = this.socket, fabric = this.fabricLink?.fabric;
     this.socket = null;
     this.fabricLink = null;
+    this.discardLogicalPeer("carrier ended; in-flight outcomes may be unknown");
     socket?.close();
     fabric?.close();
-    this.discardLogicalPeer("carrier ended; in-flight outcomes may be unknown");
     this.setState("reconnecting");
     this.scheduleReconnect();
   }
 
   private discardLogicalPeer(reason: string): void {
     this.endpointLifecycleCleanup?.(); this.endpointLifecycleCleanup = null;
-    this.endpoint?.close(reason);
+    const endpoint = this.endpoint;
     this.endpoint = null;
     this.epoch = null;
+    endpoint?.close(reason);
     this.closeRtc();
     if (this.rtcEnabled) this.setRtcState("standby");
-  }
-
-  private dropSocket(socket: WebSocketLike, epoch: symbol): void {
-    if (!this.isCurrent(socket, epoch)) return;
-    socket.onopen = null;
-    socket.onclose = null;
-    socket.onerror = null;
-    socket.onmessage = null;
-    this.droppedTransport(epoch);
   }
 
   private async refreshRoute(redial: NonNullable<ClientOptions["redial"]>, signal: AbortSignal) {
