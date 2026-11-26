@@ -186,7 +186,7 @@ export function apply(state: TimelineState, event: TimelineEvent): TimelineState
     case "item":
       return {
         ...state,
-        items: upsert(state.items, event.item),
+        items: updateItem(state.items, event.item.id, existing => mergeItem(existing, event.item), event.item),
         pending: event.item.type === "userMessage" && (!state.pending?.messageId || state.pending.messageId === event.item.id) ? null : state.pending,
         inputOutbox: event.item.type === "userMessage" ? state.inputOutbox?.filter(input => input.messageId !== event.item.id) : state.inputOutbox,
         // A durable admission is a session item, with no adapter turn yet.
@@ -195,40 +195,22 @@ export function apply(state: TimelineState, event: TimelineEvent): TimelineState
 
     case "itemDelta":
       if (state.historyExcerptIds?.includes(event.itemId)) return state;
-      return { ...state, items: applyDelta(state.items, event) };
+      return { ...state, items: updateItem(state.items, event.itemId, item => withDelta(item, event.delta)) };
 
     case "turnProgress":
       return { ...state, usage: event.usage };
 
     case "turnCompleted":
-      return {
-        ...state,
-        activeTurn: null,
-        activeTurnStartedAtMs: null,
-        activeTurnModelId: undefined,
-        status: "idle",
-        usage: event.usage,
-        permissionProgress: null,
-      };
-
     case "turnFailed":
-      return {
-        ...state,
-        activeTurn: null,
-        activeTurnStartedAtMs: null,
-        activeTurnModelId: undefined,
-        status: "failed",
-        lastError: event.error,
-        permissionProgress: null,
-      };
-
     case "turnCanceled":
       return {
         ...state,
         activeTurn: null,
         activeTurnStartedAtMs: null,
         activeTurnModelId: undefined,
-        status: "idle",
+        status: event.type === "turnFailed" ? "failed" : "idle",
+        usage: event.type === "turnCompleted" ? event.usage : state.usage,
+        lastError: event.type === "turnFailed" ? event.error : state.lastError,
         permissionProgress: null,
       };
 
@@ -282,33 +264,22 @@ function earlierMs(left?: number, right?: number): number | undefined {
   return Math.min(left, right);
 }
 
-function upsert(items: TimelineItem[], item: TimelineItem): TimelineItem[] {
-  const index = items.findIndex((existing) => existing.id === item.id);
-  if (index === -1) return [...items, item];
-  const existing = items[index]!;
-  const next = items.slice();
-  next[index] =
-    item.type === "toolCall" && existing.type === "toolCall"
-      ? {
-          ...item,
-          startedAtMs: earlierMs(item.startedAtMs, existing.startedAtMs),
-          finishedAtMs: earlierMs(item.finishedAtMs, existing.finishedAtMs),
-        }
-      : item;
-  return next;
+function mergeItem(existing: TimelineItem, item: TimelineItem): TimelineItem {
+  if (item.type !== "toolCall" || existing.type !== "toolCall") return item;
+  return {
+    ...item,
+    startedAtMs: earlierMs(item.startedAtMs, existing.startedAtMs),
+    finishedAtMs: earlierMs(item.finishedAtMs, existing.finishedAtMs),
+  };
 }
 
-function applyDelta(
-  items: TimelineItem[],
-  event: Extract<SessionEvent, { type: "itemDelta" }>,
+function updateItem(
+  items: TimelineItem[], id: string, update: (item: TimelineItem) => TimelineItem, insert?: TimelineItem,
 ): TimelineItem[] {
-  const index = items.findIndex((item) => item.id === event.itemId);
-  if (index === -1) return items;
-
-  const target = items[index]!;
-  const updated = withDelta(target, event.delta);
-  if (updated === target) return items;
-
+  const index = items.findIndex(item => item.id === id);
+  if (index === -1) return insert ? [...items, insert] : items;
+  const item = items[index]!, updated = update(item);
+  if (updated === item) return items;
   const next = items.slice();
   next[index] = updated;
   return next;
