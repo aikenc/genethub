@@ -310,9 +310,7 @@ export class Client {
   private bulkClient: Client | null = null;
   private bulkReady: Promise<Client | null> | null = null;
   private bulkRetryAt = 0;
-  private socket: WebSocketLike | null = null;
-  private fabricLink: FabricDataLink | null = null;
-  private dialingTransport = false;
+  private releaseCarrier?: (code?: number, reason?: string) => void;
   private endpoint: DataEndpoint | null = null;
   private endpointLifecycleCleanup: (() => void) | null = null;
   private epoch: symbol | null = null;
@@ -643,7 +641,7 @@ export class Client {
   }
 
   connect(): void {
-    if (this.stopped || this.socket || this.fabricLink || this.dialingTransport || this.redialing) return;
+    if (this.stopped || this.epoch || this.redialing) return;
     this.attachLifecycle();
     this.clearRetryTimer();
     // `attempt` is reset after a healthy grace period, so it cannot tell an
@@ -673,9 +671,8 @@ export class Client {
     this.detachLifecycle();
     const releaseCarrier = this.takeCarrier();
     const established = this.endpoint !== null;
-    this.dialingTransport = false;
     this.discardLogicalPeer("client closed");
-    if (!established) releaseCarrier(1000, "client closed");
+    if (!established) releaseCarrier?.(1000, "client closed");
     this.rejectQueued(new Error("the connection was closed"));
     this.setState("closed");
   }
@@ -921,6 +918,7 @@ export class Client {
   }
 
   private dial(dial: ProtocolDial): void {
+    const epoch = this.epoch = Symbol("data-plane-peer");
     const { bulk, ...admission } = dial;
     if (Object.hasOwn(dial, "bulk") && this.options.separateDataChannel !== false) this.bulkDial = bulk;
     this.admission = admission;
@@ -933,7 +931,7 @@ export class Client {
       attempt: this.attempt,
     });
     if (dial.fabricRouteTicket) {
-      this.dialFabric(dial);
+      this.dialFabric(dial, epoch);
       return;
     }
     let socket: WebSocketLike;
@@ -947,20 +945,24 @@ export class Client {
         transport: "websocket",
         outcome: errorName(error),
       });
-      this.scheduleReconnect();
+      if (this.isCurrentEpoch(epoch)) {
+        this.epoch = null;
+        this.scheduleReconnect();
+      }
+      return;
+    }
+    if (!this.isCurrentEpoch(epoch)) {
+      socket.close();
       return;
     }
     if ("binaryType" in socket) socket.binaryType = "arraybuffer";
-    const epoch = Symbol("data-plane-peer");
-    this.socket = socket;
-    this.epoch = epoch;
-    this.endpoint = null;
+    this.releaseCarrier = (code, reason) => socket.close(code, reason);
     this.connectTimer = setTimeout(
       () => this.droppedTransport(epoch),
       this.options.connectTimeoutMs ?? 5_000,
     );
     socket.onopen = () => {
-      if (!this.isCurrent(socket, epoch)) return;
+      if (!this.isCurrentEpoch(epoch)) return;
       this.clearConnectTimer();
       void this.establish(socket, epoch).catch(error => this.failedAdmission(epoch, error));
     };
@@ -968,16 +970,11 @@ export class Client {
     socket.onerror = () => this.droppedTransport(epoch);
   }
 
-  private dialFabric(dial: ProtocolDial): void {
-    const epoch = Symbol("fabric-data-peer");
-    this.epoch = epoch;
-    this.endpoint = null;
-    this.dialingTransport = true;
+  private dialFabric(dial: ProtocolDial, epoch: symbol): void {
     let credential: PeerCredential;
     try {
       credential = this.peerCredential();
     } catch (error) {
-      this.dialingTransport = false;
       if (error instanceof PeerAuthenticationError) {
         this.failClosed(error.message);
       } else {
@@ -988,15 +985,15 @@ export class Client {
     }
     void this.openFabric(dial, credential).then(
       async (link) => {
-        if (!this.finishFabricDial(epoch)) {
+        if (!this.isCurrentEpoch(epoch)) {
           link.close();
           return;
         }
-        this.fabricLink = link;
+        this.ownFabric(link);
         await this.admitEndpoint(link.endpoint, epoch).catch(error => this.failedAdmission(epoch, error));
       },
       (error: unknown) => {
-        if (!this.finishFabricDial(epoch)) return;
+        if (!this.isCurrentEpoch(epoch)) return;
         this.report(error);
         // No stream exists yet; report the admission failure and redial.
         this.droppedTransport(epoch);
@@ -1018,17 +1015,6 @@ export class Client {
       signal,
       onDiagnostic: !signal && this.options.onDiagnostic ? detail => this.diagnostic("transport", detail) : undefined,
     });
-  }
-
-  private finishFabricDial(epoch: symbol): boolean {
-    // Admission may close the endpoint while the dial is pending.
-    // Its close callback cannot redial until this attempt ends.
-    // A callback from an older attempt must never clear a newer dial's guard.
-    if (this.epoch !== null && this.epoch !== epoch) return false;
-    this.dialingTransport = false;
-    if (this.isCurrentEpoch(epoch)) return true;
-    if (!this.endpoint) this.scheduleReconnect();
-    return false;
   }
 
   private async establish(socket: WebSocketLike, epoch: symbol): Promise<void> {
@@ -1055,7 +1041,7 @@ export class Client {
     } catch (cause) {
       throw new PeerAuthenticationError("对面没有通过端到端身份验证，连接已中止", { cause });
     }
-    if (!this.isCurrent(socket, epoch)) return;
+    if (!this.isCurrentEpoch(epoch)) return;
 
     const carrier = new WebSocketRecordCarrier(socket);
     const endpoint = new DataEndpoint({
@@ -1493,21 +1479,23 @@ export class Client {
     this.clearHeartbeat();
     const releaseCarrier = this.takeCarrier();
     this.discardLogicalPeer("carrier ended; in-flight outcomes may be unknown");
-    releaseCarrier();
+    releaseCarrier?.();
     if (this.rtcEnabled) this.setRtcState("standby");
     this.setState("reconnecting");
     this.scheduleReconnect();
   }
 
-  private takeCarrier() {
-    const { socket, fabricLink } = this;
-    this.socket = null;
-    this.fabricLink = null;
-    return (code?: number, reason?: string) => {
-      socket?.close(code, reason);
-      if (code === undefined) fabricLink?.fabric.close();
-      else fabricLink?.close();
+  private ownFabric(link: FabricDataLink): void {
+    this.releaseCarrier = code => {
+      if (code === undefined) link.fabric.close();
+      else link.close();
     };
+  }
+
+  private takeCarrier() {
+    const close = this.releaseCarrier;
+    this.releaseCarrier = undefined;
+    return close;
   }
 
   private discardLogicalPeer(reason: string): void {
@@ -1580,9 +1568,7 @@ export class Client {
   private scheduleReconnect(): void {
     if (
       this.stopped ||
-      this.socket ||
-      this.fabricLink ||
-      this.dialingTransport ||
+      this.epoch ||
       this.retryTimer !== null ||
       this.redialing
     ) return;
@@ -1758,7 +1744,7 @@ export class Client {
     this.endpoint = next; this.epoch = nextEpoch; this.connectionEpoch++;
     this.bindEndpoint(next, nextEpoch);
     base.close("connection path replaced; business subscriptions will rebuild");
-    releaseCarrier();
+    releaseCarrier?.();
     await this.activateEndpoint(next, nextEpoch, identity);
     return true;
   }
@@ -1848,10 +1834,6 @@ export class Client {
     this.close();
   }
 
-  private isCurrent(socket: WebSocketLike, epoch: symbol): boolean {
-    return !this.stopped && this.socket === socket && this.epoch === epoch;
-  }
-
   private isCurrentEpoch(epoch: symbol): boolean {
     return !this.stopped && this.epoch === epoch;
   }
@@ -1901,7 +1883,7 @@ export class Client {
       }
       const { channelCredential, fabricRouteTicket, fabricAuthorizationExpiresAt } = dial;
       this.admission = { ...this.admission, channelCredential, fabricRouteTicket, fabricAuthorizationExpiresAt };
-      this.fabricLink = link;
+      this.ownFabric(link);
       this.rtcLink?.close(); this.rtcLink = null;
       this.scheduleAuthorizationRenewal();
     } catch (error) {
