@@ -155,19 +155,11 @@ fn allowed_update_url(url: &crate::http::Url, allow_loopback_http: bool) -> bool
     if url.scheme() == "https" {
         return true;
     }
-    allow_loopback_http
-        && url.scheme() == "http"
-        && url
-            .host_str()
-            .and_then(parse_url_ip_literal)
-            .is_some_and(|address| address.is_loopback())
-}
-
-fn parse_url_ip_literal(host: &str) -> Option<std::net::IpAddr> {
-    host.trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse()
-        .ok()
+    allow_loopback_http && url.scheme() == "http" && match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        _ => false,
+    }
 }
 
 /// Applies the same transport rule after every redirect. Checking only the
@@ -213,13 +205,9 @@ fn is_newer(current: &str, latest: &str) -> bool {
     if current == "0.0.0" {
         return false;
     }
-    let Ok(mine) = genet_frontdoor::version::ProductVersion::parse(current) else {
-        return false;
-    };
-    let Ok(theirs) = genet_frontdoor::version::ProductVersion::parse(latest) else {
-        return false;
-    };
-    theirs > mine
+    use genet_frontdoor::version::ProductVersion;
+    matches!((ProductVersion::parse(current), ProductVersion::parse(latest)),
+        (Ok(mine), Ok(theirs)) if theirs > mine)
 }
 
 #[cfg(test)]
@@ -353,10 +341,12 @@ mod tests {
         validate_manifest_url("https://releases.example/latest.json").unwrap();
         validate_manifest_url("http://127.0.0.1:8080/latest.json").unwrap();
         validate_manifest_url("http://[::1]:8080/latest.json").unwrap();
+        validate_manifest_url("http://127.0.0.2:8080/latest.json").unwrap();
         for refused in [
             "http://releases.example/latest.json",
             "http://192.168.1.20/latest.json",
             "http://localhost:8080/latest.json",
+            "http://[::ffff:127.0.0.1]:8080/latest.json",
             "file:///tmp/latest.json",
         ] {
             assert!(
