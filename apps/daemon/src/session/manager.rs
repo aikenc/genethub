@@ -201,12 +201,6 @@ impl LiveMeta {
         next.drafts.clone_from(&confirmed.drafts);
         (published, next)
     }
-
-    fn save(&mut self, store: &Store) -> Result<()> {
-        store.save_meta(&self.value)?;
-        self.dirty = false;
-        Ok(())
-    }
 }
 
 struct Live {
@@ -3067,7 +3061,7 @@ impl SessionManager {
             let mut meta = live.meta.lock().await;
             if meta.persist != handle {
                 meta.persist = handle;
-                meta.save(&self.store)?;
+                live.checkpoint_meta(&mut meta)?;
             }
         }
         // Recorded before the pump starts, so that a turn which ends quickly
@@ -3078,7 +3072,7 @@ impl SessionManager {
             let mut meta = live.meta.lock().await;
             if meta.agent_pid != Some(pid) {
                 meta.agent_pid = Some(pid);
-                meta.save(&self.store)?;
+                live.checkpoint_meta(&mut meta)?;
             }
         }
         live.stop_pump().await?;
@@ -4551,6 +4545,11 @@ impl Live {
         Ok(())
     }
 
+    fn checkpoint_meta(&self, current: &mut LiveMeta) -> Result<()> {
+        let (_, next) = current.editing(&self.store);
+        self.commit_meta(current, next)
+    }
+
     /// Edit the currently published metadata under its write lock. The
     /// staged fields become visible only after the durable write succeeds.
     async fn edit_meta<T>(&self, edit: impl FnOnce(&mut SessionMeta) -> T) -> Result<T> {
@@ -5988,7 +5987,7 @@ async fn pump_events(
                     meta.agent_pid = Some(pid);
                 }
                 if meta.dirty {
-                    if let Err(error) = meta.save(&live.store) {
+                    if let Err(error) = live.checkpoint_meta(&mut meta) {
                         tracing::error!(%error, "persisting execution checkpoint");
                     }
                 }
@@ -6160,7 +6159,7 @@ async fn pump_events(
                     started_at_ms: *started_at_ms,
                     first_event_at_ms: None,
                 });
-                if let Err(error) = meta.save(&live.store) {
+                if let Err(error) = live.checkpoint_meta(&mut meta) {
                     tracing::warn!("could not record the open turn {turn_id}: {error}");
                 }
                 false
@@ -6190,7 +6189,7 @@ async fn pump_events(
             }) {
                 meta.open_turn.as_mut().expect("matching open turn").first_event_at_ms =
                     Some(now_ms());
-                if let Err(error) = meta.save(&live.store) {
+                if let Err(error) = live.checkpoint_meta(&mut meta) {
                     tracing::warn!("could not record the first response of {turn_id}: {error}");
                 }
             }
@@ -6843,7 +6842,7 @@ async fn flush_turn(live: &Live, close_marker: bool) -> Result<()> {
         meta.open_turn = None;
     }
     if meta.dirty {
-        meta.save(store)?;
+        live.checkpoint_meta(&mut meta)?;
     }
     if live.open_turn_written_ms.swap(0, Ordering::SeqCst) != 0 || !ids.is_empty() {
         store.clear_open_turn(&workspace_id, &session_id);
@@ -7131,19 +7130,26 @@ mod tests {
         session.cwd = dir.path().to_path_buf();
         let live = Live::new(session, store.clone());
         let mut state = live.meta.lock().await;
-        state.save(&store).unwrap();
+        live.checkpoint_meta(&mut state).unwrap();
         assert_eq!(state.id, "s1");
         assert!(!state.dirty);
+        let mut other = store.load_meta("w1", "s1").unwrap();
+        other.title = Some("Confirmed while the Agent was running".into());
+        other.title_locked = true;
+        store.save_meta(&other).unwrap();
         state.mode_id = Some("planning".into());
         assert!(state.dirty);
-        state.save(&store).unwrap();
+        live.checkpoint_meta(&mut state).unwrap();
         assert!(!state.dirty);
         let saved = store.load_meta("w1", "s1").unwrap();
         assert_eq!(saved.mode_id.as_deref(), Some("planning"));
+        assert_eq!(saved.title, other.title);
+        assert!(saved.title_locked);
+        assert_eq!(state.title, saved.title);
 
         store.delete("w1", "s1").unwrap();
         state.mode_id = Some("read-only".into());
-        assert!(state.save(&store).is_err());
+        assert!(live.checkpoint_meta(&mut state).is_err());
         assert!(state.dirty);
     }
 
@@ -10469,7 +10475,7 @@ mod tests {
             started_at_ms: 1,
             first_event_at_ms: Some(2),
         });
-        initial.save(store).unwrap();
+        live.checkpoint_meta(&mut initial).unwrap();
         drop(initial);
         flush_turn(&live, false).await.unwrap();
         assert!(store.load_meta("w1", "s1").unwrap().open_turn.is_some());

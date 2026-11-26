@@ -426,12 +426,10 @@ impl SessionManager {
                 );
                 if let Err(error) = result {
                     let mut meta = task_live.meta.lock().await;
-                    let mut next = meta.clone();
                     let message = format!("消息已保存，Agent 续接待处理：{error:#}");
-                    next.inbox.error = Some(message.chars().take(2048).collect());
-                    next.inbox.paused = true;
-                    **meta = next;
-                    if let Err(error) = meta.save(&state.sessions.store) {
+                    meta.inbox.error = Some(message.chars().take(2048).collect());
+                    meta.inbox.paused = true;
+                    if let Err(error) = task_live.checkpoint_meta(&mut meta) {
                         tracing::error!(%error, "persisting input delivery failure");
                     }
                     drop(meta);

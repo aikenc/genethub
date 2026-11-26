@@ -116,7 +116,7 @@ pub(super) async fn observe(live: &Live, event: &SessionEvent) {
     // Streamed text updates memory; the existing checkpoint persists at most
     // once a second. Counters and terminal boundaries always reach disk.
     if before_rounds != activity.llm_rounds || terminal {
-        if let Err(error) = meta.save(&live.store) {
+        if let Err(error) = live.checkpoint_meta(&mut meta) {
             tracing::error!(%error, "persisting execution activity");
         }
     }
