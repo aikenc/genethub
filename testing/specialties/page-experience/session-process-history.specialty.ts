@@ -1,3 +1,4 @@
+import { errors } from "playwright";
 import { act } from "../../framework/drivers/client.ts";
 import { defineSpecialty, daemonEndpoint, openWorkbenchPage } from "../../framework/public.ts";
 
@@ -57,20 +58,21 @@ defineSpecialty({
     await page.getByRole("heading", { name: "过程记录目标", exact: true }).waitFor();
     const trunk = page.getByTestId("round-trunk").last();
     await t.tools.waitUntil(async () => {
+      const rows = trunk.getByTestId("blob-row");
+      if (await rows.count() === 2) return true;
       const header = trunk.getByRole("button").first();
-      if (await header.getAttribute("aria-expanded") === "false") await header.click();
-      if (await trunk.getByTestId("blob-row").count() === 2) return true;
-      const collapsed=trunk.locator('[data-testid="round-batch"] > button[aria-expanded="false"]');
-      if (await collapsed.count()) {
-        try { await collapsed.first().click({timeout:500}); }
-        catch(error) {
-          // The completed card can replace this header while Playwright waits
-          // for layout stability. Re-observe the current public controls within
-          // the same 15s interaction window; only two actual rows can pass.
-          if (!/element was detached from the DOM/.test(String(error))) throw error;
+      const toggle = await header.getAttribute("aria-expanded") === "false"
+        ? header : trunk.locator('[data-testid="round-batch"] > button[aria-expanded="false"]').first();
+      if (await toggle.count()) {
+        try {
+          await toggle.click({ timeout: 500 });
+        } catch (error) {
+          // Re-observe when the completed card replaces the current toggle.
+          // The outer wait still requires both entries to render within 15s.
+          if (!(error instanceof errors.TimeoutError) && !/element was detached from the DOM/.test(String(error))) throw error;
         }
       }
-      return await trunk.getByTestId("blob-row").count() === 2;
+      return await rows.count() === 2;
     }, 15_000);
     t.assertions.assert(await trunk.getByText("echo SECOND_PROCESS_CALL", { exact: false }).count() > 0,
       "browser kept the early expanded trunk after switching back");
