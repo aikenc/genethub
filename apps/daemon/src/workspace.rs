@@ -917,26 +917,32 @@ impl Workspaces {
         depth: u32,
     ) -> Result<FileNode> {
         let entry = self.get(workspace_id).await?;
-        if entry.workspace_file.is_some() && path.is_none() {
-            let children = if depth == 0 {
-                None
-            } else {
-                Some(
+        let root_tree = |folder: &WorkspaceFolderEntry, depth| {
+            crate::files::tree_with_prefix(
+                &folder.root,
+                &folder.root,
+                depth,
+                &folder.root_handle,
+                Some(&folder.name),
+            )
+        };
+        let Some(requested) = path else {
+            if entry.workspace_file.is_none() {
+                let folder = entry
+                    .folders
+                    .first()
+                    .ok_or_else(|| anyhow!("workspace has no folders"))?;
+                return root_tree(folder, depth);
+            }
+            let children = (depth > 0)
+                .then(|| {
                     entry
                         .folders
                         .iter()
-                        .map(|folder| {
-                            crate::files::tree_with_prefix(
-                                &folder.root,
-                                &folder.root,
-                                depth.saturating_sub(1),
-                                &folder.root_handle,
-                                Some(&folder.name),
-                            )
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                )
-            };
+                        .map(|folder| root_tree(folder, depth - 1))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?;
             return Ok(FileNode {
                 name: entry.name,
                 path: String::new(),
@@ -944,23 +950,8 @@ impl Workspaces {
                 size: None,
                 children,
             });
-        }
+        };
 
-        if path.is_none() {
-            let folder = entry
-                .folders
-                .first()
-                .ok_or_else(|| anyhow!("workspace has no folders"))?;
-            return crate::files::tree_with_prefix(
-                &folder.root,
-                &folder.root,
-                depth,
-                &folder.root_handle,
-                Some(&folder.name),
-            );
-        }
-
-        let requested = path.expect("handled the project root above");
         let resolved = resolve_entry(&entry, requested)?;
         crate::files::tree_with_prefix(
             &resolved.root,
