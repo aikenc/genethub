@@ -228,40 +228,24 @@ export const OpenProject = forwardRef<
   const triggerLabel = pickerBusy ? "读取中…" : busy ? "保存中…" : directoryAction ? "添加目录" : "添加项目";
   const triggerDisabled = busy || pickerBusy || (!canBrowseThisMachine && !client);
 
-  const trigger =
-    variant === "none" ? null : variant === "menuitem" ? (
-      <button
-        type="button"
-        role="menuitem"
-        disabled={triggerDisabled}
-        className="flex min-h-10 w-full items-center px-3 text-left text-sm text-fg hover:bg-raised disabled:opacity-40 md:min-h-0 md:py-1.5 md:text-xs"
-        onClick={startOpen}
-      >
-        {triggerLabel}
-      </button>
-    ) : variant === "inline" ? (
-      <button
-        type="button"
-        disabled={triggerDisabled}
-        className="shrink-0 rounded-md px-1.5 py-0.5 text-xs text-accent hover:bg-raised disabled:opacity-40"
-        onClick={startOpen}
-      >
-        {triggerLabel}
-      </button>
-    ) : (
-      <button
-        type="button"
-        className={listPrimaryAction}
-        disabled={triggerDisabled}
-        onClick={startOpen}
-      >
-        {triggerLabel}
-      </button>
-    );
+  const triggerClass = variant === "menuitem"
+    ? "flex min-h-10 w-full items-center px-3 text-left text-sm text-fg hover:bg-raised disabled:opacity-40 md:min-h-0 md:py-1.5 md:text-xs"
+    : variant === "inline"
+      ? "shrink-0 rounded-md px-1.5 py-0.5 text-xs text-accent hover:bg-raised disabled:opacity-40"
+      : listPrimaryAction;
+  const rows = [
+    ...(picker?.directories ?? []).map(entry => ({ ...entry, kind: "folder" as const })),
+    ...(directoryAction ? [] : picker?.workspaceFiles ?? []).map(entry => ({ ...entry, kind: "workspace" as const })),
+  ];
 
   return (
     <div className={compact || variant !== "button" ? "" : "flex flex-col items-center gap-2"}>
-      {trigger}
+      {variant !== "none" && (
+        <button type="button" role={variant === "menuitem" ? "menuitem" : undefined}
+          disabled={triggerDisabled} className={triggerClass} onClick={startOpen}>
+          {triggerLabel}
+        </button>
+      )}
       {error && !picker && !nativeChoice ? <p className="text-xs text-danger">{error}</p> : null}
       {nativeChoice
         ? createPortal(
@@ -366,35 +350,23 @@ export const OpenProject = forwardRef<
                       <span>{picker.parent === "" ? "所有磁盘" : "上一级"}</span>
                     </button>
                   ) : null}
-                  {picker.directories.map((directory) => (
-                    <button
-                      key={directory.path}
-                      type="button"
+                  {rows.map(({ path, name, kind }) => (
+                    <button key={path} type="button"
                       className="flex w-full items-center gap-2 rounded px-3 py-2 text-left text-sm text-fg hover:bg-raised"
-                      onClick={() => void browse(directory.path)}
-                    >
-                      <WorkspaceKindIcon kind="folder" />
-                      <span className="truncate">{directory.name}</span>
+                      onClick={() => void (kind === "folder" ? browse(path) : open(path))}>
+                      <WorkspaceKindIcon kind={kind} />
+                      <span className={kind === "folder" ? "truncate" : "min-w-0 flex-1 truncate"}>{name}</span>
+                      {kind === "workspace" && (
+                        <span className="shrink-0 text-[10px] text-faint">
+                          {name === "agent-space.genet.json" ? "AgentSpace" : "Workspace"}
+                        </span>
+                      )}
                     </button>
                   ))}
-                  {(directoryAction ? [] : picker.workspaceFiles ?? []).map((workspace) => (
-                    <button
-                      key={workspace.path}
-                      type="button"
-                      className="flex w-full items-center gap-2 rounded px-3 py-2 text-left text-sm text-fg hover:bg-raised"
-                      onClick={() => void open(workspace.path)}
-                    >
-                      <WorkspaceKindIcon kind="workspace" />
-                      <span className="min-w-0 flex-1 truncate">{workspace.name}</span>
-                      <span className="shrink-0 text-[10px] text-faint">
-                        {workspace.name === "agent-space.genet.json" ? "AgentSpace" : "Workspace"}
-                      </span>
-                    </button>
-                  ))}
-                  {picker.directories.length === 0 &&
-                  (picker.workspaceFiles ?? []).length === 0 ? (
+                  {rows.length === 0 ? (
                     <p className="px-3 py-8 text-center text-xs text-faint">
-                      {picker.roots ? "没有可访问的磁盘" : "这里没有子文件夹、agent-space.genet.json 或 .code-workspace"}
+                      {picker.roots ? "没有可访问的磁盘" : directoryAction
+                        ? "这里没有子文件夹" : "这里没有子文件夹、agent-space.genet.json 或 .code-workspace"}
                     </p>
                   ) : null}
                 </div>

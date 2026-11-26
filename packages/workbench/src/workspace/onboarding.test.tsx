@@ -337,6 +337,20 @@ describe("the first run", () => {
     });
   });
 
+  it("shows an empty folder list when adding a directory among workspace files", async () => {
+    const client = { readScope: vi.fn(async () => ({
+      path: "/projects", parent: "/", directories: [], roots: false,
+      workspaceFiles: [{ name: "project.code-workspace", path: "/projects/project.code-workspace" }],
+    })) } as unknown as Client;
+    setWorkbenchFixture({ client });
+    const endpoint = { url: "wss://relay.test", via: "relay" as const, label: "工作电脑" };
+    render(<OpenProject host={hostWith()} endpoint={endpoint} directoryAction={{ onPick: async () => {} }} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "添加目录" }));
+    expect(await screen.findByText("这里没有子文件夹")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /project.code-workspace/ })).not.toBeInTheDocument();
+  });
+
   it("drops a late directory reply after choosing another machine", async () => {
     const listing = (path: string) => ({ path, parent: null, directories: [], workspaceFiles: [], roots: false });
     let reply!: (value: ReturnType<typeof listing>) => void;
