@@ -31,7 +31,6 @@ use crate::transfer::wire::{FileIdentity, FileReadHead, FileReadRequest};
 /// Consecutive failed connections before a transfer stops retrying on its own
 /// and waits, `interrupted`, for someone to ask for it again.
 const MAX_RETRIES: u32 = 6;
-const PERSIST_EVERY_BYTES: u64 = 8 * 1024 * 1024;
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +120,9 @@ fn stored_transfer(registry: &Registry, id: &str) -> Option<Transfer> {
     if transfer.state.active() {
         transfer.state = TransferState::Interrupted;
         transfer.error = Some("the daemon stopped during this transfer".into());
+        if let (Some(source), Ok(partial)) = (&transfer.source_identity, std::fs::metadata(&transfer.partial)) {
+            transfer.received_bytes = partial.len().min(source.size);
+        }
     }
     Some(transfer)
 }
@@ -142,16 +144,13 @@ fn load_all(registry: &Registry, live: &HashMap<String, Arc<Live>>) -> Vec<Trans
     all
 }
 
-fn update(registry: &Registry, live: &Live, change: impl FnOnce(&mut Transfer)) {
-    // One record serves status and waiters. Try the recoverable disk receipt
-    // before waking a waiter on a terminal state.
-    live.record.send_modify(|record| {
-        change(record);
-        record.updated_at_ms = now_ms();
-        if let Err(error) = persist(registry, record) {
-            tracing::warn!(transfer = %record.transfer_id, %error, "transfer record not persisted");
-        }
-    });
+fn update(registry: &Registry, live: &Live, change: impl FnOnce(&mut Transfer)) -> anyhow::Result<()> {
+    let mut next = live.record.borrow().clone();
+    change(&mut next);
+    next.updated_at_ms = now_ms();
+    persist(registry, &next)?;
+    live.record.send_replace(next);
+    Ok(())
 }
 
 /// The verified file is already in place but its completion was never
@@ -226,6 +225,7 @@ fn start(ask: Ask) -> Result<(Transfer, Arc<Live>), CliFailure> {
             Some(json!({"destination": destination, "transferId": busy})),
         ));
     }
+    let now = now_ms();
     let transfer = match resumable {
         Some(mut transfer) => {
             let on_disk = std::fs::metadata(&transfer.partial)
@@ -237,7 +237,7 @@ fn start(ask: Ask) -> Result<(Transfer, Arc<Live>), CliFailure> {
             transfer.received_bytes = on_disk;
             transfer.resumed_from = on_disk;
             transfer.retries = 0;
-            transfer.updated_at_ms = now_ms();
+            transfer.updated_at_ms = now;
             transfer
         }
         None => {
@@ -248,7 +248,6 @@ fn start(ask: Ask) -> Result<(Transfer, Arc<Live>), CliFailure> {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "download".into());
             let partial = parent.join(format!(".{name}.genet-partial-{transfer_id}"));
-            let now = now_ms();
             Transfer {
                 transfer_id,
                 from_machine_id: ask.from,
@@ -398,12 +397,11 @@ async fn receive(registry: &Registry, live: &Live) -> Result<Arc<Rpc>, Stop> {
     }
     let total = head.identity.size;
     update(registry, live, |record| {
-        record.source_identity = Some(head.identity.clone());
+        record.source_identity = Some(head.identity);
         record.received_bytes = offset;
-    });
+    }).map_err(unwritable_stop)?;
     file.seek(SeekFrom::Start(offset)).map_err(local)?;
     let mut received = offset;
-    let mut persisted = offset;
     while received < total {
         live.check_canceled()?;
         // A stalled stream must not keep a cancel waiting for its next byte.
@@ -425,19 +423,12 @@ async fn receive(registry: &Registry, live: &Live) -> Result<Arc<Rpc>, Stop> {
             return Err(Stop::SourceChanged);
         }
         file.write_all(&bytes).map_err(local)?;
-        if received - persisted >= PERSIST_EVERY_BYTES {
-            file.flush().map_err(local)?;
-            persisted = received;
-            update(registry, live, |record| record.received_bytes = received);
-        } else {
-            live.record.send_if_modified(|record| {
-                record.received_bytes = received;
-                false
-            });
-        }
+        live.record.send_if_modified(|record| {
+            record.received_bytes = received;
+            false
+        });
     }
     file.sync_all().map_err(local)?;
-    update(registry, live, |record| record.received_bytes = received);
     // Verification is another stream on this authenticated peer, rather than
     // a new connection after successfully receiving the whole file.
     Ok(connection)
@@ -493,13 +484,25 @@ fn discard_partial(live: &Live) {
 }
 
 async fn run(registry: &'static Registry, live: Arc<Live>) {
-    match complete(registry, &live).await {
-        Ok(digest) => update(registry, &live, |record| {
+    let outcome = complete(registry, &live).await;
+    confirm_terminal(registry, &live, outcome);
+}
+
+fn confirm_terminal(registry: &Registry, live: &Live, outcome: Result<String, Stop>) {
+    let discard = matches!(outcome, Err(Stop::Canceled | Stop::SourceChanged));
+    if let Err(error) = update(registry, live, |record| match outcome {
+        Ok(digest) => {
             record.state = TransferState::Completed;
             record.sha256 = Some(digest);
             record.error = None;
-        }),
-        Err(stop) => settle(registry, &live, stop),
+        }
+        Err(stop) => record.stop(stop),
+    }) {
+        // A physical rename may already have succeeded. A later run can
+        // verify that file and record completion without repeating the copy.
+        live.record.send_modify(|record| record.stop(unwritable_stop(error)));
+    } else if discard {
+        discard_partial(live);
     }
 }
 
@@ -522,7 +525,7 @@ async fn complete(registry: &Registry, live: &Live) -> Result<String, Stop> {
     update(registry, live, |record| {
         record.state = TransferState::Verifying;
         record.error = None;
-    });
+    }).map_err(unwritable_stop)?;
     let received = if published { &destination } else { &partial };
     let digest = verify(live, received, connection).await.inspect_err(|stop| {
         // A published file that fails verification is not ours to delete.
@@ -550,7 +553,7 @@ async fn receive_with_retries(registry: &Registry, live: &Live) -> Result<Arc<Rp
                 update(registry, live, |record| {
                     record.retries += 1;
                     record.error = Some(message);
-                });
+                }).map_err(unwritable_stop)?;
                 tokio::select! {
                     biased;
                     () = live.canceled() => return Err(Stop::Canceled),
@@ -603,15 +606,16 @@ impl Transfer {
     }
 }
 
-fn settle(registry: &Registry, live: &Live, stop: Stop) {
-    if matches!(stop, Stop::Canceled | Stop::SourceChanged) {
-        discard_partial(live);
-    }
-    update(registry, live, |record| record.stop(stop));
+fn receipt_write_error(error: anyhow::Error) -> String {
+    format!("cannot record the transfer: {error}")
+}
+
+fn unwritable_stop(error: anyhow::Error) -> Stop {
+    Stop::Retry(receipt_write_error(error))
 }
 
 fn record_unwritable(error: anyhow::Error) -> CliFailure {
-    CliFailure::business("transferStateUnwritable", format!("cannot record the transfer: {error}"), None)
+    CliFailure::business("transferStateUnwritable", receipt_write_error(error), None)
 }
 
 // ---------------------------------------------------------------- verbs
@@ -743,27 +747,22 @@ fn finish(transfer: Transfer) -> i32 {
 }
 
 fn status(args: &[String]) -> i32 {
-    if args.len() > 1
-        || args
-            .first()
-            .is_some_and(|id| id.starts_with('-') || id.is_empty())
-    {
-        return output::fail(CliFailure::invalid_args(
+    let id = match args {
+        [] => None,
+        [id] if !id.starts_with('-') && !id.is_empty() => Some(id),
+        _ => return output::fail(CliFailure::invalid_args(
             "usage: genet file transfer status [<transferId>]; unknown options and extra arguments are not accepted",
-        ));
-    }
-    let registry = match registry() {
-        Ok(registry) => registry,
-        Err(error) => return output::fail(error),
+        )),
     };
-    let live = registry.live.lock().expect("transfer registry");
-    match args.first() {
-        Some(id) => match lookup_transfer(registry, &live, id) {
-            Some(transfer) => output::succeed("transfer", json!(transfer)),
-            None => output::fail(CliFailure::target_not_found("transfer", id)),
-        },
-        None => output::succeed("transfers", json!({"transfers": load_all(registry, &live)})),
-    }
+    registry().map(|registry| {
+        let live = registry.live.lock().expect("transfer registry");
+        match id {
+            Some(id) => lookup_transfer(registry, &live, id)
+                .map(|transfer| output::succeed("transfer", json!(transfer)))
+                .unwrap_or_else(|| output::fail(CliFailure::target_not_found("transfer", id))),
+            None => output::succeed("transfers", json!({"transfers": load_all(registry, &live)})),
+        }
+    }).unwrap_or_else(output::fail)
 }
 
 fn cancel(args: &[String]) -> i32 {
@@ -808,6 +807,36 @@ fn cancel_transfer(registry: &Registry, id: &str) -> Result<(), CliFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_receipt_failure_cannot_report_completion_or_discard_resume_bytes() {
+        for outcome in [Ok("digest".into()), Err(Stop::Canceled)] {
+            let directory = tempfile::tempdir().unwrap();
+            let dir = directory.path();
+            let registry = Registry { dir: dir.join("transfers"), live: Mutex::new(HashMap::new()) };
+            let partial = dir.join("partial");
+            std::fs::write(&partial, b"resume").unwrap();
+            let id = "tr_0123456789abcdef0123456789abcdef";
+            let record = Transfer {
+                transfer_id: id.into(), from_machine_id: "source".into(), source: "/example".into(),
+                destination: dir.join("destination").to_string_lossy().into_owned(),
+                partial: partial.to_string_lossy().into_owned(), overwrite: false,
+                state: TransferState::Verifying, source_identity: None, received_bytes: 6,
+                resumed_from: 0, retries: 0, sha256: None, error: None, started_at_ms: 1, updated_at_ms: 1,
+            };
+            persist(&registry, &record).unwrap();
+            let live = Live { record: tokio::sync::watch::channel(record).0, cancel: tokio::sync::watch::channel(false).0 };
+            let path = registry.dir.join(format!("{id}.json"));
+            let durable = std::fs::read(&path).unwrap();
+            crate::config::fail_next_private_save(&path);
+            confirm_terminal(&registry, &live, outcome);
+            assert_eq!(live.record.borrow().state, TransferState::Interrupted);
+            assert!(live.record.borrow().sha256.is_none());
+            assert!(live.record.borrow().error.as_deref().unwrap().starts_with("cannot record the transfer"));
+            assert_eq!(std::fs::read(&path).unwrap(), durable);
+            assert_eq!(std::fs::read(&partial).unwrap(), b"resume");
+        }
+    }
 
     #[test]
     fn an_interrupted_transfer_cancels_only_after_the_receipt_is_durable() {
