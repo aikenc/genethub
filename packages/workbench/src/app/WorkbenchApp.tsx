@@ -832,7 +832,7 @@ export function App({
     const existing = draftIdentities(machine).find(d => d.workspaceId === id && hasLocalDraftContent(`${machine}:${d.localId}`));
     const draftId = localId ?? (state.draft?.workspaceId === id ? state.draft.localId : existing?.localId);
     if (state.draft?.workspaceId !== id || state.activeSessionId || state.tabs.find(tab => tab.id === state.activeTabId)?.kind !== "chat" || (localId && localId !== state.draft?.localId)) state.newSession(id, null, { localId: draftId, addressScope: "workspace" });
-    setSessionsOpen(false); setSection("spaces"); setOverviewSurface(surface, true);
+    setOverviewSurface(surface, true); setSessionsOpen(false); setSection("spaces");
   };
   const beginDraft = (machine?: Target, workspaceId?: string, keepDraft = false) => {
     const before = useWorkbench.getState();

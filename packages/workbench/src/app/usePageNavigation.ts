@@ -44,11 +44,10 @@ export function usePageNavigation() {
       const root = mode === "root" || next.list;
       const replace = mode === "replace" || root && !previous.list;
       next.depth = root || previous.list ? 0 : mode === "replace" ? previous.depth : previous.depth + 1;
-      current.current = {...next};
-      const state = {...window.history.state, genehubPage: current.current, genehubParent: next.depth > 0};
+      const state = {...window.history.state, genehubPage: next, genehubParent: next.depth > 0};
       if (replace) window.history.replaceState(state, "");
       else window.history.pushState(state, "");
-      setPage(current.current);
+      setPage(next);
     });
   };
   useEffect(() => {
@@ -89,6 +88,7 @@ export function usePageNavigation() {
     sessionsOpen: page.list,
     overviewSurface: page.surface,
     setOverviewSurface: (surface: string, nested = false) => {
+      restoring.current = false;
       if (!nested) intent.current = "replace";
       update({surface});
     },
