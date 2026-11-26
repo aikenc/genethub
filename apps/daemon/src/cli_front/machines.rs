@@ -186,7 +186,7 @@ fn save(machines: &[PairedMachine]) -> Result<(), CliFailure> {
 ///
 /// The ticket is single-use and short-lived, but it is still an admission, and
 /// `genet machine list` output lands in agent transcripts and CI logs.
-fn endpoint_without_ticket(endpoint: &str) -> String {
+pub(super) fn endpoint_without_ticket(endpoint: &str) -> String {
     match endpoint.split_once('?') {
         Some((base, _)) => format!("{base}?…"),
         None => endpoint.to_string(),

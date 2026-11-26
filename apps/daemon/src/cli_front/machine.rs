@@ -16,25 +16,17 @@ use super::rpc::{Pairing, Rpc};
 /// Machines this installation can reach. Never routed: pairing and the local
 /// credential store are properties of the machine the command runs on.
 pub async fn machine(args: &[String]) -> i32 {
-    let outcome = match args.first().map(String::as_str) {
+    let verb = args.first().map(String::as_str);
+    let outcome = match verb {
         Some("list") => list(&args[1..]).await,
         Some("pair") => pair(&args[1..]).await,
         Some("forget") => forget(&args[1..]),
         Some("show") => show(&args[1..]).await,
         other => Err(unknown("machine", other, "list, pair, forget, show")),
     };
-    report(&format!("machine.{}", verb(args)), outcome)
-}
-
-fn report(kind: &str, outcome: Result<serde_json::Value, CliFailure>) -> i32 {
-    match outcome {
-        Ok(value) => output::succeed(kind, value),
-        Err(error) => output::fail(error),
-    }
-}
-
-fn verb(args: &[String]) -> String {
-    args.first().cloned().unwrap_or_default()
+    outcome.map_or_else(output::fail, |value| {
+        output::succeed(&format!("machine.{}", verb.unwrap_or_default()), value)
+    })
 }
 
 fn unknown(group: &str, given: Option<&str>, expected: &str) -> CliFailure {
@@ -279,10 +271,11 @@ async fn pair(args: &[String]) -> Result<serde_json::Value, CliFailure> {
     let pairing = Pairing::open(&endpoint, invite_id, invite_secret)
         .await
         .map_err(|error| {
+            let endpoint = machines::endpoint_without_ticket(&endpoint);
             CliFailure::business(
                 "pairingRefused",
-                format!("{}: {error}", redacted(&endpoint)),
-                Some(json!({"endpoint": redacted(&endpoint)})),
+                format!("{endpoint}: {error}"),
+                Some(json!({"endpoint": endpoint})),
             )
         })?;
 
@@ -331,13 +324,6 @@ fn default_device_name() -> String {
         })
         .unwrap_or_else(|| "unknown host".into());
     format!("{host} (genet CLI)")
-}
-
-fn redacted(endpoint: &str) -> String {
-    match endpoint.split_once('?') {
-        Some((base, _)) => format!("{base}?…"),
-        None => endpoint.to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -443,8 +429,8 @@ mod tests {
     #[test]
     fn a_pairing_error_never_echoes_the_ticket_that_reached_the_machine() {
         let endpoint = "wss://relay.example/forward/client?ticket=SECRET";
-        assert_eq!(redacted(endpoint), "wss://relay.example/forward/client?…");
-        assert!(!redacted(endpoint).contains("SECRET"));
+        assert_eq!(machines::endpoint_without_ticket(endpoint), "wss://relay.example/forward/client?…");
+        assert!(!machines::endpoint_without_ticket(endpoint).contains("SECRET"));
     }
 
     #[test]
