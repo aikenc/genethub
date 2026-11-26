@@ -1017,9 +1017,8 @@ fn project_owners(projects: &[(String, WorkspaceHome)]) -> impl Iterator<Item = 
 #[derive(Clone, Default)]
 struct HomeSeen {
     owners: HomeOwners,
-    listing: Option<MetadataStamp>,
-    tombstones: Option<MetadataStamp>,
-    tombstone_error: Option<String>,
+    listing: DirectorySeen,
+    tombstones: DirectorySeen,
     deleted: std::collections::BTreeSet<String>,
 }
 
@@ -1028,7 +1027,9 @@ impl HomeSeen {
         self.owners.iter().map(|(id, key, aliases)| (id, key, aliases)).eq(project_owners(projects))
     }
 
-
+    fn error(&self) -> Option<&str> {
+        self.tombstones.error.as_deref().or(self.listing.error.as_deref())
+    }
 }
 
 struct HomeSweep {
@@ -1075,7 +1076,6 @@ struct HomeLooked {
     scopes: Vec<String>,
     seen: HomeSeen,
     listing_changed: bool,
-    listing_error: Option<String>,
     /// A deleted session's files are still waiting for their writer.
     reap_pending: bool,
     /// Whether this pass looked at the listing and at the tombstones; a pass
@@ -1094,9 +1094,7 @@ impl HomeLooked {
     }
 
     fn failures(&self) -> impl Iterator<Item = &str> {
-        self.listing_error
-            .as_deref()
-            .into_iter()
+        self.seen.error().into_iter()
             .chain(self.looked.iter().filter_map(|(_, look)| match look {
                 Look::Unavailable(_, reason) => Some(reason.as_str()),
                 _ => None,
@@ -1151,33 +1149,52 @@ impl SweepCounts {
     }
 }
 
-async fn read_names(
-    dir: &Path, budget: &mut crate::blocking::WorkBudget, counts: &mut SweepCounts,
-    diagnostics: bool,
-) -> (std::collections::BTreeSet<OsString>, Option<String>) {
-    let mut names = std::collections::BTreeSet::new();
-    let mut error = None;
-    let directory = {
-        let _work = diagnostics.then(|| crate::diagnostics::work::FileScope::new(
-            crate::diagnostics::work::FileWork::CatalogDirectory,
-        ));
-        fs::read_dir(dir)
-    };
-    match directory {
-        Ok(directory) => for entry in directory {
-            counts.checkpoint(budget).await;
-            match entry {
-                Ok(entry) => {
-                    counts.entries += usize::from(diagnostics);
-                    names.insert(entry.file_name());
+#[derive(Clone, Default)]
+struct DirectorySeen {
+    stamp: Option<MetadataStamp>,
+    error: Option<String>,
+}
+
+impl DirectorySeen {
+    async fn observe(
+        &mut self, dir: &Path, fresh: bool, session_list: bool,
+        budget: &mut crate::blocking::WorkBudget, counts: &mut SweepCounts,
+    ) -> Option<(std::collections::BTreeSet<OsString>, bool)> {
+        counts.stats += 1;
+        let stamp = MetadataStamp::read(dir);
+        let changed = stamp != self.stamp;
+        if !fresh && !changed && self.error.is_none() && crate::fs_stamp::settled(stamp.as_ref()) {
+            return None;
+        }
+        counts.listings += 1;
+        let directory = {
+            let _work = session_list.then(|| crate::diagnostics::work::FileScope::new(
+                crate::diagnostics::work::FileWork::CatalogDirectory,
+            ));
+            fs::read_dir(dir)
+        };
+        let mut names = std::collections::BTreeSet::new();
+        let mut error = None;
+        match directory {
+            Ok(directory) => for entry in directory {
+                counts.checkpoint(budget).await;
+                match entry {
+                    Ok(entry) => {
+                        counts.entries += usize::from(session_list);
+                        names.insert(entry.file_name());
+                    }
+                    Err(problem) => error = Some(format!("reading directory entry: {problem}")),
                 }
-                Err(problem) => error = Some(format!("reading directory entry: {problem}")),
-            }
-        },
-        Err(problem) if problem.kind() == std::io::ErrorKind::NotFound => {}
-        Err(problem) => error = Some(format!("reading directory: {problem}")),
+            },
+            Err(problem) if problem.kind() == std::io::ErrorKind::NotFound => {}
+            Err(problem) => error = Some(format!("reading directory: {problem}")),
+        }
+        if error.is_none() {
+            self.stamp = stamp;
+        }
+        self.error = error.map(|problem| if session_list { problem } else { format!("session tombstones: {problem}") });
+        Some((names, changed))
     }
-    (names, error)
 }
 
 type MetadataStamp = crate::fs_stamp::Stamp;
@@ -1242,7 +1259,6 @@ impl PageCatalog {
             scopes,
             mut seen,
             listing_changed,
-            listing_error,
             reap_pending,
             listed,
             tombstones_looked,
@@ -1252,6 +1268,7 @@ impl PageCatalog {
             .homes
             .get(&sessions)
             .is_none_or(|known| known.seen.owners != seen.owners);
+        let listing_error = seen.error().map(str::to_owned);
         if fresh && listing_error.is_some() {
             // A partial listing cannot establish the new owners' complete
             // view. Keep the next sweep eligible for fresh reconciliation.
@@ -1261,18 +1278,13 @@ impl PageCatalog {
         let cold = self.reconciled.is_none() && !known && listing_error.is_none();
         let entry = self.homes.entry(sessions.clone()).or_insert_with(|| {
             let tombstones = sessions.with_file_name(TOMBSTONES_DIR);
+            let watch = |path: &Path, stamp| {
+                if cold { Watch::first(path, stamp, now, HOME_CADENCE) } else { Watch::now(now) }
+            };
             HomeSweep {
                 observation_revision,
-                listing: if cold {
-                    Watch::first(&sessions, seen.listing.as_ref(), now, HOME_CADENCE)
-                } else {
-                    Watch::now(now)
-                },
-                tombstones: if cold {
-                    Watch::first(&tombstones, seen.tombstones.as_ref(), now, HOME_CADENCE)
-                } else {
-                    Watch::now(now)
-                },
+                listing: watch(&sessions, seen.listing.stamp.as_ref()),
+                tombstones: watch(&tombstones, seen.tombstones.stamp.as_ref()),
                 metadata_due: None,
                 seen: HomeSeen::default(),
                 validated: None,
@@ -1284,16 +1296,16 @@ impl PageCatalog {
         let tombstones_changed = !known
             || reap_pending
             || moved
-            || entry.seen.tombstones != seen.tombstones
+            || entry.seen.tombstones.stamp != seen.tombstones.stamp
             || entry.seen.deleted != seen.deleted;
         if listed && !cold {
             entry
                 .listing
-                .looked(seen.listing.as_ref(), listing_changed, now, HOME_CADENCE);
+                .looked(seen.listing.stamp.as_ref(), listing_changed, now, HOME_CADENCE);
         }
         if tombstones_looked && !cold {
             entry.tombstones.looked(
-                seen.tombstones.as_ref(),
+                seen.tombstones.stamp.as_ref(),
                 tombstones_changed,
                 now,
                 HOME_CADENCE,
@@ -2436,23 +2448,17 @@ impl Store {
         let mut reap_pending = false;
         let mut looked = Vec::new();
         if plan.tombstones {
-            counts.stats += 1;
-            let stamp = MetadataStamp::read(&tombstones_dir);
-            if fresh || stamp != seen.tombstones || !settled(seen.tombstones.as_ref()) || seen.tombstone_error.is_some() {
-                counts.listings += 1;
-                let (names, error) = read_names(&tombstones_dir, budget, counts, false).await;
-                if error.is_none() {
+            if let Some((names, _)) = seen.tombstones.observe(&tombstones_dir, fresh, false, budget, counts).await {
+                if seen.tombstones.error.is_none() {
                     seen.deleted.clear();
-                    seen.tombstones = stamp;
                 }
-                seen.tombstone_error = error.map(|problem| format!("session tombstones: {problem}"));
                 seen.deleted.extend(names.iter().filter_map(|name| {
                     let name = name.to_string_lossy();
                     let id = name.strip_suffix(".json")?;
                     (!id.is_empty()).then(|| id.to_owned())
                 }));
             }
-            reap_pending = seen.tombstone_error.is_some();
+            reap_pending = seen.tombstones.error.is_some();
             // Files of a deleted session wait for their writer; retry until
             // they are gone, on every pass that looks at tombstones.
             if let Some((workspace, _)) = plan.projects.first() {
@@ -2473,24 +2479,15 @@ impl Store {
                 }
             }
         }
-        let mut listing_error = seen.tombstone_error.clone();
         let mut listing_changed = false;
         let mut entries = plan.entries;
         let (listed, tombstones_looked) = (plan.list, plan.tombstones);
-        if plan.list && listing_error.is_none() {
-            counts.stats += 1;
-            let stamp = MetadataStamp::read(&plan.sessions);
-            if fresh || stamp != seen.listing || !settled(seen.listing.as_ref()) {
-                counts.listings += 1;
-                let (mut listed, error) = read_names(&plan.sessions, budget, counts, true).await;
-                listing_error = error;
-                listing_changed = seen.listing != stamp;
-                if listing_error.is_some() {
-                    // An incomplete listing supplies observations only for the
-                    // names it did return. Retry without forgetting other rows.
+        if plan.list && seen.tombstones.error.is_none() {
+            if let Some((mut listed, changed)) = seen.listing.observe(&plan.sessions, fresh, true, budget, counts).await {
+                listing_changed = changed;
+                if seen.listing.error.is_some() {
+                    // Retain names from the last confirmed directory.
                     listed.extend(names.iter().cloned());
-                } else {
-                    seen.listing = stamp;
                 }
                 for gone in names.difference(&listed) {
                     looked.push((plan.sessions.join(gone).join("meta.json"), Look::Gone));
@@ -2507,7 +2504,7 @@ impl Store {
                 names = listed;
             }
         }
-        if seen.tombstone_error.is_some() {
+        if seen.tombstones.error.is_some() {
             entries.clear();
         }
         for (name, prior, trusted) in entries {
@@ -2557,7 +2554,6 @@ impl Store {
             scopes,
             seen,
             listing_changed,
-            listing_error,
             reap_pending,
             listed,
             tombstones_looked,
@@ -4087,6 +4083,33 @@ mod project_home_tests {
             title_of(&store, Some("w1"), "s_cold").await.as_deref(),
             Some("bb")
         );
+    }
+
+    #[tokio::test]
+    async fn a_metadata_only_pass_preserves_a_directory_read_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach("w1", root.path());
+        let store = Store::new(homes);
+        let (projects, sessions) = store.homes.session_dirs_for(Some("w1")).pop().unwrap();
+        fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+        fs::write(&sessions, b"temporarily unreadable as a directory").unwrap();
+        let mut budget = crate::blocking::WorkBudget::new();
+        let mut counts = SweepCounts::default();
+        let fresh = || HomePlan::fresh(sessions.clone(), projects.clone());
+        let first = store.sweep_home(fresh(), &mut budget, &mut counts).await;
+        let problem = first.failures().next().unwrap().to_owned();
+        let prior = first.seen;
+        let next = store.sweep_home(HomePlan {
+            prior: Some(prior.clone()), list: false, tombstones: false, ..fresh()
+        }, &mut budget, &mut counts).await;
+        assert_eq!(next.failures().next(), Some(problem.as_str()));
+
+        fs::remove_file(&sessions).unwrap();
+        fs::create_dir(&sessions).unwrap();
+        let recovered = store.sweep_home(HomePlan { prior: Some(prior), ..fresh() },
+            &mut budget, &mut counts).await;
+        assert!(recovered.failures().next().is_none());
     }
 
     #[tokio::test]
