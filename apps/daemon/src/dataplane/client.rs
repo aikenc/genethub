@@ -32,14 +32,13 @@ pub struct ExchangeResponse {
 struct Call {
     head: ExchangeRequestHead,
     body: Vec<u8>,
-    /// `u64`, not `usize`: on wasm32 a `usize` caps a streamed file at 4 GiB.
-    maximum_response_bytes: u64,
     target: ResponseTarget,
 }
 
 enum ResponseTarget {
     Unary {
         answer: Option<oneshot::Sender<Result<ExchangeResponse>>>,
+        maximum: usize,
         body: Vec<u8>,
     },
     Streaming {
@@ -53,7 +52,6 @@ struct Stream {
     receive_budget: Arc<Semaphore>,
     response_head: Option<ExchangeResponseHead>,
     received_response_bytes: u64,
-    maximum_response_bytes: u64,
     remote_sequence: u32,
     target: ResponseTarget,
 }
@@ -148,30 +146,10 @@ impl ClientEndpoint {
         timeout_ms: Option<u32>,
         maximum_response_bytes: usize,
     ) -> Result<ExchangeResponse> {
-        if body.len() > MAX_REQUEST_BODY_BYTES {
-            anyhow::bail!("exchange request body is too large");
-        }
-        let method = method.into();
-        if method.is_empty() || method.len() > 128 || maximum_response_bytes == 0 {
-            anyhow::bail!("invalid exchange bounds");
-        }
-        let body_length = Some(u64::try_from(body.len())?);
         let (answer, outcome) = oneshot::channel();
-        self.commands
-            .send(Call {
-                head: ExchangeRequestHead {
-                    version: genehub_proto::DATA_PLANE_VERSION,
-                    method,
-                    metadata,
-                    body_length,
-                    timeout_ms,
-                },
-                body,
-                maximum_response_bytes: u64::try_from(maximum_response_bytes)?,
-                target: ResponseTarget::Unary { answer: Some(answer), body: Vec::new() },
-            })
-            .await
-            .map_err(|_| anyhow!("the data endpoint is closed"))?;
+        self.enqueue(method.into(), metadata, body, timeout_ms, true, ResponseTarget::Unary {
+            answer: Some(answer), maximum: maximum_response_bytes, body: Vec::new(),
+        }).await?;
         outcome
             .await
             .map_err(|_| anyhow!("the data endpoint closed before answering"))?
@@ -208,40 +186,45 @@ impl ClientEndpoint {
         timeout_ms: Option<u32>,
         finish: bool,
     ) -> Result<ClientStream> {
-        if body.len() > MAX_REQUEST_BODY_BYTES {
-            anyhow::bail!("exchange request body is too large");
-        }
-        if method.is_empty() || method.len() > 128 {
-            anyhow::bail!("invalid exchange method");
-        }
         let (head, head_receiver) = oneshot::channel();
         let (chunks, chunk_receiver) = mpsc::channel(STREAM_QUEUE);
         let (terminal, terminal_receiver) = oneshot::channel();
-        self.commands
-            .send(Call {
-                head: ExchangeRequestHead {
-                    version: genehub_proto::DATA_PLANE_VERSION,
-                    method,
-                    metadata,
-                    body_length: finish.then_some(u64::try_from(body.len())?),
-                    timeout_ms,
-                },
-                body,
-                maximum_response_bytes: u64::MAX,
-                target: ResponseTarget::Streaming {
-                    head: Some(head),
-                    chunks,
-                    terminal: Some(terminal),
-                },
-            })
-            .await
-            .map_err(|_| anyhow!("the data endpoint is closed"))?;
+        self.enqueue(method, metadata, body, timeout_ms, finish, ResponseTarget::Streaming {
+            head: Some(head), chunks, terminal: Some(terminal),
+        }).await?;
         Ok(ClientStream {
             head: head_receiver,
             chunks: chunk_receiver,
             terminal: terminal_receiver,
             ended: false,
         })
+    }
+
+    async fn enqueue(
+        &self,
+        method: String,
+        metadata: Value,
+        body: Vec<u8>,
+        timeout_ms: Option<u32>,
+        finish: bool,
+        target: ResponseTarget,
+    ) -> Result<()> {
+        anyhow::ensure!(body.len() <= MAX_REQUEST_BODY_BYTES, "exchange request body is too large");
+        if method.is_empty() || method.len() > 128 || target.maximum_bytes() == 0 {
+            anyhow::bail!(match &target {
+                ResponseTarget::Unary { .. } => "invalid exchange bounds",
+                ResponseTarget::Streaming { .. } => "invalid exchange method",
+            });
+        }
+        let head = ExchangeRequestHead {
+            version: genehub_proto::DATA_PLANE_VERSION,
+            method,
+            metadata,
+            body_length: finish.then_some(u64::try_from(body.len())?),
+            timeout_ms,
+        };
+        self.commands.send(Call { head, body, target })
+            .await.map_err(|_| anyhow!("the data endpoint is closed"))
     }
 }
 
@@ -285,7 +268,6 @@ async fn run(
                     receive_budget: Arc::new(Semaphore::new(MAX_REQUEST_BODY_BYTES)),
                     response_head: None,
                     received_response_bytes: 0,
-                    maximum_response_bytes: call.maximum_response_bytes,
                     remote_sequence: 0,
                     target: call.target,
                 });
@@ -336,7 +318,7 @@ async fn run(
                         let head: ExchangeResponseHead = serde_json::from_slice(&frame.payload)
                             .context("invalid exchange response head")?;
                         if head.body_length.is_some_and(|length| {
-                            length > stream.maximum_response_bytes
+                            length > stream.target.maximum_bytes()
                         }) {
                             send_reset(
                                 &mut writer,
@@ -357,7 +339,7 @@ async fn run(
                             .ok_or_else(|| anyhow!("response length overflow"))?;
                         if frame.value != expected || frame.payload.is_empty()
                             || stream.response_head.is_none()
-                            || next > stream.maximum_response_bytes
+                            || next > stream.target.maximum_bytes()
                         {
                             anyhow::bail!("invalid exchange response data");
                         }
@@ -414,6 +396,14 @@ async fn run(
 }
 
 impl ResponseTarget {
+    fn maximum_bytes(&self) -> u64 {
+        match self {
+            Self::Unary { maximum, .. } => *maximum as u64,
+            // A bounded receive queue can still carry a file larger than 4 GiB on wasm32.
+            Self::Streaming { .. } => u64::MAX,
+        }
+    }
+
     fn accept_head(&mut self, head: &ExchangeResponseHead) {
         if let Self::Streaming { head: sender, .. } = self {
             if let Some(sender) = sender.take() {
@@ -459,7 +449,7 @@ impl ResponseTarget {
 
     fn finish(&mut self, head: ExchangeResponseHead) {
         match self {
-            Self::Unary { answer, body } => {
+            Self::Unary { answer, body, .. } => {
                 if let Some(answer) = answer.take() {
                     let body = std::mem::take(body);
                     let _ = answer.send(Ok(ExchangeResponse { head, body }));
