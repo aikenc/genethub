@@ -250,7 +250,7 @@ type SyncWatch = {
   stop(): void;
 };
 interface Subscription {
-  resync: Promise<void> | null;
+  recovering: boolean;
   needsResync: boolean;
   initializing: boolean;
   retry: ReturnType<typeof setTimeout> | null;
@@ -818,7 +818,7 @@ export class Client {
     this.subscriptions.get(sessionId)?.stop();
     const subscription: Subscription = {
       onEvent, onResync,
-      resync: null, needsResync: false, initializing: true, retry: null, retryDelay: 250,
+      recovering: false, needsResync: false, initializing: true, retry: null, retryDelay: 250,
       query: timeline,
       stop: () => {
         this.subscriptions.delete(sessionId);
@@ -838,7 +838,7 @@ export class Client {
         throw new DataPlaneError("live stream admission was superseded");
       }
       subscription.initializing = false;
-      if (subscription.needsResync) this.retrySubscription(sessionId, subscription, 0);
+      if (subscription.needsResync) this.retrySubscription(subscription, 0);
       subscription.stopViews = observeViews?.(this);
       return snapshot;
     } catch (error) {
@@ -1096,7 +1096,7 @@ export class Client {
     void this.prepareDataChannel();
     this.scheduleHeartbeat();
     this.flushQueue(epoch);
-    void Promise.allSettled([...this.subscriptions.keys()].map(sessionId => this.fillGap(sessionId)));
+    void Promise.allSettled([...this.subscriptions.values()].map(subscription => this.fillGap(subscription)));
     void this.startRtc(endpoint, epoch);
   }
 
@@ -1397,25 +1397,26 @@ export class Client {
     } finally {
       if (subscription.streams?.updates === stream) {
         this.closeLive(subscription);
-        if (!this.stopped && this.state === "ready") void this.fillGap(sessionId);
+        if (this.state === "ready") void this.fillGap(subscription);
       }
     }
   }
 
-  private async fillGap(sessionId: string): Promise<void> {
-    const subscription = this.subscriptions.get(sessionId);
-    if (!subscription) return;
+  private async fillGap(subscription: Subscription): Promise<void> {
+    const { sessionId } = subscription.query;
+    const current = () => !this.stopped && this.subscriptions.get(sessionId) === subscription;
+    if (!current()) return;
     subscription.needsResync = true;
-    if (subscription.initializing || this.stopped) return;
-    if (subscription.resync) return subscription.resync;
+    if (this.state !== "ready" || subscription.initializing || subscription.recovering) return;
     if (subscription.retry !== null) clearTimeout(subscription.retry);
     subscription.retry = null;
-    const repair = (async () => {
-      while (this.subscriptions.get(sessionId) === subscription && subscription.needsResync) {
+    subscription.recovering = true;
+    try {
+      while (current() && subscription.needsResync) {
         subscription.needsResync = false;
         const connection = this.connectionEpoch;
         const snapshot = await this.readTimeline(subscription).catch(() => undefined);
-        if (this.subscriptions.get(sessionId) !== subscription || this.stopped) return;
+        if (!current()) return;
         if (!snapshot || connection !== this.connectionEpoch) {
           subscription.needsResync = true;
           return;
@@ -1423,22 +1424,17 @@ export class Client {
         subscription.retryDelay = 250;
         this.callListener(() => subscription.onResync(snapshot));
       }
-    })();
-    subscription.resync = repair;
-    try {
-      await repair;
     } finally {
-      if (subscription.resync === repair) subscription.resync = null;
-      if (subscription.needsResync) this.retrySubscription(sessionId, subscription);
+      subscription.recovering = false;
+      if (current() && this.state === "ready" && subscription.needsResync) this.retrySubscription(subscription);
     }
   }
 
-  private retrySubscription(sessionId: string, subscription: Subscription, delay = subscription.retryDelay): void {
-    const current = () => this.subscriptions.get(sessionId) === subscription;
-    if (this.stopped || !current() || subscription.retry !== null) return;
+  private retrySubscription(subscription: Subscription, delay = subscription.retryDelay): void {
+    if (subscription.retry !== null) return;
     subscription.retry = setTimeout(() => {
       subscription.retry = null;
-      if (current()) void this.fillGap(sessionId);
+      void this.fillGap(subscription);
     }, delay);
     subscription.retryDelay = Math.min(5_000, subscription.retryDelay * 2);
   }
