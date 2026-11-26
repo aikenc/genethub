@@ -1064,6 +1064,8 @@ struct HomeSweep {
 }
 
 /// One home's share of a sweep pass, decided under the catalog lock.
+type MetadataProbe = (Option<MetadataStamp>, bool);
+
 struct HomePlan {
     sessions: PathBuf,
     projects: Vec<(String, WorkspaceHome)>,
@@ -1071,13 +1073,13 @@ struct HomePlan {
     prior: Option<HomeSeen>,
     list: bool,
     tombstones: bool,
-    names: std::collections::BTreeSet<OsString>,
-    entries: Vec<(OsString, Option<MetadataStamp>, bool)>,
+    // A listed name remains here even when its metadata is not due.
+    entries: BTreeMap<OsString, Option<MetadataProbe>>,
 }
 
 impl HomePlan {
     fn fresh(sessions: PathBuf, projects: Vec<(String, WorkspaceHome)>) -> Self {
-        Self { sessions, projects, prior: None, list: true, tombstones: true, names: Default::default(), entries: Vec::new() }
+        Self { sessions, projects, prior: None, list: true, tombstones: true, entries: BTreeMap::new() }
     }
 }
 
@@ -2355,21 +2357,19 @@ impl Store {
                     if force && home.validated.is_some_and(|(observed, at)| observed == revision && at.elapsed() < SCOPE_REUSE) {
                         continue;
                     }
-                    let mut names = std::collections::BTreeSet::new();
-                    let entries: Vec<_> = cache.home_files(&sessions).filter_map(|(path, id, observed)| {
-                        names.insert(id.to_os_string());
-                        if home.seen.deleted.contains(id.to_string_lossy().as_ref())
-                            || !force && observed.watch.as_ref().is_some_and(|watch| !watch.due(started))
-                        {
-                            return None;
-                        }
-                        // Retry failed reads even if the stamp is unchanged. Local writes need no settling.
-                        let file = observed.file.as_ref().filter(|_| !cache.errors.contains_key(path));
-                        Some((id.to_os_string(), file.and_then(|f| f.stamp), file.is_some_and(|f| f.changed > 0)))
+                    let entries: BTreeMap<_, _> = cache.home_files(&sessions).map(|(path, id, observed)| {
+                        let due = !home.seen.deleted.contains(id.to_string_lossy().as_ref())
+                            && (force || observed.watch.as_ref().is_none_or(|watch| watch.due(started)));
+                        let probe = due.then(|| {
+                            // Retry failures even with an unchanged stamp. Local writes need no settling.
+                            let file = observed.file.as_ref().filter(|_| !cache.errors.contains_key(path));
+                            (file.and_then(|f| f.stamp), file.is_some_and(|f| f.changed > 0))
+                        });
+                        (id.to_os_string(), probe)
                     }).collect();
                     let list = force || home.listing.due(started);
                     let tombstones = force || home.tombstones.due(started);
-                    if !list && !tombstones && entries.is_empty() {
+                    if !list && !tombstones && entries.values().all(Option::is_none) {
                         continue;
                     }
                     HomePlan {
@@ -2378,14 +2378,13 @@ impl Store {
                         prior: Some(home.seen.clone()),
                         list,
                         tombstones,
-                        names,
                         entries,
                     }
                 } else {
                     let mut plan = HomePlan::fresh(sessions, projects);
                     if validation.is_none() {
-                        plan.names = cache.home_files(&plan.sessions)
-                            .map(|(_, id, _)| id.to_os_string()).collect();
+                        plan.entries = cache.home_files(&plan.sessions)
+                            .map(|(_, id, _)| (id.to_os_string(), None)).collect();
                     }
                     plan
                 };
@@ -2459,7 +2458,7 @@ impl Store {
         let scopes: Vec<String> = plan.projects.iter().map(|(id, _)| id.clone()).collect();
         let fresh = plan.prior.is_none();
         let mut seen = plan.prior.unwrap_or_default();
-        let mut names = plan.names;
+        let mut entries = plan.entries;
         seen.owners = home_owners(&plan.projects);
         let tombstones_dir = plan.sessions.with_file_name(TOMBSTONES_DIR);
         if fresh {
@@ -2487,7 +2486,7 @@ impl Store {
                 let waiting: Vec<String> = seen
                     .deleted
                     .iter()
-                    .filter(|id| fresh || names.contains(OsStr::new(id)))
+                    .filter(|id| fresh || entries.contains_key(OsStr::new(id)))
                     .cloned()
                     .collect();
                 for id in waiting {
@@ -2496,44 +2495,42 @@ impl Store {
                     let pending = dir.exists();
                     reap_pending |= pending;
                     looked.push((dir.join("meta.json"), if pending { Look::Missing } else { Look::Gone }));
-                    if pending { names.insert(id.into()); }
-                    else { names.remove(OsStr::new(&id)); }
+                    if pending { entries.entry(id.into()).or_default(); }
+                    else { entries.remove(OsStr::new(&id)); }
                 }
             }
         }
         let mut listing_changed = false;
-        let mut entries = plan.entries;
+        let mut added = Vec::new();
         let (listed, tombstones_looked) = (plan.list, plan.tombstones);
         if plan.list && seen.tombstones.error.is_none() {
-            if let Some((mut listed, changed)) = seen.listing.observe(&plan.sessions, fresh, true, budget, counts).await {
+            if let Some((listed, changed)) = seen.listing.observe(&plan.sessions, fresh, true, budget, counts).await {
                 listing_changed = changed;
-                if seen.listing.error.is_some() {
-                    // Retain names from the last confirmed directory.
-                    listed.extend(names.iter().cloned());
+                if seen.listing.error.is_none() {
+                    entries.retain(|name, _| {
+                        if listed.contains(name) { return true; }
+                        looked.push((plan.sessions.join(name).join("meta.json"), Look::Gone));
+                        listing_changed = true;
+                        false
+                    });
                 }
-                for gone in names.difference(&listed) {
-                    looked.push((plan.sessions.join(gone).join("meta.json"), Look::Gone));
+                for name in listed {
+                    let known = entries.contains_key(&name);
+                    listing_changed |= !known;
+                    if fresh || !known {
+                        added.push((name, Some((None, false))));
+                    }
                 }
-                let known: HashSet<&OsString> = entries.iter().map(|(id, _, _)| id).collect();
-                let added: Vec<OsString> = listed
-                    .iter()
-                    .filter(|id| fresh || !names.contains(*id))
-                    .filter(|id| !known.contains(id))
-                    .cloned()
-                    .collect();
-                entries.extend(added.into_iter().map(|id| (id, None, false)));
-                listing_changed |= names != listed;
-                names = listed;
             }
         }
         if seen.tombstones.error.is_some() {
             entries.clear();
         }
-        for (name, prior, trusted) in entries {
+        for (name, probe) in entries.into_iter().chain(added) {
+            let Some((prior, trusted)) = probe else { continue; };
             counts.checkpoint(budget).await;
             let path = plan.sessions.join(&name).join("meta.json");
             let id = name.to_string_lossy();
-            if !names.contains(&name) { continue; }
             if seen.deleted.contains(id.as_ref()) {
                 looked.push((path, Look::Missing));
                 continue;
