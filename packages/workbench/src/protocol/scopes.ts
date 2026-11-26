@@ -236,32 +236,13 @@ export async function readSessionPage(client: Client, request: SessionPageReques
 }
 
 /** Used by the Forward target picker; its 500-row budget is explicit. */
-export function readRecentSessions(client: Client, limit = 500): Promise<SessionSummary[]> {
-  return scanPages(client, null, limit, false);
-}
-
-/** All current work, independent of how much history the reader has opened. */
-export async function readActivitySessions(client: Client, workspaceId: string | null = null, signal?: AbortSignal): Promise<SessionSummary[]> {
-  for (let attempt = 0; ; attempt++) {
-    try { return await scanPages(client, workspaceId, 10000, true, signal); }
-    catch (error) {
-      if (signal?.aborted || attempt >= 2 || !String(error).includes("activity changed")) throw error;
-    }
-  }
-}
-async function scanPages(client: Client, workspaceId: string | null, limit: number, active: boolean, signal?: AbortSignal): Promise<SessionSummary[]> {
-  const history: SessionSummary[] = [], activity = new Map<string, SessionSummary>();
+export async function readRecentSessions(client: Client, limit = 500): Promise<SessionSummary[]> {
+  const sessions: SessionSummary[] = [];
   for await (const page of readPages(cursor => readSessionPage(client, {
-    workspaceId, cursor, limit: active ? 100 : Math.min(100, limit - history.length), activeOnly: active,
-  }, active, () => !signal?.aborted))) {
-    if (active) {
-      for (const { summary } of page.rows) activity.set(summary.id, summary);
-      if (activity.size > limit) throw new Error("活动会话超过读取预算，状态尚未完整确认。");
-    } else {
-      history.push(...page.rows.map(row => row.summary));
-      if (history.length >= limit) break;
-    }
+    workspaceId: null, cursor, limit: Math.min(100, limit - sessions.length), activeOnly: false,
+  }, false))) {
+    sessions.push(...page.rows.map(row => row.summary));
+    if (sessions.length >= limit) break;
   }
-  signal?.throwIfAborted();
-  return active ? [...activity.values()] : history;
+  return sessions;
 }
