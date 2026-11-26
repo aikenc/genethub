@@ -225,11 +225,7 @@ impl Rpc {
         name: &str,
         args: Value,
     ) -> Result<T, RpcError> {
-        let call = if args.is_null() {
-            Call::new(name.into(), None, None, None)
-        } else {
-            Call::from_arguments(name, args).map_err(encode_error)?
-        };
+        let call = Call::from_arguments(name, args).map_err(encode_error)?;
         self.call_result(&call).await
     }
 
