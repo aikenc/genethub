@@ -1907,7 +1907,7 @@ fn workspace_priority(entry: &WorkspaceEntry) -> (bool, bool, &str) {
     (entry.removed, entry.workspace_file.is_none(), &entry.id)
 }
 
-const PREVIEW_ENTRIES_FILE: &str = "preview-entries.json";
+pub(crate) const PREVIEW_ENTRIES_FILE: &str = ".genethub/preview-entries.json";
 const MAX_PREVIEW_ENTRIES_FILE_BYTES: u64 = 64 * 1024;
 const MAX_PREVIEW_ENTRIES: usize = 32;
 
@@ -1952,9 +1952,7 @@ pub(crate) fn check_preview_entry(root: &Path, relative: &str) -> Result<()> {
 /// dropped rather than failing the whole workspace list: one broken pin must
 /// not hide every other project on the machine.
 fn read_preview_entries(entry: &WorkspaceEntry) -> Vec<PreviewEntryInfo> {
-    let path = project_directory(entry)
-        .join(".genethub")
-        .join(PREVIEW_ENTRIES_FILE);
+    let path = project_directory(entry).join(PREVIEW_ENTRIES_FILE);
     let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return Vec::new();
     };

@@ -5,10 +5,12 @@
 //! Workbench renders the entry strip. Service lifecycle, ownership and
 //! inheritance remain the next slices; `preview feedback` stays where it was.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use genehub_proto::WorkspaceInfo;
 use serde_json::{json, Value};
+
+use crate::workspace::PREVIEW_ENTRIES_FILE;
 
 use super::generic::command_arguments;
 use super::output::{self, CliFailure};
@@ -59,10 +61,6 @@ fn project_root(info: &WorkspaceInfo) -> &Path {
         .unwrap_or_else(|| Path::new(&info.root))
 }
 
-fn entries_path(project_root: &Path) -> PathBuf {
-    project_root.join(".genethub").join("preview-entries.json")
-}
-
 fn read_entries(path: &Path) -> Result<Vec<Value>, CliFailure> {
     let body = match std::fs::read_to_string(path) {
         Ok(body) => body,
@@ -105,7 +103,7 @@ async fn list(args: &[String], selection: &Selection) -> Result<(&'static str, V
     let workspace_id = values.workspace_id;
     let info = workspace(selection, workspace_id).await?;
     let root = project_root(&info);
-    let entries = read_entries(&entries_path(root))?;
+    let entries = read_entries(&root.join(PREVIEW_ENTRIES_FILE))?;
     Ok((
         "preview.list",
         json!({
@@ -145,7 +143,7 @@ async fn add(args: &[String], selection: &Selection) -> Result<(&'static str, Va
     crate::workspace::check_preview_entry(&root, &relative)
         .map_err(|error| business(error.to_string()))?;
     let project = project_root(&info);
-    let path = entries_path(project);
+    let path = project.join(PREVIEW_ENTRIES_FILE);
     let mut entries = read_entries(&path)?;
     if entries
         .iter()
@@ -221,7 +219,7 @@ async fn remove(
     let id = values.id.expect("required preview id");
     let workspace_id = values.workspace_id;
     let info = workspace(selection, workspace_id).await?;
-    let path = entries_path(project_root(&info));
+    let path = project_root(&info).join(PREVIEW_ENTRIES_FILE);
     let mut entries = read_entries(&path)?;
     let before = entries.len();
     entries.retain(|entry| entry.get("id").and_then(Value::as_str) != Some(id.as_str()));
