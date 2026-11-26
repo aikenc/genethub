@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 
 use genehub_proto::{
-    BlobKind, BlobOverview, RoundBatch, RoundBatchSummary, RoundTrunk, RoundTrunkSummary,
+    BlobKind, BlobOverview, RoundBatch, RoundBatchSummary, RoundTiming, RoundTrunk, RoundTrunkSummary,
     TimelineItem, ToolCallDetail,
 };
 use serde::{Deserialize, Serialize};
@@ -246,10 +246,12 @@ impl ClosedTrunk {
                     blob_count: batch.blob_count,
                     text,
                     marker: batch.marker,
-                    llm_rounds: Some(batch.llm_rounds as u64),
-                    started_at_ms: batch.started_at_ms,
-                    duration_ms: batch.duration_ms,
-                    tool_duration_ms: Some(batch.tool_duration_ms),
+                    timing: RoundTiming {
+                        llm_rounds: Some(u64::from(batch.llm_rounds)),
+                        started_at_ms: batch.started_at_ms,
+                        duration_ms: batch.duration_ms,
+                        tool_duration_ms: Some(batch.tool_duration_ms),
+                    },
                 }
             })
             .collect();
@@ -272,10 +274,12 @@ impl ClosedTrunk {
             blob_count: self.blob_count,
             title,
             batches,
-            llm_rounds: Some(self.llm_rounds as u64),
-            started_at_ms: self.started_at_ms,
-            duration_ms: self.duration_ms,
-            tool_duration_ms: Some(self.tool_duration_ms),
+            timing: RoundTiming {
+                llm_rounds: Some(u64::from(self.llm_rounds)),
+                started_at_ms: self.started_at_ms,
+                duration_ms: self.duration_ms,
+                tool_duration_ms: Some(self.tool_duration_ms),
+            },
         }
     }
 }
@@ -518,40 +522,26 @@ pub fn item_timing(item: &TimelineItem) -> ItemTiming {
 /// timeline item. Close the last batch at the terminal event rather than at
 /// the first reasoning token, or its displayed duration omits that work.
 pub fn extend_last_span(trunk: &mut RoundTrunk, finished_at_ms: i64) {
-    if let Some(start) = trunk.summary.started_at_ms {
-        let elapsed = finished_at_ms.saturating_sub(start).max(0) as u64;
-        trunk.summary.duration_ms = Some(trunk.summary.duration_ms.unwrap_or(0).max(elapsed));
-    }
-    if let Some(batch) = trunk
-        .batches
-        .iter_mut()
-        .rev()
-        .find(|batch| batch.summary.marker.is_none())
-    {
-        if let Some(start) = batch.summary.started_at_ms {
+    let last = trunk.batches.iter_mut().rev().find(|batch| batch.summary.marker.is_none());
+    let timing = std::iter::once(&mut trunk.summary.timing)
+        .chain(last.map(|batch| &mut batch.summary.timing));
+    for section in timing {
+        if let Some(start) = section.started_at_ms {
             let elapsed = finished_at_ms.saturating_sub(start).max(0) as u64;
-            batch.summary.duration_ms = Some(batch.summary.duration_ms.unwrap_or(0).max(elapsed));
+            section.duration_ms = Some(section.duration_ms.unwrap_or(0).max(elapsed));
         }
     }
 }
 
-/// Subtracts the round's blocked intervals (permission and guidance waits)
-/// from the trunk's and every batch's wall-clock duration, so the displayed
-/// span is time spent working, not time spent waiting on a human.
+/// Subtracts permission and guidance waits from time spent working.
 pub fn exclude_blocked(trunk: &mut RoundTrunk, intervals: &[(i64, i64)]) {
     if intervals.is_empty() {
         return;
     }
-    trunk.summary.duration_ms = trunk
-        .summary
-        .started_at_ms
-        .zip(trunk.summary.duration_ms)
-        .map(|(start, duration)| net_of_blocked(start, duration, intervals));
-    for batch in &mut trunk.batches {
-        batch.summary.duration_ms = batch
-            .summary
-            .started_at_ms
-            .zip(batch.summary.duration_ms)
+    let sections = std::iter::once(&mut trunk.summary.timing)
+        .chain(trunk.batches.iter_mut().map(|batch| &mut batch.summary.timing));
+    for section in sections {
+        section.duration_ms = section.started_at_ms.zip(section.duration_ms)
             .map(|(start, duration)| net_of_blocked(start, duration, intervals));
     }
 }
@@ -856,10 +846,7 @@ pub fn split_produced_image_batches(batches: Vec<RoundBatch>) -> Vec<RoundBatch>
                     blob_count: produced.len() as u32,
                     text: format!("{} 张图片", produced.len()),
                     marker: None,
-                    llm_rounds: None,
-                    started_at_ms: None,
-                    duration_ms: None,
-                    tool_duration_ms: None,
+                    timing: RoundTiming::default(),
                 },
                 monologue: None,
                 blobs: produced,
@@ -963,10 +950,10 @@ mod tests {
         let summary = builder.close().unwrap().into_summary(0, &HashMap::new());
         assert_eq!(summary.batches.len(), 2);
         assert_eq!(summary.batches[0].blob_count, 64);
-        assert_eq!(summary.batches[0].llm_rounds, Some(BATCH_MAX_ROUNDS as u64));
+        assert_eq!(summary.batches[0].timing.llm_rounds, Some(BATCH_MAX_ROUNDS as u64));
         assert_eq!(summary.batches[0].text, "调用了 64 次工具");
         assert_eq!(summary.batches[1].blob_count, 1);
-        assert_eq!(summary.batches[1].llm_rounds, Some(1));
+        assert_eq!(summary.batches[1].timing.llm_rounds, Some(1));
     }
 
     #[test]
@@ -998,11 +985,11 @@ mod tests {
         assert_eq!(trunks[0].summary.batches.len(), 2);
         assert_eq!(trunks[0].summary.batches[0].blob_count, 64);
         assert_eq!(
-            trunks[0].summary.batches[0].llm_rounds,
+            trunks[0].summary.batches[0].timing.llm_rounds,
             Some(BATCH_MAX_ROUNDS as u64)
         );
         assert_eq!(trunks[0].summary.batches[1].blob_count, 1);
-        assert_eq!(trunks[0].summary.batches[1].llm_rounds, Some(1));
+        assert_eq!(trunks[0].summary.batches[1].timing.llm_rounds, Some(1));
     }
 
     #[test]
@@ -1028,13 +1015,13 @@ mod tests {
         assert_eq!(summary.batches.len(), 2);
         assert_eq!(summary.batches[0].blob_count, 16);
         assert_eq!(
-            summary.batches[0].llm_rounds,
+            summary.batches[0].timing.llm_rounds,
             Some(BATCH_REASONING_ROUND_THRESHOLD as u64)
         );
         assert_eq!(summary.batches[0].text, "调用了 16 次工具");
         assert_eq!(summary.batches[1].first_item_id, "r1");
         assert_eq!(summary.batches[1].blob_count, 2);
-        assert_eq!(summary.batches[1].llm_rounds, Some(1));
+        assert_eq!(summary.batches[1].timing.llm_rounds, Some(1));
         assert_eq!(summary.batches[1].text, "开始修改并验证结果");
     }
 
@@ -1058,7 +1045,7 @@ mod tests {
         assert_eq!(summary.batches.len(), 1);
         assert_eq!(summary.batches[0].blob_count, 16);
         assert_eq!(
-            summary.batches[0].llm_rounds,
+            summary.batches[0].timing.llm_rounds,
             Some(BATCH_REASONING_ROUND_THRESHOLD as u64 - 1)
         );
         assert_eq!(summary.batches[0].text, "继续确认剩余入口");
@@ -1107,13 +1094,13 @@ mod tests {
             },
         ];
         let mut trunks = trunks_from_items(&items);
-        assert_eq!(trunks[0].summary.duration_ms, Some(62_000));
+        assert_eq!(trunks[0].summary.timing.duration_ms, Some(62_000));
         // A permission wait from 5s to 60s sits between the two calls.
         exclude_blocked(&mut trunks[0], &[(5_000, 60_000)]);
-        assert_eq!(trunks[0].summary.duration_ms, Some(7_000));
-        assert_eq!(trunks[0].batches[0].summary.duration_ms, Some(7_000));
+        assert_eq!(trunks[0].summary.timing.duration_ms, Some(7_000));
+        assert_eq!(trunks[0].batches[0].summary.timing.duration_ms, Some(7_000));
         // The tool's own duration is untouched: it never overlapped the wait.
-        assert_eq!(trunks[0].summary.tool_duration_ms, Some(2_000));
+        assert_eq!(trunks[0].summary.timing.tool_duration_ms, Some(2_000));
     }
 
     #[test]
@@ -1137,7 +1124,7 @@ mod tests {
             .expect("the first batch boundary past the backstop closes the trunk")
             .into_summary(0, &HashMap::new());
         assert_eq!(summary.blob_count, TRUNK_MAX_BLOBS);
-        assert_eq!(summary.llm_rounds, Some(0));
+        assert_eq!(summary.timing.llm_rounds, Some(0));
     }
 
     #[test]
@@ -1166,12 +1153,12 @@ mod tests {
         let summary = closed
             .expect("the round-102 monologue closes the over-budget trunk")
             .into_summary(0, &texts(&[("a100", "开始收尾"), ("a101", "继续")]));
-        assert_eq!(summary.llm_rounds, Some(101));
+        assert_eq!(summary.timing.llm_rounds, Some(101));
         assert_eq!(
             summary
                 .batches
                 .iter()
-                .filter_map(|batch| batch.llm_rounds)
+                .filter_map(|batch| batch.timing.llm_rounds)
                 .sum::<u64>(),
             101,
             "every counted round must belong to a listed batch, or the rows for \
@@ -1179,13 +1166,13 @@ mod tests {
         );
         assert_eq!(summary.batches.len(), 3);
         assert_eq!(summary.batches[0].blob_count, 64);
-        assert_eq!(summary.batches[0].llm_rounds, Some(64));
+        assert_eq!(summary.batches[0].timing.llm_rounds, Some(64));
         assert_eq!(summary.batches[1].blob_count, 36);
-        assert_eq!(summary.batches[1].llm_rounds, Some(36));
+        assert_eq!(summary.batches[1].timing.llm_rounds, Some(36));
         assert_eq!(summary.batches[2].first_item_id, "a100");
-        assert_eq!(summary.batches[2].llm_rounds, Some(1));
+        assert_eq!(summary.batches[2].timing.llm_rounds, Some(1));
         let rest = builder.close().unwrap().into_summary(1, &HashMap::new());
-        assert_eq!(rest.llm_rounds, Some(1));
+        assert_eq!(rest.timing.llm_rounds, Some(1));
         assert_eq!(rest.batches.len(), 1);
         assert_eq!(rest.batches[0].first_item_id, "a101");
     }
@@ -1324,12 +1311,12 @@ mod tests {
             0,
         );
         let summary = builder.close().unwrap().into_summary(0, &HashMap::new());
-        assert_eq!(summary.started_at_ms, Some(1_000));
-        assert_eq!(summary.duration_ms, Some(8_500));
-        assert_eq!(summary.tool_duration_ms, Some(7_500));
-        assert_eq!(summary.batches[0].started_at_ms, Some(1_000));
-        assert_eq!(summary.batches[0].duration_ms, Some(8_500));
-        assert_eq!(summary.batches[0].tool_duration_ms, Some(7_500));
+        assert_eq!(summary.timing.started_at_ms, Some(1_000));
+        assert_eq!(summary.timing.duration_ms, Some(8_500));
+        assert_eq!(summary.timing.tool_duration_ms, Some(7_500));
+        assert_eq!(summary.batches[0].timing.started_at_ms, Some(1_000));
+        assert_eq!(summary.batches[0].timing.duration_ms, Some(8_500));
+        assert_eq!(summary.batches[0].timing.tool_duration_ms, Some(7_500));
     }
 
     #[test]
@@ -1340,13 +1327,13 @@ mod tests {
             received_at_ms: Some(1_000),
         }]);
         let trunk = trunks.first_mut().expect("a reasoning trunk");
-        assert_eq!(trunk.summary.duration_ms, Some(0));
+        assert_eq!(trunk.summary.timing.duration_ms, Some(0));
 
         extend_last_span(trunk, 9_000);
         exclude_blocked(trunk, &[(3_000, 4_000)]);
-        assert_eq!(trunk.summary.duration_ms, Some(7_000));
-        assert_eq!(trunk.batches[0].summary.duration_ms, Some(7_000));
-        assert_eq!(trunk.summary.tool_duration_ms, Some(0));
+        assert_eq!(trunk.summary.timing.duration_ms, Some(7_000));
+        assert_eq!(trunk.batches[0].summary.timing.duration_ms, Some(7_000));
+        assert_eq!(trunk.summary.timing.tool_duration_ms, Some(0));
     }
 
     #[test]

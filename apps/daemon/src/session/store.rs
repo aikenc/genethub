@@ -3071,10 +3071,7 @@ impl Store {
                                 blob_count: 0,
                                 text: String::new(),
                                 marker: None,
-                                llm_rounds: None,
-                                started_at_ms: None,
-                                duration_ms: None,
-                                tool_duration_ms: None,
+                                timing: Default::default(),
                             },
                             monologue: None,
                             blobs: Vec::new(),
@@ -3603,6 +3600,13 @@ mod project_home_tests {
             let decoded: TrunkRow = serde_json::from_value(row.clone()).unwrap();
             assert_eq!(serde_json::to_value(decoded).unwrap(), row);
         }
+        let index_row = serde_json::json!({
+            "index": 1, "firstItemId": "item", "blobCount": 0, "title": "trunk",
+            "batches": [], "llmRounds": 0, "startedAtMs": 10,
+            "durationMs": 11, "toolDurationMs": 0
+        });
+        let decoded: RoundTrunkSummary = serde_json::from_value(index_row.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), index_row);
     }
 
     #[test]

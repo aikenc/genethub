@@ -2322,22 +2322,14 @@ impl SessionManager {
         limit: Option<u32>,
     ) -> Result<SessionNarrativePage> {
         let view = self.read_view(session_id, through_round_id).await?;
-        if let Some(item_id) = item_id {
-            if cursor.is_some() {
-                anyhow::bail!("itemId and cursor are mutually exclusive");
-            }
-            let item = view
-                .items
-                .into_iter()
-                .find(|item| item.id() == item_id)
+        let (items, next_cursor) = if let Some(item_id) = item_id {
+            ensure!(cursor.is_none(), "itemId and cursor are mutually exclusive");
+            let item = view.items.into_iter().find(|item| item.id() == item_id)
                 .ok_or_else(|| anyhow!("no such narrative item: {item_id}"))?;
-            return Ok(SessionNarrativePage {
-                source: view.source,
-                items: vec![item],
-                next_cursor: None,
-            });
-        }
-        let (items, next_cursor) = crate::dataplane::sync::before_page(view.items, cursor, limit.unwrap_or(20))?;
+            (vec![item], None)
+        } else {
+            crate::dataplane::sync::before_page(view.items, cursor, limit.unwrap_or(20))?
+        };
         Ok(SessionNarrativePage {
             source: view.source,
             items,
@@ -2438,6 +2430,7 @@ impl SessionManager {
                         break;
                     }
                     let Some(parent) = self.store.find_meta_latest(&origin.source_session_id).await else {
+                        complete = false;
                         break;
                     };
                     let Ok(chat) = self.store.load_chat(&parent.workspace_id, &parent.id) else {
@@ -2555,38 +2548,31 @@ impl SessionManager {
         Ok(self.live(session_id).await?.projection.clone())
     }
 
-    pub(crate) async fn observed_latest_round(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<RoundLayer>> {
-        let live = self.live(session_id).await?;
-        let views = self.round_views(&live).await;
-        match views.last() {
-            Some(view) => self
-                .build_round_layer(&live, view, None, 20, true)
-                .await
-                .map(Some),
-            None => Ok(None),
-        }
+    pub(crate) async fn observed_latest_round(&self, session_id: &str) -> Result<Option<RoundLayer>> {
+        self.read_round_layer(session_id, "latest", None, 20, true).await
     }
 
     pub async fn round_layer(
-        &self,
-        session_id: &str,
-        round_id: &str,
-        cursor: Option<&str>,
-        limit: Option<u32>,
+        &self, session_id: &str, round_id: &str, cursor: Option<&str>, limit: Option<u32>,
     ) -> Result<RoundLayer> {
+        self.read_round_layer(session_id, round_id, cursor, limit.unwrap_or(20), false).await?
+            .ok_or_else(|| anyhow!("no such round: {round_id}"))
+    }
+
+    async fn read_round_layer(
+        &self, session_id: &str, round_id: &str, cursor: Option<&str>, limit: u32, expand: bool,
+    ) -> Result<Option<RoundLayer>> {
         let live = self.live(session_id).await?;
         let views = self.round_views(&live).await;
         let view = if round_id == "latest" {
             views.last()
         } else {
             views.iter().find(|view| view.summary.round_id == round_id)
+        };
+        match view {
+            Some(view) => self.build_round_layer(&live, view, cursor, limit, expand).await.map(Some),
+            None => Ok(None),
         }
-        .ok_or_else(|| anyhow!("no such round: {round_id}"))?;
-        self.build_round_layer(&live, view, cursor, limit.unwrap_or(20), false)
-            .await
     }
 
     /// Reads only visible trunks, in locator order. A missing trunk fails the whole batch.
@@ -11883,18 +11869,18 @@ mod tests {
                     (
                         trunk.index,
                         trunk.blob_count,
-                        trunk.llm_rounds,
+                        trunk.timing.llm_rounds,
                         trunk
                             .batches
                             .iter()
-                            .map(|batch| (batch.blob_count, batch.llm_rounds))
+                            .map(|batch| (batch.blob_count, batch.timing.llm_rounds))
                             .collect::<Vec<_>>(),
                     )
                 })
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            trunks[0].llm_rounds,
+            trunks[0].timing.llm_rounds,
             Some(128),
             "trunks: {:?}",
             trunks
@@ -11903,11 +11889,11 @@ mod tests {
                     (
                         trunk.index,
                         trunk.blob_count,
-                        trunk.llm_rounds,
+                        trunk.timing.llm_rounds,
                         trunk
                             .batches
                             .iter()
-                            .map(|batch| (batch.blob_count, batch.llm_rounds))
+                            .map(|batch| (batch.blob_count, batch.timing.llm_rounds))
                             .collect::<Vec<_>>(),
                     )
                 })
@@ -11916,7 +11902,7 @@ mod tests {
         assert_eq!(trunks[0].blob_count, 128);
         assert_eq!(trunks[1].blob_count, 4);
         assert_eq!(trunks[1].batches.len(), 1);
-        assert_eq!(trunks[1].llm_rounds, Some(4));
+        assert_eq!(trunks[1].timing.llm_rounds, Some(4));
     }
 
     /// A permission resume (or any client-declared continuation) starts a new
@@ -12049,7 +12035,7 @@ mod tests {
         assert_eq!(trunks.len(), 1, "trunks: {trunks:?}");
         assert_eq!(trunks[0].blob_count, 5);
         assert_eq!(
-            trunks[0].llm_rounds,
+            trunks[0].timing.llm_rounds,
             Some(5),
             "the resumed turn's two rounds add to the interrupted turn's three: {:?}",
             trunks
@@ -12058,11 +12044,11 @@ mod tests {
                     (
                         trunk.index,
                         trunk.blob_count,
-                        trunk.llm_rounds,
+                        trunk.timing.llm_rounds,
                         trunk
                             .batches
                             .iter()
-                            .map(|batch| (batch.blob_count, batch.llm_rounds))
+                            .map(|batch| (batch.blob_count, batch.timing.llm_rounds))
                             .collect::<Vec<_>>(),
                     )
                 })
@@ -12203,10 +12189,7 @@ mod tests {
                             blob_count: 100,
                             title: format!("阶段 {index}"),
                             batches: vec![],
-                            llm_rounds: None,
-                            started_at_ms: None,
-                            duration_ms: None,
-                            tool_duration_ms: None,
+                            timing: Default::default(),
                         },
                         batches: vec![],
                     },
@@ -12274,10 +12257,7 @@ mod tests {
                             blob_count: 0,
                             title: format!("阶段 {index}"),
                             batches: vec![],
-                            llm_rounds: None,
-                            started_at_ms: None,
-                            duration_ms: None,
-                            tool_duration_ms: None,
+                            timing: Default::default(),
                         },
                         batches: vec![],
                     },
@@ -12411,6 +12391,14 @@ mod tests {
         store.save_meta(&child).unwrap();
         store.append_chat_items("w1", &child.id, &completed_turn(None)).unwrap();
         let local = store.put_blob("w1", &child.id, serde_json::json!({ "child": true })).unwrap();
+
+        // A transiently unavailable parent's metadata must not permanently
+        // cache a partial round set on the already selected fork.
+        let meta_path = store.session_dir("w1", "s1").unwrap().join("meta.json");
+        let withheld = meta_path.with_extension("withheld");
+        std::fs::rename(&meta_path, &withheld).unwrap();
+        assert!(sessions.blobs(&child.id, std::slice::from_ref(&inherited)).await.is_err());
+        std::fs::rename(withheld, meta_path).unwrap();
 
         let payloads = sessions.blobs(&child.id, &[inherited.clone(), local.clone(), inherited]).await.unwrap();
         assert_eq!(payloads[0].value, serde_json::json!({ "turn": "source-turn" }));

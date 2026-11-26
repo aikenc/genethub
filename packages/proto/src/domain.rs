@@ -1353,6 +1353,34 @@ pub struct RoundSummary {
     pub trunk_count: u32,
 }
 
+/// Timing fields shared by process batches and their enclosing trunks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct RoundTiming {
+    /// LLM request rounds that ran inside this section. `None` for rows written
+    /// before the field existed; clients hide the metric rather than show 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub llm_rounds: Option<u64>,
+    /// Wall-clock start of the first item in this section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub started_at_ms: Option<i64>,
+    /// Wall-clock span from the first item's start to the last item's finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub duration_ms: Option<u64>,
+    /// Sum of every tool call's own duration inside this section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub tool_duration_ms: Option<u64>,
+}
+
 /// A semantic group inside a trunk: one monologue and the work following it,
 /// bounded to sixteen blobs even when an agent never narrates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -1371,27 +1399,8 @@ pub struct RoundBatchSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub marker: Option<String>,
-    /// LLM request rounds that ran inside this batch. `None` for rows written
-    /// before the field existed; clients hide the metric rather than show 0.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    #[ts(type = "number")]
-    pub llm_rounds: Option<u64>,
-    /// Wall-clock start of the first item in this batch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    #[ts(type = "number")]
-    pub started_at_ms: Option<i64>,
-    /// Wall-clock span from the first item's start to the last item's finish.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    #[ts(type = "number")]
-    pub duration_ms: Option<u64>,
-    /// Sum of every tool call's own duration inside this batch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    #[ts(type = "number")]
-    pub tool_duration_ms: Option<u64>,
+    #[serde(flatten)]
+    pub timing: RoundTiming,
 }
 
 /// A visible, bounded section of a round. Trunks are carried by the round
@@ -1408,27 +1417,8 @@ pub struct RoundTrunkSummary {
     pub title: String,
     #[serde(default)]
     pub batches: Vec<RoundBatchSummary>,
-    /// LLM request rounds that ran inside this trunk. `None` for rows written
-    /// before the field existed; clients hide the metric rather than show 0.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    #[ts(type = "number")]
-    pub llm_rounds: Option<u64>,
-    /// Wall-clock start of the first item in this trunk.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    #[ts(type = "number")]
-    pub started_at_ms: Option<i64>,
-    /// Wall-clock span from the first item's start to the last item's finish.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    #[ts(type = "number")]
-    pub duration_ms: Option<u64>,
-    /// Sum of every tool call's own duration inside this trunk.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    #[ts(type = "number")]
-    pub tool_duration_ms: Option<u64>,
+    #[serde(flatten)]
+    pub timing: RoundTiming,
 }
 
 /// A complete address for one stored blob: what it is, and where it sits.

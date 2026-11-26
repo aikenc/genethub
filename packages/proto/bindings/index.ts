@@ -1424,12 +1424,12 @@ export type RoundBatchSummary = { index: number, firstItemId: string, blobCount:
  */
 marker?: string, 
 /**
- * LLM request rounds that ran inside this batch. `None` for rows written
+ * LLM request rounds that ran inside this section. `None` for rows written
  * before the field existed; clients hide the metric rather than show 0.
  */
 llmRounds?: number, 
 /**
- * Wall-clock start of the first item in this batch.
+ * Wall-clock start of the first item in this section.
  */
 startedAtMs?: number, 
 /**
@@ -1437,7 +1437,7 @@ startedAtMs?: number,
  */
 durationMs?: number, 
 /**
- * Sum of every tool call's own duration inside this batch.
+ * Sum of every tool call's own duration inside this section.
  */
 toolDurationMs?: number, };
 
@@ -1454,6 +1454,28 @@ export type RoundLayerOutcome = "completed" | "failed" | "canceled" | "supersede
  */
 export type RoundSummary = { roundId: string, userItemId?: string, startedAtMs: number, endedAtMs: number, outcome: RoundLayerOutcome, trunkCount: number, };
 
+/**
+ * Timing fields shared by process batches and their enclosing trunks.
+ */
+export type RoundTiming = { 
+/**
+ * LLM request rounds that ran inside this section. `None` for rows written
+ * before the field existed; clients hide the metric rather than show 0.
+ */
+llmRounds?: number, 
+/**
+ * Wall-clock start of the first item in this section.
+ */
+startedAtMs?: number, 
+/**
+ * Wall-clock span from the first item's start to the last item's finish.
+ */
+durationMs?: number, 
+/**
+ * Sum of every tool call's own duration inside this section.
+ */
+toolDurationMs?: number, };
+
 export type RoundTrunk = { summary: RoundTrunkSummary, batches: Array<RoundBatch>, };
 
 /**
@@ -1462,12 +1484,12 @@ export type RoundTrunk = { summary: RoundTrunkSummary, batches: Array<RoundBatch
  */
 export type RoundTrunkSummary = { index: number, firstItemId: string, blobCount: number, title: string, batches: Array<RoundBatchSummary>, 
 /**
- * LLM request rounds that ran inside this trunk. `None` for rows written
+ * LLM request rounds that ran inside this section. `None` for rows written
  * before the field existed; clients hide the metric rather than show 0.
  */
 llmRounds?: number, 
 /**
- * Wall-clock start of the first item in this trunk.
+ * Wall-clock start of the first item in this section.
  */
 startedAtMs?: number, 
 /**
@@ -1475,7 +1497,7 @@ startedAtMs?: number,
  */
 durationMs?: number, 
 /**
- * Sum of every tool call's own duration inside this trunk.
+ * Sum of every tool call's own duration inside this section.
  */
 toolDurationMs?: number, };
 
