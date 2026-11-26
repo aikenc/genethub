@@ -1627,11 +1627,12 @@ impl SessionManager {
         let Some(config) = self.workspace_config.get() else {
             return Ok(());
         };
-        let lineage = crate::workspace::lineage(&*config.read().await, workspace_id);
-        match crate::workspace::terminated_by(&lineage, crate::workspace::read_termination) {
-            Some((by, _)) => Err(ProjectTerminated {
+        let config = config.read().await;
+        let lineage = crate::workspace::lineage(&config, workspace_id);
+        match crate::workspace::terminated_by(lineage, crate::workspace::read_termination) {
+            Some((entry, _)) => Err(ProjectTerminated {
                 workspace_id: workspace_id.to_string(),
-                by,
+                by: entry.id.clone(),
             }
             .into()),
             None => Ok(()),

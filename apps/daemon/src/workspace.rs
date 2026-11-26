@@ -424,7 +424,7 @@ impl Workspaces {
             report.terminated = projects
                 .into_iter()
                 .map(|(id, _, _)| id)
-                .filter(|id| lineage(&config, id).iter().any(|(_, root)| fresh.contains(root)))
+                .filter(|id| lineage(&config, id).any(|entry| fresh.contains(&entry.root)))
                 .collect();
         }
         discovered.scanned_at = Some(tokio::time::Instant::now());
@@ -692,7 +692,7 @@ impl Workspaces {
         config.registered_workspaces()
             .filter(|entry| {
                 terminations.is_empty()
-                    || !lineage(&config, &entry.id).iter().any(|(_, root)| terminations.contains_key(root))
+                    || !lineage(&config, &entry.id).any(|entry| terminations.contains_key(&entry.root))
             })
             .map(|entry| (entry.id.clone(), entry.root.clone()))
             .collect()
@@ -1203,31 +1203,25 @@ impl Workspaces {
     /// terminated (or resumed) this project; its members follow through
     /// [`lineage`]. Returns the registered subtree it covers.
     pub async fn set_terminated(&self, id: &str, terminated: bool) -> Result<Vec<String>> {
-        let (planned, line, ancestor) = {
+        let (planned, root) = {
             let config = self.config.read().await;
             let planned = removal_ids(&config, id, false)?;
-            let line = lineage(&config, id);
-            let ancestor = terminated_by(line.get(1..).unwrap_or_default(), read_termination).map(
-                |(by, _)| {
-                    let name = workspace_entry(&config, &by).map_or(by.clone(), |entry| entry.name.clone());
-                    (by, name)
-                },
-            );
-            (planned, line, ancestor)
+            let mut ancestors = lineage(&config, id);
+            let root = ancestors.next().expect("registered by removal_ids").root.clone();
+            if !terminated {
+                if let Some((by, _)) = terminated_by(ancestors, read_termination) {
+                    let (by, name) = (&by.id, &by.name);
+                    anyhow::bail!(
+                        "项目 {id} 属于已终止的项目「{name}」（{by}）；请恢复 {by}，它的成员会一起恢复。"
+                    );
+                }
+            }
+            (planned, root)
         };
-        let root = &line
-            .first()
-            .ok_or_else(|| anyhow!("no such workspace: {id}"))?
-            .1;
-        if let (false, Some((by, name))) = (terminated, ancestor) {
-            anyhow::bail!(
-                "项目 {id} 属于已终止的项目「{name}」（{by}）；请恢复 {by}，它的成员会一起恢复。"
-            );
-        }
         if terminated {
             if self.config_path.parent().is_some_and(|data| {
                 let admin = data.join("spaces").join("admin");
-                admin == *root || admin.canonicalize().is_ok_and(|path| path == *root)
+                admin == root || admin.canonicalize().is_ok_and(|path| path == root)
             }) {
                 anyhow::bail!("内置管理员 Space 不能终止。");
             }
@@ -1237,14 +1231,14 @@ impl Workspaces {
         }
         let mut terminations = self.terminations.lock().expect("never poisoned");
         self.projection.commit_confirmed(|| {
-            let marked = read_termination(root);
+            let marked = read_termination(&root);
             let at = terminated.then(|| marked.unwrap_or_else(crate::session::store::now_ms));
-            if marked != at { write_termination(root, at)?; }
+            if marked != at { write_termination(&root, at)?; }
             Ok(at)
         }, |at| {
             match at {
                 Some(at) => terminations.insert(root.clone(), at),
-                None => terminations.remove(root),
+                None => terminations.remove(&root),
             };
         })?;
         Ok(planned)
@@ -1252,8 +1246,8 @@ impl Workspaces {
 
     /// The project whose termination covers `id`, read from the markers.
     pub async fn terminated_by(&self, id: &str) -> Option<String> {
-        let line = lineage(&*self.config.read().await, id);
-        terminated_by(&line, read_termination).map(|(by, _)| by)
+        let config = self.config.read().await;
+        terminated_by(lineage(&config, id), read_termination).map(|(entry, _)| entry.id.clone())
     }
 
     /// Changes only the label shown to the user; the directory itself stays put.
@@ -1346,23 +1340,21 @@ fn removal_ids(
 /// `id` and its registered ancestors, nearest first: the Spaces whose
 /// termination covers it, so members added after a termination are covered
 /// too. A removed ancestor no longer covers anything.
-pub(crate) fn lineage(config: &Config, id: &str) -> Vec<(String, PathBuf)> {
+pub(crate) fn lineage<'a>(config: &'a Config, id: &'a str) -> impl Iterator<Item = &'a WorkspaceEntry> {
     crate::agent_space::ancestors(&config.agent_spaces, id)
         .take(config.agent_spaces.len() + 1).enumerate()
         .map_while(|(index, (id, _))| {
             let entry = workspace_entry(config, id)?;
-            (index == 0 || !entry.removed).then(|| (id.to_owned(), entry.root.clone()))
-        }).collect()
+            (index == 0 || !entry.removed).then_some(entry)
+        })
 }
 
-/// The nearest Space in `lineage` the user terminated, and when.
-pub(crate) fn terminated_by(
-    lineage: &[(String, PathBuf)],
+/// The nearest Space in the lineage the user terminated, and when.
+pub(crate) fn terminated_by<'a>(
+    mut lineage: impl Iterator<Item = &'a WorkspaceEntry>,
     marked: impl Fn(&Path) -> Option<i64>,
-) -> Option<(String, i64)> {
-    lineage
-        .iter()
-        .find_map(|(id, root)| marked(root).map(|at| (id.clone(), at)))
+) -> Option<(&'a WorkspaceEntry, i64)> {
+    lineage.find_map(|entry| marked(&entry.root).map(|at| (entry, at)))
 }
 
 /// Termination is the user's decision about the project, not about one
@@ -1421,7 +1413,7 @@ fn apply_termination(
     if terminations.is_empty() {
         return;
     }
-    info.terminated_at_ms = terminated_by(&lineage(config, &info.id), |root| {
+    info.terminated_at_ms = terminated_by(lineage(config, &info.id), |root| {
         terminations.get(root).copied()
     })
     .map(|(_, at)| at);
