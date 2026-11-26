@@ -216,24 +216,21 @@ pub enum PermissionOptionKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "outcome", rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
+#[serde(tag = "outcome", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[ts(export, export_to = "index.ts", rename_all_fields = "camelCase")]
 pub enum PermissionOutcome {
-    #[serde(rename_all = "camelCase")]
     Selected {
         option_id: String,
     },
     /// Answers to one or more structured questions. Kept separate from
     /// `Selected` so permission decisions cannot accidentally be interpreted
     /// as free-form Agent input.
-    #[serde(rename_all = "camelCase")]
     Answered {
         answers: Vec<InteractionAnswer>,
     },
     /// Legacy wire outcome retained so older peers can still decode it. The
     /// daemon no longer creates approval timers: stopped interactions persist
     /// until a user responds.
-    #[serde(rename_all = "camelCase")]
     TimedOut {
         applied_default: String,
     },
@@ -245,12 +242,10 @@ pub enum PermissionOutcome {
 /// Deltas are transport-only: they are never written to the session log, which
 /// keeps file size proportional to final content rather than to token count.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[ts(export, export_to = "index.ts", rename_all_fields = "camelCase")]
 pub enum ItemDelta {
-    #[serde(rename_all = "camelCase")]
     Text { delta: String },
-    #[serde(rename_all = "camelCase")]
     ToolStatus {
         status: ToolStatus,
         #[ts(optional)]
@@ -289,10 +284,9 @@ pub enum TurnErrorCode {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "type", rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[ts(export, export_to = "index.ts", rename_all_fields = "camelCase")]
 pub enum SessionEvent {
-    #[serde(rename_all = "camelCase")]
     TurnStarted {
         turn_id: String,
         /// Zero is accepted from adapters; the session boundary replaces it
@@ -301,9 +295,7 @@ pub enum SessionEvent {
         #[ts(type = "number")]
         started_at_ms: i64,
     },
-    #[serde(rename_all = "camelCase")]
     Item { turn_id: String, item: TimelineItem },
-    #[serde(rename_all = "camelCase")]
     ItemDelta {
         turn_id: String,
         item_id: String,
@@ -311,9 +303,7 @@ pub enum SessionEvent {
     },
     /// In-flight totals for the turn still running. Transport-only: the
     /// durable footer is `TurnSummary` / `TurnCompleted`.
-    #[serde(rename_all = "camelCase")]
     TurnProgress { turn_id: String, usage: Usage },
-    #[serde(rename_all = "camelCase")]
     TurnCompleted {
         turn_id: String,
         usage: Usage,
@@ -321,33 +311,22 @@ pub enum SessionEvent {
         #[ts(optional)]
         fork_checkpoint: Option<String>,
     },
-    #[serde(rename_all = "camelCase")]
     TurnFailed { turn_id: String, error: TurnError },
-    #[serde(rename_all = "camelCase")]
     TurnCanceled { turn_id: String },
-    #[serde(rename_all = "camelCase")]
     PermissionRequested { request: PermissionRequest },
-    #[serde(rename_all = "camelCase")]
     PermissionResolved {
         request_id: String,
         outcome: PermissionOutcome,
     },
-    #[serde(rename_all = "camelCase")]
     ModelChanged { model_id: String },
-    #[serde(rename_all = "camelCase")]
     ModeChanged { mode_id: String },
-    #[serde(rename_all = "camelCase")]
     EffortChanged { effort_id: String },
-    #[serde(rename_all = "camelCase")]
     FastChanged { fast: bool },
-    #[serde(rename_all = "camelCase")]
     RuntimeAxisChanged { axis_id: String, value_id: String },
     /// An adapter's proposed title. A successful metadata commit publishes
     /// the confirmed title through the summary view.
-    #[serde(rename_all = "camelCase")]
     TitleChanged { title: String },
     /// The agent's own history was compacted or the session became read-only.
-    #[serde(rename_all = "camelCase")]
     SessionStatusChanged { status: SessionStatus },
 }
 

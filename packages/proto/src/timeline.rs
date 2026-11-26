@@ -38,13 +38,12 @@ pub enum ToolKind {
 /// lives inside each adapter on purpose: a single global table would become a
 /// coupling point between every adapter we ever add.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[ts(export, export_to = "index.ts", rename_all_fields = "camelCase")]
 pub enum ToolCallDetail {
     /// The only tool shape retained by the session boundary. Adapters may
     /// produce richer variants below, but memory, disk and clients receive
     /// a compact header, one input line, and a four-line output excerpt.
-    #[serde(rename_all = "camelCase")]
     Overview {
         #[serde(default)]
         tool_kind: ToolKind,
@@ -52,33 +51,25 @@ pub enum ToolCallDetail {
         input: String,
         output: String,
     },
-    #[serde(rename_all = "camelCase")]
     Shell {
         command: String,
         output: String,
         #[ts(optional)]
         exit_code: Option<i32>,
     },
-    #[serde(rename_all = "camelCase")]
     Read {
         path: String,
         content: String,
         truncated: bool,
     },
-    #[serde(rename_all = "camelCase")]
     Edit { path: String, diff: String },
-    #[serde(rename_all = "camelCase")]
     Write { path: String, content: String },
-    #[serde(rename_all = "camelCase")]
     Search {
         query: String,
         matches: Vec<SearchMatch>,
     },
-    #[serde(rename_all = "camelCase")]
     Fetch { url: String, summary: String },
-    #[serde(rename_all = "camelCase")]
     Plan { markdown: String },
-    #[serde(rename_all = "camelCase")]
     SubAgent {
         agent: String,
         prompt: String,
@@ -86,7 +77,6 @@ pub enum ToolCallDetail {
     },
     /// The fallback that keeps unknown agents renderable. Never drop an event
     /// just because we have no dedicated renderer for it.
-    #[serde(rename_all = "camelCase")]
     Unknown { raw: Value },
 }
 
@@ -340,10 +330,9 @@ pub enum TodoStatus {
 /// `id` is assigned by the daemon, not the agent, so that deltas can address an
 /// item regardless of whether the underlying agent has a concept of message ids.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "type", rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[ts(export, export_to = "index.ts", rename_all_fields = "camelCase")]
 pub enum TimelineItem {
-    #[serde(rename_all = "camelCase")]
     UserMessage {
         id: String,
         text: String,
@@ -355,7 +344,6 @@ pub enum TimelineItem {
         #[ts(optional)]
         origin: Option<InputOrigin>,
     },
-    #[serde(rename_all = "camelCase")]
     AssistantMessage {
         id: String,
         text: String,
@@ -366,7 +354,6 @@ pub enum TimelineItem {
         received_at_ms: Option<i64>,
     },
     /// Thinking, reasoning and extended-thought blocks all land here.
-    #[serde(rename_all = "camelCase")]
     Reasoning {
         id: String,
         text: String,
@@ -374,7 +361,6 @@ pub enum TimelineItem {
         #[ts(optional, type = "number")]
         received_at_ms: Option<i64>,
     },
-    #[serde(rename_all = "camelCase")]
     ToolCall {
         id: String,
         name: String,
@@ -390,9 +376,7 @@ pub enum TimelineItem {
         #[ts(optional, type = "number")]
         finished_at_ms: Option<i64>,
     },
-    #[serde(rename_all = "camelCase")]
     Todo { id: String, items: Vec<TodoEntry> },
-    #[serde(rename_all = "camelCase")]
     Compaction {
         id: String,
         reason: String,
@@ -400,10 +384,8 @@ pub enum TimelineItem {
         #[ts(optional, type = "number")]
         received_at_ms: Option<i64>,
     },
-    #[serde(rename_all = "camelCase")]
     Error { id: String, message: String },
     /// The durable footer for one completed, failed or canceled turn.
-    #[serde(rename_all = "camelCase")]
     TurnSummary { id: String, stats: TurnStats },
 }
 
