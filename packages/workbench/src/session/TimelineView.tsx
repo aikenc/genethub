@@ -15,7 +15,7 @@ import type {
   TurnStats,
   Usage,
 } from "@genehub/proto";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { stringify as toYaml } from "yaml";
 
 import {
@@ -38,6 +38,7 @@ import { mediaTagsForTimeline, normalizeTags } from "./capability-preferences";
 import { attachmentPreviewUrl, attachmentSizeLabel } from "./attachments";
 import {
   attributeRounds,
+  indexRounds,
   splitForwardMessage,
   type CapsuleMessage,
   type ForwardEnvelopeInfo,
@@ -322,7 +323,13 @@ export function TimelineView({
     : [];
   const canFork = Boolean(activeSession && agents.some(canStartAgent));
   const agentLabel = agents.find(agent => agent.id === activeSession?.agentId)?.label ?? null;
-  const turns = turnBlocks(state.items);
+  const items = state.items;
+  const roundIndex = useMemo(() => indexRounds(items, rounds), [items, rounds]);
+  const { turns, prompts, latestPromptAt } = useMemo(() => turnBlocks(items), [items]);
+  const hasLaterPrompt = (round: RoundSummary) => {
+    const opens = round.userItemId ? roundIndex.positions.get(round.userItemId) : undefined;
+    return opens !== undefined && opens < latestPromptAt;
+  };
   // Compactions any loaded round layer carries as marker batches render
   // inside the batch flow; the flat narrative must not hoist a second copy
   // above the trunk cards. Markers no loaded layer owns (legacy sessions,
@@ -337,7 +344,7 @@ export function TimelineView({
 
   // Visibility also defines what the user can select and forward.
   const excerpts = new Set(state.historyExcerptIds ?? []);
-  const visibleTurns = contextualizeTurns(turns, rounds, state.items).map((view, index) => {
+  const visibleTurns = contextualizeTurns(turns, roundIndex.starts, items).map((view, index) => {
     const { turn, round, startedRounds } = view;
     const layerReady = Boolean(round && roundLayers[round.roundId]);
     const liveTurn = index === turns.length - 1 && Boolean(state.activeTurn) && !turn.stats;
@@ -376,7 +383,7 @@ export function TimelineView({
     involvedRounds: typeof rounds;
   } => {
     const selectedIds = selection?.selected ?? new Set<string>();
-    const { roundIdByItem, involved } = attributeRounds(state.items, rounds, selectedIds);
+    const { roundIdByItem, involved } = attributeRounds(items, rounds, selectedIds, roundIndex);
     const roundById = new Map(rounds.map((round) => [round.roundId, round]));
     const messages: CapsuleMessage[] = state.items
       .filter(
@@ -535,7 +542,7 @@ export function TimelineView({
             // before it was ever reviewed.
             const turnSelectable = selectableByTurn[index] ?? [];
             const displayed = startedRounds.map(round =>
-              roundDisplay(round, roundLayers, bodies, state.items, roundFinalText));
+              roundDisplay(round, roundLayers, bodies, hasLaterPrompt(round), roundFinalText));
             const completedRuntimeLabels = turn.stats
               ? runtimeLabels(
                   agents,
@@ -695,17 +702,11 @@ export function TimelineView({
 
 
         {rounds
-          .filter(
-            (round) =>
-              !round.userItemId ||
-              !state.items.some(
-                (item) => item.type === "userMessage" && item.id === round.userItemId,
-              ),
-          )
+          .filter(round => !round.userItemId || !prompts.has(round.userItemId))
           .map((round) => (
             <RoundProgress
               key={round.roundId}
-              display={roundDisplay(round, roundLayers, bodies, state.items)}
+              display={roundDisplay(round, roundLayers, bodies, hasLaterPrompt(round))}
               bodies={bodies}
               liveUsage={state.usage ?? undefined}
               turnStartedAtMs={state.activeTurnStartedAtMs ?? undefined}
@@ -1232,16 +1233,6 @@ function isRequestTurn(turn: TurnBlock): boolean {
   return turn.items.some((item) => item.type === "userMessage");
 }
 
-/** A still-running round belongs to an earlier request once a later user message exists. */
-function settledRound(round: RoundSummary, items: TimelineItem[]): RoundSummary {
-  if (round.outcome !== "running" || !round.userItemId) return round;
-  const at = items.findIndex((item) => item.id === round.userItemId);
-  if (at < 0) return round;
-  const followed = items.slice(at + 1).some((item) => item.type === "userMessage");
-  if (!followed) return round;
-  return { ...round, outcome: "completed", endedAtMs: round.endedAtMs || round.startedAtMs };
-}
-
 function processRowOverview(
   item: Extract<TimelineItem, { type: "reasoning" | "toolCall" }>,
 ): string {
@@ -1340,23 +1331,30 @@ function turnNarrativeItems(
       (item.type !== "compaction" || !absorbedCompactions.has(item.id)))));
 }
 
-function turnBlocks(items: TimelineItem[]): TurnBlock[] {
-  const turns: TurnBlock[] = [];
+function turnBlocks(items: TimelineItem[]) {
+  const turns: TurnBlock[] = [], prompts = new Set<string>();
   let current: TimelineItem[] = [];
-  for (const item of items) {
-    if (item.type === "userMessage" && current.some((entry) => entry.type === "userMessage")) {
-      turns.push({ items: current, stats: null });
-      current = [];
+  let hasPrompt = false, latestPromptAt = -1;
+  for (const [position, item] of items.entries()) {
+    if (item.type === "userMessage") {
+      if (hasPrompt) {
+        turns.push({ items: current, stats: null });
+        current = [];
+      }
+      hasPrompt = true;
+      latestPromptAt = position;
+      prompts.add(item.id);
     }
     if (item.type === "turnSummary") {
       turns.push({ items: current, stats: item.stats });
       current = [];
+      hasPrompt = false;
     } else {
       current.push(item);
     }
   }
   if (current.length > 0 || turns.length === 0) turns.push({ items: current, stats: null });
-  return turns;
+  return { turns, prompts, latestPromptAt };
 }
 
 function forkTurnEnd(items: TimelineItem[], turnId: string): number {
@@ -1376,20 +1374,16 @@ interface ContextualTurn {
 
 function contextualizeTurns(
   turns: TurnBlock[],
-  rounds: RoundSummary[],
+  positionedRounds: ReturnType<typeof indexRounds>["starts"],
   items: TimelineItem[],
 ): ContextualTurn[] {
-  const positions = new Map(items.map((item, index) => [item.id, index]));
-  const openingRounds = new Map<string, { round: RoundSummary; order: number }[]>();
-  const positionedRounds = rounds.flatMap((round, order) => {
-    const id = round.userItemId;
-    const position = id ? positions.get(id) : undefined;
-    if (!id || position === undefined) return [];
+  const openingRounds = new Map<string, typeof positionedRounds>();
+  for (const entry of positionedRounds) {
+    const id = items[entry.position]!.id;
     const entries = openingRounds.get(id) ?? [];
-    entries.push({ round, order });
+    entries.push(entry);
     openingRounds.set(id, entries);
-    return [{ round, position }];
-  }).sort((left, right) => left.position - right.position);
+  }
   const finals = new Map<string, Extract<TimelineItem, { type: "assistantMessage" }>>();
   positionedRounds.forEach(({ round, position }, index) => {
     if (round.outcome === "running") return;
@@ -1439,9 +1433,11 @@ function roundTrunkBodies(roundId: string, layer: Pick<RoundLayer, "trunks">, bo
 
 function roundDisplay(
   round: RoundSummary, layers: Record<string, Pick<RoundLayer, "trunks" | "nextCursor">>, bodies: Record<string, RoundTrunk>,
-  items: TimelineItem[], finalText?: string,
+  olderRequest: boolean, finalText?: string,
 ) {
-  const settled = settledRound(round, items);
+  const settled: RoundSummary = round.outcome === "running" && olderRequest
+    ? { ...round, outcome: "completed", endedAtMs: round.endedAtMs || round.startedAtMs }
+    : round;
   const layer = layers[round.roundId];
   const trunks = layer ? roundTrunkBodies(round.roundId, layer, bodies) : [];
   return { round: settled, layer, gallery: finalGalleryFromTrunks(trunks, settled.outcome, finalText),

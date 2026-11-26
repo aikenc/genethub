@@ -283,31 +283,32 @@ function renderBlobBody(payload: BlobPayload): string {
   return clip(raw, BLOB_CLIP_CHARS);
 }
 
-/**
- * Attributes each selected message to its owning round: a round starts at its
- * `userItemId` and ends where the next round begins (proposal §5.1).
- */
+/** The same round boundaries feed timeline display and selected message attribution. */
+export function indexRounds(items: readonly { id: string }[], rounds: readonly RoundSummary[]) {
+  const positions = new Map(items.map((item, index) => [item.id, index]));
+  const starts = rounds.flatMap((round, order) => {
+    const position = round.userItemId ? positions.get(round.userItemId) : undefined;
+    return position === undefined ? [] : [{ round, order, position }];
+  }).sort((left, right) => left.position - right.position);
+  return { positions, starts };
+}
+
+/** A round owns selected messages until the next round's prompt. */
 export function attributeRounds(
   items: readonly { id: string }[],
   rounds: readonly RoundSummary[],
   selectedIds: ReadonlySet<string>,
+  { positions, starts } = indexRounds(items, rounds),
 ): { roundIdByItem: Map<string, string>; involved: RoundSummary[] } {
-  const position = new Map(items.map((item, index) => [item.id, index]));
-  const starts = rounds
-    .flatMap((round) => {
-      const at = round.userItemId ? position.get(round.userItemId) : undefined;
-      return at === undefined ? [] : [{ roundId: round.roundId, at }];
-    })
-    .sort((left, right) => left.at - right.at);
   const roundIdByItem = new Map<string, string>();
   const involvedIds = new Set<string>();
   for (const id of selectedIds) {
-    const at = position.get(id);
+    const at = positions.get(id);
     if (at === undefined) continue;
     let owning: string | null = null;
     for (const start of starts) {
-      if (start.at > at) break;
-      owning = start.roundId;
+      if (start.position > at) break;
+      owning = start.round.roundId;
     }
     if (owning !== null) {
       roundIdByItem.set(id, owning);
