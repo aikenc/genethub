@@ -107,38 +107,38 @@ fn persist(registry: &Registry, transfer: &Transfer) -> anyhow::Result<()> {
     crate::config::save_private(&path, &serde_json::to_vec_pretty(transfer)?)
 }
 
-/// Every transfer this machine knows, newest first. A record left `running`
-/// by a daemon that no longer exists is reported as what it is now:
-/// interrupted, and resumable.
-fn load_all(registry: &Registry, live: &std::sync::MutexGuard<'_, HashMap<String, Arc<Live>>>) -> Vec<Transfer> {
-    let mut found: HashMap<String, Transfer> = live
-        .iter()
-        .map(|(id, live)| (id.clone(), live.record.borrow().clone()))
-        .collect();
-    if let Ok(entries) = std::fs::read_dir(&registry.dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let Ok(mut transfer) = serde_json::from_slice::<Transfer>(&bytes) else {
-                continue;
-            };
-            if found.contains_key(&transfer.transfer_id) {
-                continue;
-            }
-            if transfer.state.active() {
-                transfer.state = TransferState::Interrupted;
-                transfer.error = Some("the daemon stopped during this transfer".into());
-                let _ = persist(registry, &transfer);
-            }
-            found.insert(transfer.transfer_id.clone(), transfer);
-        }
+/// A running receipt without its in-memory owner is an interrupted download.
+fn stored_transfer(registry: &Registry, id: &str) -> Option<Transfer> {
+    let suffix = id.strip_prefix("tr_")?;
+    if suffix.len() != 32 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
     }
-    let mut all: Vec<_> = found.into_values().collect();
+    let path = registry.dir.join(format!("{id}.json"));
+    let mut transfer: Transfer = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    if transfer.transfer_id != id {
+        return None;
+    }
+    if transfer.state.active() {
+        transfer.state = TransferState::Interrupted;
+        transfer.error = Some("the daemon stopped during this transfer".into());
+        let _ = persist(registry, &transfer);
+    }
+    Some(transfer)
+}
+
+fn lookup_transfer(registry: &Registry, live: &HashMap<String, Arc<Live>>, id: &str) -> Option<Transfer> {
+    live.get(id).map(|live| live.record.borrow().clone()).or_else(|| stored_transfer(registry, id))
+}
+
+fn load_all(registry: &Registry, live: &HashMap<String, Arc<Live>>) -> Vec<Transfer> {
+    let mut all: Vec<_> = live.values().map(|live| live.record.borrow().clone()).collect();
+    if let Ok(entries) = std::fs::read_dir(&registry.dir) {
+        all.extend(entries.flatten().filter_map(|entry| {
+            let name = entry.file_name();
+            let id = name.to_str()?.strip_suffix(".json")?;
+            if live.contains_key(id) { None } else { stored_transfer(registry, id) }
+        }));
+    }
     all.sort_by_key(|transfer| std::cmp::Reverse(transfer.started_at_ms));
     all
 }
@@ -597,29 +597,24 @@ fn publish(partial: &Path, destination: &Path, overwrite: bool) -> Result<(), St
     })
 }
 
+impl Transfer {
+    fn stop(&mut self, stop: Stop) {
+        if matches!(&stop, Stop::Canceled | Stop::SourceChanged) {
+            let _ = std::fs::remove_file(&self.partial);
+        }
+        (self.state, self.error) = match stop {
+            Stop::Canceled => (TransferState::Canceled, None),
+            Stop::SourceChanged => (TransferState::Failed, Some(
+                "sourceChanged: the source file changed during the transfer; start again".into(),
+            )),
+            Stop::Fatal(message) => (TransferState::Failed, Some(message)),
+            Stop::Retry(message) => (TransferState::Interrupted, Some(message)),
+        };
+    }
+}
+
 fn settle(registry: &Registry, live: &Live, stop: Stop) {
-    let (state, error) = match stop {
-        Stop::Canceled => {
-            discard_partial(live);
-            (TransferState::Canceled, None)
-        }
-        Stop::SourceChanged => {
-            discard_partial(live);
-            (
-                TransferState::Failed,
-                Some(
-                    "sourceChanged: the source file changed during the transfer; start again"
-                        .into(),
-                ),
-            )
-        }
-        Stop::Fatal(message) => (TransferState::Failed, Some(message)),
-        Stop::Retry(message) => (TransferState::Interrupted, Some(message)),
-    };
-    update(registry, live, |record| {
-        record.state = state;
-        record.error = error;
-    });
+    update(registry, live, |record| record.stop(stop));
 }
 
 // ---------------------------------------------------------------- verbs
@@ -765,13 +760,12 @@ fn status(args: &[String]) -> i32 {
         Err(error) => return output::fail(error),
     };
     let live = registry.live.lock().expect("transfer registry");
-    let transfers = load_all(registry, &live);
     match args.first() {
-        Some(id) => match transfers.into_iter().find(|transfer| &transfer.transfer_id == id) {
+        Some(id) => match lookup_transfer(registry, &live, id) {
             Some(transfer) => output::succeed("transfer", json!(transfer)),
             None => output::fail(CliFailure::target_not_found("transfer", id)),
         },
-        None => output::succeed("transfers", json!({"transfers": transfers})),
+        None => output::succeed("transfers", json!({"transfers": load_all(registry, &live)})),
     }
 }
 
@@ -798,10 +792,9 @@ fn cancel(args: &[String]) -> i32 {
         Some(live) if live.record.borrow().state == TransferState::Interrupted => {
             settle(registry, live, Stop::Canceled);
         }
-        _ => match load_all(registry, &running).into_iter().find(|transfer| &transfer.transfer_id == id) {
+        _ => match lookup_transfer(registry, &running, id) {
             Some(mut transfer) if transfer.state == TransferState::Interrupted => {
-                let _ = std::fs::remove_file(&transfer.partial);
-                transfer.state = TransferState::Canceled;
+                transfer.stop(Stop::Canceled);
                 transfer.updated_at_ms = now_ms();
                 let _ = persist(registry, &transfer);
             }

@@ -23,6 +23,7 @@ defineSpecialty({
     "paths outside a workspace refused for the account owner",
     "two transfers racing to the same destination",
     "a cancel that waits on a stalled stream or still publishes the file",
+    "cancelling a restored receipt leaves the old restart error attached",
   ],
   tags: ["network-risk-v2", "file-transfer", "genet-cli"],
   llm: { default: "none" },
@@ -135,6 +136,14 @@ defineSpecialty({
       }, 15_000);
       t.assertions.assert(!existsSync(target) && partials().length === 0, "a canceled transfer left files behind");
       link.clearBlackhole(); link.cut();
+      const restored = await interrupt("fifth.bin");
+      const canceledRestored = await genet(["file", "transfer", "cancel", restored.id]);
+      const stored = await genet(["file", "transfer", "status", restored.id]);
+      const receipt = parseJson(stored.stdout).data as { state?: string; error?: string };
+      t.assertions.assert(canceledRestored.code === 0 && stored.code === 0 &&
+        receipt.state === "canceled" && receipt.error === undefined &&
+        !existsSync(join(landing, "fifth.bin")) && partials().length === 0,
+      "cancelling an interrupted download did not clear its obsolete problem and partial file");
     });
 
     await t.stage("refuse-changed-source", async () => {
