@@ -699,38 +699,72 @@ pub fn save_private(path: &Path, body: &[u8]) -> Result<()> {
     if take_injected_save_failure(path) {
         anyhow::bail!("injected private-save failure for {}", path.display());
     }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    ensure_real_directory(parent)?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("private");
+    replace_file(path, body, None)
+}
+
+/// Replace a workspace definition while preserving its existing permissions
+/// and rejecting intervening edits.
+pub(crate) fn replace_workspace_file(path: &Path, expected: &str, body: &str) -> Result<()> {
+    replace_file(path, body.as_bytes(), Some(expected))
+}
+
+fn replace_file(path: &Path, body: &[u8], expected: Option<&str>) -> Result<()> {
+    let private = expected.is_none();
+    let parent = match path.parent() {
+        Some(parent) => parent,
+        None if private => Path::new("."),
+        None => anyhow::bail!("workspace file has no parent"),
+    };
+    let name = if private {
+        ensure_real_directory(parent)?;
+        path.file_name().and_then(|name| name.to_str()).unwrap_or("private")
+    } else {
+        "genehub-workspace"
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let permissions = expected
+        .map(|_| fs::metadata(path).map(|metadata| metadata.permissions()))
+        .transpose()?;
     let tmp = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let mut cleanup = PrivateTemp::new(tmp.clone());
     let mut options = fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
-    {
+    if private {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options.open(&tmp)?;
-    restrict_to_owner(&tmp)?;
+    let mut cleanup = ReplacementTemp(Some(&tmp));
+    if private {
+        restrict_to_owner(&tmp)?;
+    }
     file.write_all(body)?;
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)?;
+    }
     file.sync_all()?;
     drop(file);
-    replace_private(&tmp, path)?;
-    cleanup.disarm();
-    let metadata = sensitive_metadata(path)
-        .with_context(|| format!("inspecting published private file {}", path.display()))?;
-    reject_link_or_reparse(path, &metadata)?;
-    if !metadata.is_file() {
-        anyhow::bail!("published private path is not a file: {}", path.display());
+    if let Some(expected) = expected {
+        anyhow::ensure!(
+            fs::read_to_string(path)? == expected,
+            "workspace file changed; reopen and retry"
+        );
     }
-    // Do not rely on rename ACL preservation; a failed protection step fails
-    // the save closed even when the destination existed before this write.
-    restrict_to_owner(path)?;
-    // Persist the rename where the platform supports syncing directories.
+    replace_private(&tmp, path)?;
+    cleanup.0 = None;
+    if private {
+        let metadata = sensitive_metadata(path)
+            .with_context(|| format!("inspecting published private file {}", path.display()))?;
+        reject_link_or_reparse(path, &metadata)?;
+        anyhow::ensure!(
+            metadata.is_file(),
+            "published private path is not a file: {}",
+            path.display()
+        );
+        // Windows replacement can retain the destination ACL.
+        restrict_to_owner(path)?;
+    }
     if let Ok(directory) = fs::File::open(parent) {
         let _ = directory.sync_all();
     }
@@ -766,19 +800,9 @@ fn take_injected_save_failure(path: &Path) -> bool {
         .remove(path)
 }
 
-struct PrivateTemp(Option<PathBuf>);
+struct ReplacementTemp<'a>(Option<&'a Path>);
 
-impl PrivateTemp {
-    fn new(path: PathBuf) -> Self {
-        Self(Some(path))
-    }
-
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for PrivateTemp {
+impl Drop for ReplacementTemp<'_> {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
             let _ = fs::remove_file(path);

@@ -1134,7 +1134,7 @@ impl Workspaces {
             let body = format!("{}\n", serde_json::to_string_pretty(&document)?);
             anyhow::ensure!(body.len() as u64 <= MAX_WORKSPACE_FILE_BYTES, "workspace file exceeds size limit");
             updated = parse_code_workspace(path, &body)?;
-            replace_workspace_file(path, &original, &body)?;
+            crate::config::replace_workspace_file(path, &original, &body)?;
             Some(body)
         };
         updated.id = existing.id.clone();
@@ -1146,7 +1146,7 @@ impl Workspaces {
         let catalog_changed = updated != existing;
         let committed = self.commit_project(&mut config, next, updated, catalog_changed);
         if let (Err(_), Some(body)) = (&committed, body) {
-            replace_workspace_file(path, &body, &original)
+            crate::config::replace_workspace_file(path, &body, &original)
                 .context("registry save failed; workspace file rollback also failed")?;
         }
         committed
@@ -1699,42 +1699,6 @@ fn folder_workspace(root: PathBuf, name: Option<String>) -> WorkspaceEntry {
     let folder_name = path_label(&root);
     let folders = vec![WorkspaceFolderEntry { name: folder_name.clone(), root, root_handle: String::new() }];
     project_candidate(name.unwrap_or(folder_name), folders, None, None)
-}
-
-/// Atomic replacement using the existing cross-platform rename primitive.
-/// An external edit detected before publication is rejected instead of overwritten.
-fn replace_workspace_file(path: &Path, expected: &str, body: &str) -> Result<()> {
-    use std::io::Write;
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("workspace file has no parent"))?;
-    let temporary = parent.join(format!(".genehub-workspace-{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<()> {
-        #[cfg(not(target_family = "wasm"))]
-        let permissions = std::fs::metadata(path)?.permissions();
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        file.write_all(body.as_bytes())?;
-        #[cfg(not(target_family = "wasm"))]
-        file.set_permissions(permissions)?;
-        file.sync_all()?;
-        drop(file);
-        anyhow::ensure!(
-            std::fs::read_to_string(path)? == expected,
-            "workspace file changed; reopen and retry"
-        );
-        crate::config::replace_private(&temporary, path)?;
-        if let Ok(directory) = std::fs::File::open(parent) {
-            let _ = directory.sync_all();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
 }
 
 fn code_workspace(path: &Path) -> Result<WorkspaceEntry> {
@@ -2686,6 +2650,11 @@ mod tests {
         let file = dir.path().join("project.code-workspace");
         let original = "{ folders: [{ path: 'primary' }], settings: { 'editor.tabSize': 3 } }";
         std::fs::write(&file, original).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
         let spaces = workspaces(dir.path()).await;
         let opened = spaces.open(&file, None).await.unwrap();
         let version = spaces.projection.revision();
@@ -2700,6 +2669,11 @@ mod tests {
         assert_eq!(saved.id, opened.id);
         assert_eq!(saved.folders.len(), 2);
         assert_eq!(spaces.projection.revision(), version + 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
+        }
         let document: serde_json::Value = json5::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
         assert_eq!(document["settings"]["editor.tabSize"], 3);
     }
