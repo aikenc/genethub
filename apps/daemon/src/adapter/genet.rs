@@ -801,7 +801,6 @@ fn translate_frame(frame: &Value, state: &mut TurnState, events: &LiveFeed) {
             // while it is still running, not only after message_end.
             state.assistant_in_flight = true;
             state.usage.llm_rounds += 1;
-            usage::record_round_start(&mut state.usage);
             usage::emit_progress(events, &turn_id, &state.usage);
         }
 

@@ -12,99 +12,6 @@ use genehub_proto::{
 use serde_json::Value;
 use crate::dataplane::live::LiveFeed;
 
-fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
-}
-
-/// Marks the moment one LLM round's request went out. TTFT for that round is
-/// measured from here to the first token that comes back. A round's clock is
-/// set once: the turn's opening request already started it, so a later call
-/// for the same round is a no-op rather than a reset that would erase the
-/// model's thinking-before-typing. A new round also closes the previous
-/// round's generation span, so tool-execution time between rounds never
-/// counts toward the output rate.
-pub fn record_round_start(usage: &mut Usage) {
-    close_output_span(usage);
-    if usage.round_started_at_ms.is_none() {
-        usage.round_started_at_ms = Some(now_ms());
-    }
-}
-
-/// Folds the open generation span (first token -> last token of the round)
-/// into the accumulated active-output clock.
-fn close_output_span(usage: &mut Usage) {
-    if let (Some(started), Some(last)) = (usage.span_started_at_ms.take(), usage.last_output_at_ms)
-    {
-        usage.active_output_ms = usage
-            .active_output_ms
-            .saturating_add(last.saturating_sub(started).max(0) as u64);
-    }
-}
-
-/// Active generation milliseconds so far: closed spans plus the open one.
-fn active_output_now(usage: &Usage) -> u64 {
-    let mut active = usage.active_output_ms;
-    if let Some(started) = usage.span_started_at_ms {
-        active = active.saturating_add(now_ms().saturating_sub(started).max(0) as u64);
-    }
-    active
-}
-
-/// The output rate in tokens per second, and whether it was estimated from
-/// visible text. The denominator is the time the model was actually
-/// generating — per-round first-token to last-token windows summed across the
-/// turn — never TTFT (reported separately) or tool-execution gaps. Reported
-/// tokens give an exact rate; otherwise the visible text (chars/4) gives an
-/// estimate. `None` when nothing has streamed yet.
-fn output_rate(usage: &Usage, active_ms: u64) -> Option<(f64, bool)> {
-    // Degenerate turn: every round arrived as one chunk, so no span has a
-    // measurable duration. Fall back to the turn's first-output to
-    // last-output wall clock rather than dividing by zero.
-    let window_ms = if active_ms > 0 {
-        active_ms
-    } else {
-        match (usage.turn_first_output_at_ms, usage.last_output_at_ms) {
-            (Some(first), Some(last)) if last > first => (last - first) as u64,
-            _ => return None,
-        }
-    };
-    let seconds = window_ms.max(1) as f64 / 1000.0;
-    if usage.output_tokens > 0 {
-        return Some((usage.output_tokens as f64 / seconds, false));
-    }
-    if usage.visible_output_chars > 0 {
-        let estimated_tokens = usage.visible_output_chars as f64 / 4.0;
-        return Some((estimated_tokens / seconds, true));
-    }
-    None
-}
-
-/// Closes the output-rate window at end of turn: tokens produced divided by
-/// the active generation clock. Reported tokens win; otherwise the visible
-/// text yields an estimate the footer marks with `~`.
-pub fn finalize_output_rate(usage: &mut Usage) {
-    close_output_span(usage);
-    let active = usage.active_output_ms;
-    if let Some((rate, estimated)) = output_rate(usage, active) {
-        usage.avg_output_rate_tps = Some(rate);
-        usage.output_rate_estimated = estimated;
-    }
-}
-
-/// The output rate right now, for the live footer: closed spans plus the
-/// still-open one. Returns a clone with the rate filled in, leaving the
-/// tracked usage untouched so the final `finalize_output_rate` still measures
-/// the whole turn.
-pub fn with_live_output_rate(usage: &Usage) -> Usage {
-    let mut live = usage.clone();
-    let active = active_output_now(usage);
-    if let Some((rate, estimated)) = output_rate(usage, active) {
-        live.avg_output_rate_tps = Some(rate);
-        live.output_rate_estimated = estimated;
-    }
-    live
-}
-
 /// Roughly chars/4, matching the estimator the frontend uses for the same
 /// strings. Exact tokenizer counts are not available on every adapter wire.
 pub fn estimate_tokens(text: &str) -> u64 {
@@ -117,7 +24,7 @@ pub(super) fn emit_progress(events: &LiveFeed, turn_id: &str, usage: &Usage) {
     }
     let _ = events.send(SessionEvent::TurnProgress {
         turn_id: turn_id.to_string(),
-        usage: with_live_output_rate(usage),
+        usage: usage.clone(),
     });
 }
 
@@ -277,9 +184,6 @@ pub fn merge_progress(tracked: &mut Usage, incoming: &Usage) {
     if incoming.avg_output_rate_tps.is_some() {
         tracked.avg_output_rate_tps = incoming.avg_output_rate_tps;
         tracked.output_rate_estimated = incoming.output_rate_estimated;
-    }
-    if incoming.visible_output_chars > tracked.visible_output_chars {
-        tracked.visible_output_chars = incoming.visible_output_chars;
     }
     if incoming.compaction_count > tracked.compaction_count {
         tracked.compaction_count = incoming.compaction_count;
@@ -531,142 +435,5 @@ mod tests {
         assert_eq!(usage.tool_output_tokens, 3);
         assert_eq!(usage.llm_rounds, 1);
         assert_eq!(usage.compaction_count, 1);
-    }
-
-    /// Drives a generation span directly on the clock fields so tests do not
-    /// depend on wall-clock sleeps: `started_ms_ago` opens the span,
-    /// `last_ms_ago` is its most recent output.
-    fn stream_span(usage: &mut Usage, started_ms_ago: i64, last_ms_ago: i64, chars: usize) {
-        let now = now_ms();
-        usage.span_started_at_ms = Some(now - started_ms_ago);
-        usage.last_output_at_ms = Some(now - last_ms_ago);
-        usage.turn_first_output_at_ms = Some(
-            usage
-                .turn_first_output_at_ms
-                .unwrap_or(now - started_ms_ago),
-        );
-        usage.visible_output_chars += chars as u64;
-    }
-
-    #[test]
-    fn live_output_rate_uses_reported_tokens_over_active_generation_time() {
-        let mut usage = Usage {
-            output_tokens: 120,
-            ..Default::default()
-        };
-        stream_span(&mut usage, 2_000, 100, 480);
-        let live = with_live_output_rate(&usage);
-        let rate = live.avg_output_rate_tps.expect("rate from reported tokens");
-        assert!(
-            (rate - 60.0).abs() < 5.0,
-            "120 tokens over ~2s of generation should be ~60 tok/s, got {rate}"
-        );
-        assert!(!live.output_rate_estimated, "reported tokens are exact");
-        // The tracked usage is left for finalize to close out.
-        assert_eq!(usage.avg_output_rate_tps, None);
-        assert!(usage.span_started_at_ms.is_some(), "span still open");
-    }
-
-    #[test]
-    fn output_rate_divides_by_all_rounds_not_just_the_last_one() {
-        // A 3-round turn: each round generated ~2s, with tool-execution gaps
-        // between them. The old bug divided the whole turn's tokens by only
-        // the last round's window, inflating the rate ~3x.
-        let mut usage = Usage {
-            output_tokens: 360, // 120 tokens per round
-            ..Default::default()
-        };
-        for _ in 0..2 {
-            stream_span(&mut usage, 2_000, 0, 480);
-            record_round_start(&mut usage); // closes the span, opens the gap
-        }
-        stream_span(&mut usage, 2_000, 100, 480); // final round still open
-        finalize_output_rate(&mut usage);
-        let rate = usage.avg_output_rate_tps.expect("rate");
-        assert!(
-            (rate - 60.0).abs() < 6.0,
-            "360 tokens over 3x~2s of generation should be ~60 tok/s, got {rate}"
-        );
-        assert!(
-            usage.active_output_ms >= 5_000,
-            "all three ~2s spans must accumulate, got {}ms",
-            usage.active_output_ms
-        );
-    }
-
-    #[test]
-    fn output_rate_excludes_tool_execution_gaps() {
-        let mut usage = Usage {
-            output_tokens: 120,
-            ..Default::default()
-        };
-        stream_span(&mut usage, 2_000, 0, 480); // round 1: 2s of generation
-        record_round_start(&mut usage); // then tools ran for a long while
-        stream_span(&mut usage, 60_000, 59_000, 0); // round 2 starts 60s later, 1s of output
-        finalize_output_rate(&mut usage);
-        let rate = usage.avg_output_rate_tps.expect("rate");
-        assert!(
-            (rate - 40.0).abs() < 4.0,
-            "120 tokens over ~3s of active generation (not 61s wall) should be ~40 tok/s, got {rate}"
-        );
-    }
-
-    #[test]
-    fn live_output_rate_estimates_from_visible_text_when_no_tokens_reported() {
-        // Cursor ACP never reports output_tokens; the rate falls back to the
-        // visible text (chars/4) and is flagged so the footer shows `~`.
-        let mut usage = Usage::default();
-        stream_span(&mut usage, 2_000, 100, 480); // 480 chars ≈ 120 tokens
-        let live = with_live_output_rate(&usage);
-        let rate = live.avg_output_rate_tps.expect("estimated rate");
-        assert!(
-            (rate - 60.0).abs() < 5.0,
-            "480 chars ≈ 120 tokens over ~2s should be ~60 tok/s, got {rate}"
-        );
-        assert!(live.output_rate_estimated, "estimate must be flagged");
-    }
-
-    #[test]
-    fn live_output_rate_stays_absent_when_nothing_streamed() {
-        let usage = Usage::default();
-        let live = with_live_output_rate(&usage);
-        assert_eq!(live.avg_output_rate_tps, None);
-    }
-
-    #[test]
-    fn single_chunk_turn_falls_back_to_first_last_output_clock() {
-        // Every round arrived as one chunk: no span has measurable duration,
-        // so the rate uses the turn's first-output to last-output wall clock
-        // rather than dividing by zero.
-        let now = now_ms();
-        let mut usage = Usage {
-            output_tokens: 100,
-            turn_first_output_at_ms: Some(now - 4_000),
-            last_output_at_ms: Some(now),
-            ..Default::default()
-        };
-        finalize_output_rate(&mut usage);
-        let rate = usage.avg_output_rate_tps.expect("fallback rate");
-        assert!(
-            (rate - 25.0).abs() < 3.0,
-            "100 tokens over ~4s wall clock should be ~25 tok/s, got {rate}"
-        );
-    }
-
-    #[test]
-    fn finalize_prefers_reported_tokens_over_visible_text() {
-        let mut usage = Usage {
-            output_tokens: 200,
-            ..Default::default()
-        };
-        stream_span(&mut usage, 2_000, 100, 40); // few chars: would give a lower estimate
-        finalize_output_rate(&mut usage);
-        let rate = usage.avg_output_rate_tps.expect("rate");
-        assert!(
-            (rate - 100.0).abs() < 8.0,
-            "reported tokens win, got {rate}"
-        );
-        assert!(!usage.output_rate_estimated);
-        assert!(usage.span_started_at_ms.is_none(), "span closed");
     }
 }
