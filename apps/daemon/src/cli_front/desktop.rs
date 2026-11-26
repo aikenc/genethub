@@ -39,80 +39,43 @@ async fn route(args: &[String]) -> i32 {
             None,
         ));
     };
-    let hub_url = match resolve_hub_url() {
-        Ok(value) => Some(value),
-        Err(error) if channel::CHANNEL == "local" && error.code == "invalidArgs" => None,
-        Err(error) => return output::fail(error),
-    };
-    let Some(hub_url) = hub_url else {
-        return output::succeed(
-            "desktop.route",
-            desktop_directive(web_url.to_string(), true, None),
-        );
+    let hub_url = match super::hub::resolve_hub_url(None) {
+        Ok(value) => value,
+        Err(_) if channel::CHANNEL == "local" => {
+            return output::succeed(
+                "desktop.route", desktop_directive(web_url.to_owned(), true, None),
+            );
+        }
+        Err(error) => return output::fail(CliFailure::invalid_args(error)),
     };
 
     let rpc = match Rpc::connect_or_exit().await {
         Ok(rpc) => rpc,
         Err(code) => return code,
     };
-    let status = match rpc.read_data("hub-status", None).await {
-        Ok(status) => status,
-        Err(error) => {
-            return output::fail(CliFailure::business("internal", format!("{error:#}"), None))
+    let internal = |error: super::rpc::RpcError| CliFailure::business("internal", format!("{error:#}"), None);
+    let directive = async {
+        let status = rpc.read_data("hub-status", None).await.map_err(internal)?;
+        if let HubStatus::Paired { machine_id, .. } = status {
+            // The paired daemon issues a one-use claim to sign in the WebView.
+            let workbench = workbench_url(web_url, &machine_id)?;
+            let result = rpc.hub_claim().await.map_err(internal)?;
+            let navigate = claim_url_with_next(&result.claim.claim_url, &workbench)?;
+            return Ok(desktop_directive(navigate, true, None));
         }
-    };
-
-    match status {
-        // A paired daemon is proof of ownership, and the claim link it mints
-        // is one-use and redeemed immediately in this machine's own window —
-        // so every launch signs the WebView back in, whatever happened to the
-        // cookie jar since the last one.
-        HubStatus::Paired { machine_id, .. } => {
-            let workbench = match workbench_url(web_url, &machine_id) {
-                Ok(value) => value,
-                Err(error) => return output::fail(error),
-            };
-            match rpc.hub_claim().await {
-                Ok(result) => match claim_url_with_next(&result.claim.claim_url, &workbench) {
-                    Ok(navigate) => {
-                        output::succeed("desktop.route", desktop_directive(navigate, true, None))
-                    }
-                    Err(error) => output::fail(error),
-                },
-                Err(error) => {
-                    output::fail(CliFailure::business("internal", format!("{error:#}"), None))
-                }
+        let pairing = if matches!(status, HubStatus::Pairing { .. }) {
+            status
+        } else {
+            rpc.pair_hub(&hub_url, None).await.map_err(internal)?
+        };
+        match pairing {
+            HubStatus::Pairing { verification_uri_complete, pair_proof, .. } => {
+                Ok(desktop_pairing_directive(verification_uri_complete, pair_proof))
             }
+            other => Err(CliFailure::business("internal", format!("unexpected reply for hub.pair: {other:?}"), None)),
         }
-        HubStatus::Pairing {
-            verification_uri_complete,
-            pair_proof,
-            ..
-        } => output::succeed(
-            "desktop.route",
-            desktop_pairing_directive(verification_uri_complete, pair_proof),
-        ),
-        HubStatus::Unpaired | HubStatus::Failed { .. } => {
-            match rpc.pair_hub(&hub_url, None).await {
-                Ok(HubStatus::Pairing {
-                    verification_uri_complete,
-                    pair_proof,
-                    ..
-                }) => output::succeed(
-                    "desktop.route",
-                    desktop_pairing_directive(verification_uri_complete, pair_proof),
-                ),
-                Ok(other) => output::fail(CliFailure::business(
-                    "internal",
-                    format!("unexpected reply for hub.pair: {other:?}"),
-                    None,
-                )),
-                Err(error) => {
-                    output::fail(CliFailure::business("internal", format!("{error:#}"), None))
-                }
-            }
-        }
-    }
+    }.await;
+    directive.map(|data| output::succeed("desktop.route", data)).unwrap_or_else(output::fail)
 }
 
 fn channel_web_url() -> Option<&'static str> {
@@ -122,21 +85,6 @@ fn channel_web_url() -> Option<&'static str> {
     } else {
         Some(stamped)
     }
-}
-
-fn resolve_hub_url() -> Result<String, CliFailure> {
-    if let Ok(url) = std::env::var(channel::ENV_HUB_URL) {
-        if !url.trim().is_empty() {
-            return Ok(url);
-        }
-    }
-    if channel::DEFAULT_HUB_URL.is_empty() {
-        return Err(CliFailure::invalid_args(format!(
-            "this is a dev build with no default Hub — pass the address, or set {}",
-            channel::ENV_HUB_URL
-        )));
-    }
-    Ok(channel::DEFAULT_HUB_URL.to_string())
 }
 
 fn desktop_directive(

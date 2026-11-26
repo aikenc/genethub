@@ -184,7 +184,7 @@ impl LoginOptions {
     }
 }
 
-fn resolve_hub_url(explicit: Option<String>) -> Result<String, String> {
+pub(super) fn resolve_hub_url(explicit: Option<String>) -> Result<String, String> {
     if let Some(url) = explicit {
         return Ok(url);
     }
