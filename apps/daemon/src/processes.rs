@@ -80,7 +80,7 @@ const CLOCK_SLACK: u64 = 5;
 #[derive(Default)]
 pub struct Processes {
     agents: RwLock<HashMap<String, Agent>>,
-    inventory_reads: crate::blocking::InFlightReads<(), Vec<BackgroundProcess>>,
+    inventory_reads: crate::blocking::InFlightReads<(), Arc<Vec<Row>>>,
     /// Concurrent observers share one inventory, without retaining it after
     /// they leave.
     pub(crate) snapshot_reads: crate::blocking::InFlightReads<Option<String>, Vec<BackgroundProcess>>,
@@ -193,31 +193,22 @@ impl Processes {
         Ok(())
     }
 
-    /// Everything still running that some session's agent started.
-    pub async fn list(&self) -> Vec<BackgroundProcess> {
-        // Announcements and differently scoped observers still ask the same
-        // OS question. Share only their in-flight observation; cleanup and
-        // signal decisions below keep their own fresh census.
-        match crate::blocking::coalesce(&self.inventory_reads, (), || async {
-            anyhow::Ok(self.read_list().await)
-        })
-        .await
-        {
+    /// Project one OS observation for Agent descendants and verified service roots.
+    pub(crate) async fn inventory(
+        &self,
+        roots: &HashSet<u32>,
+    ) -> (Vec<BackgroundProcess>, HashMap<u32, Vec<BackgroundProcess>>) {
+        let agents = self.agents.read().await.clone();
+        if agents.is_empty() && roots.is_empty() {
+            return Default::default();
+        }
+        let read = || async { anyhow::Ok(Arc::new(census().await.unwrap_or_default())) };
+        let census = match crate::blocking::coalesce(&self.inventory_reads, (), read).await {
             Ok(rows) => rows,
             Err(error) => {
                 tracing::warn!(%error, "could not share a process inventory read");
-                self.read_list().await
+                Arc::new(census().await.unwrap_or_default())
             }
-        }
-    }
-
-    async fn read_list(&self) -> Vec<BackgroundProcess> {
-        let agents = self.agents.read().await.clone();
-        if agents.is_empty() {
-            return Vec::new();
-        }
-        let Some(census) = census().await else {
-            return Vec::new();
         };
         let mut found = Vec::new();
         for (session_id, agent) in agents {
@@ -234,7 +225,7 @@ impl Processes {
                 .then(left.pid.cmp(&right.pid))
                 .then(left.session_id.cmp(&right.session_id))
         });
-        found
+        (found, registered_trees(&census, roots))
     }
 
     /// Ends one process and everything below it.
@@ -684,15 +675,10 @@ async fn terminate_snapshot(owned: &[&Row]) -> bool {
 
 /// Diagnostic ancestry for explicitly authenticated application roots. These rows
 /// confer no PID termination rights; application control remains authenticated.
-pub(crate) async fn registered_trees(
-    roots: &[u32],
-) -> HashMap<u32, Vec<genehub_proto::BackgroundProcess>> {
-    if roots.is_empty() {
-        return HashMap::new();
-    }
-    let Some(current) = census().await else {
-        return HashMap::new();
-    };
+fn registered_trees(
+    current: &[Row],
+    roots: &HashSet<u32>,
+) -> HashMap<u32, Vec<BackgroundProcess>> {
     roots
         .iter()
         .map(|&root| {

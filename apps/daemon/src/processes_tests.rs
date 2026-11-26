@@ -179,7 +179,8 @@ async fn nothing_can_be_ended_through_a_session_that_owns_nothing() {
     let processes = Processes::new();
     assert_eq!(processes.stop("s_absent", 1).await, Stopped::NotThisSession);
     assert_eq!(processes.stop_all("s_absent").await, 0);
-    assert!(processes.list().await.is_empty());
+    let (listed, services) = processes.inventory(&HashSet::new()).await;
+    assert!(listed.is_empty() && services.is_empty());
 }
 
 /// The whole thing, against a real operating system.
@@ -208,7 +209,7 @@ async fn what_an_agent_leaves_running_can_be_found_and_ended() {
     processes.watch("s_test", agent_pid).await;
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
-    let listed = processes.list().await;
+    let (listed, services) = processes.inventory(&HashSet::from([agent_pid])).await;
     assert!(
         listed.iter().all(|process| process.pid != agent_pid),
         "the agent reported itself: {listed:?}"
@@ -218,6 +219,9 @@ async fn what_an_agent_leaves_running_can_be_found_and_ended() {
         .find(|process| process.command.contains(&marker.display().to_string()))
         .expect("the process the agent left running was not found");
     assert_eq!(loop_process.session_id, "s_test");
+    assert!(services[&agent_pid].iter().any(|process|
+        process.pid == agent_pid && process.parent_pid == 0 && process.session_id.is_empty()));
+    assert!(services[&agent_pid].iter().any(|process| process.pid == loop_process.pid));
 
     assert_eq!(
         processes.stop("s_test", loop_process.pid).await,
