@@ -116,11 +116,12 @@ pub(crate) struct ObjectStore {
 }
 
 impl ObjectStore {
-    pub(crate) async fn snapshot(
+    pub(crate) async fn snapshot<E>(
         &self,
-        (source, scope): (&Projection, &'static str),
-        read: impl Future<Output = Result<Snapshot>>,
-    ) -> Result<Arc<Snapshot>> {
+        source: Option<(&Projection, &'static str)>,
+        read: impl Future<Output = Result<Snapshot, E>>,
+    ) -> Result<Arc<Snapshot>, E> {
+        let Some((source, scope)) = source else { return read.await.map(Arc::new); };
         // A weak pointer preserves source identity until eviction. Different
         // scopes can observe the same source revision with different objects.
         let id = (Arc::as_ptr(&source.invalidation) as usize, scope);
@@ -139,11 +140,9 @@ impl ObjectStore {
             }
         };
         let mut current = entry.lock().await;
-        let generation = *source.invalidation.borrow();
-        if let Some((cached_generation, view)) = current.as_ref() {
-            if *cached_generation == generation {
-                return Ok(view.clone());
-            }
+        let generation = source.revision();
+        if let Some((_, view)) = current.as_ref().filter(|(known, _)| *known == generation) {
+            return Ok(view.clone());
         }
         let view = Arc::new(read.await?);
         *current = Some((generation, view.clone()));
@@ -243,9 +242,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     let body = stream
         .read_body(genehub_proto::MAX_SYNC_MESSAGE_BYTES)
         .await?;
-    let mut request: SyncRead = match serde_json::from_slice(&body) {
-        Ok(request) => request,
-        Err(_) => return invalid_view(stream, "invalid sync request").await,
+    let Ok(mut request) = serde_json::from_slice::<SyncRead>(&body) else {
+        return invalid_view(stream, "invalid sync request").await;
     };
     let Some(view) = view_registration(&request.scope) else {
         return send_error(stream, 404, ErrorCode::NotFound, "unknown sync scope").await;
@@ -266,94 +264,68 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         )
         .await;
     }
-    let workspace = if matches!(view.mode, ViewMode::FileTree | ViewMode::Git) {
-        match serde_json::from_value::<super::workspace_views::View>(
-            json!({"mode": view.mode, "query": request.query.take()}),
-        ) {
-            Ok(scope) => Some(scope),
-            Err(_) => return invalid_view(stream, "invalid workspace view query").await,
-        }
-    } else {
-        None
-    };
-    if request.known_items.is_some() && view.mode != ViewMode::Directory {
-        let message = if workspace.is_some() {
-            "invalid workspace observation scope"
-        } else {
-            "invalid recovery hints for this scope"
-        };
-        return invalid_view(stream, message).await;
-    }
-    // The workspace lease owns the native filesystem observation for this stream.
-    let mut _workspace_lease = None;
-    let source = match (&workspace, view.mode, request.watch) {
-        (Some(super::workspace_views::View::FileTree { depth, .. }), _, true)
-            if *depth != Some(1) =>
-        {
-            return invalid_view(stream, "invalid workspace observation scope").await
-        }
-        (Some(scope), _, true) => match state.workspace_views.observe(state, scope.clone()).await {
-            Ok(Some(lease)) => {
-                let source = lease.source.clone();
-                _workspace_lease = Some(lease);
-                Some(source)
+    use super::workspace_views::View;
+    let (workspace, registered_source) = match view.mode {
+        ViewMode::FileTree | ViewMode::Git => {
+            let Ok(scope) = serde_json::from_value::<View>(
+                json!({"mode": view.mode, "query": request.query.take()}),
+            ) else {
+                return invalid_view(stream, "invalid workspace view query").await;
+            };
+            if request.known_items.is_some()
+                || (request.watch && matches!(&scope, View::FileTree { depth, .. } if *depth != Some(1)))
+            {
+                return invalid_view(stream, "invalid workspace observation scope").await;
             }
-            Ok(None) => {
-                return send_error(
-                    stream,
-                    429,
-                    ErrorCode::BadRequest,
-                    "workspace observation budget is full",
-                )
-                .await
-            }
-            Err(error) => return invalid_view(stream, error.to_string()).await,
-        },
-        (_, ViewMode::Directory, _) if request.query.as_ref().is_none_or(Value::is_boolean) => {
+            let lease = if request.watch {
+                match state.workspaces.views.observe(state, &scope).await {
+                    Ok(Some(lease)) => Some(lease),
+                    Ok(None) => return send_error(
+                        stream, 429, ErrorCode::BadRequest, "workspace observation budget is full",
+                    ).await,
+                    Err(error) => return invalid_view(stream, error.to_string()).await,
+                }
+            } else {
+                None
+            };
+            (Some((scope, lease)), None)
+        }
+        mode if mode != ViewMode::Directory && request.known_items.is_some() => {
+            return invalid_view(stream, "invalid recovery hints for this scope").await;
+        }
+        ViewMode::Directory if request.query.as_ref().is_none_or(Value::is_boolean) => {
             let valid = request.known_items.as_ref().is_none_or(|known| {
                 known.len() <= 16_096 && known.iter().all(|(key, version)| key.len() <= 900 && version.len() <= 66)
             });
             if !valid { return invalid_view(stream, "invalid cached read set").await; }
-            Some(state.sessions.summary_source().clone())
+            (None, Some(state.sessions.summary_source().clone()))
         }
-        (_, ViewMode::SessionWatch, true) => {
+        ViewMode::SessionWatch if request.watch => {
             let Ok(query) = serde_json::from_value::<genehub_proto::SessionQuery>(
                 request.query.clone().unwrap_or_default(),
             ) else {
                 return invalid_view(stream, "invalid view query").await;
             };
             match state.sessions.session_source(&query.session_id).await {
-                Ok(source) => Some(source),
-                Err(error) => {
-                    return send_error(stream, 404, ErrorCode::NotFound, error.to_string()).await
-                }
+                Ok(source) => (None, Some(source)),
+                Err(error) => return send_error(
+                    stream, 404, ErrorCode::NotFound, error.to_string(),
+                ).await,
             }
         }
-        (_, mode, watch)
-            if request.query.is_none()
-                && (mode == ViewMode::NativeWatch || mode == ViewMode::Processes && watch) =>
+        mode if request.query.is_none()
+            && (mode == ViewMode::NativeWatch || mode == ViewMode::Processes && request.watch) =>
         {
-            Some(crate::router::views::registered_projection(state, &request.scope)
-                .expect("a registered watch supplies its source").clone())
+            let source = crate::router::views::registered_projection(state, &request.scope)
+                .expect("a registered watch supplies its source");
+            (None, Some(source.clone()))
         }
-        (Some(_), _, false) | (None, ViewMode::NativeRead | ViewMode::SessionWatch, false) => {
-            None
-        }
-        (None, ViewMode::Processes, false) if request.known.is_none() => None,
+        ViewMode::NativeRead | ViewMode::SessionWatch if !request.watch => (None, None),
+        ViewMode::Processes if !request.watch && request.known.is_none() => (None, None),
         _ => return invalid_view(stream, "invalid recovery hints for this scope").await,
     };
-    let read = || async {
-        if let Some(scope) = &workspace {
-            scope
-                .snapshot(state)
-                .await
-                .map_err(crate::router::protocol_failure)
-        } else {
-            crate::router::views::snapshot(state, &caller, &request.scope, request.query.clone())
-                .await
-        }
-    };
-    let source = source.as_ref();
+    let source = workspace.as_ref().and_then(|(_, lease)| lease.as_deref())
+        .map(|lease| &lease.source).or(registered_source.as_ref());
     let _observation = source.filter(|_| view.mode == ViewMode::Processes).map(|source| {
         if request.known.is_some() || source.invalidation.receiver_count() == 0 {
             source.invalidate();
@@ -363,26 +335,26 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             &state.paths.root.join("service-previews"),
         )
     });
-    let (read, request) = (&read, &request);
+    let (workspace, request, caller) = (&workspace, &request, &caller);
     handle_projection(stream, services, source, request, maximum, |after, refs| async move {
         if view.mode == ViewMode::Directory {
             return state.sessions.directory_snapshot(state, &refs, after, request.query.as_ref().and_then(Value::as_bool))
                 .await.map(Arc::new).map_err(crate::router::protocol_failure);
         }
-        if let Some(source) = source {
-            state.sync_objects.snapshot((source, view.scope), async {
-                let objects = match read().await {
+        state.sync_objects.snapshot(source.map(|source| (source, view.scope)), async {
+            let objects = match workspace {
+                Some((scope, lease)) => match scope.snapshot(state, lease.as_deref()).await {
                     Ok(objects) => Ok(objects),
-                    Err(error) if matches!(view.mode, ViewMode::FileTree | ViewMode::Git) => {
-                        Ok(Objects::from([("error".into(), serde_json::to_value(error)?)]))
+                    Err(error) if lease.is_some() => {
+                        let error = crate::router::protocol_failure(error);
+                        Ok(Objects::from([("error".into(), json!(error))]))
                     }
-                    Err(error) => Err(anyhow::anyhow!(error.message)),
-                }?;
-                Snapshot::new(objects)
-            }).await
-        } else {
-            Snapshot::new(read().await?).map(Arc::new)
-        }.map_err(crate::router::protocol_failure)
+                    Err(error) => Err(crate::router::protocol_failure(error)),
+                },
+                None => crate::router::views::snapshot(state, caller, &request.scope, request.query.clone()).await,
+            }?;
+            Snapshot::new(objects).map_err(crate::router::protocol_failure)
+        }).await
     }).await
 }
 
@@ -402,8 +374,8 @@ where
     let mut known: Arc<ConfirmedObjects> = Arc::new(request.known_items.iter().flatten()
         .map(|(key, version)| (key.clone(), ObjectProof::Version(version.clone()))).collect());
     let mut published_version = None;
-    let mut initial = true;
     loop {
+        let initial = published_version.is_none();
         let revision = changes.as_mut().map_or(0, |changes| *changes.borrow_and_update());
         let projected = match read(cursor, known.clone()).await {
             Ok(value) => value,
@@ -433,7 +405,6 @@ where
             }
             published_version = Some(batch.version);
         }
-        initial = false;
         let Some(changes) = changes.as_mut().filter(|_| request.watch) else { break; };
         if changes.changed().await.is_err() { break; }
         let debounce = match request.scope.as_str() { "agents" => 150, "round.latest" => 125, _ if cursor.is_some() => 100, _ => 0 };
@@ -540,20 +511,20 @@ mod tests {
                 json!({"connected": false}),
             )]))
         };
-        let before = store.snapshot((&first, "devices"), rows()).await.unwrap();
+        let before = store.snapshot(Some((&first, "devices")), rows()).await.unwrap();
         let again = store
-            .snapshot((&first, "devices"), async {
+            .snapshot::<anyhow::Error>(Some((&first, "devices")), async {
                 panic!("a current version needs no data read")
             })
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&before, &again));
 
-        let independent = store.snapshot((&second, "devices"), rows()).await.unwrap();
+        let independent = store.snapshot(Some((&second, "devices")), rows()).await.unwrap();
         assert!(!Arc::ptr_eq(&before, &independent));
         first.invalidate();
         let after = store
-            .snapshot((&first, "devices"), async {
+            .snapshot::<anyhow::Error>(Some((&first, "devices")), async {
                 Snapshot::new(Objects::from([(
                     "device".into(),
                     json!({"connected": true}),
@@ -571,7 +542,7 @@ mod tests {
         let retired = Arc::as_ptr(&first.invalidation) as usize;
         drop(first);
         store
-            .snapshot((&Projection::default(), "devices"), rows())
+            .snapshot(Some((&Projection::default(), "devices")), rows())
             .await
             .unwrap();
         assert!(!store.sources.lock().unwrap().keys().any(|(source, _)| *source == retired));
@@ -582,7 +553,7 @@ mod tests {
         let store = ObjectStore::default();
         let source = Projection::default();
         for key in ["file-access", "directory", "file-access", "directory"] {
-            let snapshot = store.snapshot((&source, key), async {
+            let snapshot = store.snapshot(Some((&source, key)), async {
                 Snapshot::new(Objects::from([(key.into(), Value::String(key.into()))]))
             }).await.unwrap();
             assert_eq!(snapshot.objects.len(), 1);

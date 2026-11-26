@@ -98,6 +98,7 @@ pub struct Workspaces {
     /// last read them, for listing. Gates read the markers themselves.
     terminations: std::sync::Mutex<HashMap<PathBuf, i64>>,
     pub(crate) projection: crate::dataplane::sync::Projection,
+    pub(crate) views: Arc<crate::dataplane::workspace_views::WorkspaceViews>,
 }
 
 #[derive(Default)]
@@ -329,6 +330,7 @@ impl Workspaces {
             terminations: Default::default(),
             discovery: Default::default(),
             projection: Default::default(),
+            views: Default::default(),
         }
     }
 
@@ -676,7 +678,7 @@ impl Workspaces {
     pub(crate) async fn summary_objects(
         &self, cache: &crate::dataplane::sync::ObjectStore,
     ) -> Result<Arc<crate::dataplane::sync::Snapshot>> {
-        cache.snapshot((&self.projection, "directory.workspaces"), async {
+        cache.snapshot(Some((&self.projection, "directory.workspaces")), async {
             let mut snapshot = crate::dataplane::sync::Snapshot::indexed(None);
             for workspace in self.list().await {
                 let key = serde_json::to_string(&["workspace", &workspace.id])?;
@@ -934,15 +936,9 @@ impl Workspaces {
                     .ok_or_else(|| anyhow!("workspace has no folders"))?;
                 return root_tree(folder, depth);
             }
-            let children = (depth > 0)
-                .then(|| {
-                    entry
-                        .folders
-                        .iter()
-                        .map(|folder| root_tree(folder, depth - 1))
-                        .collect::<Result<Vec<_>>>()
-                })
-                .transpose()?;
+            let children = depth.checked_sub(1).map(|depth| {
+                entry.folders.iter().map(|folder| root_tree(folder, depth)).collect::<Result<Vec<_>>>()
+            }).transpose()?;
             return Ok(FileNode {
                 name: entry.name,
                 path: String::new(),
@@ -1090,6 +1086,7 @@ impl Workspaces {
         config.commit(&self.config_path, next, &self.projection, || {
             for entry in entries {
                 attach_project_home(&self.homes, entry);
+                self.views.changed(&entry.id, true);
             }
         })
     }
@@ -1196,6 +1193,7 @@ impl Workspaces {
         config.commit(&self.config_path, next, &self.projection, || {
             for id in removed {
                 self.homes.detach(id);
+                self.views.changed(id, true);
             }
         })
     }

@@ -804,7 +804,7 @@ async fn edit_workspace_files(
         Ok(())
     }.await;
     // Deletion or a failed transfer can have changed part of the tree.
-    state.workspace_views.changed(&workspace_id);
+    state.workspaces.views.changed(&workspace_id, false);
     result.map_err(protocol_failure)
 }
 
@@ -821,7 +821,7 @@ async fn commit_workspace(
     let commit = git::commit(&workspace.root, &args.message, &args.paths)
         .await
         .map_err(protocol_failure)?;
-    state.workspace_views.changed(&args.workspace_id);
+    state.workspaces.views.changed(&args.workspace_id, false);
     Ok(commit)
 }
 

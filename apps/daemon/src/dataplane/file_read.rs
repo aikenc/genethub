@@ -58,7 +58,7 @@ pub(super) async fn write(stream: &mut ServerStream, services: &PeerServices) ->
     let result = match state.workspaces.resolve(&workspace_id, &path).await {
         Ok(path) if services.admission_valid() => {
             let result = crate::files::write(&path.root, &path.absolute, content);
-            state.workspace_views.changed(&workspace_id);
+            state.workspaces.views.changed(&workspace_id, false);
             result.map(|()| Vec::new()).map_err(crate::router::protocol_failure)
         }
         Ok(_) => return send_error(stream, 401, ErrorCode::Unauthorized, "connection authorization revoked").await,

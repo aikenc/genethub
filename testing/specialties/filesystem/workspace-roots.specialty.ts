@@ -1,4 +1,5 @@
 import { act } from "../../framework/drivers/client.ts";
+import type { FileNode } from "@genehub/proto";
 import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -13,13 +14,14 @@ defineSpecialty(
     title:
       "A saved Agent gains a directory without changing its identity or existing roots",
     oracle:
-      "The public addRoot reply, saved workspace file and file.tree agree; duplicate/invalid requests leave membership unchanged and reopening retains handles",
+      "The public addRoot reply, saved workspace file and already open file tree agree; duplicate/invalid requests leave membership unchanged and reopening retains handles",
     catches: [
       "workspace identity replaced",
       "existing settings lost",
       "duplicate root added",
       "failed addition corrupts saved workspace",
       "root handle changes on reopen",
+      "open file tree never receives confirmed root membership",
     ],
     tags: ["core", "filesystem", "workspace-roots"],
     llm: { default: "none" },
@@ -62,16 +64,28 @@ defineSpecialty(
       if (!plain) throw new Error("plain folder did not open");
       const id = before.id,
         firstHandle = before.folders[0]!.rootHandle;
-      const observer = await t.flows.main.pairDevice(
-        opened.client,
-        opened.daemon,
-        "root-observer",
-      );
+      let watched: FileNode | undefined;
+      const stopWatching = opened.client.watchScope("file-tree", {
+        query: { workspaceId: id, path: null, depth: 1 },
+      }).subscribe(objects => { watched = fileTreeFromSync(objects); });
       try {
-        const addedByDevice = await act(observer.client, "workspace.addRoot", {workspaceId:id,root:second});
-        t.assertions.assert(Boolean(addedByDevice), "complete paired device cannot add a root");
+        await t.tools.waitUntil(() => watched?.children?.length === 1, 5000);
+        const observer = await t.flows.main.pairDevice(
+          opened.client, opened.daemon, "root-observer",
+        );
+        try {
+          const addedByDevice = await act(observer.client, "workspace.addRoot", { workspaceId: id, root: second });
+          if (!addedByDevice) throw new Error("complete paired device cannot add a root");
+          const newHandle = addedByDevice.folders[1]?.rootHandle;
+          await t.tools.waitUntil(
+            () => watched?.children?.some(folder => folder.path === newHandle) ?? false,
+            5000,
+          );
+        } finally {
+          observer.client.close();
+        }
       } finally {
-        observer.client.close();
+        stopWatching();
       }
       const added = await act(opened.client, "workspace.addRoot", { workspaceId: id, root: second });
       if (!added)
