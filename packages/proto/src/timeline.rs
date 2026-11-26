@@ -80,6 +80,31 @@ pub enum ToolCallDetail {
     Unknown { raw: Value },
 }
 
+// Match the two input slots and primary output once for both update paths.
+macro_rules! tool_text {
+    ($detail:expr) => {
+        match $detail {
+            ToolCallDetail::Overview {
+                overview,
+                input,
+                output,
+                ..
+            } => [Some(overview), Some(input), Some(output)],
+            ToolCallDetail::Shell {
+                command, output, ..
+            } => [Some(command), None, Some(output)],
+            ToolCallDetail::Read { path, content, .. }
+            | ToolCallDetail::Write { path, content } => [Some(path), None, Some(content)],
+            ToolCallDetail::Edit { path, diff } => [Some(path), None, Some(diff)],
+            ToolCallDetail::Fetch { url, summary } => [Some(url), None, Some(summary)],
+            ToolCallDetail::Search { query, .. } => [Some(query), None, None],
+            ToolCallDetail::Plan { .. }
+            | ToolCallDetail::SubAgent { .. }
+            | ToolCallDetail::Unknown { .. } => [None, None, None],
+        }
+    };
+}
+
 impl ToolCallDetail {
     /// Fills empty fields from a previous version of the same call.
     ///
@@ -100,122 +125,49 @@ impl ToolCallDetail {
             {
                 let output = std::mem::take(output);
                 *self = previous.clone();
-                if !output.is_empty() {
-                    self.set_primary_output(output);
+                if let [_, _, Some(slot)] = tool_text!(&mut *self) {
+                    if !output.is_empty() {
+                        *slot = output;
+                    }
                 }
                 return;
             }
         }
 
+        if std::mem::discriminant(self) != std::mem::discriminant(previous) {
+            return;
+        }
+        for (field, prior) in tool_text!(&mut *self).into_iter().zip(tool_text!(previous)) {
+            if let (Some(field), Some(prior)) = (field, prior) {
+                retain_text(field, prior);
+            }
+        }
         match (self, previous) {
             (
+                Self::Overview { tool_kind, .. },
                 Self::Overview {
-                    tool_kind,
-                    overview,
-                    input,
-                    output,
+                    tool_kind: prev, ..
                 },
-                Self::Overview {
-                    tool_kind: prev_kind,
-                    overview: prev_overview,
-                    input: prev_input,
-                    output: prev_output,
-                },
-            ) => {
-                if *tool_kind == ToolKind::Other {
-                    *tool_kind = *prev_kind;
-                }
-                retain_text(overview, prev_overview);
-                retain_text(input, prev_input);
-                retain_text(output, prev_output);
+            ) if *tool_kind == ToolKind::Other => {
+                *tool_kind = *prev;
             }
             (
+                Self::Shell { exit_code, .. },
                 Self::Shell {
-                    command,
-                    output,
-                    exit_code,
+                    exit_code: prev, ..
                 },
-                Self::Shell {
-                    command: prev_command,
-                    output: prev_output,
-                    exit_code: prev_exit,
-                },
-            ) => {
-                retain_text(command, prev_command);
-                retain_text(output, prev_output);
-                *exit_code = exit_code.or(*prev_exit);
-            }
+            ) => *exit_code = exit_code.or(*prev),
             (
+                Self::Read { truncated, .. },
                 Self::Read {
-                    path,
-                    content,
-                    truncated,
+                    truncated: prev, ..
                 },
-                Self::Read {
-                    path: prev_path,
-                    content: prev_content,
-                    truncated: prev_truncated,
-                },
-            ) => {
-                retain_text(path, prev_path);
-                retain_text(content, prev_content);
-                *truncated |= *prev_truncated;
+            ) => *truncated |= *prev,
+            (Self::Search { matches, .. }, Self::Search { matches: prev, .. })
+                if matches.is_empty() =>
+            {
+                matches.clone_from(prev)
             }
-            (
-                Self::Edit { path, diff },
-                Self::Edit {
-                    path: prev_path,
-                    diff: prev_diff,
-                },
-            )
-            | (
-                Self::Write {
-                    path,
-                    content: diff,
-                },
-                Self::Write {
-                    path: prev_path,
-                    content: prev_diff,
-                },
-            )
-            | (
-                Self::Fetch {
-                    url: path,
-                    summary: diff,
-                },
-                Self::Fetch {
-                    url: prev_path,
-                    summary: prev_diff,
-                },
-            ) => {
-                retain_text(path, prev_path);
-                retain_text(diff, prev_diff);
-            }
-            (
-                Self::Search { query, matches },
-                Self::Search {
-                    query: prev_query,
-                    matches: prev_matches,
-                },
-            ) => {
-                retain_text(query, prev_query);
-                if matches.is_empty() {
-                    matches.clone_from(prev_matches);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Replaces the field that holds this variant's result payload.
-    fn set_primary_output(&mut self, output: String) {
-        match self {
-            Self::Overview { output: slot, .. }
-            | Self::Shell { output: slot, .. }
-            | Self::Read { content: slot, .. }
-            | Self::Edit { diff: slot, .. }
-            | Self::Write { content: slot, .. }
-            | Self::Fetch { summary: slot, .. } => *slot = output,
             _ => {}
         }
     }
@@ -599,6 +551,44 @@ mod tests {
                 );
             }
             _ => panic!("expected tool"),
+        }
+    }
+
+    #[test]
+    fn output_only_completion_keeps_the_typed_inputs_and_flags() {
+        use serde_json::json;
+        for (prior, output_field) in [
+            (
+                json!({"kind": "shell", "command": "echo ok", "output": "old", "exitCode": 0}),
+                "output",
+            ),
+            (
+                json!({"kind": "read", "path": "readme.md", "content": "old", "truncated": true}),
+                "content",
+            ),
+            (
+                json!({"kind": "edit", "path": "readme.md", "diff": "old"}),
+                "diff",
+            ),
+            (
+                json!({"kind": "write", "path": "readme.md", "content": "old"}),
+                "content",
+            ),
+            (
+                json!({"kind": "fetch", "url": "https://example.invalid", "summary": "old"}),
+                "summary",
+            ),
+        ] {
+            let mut next = ToolCallDetail::Overview {
+                tool_kind: ToolKind::Other,
+                overview: String::new(),
+                input: String::new(),
+                output: "completed".into(),
+            };
+            next.fill_from(&serde_json::from_value(prior.clone()).unwrap());
+            let mut expected = prior;
+            expected[output_field] = json!("completed");
+            assert_eq!(serde_json::to_value(next).unwrap(), expected);
         }
     }
 
