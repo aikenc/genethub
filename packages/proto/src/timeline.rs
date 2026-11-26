@@ -445,101 +445,36 @@ impl TimelineItem {
         )
     }
 
-    /// First sighting records start; a terminal status records finish. Never
-    /// overwrites a time the adapter or an earlier stamp already set.
-    pub fn stamp_tool_times(&mut self, now: i64) {
-        let TimelineItem::ToolCall {
-            status,
-            started_at_ms,
-            finished_at_ms,
-            ..
-        } = self
-        else {
-            return;
-        };
-        if started_at_ms.is_none() {
-            *started_at_ms = Some(now);
-        }
-        if Self::is_terminal_tool(*status) && finished_at_ms.is_none() {
-            let start = started_at_ms.unwrap_or(now);
-            *finished_at_ms = Some(now.max(start));
-        }
-    }
-
-    pub fn preserve_tool_times(&mut self, previous: &TimelineItem) {
-        let TimelineItem::ToolCall {
-            started_at_ms: prev_start,
-            finished_at_ms: prev_end,
-            ..
-        } = previous
-        else {
-            return;
-        };
-        let TimelineItem::ToolCall {
-            started_at_ms,
-            finished_at_ms,
-            ..
-        } = self
-        else {
-            return;
-        };
-        *started_at_ms = earlier_ms(*started_at_ms, *prev_start);
-        *finished_at_ms = earlier_ms(*finished_at_ms, *prev_end);
-    }
-
-    /// First sighting records when the daemon received the item. Only the
-    /// trunk-tracked variants without tool timestamps carry the field.
-    pub fn stamp_received_at(&mut self, now: i64) {
+    /// Preserve the first observation when a live item is replaced or settled.
+    pub fn observe_times(&mut self, previous: Option<&Self>, now: i64) {
         match self {
-            TimelineItem::AssistantMessage { received_at_ms, .. }
-            | TimelineItem::Reasoning { received_at_ms, .. }
-            | TimelineItem::Compaction { received_at_ms, .. }
-                if received_at_ms.is_none() =>
-            {
-                *received_at_ms = Some(now);
+            Self::ToolCall { status, started_at_ms, finished_at_ms, .. } => {
+                if let Some(Self::ToolCall { started_at_ms: start, finished_at_ms: end, .. }) = previous {
+                    *started_at_ms = earlier_ms(*started_at_ms, *start);
+                    *finished_at_ms = earlier_ms(*finished_at_ms, *end);
+                }
+                let start = *started_at_ms.get_or_insert(now);
+                if Self::is_terminal_tool(*status) {
+                    finished_at_ms.get_or_insert(now.max(start));
+                }
+            }
+            Self::AssistantMessage { received_at_ms, .. }
+            | Self::Reasoning { received_at_ms, .. }
+            | Self::Compaction { received_at_ms, .. } if received_at_ms.is_none() => {
+                *received_at_ms = Some(previous.and_then(Self::received_at_ms).unwrap_or(now));
             }
             _ => {}
         }
     }
 
-    /// A replacement item keeps the first sighting's receive time; only a
-    /// genuinely new sighting stamps `now`.
-    pub fn inherit_and_stamp_received_at(&mut self, previous: Option<&TimelineItem>, now: i64) {
-        let previous_at = previous.and_then(TimelineItem::received_at_ms);
-        if let Some(slot) = self.received_at_ms_mut() {
-            if slot.is_none() {
-                *slot = previous_at.or(Some(now));
-            }
-        }
-    }
-
-    /// The receive time shared by the timestamped non-tool variants.
+    /// The first observation shared by the timestamped non-tool variants.
     pub fn received_at_ms(&self) -> Option<i64> {
         match self {
-            TimelineItem::AssistantMessage { received_at_ms, .. }
-            | TimelineItem::Reasoning { received_at_ms, .. }
-            | TimelineItem::Compaction { received_at_ms, .. } => *received_at_ms,
+            Self::AssistantMessage { received_at_ms, .. }
+            | Self::Reasoning { received_at_ms, .. }
+            | Self::Compaction { received_at_ms, .. } => *received_at_ms,
             _ => None,
         }
-    }
-
-    fn received_at_ms_mut(&mut self) -> Option<&mut Option<i64>> {
-        match self {
-            TimelineItem::AssistantMessage { received_at_ms, .. }
-            | TimelineItem::Reasoning { received_at_ms, .. }
-            | TimelineItem::Compaction { received_at_ms, .. } => Some(received_at_ms),
-            _ => None,
-        }
-    }
-
-    /// Carry times from the in-memory item, then stamp any still-missing
-    /// start/finish. A completed replacement must inherit the first sighting
-    /// before `now` is written, or live elapsed collapses to zero.
-    pub fn inherit_and_stamp_tool_times(&mut self, previous: Option<&TimelineItem>, now: i64) {
-        if let Some(previous) = previous {
-            self.preserve_tool_times(previous);
-        }
-        self.stamp_tool_times(now);
     }
 
     /// Merges a replacement tool call with the item it replaces.
@@ -621,7 +556,7 @@ mod tests {
     fn a_terminal_replacement_keeps_the_first_start() {
         let running = tool(ToolStatus::Running, Some(1_000), None);
         let mut done = tool(ToolStatus::Ok, None, None);
-        done.inherit_and_stamp_tool_times(Some(&running), 21_000);
+        done.observe_times(Some(&running), 21_000);
         assert_eq!(times(&done), (Some(1_000), Some(21_000)));
     }
 
@@ -629,7 +564,7 @@ mod tests {
     fn a_restamped_terminal_item_does_not_win_over_the_first_start() {
         let running = tool(ToolStatus::Running, Some(1_000), None);
         let mut done = tool(ToolStatus::Ok, Some(21_000), Some(21_000));
-        done.inherit_and_stamp_tool_times(Some(&running), 21_000);
+        done.observe_times(Some(&running), 21_000);
         assert_eq!(times(&done), (Some(1_000), Some(21_000)));
     }
 

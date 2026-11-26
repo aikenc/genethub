@@ -6702,9 +6702,7 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
             let mut items = live.items.lock().await;
             let previous = items.get(item.id()).map(Arc::as_ref);
             item.merge_tool_update(previous);
-            let observed_at = now_ms();
-            item.inherit_and_stamp_tool_times(previous, observed_at);
-            item.inherit_and_stamp_received_at(previous, observed_at);
+            item.observe_times(previous, now_ms());
             items.append(item.id().into(), Arc::new(item.clone()));
             // Dropped explicitly, not just left to fall out of scope at the
             // end of this match arm: `record_round_item` can re-lock
@@ -6728,8 +6726,8 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
             };
             let item = Arc::make_mut(item);
             apply_item_delta(item, delta);
-            if matches!(delta, ItemDelta::ToolStatus { .. }) {
-                item.stamp_tool_times(now_ms());
+            if matches!(delta, ItemDelta::ToolStatus { .. }) && matches!(item, TimelineItem::ToolCall { .. }) {
+                item.observe_times(None, now_ms());
             }
             // Released before the write, which locks `items` itself to read
             // the narrative back: `tokio::sync::Mutex` is not reentrant.
