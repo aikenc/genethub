@@ -5,7 +5,7 @@ import { confirmationFixture, fixtureTimeline } from "../fixtures/timeline";
 import { normalizeAgentPreferences, resolveTagRoute } from "./capability-preferences";
 import { fixtureAgentInventory, publishWorkspaceFixture, setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
 import { fixtureCatalogSnapshots, fixtureSessionPage } from "../protocol/fake-socket";
-import type { AgentInfo, AgentSelectionPreferences, RoundLayer, RoundTrunk, SessionSnapshot, SessionSummary, WorkspaceInfo } from "@genehub/proto";
+import type { AgentInfo, AgentSelectionPreferences, RoundLayer, RoundTrunk, SessionAgentTarget, SessionSnapshot, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Client } from "../protocol/client";
@@ -1394,7 +1394,7 @@ describe("opening a new conversation", () => {
     setWorkbenchFixture({ client: recording, sessions: [], activeWorkspaceId: "w1" });
     useWorkbench.getState().newSession("w1", "genet");
 
-    await useWorkbench.getState().setTags(["Max", "私有"]);
+    await useWorkbench.getState().setAgentTarget({ agentId: "genet", runtimeValues: {} }, ["Max", "私有"]);
     await useWorkbench.getState().send("hello");
 
     expect(sent).toContainEqual({
@@ -1473,14 +1473,17 @@ describe("opening a new conversation", () => {
  * waiting for it before the radio the finger is on moves.
  */
 describe("switching a runtime axis mid-conversation", () => {
+  const pick = (choice: Partial<SessionAgentTarget>) =>
+    useWorkbench.getState().setAgentTarget({ agentId: SESSION.agentId, runtimeValues: {}, ...choice }, []);
+
+  const watchScope = () => ({ snapshot: () => undefined, subscribe: () => () => {} });
+
   function held() {
     let settle: (() => void) | null = null;
     const client = {
-      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
-      act: () =>
-        new Promise((resolve) => {
-          settle = () => resolve(null);
-        }),
+      watchScope,
+      act: (name: string) => name !== "session.configure" ? Promise.resolve(null) :
+        new Promise((resolve) => { settle = () => resolve(null); }),
     } as unknown as Client;
     setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: "s1" });
     return { release: () => settle?.() };
@@ -1489,7 +1492,7 @@ describe("switching a runtime axis mid-conversation", () => {
   it("shows the new level before the machine has answered", async () => {
     const { release } = held();
 
-    const sent = useWorkbench.getState().setEffort("high");
+    const sent = pick({ effortId: "high" });
     expect(timelineOf(useWorkbench.getState()).effortId).toBe("high");
 
     release();
@@ -1499,6 +1502,7 @@ describe("switching a runtime axis mid-conversation", () => {
 
   it("puts the old one back when the machine refuses", async () => {
     const client = {
+      watchScope,
       act: () => Promise.reject(new Error("agent rejected the mode")),
     } as unknown as Client;
     setWorkbenchFixture({
@@ -1508,18 +1512,18 @@ describe("switching a runtime axis mid-conversation", () => {
       sessionTimelines: { s1: { ...emptyTimeline(), modeId: "read-only" } },
     });
 
-    await useWorkbench.getState().setMode("full-access");
+    await pick({ modeId: "full-access" });
 
     expect(timelineOf(useWorkbench.getState()).modeId).toBe("read-only");
     expect(useWorkbench.getState().notice).toBe("agent rejected the mode");
   });
 
-  it("leaves a later choice alone when an earlier one fails", async () => {
+  async function refuseEarlierEffort(earlier: string, refuseLatest = false) {
     const outcomes: Array<(value: unknown) => void> = [];
     const rejects: Array<(reason: Error) => void> = [];
     const client = {
-      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
-      act: () =>
+      watchScope,
+      act: (name: string) => name !== "session.configure" ? Promise.resolve(null) :
         new Promise((resolve, reject) => {
           outcomes.push(resolve);
           rejects.push(reject);
@@ -1527,21 +1531,28 @@ describe("switching a runtime axis mid-conversation", () => {
     } as unknown as Client;
     setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: "s1" });
 
-    const first = useWorkbench.getState().setEffort("low");
-    const second = useWorkbench.getState().setEffort("high");
+    const first = pick({ effortId: earlier });
+    const second = pick({ effortId: "high" });
     rejects[0]!(new Error("too slow"));
     await first;
-    outcomes[1]!(null);
+    if (refuseLatest) rejects[1]!(new Error("too high"));
+    else outcomes[1]!(null);
     await second;
 
-    expect(timelineOf(useWorkbench.getState()).effortId).toBe("high");
-  });
+    expect(timelineOf(useWorkbench.getState()).effortId).toBe(refuseLatest ? null : "high");
+  }
+
+  it("leaves a later choice alone when an earlier one fails", () => refuseEarlierEffort("medium"));
+
+  it("does not undo a newer pick of the same value", () => refuseEarlierEffort("high"));
+
+  it("restores the confirmed effort when both overlapping picks are refused", () => refuseEarlierEffort("medium", true));
 
   it("ignores a delayed refusal after switching to another source", async () => {
     let refuse!: (reason: Error) => void;
-    const source = { act: () => new Promise((_resolve, reject) => { refuse = reject; }) } as unknown as Client;
+    const source = { watchScope, act: () => new Promise((_resolve, reject) => { refuse = reject; }) } as unknown as Client;
     setWorkbenchFixture({ client: source, sessions: [SESSION], activeSessionId: "s1" });
-    const changing = useWorkbench.getState().setEffort("high");
+    const changing = pick({ effortId: "high" });
     useWorkbench.setState({ client: {} as Client, notice: null });
     refuse(new Error("first daemon refused"));
     await changing;
@@ -1552,13 +1563,14 @@ describe("switching a runtime axis mid-conversation", () => {
   it("rolls back a refused runtime change in its original warm tab", async () => {
     let reject!: (error: Error) => void;
     const response = new Promise((_, fail) => { reject = fail; });
-    const client = { act: () => response } as unknown as Client;
-    useWorkbench.setState({
+    const client = { watchScope, act: () => response } as unknown as Client;
+    setWorkbenchFixture({
       client,
+      sessions: [SESSION],
       activeSessionId: "s1",
       sessionTimelines: { s1: { ...emptyTimeline(), modeId: "read-only" } },
     });
-    const change = useWorkbench.getState().setMode("full-access");
+    const change = pick({ modeId: "full-access" });
     expect(timelineOf(useWorkbench.getState()).modeId).toBe("full-access");
     useWorkbench.setState({ activeSessionId: "s2" });
     reject(new Error("mode refused"));
@@ -1570,7 +1582,7 @@ describe("switching a runtime axis mid-conversation", () => {
   it("switches a generic runtime axis optimistically with opaque ids", async () => {
     const calls: unknown[] = [];
     const client = {
-      watchScope: () => ({ snapshot: () => undefined, subscribe: () => () => {} }),
+      watchScope,
       act: async (type: string, payload: unknown) => {
         calls.push({ type, payload });
         return null;
@@ -1578,7 +1590,7 @@ describe("switching a runtime axis mid-conversation", () => {
     } as unknown as Client;
     setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: "s1" });
 
-    await useWorkbench.getState().setRuntimeAxis("fast", "max");
+    await pick({ runtimeValues: { fast: "max" } });
 
     expect(timelineOf(useWorkbench.getState()).runtimeValues).toEqual({ fast: "max" });
     expect(calls).toContainEqual({
@@ -1594,8 +1606,8 @@ describe("switching a runtime axis mid-conversation", () => {
         args.axisId === "speed" ? new Promise((_resolve, refuse) => { reject = refuse; }) : Promise.resolve(null)),
     } as unknown as Client;
     setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: "s1" });
-    const failed = useWorkbench.getState().setRuntimeAxis("speed", "fast");
-    await useWorkbench.getState().setRuntimeAxis("detail", "full");
+    const failed = pick({ runtimeValues: { speed: "fast" } });
+    await pick({ runtimeValues: { detail: "full" } });
     expect(timelineOf(useWorkbench.getState()).runtimeValues).toEqual({ speed: "fast", detail: "full" });
 
     reject(new Error("speed refused"));
@@ -1776,7 +1788,7 @@ describe("machine-global model selection", () => {
     setAgentFixtureState({ agents: [claude, codex], client });
     useWorkbench.getState().newSession("w1");
 
-    await useWorkbench.getState().setTags(["Flash"]);
+    await useWorkbench.getState().setAgentTarget({ agentId: "claude", modelId: "opus", runtimeValues: {} }, ["Flash"]);
 
     expect(useWorkbench.getState().draft).toMatchObject({
       tags: ["Flash"],
@@ -1921,7 +1933,7 @@ describe("machine-global model selection", () => {
       draft: null,
     });
 
-    await useWorkbench.getState().setTags(["Flash"]);
+    await useWorkbench.getState().setAgentTarget({ agentId: "claude", runtimeValues: {} }, ["Flash"]);
 
     expect(useWorkbench.getState().activeSessionId).toBe("s1");
     expect(useWorkbench.getState().draft).toBeNull();
@@ -2011,6 +2023,7 @@ describe("machine-global model selection", () => {
         agentId: "codex",
         modelId: "gpt-5.7",
         effortId: "high",
+        fast: true,
         runtimeValues: { verbosity: "brief" },
       },
       ["Pro"],
@@ -2022,6 +2035,7 @@ describe("machine-global model selection", () => {
     expect(calls.filter(request => request.type === "session.configure").map(request => request.payload)).toEqual([
       { sessionId: "s1", modelId: "gpt-5.7" },
       { sessionId: "s1", effortId: "high" },
+      { sessionId: "s1", fast: true },
       { sessionId: "s1", axisId: "verbosity", valueId: "brief" },
     ]);
     const preferencesWrites = calls.filter(request => request.type === "settings.setAgentPreferences");
@@ -2030,6 +2044,7 @@ describe("machine-global model selection", () => {
     expect(timelineOf(useWorkbench.getState())).toMatchObject({
       modelId: "gpt-5.7",
       effortId: "high",
+      fast: true,
       runtimeValues: { verbosity: "brief" },
     });
   });

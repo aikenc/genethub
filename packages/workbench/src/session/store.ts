@@ -4,7 +4,6 @@ import type {
   AgentSpaceOperation,
   AgentInfo,
   AgentRequestOutcome,
-  AgentRuntimePreference,
   AgentSelectionPreferences,
   Attachment,
   ForkDestination,
@@ -443,15 +442,9 @@ interface WorkbenchState {
   /** Imports one expiring candidate and opens the resulting GeneHub session. */
   importSessionCandidate(workspaceId: string, candidateId: string): Promise<boolean>;
   interrupt(): Promise<void>;
-  setModel(modelId: string): Promise<void>;
   setAgentTarget(target: SessionAgentTarget, filterTags: string[]): Promise<void>;
-  setTags(tags: string[]): Promise<void>;
   /** Resolves true once the machine has stored the preferences; false when it refused (the error is already shown). */
   setAgentPreferences(preferences: AgentSelectionPreferences): Promise<boolean>;
-  setMode(modeId: string): Promise<void>;
-  setEffort(effortId: string): Promise<void>;
-  setFast(fast: boolean): Promise<void>;
-  setRuntimeAxis(axisId: string, valueId: string): Promise<void>;
   answerPermission(outcome: PermissionOutcome): Promise<void>;
   /**
    * Re-probes every Agent. Opening the picker after an install, or finishing a
@@ -1262,8 +1255,6 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     );
   },
 
-  setModel: modelId => configureRuntime(get, set, { field: "modelId", value: modelId }),
-
   async setAgentTarget(target, filterTags) {
     const state = get();
     const preferences = preferencesFor(state);
@@ -1282,16 +1273,21 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     if (!sessionId) return;
     const session = readSessions(state).find(entry => entry.id === sessionId);
     if (session?.agentId === target.agentId && (target.modelId != null || session.modelId == null)) {
-      // Native controls still run in order. Save the complete machine preference once.
-      const current = () => activeStore().getState().client === state.client && get().activeSessionId === sessionId;
-      for (const key of ["modelId", "modeId", "effortId"] as const) {
-        const value = target[key];
-        if (!current()) return;
-        if (value != null && value !== session[key]) await configureRuntime(get, set, { field: key, value }, false);
+      // Model changes can alter the controls offered by the running Agent.
+      const instance = state.client?.identity?.daemonInstanceId;
+      const current = () => activeStore().getState().client === state.client &&
+        state.client?.identity?.daemonInstanceId === instance && get().activeSessionId === sessionId;
+      const choices: RuntimeChoice[] = [];
+      for (const field of ["modelId", "modeId", "effortId"] as const) {
+        const value = target[field];
+        if (value != null && value !== session[field]) choices.push({ field, value });
       }
-      for (const [axisId, valueId] of Object.entries(runtime.runtimeValues)) {
-        if (!current()) return;
-        if (session.runtimeValues?.[axisId] !== valueId) await configureRuntime(get, set, { axisId, value: valueId }, false);
+      if (fast != null && fast !== Boolean(session.fast)) choices.push({ field: "fast", value: fast });
+      for (const [axisId, value] of Object.entries(runtime.runtimeValues)) {
+        if (session.runtimeValues?.[axisId] !== value) choices.push({ axisId, value });
+      }
+      for (const choice of choices) {
+        if (!current() || !await configureRuntime(get, set, sessionId, choice)) return;
       }
       if (current()) await get().setAgentPreferences(remembered);
       return;
@@ -1301,16 +1297,6 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     );
     if (!summary || get().client !== state.client) return;
     await get().setAgentPreferences(remembered);
-  },
-
-  async setTags(input) {
-    const state = get();
-    const preferences = preferencesFor(state);
-    const tags = normalizeGroupedTags(input, preferences).slice(0, 4);
-    if (state.draft) {
-      onDraft(get, set, { tags });
-    }
-    await get().setAgentPreferences(withSelectedTags(preferences, tags));
   },
 
   async setAgentPreferences(preferences) {
@@ -1337,12 +1323,6 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
       set({ preferenceEdit: beforeEdit });
     return reply !== undefined;
   },
-
-  setMode: modeId => configureRuntime(get, set, { field: "modeId", value: modeId }),
-  setEffort: effortId => configureRuntime(get, set, { field: "effortId", value: effortId }),
-  setFast: fast => configureRuntime(get, set, { field: "fast", value: fast }),
-
-  setRuntimeAxis: (axisId, valueId) => configureRuntime(get, set, { axisId, value: valueId }),
 
   async renameSession(sessionId, title) {
     title = title.trim();
@@ -2001,69 +1981,56 @@ function onDraft(get: () => WorkbenchState, set: Setter, change: Partial<Draft>)
   set({ draft: next });
 }
 
-type RuntimeField = "modelId" | "modeId" | "effortId" | "fast";
 type RuntimeChoice =
-  | { field: Exclude<RuntimeField, "fast">; value: string | null }
-  | { field: "fast"; value: boolean | null }
+  | { field: "modelId" | "modeId" | "effortId"; value: string }
+  | { field: "fast"; value: boolean }
   | { axisId: string; value: string };
 
-/** The confirmed summary settles both built-in fields and advertised runtime axes. */
+type RuntimeValue = RuntimeChoice["value"] | null | undefined;
+const runtimeChanges = new WeakMap<Client, Map<string, { latest: symbol; confirmed: RuntimeValue }>>();
+
+/** Optimistic controls settle against the action and the confirmed summary. */
 async function configureRuntime(
-  get: () => WorkbenchState, set: Setter, choice: RuntimeChoice, remember = true,
-): Promise<void> {
-  const { activeSessionId: sessionId, client, draft } = get();
+  get: () => WorkbenchState, set: Setter, sessionId: string, choice: RuntimeChoice,
+): Promise<boolean> {
+  const client = get().client;
+  if (!client) return false;
   const { value } = choice;
-  const preferences = "axisId" in choice ? { runtimeValues: { [choice.axisId]: choice.value } } : { [choice.field]: value };
+  const instance = client.identity?.daemonInstanceId;
+  const key = JSON.stringify([instance, sessionId, "axisId" in choice, "axisId" in choice ? choice.axisId : choice.field]);
+  const pending = runtimeChanges.get(client) ?? new Map();
+  runtimeChanges.set(client, pending);
   const read = (timeline: TimelineState) => "axisId" in choice ? timeline.runtimeValues[choice.axisId] : timeline[choice.field];
-  const write = ({ runtimeValues }: Pick<TimelineState, "runtimeValues">, next: typeof value | undefined) =>
+  const write = (timeline: TimelineState, next: RuntimeValue) =>
     "axisId" in choice
-      ? { runtimeValues: typeof next === "string" ? { ...runtimeValues, [choice.axisId]: next } : omit(runtimeValues, choice.axisId) }
+      ? { runtimeValues: typeof next === "string"
+        ? { ...timeline.runtimeValues, [choice.axisId]: next } : omit(timeline.runtimeValues, choice.axisId) }
       : { [choice.field]: next };
-
-  if (!sessionId) {
-    if (!draft) return;
-    onDraft(get, set, write(draft, value));
-  } else {
-    const before = read(timelineOf(get(), sessionId));
-    patchTimeline(sessionId, set, timeline => write(timeline, value));
-    const request = "axisId" in choice ? { sessionId, axisId: choice.axisId, valueId: choice.value }
-      : { sessionId, [choice.field]: value } as ActionArgs<"session.configure">;
-    try {
-      await require_(client).act("session.configure", request);
-      const state = get();
-      if (state.client !== client || state.activeSessionId !== sessionId || read(timelineOf(state, sessionId)) !== value) return;
-    } catch (error) {
-      const state = get();
-      if (state.client !== client) return;
-      const current = state.sessionTimelines[sessionId];
-      if (current && read(current) === value) patchTimeline(sessionId, set, timeline => write(timeline, before));
+  const attempt = Symbol();
+  const field = pending.get(key) ?? { confirmed: read(timelineOf(get(), sessionId)), latest: attempt };
+  field.latest = attempt;
+  pending.set(key, field);
+  const ownsSource = () => get().client === client && client.identity?.daemonInstanceId === instance;
+  const owns = () => field.latest === attempt && ownsSource();
+  patchTimeline(sessionId, set, timeline => write(timeline, value));
+  const request = "axisId" in choice ? { sessionId, axisId: choice.axisId, valueId: choice.value }
+    : { sessionId, [choice.field]: value } as ActionArgs<"session.configure">;
+  try {
+    await client.act("session.configure", request);
+    if (ownsSource()) field.confirmed = value;
+    return owns();
+  } catch (error) {
+    if (owns()) {
+      const current = get().sessionTimelines[sessionId];
+      if (current && read(current) === value) {
+        patchTimeline(sessionId, set, timeline => write(timeline, field.confirmed));
+      }
       reportError(set, error);
-      return;
     }
+    return false;
+  } finally {
+    if (field.latest === attempt) pending.delete(key);
   }
-  if (remember && !("field" in choice && choice.field === "modelId")) await rememberMachineRuntime(get, preferences);
-}
-
-/** Persists compact runtime choices once for the whole machine. */
-function rememberMachineRuntime(
-  get: () => WorkbenchState,
-  change: Partial<AgentRuntimePreference>,
-): Promise<void> {
-  const state = get();
-  // Do not manufacture and write a partial machine configuration while the
-  // initial settings request is still in flight. The picker is unavailable in
-  // that state in the real UI, and preserving the daemon-owned value is safer
-  // than replacing it with defaults derived from an incomplete catalog.
-  if (!state.preferenceEdit && !state.client?.watchScope("settings").snapshot()) return Promise.resolve();
-  const session = readSessions(state).find((entry) => entry.id === state.activeSessionId);
-  const agentId = session?.agentId ?? state.draft?.agentId ?? null;
-  if (!agentId) return Promise.resolve();
-  const preferences = withRuntimePreference(
-    preferencesFor(state),
-    agentId,
-    change,
-  );
-  return state.setAgentPreferences(preferences).then(() => undefined);
 }
 
 /** The most recently touched of a set, or null. */
