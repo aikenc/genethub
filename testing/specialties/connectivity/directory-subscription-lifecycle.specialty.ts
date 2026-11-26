@@ -99,10 +99,18 @@ defineSpecialty({
       socketFactory: url => { const ws = new WebSocket(url); ws.once("close", () => closes++); return ws as unknown as WebSocketLike; },
     });
     directory = new MachineSummaryDirectory(pool);
-    await directory.refresh();
-    await t.tools.waitUntil(() => closes > 0, 3000);
+    const firstTarget = targets[0]!;
+    const initial = await directory.refresh({ sourceIds: new Set([firstTarget.id]) });
+    const page = initial.sources[0];
+    t.assertions.assert(page?.state === "partial" && Boolean(page.nextCursor),
+      `initial source did not publish a continuation (state ${page?.state}, rows ${page?.sessions.length})`);
+    // Retire this specific observer through normal foreground selection.
+    // Scheduling both candidates in one sweep leaves the eviction order to setup speed.
+    const other = await pool.acquire(targets[1]!, { foreground: true });
+    other.release();
+    await t.tools.waitUntil(() => closes > 0 && directory!.value.sources[0]?.cached === true, 3000);
     const before = directory.value.sources[0]!;
-    t.assertions.assert(before.cached === true && before.state === "partial" && Boolean(before.nextCursor), "capacity retirement precondition missing");
+    t.assertions.assert(before.state === "partial" && Boolean(before.nextCursor), "retired source lost its dated continuation");
     const retiredRefreshing = Boolean(before.refreshing);
     const oldRevision = before.catalogRevision!;
     const added = await t.flows.main.createBuiltinSession(nodes[0]!.client, nodes[0]!.workspaceId);
