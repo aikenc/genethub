@@ -4918,14 +4918,11 @@ impl Live {
     /// references are dropped. What stays behind is one summary line per
     /// closed trunk, which is what the round layer pages over.
     async fn finish_trunk(&self, finished_at_ms: Option<i64>) {
-        let Some((summary, written)) = self.write_current_trunk(finished_at_ms).await else {
-            return;
-        };
-        // Advance the round even after a write error: holding old items would
-        // lose them on the next close and refusing to advance wedges the round.
-        if let Err(error) = written {
-            let session = self.meta.lock().await.id.clone();
-            tracing::error!(index = summary.index, %session, %error, "could not write closed trunk");
+        match self.write_current_trunk(finished_at_ms).await {
+            Ok(false) => return,
+            // This path has already advanced the partition builder.
+            Err(error) => tracing::error!(error = %format_args!("{error:#}"), "could not write closed trunk"),
+            Ok(true) => {}
         }
         let ids = {
             let mut open = self.open_trunk.lock().await;
@@ -5018,35 +5015,20 @@ impl Live {
         }
     }
 
-    /// Write either a checkpoint or a final revision of the same trunk.
-    async fn write_current_trunk(
-        &self,
-        finished_at_ms: Option<i64>,
-    ) -> Option<(genehub_proto::RoundTrunkSummary, Result<()>)> {
+    /// Confirm either a checkpoint or the final revision of the same trunk.
+    async fn write_current_trunk(&self, finished_at_ms: Option<i64>) -> Result<bool> {
         let (ord, round_id) = {
             let active = self.active_round.lock().await;
-            let round = active.as_ref()?;
+            let Some(round) = active.as_ref() else { return Ok(false); };
             (round.record.ord, round.record.round_id.clone())
         };
-        let (trunk, hints) = self.project_open_trunk(&round_id, finished_at_ms, true).await?;
+        let Some((trunk, hints)) = self.project_open_trunk(&round_id, finished_at_ms, true).await else {
+            return Ok(false);
+        };
         let key = self.meta.lock().await.catalog_ref();
-        let written = self.store.write_trunk_for_round(
-            &key.workspace_id,
-            &key.id,
-            ord,
-            Some(&round_id),
-            &hints,
-            &trunk,
-        );
-        Some((trunk.summary, written))
-    }
-
-    /// Keep tool bodies available after a crash without closing the trunk.
-    async fn persist_open_trunk(&self) {
-        if let Some((_, Err(error))) = self.write_current_trunk(None).await {
-            let session = self.meta.lock().await.id.clone();
-            tracing::warn!(%session, %error, "could not persist the open trunk");
-        }
+        self.store.write_trunk_for_round(&key.workspace_id, &key.id, ord, Some(&round_id), &hints, &trunk)
+            .with_context(|| format!("writing trunk {} of session {}", trunk.summary.index, key.id))?;
+        Ok(true)
     }
 
     /// Rewrites the open trunk at most every thirty seconds.
@@ -5064,7 +5046,9 @@ impl Live {
             })
             .is_ok()
         {
-            self.persist_open_trunk().await;
+            if let Err(error) = self.write_current_trunk(None).await {
+                tracing::warn!(error = %format_args!("{error:#}"), "could not persist the open trunk");
+            }
         }
     }
 
@@ -6796,7 +6780,7 @@ async fn flush_turn(live: &Live, close_marker: bool) -> Result<()> {
         meta = live.meta.lock().await;
     } else {
         let settled = live.turn_narrative(&ids).await;
-        live.persist_open_trunk().await;
+        live.write_current_trunk(None).await?;
         store.append_chat_items(&workspace_id, &session_id, &settled)?;
         live.turn_items.lock().await.retain(|id| !ids.contains(id));
         meta = live.meta.lock().await;
@@ -10531,6 +10515,31 @@ mod tests {
         let written = store.load_chat("w1", "s1").unwrap().items;
         assert_eq!(written.len(), 1, "the prompt was persisted on arrival");
         assert_eq!(written[0].id(), "a");
+    }
+
+    #[tokio::test]
+    async fn an_open_trunk_failure_preserves_the_turn_until_the_save_retries() {
+        let (live, _root) = live_session(meta());
+        let store = &live.store;
+        store.save_meta(&meta()).unwrap();
+        live.begin_round(None, "t", "u0").await;
+        for item in [tool_call("call", "test"), item("a", "answer")] {
+            let _ = apply(&live, SessionEvent::Item { item, turn_id: "t".into() }).await;
+        }
+        let path = store.session_dir("w1", "s1").unwrap().join("rounds/r-000/t-0000.jsonl");
+        crate::config::fail_next_private_save(&path);
+        assert!(flush_turn(&live, true).await.is_err());
+        assert!(!live.turn_items.lock().await.is_empty());
+        assert!(store.load_chat("w1", "s1").unwrap().items.is_empty());
+        assert!(store.load_trunk_index("w1", "s1", 0).unwrap().is_empty());
+
+        flush_turn(&live, true).await.unwrap();
+        assert!(live.turn_items.lock().await.is_empty());
+        assert_eq!(store.load_chat("w1", "s1").unwrap().items[0].id(), "a");
+        let summaries = store.load_trunk_index("w1", "s1", 0).unwrap();
+        assert_eq!(summaries.len(), 1);
+        let durable = store.load_trunk("w1", "s1", 0, &summaries[0]).unwrap();
+        assert!(durable.batches.iter().flat_map(|batch| &batch.blobs).any(|blob| blob.item_id == "call"));
     }
 
     #[tokio::test]
