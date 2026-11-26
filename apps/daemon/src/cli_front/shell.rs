@@ -26,6 +26,8 @@ use std::collections::{BTreeMap, VecDeque};
 use genehub_proto::{ShellFrame, ShellRunRequest};
 use serde_json::json;
 
+use crate::dataplane::exec::MAX_STDIN_BYTES;
+
 use super::output::{self, CliFailure};
 use super::query;
 use super::rpc::Rpc;
@@ -41,11 +43,6 @@ use super::{EXIT_FAILED, EXIT_OK};
 /// the middle — the beginning says what was run and the end says what went
 /// wrong, and it is the middle that is filler.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
-
-/// The most standard input that can be handed over in one request. Matches
-/// what the machine will accept, so that too much is refused here with an
-/// explanation rather than there as a broken stream.
-const MAX_STDIN_BYTES: usize = 1024 * 1024;
 
 pub async fn shell(args: &[String], selection: &Selection) -> i32 {
     let result = async {

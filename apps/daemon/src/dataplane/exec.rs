@@ -47,7 +47,7 @@ const SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
 /// — and far short of the point where sending input through a request stops
 /// being the sensible way to hand a command its data. Past this, write a file
 /// and name it.
-const MAX_STDIN_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_STDIN_BYTES: usize = 1024 * 1024;
 
 pub(crate) struct Started {
     pub frames: mpsc::Receiver<ShellFrame>,
