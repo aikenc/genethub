@@ -42,8 +42,7 @@ export function useAgentActivities() {
   return useMemo(() => ({ sessions: loaded ? sessions : undefined, agents: catalog?.activityComplete ? summarize(catalog.sessions, catalog) : null, complete, error: error || !ready }), [sessions, catalog, complete, loaded, error, ready]);
 }
 
-export function useAgentActivity(workspaceId: string) {
-  const snapshot = useAgentActivities();
+export function agentActivity(snapshot: ReturnType<typeof useAgentActivities>, workspaceId: string) {
   const activity = snapshot.agents?.get(workspaceId) ?? (snapshot.complete ? noSessions : undefined);
   return { ...activity, partial: !snapshot.complete, error: snapshot.error };
 }

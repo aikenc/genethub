@@ -19,11 +19,7 @@ export function isSystemStarted(session: SessionSummary): boolean {
 
 /** The default session view shows human front conversations only: a project
  * root Space, and not a session another session started. */
-export function isDefaultConversationSession(
-  session: SessionSummary,
-  workspaces: WorkspaceInfo[],
-): boolean {
-  const workspace = workspaces.find((candidate) => candidate.id === session.workspaceId);
+export function isDefaultConversationSession(session: SessionSummary, workspace?: WorkspaceInfo): boolean {
   return workspace !== undefined && !workspace.agentSpace?.parentWorkspaceId && !isSystemStarted(session);
 }
 export function matchesConversation(
@@ -36,7 +32,7 @@ export function matchesConversation(
   // A session another session started carries SYSTEM_STARTED_LABEL and is internal too.
   const child = Boolean(
     workspace?.agentSpace?.parentWorkspaceId ||
-    session.labels?.includes(SYSTEM_STARTED_LABEL),
+    isSystemStarted(session),
   );
   const needsAttention = ["waiting", "failed"].includes(session.status);
   // Primary scope preserves actionable internal sessions; explicit child scope still selects children only.

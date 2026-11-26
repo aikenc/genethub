@@ -11,7 +11,7 @@ import { pointCheckedAt } from "../workspace/directory";
 import { catalogUnavailable, useCatalog, useWorkbench } from "../session/store";
 import { orderSessions } from "../session/session-order";
 import { relativeTime } from "../ui/relativeTime";
-import { useAgentActivity } from "../workspace/useAgentActivity";
+import type { agentActivity } from "../workspace/useAgentActivity";
 import { AgentDetailsEnvironment } from "../workspace/AgentDetails";
 import { AgentAvatar } from "../workspace/AgentAvatar";
 import { SessionStatusIcon } from "./SessionStatusIcon";
@@ -22,6 +22,7 @@ type ListedSession = SessionSummary & { unread: boolean };
 /** Every workspace, with its conversations under it. */
 export function WorkspaceRow({
   workspace,
+  activity,
   breadcrumb,
   relationAnomaly,
   active,
@@ -41,6 +42,7 @@ export function WorkspaceRow({
   onExpand?(): void;
   childCount?: number;
   workspace: WorkspaceInfo;
+  activity: ReturnType<typeof agentActivity>;
   breadcrumb: string;
   relationAnomaly: boolean;
   active: boolean;
@@ -49,7 +51,6 @@ export function WorkspaceRow({
   children: ReactNode;
 }) {
   const environment = useContext(AgentDetailsEnvironment);
-  const activity = useAgentActivity(workspace.id);
   const terminated = workspace.terminatedAtMs !== undefined;
   if (pick) {
     return (

@@ -10,7 +10,7 @@ import { hasCurrentWork, matchesAttention } from "../session/attention";
 import { initialListViews, patchListView, projectFrontTime, projectSearchMatches, type ListViewState, type ListViews } from "../session/project-view";
 import { isDefaultConversationSession } from "../session/conversationFilters";
 import { sessionPinned, useSessionPreferences } from "../session/session-preferences";
-import { orderSessionRows, splitPinnedSessions } from "../session/session-order";
+import { orderSessionRows, sessionLatest as latest, splitPinnedSessions } from "../session/session-order";
 import { SessionActivityIcons, SessionStatusIcon } from "../shell/SessionStatusIcon";
 import { AgentAvatar } from "../workspace/AgentAvatar";
 import { projectPinned, useProjectPreferences } from "../workspace/project-preferences";
@@ -21,7 +21,21 @@ import { relativeTime } from "../ui/relativeTime";
 import { WorkspaceDetailsDialog } from "../workspace/WorkspaceDetailsDialog";
 import { MachineFilter, machineReady as fresh, machineStateLabel as stateLabel } from "./MachineFilter";
 
-const latest = (s: SessionSummary) => s.messagePreview?.atMs ?? s.updatedAtMs;
+const workspaceSessions = new WeakMap<SessionSummary[], Map<string, SessionSummary[]>>();
+function sessionsIn(row: MachineSummary | undefined, workspaceId: string): readonly SessionSummary[] {
+  if (!row) return [];
+  let groups = workspaceSessions.get(row.sessions);
+  if (!groups) {
+    groups = new Map();
+    for (const session of row.sessions) {
+      const group = groups.get(session.workspaceId);
+      if (group) group.push(session);
+      else groups.set(session.workspaceId, [session]);
+    }
+    workspaceSessions.set(row.sessions, groups);
+  }
+  return groups.get(workspaceId) ?? [];
+}
 
 /** A shared directory is a navigation surface, never a change to the active execution target. */
 /** `apply` removes projects or (un)archives sessions; the others are project-only. */
@@ -58,7 +72,8 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   const [refreshing, setRefreshing] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState("");
   const [managing, setManaging] = useState(false), [selection, setSelection] = useState(new Set<string>());
   const [confirming, setConfirming] = useState<false | BatchAction>(false), [options, setOptions] = useState(false);
-  const [pinnedClosed, setPinnedClosed] = useState(false), [sessionsPinnedClosed, setSessionsPinnedClosed] = useState(false);
+  const [closedPinned, setClosedPinned] = useState({ projects: false, sessions: false });
+  const pinnedClosed = closedPinned[section];
   const [expandedProjects, setExpandedProjects] = useState(new Set<string>());
   const [catalogVersion, setCatalogVersion] = useState(0);
   // A project's rank is captured once per catalogue refresh; paging older
@@ -151,7 +166,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   const q = query.trim().toLocaleLowerCase(), narrowed = Boolean(q || filter !== "all");
   const matches = (row: MachineSummary, s: SessionSummary) => {
     const workspace = buildAgentSpaceTree(row.workspaces).byId.get(s.workspaceId);
-    return (Boolean(s.archived) === includeArchived || !includeArchived && hasCurrentWork(s)) && `${s.title} ${s.description ?? ""} ${workspace?.name ?? ""}`.toLocaleLowerCase().includes(q)
+    return isDefaultConversationSession(s, workspace) && (Boolean(s.archived) === includeArchived || !includeArchived && hasCurrentWork(s)) && `${s.title} ${s.description ?? ""} ${workspace?.name ?? ""}`.toLocaleLowerCase().includes(q)
       && matchesAttention(s, filter, hasUnreadReply(row.target.deviceHandle ?? row.target.id, s));
   };
   const rowFor = (id: string) => memberSource(sources, id);
@@ -165,19 +180,20 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
       const key = keyOf(row.target,workspace.id);
       const children = workspaceMembers(sources,row,workspace,{ tree });
       const visibleChildren = children.filter(child => !machineId || child.row?.target.id === machineId);
-      const front = row.sessions.filter(s => s.workspaceId === workspace.id);
-      const allSessions = [...front,...children.flatMap(child => child.row?.sessions.filter(s => s.workspaceId === child.workspaceId) ?? [])];
-      const searchFields = { name: workspace.name, root: workspace.root,
-        memberNames: children.map(child => child.name),
-        sessionTexts: allSessions.map(s => `${s.title} ${s.description ?? ""}`) };
-      return {row,workspace,key,children:visibleChildren,allChildren:children,allSessions,searchFields,frontAt:projectFrontTime(front),
+      const front = sessionsIn(row, workspace.id);
+      const allSessions = section === "projects" ? [...front, ...children.flatMap(child => sessionsIn(child.row, child.workspaceId))] : [];
+      const matchesProject = section !== "projects" || !q || projectSearchMatches(q, {
+        name: workspace.name, root: workspace.root, memberNames: children.map(child => child.name),
+        sessionTexts: allSessions.map(s => `${s.title} ${s.description ?? ""}`),
+      });
+      return {row,workspace,key,children:visibleChildren,allChildren:children,allSessions,matchesProject,frontAt:projectFrontTime(front),
         partial:children.some(child => !child.workspace || !child.row?.activityComplete) || !row.activityComplete,
         stale:Boolean(row.cached) || !fresh(row) || children.some(child => !child.row || child.row.cached || !fresh(child.row)),
         machineCount:new Set([row.target.id,...children.map(child => child.row?.target.id ?? child.key)]).size,
         pinned:projectPinned(row.target.deviceHandle ?? row.target.id,workspace.id) };
     });
   }).filter(g => (!machineId || g.row.target.id === machineId || g.children.length > 0)
-    && (section !== "projects" || projectSearchMatches(q, g.searchFields))
+    && g.matchesProject
     && (section !== "projects" || projectFilter === "all" || (projectFilter === "builtin" ? g.workspace.builtin : g.allChildren.length > 0)));
   if (rankCache.current.version !== catalogVersion) rankCache.current = { version: catalogVersion, times: {} };
   for (const g of groups) {
@@ -186,8 +202,9 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     }
   }
   const times = rankCache.current.times;
-  const orderedGroups = [...groups].sort((a,b) => (times[b.key] ?? 0) - (times[a.key] ?? 0)
-    || a.workspace.name.localeCompare(b.workspace.name));
+  const orderedGroups = section === "projects" ? groups.sort((a,b) => (times[b.key] ?? 0) - (times[a.key] ?? 0)
+    || a.workspace.name.localeCompare(b.workspace.name)) : [];
+  const { pinned: pinnedProjects, normal: ordinaryProjects } = splitPinnedSessions(orderedGroups, group => group.pinned);
   const toggleProject = (g: typeof orderedGroups[number]) => {
     setExpandedProjects(old => {
       const next = new Set(old);
@@ -215,9 +232,8 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   }, [preferredKey, refresh, sharedDirectory]);
   // The session view is flat: each row keeps its own rank. Projects and
   // machines are row metadata, never a grouping or sorting unit.
-  const sessionRows = orderSessionRows(selectedSources.flatMap(row => row.sessions
-    .filter(s => isDefaultConversationSession(s, row.workspaces) && matches(row, s))
-    .map(session => ({row, session}))));
+  const sessionRows = section === "sessions" ? orderSessionRows(selectedSources.flatMap(row => row.sessions
+    .filter(session => matches(row, session)).map(session => ({row, session})))) : [];
   const { pinned: pinnedRows, normal: normalRows } = splitPinnedSessions(
     sessionRows,
     ({row,session}) => sessionPinned(row.target.deviceHandle ?? row.target.id, session.id),
@@ -318,7 +334,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
       </div>
       {expanded && members.length > 0 && <ul aria-label={`${g.workspace.name} 成员`} className="ml-4 border-l border-line/40 pl-2">
         {members.map(space => {
-          const sessions = space.row?.sessions.filter(item => item.workspaceId === space.workspaceId) ?? [];
+          const sessions = sessionsIn(space.row, space.workspaceId);
           const available = Boolean(space.row && space.workspace);
           return <li key={space.key}>
             <button type="button" disabled={!available} aria-label={`打开成员 ${space.name}`}
@@ -335,6 +351,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
       </ul>}
     </section>;
   };
+  const pinnedCount = section === "projects" ? pinnedProjects.length : pinnedRows.length;
   const changeArchived = () => {
     if (lock.current || refreshLock.current) return;
     patchView({ includeArchived: !includeArchived }); setOptions(false);
@@ -371,27 +388,21 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     </ListHeader>
     <ListScroll label={section === "projects" ? "项目列表滚动区域" : "会话滚动区域"}>
       {!sources.length && <p role="status" className="p-4 text-sm text-muted">正在读取机器目录…</p>}
+      {pinnedCount > 0 && <section aria-label={section === "projects" ? "置顶项目" : "置顶会话"} className="mb-2 overflow-hidden rounded-lg border border-line/40 bg-raised/40">
+        <button type="button" aria-expanded={!pinnedClosed} className="flex min-h-9 w-full items-center gap-1.5 px-2 text-left text-[11px] text-muted transition-colors hover:bg-raised/60" onClick={() => { setClosedPinned(old => ({ ...old, [section]: !old[section] })); setSelection(new Set()); }}>
+          <ChevronDown size={13} className={`shrink-0 transition-transform ${pinnedClosed ? "-rotate-90" : ""}`} />
+          <Pin size={12} aria-hidden className="shrink-0 text-accent" />
+          <span className="min-w-0 flex-1">置顶</span>
+          <span className="shrink-0 text-faint">{pinnedCount}</span>
+        </button>
+        {!pinnedClosed && (section === "projects"
+          ? <div className="p-1 pt-0">{pinnedProjects.map(projectRow)}</div>
+          : <ul aria-label="置顶会话" className="p-1 pt-0">{pinnedRows.map(({row,session}) => rowButton(row,session))}</ul>)}
+      </section>}
       {section === "projects" ? <>
-        {orderedGroups.some(g => g.pinned) && <section aria-label="置顶项目" className="mb-2 overflow-hidden rounded-lg border border-line/40 bg-raised/40">
-          <button type="button" aria-expanded={!pinnedClosed} className="flex min-h-9 w-full items-center gap-1.5 px-2 text-left text-[11px] text-muted transition-colors hover:bg-raised/60" onClick={() => { setPinnedClosed(!pinnedClosed); setSelection(new Set()); }}>
-            <ChevronDown size={13} className={`shrink-0 transition-transform ${pinnedClosed ? "-rotate-90" : ""}`} />
-            <Pin size={12} aria-hidden className="shrink-0 text-accent" />
-            <span className="min-w-0 flex-1">置顶</span>
-            <span className="shrink-0 text-faint">{orderedGroups.filter(g => g.pinned).length}</span>
-          </button>
-          {!pinnedClosed && <div className="p-1 pt-0">{orderedGroups.filter(g => g.pinned).map(projectRow)}</div>}
-        </section>}
-        {orderedGroups.some(g => !g.pinned) && <p className="px-2 pb-1 pt-2 text-[11px] text-faint">项目</p>}{orderedGroups.filter(g => !g.pinned).map(projectRow)}
+        {ordinaryProjects.length > 0 && <p className="px-2 pb-1 pt-2 text-[11px] text-faint">项目</p>}
+        {ordinaryProjects.map(projectRow)}
       </> : <>
-        {pinnedRows.length > 0 && <section aria-label="置顶会话" className="mb-2 overflow-hidden rounded-lg border border-line/40 bg-raised/40">
-          <button type="button" aria-expanded={!sessionsPinnedClosed} className="flex min-h-9 w-full items-center gap-1.5 px-2 text-left text-[11px] text-muted transition-colors hover:bg-raised/60" onClick={() => { setSessionsPinnedClosed(!sessionsPinnedClosed); setSelection(new Set()); }}>
-            <ChevronDown size={13} className={`shrink-0 transition-transform ${sessionsPinnedClosed ? "-rotate-90" : ""}`} />
-            <Pin size={12} aria-hidden className="shrink-0 text-accent" />
-            <span className="min-w-0 flex-1">置顶</span>
-            <span className="shrink-0 text-faint">{pinnedRows.length}</span>
-          </button>
-          {!sessionsPinnedClosed && <ul aria-label="置顶会话" className="p-1 pt-0">{pinnedRows.map(({row,session}) => rowButton(row,session))}</ul>}
-        </section>}
         <ul aria-label="最近会话">{normalRows.map(({row,session}) => rowButton(row,session))}</ul>
         {!sessionRows.length && sources.some(fresh) && <p className="p-5 text-center text-sm text-muted">{narrowed || includeArchived ? "没有匹配的会话" : "从一个项目开始会话"}</p>}
       </>}

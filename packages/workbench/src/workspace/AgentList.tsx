@@ -5,9 +5,8 @@ import {
   buildAgentSpaceTree,
   type AgentSpaceTreeNode,
 } from "./agent-space-tree";
-import { useAgentActivities } from "./useAgentActivity";
+import { agentActivity, useAgentActivities } from "./useAgentActivity";
 
-export type ListDensity = "auto" | "comfortable" | "compact";
 /** Shared contact list and new-conversation picker. Expanding never selects an Agent. */
 export function AgentList({
   workspaces,
@@ -15,7 +14,7 @@ export function AgentList({
   selectedId,
   onPick,
   query = "",
-  density = "auto",
+  density,
   deviceName = "",
   rootIds,
   memberIds,
@@ -29,7 +28,7 @@ export function AgentList({
   selectedId?: string | null;
   onPick(id: string): void;
   query?: string;
-  density?: ListDensity;
+  density: "comfortable" | "compact";
   deviceName?: string;
   /** Selection rows: same project list, without session activity or management. */
   pick?: boolean;
@@ -51,21 +50,12 @@ export function AgentList({
     ...node.children.flatMap(matching),
   ];
   const allRoots = [...tree.roots, ...tree.anomalies];
-  const roots = rootIds
-    ? allRoots
-        .flatMap(matching)
-        .filter((node) => rootIds.includes(node.workspace.id))
-    : allRoots;
-  const flatSearch = Boolean(query.trim() || memberIds);
-  const visible = flatSearch
-    ? roots
-        .flatMap(matching)
-        .filter((n) => (!memberIds || memberIds.includes(n.workspace.id)) &&
-          `${n.workspace.name} ${n.breadcrumb}`
-            .toLowerCase()
-            .includes(query.trim().toLowerCase()),
-        )
-    : roots;
+  const roots = rootIds ? allRoots.flatMap(matching).filter(node => rootIds.includes(node.workspace.id)) : allRoots;
+  const term = query.trim().toLowerCase();
+  const flatSearch = Boolean(term || memberIds);
+  const visible = flatSearch ? roots.flatMap(matching).filter(({ workspace, breadcrumb }) =>
+    (!memberIds || memberIds.includes(workspace.id)) && `${workspace.name} ${breadcrumb}`.toLowerCase().includes(term),
+  ) : roots;
   const row = (node: AgentSpaceTreeNode): ReactNode => {
     const hasChildren = !flatSearch && node.children.length > 0;
     const isExpanded = expanded.has(node.workspace.id);
@@ -73,6 +63,7 @@ export function AgentList({
       <WorkspaceRow
         key={node.workspace.id}
         workspace={node.workspace}
+        activity={agentActivity(activity, node.workspace.id)}
         breadcrumb={node.breadcrumb}
         relationAnomaly={tree.anomalies.includes(node)}
         active={selectedId === node.workspace.id}
