@@ -896,10 +896,9 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
 
     let detailConfirmed = false;
     const installSelection = (summary: SessionSummary, revision: unknown, instance?: string, snapshot?: TimelineSnapshot) => {
-      if (!ownsSelection()) return false;
-      const previous = readSessions(get()).find(entry => entry.id === sessionId && entry.workspaceId === summary?.workspaceId);
-      const confirmed = summary?.id === sessionId && instance === client.identity?.daemonInstanceId &&
-        (confirmSessionObservation(client, summary, revision) ?? !detailConfirmed);
+      if (!ownsSelection() || summary?.id !== sessionId || instance !== client.identity?.daemonInstanceId) return false;
+      const previous = readSessions(get()).find(entry => entry.id === sessionId && entry.workspaceId === summary.workspaceId);
+      const confirmed = confirmSessionObservation(client, summary, revision) ?? !detailConfirmed;
       if (!ownsSelection() || !confirmed && !snapshot) return false;
 
       const prior = timelineOf(get(), sessionId);

@@ -101,6 +101,30 @@ beforeEach(() => {
 });
 
 describe("selected Workbench source", () => {
+  it.each([
+    ["s1", "old-daemon"],
+    ["another-session", "current-daemon"],
+  ])("rejects an initial history snapshot for %s from %s", async (id, snapshotSource) => {
+    let reply!: (value: TimelineSnapshot) => void;
+    const transport = {
+      identity: { machineId: "machine", daemonInstanceId: "old-daemon" },
+      stream: () => new Promise<TimelineSnapshot>(resolve => { reply = resolve; }),
+    };
+    const client = transport as unknown as Client;
+    setWorkbenchFixture({ client, connection: "ready", sessions: [SESSION] });
+    const pending = useWorkbench.getState().selectSession(SESSION.id);
+    transport.identity.daemonInstanceId = "current-daemon";
+    const round = {
+      roundId: "unconfirmed", startedAtMs: 1, endedAtMs: 2, outcome: "completed" as const, trunkCount: 0,
+    };
+    reply({
+      seq: 0, summary: { ...SESSION, id }, items: [], pendingPermissions: [],
+      rounds: [round], source: snapshotSource,
+    });
+    await pending;
+    expect(historyFor(client, SESSION.id).rounds).toEqual([]);
+  });
+
   it("observes the owning store directly and ignores off-screen source updates", async () => {
     const source = () => {
       let onState: (state: Client["connectionState"]) => void = () => {};
@@ -2171,7 +2195,7 @@ describe("renaming and deleting a conversation", () => {
   it("names an untitled session when a forward is parked, before anything is sent", async () => {
     const untitled = { ...SESSION, id: "s-new", title: undefined };
     const published = { ...untitled, title: "转发自「给我编写一个小游戏来体验」" };
-    const client = stubClient();
+    const client = stubClient(untitled);
     const action = vi.fn(async () => {
       client.publishSummary(published);
       return null;
