@@ -40,14 +40,6 @@ pub(super) fn reserved() -> &'static std::collections::BTreeSet<&'static str> {
     })
 }
 
-pub fn routing(command: &str) -> Routing {
-    super::query::command_metadata(command).map_or(Routing::LocalOnly, |metadata| metadata.routing)
-}
-
-pub fn accepts_cwd(command: &str) -> bool {
-    super::query::command_metadata(command).is_some_and(|metadata| metadata.cwd)
-}
-
 /// The canonical dotted name for an argument list, used to look up routing and
 /// to name the command in errors.
 ///
@@ -88,8 +80,9 @@ pub fn enforce(selection: &Selection, command: Option<&str>) -> Result<(), CliFa
     let Some(command) = command else {
         return Ok(());
     };
+    let metadata = super::generic::command_metadata(command);
     if selection.machine.is_some() {
-        match routing(command) {
+        match metadata.as_ref().map_or(Routing::LocalOnly, |entry| entry.routing) {
             Routing::Static => {
                 return Err(not_routable(
                     command,
@@ -109,7 +102,7 @@ pub fn enforce(selection: &Selection, command: Option<&str>) -> Result<(), CliFa
             Routing::Routable => {}
         }
     }
-    if selection.cwd.is_some() && !accepts_cwd(command) {
+    if selection.cwd.is_some() && !metadata.is_some_and(|entry| entry.cwd) {
         return Err(CliFailure::invalid_args(format!(
             "{command} has no working directory; --cwd applies to commands that run something"
         )));

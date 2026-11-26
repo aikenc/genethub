@@ -10,11 +10,10 @@ use genehub_proto::{
 };
 use serde_json::{json, Value};
 
-pub(super) use super::generic::command_metadata;
-use super::generic::{command_names, command_synopsis, CommandMetadata};
+use super::generic::{command_metadata, command_names, command_synopsis, CommandMetadata};
 use super::output::{self, CliFailure, CLI_SCHEMA};
 use super::rpc::{ConnectError, Refusal, Rpc, RpcError};
-use super::target::{self, Routing, Selection};
+use super::target::{Routing, Selection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Query {
@@ -175,15 +174,8 @@ async fn execute(
         Query::Capabilities => Ok(("capabilities", capabilities_data())),
         Query::Context => {
             let rpc = connect_selected(selection).await?;
-            let mut value = context_data(rpc.hello(), selection.machine.as_deref());
-            let authority = rpc
-                .read_object("caller.authority", None)
-                .await
-                .map_err(rpc_error)?;
-            value["principal"] = json!({"type":authority["principalType"],
-                "sessionId":authority["sessionId"], "providerOperations":authority["providerOperations"]});
-            value["authority"] = authority;
-            Ok(("context", value))
+            let authority = rpc.read_object("caller.authority", None).await.map_err(rpc_error)?;
+            Ok(("context", context_data(rpc.hello(), selection.machine.as_deref(), authority)))
         }
         Query::SessionList(args) => session_list(args, selection)
             .await
@@ -498,18 +490,18 @@ async fn connect_target(selection: &Selection, dedicated: bool) -> Result<std::s
     }
 }
 
-fn context_data(hello: &HelloResult, machine: Option<&str>) -> Value {
+fn context_data(hello: &HelloResult, machine: Option<&str>, authority: Value) -> Value {
     // A mutually authenticated Hello withholds the machine's public identity,
     // because proving the shared credential already settled who answered and
     // repeating it would only tell an eavesdropper. So when a machine was
     // named, that name is the honest answer for what this resolved to.
-    let (machine_id, machine_name) = match machine {
-        Some(id) => (id.to_string(), String::new()),
-        None => (hello.machine_id.clone(), hello.machine_name.clone()),
-    };
+    let (machine_id, machine_name) =
+        machine.map_or((hello.machine_id.as_str(), hello.machine_name.as_str()), |id| (id, ""));
     json!({
         "source": if machine.is_some() { "remoteDaemon" } else { "localDaemon" },
-        "principal": {"type": if machine.is_some() { "pairedDevice" } else { "localUser" }},
+        "principal": {"type": authority["principalType"], "sessionId": authority["sessionId"],
+            "providerOperations": authority["providerOperations"]},
+        "authority": authority,
         "defaultWorkspaceId": null,
         "workspaceSelection": "explicitOnly",
         "remoteExec": true,
@@ -596,7 +588,7 @@ fn capabilities_data() -> Value {
         },
         "workingDirectory": {
             "flag": "--cwd",
-            "supportedBy": command_names().iter().filter(|name| target::accepts_cwd(name))
+            "supportedBy": command_names().iter().filter(|name| command_metadata(name).is_some_and(|command| command.cwd))
                 .collect::<Vec<_>>(),
             "inferred": false,
         },
@@ -628,7 +620,7 @@ fn command_schema(name: &str) -> Value {
     let mut schema = command_summary(name, &metadata);
     schema["synopsis"] = json!(metadata.synopsis);
     schema["inputSchema"] =
-        with_selectors(name, run_selection_schema(name, metadata.input_schema()));
+        with_selectors(&metadata, run_selection_schema(name, metadata.input_schema()));
     schema["outputSchema"] = output_schema(name, metadata.streams());
     schema
 }
@@ -791,33 +783,27 @@ fn nullable_string() -> Value {
 /// mean something. A command that would reject `--machine` at runtime must not
 /// advertise it here, or the map an agent reads once will send it down a path
 /// that always fails.
-fn with_selectors(name: &str, mut input: Value) -> Value {
+fn with_selectors(command: &CommandMetadata, mut input: Value) -> Value {
     let Some(properties) = input.get_mut("properties").and_then(Value::as_object_mut) else {
         return input;
     };
-    if matches!(target::routing(name), Routing::Routable) {
-        // Named for the flag rather than for what it holds, so it cannot
-        // collide with a command whose own subject is a machine id. `genet
-        // machine show m_a --machine m_b` is a coherent thing to type, and a
-        // schema that spelled both of those `machineId` could not say so.
-        properties.insert(
-            "machine".into(),
-            json!({
-                "type": ["string", "null"],
-                "minLength": 1,
-                "description": "--machine; exact id of a paired machine, never a name or a prefix",
-            }),
-        );
-    }
-    if target::accepts_cwd(name) {
-        properties.insert(
-            "cwd".into(),
-            json!({
-                "type": ["string", "null"],
-                "minLength": 1,
-                "description": "--cwd; working directory on the target machine, absolute when --machine is used",
-            }),
-        );
+    for (available, name, description) in [
+        (
+            command.routing == Routing::Routable,
+            "machine",
+            "--machine; exact id of a paired machine, never a name or a prefix",
+        ),
+        (
+            command.cwd,
+            "cwd",
+            "--cwd; working directory on the target machine, absolute when --machine is used",
+        ),
+    ] {
+        if available {
+            let mut selector = nullable_string();
+            selector["description"] = json!(description);
+            properties.insert(name.into(), selector);
+        }
     }
     input
 }
@@ -892,6 +878,7 @@ pub fn rpc_error(error: RpcError) -> CliFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli_front::target;
     use genehub_proto::TransportKind;
 
     fn words(input: &[&str]) -> Vec<String> {
@@ -1209,7 +1196,12 @@ mod tests {
 
     #[test]
     fn context_never_invents_a_workspace_and_says_which_machine_answered() {
-        let data = context_data(&hello(), None);
+        let authority = json!({"principalType":"sessionController","sessionId":"s-origin","providerOperations":true});
+        let data = context_data(&hello(), None, authority.clone());
+        assert_eq!(data["authority"], authority);
+        assert_eq!(data["principal"], json!({
+            "type":"sessionController","sessionId":"s-origin","providerOperations":true
+        }));
         assert_eq!(data["source"], "localDaemon");
         assert_eq!(data["target"]["resolvedFrom"], "loopback");
         assert_eq!(data["defaultWorkspaceId"], Value::Null);
@@ -1220,7 +1212,7 @@ mod tests {
         // identity, so the named machine is the only honest answer for what
         // this resolved to. Reporting the empty string it came back with would
         // read as "nowhere".
-        let routed = context_data(&hello(), Some("m_far"));
+        let routed = context_data(&hello(), Some("m_far"), authority);
         assert_eq!(routed["source"], "remoteDaemon");
         assert_eq!(routed["target"]["machineId"], "m_far");
         assert_eq!(routed["target"]["resolvedFrom"], "--machine");
@@ -1299,7 +1291,7 @@ mod tests {
         assert_eq!(
             command_names()
                 .iter()
-                .filter(|name| target::routing(name) == Routing::Routable)
+                .filter(|name| command_metadata(name).is_some_and(|entry| entry.routing == Routing::Routable))
                 .count(),
             61
         );
