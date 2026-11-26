@@ -566,15 +566,31 @@ pub struct ChatLog {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "camelCase")]
 #[allow(clippy::large_enum_variant)]
-enum ChatRow {
-    Item { item: TimelineItem },
-    Round { round: RoundRecord },
+enum ChatRow<I = TimelineItem, R = RoundRecord> {
+    Item { item: I },
+    Round { round: R },
 }
 
-fn narrative_rows(items: &[TimelineItem]) -> impl Iterator<Item = ChatRow> + '_ {
-    items.iter()
-        .filter(|item| !is_work_item(item))
-        .map(|item| ChatRow::Item { item: item.clone() })
+fn narrative_rows(items: &[TimelineItem]) -> impl Iterator<Item = ChatRow<&TimelineItem, &RoundRecord>> {
+    items.iter().filter(|item| !is_work_item(item)).map(|item| ChatRow::Item { item })
+}
+
+fn write_chat_rows<'a>(
+    mut out: impl Write, rows: impl IntoIterator<Item = ChatRow<&'a TimelineItem, &'a RoundRecord>>,
+) -> Result<()> {
+    for row in rows {
+        writeln!(out, "{}", serde_json::to_string(&row)?)?;
+    }
+    Ok(())
+}
+
+fn replace_history_row<T>(positions: &mut HashMap<String, usize>, rows: &mut Vec<T>, row: T, id: impl Fn(&T) -> &str) {
+    if let Some(&position) = positions.get(id(&row)) {
+        rows[position] = row;
+    } else {
+        positions.insert(id(&row).to_owned(), rows.len());
+        rows.push(row);
+    }
 }
 
 fn open_history_file(path: &Path) -> Result<Option<File>> {
@@ -2726,8 +2742,15 @@ impl Store {
         session_id: &str,
         items: &[TimelineItem],
     ) -> Result<()> {
-        let rows: Vec<_> = narrative_rows(items).collect();
-        self.append_chat_rows(workspace_id, session_id, &rows)
+        self.append_chat_rows(workspace_id, session_id, narrative_rows(items))
+    }
+
+    /// Repair a possible partial append without writing the same durable body twice.
+    pub(super) fn ensure_chat_item(&self, workspace: &str, session: &str, item: &TimelineItem) -> Result<()> {
+        if self.load_chat(workspace, session)?.items.iter().any(|old| old.id() == item.id()) {
+            return Ok(());
+        }
+        self.append_chat_items(workspace, session, std::slice::from_ref(item))
     }
 
     /// Records a round's current state. Called twice per round — once when it
@@ -2741,19 +2764,18 @@ impl Store {
         self.append_chat_rows(
             workspace_id,
             session_id,
-            &[ChatRow::Round {
-                round: record.clone(),
-            }],
+            [ChatRow::Round { round: record }],
         )
     }
 
-    fn append_chat_rows(
+    fn append_chat_rows<'a>(
         &self,
         workspace_id: &str,
         session_id: &str,
-        rows: &[ChatRow],
+        rows: impl IntoIterator<Item = ChatRow<&'a TimelineItem, &'a RoundRecord>>,
     ) -> Result<()> {
-        if rows.is_empty() {
+        let mut rows = rows.into_iter().peekable();
+        if rows.peek().is_none() {
             return Ok(());
         }
         let path = self.session_dir(workspace_id, session_id)?.join("chat.jsonl");
@@ -2767,9 +2789,7 @@ impl Store {
         // Separate a previous interrupted append from this batch. Empty lines
         // are ignored on load; an incomplete JSON row must not swallow a retry.
         writeln!(file)?;
-        for row in rows {
-            writeln!(file, "{}", serde_json::to_string(row)?)?;
-        }
+        write_chat_rows(&mut file, rows)?;
         file.flush()?;
         file.sync_all()?;
         // As with save_private, directory syncing depends on the host OS
@@ -2799,26 +2819,9 @@ impl Store {
                 continue;
             }
             match serde_json::from_str::<ChatRow>(&line) {
-                Ok(ChatRow::Item { item }) => {
-                    // A failed append may have written complete rows before
-                    // returning an error. Retrying preserves one item per id.
-                    match item_positions.get(item.id()) {
-                        Some(&position) => log.items[position] = item,
-                        None => {
-                            item_positions.insert(item.id().to_string(), log.items.len());
-                            log.items.push(item);
-                        }
-                    }
-                }
-                Ok(ChatRow::Round { round }) => {
-                    match round_positions.get(&round.round_id) {
-                        Some(&position) => log.rounds[position] = round,
-                        None => {
-                            round_positions.insert(round.round_id.clone(), log.rounds.len());
-                            log.rounds.push(round);
-                        }
-                    }
-                }
+                // A retry can follow a partial append. Retain one fact per id in original order.
+                Ok(ChatRow::Item { item }) => replace_history_row(&mut item_positions, &mut log.items, item, TimelineItem::id),
+                Ok(ChatRow::Round { round }) => replace_history_row(&mut round_positions, &mut log.rounds, round, |round| &round.round_id),
                 Err(error) => tracing::warn!(
                     "skipping unreadable line {} of {}: {error}",
                     index + 1,
@@ -2863,9 +2866,7 @@ impl Store {
             path.parent().expect("open-turn.jsonl always has a parent"),
         )?;
         let mut body = Vec::new();
-        for row in narrative_rows(items) {
-            writeln!(body, "{}", serde_json::to_string(&row)?)?;
-        }
+        write_chat_rows(&mut body, narrative_rows(items))?;
         crate::config::save_private(&path, &body)
     }
 

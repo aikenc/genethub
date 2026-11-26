@@ -258,16 +258,7 @@ impl SessionManager {
             origin,
         };
         let workspace_id = live.meta.lock().await.workspace_id.clone();
-        // A previous append may have succeeded even when its caller saw an IO error.
-        let chat = self.store.load_chat(&workspace_id, session_id)?;
-        if !chat
-            .items
-            .iter()
-            .any(|existing| existing.id() == message_id)
-        {
-            self.store
-                .append_chat_items(&workspace_id, session_id, std::slice::from_ref(&item))?;
-        }
+        self.store.ensure_chat_item(&workspace_id, session_id, &item)?;
         {
             let mut items = live.items.lock().await;
             if items.get(&message_id).is_none() {

@@ -3781,15 +3781,11 @@ impl SessionManager {
             attachments: Vec::new(),
             origin: None,
         };
-        let meta = live.meta.lock().await.clone();
-        let chat = self.store.load_chat(&meta.workspace_id, &meta.id)?;
-        if !chat.items.iter().any(|old| old.id() == item.id()) {
-            self.store.append_chat_items(
-                &meta.workspace_id,
-                &meta.id,
-                std::slice::from_ref(&item),
-            )?;
-        }
+        let (workspace, session) = {
+            let meta = live.meta.lock().await;
+            (meta.workspace_id.clone(), meta.id.clone())
+        };
+        self.store.ensure_chat_item(&workspace, &session, &item)?;
         let missing = live.items.lock().await.get(item.id()).is_none();
         if missing {
             let event = SessionEvent::Item {
