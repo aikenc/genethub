@@ -13,7 +13,7 @@ defineSpecialty({
   try{
     await stack.page.evaluate(`(async()=>{
       const m=window.mc,identity=m.client.identity;m.client.close();
-      const {MachineConnections}=await m.loadClient();
+      const {MachineConnections}=m.api;
       m.target={id:identity.machineId,deviceHandle:identity.machineId,fingerprint:identity.fingerprint,label:"RTC machine",kind:"remote",online:true};
       m.pool=new MachineConnections({targets:async()=>[m.target],openTarget:async()=>({...await window.connectionInput(),via:"relay",label:"RTC machine"})});
       m.foreground=await m.pool.acquire(m.target,{foreground:true});m.background=await m.pool.acquire(m.target);m.pooled=m.foreground.client;
