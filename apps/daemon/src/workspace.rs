@@ -390,9 +390,7 @@ impl Workspaces {
             .config
             .read()
             .await
-            .workspaces
-            .iter()
-            .filter(|entry| !entry.removed)
+            .registered_workspaces()
             .map(|entry| {
                 let dir = Self::workspace_descriptor_dir(&entry.root, entry.workspace_file.as_deref());
                 (entry.id.clone(), entry.root.clone(), dir.to_owned())
@@ -407,7 +405,7 @@ impl Workspaces {
             if directories.insert(dir.clone()) {
                 crate::space_descriptor::observe_descriptor(
                     &mut self.descriptors.lock().expect("never poisoned"),
-                    dir, now, force, false,
+                    dir, now, force, false, None,
                 );
             }
             if let Some(at) = read_termination(root) {
@@ -462,9 +460,8 @@ impl Workspaces {
             .config
             .read()
             .await
-            .workspaces
-            .iter()
-            .filter(|entry| !entry.removed && entry.root.starts_with(&canonical_root))
+            .registered_workspaces()
+            .filter(|entry| entry.root.starts_with(&canonical_root))
             .map(|entry| (entry.id.clone(), entry.root.clone()))
             .collect();
         let mut missing = Vec::new();
@@ -663,8 +660,7 @@ impl Workspaces {
     pub async fn list(&self) -> Vec<WorkspaceInfo> {
         let config = self.config.read().await;
         let terminations = self.terminations.lock().expect("never poisoned").clone();
-        let mut out: Vec<WorkspaceInfo> = config.workspaces.iter()
-            .filter(|entry| !entry.removed)
+        let mut out: Vec<WorkspaceInfo> = config.registered_workspaces()
             .map(|entry| self.project_workspace(entry, &config, Some(&terminations)))
             .collect();
         drop(config);
@@ -695,13 +691,10 @@ impl Workspaces {
     pub(crate) async fn hook_roster(&self) -> Vec<(String, PathBuf)> {
         let config = self.config.read().await;
         let terminations = self.terminations.lock().expect("never poisoned");
-        config.workspaces.iter()
+        config.registered_workspaces()
             .filter(|entry| {
-                !entry.removed
-                    && (terminations.is_empty()
-                        || !lineage(&config, &entry.id)
-                            .iter()
-                            .any(|(_, root)| terminations.contains_key(root)))
+                terminations.is_empty()
+                    || !lineage(&config, &entry.id).iter().any(|(_, root)| terminations.contains_key(root))
             })
             .map(|entry| (entry.id.clone(), entry.root.clone()))
             .collect()
@@ -760,8 +753,7 @@ impl Workspaces {
         if known == Some((config.workspace_catalog_generation.as_str(), config.workspace_catalog_revision)) {
             return None;
         }
-        let mut workspaces: Vec<CatalogWorkspace> = config.workspaces.iter()
-            .filter(|entry| !entry.removed)
+        let mut workspaces: Vec<CatalogWorkspace> = config.registered_workspaces()
             .map(|entry| CatalogWorkspace {
                 local_workspace_id: entry.id.clone(),
                 reported_name: safe_catalog_name(&entry.name, &entry.id),
@@ -1053,22 +1045,21 @@ impl Workspaces {
                 .filter(|_| source.is_file() && is_space_descriptor_file(&source))
         };
         if let Some(dir) = directory {
+            let mut fallback_folders = Vec::new();
             let descriptor = crate::space_descriptor::observe_descriptor(
                 &mut self.descriptors.lock().expect("never poisoned"),
                 dir,
                 std::time::Instant::now(),
                 true,
                 false,
+                Some(&mut fallback_folders),
             )
             .clone();
             let (name, folders) = match descriptor {
                 Ok(Some(value)) => (name.or(value.name), value.folders),
                 Ok(None) => (name, Vec::new()),
                 // Malformed metadata does not discard usable folder declarations.
-                Err(_) => (
-                    name,
-                    crate::space_descriptor::declared_folders(dir).unwrap_or_default(),
-                ),
+                Err(_) => (name, fallback_folders),
             };
             let candidate =
                 directory_workspace(dir.to_path_buf(), name.clone(), &folders, None).await;
@@ -1082,7 +1073,7 @@ impl Workspaces {
         let candidate = code_workspace(&source)?;
         crate::space_descriptor::observe_descriptor(
             &mut self.descriptors.lock().expect("never poisoned"),
-            &candidate.root, std::time::Instant::now(), true, false,
+            &candidate.root, std::time::Instant::now(), true, false, None,
         );
         Ok((candidate, None))
     }
@@ -1300,7 +1291,7 @@ impl Workspaces {
     /// rest so the sidebar stops listing the same project twice.
     fn collapse_same_directory_projects(&self, config: &mut Config) {
         let mut groups: HashMap<&Path, Vec<&WorkspaceEntry>> = HashMap::new();
-        for entry in config.workspaces.iter().filter(|entry| !entry.removed) {
+        for entry in config.registered_workspaces() {
             groups
                 .entry(project_directory(entry))
                 .or_default()
@@ -2350,6 +2341,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicitly_opening_a_project_keeps_usable_folders_in_an_invalid_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaces = workspaces(dir.path()).await;
+        let root = dir.path().join("project");
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            root.join(crate::space_descriptor::FILE),
+            r#"{"name":42,"folders":[{"path":"nested"}]}"#,
+        )
+        .unwrap();
+
+        let info = spaces.open(&root, None).await.unwrap();
+        assert_eq!(info.folders.len(), 1);
+        assert_eq!(Path::new(&info.folders[0].root), nested.canonicalize().unwrap());
+        let descriptors = spaces.descriptors.lock().unwrap();
+        assert!(descriptors[&root.canonicalize().unwrap()].parsed.is_err());
+    }
+
+    #[tokio::test]
     async fn missing_descriptor_stays_cold_until_the_file_changes() {
         let dir = tempfile::tempdir().unwrap();
         let spaces = workspaces(dir.path()).await;
@@ -2360,7 +2371,7 @@ mod tests {
         let file = root.join(crate::space_descriptor::FILE);
         let observe = |now| {
             crate::space_descriptor::observe_descriptor(
-                &mut spaces.descriptors.lock().unwrap(), &root, now, false, false,
+                &mut spaces.descriptors.lock().unwrap(), &root, now, false, false, None,
             );
         };
         let now = std::time::Instant::now() + DISCOVERY_CADENCE.cold;

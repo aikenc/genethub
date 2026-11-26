@@ -92,7 +92,7 @@ fn relative_to(path: &Path, root: &Path) -> Option<PathBuf> {
 
 pub fn info(config: &Config) -> FileAccessInfo {
     let mut directories = BTreeMap::<String, FileAccessDirectory>::new();
-    for workspace in config.workspaces.iter().filter(|w| !w.removed) {
+    for workspace in config.registered_workspaces() {
         for folder in &workspace.folders {
             let path = display(&folder.root);
             let entry = directories
@@ -186,8 +186,8 @@ pub async fn resolve(
 }
 
 fn resolve_registered(config: &Config, path: PathBuf, scope: Option<&str>) -> Result<ResolvedWorkspacePath> {
-    let registered = config.workspaces.iter()
-        .filter(|workspace| !workspace.removed && scope.is_none_or(|id| workspace.id == id))
+    let registered = config.registered_workspaces()
+        .filter(|workspace| scope.is_none_or(|id| workspace.id == id))
         .flat_map(|workspace| workspace.folders.iter().map(|folder| (&folder.root, Some(&folder.root_handle))));
     let additional = config.file_access.additional_directories.iter()
         .filter(|_| scope.is_none())

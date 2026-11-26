@@ -45,10 +45,14 @@ pub struct Descriptor {
 /// fix when there is one that cannot be used.
 pub fn read(dir: &Path) -> Result<Option<Descriptor>, String> {
     let path = dir.join(FILE);
-    read_descriptor(&path, std::fs::symlink_metadata(&path))
+    read_descriptor(&path, std::fs::symlink_metadata(&path), None)
 }
 
-fn read_descriptor(path: &Path, metadata: std::io::Result<std::fs::Metadata>) -> Parsed {
+fn read_descriptor(
+    path: &Path,
+    metadata: std::io::Result<std::fs::Metadata>,
+    fallback: Option<&mut Vec<serde_json::Value>>,
+) -> Parsed {
     let _work = crate::diagnostics::work::FileScope::new(
         crate::diagnostics::work::FileWork::SpaceDescriptor,
     );
@@ -69,12 +73,16 @@ fn read_descriptor(path: &Path, metadata: std::io::Result<std::fs::Metadata>) ->
     }
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("{FILE} cannot be read: {error}"))?;
-    parse(&text).map(Some)
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("{FILE} is not valid JSON: {error}"))?;
+    let parsed = parse(&value);
+    if let Some(folders) = fallback.filter(|_| parsed.is_err()) {
+        *folders = value.get("folders").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+    }
+    parsed.map(Some)
 }
 
-pub fn parse(text: &str) -> Result<Descriptor, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(text).map_err(|error| format!("{FILE} is not valid JSON: {error}"))?;
+fn parse(value: &serde_json::Value) -> Result<Descriptor, String> {
     let Some(object) = value.as_object() else {
         return Err(format!("{FILE} must be one JSON object"));
     };
@@ -151,20 +159,6 @@ pub fn parse(text: &str) -> Result<Descriptor, String> {
             .cloned()
             .unwrap_or_default(),
     })
-}
-
-/// Raw folders remain usable on explicit open even when unrelated descriptor
-/// metadata is invalid. Normal discovery reuses the already parsed Descriptor.
-pub fn declared_folders(dir: &Path) -> Option<Vec<serde_json::Value>> {
-    let path = dir.join(FILE);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_BYTES {
-        return None;
-    }
-    let value: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
-    let folders = value.get("folders")?.as_array()?;
-    (!folders.is_empty()).then(|| folders.clone())
 }
 
 /// A relative path that stays inside where it is joined: no root, no prefix, no
@@ -303,7 +297,9 @@ pub(crate) fn observe_descriptor<'a>(
     now: Instant,
     force: bool,
     warm: bool,
+    fallback: Option<&mut Vec<serde_json::Value>>,
 ) -> &'a Parsed {
+    let force = force || fallback.is_some();
     if !force && cache.get(dir).is_some_and(|entry| !entry.watch.due(now)) {
         return &cache[dir].parsed;
     }
@@ -322,7 +318,7 @@ pub(crate) fn observe_descriptor<'a>(
         let changed = if reusable {
             false
         } else {
-            let parsed = read_descriptor(&path, metadata);
+            let parsed = read_descriptor(&path, metadata, fallback);
             let changed = !same || entry.parsed != parsed;
             entry.parsed = parsed;
             entry.stamp = stamp;
@@ -332,7 +328,7 @@ pub(crate) fn observe_descriptor<'a>(
             .watch
             .looked(stamp.as_ref(), changed, now, DISCOVERY_CADENCE);
     } else {
-        let parsed = read_descriptor(&path, metadata);
+        let parsed = read_descriptor(&path, metadata, fallback);
         let mut watch = Watch::first(dir, stamp.as_ref(), now, DISCOVERY_CADENCE);
         if warm && (stamp.is_some() || parsed.is_err()) {
             watch.wrote(now, DISCOVERY_CADENCE);
@@ -436,6 +432,7 @@ impl<'a> Pass<'a> {
             self.now,
             self.force,
             self.cache.primed,
+            None,
         )
         .clone()
     }

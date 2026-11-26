@@ -302,6 +302,10 @@ pub(crate) struct LegacyPipeSpaceEntry {
 }
 
 impl Config {
+    pub(crate) fn registered_workspaces(&self) -> impl Iterator<Item = &WorkspaceEntry> {
+        self.workspaces.iter().filter(|entry| !entry.removed)
+    }
+
     pub(crate) fn commit(
         &mut self,
         path: &Path,
