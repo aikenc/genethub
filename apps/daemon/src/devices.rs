@@ -59,11 +59,11 @@ struct Invite {
     expires_at: DateTime<Utc>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Persisted {
+struct Persisted<'a> {
     authority_version: u8,
-    devices: Vec<Device>,
+    devices: &'a [Device],
 }
 
 struct State {
@@ -254,11 +254,7 @@ impl Devices {
             fingerprint: String::new(),
         };
         let id = device.id.clone();
-        state.devices.push(device);
-        if let Err(error) = self.persist(&state) {
-            state.devices.pop();
-            return Err(error);
-        }
+        self.commit_devices(&mut state, |devices| devices.push(device))?;
         state.invites.remove(position);
         Ok((credential, id))
     }
@@ -291,11 +287,7 @@ impl Devices {
         self.remember_nonce(&mut state, &auth.nonce)?;
         let answer = channel_auth::server_proof(&secret, &context, &auth.nonce, server_nonce);
         let key = channel_auth::derive_key(&secret, &context, &auth.nonce, server_nonce);
-        let seen_at = state.devices[position].last_seen_at.replace(Utc::now());
-        if let Err(error) = self.persist(&state) {
-            state.devices[position].last_seen_at = seen_at;
-            return Err(error);
-        }
+        self.commit_devices(&mut state, |devices| devices[position].last_seen_at = Some(Utc::now()))?;
         Ok((device_id, answer, key))
     }
 
@@ -309,11 +301,9 @@ impl Devices {
         else {
             return Ok(false);
         };
-        let removed = state.devices.remove(index);
-        if let Err(error) = self.persist(&state) {
-            state.devices.insert(index, removed);
-            return Err(error);
-        }
+        self.commit_devices(&mut state, |devices| {
+            devices.remove(index);
+        })?;
         Ok(true)
     }
 
@@ -352,18 +342,17 @@ impl Devices {
         Ok(())
     }
 
-    fn persist(&self, state: &State) -> Result<()> {
+    fn commit_devices(&self, state: &mut State, change: impl FnOnce(&mut Vec<Device>)) -> Result<()> {
         if !self.writable {
             anyhow::bail!("devices.json could not be read at startup; refusing to overwrite it");
         }
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let body = serde_json::to_string_pretty(&Persisted {
-            authority_version: 1,
-            devices: state.devices.clone(),
-        })?;
-        self.projection.commit_confirmed(|| crate::config::save_private(&self.path, body.as_bytes()), |_| {})
+        let mut devices = state.devices.clone();
+        change(&mut devices);
+        let body = serde_json::to_vec_pretty(&Persisted { authority_version: 1, devices: &devices })?;
+        self.projection.commit_confirmed(
+            || crate::config::save_private(&self.path, &body),
+            |_| state.devices = devices,
+        )
     }
 }
 
@@ -455,7 +444,7 @@ fn migrate_devices(
         crate::config::save_private(&backup, raw.as_bytes())?;
         let body = serde_json::to_vec_pretty(&Persisted {
             authority_version: 1,
-            devices: devices.clone(),
+            devices: &devices,
         })?;
         crate::config::save_private(path, &body)?;
         tracing::info!(
