@@ -230,81 +230,54 @@ async fn fetch_status(rpc: &Rpc) -> Result<HubStatus, String> {
 
 /// Frozen stdout shape for `hub login` / `hub link` (`genethub-cli.md` §4.1).
 fn login_payload(status: &HubStatus, claim: Option<&HubClaim>) -> serde_json::Value {
+    let (state, hub_url) = match status {
+        HubStatus::Unpaired => ("unpaired", None),
+        HubStatus::Pairing { hub_url, .. } => ("pairing", Some(hub_url.as_str())),
+        HubStatus::Paired { hub_url, .. } => ("paired", Some(hub_url.as_str())),
+        HubStatus::Failed { hub_url, .. } => ("failed", Some(hub_url.as_str())),
+    };
     if let Some(claim) = claim {
-        let hub_url = match status {
-            HubStatus::Paired { hub_url, .. }
-            | HubStatus::Pairing { hub_url, .. }
-            | HubStatus::Failed { hub_url, .. } => hub_url.clone(),
-            HubStatus::Unpaired => String::new(),
-        };
         return serde_json::json!({
             "kind": "claim",
-            "hubUrl": hub_url,
+            "hubUrl": hub_url.unwrap_or_default(),
             "url": claim.claim_url,
             "userCode": null,
             "expiresAt": claim.expires_at,
-            "status": status_name(status),
+            "status": state,
             "recoveryKey": claim.recovery_key,
             "hub": status,
         });
     }
 
+    let mut payload = serde_json::json!({
+        "kind": "pair",
+        "hubUrl": hub_url,
+        "url": null,
+        "userCode": null,
+        "expiresAt": null,
+        "status": state,
+    });
     match status {
         HubStatus::Pairing {
-            hub_url,
             user_code,
             verification_uri_complete,
             expires_at,
             ..
-        } => serde_json::json!({
-            "kind": "pair",
-            "hubUrl": hub_url,
-            "url": verification_uri_complete,
-            "userCode": user_code,
-            "expiresAt": expires_at,
-            "status": "pairing",
-        }),
+        } => {
+            payload["url"] = serde_json::json!(verification_uri_complete);
+            payload["userCode"] = serde_json::json!(user_code);
+            payload["expiresAt"] = serde_json::json!(expires_at);
+        }
         HubStatus::Paired {
-            hub_url,
-            machine_id,
-            online,
-        } => serde_json::json!({
-            "kind": "pair",
-            "hubUrl": hub_url,
-            "url": null,
-            "userCode": null,
-            "expiresAt": null,
-            "status": "paired",
-            "machineId": machine_id,
-            "online": online,
-        }),
-        HubStatus::Failed { hub_url, message } => serde_json::json!({
-            "kind": "pair",
-            "hubUrl": hub_url,
-            "url": null,
-            "userCode": null,
-            "expiresAt": null,
-            "status": "failed",
-            "message": message,
-        }),
-        HubStatus::Unpaired => serde_json::json!({
-            "kind": "pair",
-            "hubUrl": null,
-            "url": null,
-            "userCode": null,
-            "expiresAt": null,
-            "status": "unpaired",
-        }),
+            machine_id, online, ..
+        } => {
+            payload["machineId"] = serde_json::json!(machine_id);
+            payload["online"] = serde_json::json!(online);
+        }
+        HubStatus::Failed { message, .. } => payload["message"] = serde_json::json!(message),
+        HubStatus::Unpaired => {}
     }
-}
-
-fn status_name(status: &HubStatus) -> &'static str {
-    match status {
-        HubStatus::Unpaired => "unpaired",
-        HubStatus::Pairing { .. } => "pairing",
-        HubStatus::Paired { .. } => "paired",
-        HubStatus::Failed { .. } => "failed",
-    }
+    payload
 }
 
 async fn wait_until_settled(rpc: &Rpc, initial: serde_json::Value) -> i32 {
@@ -349,5 +322,76 @@ fn map_hub_error(message: &str) -> &'static str {
         "hub_unreachable"
     } else {
         "internal"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn login_and_claim_keep_their_public_payloads() {
+        let pairing = HubStatus::Pairing {
+            hub_url: "https://hub.invalid".into(),
+            user_code: "ABCD".into(),
+            verification_uri: "https://hub.invalid/pair".into(),
+            verification_uri_complete: "https://hub.invalid/pair?code=ABCD".into(),
+            expires_at: "expiry".into(),
+            pair_proof: "proof excluded from pair output".into(),
+        };
+        let paired = HubStatus::Paired {
+            hub_url: "https://hub.invalid".into(),
+            machine_id: "m-1".into(),
+            online: false,
+        };
+        let failed = HubStatus::Failed {
+            hub_url: "https://hub.invalid".into(),
+            message: "Hub never confirmed the code".into(),
+        };
+        for (status, projection) in [
+            (
+                HubStatus::Unpaired,
+                json!({
+                    "kind":"pair","hubUrl":null,"url":null,"userCode":null,"expiresAt":null,"status":"unpaired"
+                }),
+            ),
+            (
+                pairing,
+                json!({
+                    "kind":"pair","hubUrl":"https://hub.invalid","url":"https://hub.invalid/pair?code=ABCD",
+                    "userCode":"ABCD","expiresAt":"expiry","status":"pairing"
+                }),
+            ),
+            (
+                paired,
+                json!({
+                    "kind":"pair","hubUrl":"https://hub.invalid","url":null,"userCode":null,"expiresAt":null,
+                    "status":"paired","machineId":"m-1","online":false
+                }),
+            ),
+            (
+                failed,
+                json!({
+                    "kind":"pair","hubUrl":"https://hub.invalid","url":null,"userCode":null,"expiresAt":null,
+                    "status":"failed","message":"Hub never confirmed the code"
+                }),
+            ),
+        ] {
+            assert_eq!(login_payload(&status, None), projection);
+            let claim = HubClaim {
+                claim_url: "https://hub.invalid/claim".into(),
+                recovery_key: None,
+                expires_at: "claim expiry".into(),
+            };
+            assert_eq!(
+                login_payload(&status, Some(&claim)),
+                json!({
+                    "kind":"claim","hubUrl":projection["hubUrl"].as_str().unwrap_or_default(),
+                    "url":"https://hub.invalid/claim","userCode":null,"expiresAt":"claim expiry",
+                    "status":projection["status"],"recoveryKey":null,"hub":status
+                })
+            );
+        }
     }
 }
