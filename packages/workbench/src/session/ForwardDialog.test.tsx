@@ -14,6 +14,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Client } from "../protocol/client";
+import { historyFor } from "../protocol/scopes";
 import { ForwardDialog } from "./ForwardDialog";
 import type { CapsuleMessage, ForwardSource } from "./forwardCapsule";
 import type { MachineOption } from "./MachineCatalogPicker";
@@ -324,6 +325,33 @@ describe("ForwardDialog", () => {
     await userEvent.click(screen.getByRole("button", { name: "放入输入框" }));
     expect(useWorkbench.getState().forwardDraft?.capsule).toContain("补充");
     expect(trunkLists).toBe(afterFirstBuild);
+  });
+
+  it("never confirms a requested trunk page after the source daemon is replaced", async () => {
+    const round: RoundSummary = {
+      roundId: "from-old-daemon", startedAtMs: 0, endedAtMs: 1, outcome: "completed", trunkCount: 0,
+    };
+    let finish!: (layer: RoundLayer) => void;
+    const page = new Promise<RoundLayer>(resolve => { finish = resolve; });
+    const readScope = vi.fn(async () => page);
+    const connection = { ...stubClient(), readScope, identity: { daemonInstanceId: "old" } };
+    const client = connection as unknown as Client;
+    setAgentFixtureState({
+      client, connection: "ready",
+      agents: [agent("codex", "Codex")], workspaces: [workspace("w1", "GeneHub")],
+    });
+    render(<ForwardDialog source={SOURCE} messages={MESSAGES} rounds={[round]} onClose={vi.fn()} />);
+    await waitFor(() => expect(readScope).toHaveBeenCalledWith(
+      "round.trunk.list", expect.objectContaining({ roundId: round.roundId }),
+    ));
+
+    await act(async () => {
+      connection.identity.daemonInstanceId = "replacement";
+      finish({ round, trunks: [] });
+      await page;
+    });
+    expect(historyFor(client, SOURCE.sessionId).layers[round.roundId]).toBeUndefined();
+    expect(screen.getByRole("button", { name: "放入输入框" })).toBeDisabled();
   });
 
   it("creates a session on the target machine for a cross-machine new forward", async () => {

@@ -1606,7 +1606,7 @@ const emptySessions: SessionSummary[] = [];
 export const readSessions = ({ client }: Pick<WorkbenchState, "client">): SessionSummary[] =>
   catalogSourceSnapshot(client)?.sessions ?? emptySessions;
 
-function historySource(get: () => WorkbenchState, client: Client): () => boolean {
+export function historySource(get: () => WorkbenchState, client: Client): () => boolean {
   const instance = client.identity?.daemonInstanceId;
   return () => get().client === client && client.identity?.daemonInstanceId === instance &&
     get().connection !== "closed" && catalogSourceSnapshot(client)?.state !== "denied";

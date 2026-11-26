@@ -19,7 +19,7 @@ import {
   type CapsuleMessage,
   type ForwardSource,
 } from "./forwardCapsule";
-import { useSessions, useAgentPreferences, useAgents, useWorkbench, useWorkspaces } from "./store";
+import { historySource, useSessions, useAgentPreferences, useAgents, useWorkbench, useWorkspaces } from "./store";
 import { historyFor, readPages, readRoundPage } from "../protocol/scopes";
 import type { ForwardController, ForwardTarget } from "./TimelineView";
 
@@ -178,10 +178,8 @@ export function ForwardDialog({
     if (!client) return;
     const cancel = new AbortController();
     const sessionId = stableSource.sessionId;
-    const current = () => {
-      const state = useWorkbench.getState();
-      return !cancel.signal.aborted && state.client === client && state.activeSessionId === sessionId && state.connection !== "closed";
-    };
+    const admitted = historySource(useWorkbench.getState, client);
+    const current = () => !cancel.signal.aborted && admitted() && useWorkbench.getState().activeSessionId === sessionId;
     setBuilding(true);
     setProblem(null);
     void (async () => {
