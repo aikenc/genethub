@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { ArrowLeft, Search, X } from "lucide-react";
 
 /** One responsive list column for both conversation and expert navigation. */
@@ -34,6 +34,21 @@ export function ListSearch({label, value, onChange, onClose}: {
     <input autoFocus type="search" aria-label={label} placeholder={label} value={value} onChange={e => onChange(e.target.value)} className="min-h-11 w-full min-w-0 bg-transparent text-sm outline-none"/>
     {onClose && <button type="button" aria-label="关闭搜索" className="flex h-11 w-8 shrink-0 items-center justify-center text-muted" onClick={onClose}><X size={16}/></button>}
   </div>;
+}
+/** Keep the picker filter while its result list is temporarily loading. */
+export function usePickerSearch(label: string, total: number) {
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
+  const close = () => { setOpen(false); setQuery(""); };
+  const search = open ? <div className="mb-2">
+    <ListSearch label={label} value={query} onChange={setQuery} onClose={close}/>
+  </div> : total > 8 ? (
+    <button type="button" aria-label={label} aria-expanded={false}
+      className="mb-2 flex min-h-10 items-center text-sm text-muted" onClick={() => setOpen(true)}>
+      {label}
+    </button>
+  ) : null;
+  return { query, search };
 }
 /** Back belongs to drill-down navigation; wide screens keep the list visible. */
 export function DetailBackButton({label = "返回", onClick, listVisible = true}: {label?: string; onClick?(): void; listVisible?: boolean}) {

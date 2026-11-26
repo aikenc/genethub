@@ -1,8 +1,8 @@
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 
 import { RecentSessions } from "../shell/ConversationRows";
-import { ListSearch } from "../ui/ListLayout";
+import { usePickerSearch } from "../ui/ListLayout";
 
 /**
  * A pick-one-session list that mirrors the sidebar's rows (status icon, title,
@@ -29,8 +29,7 @@ export function SessionPicker({
   /** The session being forwarded from is not a destination for itself. */
   excludeId?: string;
 }) {
-  const [query, setQuery] = useState("");
-  const [searchOpen, setSearchOpen] = useState(false);
+  const { query, search } = usePickerSearch("搜索会话", sessions.length);
 
   const listed = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -47,30 +46,7 @@ export function SessionPicker({
 
   return (
     <div>
-      {sessions.length > 8 && !searchOpen ? (
-        <button
-          type="button"
-          aria-label="搜索会话"
-          aria-expanded={false}
-          className="mb-2 flex min-h-10 items-center text-sm text-muted"
-          onClick={() => setSearchOpen(true)}
-        >
-          搜索会话
-        </button>
-      ) : null}
-      {searchOpen ? (
-        <div className="mb-2">
-          <ListSearch
-            label="搜索会话"
-            value={query}
-            onChange={setQuery}
-            onClose={() => {
-              setSearchOpen(false);
-              setQuery("");
-            }}
-          />
-        </div>
-      ) : null}
+      {search}
       {loading ? (
         <p className="mt-2 text-xs text-faint">正在读取目标机器的会话…</p>
       ) : listed.length > 0 ? (

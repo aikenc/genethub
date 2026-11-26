@@ -5,7 +5,7 @@ import type {
 } from "@genehub/proto";
 import { useEffect, useRef, useState } from "react";
 
-import { ListSearch } from "../ui/ListLayout";
+import { usePickerSearch } from "../ui/ListLayout";
 import { AgentList } from "../workspace/AgentList";
 import {
   matchingTagRoutes,
@@ -288,8 +288,7 @@ export function WorkspaceList({
   loading?: boolean;
   onSelect(workspaceId: string): void;
 }) {
-  const [query, setQuery] = useState("");
-  const [searchOpen, setSearchOpen] = useState(false);
+  const { query, search } = usePickerSearch("搜索项目", workspaces.length);
   return (
     <fieldset disabled={disabled}>
       <legend className="text-xs font-medium uppercase tracking-wide text-faint">目标项目</legend>
@@ -297,30 +296,7 @@ export function WorkspaceList({
         <p className="mt-2 text-xs text-faint">正在读取目标机器…</p>
       ) : workspaces.length > 0 ? (
         <div className="mt-2">
-          {workspaces.length > 8 && !searchOpen ? (
-            <button
-              type="button"
-              aria-label="搜索项目"
-              aria-expanded={false}
-              className="mb-2 flex min-h-10 items-center text-sm text-muted"
-              onClick={() => setSearchOpen(true)}
-            >
-              搜索项目
-            </button>
-          ) : null}
-          {searchOpen ? (
-            <div className="mb-2">
-              <ListSearch
-                label="搜索项目"
-                value={query}
-                onChange={setQuery}
-                onClose={() => {
-                  setSearchOpen(false);
-                  setQuery("");
-                }}
-              />
-            </div>
-          ) : null}
+          {search}
           <AgentList
             pick
             listLabel="目标项目"
