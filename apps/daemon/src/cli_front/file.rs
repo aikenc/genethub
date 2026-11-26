@@ -25,6 +25,7 @@ use super::output::{self, CliFailure};
 use super::rpc::{Rpc, RpcError};
 use super::target::Selection;
 use super::{query, EXIT_FAILED, EXIT_OK};
+use crate::session::store::now_ms;
 use crate::transfer::wire::{FileIdentity, FileReadHead, FileReadRequest};
 
 /// Consecutive failed connections before a transfer stops retrying on its own
@@ -79,7 +80,7 @@ pub struct Transfer {
 }
 
 struct Live {
-    record: Mutex<Transfer>,
+    record: tokio::sync::watch::Sender<Transfer>,
     cancel: tokio::sync::watch::Sender<bool>,
 }
 
@@ -101,10 +102,6 @@ fn registry() -> Result<&'static Registry, CliFailure> {
     }))
 }
 
-fn now_ms() -> i64 {
-    crate::session::store::now_ms()
-}
-
 fn persist(registry: &Registry, transfer: &Transfer) -> std::io::Result<()> {
     std::fs::create_dir_all(&registry.dir)?;
     let path = registry.dir.join(format!("{}.json", transfer.transfer_id));
@@ -120,7 +117,7 @@ fn load_all(registry: &Registry) -> Vec<Transfer> {
     let live = registry.live.lock().expect("transfer registry").clone();
     let mut found: HashMap<String, Transfer> = live
         .iter()
-        .map(|(id, live)| (id.clone(), live.record.lock().expect("transfer").clone()))
+        .map(|(id, live)| (id.clone(), live.record.borrow().clone()))
         .collect();
     if let Ok(entries) = std::fs::read_dir(&registry.dir) {
         for entry in entries.flatten() {
@@ -150,20 +147,16 @@ fn load_all(registry: &Registry) -> Vec<Transfer> {
     all
 }
 
-fn update(registry: &Registry, live: &Live, change: impl FnOnce(&mut Transfer)) -> Transfer {
-    let snapshot = {
-        let mut record = live.record.lock().expect("transfer");
-        change(&mut record);
+fn update(registry: &Registry, live: &Live, change: impl FnOnce(&mut Transfer)) {
+    // One record serves status and waiters. Try the recoverable disk receipt
+    // before waking a waiter on a terminal state.
+    live.record.send_modify(|record| {
+        change(record);
         record.updated_at_ms = now_ms();
-        record.clone()
-    };
-    // The in-memory record stays authoritative for this daemon; a record that
-    // failed to persist is recovered on the next run by checking the
-    // destination itself (see `run`), so it is reported rather than fatal.
-    if let Err(error) = persist(registry, &snapshot) {
-        tracing::warn!(transfer = %snapshot.transfer_id, %error, "transfer record not persisted");
-    }
-    snapshot
+        if let Err(error) = persist(registry, record) {
+            tracing::warn!(transfer = %record.transfer_id, %error, "transfer record not persisted");
+        }
+    });
 }
 
 /// The verified file is already in place but its completion was never
@@ -214,7 +207,7 @@ fn start(ask: Ask) -> Result<(Transfer, Arc<Live>), CliFailure> {
     let mut live_map = registry.live.lock().expect("transfer registry");
     if let Some(existing) = &resumable {
         if let Some(live) = live_map.get(&existing.transfer_id) {
-            let current = live.record.lock().expect("transfer").clone();
+            let current = live.record.borrow().clone();
             if current.state.active() {
                 return Ok((current, live.clone()));
             }
@@ -226,7 +219,7 @@ fn start(ask: Ask) -> Result<(Transfer, Arc<Live>), CliFailure> {
         .as_ref()
         .map(|transfer| transfer.transfer_id.clone());
     if let Some(busy) = live_map.values().find_map(|live| {
-        let record = live.record.lock().expect("transfer");
+        let record = live.record.borrow();
         (record.state.active()
             && record.destination == destination
             && Some(&record.transfer_id) != resumed_id.as_ref())
@@ -288,7 +281,7 @@ fn start(ask: Ask) -> Result<(Transfer, Arc<Live>), CliFailure> {
         )
     })?;
     let live = Arc::new(Live {
-        record: Mutex::new(transfer.clone()),
+        record: tokio::sync::watch::channel(transfer.clone()).0,
         cancel: tokio::sync::watch::channel(false).0,
     });
     live_map.insert(transfer.transfer_id.clone(), live.clone());
@@ -367,7 +360,7 @@ async fn open_on(rpc: Arc<Rpc>, request: &FileReadRequest) -> Result<Opened, Sto
 
 async fn receive(registry: &Registry, live: &Live) -> Result<Arc<Rpc>, Stop> {
     let (from, source, partial, expected) = {
-        let record = live.record.lock().expect("transfer");
+        let record = live.record.borrow();
         (
             record.from_machine_id.clone(),
             record.source.clone(),
@@ -444,7 +437,10 @@ async fn receive(registry: &Registry, live: &Live) -> Result<Arc<Rpc>, Stop> {
             persisted = received;
             update(registry, live, |record| record.received_bytes = received);
         } else {
-            live.record.lock().expect("transfer").received_bytes = received;
+            live.record.send_if_modified(|record| {
+                record.received_bytes = received;
+                false
+            });
         }
     }
     file.sync_all().map_err(local)?;
@@ -461,7 +457,7 @@ async fn verify(
     connection: Option<Arc<Rpc>>,
 ) -> Result<String, Stop> {
     let (from, source, identity) = {
-        let record = live.record.lock().expect("transfer");
+        let record = live.record.borrow();
         (
             record.from_machine_id.clone(),
             record.source.clone(),
@@ -499,13 +495,13 @@ async fn verify(
 }
 
 fn discard_partial(live: &Live) {
-    let partial = live.record.lock().expect("transfer").partial.clone();
+    let partial = live.record.borrow().partial.clone();
     let _ = std::fs::remove_file(partial);
 }
 
 async fn run(registry: &'static Registry, live: Arc<Live>) {
     let (partial, destination, overwrite, published) = {
-        let record = live.record.lock().expect("transfer");
+        let record = live.record.borrow();
         (
             PathBuf::from(&record.partial),
             PathBuf::from(&record.destination),
@@ -710,25 +706,22 @@ fn parse_download(args: &[String]) -> Result<DownloadArgs, CliFailure> {
 }
 
 async fn download(args: &[String]) -> i32 {
-    let parsed = match parse_download(args) {
-        Ok(parsed) => parsed,
-        Err(error) => return output::fail(error),
-    };
-    let (started, live) = match start(parsed.ask) {
+    let (started, live, wait, timeout) = match parse_download(args).and_then(|parsed| {
+        let (started, live) = start(parsed.ask)?;
+        Ok((started, live, parsed.wait, parsed.timeout))
+    }) {
         Ok(transfer) => transfer,
         Err(error) => return output::fail(error),
     };
     super::emit_stdout(output::envelope("transfer.started", json!(started)).to_string());
-    if !parsed.wait {
+    if !wait {
         return EXIT_OK;
     }
-    let deadline = parsed
-        .timeout
-        .map(|timeout| tokio::time::Instant::now() + timeout);
+    let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+    let mut completion = live.record.subscribe();
     let mut next_progress = tokio::time::Instant::now() + PROGRESS_EVERY;
     loop {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let current = live.record.lock().expect("transfer").clone();
+        let current = live.record.borrow().clone();
         if !current.state.active() {
             return finish(current);
         }
@@ -742,6 +735,10 @@ async fn download(args: &[String]) -> i32 {
         if now >= next_progress {
             next_progress = now + PROGRESS_EVERY;
             super::emit_stdout(output::envelope("transfer.progress", json!(current)).to_string());
+        }
+        tokio::select! {
+            _ = completion.wait_for(|record| !record.state.active()) => {}
+            () = tokio::time::sleep_until(next_progress.min(deadline.unwrap_or(next_progress))) => {}
         }
     }
 }
@@ -767,11 +764,8 @@ fn finish(transfer: Transfer) -> i32 {
     output::fail(failure)
 }
 
-fn find(id: &str) -> Option<Transfer> {
-    let registry = registry().ok()?;
-    load_all(registry)
-        .into_iter()
-        .find(|transfer| transfer.transfer_id == id)
+fn find(registry: &Registry, id: &str) -> Option<Transfer> {
+    load_all(registry).into_iter().find(|transfer| transfer.transfer_id == id)
 }
 
 fn status(args: &[String]) -> i32 {
@@ -789,7 +783,7 @@ fn status(args: &[String]) -> i32 {
         Err(error) => return output::fail(error),
     };
     match args.first() {
-        Some(id) => match find(id) {
+        Some(id) => match find(registry, id) {
             Some(transfer) => output::succeed("transfer", json!(transfer)),
             None => output::fail(CliFailure::target_not_found("transfer", id)),
         },
@@ -817,15 +811,15 @@ fn cancel(args: &[String]) -> i32 {
         .get(id.as_str())
         .cloned();
     match live {
-        Some(live) if live.record.lock().expect("transfer").state.active() => {
+        Some(live) if live.record.borrow().state.active() => {
             live.cancel.send_replace(true);
         }
         // Known to this daemon but no longer moving: settle it here, where
         // `status` reads it, rather than only on disk.
-        Some(live) if live.record.lock().expect("transfer").state == TransferState::Interrupted => {
+        Some(live) if live.record.borrow().state == TransferState::Interrupted => {
             settle(registry, &live, Stop::Canceled);
         }
-        _ => match find(id) {
+        _ => match find(registry, id) {
             Some(mut transfer) if transfer.state == TransferState::Interrupted => {
                 let _ = std::fs::remove_file(&transfer.partial);
                 transfer.state = TransferState::Canceled;
