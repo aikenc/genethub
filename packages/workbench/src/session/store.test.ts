@@ -3084,6 +3084,26 @@ describe("a reconnect the daemon could not fill in", () => {
     expect(composerPhase("s1")).toBe("idle");
   });
 
+  it("publishes a recovered title and its narrative in one Workbench update", async () => {
+    const { client, resyncSayingNothingWasMissed } = subscribingClient(SESSION);
+    setWorkbenchFixture({ client, sessions: [SESSION] });
+    await useWorkbench.getState().selectSession(SESSION.id);
+    const visible: string[][] = [];
+    const stop = useWorkbench.subscribe(state => {
+      if (state.tabs.find(tab => tab.sessionId === SESSION.id)?.title === "Recovered title") {
+        visible.push(timelineOf(state).items.map(item => item.id));
+      }
+    });
+    try {
+      resyncSayingNothingWasMissed({ ...SESSION, title: "Recovered title" }, [
+        { type: "userMessage", id: "recovered-input", text: "Recover this input", attachments: [] },
+      ]);
+      expect(visible).toEqual([["recovered-input"]]);
+    } finally {
+      stop();
+    }
+  });
+
   it("keeps a confirmed terminal round when a late history cut reports it as running", async () => {
     const { client, resyncSayingNothingWasMissed } = subscribingClient(SESSION);
     setWorkbenchFixture({ client, sessions: [SESSION] });

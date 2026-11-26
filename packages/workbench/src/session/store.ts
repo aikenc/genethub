@@ -918,34 +918,50 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     if (warm) return;
 
     let detailConfirmed = false;
-    const installSummary = (summary: SessionSummary, revision: unknown, instance?: string) => {
-      if (summary?.id !== sessionId || instance !== client.identity?.daemonInstanceId) return false;
-      const previous = readSessions(get()).find(entry => entry.id === sessionId && entry.workspaceId === summary.workspaceId);
-      const confirmed = confirmSessionObservation(client, summary, revision);
-      if (!(confirmed ?? !detailConfirmed)) return false;
-      adoptSessionSummary(summary, previous, set);
-      return true;
-    };
-    const installSnapshot = (snapshot: TimelineSnapshot) => {
+    const installSelection = (summary: SessionSummary, revision: unknown, instance?: string, snapshot?: TimelineSnapshot) => {
       if (!ownsSelection()) return false;
+      const previous = readSessions(get()).find(entry => entry.id === sessionId && entry.workspaceId === summary?.workspaceId);
+      const confirmed = summary?.id === sessionId && instance === client.identity?.daemonInstanceId &&
+        (confirmSessionObservation(client, summary, revision) ?? !detailConfirmed);
+      if (!ownsSelection() || !confirmed && !snapshot) return false;
+
       const prior = timelineOf(get(), sessionId);
-      const machineId = client.identity?.machineId;
-      const inputs = new Map(prior.inputOutbox?.map(input => [input.messageId, input]));
-      for (const saved of machineId ? savedInputReceipts(machineId, sessionId) : []) {
-        if (!inputs.has(saved.messageId)) inputs.set(saved.messageId, saved);
+      const runtime = runtimeFields(confirmed ? summary : prior);
+      let next: TimelineState | undefined;
+      if (snapshot) {
+        const machineId = client.identity?.machineId;
+        const inputs = new Map(prior.inputOutbox?.map(input => [input.messageId, input]));
+        if (machineId) {
+          for (const saved of savedInputReceipts(machineId, sessionId)) {
+            if (!inputs.has(saved.messageId)) inputs.set(saved.messageId, saved);
+          }
+          const observed = new Set(snapshot.items.map(item => item.id));
+          for (const input of inputs.values()) {
+            if (input.messageId && observed.has(input.messageId)) saveInputReceipt(machineId, sessionId, input, true);
+          }
+        }
+        next = fromSnapshot(snapshot, prior.pending, { ...prior, inputOutbox: [...inputs.values()] }, runtime);
+        selection.ready = true;
+        confirmHistoryRounds(client, sessionId, snapshot.rounds ?? [], snapshot.historyWindowed ? "update" : "replace");
+      } else {
+        detailConfirmed = true;
+        if (!previous || JSON.stringify(runtime) !== JSON.stringify(runtimeFields(previous))) {
+          next = { ...prior, ...runtime };
+        }
       }
-      const previous = { ...prior, inputOutbox: [...inputs.values()] };
-      if (machineId) for (const input of inputs.values()) {
-        if (snapshot.items.some(item => item.id === input.messageId)) saveInputReceipt(machineId, sessionId, input, true);
-      }
-      const current = installSummary(snapshot.summary, snapshot.observation, snapshot.source);
-      selection.ready = true;
-      // A late history cut must preserve a newer confirmed binding.
-      const runtime = current ? undefined : runtimeFields(prior);
-      confirmHistoryRounds(client, sessionId, snapshot.rounds ?? [], snapshot.historyWindowed ? "update" : "replace");
-      set(state => timelineUpdate(state, sessionId, fromSnapshot(snapshot, previous.pending, previous, runtime)));
+      if (!ownsSelection()) return false;
+      set(current => ({
+        ...(confirmed ? {
+          tabs: current.tabs.map(tab => tab.kind === "chat" && tab.sessionId === sessionId
+            ? { ...tab, title: summary.title || "新会话" } : tab),
+          activeWorkspaceId: summary.workspaceId,
+        } : {}),
+        ...(next ? timelineUpdate(current, sessionId, next) : {}),
+      }));
       return true;
     };
+    const installSnapshot = (snapshot: TimelineSnapshot) =>
+      installSelection(snapshot.summary, snapshot.observation, snapshot.source, snapshot);
     const typedSnapshot = await client.stream({
       method: "live",
       timeline: { sessionId, recentRounds: 10 },
@@ -959,9 +975,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
           confirmRoundPage(client, sessionId, layer);
         });
         const stopSummary = source.watchScope("session.summary", options).subscribe((summary, _initial, objects) => {
-          if (ownsSelection() && installSummary(summary, objects?.get("catalog.revision"), source.identity?.daemonInstanceId)) {
-            detailConfirmed = true;
-          }
+          installSelection(summary, objects?.get("catalog.revision"), source.identity?.daemonInstanceId);
         });
         return () => {
           stopRound();
@@ -2118,20 +2132,6 @@ async function updateSessionSummary(
   const reply = await asked(set, () => client.act("session.updateMeta", patch));
   return Boolean(reply?.id === patch.sessionId && get().client === client &&
     (patch.archived === undefined || reply.archived === patch.archived));
-}
-
-function adoptSessionSummary(summary: SessionSummary, before: SessionSummary | undefined, set: Setter): void {
-  const sessionId = summary.id, runtime = runtimeFields(summary);
-  const previous = before && runtimeFields(before);
-  set((state) => {
-    return {
-      ...(state.activeSessionId === sessionId && JSON.stringify(runtime) !== JSON.stringify(previous)
-        ? timelineUpdate(state, sessionId, { ...timelineOf(state, sessionId), ...runtime }) : {}),
-      tabs: state.tabs.map(tab => tab.kind === "chat" && tab.sessionId === sessionId
-        ? { ...tab, title: summary.title || "新会话" } : tab),
-      ...(state.activeSessionId === sessionId ? { activeWorkspaceId: summary.workspaceId } : {}),
-    };
-  });
 }
 
 export function currentWorkspace(state: WorkbenchState): string | null {
