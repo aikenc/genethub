@@ -52,14 +52,14 @@
       "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
       "main": 193475,
       "adopted": 195708,
-      "ceiling": 182943,
+      "ceiling": 182921,
       "target": 178475
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
-      "ceiling": 187852,
+      "ceiling": 187830,
       "target": 183384
     },
     "lines.generated": {
@@ -73,7 +73,7 @@
       "description": "daemon 内 CLI 前端：只剩 argv→sync/call/流 的通用转发与别名表",
       "main": 10790,
       "adopted": 10890,
-      "ceiling": 7434,
+      "ceiling": 7412,
       "target": 6300
     },
     "lines.protocol": {

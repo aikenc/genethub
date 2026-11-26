@@ -605,8 +605,7 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
 
     // Subscribing before sending is what makes the stream gap-free: a turn that
     // starts and finishes between the two calls would otherwise be invisible.
-    let mut live = None;
-    if run.awaits_turn() {
+    let live = if run.awaits_turn() {
         let (base, frames) = rpc
             .follow_live(genehub_proto::LiveOpen { session_id: session.id.clone() })
             .await
@@ -627,7 +626,7 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
             let settled = history.rounds.iter().rev().find(|round| {
                 round.outcome != genehub_proto::RoundLayerOutcome::Running
             });
-            emit(
+            output::succeed(
                 "session.desync",
                 json!({
                     "sessionId": session.id, "resumeHint": hint, "seq": seq, "reset": true,
@@ -636,21 +635,23 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
                 }),
             );
         }
-        live = Some((frames, base, seq));
-    } else if !run.prepare_only {
-        opened(&session, None, run.session_id.is_some());
-    }
+        Some((frames, base, seq))
+    } else {
+        if !run.prepare_only {
+            opened(&session, None, run.session_id.is_some());
+        }
+        None
+    };
 
     if let Some(effort_id) = &run.effort_id {
         set_effort(rpc, &session.id, effort_id).await?;
     }
 
     if run.prepare_only {
-        emit(
+        return Ok(output::succeed(
             "session.created",
             json!({"sessionId": session.id, "prepared": true, "status": session.status}),
-        );
-        return Ok(EXIT_OK);
+        ));
     }
     let origin = if run.system {
         Some(genehub_proto::InputOrigin {
@@ -667,11 +668,10 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
     })).await.map_err(query::rpc_error)?;
 
     let Some((mut frames, base, seq)) = live else {
-        emit(
+        return Ok(output::succeed(
             "session.result",
             json!({"sessionId": session.id, "messageId": run.message_id, "status": if run.message_id.is_some() { "accepted" } else { "running" }, "waited": false}),
-        );
-        return Ok(EXIT_OK);
+        ));
     };
     let outcome = pump(
         rpc,
@@ -714,7 +714,7 @@ fn opened(session: &SessionSummary, snapshot: Option<&SessionSnapshot>, attached
         data["seq"] = json!(snapshot.seq);
         data["pendingPermissions"] = json!(snapshot.pending_permissions);
     }
-    emit(if attached { "session.attached" } else { "session.created" }, data);
+    output::succeed(if attached { "session.attached" } else { "session.created" }, data);
 }
 
 async fn attach(
@@ -756,12 +756,10 @@ async fn create(rpc: &Rpc, run: &Run, here: bool) -> Result<SessionSummary, CliF
         }
     };
     let (workspace_id, cwd) = resolve_workspace(rpc, run, here).await?;
-    let mut args = json!(route);
-    args["creationId"] = json!(run.creation_id);
-    args["workspaceId"] = json!(workspace_id);
-    args["cwd"] = json!(cwd);
-    args["title"] = json!(run.title);
-    rpc.action("session.create", args).await.map_err(query::rpc_error)
+    let args = genehub_proto::SessionCreateArgs {
+        creation_id: run.creation_id.clone(), workspace_id, cwd, title: run.title.clone(), route,
+    };
+    rpc.action("session.create", json!(args)).await.map_err(query::rpc_error)
 }
 
 /// Turns `--workspace` or `--cwd` into the pair the daemon wants.
@@ -840,37 +838,22 @@ async fn pump(
         if revision <= snapshot_revision {
             continue;
         }
-        emit("session.event", json!({"seq": revision, "sessionId": session_id, "event": event}));
-        match &event {
-            SessionEvent::TurnCompleted { turn_id, .. } => {
-                return Outcome::Completed {
-                    turn_id: turn_id.clone(),
-                }
-            }
-            SessionEvent::TurnFailed { turn_id, error } => {
-                return Outcome::Failed {
-                    turn_id: turn_id.clone(),
-                    error: error.clone(),
-                }
-            }
-            SessionEvent::TurnCanceled { turn_id } => {
-                return Outcome::Canceled {
-                    turn_id: turn_id.clone(),
-                }
-            }
+        output::succeed("session.event", json!({"seq": revision, "sessionId": session_id, "event": event}));
+        match event {
+            SessionEvent::TurnCompleted { turn_id, .. } => return Outcome::Completed { turn_id },
+            SessionEvent::TurnFailed { turn_id, error } => return Outcome::Failed { turn_id, error },
+            SessionEvent::TurnCanceled { turn_id } => return Outcome::Canceled { turn_id },
             SessionEvent::PermissionRequested { request } => {
-                if let Some(option) = automatic_answer(request, auto_approve) {
-                    let _ = rpc.action::<()>(
-                        "session.respondPermission",
-                        json!({
-                            "sessionId": session_id, "requestId": request.id,
-                            "outcome": PermissionOutcome::Selected { option_id: option }
-                        }),
-                    )
-                    .await;
-                    continue;
-                }
-                return Outcome::Waiting(Box::new(request.clone()));
+                let Some(option) = automatic_answer(&request, auto_approve) else {
+                    return Outcome::Waiting(Box::new(request));
+                };
+                let _ = rpc.action::<()>(
+                    "session.respondPermission",
+                    json!({
+                        "sessionId": session_id, "requestId": request.id,
+                        "outcome": PermissionOutcome::Selected { option_id: option }
+                    }),
+                ).await;
             }
             _ => {}
         }
@@ -907,7 +890,7 @@ fn automatic_answer(request: &PermissionRequest, auto_approve: bool) -> Option<S
 }
 
 fn report(session_id: &str, outcome: Outcome) -> i32 {
-    let (status, exit, extra) = match outcome {
+    let (status, exit, mut data) = match outcome {
         Outcome::Completed { turn_id } => ("completed", EXIT_OK, json!({"turnId": turn_id})),
         Outcome::Failed { turn_id, error } => (
             "failed",
@@ -939,15 +922,14 @@ fn report(session_id: &str, outcome: Outcome) -> i32 {
             json!({"note": "the daemon connection closed mid-turn; resubscribe with --since-seq"}),
         ),
     };
-    let mut data = json!({"sessionId": session_id, "status": status, "waited": true});
-    if let (Some(data), Some(extra)) = (data.as_object_mut(), extra.as_object()) {
-        data.extend(extra.clone());
-    }
+    data["sessionId"] = json!(session_id);
+    data["status"] = json!(status);
+    data["waited"] = json!(true);
     // A turn that failed is not a CLI failure: the command did exactly what it
     // was asked and observed the outcome. The terminal line therefore stays
     // `session.result`, which has somewhere to put the session and turn ids,
     // and the exit code carries the verdict.
-    emit("session.result", data);
+    output::succeed("session.result", data);
     exit
 }
 
@@ -962,10 +944,6 @@ async fn wait_interrupt() {
         // the guest has no signal stream of its own.
         std::future::pending::<()>().await;
     }
-}
-
-fn emit(kind: &str, data: Value) {
-    let _ = output::succeed(kind, data);
 }
 
 #[cfg(test)]
