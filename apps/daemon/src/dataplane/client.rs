@@ -38,7 +38,10 @@ struct Call {
 }
 
 enum ResponseTarget {
-    Unary(Option<oneshot::Sender<Result<ExchangeResponse>>>),
+    Unary {
+        answer: Option<oneshot::Sender<Result<ExchangeResponse>>>,
+        body: Vec<u8>,
+    },
     Streaming {
         head: Option<oneshot::Sender<Result<ExchangeResponseHead>>>,
         chunks: mpsc::Sender<ClientChunk>,
@@ -47,14 +50,8 @@ enum ResponseTarget {
 }
 
 struct Stream {
-    request: Vec<u8>,
-    request_offset: usize,
-    local_sequence: u32,
     receive_budget: Arc<Semaphore>,
-    local_finished: bool,
-    unfinished_request: bool,
     response_head: Option<ExchangeResponseHead>,
-    response: Vec<u8>,
     received_response_bytes: u64,
     maximum_response_bytes: u64,
     remote_sequence: u32,
@@ -171,7 +168,7 @@ impl ClientEndpoint {
                 },
                 body,
                 maximum_response_bytes: u64::try_from(maximum_response_bytes)?,
-                target: ResponseTarget::Unary(Some(answer)),
+                target: ResponseTarget::Unary { answer: Some(answer), body: Vec::new() },
             })
             .await
             .map_err(|_| anyhow!("the data endpoint is closed"))?;
@@ -285,14 +282,8 @@ async fn run(
                     continue;
                 }
                 streams.insert(stream_id, Stream {
-                    request: call.body,
-                    request_offset: 0,
-                    local_sequence: 0,
                     receive_budget: Arc::new(Semaphore::new(MAX_REQUEST_BODY_BYTES)),
-                    local_finished: false,
-                    unfinished_request: call.head.body_length.is_none(),
                     response_head: None,
-                    response: Vec::new(),
                     received_response_bytes: 0,
                     maximum_response_bytes: call.maximum_response_bytes,
                     remote_sequence: 0,
@@ -307,11 +298,7 @@ async fn run(
                         payload,
                     },
                 ).await?;
-                pump_request(
-                    &mut writer,
-                    stream_id,
-                    streams.get_mut(&stream_id).expect("inserted stream"),
-                ).await?;
+                send_request(&mut writer, stream_id, call.body, call.head.body_length.is_some()).await?;
             }
             plaintext = reader.receive() => {
                 let Some(bytes) = plaintext? else { break Ok(()); };
@@ -376,7 +363,7 @@ async fn run(
                         }
                         stream.remote_sequence = expected;
                         stream.received_response_bytes = next;
-                        if !stream.target.push(&frame.payload, &stream.receive_budget, &receive_budget) {
+                        if !stream.target.push(frame.payload, &stream.receive_budget, &receive_budget) {
                             stream.target.fail("response consumer queue is full");
                             send_reset(
                                 &mut writer,
@@ -384,8 +371,6 @@ async fn run(
                                 crate::dataplane::endpoint::RESET_CANCELLED,
                             ).await?;
                             keep = false;
-                        } else if stream.target.is_unary() {
-                            stream.response.extend_from_slice(&frame.payload);
                         }
                     }
                     Kind::Fin => {
@@ -396,8 +381,7 @@ async fn run(
                         if head.body_length.is_some_and(|length| length != stream.received_response_bytes) {
                             anyhow::bail!("exchange response length does not match its head");
                         }
-                        let body = std::mem::take(&mut stream.response);
-                        stream.target.finish(head, body);
+                        stream.target.finish(head);
                         keep = false;
                     }
                     Kind::Reset => {
@@ -412,11 +396,6 @@ async fn run(
                     }
                 }
                 if keep {
-                    pump_request(
-                        &mut writer,
-                        frame.stream_id,
-                        &mut stream,
-                    ).await?;
                     streams.insert(frame.stream_id, stream);
                 }
             }
@@ -435,10 +414,6 @@ async fn run(
 }
 
 impl ResponseTarget {
-    fn is_unary(&self) -> bool {
-        matches!(self, Self::Unary(_))
-    }
-
     fn accept_head(&mut self, head: &ExchangeResponseHead) {
         if let Self::Streaming { head: sender, .. } = self {
             if let Some(sender) = sender.take() {
@@ -448,13 +423,16 @@ impl ResponseTarget {
     }
 
     fn push(
-        &self,
-        bytes: &[u8],
+        &mut self,
+        bytes: Vec<u8>,
         stream_budget: &Arc<Semaphore>,
         endpoint_budget: &Arc<Semaphore>,
     ) -> bool {
         match self {
-            Self::Unary(_) => true,
+            Self::Unary { body, .. } => {
+                body.extend_from_slice(&bytes);
+                true
+            }
             Self::Streaming { chunks, .. } => {
                 let Ok(stream_permit) = stream_budget
                     .clone()
@@ -470,7 +448,7 @@ impl ResponseTarget {
                 };
                 chunks
                     .try_send(ClientChunk {
-                        bytes: bytes.to_vec(),
+                        bytes,
                         _stream_budget: stream_permit,
                         _endpoint_budget: endpoint_permit,
                     })
@@ -479,10 +457,11 @@ impl ResponseTarget {
         }
     }
 
-    fn finish(&mut self, head: ExchangeResponseHead, body: Vec<u8>) {
+    fn finish(&mut self, head: ExchangeResponseHead) {
         match self {
-            Self::Unary(answer) => {
+            Self::Unary { answer, body } => {
                 if let Some(answer) = answer.take() {
+                    let body = std::mem::take(body);
                     let _ = answer.send(Ok(ExchangeResponse { head, body }));
                 }
             }
@@ -497,7 +476,7 @@ impl ResponseTarget {
     fn fail(&mut self, message: impl Into<String>) {
         let message = message.into();
         match self {
-            Self::Unary(answer) => {
+            Self::Unary { answer, .. } => {
                 if let Some(answer) = answer.take() {
                     let _ = answer.send(Err(anyhow!(message)));
                 }
@@ -514,45 +493,30 @@ impl ResponseTarget {
     }
 }
 
-async fn pump_request(
+async fn send_request(
     writer: &mut AuthenticatedWriter,
     stream_id: u32,
-    stream: &mut Stream,
+    body: Vec<u8>,
+    finish: bool,
 ) -> Result<()> {
-    while stream.request_offset < stream.request.len() {
-        let length = (stream.request.len() - stream.request_offset).min(MAX_PAYLOAD_BYTES);
-        stream.local_sequence = stream
-            .local_sequence
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("stream sequence exhausted"))?;
+    for (index, payload) in body.chunks(MAX_PAYLOAD_BYTES).enumerate() {
         send(
             writer,
             Frame {
                 kind: Kind::Data,
                 stream_id,
-                value: stream.local_sequence,
-                payload: stream.request[stream.request_offset..stream.request_offset + length]
-                    .to_vec(),
+                value: u32::try_from(index + 1)?,
+                payload: payload.to_vec(),
             },
-        )
-        .await?;
-        stream.request_offset += length;
+        ).await?;
     }
-    if stream.request_offset == stream.request.len()
-        && !stream.local_finished
-        && !stream.unfinished_request
-    {
-        stream.local_finished = true;
-        send(
-            writer,
-            Frame {
-                kind: Kind::Fin,
-                stream_id,
-                value: 0,
-                payload: Vec::new(),
-            },
-        )
-        .await?;
+    if finish {
+        send(writer, Frame {
+            kind: Kind::Fin,
+            stream_id,
+            value: 0,
+            payload: Vec::new(),
+        }).await?;
     }
     Ok(())
 }
@@ -589,8 +553,8 @@ mod tests {
         };
         let local = Arc::new(Semaphore::new(16));
         let shared = Arc::new(Semaphore::new(16));
-        assert!(target.push(&[1; 8], &local, &shared));
-        assert!(!target.push(&[2; 8], &local, &shared));
+        assert!(target.push(vec![1; 8], &local, &shared));
+        assert!(!target.push(vec![2; 8], &local, &shared));
         target.fail("consumer queue is full");
         drop(target);
         let (_, head) = oneshot::channel();
