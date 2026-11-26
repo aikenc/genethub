@@ -16,7 +16,6 @@ print to stdout).
 | `lib/codex_translate.py` | pure frame → `SessionEvent` translation: `Translator` (turn state, items, deltas, usage, plan, compaction, thread/turn filtering against sub-agent threads) and `AskBook` (approvals and questions from the CLI, and the replies they need) |
 | `lib/codex_session.py` | `CodexSession`: one conversation on one app-server; thread start/resume/unarchive/fork, `turn/start`, interrupt (incl. the rotated-turn retry), attachments → `localImage`, restart + `thread/resume` at the next turn boundary |
 | `lib/codex_login.py` | device-code login through the SDK's `login.link_login` (one live `codex login --device-auth` process while a card shows the link and the one-time code; it ends on authorization, cancel, 10 minutes or a daemon restart, which leaves an "interrupted" note on the next state), and API-key login (durable password card) |
-| `lib/codex_usage.py` | token / TTFT / output-rate accounting for one turn |
 | `tests/*.json` | recorded app-server frame sequences and the events they must produce |
 
 State kept in the Agent's state dir: `catalog.json` (last good state, pushed
@@ -24,6 +23,8 @@ at start before probing), `update-check.json` (last npm version check),
 `npm/` (GeneHub's own npm prefix; a codex there wins over `PATH`).
 
 ## Behaviour worth knowing before changing things
+
+The translator reads Codex token counters and uses the script SDK for turn timing and output rates.
 
 - Background updates only apply to a codex GeneHub installed (under `npm/`);
   one the user installed elsewhere is only updated by the explicit `update`

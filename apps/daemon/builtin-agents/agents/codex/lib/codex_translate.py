@@ -22,15 +22,12 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from genehub_agent import events
-
-from codex_usage import (
+from genehub_agent.usage import (
     Usage,
     finalize_output_rate,
     record_first_token,
     record_round_start,
     record_visible_output,
-    token_counts,
-    usage_in,
     with_live_output_rate,
 )
 
@@ -40,6 +37,33 @@ Log = Callable[[str], None]
 ALLOW = "allow"
 DENY = "deny"
 COMPACTION_REASON = "Codex pruned its own history to make room."
+
+
+def _token_counts(source: dict) -> Usage:
+    def count(field: str) -> int:
+        value = source.get(field) if isinstance(source, dict) else None
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+    usage = Usage()
+    usage.input_tokens = count("inputTokens")
+    usage.output_tokens = count("outputTokens")
+    usage.cache_read_tokens = count("cachedInputTokens")
+    fields = [isinstance(source.get(key), int) and not isinstance(source.get(key), bool) and source[key] >= 0
+              for key in ("inputTokens", "outputTokens")] if isinstance(source, dict) else []
+    usage.token_usage_status = "reported" if fields and all(fields) else "partial" if any(fields) else "unavailable"
+    return usage
+
+
+def _usage_in(params: dict) -> Optional[Usage]:
+    token_usage = params.get("tokenUsage")
+    if not isinstance(token_usage, dict):
+        return None
+    source = token_usage.get("last")
+    if source is None:
+        source = token_usage.get("total")
+    if source is None:
+        return None
+    return _token_counts(source)
 
 
 def _str(value: Any) -> Optional[str]:
@@ -356,7 +380,7 @@ class Translator:
         token_usage = params.get("tokenUsage")
         if not isinstance(token_usage, dict):
             return
-        total = token_counts(token_usage["total"]) if "total" in token_usage else None
+        total = _token_counts(token_usage["total"]) if "total" in token_usage else None
         previous = state.thread_usage
         changed = (
             total is None
@@ -368,7 +392,7 @@ class Translator:
         state.thread_usage = total if total is not None else previous
         if state.id is None or not changed:
             return
-        increment = usage_in(params) if "last" in token_usage else None
+        increment = _usage_in(params) if "last" in token_usage else None
         if increment is None and total is not None:
             increment = total.copy()
             if previous is not None:

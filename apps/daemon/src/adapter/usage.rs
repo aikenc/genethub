@@ -30,41 +30,6 @@ pub fn record_round_start(usage: &mut Usage) {
     }
 }
 
-/// Records the first token of a round: folds its latency into the running
-/// average TTFT. A no-op once the round has already produced a token, so only
-/// the leading token counts.
-pub fn record_first_token(usage: &mut Usage) {
-    let Some(started) = usage.round_started_at_ms else {
-        return;
-    };
-    let now = now_ms();
-    let ttft = now.saturating_sub(started).max(0) as u64;
-    let rounds = usage.llm_rounds.max(1);
-    usage.avg_ttft_ms = Some(match usage.avg_ttft_ms {
-        Some(avg) => (avg * (rounds - 1) + ttft) / rounds,
-        None => ttft,
-    });
-    usage.round_started_at_ms = None;
-}
-
-/// Counts visible output text as it streams past and tracks the generation
-/// clock: the first delta opens a span, every delta extends it. The text
-/// feeds only the output *rate* for providers that report no token totals;
-/// it never becomes a token count on the wire.
-pub fn record_visible_output(usage: &mut Usage, text: &str) {
-    let now = now_ms();
-    if usage.span_started_at_ms.is_none() {
-        usage.span_started_at_ms = Some(now);
-    }
-    if usage.turn_first_output_at_ms.is_none() {
-        usage.turn_first_output_at_ms = Some(now);
-    }
-    usage.last_output_at_ms = Some(now);
-    usage.visible_output_chars = usage
-        .visible_output_chars
-        .saturating_add(text.chars().count() as u64);
-}
-
 /// Folds the open generation span (first token -> last token of the round)
 /// into the accumulated active-output clock.
 fn close_output_span(usage: &mut Usage) {
@@ -140,19 +105,6 @@ pub fn with_live_output_rate(usage: &Usage) -> Usage {
     live
 }
 
-/// Carries the internal timing/estimation scratch across a wholesale usage
-/// replacement: a provider report that swaps the struct must not lose the
-/// streaming clock, or the rate window would restart mid-turn.
-pub fn preserve_timing(target: &mut Usage, source: &Usage) {
-    target.round_started_at_ms = source.round_started_at_ms;
-    target.span_started_at_ms = source.span_started_at_ms;
-    target.last_output_at_ms = source.last_output_at_ms;
-    target.turn_first_output_at_ms = source.turn_first_output_at_ms;
-    target.active_output_ms = source.active_output_ms;
-    target.visible_output_chars = source.visible_output_chars;
-    target.avg_ttft_ms = source.avg_ttft_ms;
-}
-
 /// Roughly chars/4, matching the estimator the frontend uses for the same
 /// strings. Exact tokenizer counts are not available on every adapter wire.
 pub fn estimate_tokens(text: &str) -> u64 {
@@ -167,12 +119,6 @@ pub(super) fn emit_progress(events: &LiveFeed, turn_id: &str, usage: &Usage) {
         turn_id: turn_id.to_string(),
         usage: with_live_output_rate(usage),
     });
-}
-
-pub fn parse_usage(value: &Value) -> Usage {
-    let mut usage = Usage::default();
-    add_usage(&mut usage, value);
-    usage
 }
 
 pub fn add_usage(total: &mut Usage, value: &Value) {
