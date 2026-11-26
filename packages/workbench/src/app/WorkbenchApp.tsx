@@ -41,13 +41,12 @@ import { ProviderConfigurationCard } from "../settings/ProviderConfigurationCard
 import { TimelineView } from "../session/TimelineView";
 import { InputDelivery } from "../session/InputDelivery";
 import { humanController } from "../session/attention";
+import { sessionCreateArgs } from "../session/timeline";
 import type {
   ForkController,
   ForwardController,
-  ForwardTarget,
 } from "../session/TimelineView";
 import type { ForkMachineOption } from "../session/ForkDialog";
-import type { MachineCatalog } from "../session/MachineCatalogPicker";
 import { useSessions, readSessions, agentPreferencesOf, catalogLoaded, readAgents, readWorkspaces, timelineOf, useAgentPreferences, useAgents, useCatalog, useWorkbench, useWorkspaces, workbenchForClient } from "../session/store";
 import {
   mediaTagsForTimeline,
@@ -107,23 +106,12 @@ const openConnection = (
  * user asks — jump over to what was made. Fork and Forward both speak to
  * machines through this, so the dialing details live in exactly one place.
  */
-interface MachineBroker {
-  sourceMachine: ForkMachineOption;
-  listMachines(): Promise<ForkMachineOption[]>;
-  loadCatalog(machine: ForkMachineOption): Promise<MachineCatalog>;
-  loadSessions(machine: ForkMachineOption): Promise<SessionSummary[]>;
-  /** One connection for the whole delivery: create when asked, then send. */
-  deliverForward(
-    machine: ForkMachineOption,
-    target: ForwardTarget,
-    capsule: string,
-  ): Promise<{ sessionId: string }>;
+interface MachineBroker extends ForwardController {
   createFork(
     machine: ForkMachineOption,
     transfer: ForkTransfer,
     target: ForkTarget,
   ): Promise<SessionSummary>;
-  jumpTo(machine: ForkMachineOption, sessionId: string): void;
 }
 
 /**
@@ -749,23 +737,13 @@ export function App({
         if (machine.id === sourceMachine.id) return readSessions(useWorkbench.getState());
         return onMachine(machine, client => readRecentSessions(client));
       },
-      async deliverForward(machine, target, capsule) {
+      async deliver(machine, target, capsule) {
         return onMachine(machine, async (client) => {
           let sessionId: string;
           if (target.kind === "session") {
             sessionId = target.sessionId;
           } else {
-            const created = await client.act("session.create", {
-              workspaceId: target.workspaceId,
-              agentId: target.target.agentId,
-              modelId: target.target.modelId ?? null,
-              ...(target.target.effortId ? { effortId: target.target.effortId } : {}),
-              modeId: target.target.modeId ?? null,
-              runtimeValues: target.target.runtimeValues,
-              title: null,
-              cwd: null,
-            });
-            if (!created?.id) throw new Error("目标机器没有创建会话。");
+            const created = await client.act("session.create", sessionCreateArgs(target.workspaceId, target.target));
             sessionId = created.id;
           }
           await client.act("session.send", { sessionId, text: capsule, attachments: [] });
@@ -794,8 +772,8 @@ export function App({
     const broker = machineBroker;
     return {
       sourceMachine: broker.sourceMachine,
-      listMachines: () => broker.listMachines(),
-      loadCatalog: (machine) => broker.loadCatalog(machine),
+      listMachines: broker.listMachines,
+      loadCatalog: broker.loadCatalog,
       async fork(turnId, selection) {
         const state = useWorkbench.getState();
         const source = readSessions(state).find((entry) => entry.id === state.activeSessionId);
@@ -817,19 +795,6 @@ export function App({
         });
         return true;
       },
-    };
-  }, [machineBroker]);
-
-  const forwardController = useMemo<ForwardController | undefined>(() => {
-    if (!machineBroker) return undefined;
-    const broker = machineBroker;
-    return {
-      sourceMachine: broker.sourceMachine,
-      listMachines: () => broker.listMachines(),
-      loadCatalog: (machine) => broker.loadCatalog(machine),
-      loadSessions: (machine) => broker.loadSessions(machine),
-      deliver: (machine, target, capsule) => broker.deliverForward(machine, target, capsule),
-      jumpTo: (machine, sessionId) => broker.jumpTo(machine, sessionId),
     };
   }, [machineBroker]);
 
@@ -1078,7 +1043,7 @@ export function App({
                             visible={section === "sessions" && (!sessionsOpen || window.innerWidth >= WORKBENCH_SPLIT_WIDTH)}
                             state={timeline}
                             {...(forkController ? { forkController } : {})}
-                            {...(forwardController ? { forwardController } : {})}
+                            {...(machineBroker ? { forwardController: machineBroker } : {})}
                             onForwardToNewSession={() => {
                               const workspaceId = useWorkbench.getState().draft?.workspaceId;
                               if (!workspaceId) return;

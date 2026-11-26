@@ -5,7 +5,7 @@ import type { TimelineEvent } from "../protocol/client";
 import { describe, expect, it } from "vitest";
 
 import { idleTimelineScroll, showsReturnToBottom, trackTimelineScroll } from "./TimelineView";
-import { apply, assistantText, confirmNarrative, emptyTimeline, fromSnapshot } from "./timeline";
+import { apply, assistantText, confirmNarrative, emptyTimeline, fromSnapshot, sessionCreateArgs } from "./timeline";
 
 function run(events: TimelineEvent[]) {
   return events.reduce(apply, emptyTimeline());
@@ -18,6 +18,21 @@ const bubble = (id: string, text: string): TimelineItem => ({
 });
 
 describe("the session timeline", () => {
+  it("preserves the chosen runtime when creating a forwarded or local conversation", () => {
+    expect(sessionCreateArgs("w1", {
+      agentId: "codex", modelId: "text", modeId: "plan", effortId: "high",
+      fast: true, runtimeValues: { verbosity: "brief" },
+    })).toEqual({
+      workspaceId: "w1", agentId: "codex", modelId: "text", modeId: "plan", effortId: "high",
+      fast: true, runtimeValues: { verbosity: "brief" }, title: null, cwd: null,
+    });
+    expect(sessionCreateArgs("w1", {
+      agentId: "codex", modelId: null, modeId: null, effortId: null, fast: false,
+    })).toEqual({
+      workspaceId: "w1", agentId: "codex", modelId: null, modeId: null, title: null, cwd: null,
+    });
+  });
+
   it("streams a reply into one bubble rather than one per token", () => {
     const state = run([
       { type: "turnStarted", turnId: "t1", startedAtMs: 1 },

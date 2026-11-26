@@ -66,6 +66,7 @@ import {
   confirmNarrative,
   fromSnapshot,
   runtimeFields,
+  sessionCreateArgs,
   type PendingMessage,
   type TimelineState,
 } from "./timeline";
@@ -1929,25 +1930,15 @@ async function start(
 ): Promise<string | null> {
   const state = get();
   if (state.activeSessionId) return state.activeSessionId;
-  let draft = state.draft;
+  const draft = state.draft;
   if (!draft) return null;
-
-  if (!draft.agentId) {
+  const { agentId } = draft;
+  if (!agentId) {
     set({ notice: "请先在模型选择中选择一个可用的 Agent 与模型。" });
     return null;
   }
   const created = await asked(set, () =>
-    require_(state.client).act("session.create", {
-      workspaceId: draft.workspaceId,
-      agentId: draft.agentId!,
-      modelId: draft.modelId,
-      ...(draft.effortId ? { effortId: draft.effortId } : {}),
-      ...(draft.fast ? { fast: true } : {}),
-      modeId: draft.modeId,
-      runtimeValues: draft.runtimeValues,
-      title: null,
-      cwd: null,
-    }),
+    require_(state.client).act("session.create", sessionCreateArgs(draft.workspaceId, { ...draft, agentId })),
   );
   if (!created?.id || get().client !== state.client) return null;
 

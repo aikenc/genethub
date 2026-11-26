@@ -2,6 +2,7 @@ import type { TimelineEvent } from "../protocol/client";
 import type {
   Attachment,
   PermissionRequest,
+  SessionAgentTarget,
   SessionEvent,
   SessionSnapshot,
   SessionSummary,
@@ -90,6 +91,17 @@ export function emptyTimeline(): TimelineState {
 }
 
 type Runtime = Pick<TimelineState, "modelId" | "modeId" | "effortId" | "fast" | "runtimeValues">;
+
+export function sessionCreateArgs(
+  workspaceId: string,
+  { agentId, modelId, modeId, effortId, fast, runtimeValues }: SessionAgentTarget | (Partial<Runtime> & Pick<SessionSummary, "agentId">),
+) {
+  return {
+    workspaceId, agentId, modelId: modelId ?? null, modeId: modeId ?? null,
+    ...(effortId ? { effortId } : {}), ...(fast ? { fast: true } : {}),
+    runtimeValues, title: null, cwd: null,
+  };
+}
 
 export function runtimeFields(summary: Pick<SessionSummary, keyof Runtime> | Runtime): Runtime {
   return {

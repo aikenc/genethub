@@ -21,7 +21,7 @@ import {
 } from "./forwardCapsule";
 import { useSessions, useAgentPreferences, useAgents, useWorkbench, useWorkspaces } from "./store";
 import { historyFor, readPages, readRoundPage } from "../protocol/scopes";
-import type { ForwardController } from "./TimelineView";
+import type { ForwardController, ForwardTarget } from "./TimelineView";
 
 const BUDGET_LABELS: Record<number, string> = {
   8_000: "精要 8k",
@@ -237,25 +237,18 @@ export function ForwardDialog({
     return () => document.removeEventListener("keydown", dismiss);
   }, [busy, onClose, optionsOpen]);
 
-  const valid =
-    built !== null &&
-    !built.overBudget &&
-    (destination === "new"
-      ? Boolean(
-          catalog.workspaces.some((workspace) => workspace.id === workspaceId) &&
-            route,
-        )
-      : targetSessionId !== null);
+  const target: ForwardTarget | null = destination === "existing"
+    ? targetSessionId ? { kind: "session", sessionId: targetSessionId } : null
+    : route && catalog.workspaces.some(workspace => workspace.id === workspaceId)
+      ? { kind: "new", workspaceId, target: routeTarget(route) } : null;
 
   const confirm = () => {
-    if (!built || !valid) return;
+    if (!built || built.overBudget || !target) return;
     if (onSourceMachine) {
       // Same machine: park the capsule on a composer, reviewed before sending.
-      const sessionId = destination === "new" ? null : targetSessionId;
-      if (destination === "existing" && !sessionId) return;
-      if (destination === "new") {
-        if (!route) return;
-        newSession(workspaceId, route.agent.id, { tags, target: routeTarget(route) });
+      const sessionId = target.kind === "session" ? target.sessionId : null;
+      if (target.kind === "new") {
+        newSession(target.workspaceId, target.target.agentId, { tags, target: target.target });
       }
       setForwardDraft({
         sessionId,
@@ -273,19 +266,6 @@ export function ForwardDialog({
     }
     if (!controller) return;
     const machine = selectedMachine;
-    const target =
-      destination === "new"
-        ? route
-          ? ({
-              kind: "new",
-              workspaceId,
-              target: routeTarget(route),
-            } as const)
-          : null
-        : targetSessionId
-          ? ({ kind: "session", sessionId: targetSessionId } as const)
-          : null;
-    if (!target) return;
     setBusy(true);
     setProblem(null);
     void controller
@@ -293,7 +273,7 @@ export function ForwardDialog({
       .then(({ sessionId }) => {
         setCompletionNotice({
           text:
-            destination === "new"
+            target.kind === "new"
               ? `已在「${machine.label}」创建会话并送入转发内容`
               : `已转发到「${machine.label}」的会话`,
           actionLabel: "前往查看",
@@ -561,7 +541,7 @@ export function ForwardDialog({
           </button>
           <button
             type="button"
-            disabled={!valid || building || busy || loadingCatalog}
+            disabled={!target || !built || built.overBudget || building || busy || loadingCatalog}
             className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:cursor-not-allowed disabled:opacity-50"
             onClick={confirm}
           >
