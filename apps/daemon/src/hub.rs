@@ -191,12 +191,7 @@ impl Client {
             .send()
             .await
             .context("asking the Hub for a pairing code")?;
-        if !response.status().is_success() {
-            return Err(anyhow!(
-                "the Hub refused to start pairing: {}",
-                response.status()
-            ));
-        }
+        let response = require_success(response, "the Hub refused to start pairing")?;
         let code: PairingCode =
             read_json(response, MAX_JSON_RESPONSE_BYTES, "pairing code").await?;
         self.validate_browser_link(&code.verification_uri, "pairing verification URL")?;
@@ -221,12 +216,7 @@ impl Client {
             .send()
             .await
             .context("asking the Hub for a trial identity")?;
-        if !response.status().is_success() {
-            return Err(anyhow!(
-                "the Hub refused to start a trial: {}",
-                response.status()
-            ));
-        }
+        let response = require_success(response, "the Hub refused to start a trial")?;
         let trial: Trial = read_json(response, MAX_JSON_RESPONSE_BYTES, "trial reply").await?;
         self.validate_browser_link(&trial.claim_url, "trial claim URL")?;
         Ok(trial)
@@ -245,12 +235,7 @@ impl Client {
             .send()
             .await
             .context("asking the Hub for a claim link")?;
-        if !response.status().is_success() {
-            return Err(anyhow!(
-                "the Hub refused to mint a link: {}",
-                response.status()
-            ));
-        }
+        let response = require_success(response, "the Hub refused to mint a link")?;
         let claim: Trial = read_json(response, MAX_JSON_RESPONSE_BYTES, "claim link reply").await?;
         self.validate_browser_link(&claim.claim_url, "claim URL")?;
         Ok(claim)
@@ -314,12 +299,7 @@ impl Client {
             .send()
             .await
             .context("asking the Hub for the machine list")?;
-        if !response.status().is_success() {
-            return Err(anyhow!(
-                "the Hub refused to list machines: {}",
-                response.status()
-            ));
-        }
+        let response = require_success(response, "the Hub refused to list machines")?;
         let reply: Directory = read_json(response, MAX_JSON_RESPONSE_BYTES, "machine list").await?;
         Ok(reply.machines)
     }
@@ -356,12 +336,7 @@ impl Client {
             .send()
             .await
             .context("publishing the workspace catalogue")?;
-        if !response.status().is_success() {
-            return Err(anyhow!(
-                "the Hub refused the workspace catalogue: {}",
-                response.status()
-            ));
-        }
+        require_success(response, "the Hub refused the workspace catalogue")?;
         Ok(())
     }
 
@@ -418,12 +393,7 @@ impl Client {
             .send()
             .await
             .context("requesting a one-use Fabric admission")?;
-        if !response.status().is_success() {
-            return Err(anyhow!(
-                "the Hub refused Fabric admission: {}",
-                response.status()
-            ));
-        }
+        let response = require_success(response, "the Hub refused Fabric admission")?;
         read_json(response, MAX_JSON_RESPONSE_BYTES, "Fabric admission reply").await
     }
 
@@ -477,12 +447,7 @@ impl Client {
         if matches!(response.status().as_u16(), 401 | 403 | 404) {
             return Ok(None);
         }
-        if !response.status().is_success() {
-            return Err(anyhow!(
-                "the Hub refused Fabric peer admission: {}",
-                response.status()
-            ));
-        }
+        let response = require_success(response, "the Hub refused Fabric peer admission")?;
         let reply: ChannelAdmissionReply = read_json(
             response,
             MAX_CHANNEL_ADMISSION_BYTES,
@@ -544,9 +509,7 @@ impl Client {
             .json(&serde_json::json!({"shareId":id,"expiresAtMs":expires_at_ms}))
             .send()
             .await?;
-        if !response.status().is_success() {
-            anyhow::bail!("Hub refused preview share: {}", response.status());
-        }
+        let response = require_success(response, "Hub refused preview share")?;
         read_json(response, 4096, "preview share reply").await
     }
 
@@ -560,9 +523,7 @@ impl Client {
             .bearer_auth(&enrollment.secret)
             .send()
             .await?;
-        if !response.status().is_success() {
-            anyhow::bail!("Hub refused preview uplink: {}", response.status());
-        }
+        let response = require_success(response, "Hub refused preview uplink")?;
         read_json(response, 4096, "preview uplink reply").await
     }
 
@@ -579,9 +540,7 @@ impl Client {
             .json(&serde_json::json!({"hostname": host, "expiresAtMs": expires_at_ms}))
             .send()
             .await?;
-        if !response.status().is_success() {
-            anyhow::bail!("Hub refused preview route: {}", response.status());
-        }
+        require_success(response, "Hub refused preview route")?;
         Ok(())
     }
 
@@ -596,9 +555,7 @@ impl Client {
             .bearer_auth(&enrollment.secret)
             .send()
             .await?;
-        if !response.status().is_success() {
-            anyhow::bail!("Hub could not remove preview route: {}", response.status());
-        }
+        require_success(response, "Hub could not remove preview route")?;
         Ok(())
     }
 
@@ -663,12 +620,7 @@ impl Client {
                 .send()
                 .await
                 .context("polling the Hub")?;
-            if !response.status().is_success() {
-                return Err(anyhow!(
-                    "the Hub refused the approval poll: {}",
-                    response.status()
-                ));
-            }
+            let response = require_success(response, "the Hub refused the approval poll")?;
             let reply: PollReply =
                 read_json(response, MAX_JSON_RESPONSE_BYTES, "approval poll reply").await?;
 
@@ -719,9 +671,7 @@ impl Client {
             .await
             .context("enrolling with the Hub")?;
 
-        if !response.status().is_success() {
-            return Err(anyhow!("the Hub refused enrollment: {}", response.status()));
-        }
+        let response = require_success(response, "the Hub refused enrollment")?;
         let reply: EnrollReply =
             read_json(response, MAX_JSON_RESPONSE_BYTES, "enrollment reply").await?;
         Ok(Enrollment {
@@ -790,6 +740,12 @@ fn validate_control_url(url: &crate::http::Url) -> Result<()> {
         )),
         other => Err(anyhow!("unsupported Hub URL scheme '{other}'")),
     }
+}
+
+fn require_success(response: crate::http::Response, refusal: &str) -> Result<crate::http::Response> {
+    let status = response.status();
+    anyhow::ensure!(status.is_success(), "{refusal}: {status}");
+    Ok(response)
 }
 
 async fn read_json<T: DeserializeOwned>(
