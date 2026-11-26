@@ -94,6 +94,53 @@ struct Context_ {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ControlProof {
+    challenge: String,
+    pid: u32,
+    expires_at: u64,
+    proof: String,
+}
+
+enum ControlAction {
+    Shutdown,
+    Cli,
+    WebSocket,
+}
+
+type SignProof = fn(&str, &str, u32, &str, &str, u64) -> String;
+
+impl Context_ {
+    fn proof(&self, params: &ControlProof, sign: SignProof) -> String {
+        sign(
+            &self.state.token,
+            &params.challenge,
+            params.pid,
+            &self.state.machine.machine_id,
+            &self.state.machine.fingerprint(),
+            params.expires_at,
+        )
+    }
+
+    fn admit(&self, params: &ControlProof, action: ControlAction) -> bool {
+        let (domain, sign): (&str, SignProof) = match action {
+            ControlAction::Shutdown => ("shutdown", shutdown_proof),
+            ControlAction::Cli => ("cli", cli_proof),
+            ControlAction::WebSocket => ("websocket", websocket_proof),
+        };
+        valid_control_challenge(&params.challenge)
+            && params.pid == crate::host_pid::current()
+            && token_matches(&self.proof(params, sign), &params.proof)
+            && consume_control_admission(
+                &self.used_control_admissions,
+                domain,
+                &params.challenge,
+                params.expires_at,
+            )
+    }
+}
+
+#[derive(Deserialize)]
 struct HealthQuery {
     #[serde(default)]
     challenge: String,
@@ -149,31 +196,13 @@ async fn health(
 /// the same-user CLI and desktop supervisor.
 async fn shutdown(
     State(context): State<Context_>,
-    Query(params): Query<ShutdownQuery>,
+    Query(params): Query<ControlProof>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
 ) -> impl IntoResponse {
     if !remote.ip().is_loopback() {
         return (StatusCode::FORBIDDEN, "shutdown is loopback only");
     }
-    if !valid_control_challenge(&params.challenge) || params.pid != crate::host_pid::current() {
-        return (StatusCode::UNAUTHORIZED, "invalid shutdown proof");
-    }
-    let expected = shutdown_proof(
-        &context.state.token,
-        &params.challenge,
-        params.pid,
-        &context.state.machine.machine_id,
-        &context.state.machine.fingerprint(),
-        params.expires_at,
-    );
-    if !token_matches(&expected, &params.proof)
-        || !consume_control_admission(
-            &context.used_control_admissions,
-            "shutdown",
-            &params.challenge,
-            params.expires_at,
-        )
-    {
+    if !context.admit(&params, ControlAction::Shutdown) {
         return (StatusCode::UNAUTHORIZED, "invalid shutdown proof");
     }
 
@@ -185,24 +214,6 @@ async fn shutdown(
     // exists to avoid.
     context.state.shutdown.notify_one();
     (StatusCode::ACCEPTED, "stopping")
-}
-
-#[derive(Deserialize)]
-struct ShutdownQuery {
-    challenge: String,
-    pid: u32,
-    #[serde(rename = "expiresAt")]
-    expires_at: u64,
-    proof: String,
-}
-
-#[derive(Deserialize)]
-struct CliQuery {
-    challenge: String,
-    pid: u32,
-    #[serde(rename = "expiresAt")]
-    expires_at: u64,
-    proof: String,
 }
 
 #[derive(Deserialize)]
@@ -224,32 +235,14 @@ const MAX_CLI_STDIN_BYTES: usize = 1024 * 1024;
 /// response is NDJSON records as the verb prints, then `{"exit":N}`.
 async fn cli(
     State(context): State<Context_>,
-    Query(params): Query<CliQuery>,
+    Query(params): Query<ControlProof>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     Json(body): Json<CliBody>,
 ) -> impl IntoResponse {
     if !remote.ip().is_loopback() {
         return (StatusCode::FORBIDDEN, "cli is loopback only").into_response();
     }
-    if !valid_control_challenge(&params.challenge) || params.pid != crate::host_pid::current() {
-        return (StatusCode::UNAUTHORIZED, "invalid cli proof").into_response();
-    }
-    let expected = cli_proof(
-        &context.state.token,
-        &params.challenge,
-        params.pid,
-        &context.state.machine.machine_id,
-        &context.state.machine.fingerprint(),
-        params.expires_at,
-    );
-    if !token_matches(&expected, &params.proof)
-        || !consume_control_admission(
-            &context.used_control_admissions,
-            "cli",
-            &params.challenge,
-            params.expires_at,
-        )
-    {
+    if !context.admit(&params, ControlAction::Cli) {
         return (StatusCode::UNAUTHORIZED, "invalid cli proof").into_response();
     }
 
@@ -355,56 +348,18 @@ fn cli_record_json(record: crate::cli_front::CliRecord) -> serde_json::Value {
 
 async fn upgrade(
     State(context): State<Context_>,
-    Query(params): Query<WebSocketAdmission>,
+    Query(params): Query<ControlProof>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    if !remote.ip().is_loopback()
-        || !valid_control_challenge(&params.challenge)
-        || params.pid != crate::host_pid::current()
-    {
+    if !remote.ip().is_loopback() || !context.admit(&params, ControlAction::WebSocket) {
         return (StatusCode::UNAUTHORIZED, "invalid websocket admission").into_response();
     }
-    let expected = websocket_proof(
-        &context.state.token,
-        &params.challenge,
-        params.pid,
-        &context.state.machine.machine_id,
-        &context.state.machine.fingerprint(),
-        params.expires_at,
-    );
-    if !token_matches(&expected, &params.proof)
-        || !consume_control_admission(
-            &context.used_control_admissions,
-            "websocket",
-            &params.challenge,
-            params.expires_at,
-        )
-    {
-        return (StatusCode::UNAUTHORIZED, "invalid websocket admission").into_response();
-    }
-
-    let server_proof = websocket_server_proof(
-        &context.state.token,
-        &params.challenge,
-        params.pid,
-        &context.state.machine.machine_id,
-        &context.state.machine.fingerprint(),
-        params.expires_at,
-    );
+    let server_proof = context.proof(&params, websocket_server_proof);
 
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| connection(socket, context, remote.ip(), server_proof))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WebSocketAdmission {
-    challenge: String,
-    pid: u32,
-    expires_at: u64,
-    proof: String,
 }
 
 fn consume_control_admission(
