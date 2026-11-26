@@ -1,10 +1,11 @@
-import type { DeviceInfo, DeviceInvite, RemoteAccess } from "@genehub/proto";
+import type { DeviceInvite } from "@genehub/proto";
 import { useEffect, useState } from "react";
 
 import type { Host } from "../host";
 import { Claim } from "../hub/Claim";
 import { useWorkbench } from "../session/store";
 import { useAction, useScope } from "../protocol/scopes";
+import type { Client } from "../protocol/client";
 import { forgetMachine, listMachines, pairingLink, type PairedMachine } from "./machines";
 import { QrCode } from "./QrCode";
 
@@ -26,27 +27,14 @@ export function DevicesPanel({
   host?: Host;
 }) {
   const client = useWorkbench(state => state.client);
-  const inventory = useScope(client, "devices");
-  const invite = useAction(client, "device.invite");
-  const revoke = useAction(client, "device.revoke");
-  const relay = useAction(client, "device.remote");
+  const identity = useWorkbench(state => state.client?.identity);
+  const deviceKey = JSON.stringify([identity?.machineId, identity?.fingerprint]);
   const [machines, setMachines] = useState<PairedMachine[]>(() => listMachines());
 
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 p-4 md:p-6">
       <OnAPhone host={host} />
-      <ThisMachine
-        supportsChannels={Boolean(client?.identity?.features?.includes("fabric.channels.v1"))}
-        devices={inventory?.devices ?? []}
-        remote={inventory?.remote ?? null}
-        origin={origin}
-        onInvite={() => invite(null)}
-        onRevoke={async deviceId => { await revoke({ deviceId }); }}
-        onAttach={async (relayUrl, joinToken, channelCount) => {
-          await relay({ operation: "attach", relayUrl, joinToken: joinToken || null, channelCount });
-        }}
-        onDetach={async () => { await relay({ operation: "detach" }); }}
-      />
+      <ThisMachine key={deviceKey} client={client} origin={origin} />
       <MyMachines machines={machines} onForget={(id) => setMachines(forgetMachine(id))} />
     </div>
   );
@@ -107,30 +95,24 @@ function OnAPhone({ host }: { host?: Host }) {
   );
 }
 
-function ThisMachine({
-  supportsChannels,
-  devices,
-  remote,
-  origin,
-  onInvite,
-  onRevoke,
-  onAttach,
-  onDetach,
-}: {
-  supportsChannels: boolean;
-  devices: DeviceInfo[];
-  remote: RemoteAccess | null;
-  origin: string;
-  onInvite(): Promise<DeviceInvite | null>;
-  onRevoke(deviceId: string): Promise<void>;
-  onAttach(relayUrl: string, joinToken: string, channelCount?: number): Promise<void>;
-  onDetach(): Promise<void>;
-}) {
+function ThisMachine({ client, origin }: { client: Client | null; origin: string }) {
+  const { devices = [], remote } = useScope(client, "devices") ?? {};
+  const supportsChannels = Boolean(client?.identity?.features?.includes("fabric.channels.v1"));
+  const makeInvite = useAction(client, "device.invite");
+  const revoke = useAction(client, "device.revoke");
+  const relay = useAction(client, "device.remote");
   const [relayUrl, setRelayUrl] = useState("");
   const [joinToken, setJoinToken] = useState("");
   const [channelCount, setChannelCount] = useState(supportsChannels ? 2 : 1);
   const [invite, setInvite] = useState<DeviceInvite | null>(null);
   const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState(false);
+  const rejected = () => setProblem(true);
+  const run = (request: () => Promise<unknown>) => {
+    setBusy(true);
+    setProblem(false);
+    void request().catch(rejected).finally(() => setBusy(false));
+  };
 
   useEffect(() => {
     if (remote?.relayUrl) setRelayUrl(remote.relayUrl);
@@ -151,6 +133,7 @@ function ThisMachine({
           谁能远程连进来，由这份名单决定。撤销一台设备，它的连接立刻断开。
         </p>
       </header>
+      {problem && <p role="alert" className="text-sm text-danger">设备操作未完成，请重试。</p>}
 
       <div className="space-y-2 rounded-lg border border-line bg-surface p-4">
         <p className="text-xs text-muted">
@@ -183,10 +166,10 @@ function ThisMachine({
             type="button"
             className="rounded bg-accent px-4 py-1.5 text-sm text-white disabled:opacity-40"
             disabled={busy || relayUrl.trim().length === 0}
-            onClick={() => {
-              setBusy(true);
-              void onAttach(relayUrl.trim(), joinToken.trim(), supportsChannels ? channelCount : undefined).finally(() => setBusy(false));
-            }}
+            onClick={() => run(() => relay({
+              operation: "attach", relayUrl: relayUrl.trim(), joinToken: joinToken.trim() || null,
+              channelCount: supportsChannels ? channelCount : undefined,
+            }))}
           >
             {attached ? "更新" : "开启远程访问"}
           </button>
@@ -196,10 +179,7 @@ function ThisMachine({
             type="button"
             className="rounded border border-line px-3 py-1 text-xs hover:border-danger hover:text-danger"
             disabled={busy}
-            onClick={() => {
-              setBusy(true);
-              void onDetach().finally(() => setBusy(false));
-            }}
+            onClick={() => run(() => relay({ operation: "detach" }))}
           >
             关闭远程访问
           </button>
@@ -213,12 +193,7 @@ function ThisMachine({
             type="button"
             className="rounded bg-accent px-3 py-1.5 text-xs text-white disabled:opacity-40"
             disabled={busy || !attached}
-            onClick={() => {
-              setBusy(true);
-              void onInvite()
-                .then(setInvite)
-                .finally(() => setBusy(false));
-            }}
+            onClick={() => run(() => makeInvite(null).then(setInvite))}
           >
             生成配对链接
           </button>
@@ -269,7 +244,10 @@ function ThisMachine({
                 <button
                   type="button"
                   className="shrink-0 rounded border border-line px-2 py-1 text-xs hover:border-danger hover:text-danger"
-                  onClick={() => void onRevoke(device.id)}
+                  onClick={() => {
+                    setProblem(false);
+                    void revoke({ deviceId: device.id }).catch(rejected);
+                  }}
                 >
                   撤销
                 </button>

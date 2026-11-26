@@ -1,6 +1,6 @@
 import { fixtureTimeline } from "../fixtures/timeline";
 import type { HubStatus } from "@genehub/proto";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../App";
@@ -311,6 +311,44 @@ describe("the devices panel", () => {
     expect(screen.getByRole("img", { name: "配对二维码" })).toBeInTheDocument();
     expect(screen.getByText("手机")).toBeInTheDocument();
     expect(invite).toHaveBeenCalledWith("device.invite", null);
+  });
+
+  it("scopes relay controls and pairing results to the authenticated machine", async () => {
+    const makeClient = (id: string) => {
+      const action = vi.fn(async (name: string) => {
+        if (name !== "device.invite") throw new Error("remote change refused");
+        return { code: CODE, rendezvousUrl: ENDPOINT, expiresAt: "" };
+      });
+      const inventory = { devices: [], remote: { relayUrl: `https://${id}.example.com`, online: true } };
+      const client = Object.assign(stubClient(), {
+        identity: { machineId: id, fingerprint: id },
+        act: action,
+        watchScope: (scope: string) => ({
+          snapshot: () => scope === "devices" ? inventory : undefined,
+          subscribe: () => () => {},
+        }),
+      });
+      return { client, action };
+    };
+    const first = makeClient("first");
+    const second = makeClient("second");
+    useWorkbench.setState({ client: first.client });
+    const { DevicesPanel } = await import("./DevicesPanel");
+    render(<DevicesPanel origin="https://work.example.com" />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "接入令牌" }), { target: { value: "first-machine-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "生成配对链接" }));
+    await waitFor(() => expect(screen.getByTestId("pairing-link")).toHaveTextContent(CODE));
+
+    act(() => useWorkbench.setState({ client: second.client }));
+    expect(screen.queryByTestId("pairing-link")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "接入令牌" })).toHaveValue("");
+    expect(screen.getByRole("textbox", { name: "中转地址" })).toHaveValue("https://second.example.com");
+    expect(second.action).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭远程访问" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("设备操作未完成");
   });
 });
 
