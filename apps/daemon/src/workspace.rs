@@ -139,15 +139,6 @@ pub struct ScanReport {
     pub terminated: Vec<String>,
 }
 
-/// How a scan found a Space's directory in the registry.
-enum Scanned {
-    Id(String),
-    /// The user removed it. Removal is a decision, and a scan is not allowed to
-    /// undo it.
-    Removed,
-    Failed,
-}
-
 /// Empty path asks for machine roots. Elsewhere `None` still means home.
 pub fn list_directory(requested: Option<&Path>) -> Result<DirectoryListing> {
     if requested.is_some_and(|path| path.as_os_str().is_empty()) {
@@ -400,17 +391,7 @@ impl Workspaces {
             for problem in &discovery.problems {
                 tracing::warn!(%problem, "a Space descriptor cannot be used");
             }
-            let mut links: Vec<(String, Option<String>)> = Vec::new();
-            for root in &discovery.roots {
-                clean &= self.scan_tree(root, None, &mut links, &mut report, &mut budget, false).await;
-            }
-            match self.register_scanned_parents(&links).await {
-                Ok(linked) => report.linked = linked,
-                Err(error) => {
-                    clean = false;
-                    tracing::warn!(%error, "registering scanned Spaces failed")
-                }
-            }
+            clean = self.register_forest(&discovery.roots, None, &mut report).await;
         }
         // A registered Space under the root can vanish without changing what
         // discovery finds, so retiring also runs on the cold cadence.
@@ -536,125 +517,121 @@ impl Workspaces {
         Ok(stale.len())
     }
 
-    /// Whether every Space in this subtree was registered or deliberately left out.
-    async fn scan_tree(
+    /// Prepare the discovered forest without blocking reads of the confirmed registry.
+    async fn register_forest(
         &self,
-        found: &crate::space_descriptor::Found,
+        projects: &[crate::space_descriptor::Found],
         parent: Option<&str>,
-        links: &mut Vec<(String, Option<String>)>,
         report: &mut ScanReport,
-        budget: &mut crate::blocking::WorkBudget,
-        restore_removed: bool,
     ) -> bool {
-        budget.checkpoint().await;
-        let id = match self.scanned_workspace(found, report, restore_removed).await {
-            Scanned::Id(id) => id,
-            Scanned::Removed => return true,
-            Scanned::Failed => return false,
-        };
-        // A root with no children stays an ordinary project, with no
-        // registration of its own.
-        if parent.is_some() || !found.children.is_empty() {
-            links.push((id.clone(), parent.map(str::to_string)));
-        }
+        let restore_removed = parent.is_some();
+        let observed = self.config.read().await.clone();
+        let mut next = observed.clone();
+        let mut changed = HashSet::new();
+        let mut linked = 0;
         let mut clean = true;
-        for child in &found.children {
-            clean &=
-                Box::pin(self.scan_tree(child, Some(&id), links, report, budget, restore_removed))
-                    .await;
-        }
-        clean
-    }
-
-    async fn scanned_workspace(
-        &self,
-        found: &crate::space_descriptor::Found,
-        report: &mut ScanReport,
-        restore_removed: bool,
-    ) -> Scanned {
-        let Ok(source) = crate::guest_paths::guest_path(&found.dir).canonicalize() else {
-            return Scanned::Failed;
-        };
-        let name = found.descriptor.name.clone();
-        if restore_removed && source != found.dir {
-            return self
-                .open(&source, name)
-                .await
-                .map_or(Scanned::Failed, |info| Scanned::Id(info.id));
-        }
-        let known = self
-            .config
-            .read()
-            .await
-            .workspaces
+        let mut budget = crate::blocking::WorkBudget::new();
+        let mut pending: Vec<_> = projects
             .iter()
-            .filter(|entry| !restore_removed && project_directory(entry) == source)
-            .min_by_key(|entry| {
+            .rev()
+            .map(|node| (node, parent.map(str::to_owned)))
+            .collect();
+        if let Some(parent) = parent {
+            if registered_entry(&next, parent).is_err() {
+                return false;
+            }
+            linked += usize::from(register_parent(&mut next, parent, None));
+        }
+        while let Some((found, parent)) = pending.pop() {
+            budget.checkpoint().await;
+            let Ok(source) = crate::guest_paths::guest_path(&found.dir).canonicalize() else {
+                clean = false;
+                continue;
+            };
+            let existing = next
+                .workspaces
+                .iter()
+                .filter(|entry| project_directory(entry) == source)
+                .min_by_key(|entry| {
+                    (
+                        entry.removed,
+                        entry.workspace_file.is_none(),
+                        entry.id.as_str(),
+                    )
+                });
+            if !restore_removed && existing.is_some_and(|entry| entry.removed) {
+                continue;
+            }
+            let name = found.descriptor.name.clone();
+            let (candidate, name) = if restore_removed && source != found.dir {
+                match self.open_candidate(&source, name).await {
+                    Ok(candidate) => candidate,
+                    Err(error) => {
+                        tracing::warn!(%error, "opening a scanned Space failed");
+                        clean = false;
+                        continue;
+                    }
+                }
+            } else {
+                let known = existing.filter(|_| !restore_removed);
                 (
-                    entry.removed,
-                    entry.workspace_file.is_none(),
-                    entry.id.as_str(),
+                    directory_workspace(source, name.clone(), &found.descriptor.folders, known)
+                        .await,
+                    name,
                 )
-            })
-            .cloned();
-        if known.as_ref().is_some_and(|entry| entry.removed) {
-            return Scanned::Removed;
-        }
-        let candidate = directory_workspace(
-            source,
-            name.clone(),
-            &found.descriptor.folders,
-            known.as_ref(),
-        )
-        .await;
-        match self.register_candidate(candidate, name, restore_removed).await {
-            Ok(Some((info, changed))) => {
-                report.opened += usize::from(changed);
-                Scanned::Id(info.id)
+            };
+            let Some((entry, updated)) = stage_candidate(&mut next, candidate, name, restore_removed)
+            else {
+                continue;
+            };
+            let id = entry.id;
+            if updated {
+                changed.insert(id.clone());
             }
-            Ok(None) => Scanned::Removed,
-            Err(error) => {
-                tracing::warn!(dir = %found.dir.display(), %error, "opening a scanned Space failed");
-                Scanned::Failed
+            if parent.is_some() || !found.children.is_empty() {
+                linked += usize::from(register_parent(&mut next, &id, parent));
             }
-        }
-    }
-
-    /// Registers parent links for Spaces that have no registration yet, parents
-    /// first, in one config write. An existing registration is left exactly as
-    /// it is; a link the tree rules refuse is skipped, not forced.
-    ///
-    /// Such a registration has no Builder lock to verify, so its digest is
-    /// empty and its health is not judged against one (`apply_agent_space`).
-    async fn register_scanned_parents(&self, links: &[(String, Option<String>)]) -> Result<usize> {
-        if links.is_empty() {
-            return Ok(0);
+            pending.extend(
+                found
+                    .children
+                    .iter()
+                    .rev()
+                    .map(|child| (child, Some(id.clone()))),
+            );
         }
         let mut config = self.config.write().await;
-        let mut next = config.clone();
-        let mut registered = 0;
-        for (workspace_id, parent) in links {
-            if next
-                .agent_spaces
-                .iter()
-                .any(|space| space.workspace_id == *workspace_id && space.revision > 0)
-            {
-                continue;
-            }
-            let mut proposed = existing_or_unregistered(&next, workspace_id);
-            proposed.parent_workspace_id = parent.clone();
-            proposed.revision = 1;
-            if let Err(error) = crate::agent_space::check_tree(&next.agent_spaces, &proposed) {
-                tracing::warn!(%workspace_id, %error, "a scanned Space link was refused");
-                continue;
-            }
-            record_agent_space(&mut next, proposed);
-            registered += 1;
+        if config.workspaces != observed.workspaces
+            || config.workspace_roots != observed.workspace_roots
+            || config.agent_spaces != observed.agent_spaces
+            || config.workspace_catalog_revision != observed.workspace_catalog_revision
+        {
+            tracing::debug!("workspace registry changed while discovering Spaces");
+            return false;
         }
-        if registered > 0 {
-            config.commit(&self.config_path, next, &self.projection, || {})?;
+        if changed.is_empty() && linked == 0 {
+            return clean;
         }
-        Ok(registered)
+        // Keep any unrelated settings that changed while the filesystem was read.
+        let homes: Vec<_> = next
+            .workspaces
+            .iter()
+            .filter(|entry| changed.contains(&entry.id))
+            .cloned()
+            .collect();
+        let committed = Config {
+            workspaces: next.workspaces,
+            workspace_roots: next.workspace_roots,
+            agent_spaces: next.agent_spaces,
+            workspace_catalog_revision: next.workspace_catalog_revision,
+            ..config.clone()
+        };
+        if let Err(error) = self.confirm_projects(&mut config, committed, &homes) {
+            tracing::warn!(%error, "registering scanned Spaces failed");
+            return false;
+        }
+        report.opened = changed.len();
+        report.linked = linked;
+        clean
     }
 
     /// Whether the user removed the project that lives at `dir`. A removal is a
@@ -1052,21 +1029,8 @@ impl Workspaces {
         if children.is_empty() {
             return Ok(info);
         }
-        let mut links = vec![(info.id.clone(), None)];
-        let mut budget = crate::blocking::WorkBudget::new();
-        let mut report = ScanReport::default();
-        for child in &children {
-            self.scan_tree(
-                child,
-                Some(&info.id),
-                &mut links,
-                &mut report,
-                &mut budget,
-                true,
-            )
+        self.register_forest(&children, Some(&info.id), &mut ScanReport::default())
             .await;
-        }
-        let _ = self.register_scanned_parents(&links).await;
         let config = self.config.read().await;
         Ok(workspace_entry(&config, &info.id)
             .map(|entry| self.describe_with_space(entry, &config))
@@ -1078,6 +1042,30 @@ impl Workspaces {
     /// Opening the same folder twice is a normal thing for a user to do and
     /// should not produce two entries pointing at one directory.
     pub async fn open(&self, root: &Path, name: Option<String>) -> Result<WorkspaceInfo> {
+        let (candidate, name) = self.open_candidate(root, name).await?;
+        let mut config = self.config.write().await;
+        let mut next = config.clone();
+        let (entry, changed) = stage_candidate(&mut next, candidate, name, true)
+            .expect("explicitly opening a project restores it");
+        if changed {
+            self.confirm_projects(&mut config, next, [&entry])?;
+        }
+        let mut info = self.describe_with_space(&entry, &config);
+        drop(config);
+        Self::apply_descriptor(&mut info, &self.descriptors.lock().expect("never poisoned"));
+        // Another channel may have terminated it since the last scan. Only
+        // the scan records that, because it is also what stops the project.
+        if info.terminated_at_ms.is_none() {
+            info.terminated_at_ms = read_termination(Path::new(&info.root));
+        }
+        Ok(info)
+    }
+
+    async fn open_candidate(
+        &self,
+        root: &Path,
+        name: Option<String>,
+    ) -> Result<(WorkspaceEntry, Option<String>)> {
         // A Windows host's spelling (`F:\dir`, or the `\\?\` verbatim form a
         // native caller canonicalized) names the same directory the guest can
         // only reach through its volume preopens — translate before anything
@@ -1093,7 +1081,7 @@ impl Workspaces {
                 .parent()
                 .filter(|_| source.is_file() && is_space_descriptor_file(&source))
         };
-        let (candidate, name) = if let Some(dir) = directory {
+        if let Some(dir) = directory {
             let descriptor = crate::space_descriptor::observe_descriptor(
                 &mut self.descriptors.lock().expect("never poisoned"),
                 dir,
@@ -1113,93 +1101,19 @@ impl Workspaces {
             };
             let candidate =
                 directory_workspace(dir.to_path_buf(), name.clone(), &folders, None).await;
-            (candidate, name)
-        } else if source.is_file() && is_workspace_file(&source) && name.is_none() {
-            (code_workspace(&source)?, None)
-        } else {
-            return Err(anyhow!(
-                "{} is neither a directory nor a .code-workspace file",
-                source.display()
-            ));
-        };
-
-        let (mut info, _) = self
-            .register_candidate(candidate, name, true)
-            .await?
-            .expect("explicitly opening a project restores it");
-        {
-            let mut cache = self.descriptors.lock().expect("never poisoned");
-            let dir = Self::descriptor_dir(&info);
-            if directory != Some(dir) {
-                crate::space_descriptor::observe_descriptor(
-                    &mut cache, dir, std::time::Instant::now(), true, false,
-                );
-            }
-            Self::apply_descriptor(&mut info, &cache);
+            return Ok((candidate, name));
         }
-        apply_termination(
-            &mut info,
-            &*self.config.read().await,
-            &self.terminations.lock().expect("never poisoned"),
+        anyhow::ensure!(
+            source.is_file() && is_workspace_file(&source) && name.is_none(),
+            "{} is neither a directory nor a .code-workspace file",
+            source.display()
         );
-        // Another channel may have terminated it since the last scan. Only
-        // the scan records that, because it is also what stops the project.
-        if info.terminated_at_ms.is_none() {
-            info.terminated_at_ms = read_termination(Path::new(&info.root));
-        }
-        Ok(info)
-    }
-
-    /// Discovery may refresh an entry, but only an explicit open can restore a
-    /// removed project. Recheck under the commit lock after all filesystem work.
-    async fn register_candidate(
-        &self,
-        candidate: WorkspaceEntry,
-        explicit_or_descriptor_name: Option<String>,
-        restore_removed: bool,
-    ) -> Result<Option<(WorkspaceInfo, bool)>> {
-        // A workspace file and its containing directory share one project ID.
-        // Recheck the discovered project under the same lock that commits it.
-        let mut config = self.config.write().await;
-        let existing = existing_project(&config.workspaces, &candidate);
-        if let Some(existing) = existing.filter(|_| !restore_removed) {
-            if existing.removed {
-                return Ok(None);
-            }
-            // A descriptor with no usable folders leaves independently opened
-            // workspaces intact. A declared name can still update the label.
-            let folders_changed = candidate.workspace_file.is_some()
-                && (existing.workspace_file != candidate.workspace_file
-                    || !existing.folders.iter().map(|f| (&f.root, &f.name))
-                        .eq(candidate.folders.iter().map(|f| (&f.root, &f.name))));
-            let name_changed = explicit_or_descriptor_name.as_ref()
-                .is_some_and(|name| name != &existing.name);
-            if !folders_changed && !name_changed {
-                return Ok(Some((self.describe_with_space(existing, &config), false)));
-            }
-        }
-        let mut next = config.clone();
-        let mut candidate = candidate;
-        for folder in &mut candidate.folders {
-            folder.root_handle = next.ensure_workspace_root(&folder.root);
-        }
-        let catalog_changed = if let Some(existing) = existing {
-            candidate.id = existing.id.clone();
-            // The project label survives switching between a folder and a
-            // .code-workspace view. A declared Space name can replace it.
-            candidate.name = explicit_or_descriptor_name.unwrap_or_else(|| existing.name.clone());
-            candidate.removed = false;
-            if &candidate == existing {
-                return Ok(Some((self.describe_with_space(existing, &config), false)));
-            }
-            existing.removed
-                || existing.name != candidate.name
-                || existing.is_git_repo != candidate.is_git_repo
-        } else {
-            true
-        };
-        self.commit_project(&mut config, next, candidate, catalog_changed)
-            .map(|info| Some((info, true)))
+        let candidate = code_workspace(&source)?;
+        crate::space_descriptor::observe_descriptor(
+            &mut self.descriptors.lock().expect("never poisoned"),
+            &candidate.root, std::time::Instant::now(), true, false,
+        );
+        Ok((candidate, None))
     }
 
     fn commit_project(
@@ -1209,18 +1123,22 @@ impl Workspaces {
         entry: WorkspaceEntry,
         catalog_changed: bool,
     ) -> Result<WorkspaceInfo> {
-        if let Some(saved) = next.workspaces.iter_mut().find(|saved| saved.id == entry.id) {
-            *saved = entry.clone();
-        } else {
-            next.workspaces.push(entry.clone());
-        }
-        if catalog_changed {
-            next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
-        }
-        config.commit(&self.config_path, next, &self.projection, || {
-            attach_project_home(&self.homes, &entry);
-        })?;
+        stage_project(&mut next, &entry, catalog_changed);
+        self.confirm_projects(config, next, [&entry])?;
         Ok(self.describe_with_space(&entry, config))
+    }
+
+    fn confirm_projects<'a>(
+        &self,
+        config: &mut Config,
+        next: Config,
+        entries: impl IntoIterator<Item = &'a WorkspaceEntry>,
+    ) -> Result<()> {
+        config.commit(&self.config_path, next, &self.projection, || {
+            for entry in entries {
+                attach_project_home(&self.homes, entry);
+            }
+        })
     }
 
     /// The saved workspace file is the source of folder membership. Serialize
@@ -1620,6 +1538,83 @@ fn apply_agent_space(info: &mut WorkspaceInfo, config: &Config) {
         reasons,
     });
     info.agent_space = Some(registration);
+}
+
+fn register_parent(config: &mut Config, workspace_id: &str, parent: Option<String>) -> bool {
+    if config
+        .agent_spaces
+        .iter()
+        .any(|space| space.workspace_id == workspace_id && space.revision > 0)
+    {
+        return false;
+    }
+    let mut proposed = existing_or_unregistered(config, workspace_id);
+    proposed.parent_workspace_id = parent;
+    proposed.revision = 1;
+    if let Err(error) = crate::agent_space::check_tree(&config.agent_spaces, &proposed) {
+        tracing::warn!(%workspace_id, %error, "a scanned Space link was refused");
+        return false;
+    }
+    record_agent_space(config, proposed);
+    true
+}
+
+/// Discovery refreshes declarations; only explicit opens restore removed projects.
+fn stage_candidate(
+    config: &mut Config,
+    mut candidate: WorkspaceEntry,
+    name: Option<String>,
+    restore_removed: bool,
+) -> Option<(WorkspaceEntry, bool)> {
+    let existing = existing_project(&config.workspaces, &candidate).cloned();
+    if let Some(existing) = existing.as_ref().filter(|_| !restore_removed) {
+        if existing.removed {
+            return None;
+        }
+        let folders_changed = candidate.workspace_file.is_some()
+            && (existing.workspace_file != candidate.workspace_file
+                || !existing
+                    .folders
+                    .iter()
+                    .map(|f| (&f.root, &f.name))
+                    .eq(candidate.folders.iter().map(|f| (&f.root, &f.name))));
+        if !folders_changed && name.as_ref().is_none_or(|name| name == &existing.name) {
+            return Some((existing.clone(), false));
+        }
+    }
+    for folder in &mut candidate.folders {
+        folder.root_handle = config.ensure_workspace_root(&folder.root);
+    }
+    let catalog_changed = if let Some(existing) = existing {
+        candidate.id.clone_from(&existing.id);
+        candidate.name = name.unwrap_or_else(|| existing.name.clone());
+        candidate.removed = false;
+        if candidate == existing {
+            return Some((candidate, false));
+        }
+        existing.removed
+            || existing.name != candidate.name
+            || existing.is_git_repo != candidate.is_git_repo
+    } else {
+        true
+    };
+    stage_project(config, &candidate, catalog_changed);
+    Some((candidate, true))
+}
+
+fn stage_project(config: &mut Config, entry: &WorkspaceEntry, catalog_changed: bool) {
+    if let Some(saved) = config
+        .workspaces
+        .iter_mut()
+        .find(|saved| saved.id == entry.id)
+    {
+        *saved = entry.clone();
+    } else {
+        config.workspaces.push(entry.clone());
+    }
+    if catalog_changed {
+        config.workspace_catalog_revision = config.workspace_catalog_revision.saturating_add(1);
+    }
 }
 
 fn record_agent_space(config: &mut Config, proposed: AgentSpaceEntry) {
@@ -2364,32 +2359,66 @@ mod tests {
     async fn discovered_parent_replaces_revision_zero_and_publishes_after_save() {
         let dir = tempfile::tempdir().unwrap();
         let spaces = workspaces(dir.path()).await;
-        let parent = dir.path().join("parent");
-        let child = parent.join("child");
-        std::fs::create_dir_all(&child).unwrap();
-        let parent = spaces.open(&parent, None).await.unwrap().id;
-        let child = spaces.open(&child, None).await.unwrap().id;
+        let parent_path = dir.path().join("parent");
+        let members = parent_path.join("spaces");
+        let child_path = members.join("child");
+        let new_path = members.join("new");
+        write_verified_pipe_space(dir.path(), &parent_path);
+        write_verified_pipe_space(dir.path(), &child_path);
+        write_verified_pipe_space(dir.path(), &new_path);
+        let parent = spaces.open(&parent_path, None).await.unwrap().id;
+        let child = spaces.open(&child_path, None).await.unwrap().id;
         {
             let mut config = spaces.config.write().await;
             let pending = existing_or_unregistered(&config, &child);
             config.agent_spaces.push(pending);
         }
         let revision = spaces.projection.revision();
-        let links = [(parent.clone(), None), (child.clone(), Some(parent.clone()))];
-        let config_path = &spaces.config_path;
-        crate::config::fail_next_private_save(config_path);
-        assert!(spaces.register_scanned_parents(&links).await.is_err());
+        let changes = spaces.projection.subscribe();
+        let children =
+            crate::space_descriptor::discover_children(&parent_path, &spaces.descriptors).await;
+        let mut report = ScanReport::default();
+        crate::config::fail_next_private_save(&spaces.config_path);
+        assert!(
+            !spaces
+                .register_forest(&children, Some(&parent), &mut report)
+                .await
+        );
+        assert_eq!(report, ScanReport::default());
         assert_eq!(spaces.projection.revision(), revision);
+        assert!(!changes.has_changed().unwrap());
         assert_eq!(spaces.config.read().await.agent_spaces[0].revision, 0);
+        assert_eq!(spaces.list().await.len(), 2);
+        assert_eq!(
+            Config::load(&spaces.config_path).unwrap().workspaces.len(),
+            2
+        );
 
-        assert_eq!(spaces.register_scanned_parents(&links).await.unwrap(), 2);
+        assert!(
+            spaces
+                .register_forest(&children, Some(&parent), &mut report)
+                .await
+        );
+        assert_eq!((report.opened, report.linked), (1, 3));
         assert_eq!(spaces.projection.revision(), revision + 1);
-        let disk = Config::load(config_path).unwrap();
-        assert_eq!(disk.agent_spaces.len(), 2);
+        assert!(changes.has_changed().unwrap());
+        let disk = Config::load(&spaces.config_path).unwrap();
+        assert_eq!(disk.agent_spaces.len(), 3);
         let entry = existing_or_unregistered(&disk, &child);
         assert_eq!(entry.revision, 1);
         assert_eq!(entry.parent_workspace_id.as_deref(), Some(parent.as_str()));
-        assert_eq!(spaces.register_scanned_parents(&links).await.unwrap(), 0);
+        let new_path = new_path.canonicalize().unwrap();
+        let new = disk
+            .workspaces
+            .iter()
+            .find(|row| row.root == new_path)
+            .unwrap();
+        assert_eq!(spaces.homes.root(&new.id).unwrap(), new_path);
+        assert!(
+            spaces
+                .register_forest(&children, Some(&parent), &mut ScanReport::default())
+                .await
+        );
         assert_eq!(spaces.projection.revision(), revision + 1);
     }
 
