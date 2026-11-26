@@ -1409,7 +1409,9 @@ impl SessionManager {
             ));
         }
         let mut chat = self.store.load_chat(&meta.workspace_id, &meta.id)?;
-        self.store.repair_catalog_noise_title(&mut meta, Some(&chat));
+        if let Some(repaired) = self.store.repair_catalog_noise_title(&meta, Some(&chat)) {
+            meta = repaired;
+        }
         let unsaved = self.recover_interrupted_turn(&meta, &mut chat).await?;
         let restored_round = if meta.has_pending_interaction() {
             chat.rounds
@@ -1715,13 +1717,8 @@ impl SessionManager {
     }
 
     async fn project_catalog_row(&self, meta: &SessionMeta, repair_title: bool) -> Result<genehub_proto::CatalogSessionRow> {
-        let mut repaired;
-        let meta = if repair_title && !meta.title_locked && meta.title.as_deref().is_some_and(is_catalog_noise_title) {
-            repaired = meta.clone();
-            self.store.repair_catalog_noise_title(&mut repaired, None);
-            &repaired
-        } else { meta };
-        let mut summary = self.project_meta(meta).await;
+        let repaired = repair_title.then(|| self.store.repair_catalog_noise_title(meta, None)).flatten();
+        let mut summary = self.project_meta(repaired.as_ref().unwrap_or(meta)).await;
         lean_summary(&mut summary);
         summary_row(summary)
     }

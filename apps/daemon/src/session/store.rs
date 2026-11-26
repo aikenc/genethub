@@ -3406,52 +3406,31 @@ pub fn first_user_title(chat: &ChatLog) -> Option<String> {
     })
 }
 
-/// Replaces a persisted catalog heading with the first user line, in memory.
-///
-/// Returns whether `meta.title` changed. The caller writes it back so a list
-/// scan and a rehydrate can share the rule without a second chat load.
-pub fn apply_catalog_title_repair(meta: &mut SessionMeta, chat: &ChatLog) -> bool {
-    if meta.title_locked {
-        return false;
-    }
-    let Some(current) = meta.title.as_deref() else {
-        return false;
-    };
-    if !is_catalog_noise_title(current) {
-        return false;
-    }
-    let Some(title) = first_user_title(chat) else {
-        return false;
-    };
-    meta.title = Some(title);
-    true
-}
-
 impl Store {
-    pub(super) fn repair_catalog_noise_title(&self, meta: &mut SessionMeta, chat: Option<&ChatLog>) {
+    /// Replace a catalog heading only if the observed metadata still owns it.
+    pub(super) fn repair_catalog_noise_title(&self, meta: &SessionMeta, chat: Option<&ChatLog>) -> Option<SessionMeta> {
         if meta.title_locked || !meta.title.as_deref().is_some_and(is_catalog_noise_title) {
-            return;
+            return None;
         }
-        let repaired = (|| {
+        let repair = (|| -> Result<Option<SessionMeta>> {
             let loaded;
             let chat = match chat {
                 Some(chat) => chat,
                 None => { loaded = self.load_chat(&meta.workspace_id, &meta.id)?; &loaded }
             };
-            let mut next = meta.clone();
-            if apply_catalog_title_repair(&mut next, chat) {
-                self.save_meta_checked(&next, || {
-                    let current = self.load_meta(&meta.workspace_id, &meta.id)?;
-                    anyhow::ensure!(current == *meta, "session metadata changed during title repair");
-                    Ok(())
-                })?;
-                *meta = next;
-            }
-            Ok::<_, anyhow::Error>(())
+            let Some(title) = first_user_title(chat) else { return Ok(None); };
+            let next = SessionMeta { title: Some(title), ..meta.clone() };
+            self.save_meta_checked(&next, || {
+                let current = self.load_meta(&meta.workspace_id, &meta.id)?;
+                anyhow::ensure!(current == *meta, "session metadata changed during title repair");
+                Ok(())
+            })?;
+            Ok(Some(next))
         })();
-        if let Err(error) = repaired {
+        repair.unwrap_or_else(|error| {
             tracing::warn!(%error, session_id = %meta.id, "could not repair the catalog-heading title");
-        }
+            None
+        })
     }
 }
 
@@ -3868,8 +3847,8 @@ mod project_home_tests {
             )
             .unwrap();
 
-        let mut stale = session.clone();
-        store.repair_catalog_noise_title(&mut session, None);
+        let stale = session;
+        let mut session = store.repair_catalog_noise_title(&stale, None).unwrap();
         assert_eq!(session.title.as_deref(), Some("genet-beta 更新到最新"));
         assert_eq!(session.updated_at_ms, 1, "a title repair is not activity");
         let loaded = store.load_meta("w1", "s1").unwrap();
@@ -3881,7 +3860,7 @@ mod project_home_tests {
         session.description = Some("Keep edited fields".into());
         store.save_meta(&session).unwrap();
         let revision = store.summary_source.revision();
-        store.repair_catalog_noise_title(&mut stale, None);
+        assert!(store.repair_catalog_noise_title(&stale, None).is_none());
         assert_eq!(stale.title.as_deref(), Some("Skill Selection Guidance"));
         assert_eq!(store.load_meta("w1", "s1").unwrap(), session);
         assert_eq!(store.summary_source.revision(), revision);
