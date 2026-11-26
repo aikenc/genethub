@@ -82,11 +82,6 @@ pub struct Run {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Agents {
-        routes: bool,
-        tags: Vec<String>,
-        media_tags: Vec<String>,
-    },
     Run(Box<Run>),
     Respond(RespondArgs),
     Model(ModelArgs),
@@ -149,7 +144,6 @@ pub async fn sugar(agent_id: &str, args: &[String], selection: &Selection) -> i3
 
 fn parse_agent(args: &[String], selection: &Selection) -> Result<Command, CliFailure> {
     match args.first().map(String::as_str) {
-        Some("list") => parse_agent_list(&args[1..]),
         Some("run") => {
             let options = Run::parse(&args[1..], selection)?;
             let agent_id = options.agent_id.clone();
@@ -201,7 +195,8 @@ fn tiers(tags: &[String]) -> Result<Vec<String>, CliFailure> {
         .map_err(|error| CliFailure::invalid_args(error.to_string()))
 }
 
-fn parse_agent_list(args: &[String]) -> Result<Command, CliFailure> {
+/// An explicit route request with no tag represents every available route.
+pub(super) fn inventory_tags(args: Value) -> Result<Option<Vec<String>>, CliFailure> {
     #[derive(Default, serde::Deserialize)]
     #[serde(default)]
     struct Filters {
@@ -209,16 +204,14 @@ fn parse_agent_list(args: &[String]) -> Result<Command, CliFailure> {
         tags: Vec<String>,
         media: Vec<String>,
     }
-    let Filters {
-        routes,
-        tags,
-        media,
-    } = command_arguments("agent.list", args)?;
-    Ok(Command::Agents {
-        routes: routes || !tags.is_empty() || !media.is_empty(),
-        tags: if tags.is_empty() { tags } else { tiers(&tags)? },
-        media_tags: media_tags(&media)?,
-    })
+    let Filters { routes, tags, media } = serde_json::from_value(args)
+        .map_err(|error| CliFailure::invalid_args(error.to_string()))?;
+    if !routes && tags.is_empty() && media.is_empty() {
+        return Ok(None);
+    }
+    let mut tags = if tags.is_empty() { tags } else { tiers(&tags)? };
+    tags.extend(media_tags(&media)?);
+    Ok(Some(tags))
 }
 
 fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliFailure> {
@@ -384,18 +377,6 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
         Err(error) => return output::fail(error),
     };
     let result = match command {
-        Command::Agents {
-            routes,
-            tags,
-            media_tags,
-        } => super::generic::cli_agent_inventory(&rpc).await.map(|agents| {
-            let data = if routes {
-                routes_of(&agents, &tags, &media_tags)
-            } else {
-                json!({"agents": agents})
-            };
-            output::succeed("agent.list", data)
-        }),
         Command::Run(run) => run_conversation(&rpc, *run, selection.machine.is_none()).await,
         Command::Respond(args) => respond(&rpc, args).await
             .map(|data| output::succeed("session.respond", data)),
@@ -418,8 +399,8 @@ async fn update_meta(
 /// One line per route, in the shape the router uses, so an Agent can choose
 /// without reading every model of every Agent. `default` marks the model an
 /// Agent starts with when nobody names one.
-fn routes_of(agents: &[genehub_proto::AgentInfo], tags: &[String], media_tags: &[String]) -> Value {
-    let required = crate::agent_routing::normalize_tags(tags.iter().chain(media_tags).cloned());
+pub(super) fn routes_of(agents: &[genehub_proto::AgentInfo], required: Vec<String>) -> Value {
+    let required = crate::agent_routing::normalize_tags(required);
     let mut routes = Vec::new();
     for agent in agents {
         for route in agent.routes.as_deref().unwrap_or_default() {

@@ -491,11 +491,11 @@ async fn call_alias(
     }
 }
 
-pub(super) async fn cli_agent_inventory(
-    rpc: &Rpc,
+async fn cli_agent_inventory(
+    rpc: &Rpc, scope: &str,
 ) -> Result<Vec<genehub_proto::AgentInfo>, CliFailure> {
     let mut agents: Vec<genehub_proto::AgentInfo> = rpc
-        .read_data("agents", None)
+        .read_data(scope, None)
         .await
         .map_err(query::rpc_error)?;
     for agent in &mut agents {
@@ -505,7 +505,7 @@ pub(super) async fn cli_agent_inventory(
 }
 
 async fn agent_row(rpc: &Rpc, id: &Value) -> Result<Value, CliFailure> {
-    let agent = cli_agent_inventory(rpc)
+    let agent = cli_agent_inventory(rpc, "agents")
         .await?
         .into_iter()
         .find(|agent| Some(agent.id.as_str()) == id.as_str());
@@ -655,11 +655,25 @@ pub(super) async fn run_alias(name: &str, words: &[String], selection: &Selectio
     let command = command_metadata(name)?;
     let alias = command.alias?;
     let result = async {
-        let args = command.parse_alias(name, words)?;
+        let mut args = command.parse_alias(name, words)?;
+        let inventory = if name == "agent.list" {
+            Some(super::converse::inventory_tags(args.take())?)
+        } else {
+            None
+        };
         let rpc = query::connect_selected(selection).await?;
         match alias {
             Alias::Call(action, result) => call_alias(&rpc, action, result, args).await,
-            Alias::Read(scope, field) => read_alias(&rpc, name, scope, field, args).await,
+            Alias::Read(scope, field) => {
+                if let Some(tags) = inventory {
+                    let agents = cli_agent_inventory(&rpc, scope).await?;
+                    return Ok(match tags {
+                        Some(tags) => super::converse::routes_of(&agents, tags),
+                        None => project_data(field, json!(agents)),
+                    });
+                }
+                read_alias(&rpc, name, scope, field, args).await
+            }
             Alias::Content(method, field) => rpc.read_content(method, args).await
                 .map_err(query::rpc_error).and_then(|rows| {
                     rows.into_iter().next().map(|item| project_data(field, item))
@@ -1035,7 +1049,7 @@ commands! {
         routes: Flag = "--routes" @ ["default" => false, "description" => "--routes; print only the routable Agent/model pairs, one per line: agentId, modelId, tags, cost, default. This is what `agent run --tag` chooses from"],
         tags: Texts = "--tag" @ ["description" => "--tag, repeatable; implies --routes; keep routes whose tags contain every one (Ultra, Max, Pro, Flash, Mini, 图片理解, 视频理解, or a Human-defined tag)", "items" => json!({"maxLength": 40, "minLength": 1, "type": "string"}), "maxItems" => 4],
         media: Texts = "--media" @ ["description" => "--media; implies --routes; keep routes that understand the medium", "items" => json!({"enum": ["image", "video"]}), "maxItems" => 2],
-    }, [];
+    }, [] reads "agents" => ("agents");
     "agent.run" (Routable, WriteStream, cwd) => "genet agent run (--agent <id> | --tag <tier>... [--media image|video]) \"<prompt>\" [--cwd <dir> | --workspace <id>] \
              [--session <id>] [--model <id>] [--mode <id>] [--effort <id>] [--title <t>] \
              [--label <label>]... [--description <text>] [--system] [--creation-id <id>] [--prepare-only] [--message-id <id>] [--wait|--no-wait] [--since-seq <n>] \
