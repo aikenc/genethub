@@ -952,11 +952,8 @@ type MetadataReads = crate::blocking::InFlightReads<(u64, Option<String>), Arc<V
 #[derive(Default)]
 struct PageCatalog {
     generation: u64,
-    write_revision: u64,
     observation_revision: u64,
-    homes_revision: u64,
-    checked_at: Option<std::time::Instant>,
-    initialized: bool,
+    reconciled: Option<(u64, std::time::Instant)>,
     files: BTreeMap<PathBuf, ObservedFile>,
     pending: HashSet<CatalogSessionRef>,
     errors: HashMap<PathBuf, (Vec<String>, String)>,
@@ -1182,6 +1179,13 @@ struct ObservedFile {
 }
 
 impl PageCatalog {
+    fn invalidate_reconciliation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some((_, due)) = &mut self.reconciled {
+            *due = std::time::Instant::now();
+        }
+    }
+
     fn home_files<'a>(&'a self, sessions: &'a Path) -> impl Iterator<Item = (&'a PathBuf, &'a OsStr, &'a ObservedFile)> + 'a {
         self.files.range(sessions.to_owned()..)
             .take_while(move |(path, _)| path.starts_with(sessions))
@@ -1238,7 +1242,7 @@ impl PageCatalog {
             seen.owners.clear();
         }
         let known = self.homes.contains_key(&sessions);
-        let cold = !self.initialized && !known && listing_error.is_none();
+        let cold = self.reconciled.is_none() && !known && listing_error.is_none();
         let entry = self.homes.entry(sessions.clone()).or_insert_with(|| {
             let tombstones = sessions.with_file_name(TOMBSTONES_DIR);
             HomeSweep {
@@ -1808,16 +1812,13 @@ impl Store {
                 if let Some(owner) = owner {
                     stamped.workspace_id = owner;
                     stamped.clear_retired_execution();
-                    cache.write_revision = cache.write_revision.wrapping_add(1);
-                    let changed = cache.write_revision;
                     cache.install_confirmed(path.clone(), CatalogFile {
                         stamp: MetadataStamp::read(&path), meta: Some(Arc::new(stamped)),
-                        changed,
+                        changed: self.summary_source.revision() + 1,
                     });
                     cache.wrote(&path);
                 } else {
-                    cache.generation = cache.generation.wrapping_add(1);
-                    cache.checked_at = None;
+                    cache.invalidate_reconciliation();
                 }
             },
         )
@@ -1959,12 +1960,11 @@ impl Store {
         let path = directory.join("meta.json");
         let mut catalog = self.catalog()?;
         self.summary_source.commit_confirmed(durably_delete, |_| {
-            catalog.generation = catalog.generation.wrapping_add(1);
-            catalog.checked_at = None;
-            catalog.write_revision = catalog.write_revision.wrapping_add(1);
-            let changed = catalog.write_revision;
+            catalog.invalidate_reconciliation();
             // Fence observations made before the durable deletion until the next sweep.
-            catalog.install_confirmed(path.clone(), CatalogFile { stamp: None, meta: None, changed });
+            catalog.install_confirmed(path.clone(), CatalogFile {
+                stamp: None, meta: None, changed: self.summary_source.revision() + 1,
+            });
             let now = std::time::Instant::now();
             if let Some(watch) = catalog.files.get_mut(&path).and_then(|file| file.watch.as_mut()) {
                 watch.hurry(now);
@@ -2151,26 +2151,21 @@ impl Store {
             // A presentation read uses the current projection. Expiry belongs
             // to background reconciliation, never to an already-cached page.
             // New/changed home registrations still need their initial scan.
-            if cache.initialized && cache.homes_revision == revision {
+            if cache.reconciled.is_some_and(|(observed, _)| observed == revision) {
                 return Ok(());
             }
         }
-        self.reconcile_catalog().await
-    }
-
-    /// The existing discovery task owns periodic external-file reconciliation.
-    /// The first pass reads every home; later passes look only at what is due
-    /// (see [`CATALOG_CADENCE`]). Recovery may explicitly request fresh facts.
-    pub(super) async fn reconcile_catalog(&self) -> Result<()> {
-        let _sweep = crate::diagnostics::read::observe("catalog_global_lock", None, None, async {
-            Ok(self.sweep.lock().await)
-        })
-        .await?;
         self.reconcile_observation(None).await
     }
 
-    /// An explicit project read reuses its physical home's short observation window.
-    async fn reconcile_observation(&self, workspace: Option<&str>) -> Result<()> {
+    /// Discovery sweeps all homes on their cadence. A scoped read instead
+    /// shares its physical home's short validation window.
+    pub(super) async fn reconcile_observation(&self, workspace: Option<&str>) -> Result<()> {
+        let _sweep = if workspace.is_none() {
+            Some(crate::diagnostics::read::observe("catalog_global_lock", None, None, async {
+                Ok(self.sweep.lock().await)
+            }).await?)
+        } else { None };
         loop {
             let revision = self.homes_revision();
             let directory = workspace.map(|id| self.homes.sessions_dir(id)).transpose()?;
@@ -2180,8 +2175,8 @@ impl Store {
                     Some(ref directory) => cache.homes.get(directory)
                         .and_then(|home| home.validated)
                         .is_some_and(|(observed, at)| observed == revision && at.elapsed() < SCOPE_REUSE),
-                    None => cache.initialized && cache.homes_revision == revision
-                        && cache.checked_at.is_some_and(|at| at.elapsed() < CATALOG_SWEEP_EVERY),
+                    None => cache.reconciled.is_some_and(|(observed, due)|
+                        observed == revision && std::time::Instant::now() < due),
                 };
                 if reusable && self.homes_revision() == revision {
                     return Ok(());
@@ -2228,9 +2223,7 @@ impl Store {
             for path in stale {
                 cache.forget_home(&path);
             }
-            cache.homes_revision = revision;
-            cache.checked_at = Some(now);
-            cache.initialized = true;
+            cache.reconciled = Some((revision, now + CATALOG_SWEEP_EVERY));
         }
         Ok(true)
     }
@@ -2350,7 +2343,10 @@ impl Store {
                     .homes
                     .get(&plan.sessions)
                     .map(|home| home.observation_revision);
-                (plan, cache.write_revision, observation_revision)
+                // A committed local write advances this source with the
+                // catalog lock held. Later observations must not replace it
+                // with a file they read before that commit.
+                (plan, self.summary_source.revision(), observation_revision)
             };
             let home_path = plan.sessions.clone();
             let home = crate::diagnostics::read::observe(
@@ -2619,7 +2615,7 @@ impl Store {
         if !full_scope {
             // Previously observed physical files are located by their path
             // from the current registration. A fresh read still owns the fact.
-            let observed = self.catalog().ok().filter(|cache| cache.initialized)
+            let observed = self.catalog().ok().filter(|cache| cache.reconciled.is_some())
                 .map(|cache| homes.iter().filter(|(_, directory)| {
                     let path = directory.join(session_id).join("meta.json");
                     cache.files.get(&path).and_then(|observed| observed.file.as_ref())
@@ -3696,10 +3692,11 @@ mod project_home_tests {
             .save_meta(&meta("s_remove", "w1", root.path()))
             .unwrap();
         let revision = store.homes_revision();
-        let write = store.catalog().unwrap().write_revision;
+        let write = store.summary_source.revision();
         let observed = store.fresh_metadata_scan(None).await.unwrap();
         let registered: HashSet<_> = observed.iter().map(|home| home.sessions.clone()).collect();
 
+        store.summary_source.invalidate();
         store.save_meta(&meta("s_new", "w1", root.path())).unwrap();
         store.delete("w1", "s_remove").unwrap();
         assert!(!store.publish_catalog(
@@ -3750,7 +3747,7 @@ mod project_home_tests {
         assert_eq!(store.metadata_window(Some("w1"), true, None, 10).await.unwrap()[0].id, owned.id);
         assert!(store.confirmed_metadata(&unrelated.catalog_ref()).is_none());
         assert_eq!(store.metadata_window(None, true, None, 10).await.unwrap().len(), 2);
-        assert!(store.catalog().unwrap().initialized);
+        assert!(store.catalog().unwrap().reconciled.is_some());
     }
 
     #[tokio::test]
@@ -3763,13 +3760,13 @@ mod project_home_tests {
         let keep = titled("s_keep", "keep", root.path());
         write_elsewhere(root.path(), &gone, None);
         write_elsewhere(root.path(), &keep, None);
-        store.reconcile_catalog().await.unwrap();
+        store.reconcile_observation(None).await.unwrap();
         assert!(store.confirmed_metadata(&gone.catalog_ref()).is_some());
 
         let path = store.session_dir("w1", &gone.id).unwrap();
         fs::rename(path, root.path().join("session.moved")).unwrap();
         homes.attach_project("w2", "second", root.path());
-        store.reconcile_catalog().await.unwrap();
+        store.reconcile_observation(None).await.unwrap();
         assert!(store.confirmed_metadata(&gone.catalog_ref()).is_none());
         assert!(store.confirmed_metadata(&keep.catalog_ref()).is_some());
     }
@@ -4037,7 +4034,7 @@ mod project_home_tests {
         fn age_catalog(&self) {
             let mut cache = self.page_catalog.lock().unwrap();
             let now = std::time::Instant::now();
-            cache.checked_at = None;
+            cache.invalidate_reconciliation();
             for watch in cache.files.values_mut().filter_map(|file| file.watch.as_mut()) {
                 watch.hurry(now);
             }
@@ -4050,7 +4047,7 @@ mod project_home_tests {
 
         fn forget_validation(&self) {
             let mut cache = self.page_catalog.lock().unwrap();
-            cache.checked_at = None;
+            cache.invalidate_reconciliation();
             for home in cache.homes.values_mut() {
                 home.validated = None;
             }
@@ -4079,7 +4076,7 @@ mod project_home_tests {
             hour_ago(),
         );
         store.forget_validation();
-        store.reconcile_catalog().await.unwrap();
+        store.reconcile_observation(None).await.unwrap();
         assert_eq!(
             title_of(&store, None, "s_cold").await.as_deref(),
             Some("aa"),
@@ -4099,7 +4096,7 @@ mod project_home_tests {
         let store = Store::new(homes.clone());
         let before = titled("s1", "confirmed", root.path());
         write_elsewhere(root.path(), &before, None);
-        store.reconcile_catalog().await.unwrap();
+        store.reconcile_observation(None).await.unwrap();
 
         let tombstones = root.path().join(".genethub/tombstones");
         fs::write(&tombstones, b"unreadable as a directory").unwrap();
@@ -4109,7 +4106,7 @@ mod project_home_tests {
         assert!(store.metadata_window(Some("w1"), true, None, 10).await.is_err());
         assert_eq!(store.confirmed_metadata(&before.catalog_ref()).unwrap().title, before.title);
         let cold = Store::new(homes);
-        cold.reconcile_catalog().await.unwrap();
+        cold.reconcile_observation(None).await.unwrap();
         assert!(cold.confirmed_metadata(&before.catalog_ref()).is_none());
 
         fs::remove_file(tombstones).unwrap();
@@ -4127,7 +4124,7 @@ mod project_home_tests {
         let store = Store::new(homes);
         let item = titled("s_unreadable", "confirmed", root.path());
         write_elsewhere(root.path(), &item, hour_ago());
-        store.reconcile_catalog().await.unwrap();
+        store.reconcile_observation(None).await.unwrap();
 
         let path = store.session_dir("w1", &item.id).unwrap().join("meta.json");
         std::fs::remove_file(&path).unwrap();
@@ -4160,7 +4157,7 @@ mod project_home_tests {
         homes.attach("w1", root.path());
         let store = Store::new(homes);
         write_elsewhere(root.path(), &titled("s_old", "aa", root.path()), hour_ago());
-        store.reconcile_catalog().await.unwrap();
+        store.reconcile_observation(None).await.unwrap();
         let listing_due = || {
             let cache = store.page_catalog.lock().unwrap();
             cache.homes.values().next().unwrap().listing.next_due()
@@ -4169,12 +4166,12 @@ mod project_home_tests {
         {
             let mut cache = store.page_catalog.lock().unwrap();
             let now = std::time::Instant::now();
-            cache.checked_at = None;
+            cache.invalidate_reconciliation();
             for watch in cache.files.values_mut().filter_map(|file| file.watch.as_mut()) {
                 watch.hurry(now);
             }
         }
-        store.reconcile_catalog().await.unwrap();
+        store.reconcile_observation(None).await.unwrap();
         assert_eq!(listing_due(), before);
     }
 
@@ -4264,7 +4261,7 @@ mod project_home_tests {
             &titled("s_cold", "aa", root.path()),
             hour_ago(),
         );
-        store.reconcile_catalog().await.unwrap();
+        store.reconcile_observation(None).await.unwrap();
 
         write_elsewhere(
             root.path(),
@@ -4272,7 +4269,7 @@ mod project_home_tests {
             hour_ago(),
         );
         store.age_catalog();
-        store.reconcile_catalog().await.unwrap();
+        store.reconcile_observation(None).await.unwrap();
         assert_eq!(
             title_of(&store, None, "s_cold").await.as_deref(),
             Some("bb")
@@ -4288,7 +4285,7 @@ mod project_home_tests {
         store
             .save_meta(&titled("s_own", "own", root.path()))
             .unwrap();
-        store.reconcile_catalog().await.unwrap();
+        store.reconcile_observation(None).await.unwrap();
 
         write_elsewhere(root.path(), &titled("s_new", "new", root.path()), None);
         store.forget_validation();
@@ -4349,7 +4346,7 @@ mod project_home_tests {
         store
             .save_meta(&titled("s_known", "known", root.path()))
             .unwrap();
-        store.reconcile_catalog().await.unwrap();
+        store.reconcile_observation(None).await.unwrap();
         write_elsewhere(root.path(), &titled("s_known", "edited", root.path()), None);
         write_elsewhere(root.path(), &titled("s_late", "late", root.path()), None);
         assert_eq!(

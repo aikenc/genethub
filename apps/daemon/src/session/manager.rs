@@ -1939,7 +1939,7 @@ impl SessionManager {
     }
 
     pub(crate) async fn observe_summary_facts(&self) -> Result<()> {
-        let result = self.store.reconcile_catalog().await;
+        let result = self.store.reconcile_observation(None).await;
         self.summary_source().invalidate();
         result
     }
@@ -9881,7 +9881,7 @@ mod tests {
         // not trigger cleanup. Keep the row hidden throughout the deferred reap.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while residual.exists() && tokio::time::Instant::now() < deadline {
-            restarted.store.reconcile_catalog().await.unwrap();
+            restarted.store.reconcile_observation(None).await.unwrap();
             assert!(listed_sessions(&restarted, None).await.is_empty());
             if residual.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
