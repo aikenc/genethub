@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 #[cfg(not(target_family = "wasm"))]
@@ -9,6 +10,24 @@ use genet_native::fs_watch::Watch;
 pub(crate) use genet_wasi::fs_watch::shallow_generation;
 #[cfg(target_family = "wasm")]
 use genet_wasi::fs_watch::Watch;
+
+/// Observe native signals while a source has leases, with sparse reconciliation.
+pub(crate) async fn watch_while(
+    signals: Duration, reconciliation: Duration, mut inspect: impl FnMut(bool) -> bool,
+) {
+    let mut reconcile = tokio::time::Instant::now() + reconciliation;
+    loop {
+        tokio::time::sleep(signals).await;
+        let now = tokio::time::Instant::now();
+        let due = now >= reconcile;
+        if due {
+            reconcile = now + reconciliation;
+        }
+        if !inspect(due) {
+            return;
+        }
+    }
+}
 
 /// A bounded invalidation hint from the closest existing directory.
 ///

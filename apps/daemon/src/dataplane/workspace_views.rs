@@ -7,7 +7,7 @@ use genehub_proto::FileNode;
 use serde_json::json;
 
 use super::sync::{Objects, Projection};
-use crate::fs_observe::FileObservation;
+use crate::fs_observe::{watch_while, FileObservation};
 
 const MAX_OBSERVED_SCOPES: usize = 128;
 /// A single guest-side readiness probe, with no filesystem reads while quiet.
@@ -163,7 +163,8 @@ impl WorkspaceViews {
                 active.views.insert(view.clone(), Arc::downgrade(&source));
                 if !active.polling {
                     active.polling = true;
-                    tokio::spawn(self.clone().poll());
+                    let owner = Arc::clone(self);
+                    tokio::spawn(watch_while(SIGNAL_CHECK, CONTROL_RECONCILIATION, move |recheck| owner.poll(recheck)));
                 }
                 source
             }
@@ -172,36 +173,29 @@ impl WorkspaceViews {
         Ok(Some(source))
     }
 
-    async fn poll(self: Arc<Self>) {
-        let mut reconcile = tokio::time::Instant::now() + CONTROL_RECONCILIATION;
-        loop {
-            tokio::time::sleep(SIGNAL_CHECK).await;
-            let sources = {
-                let mut active = self.inner.lock().unwrap();
-                let sources: Vec<_> = active.views.values().filter_map(Weak::upgrade).collect();
-                if sources.is_empty() {
-                    active.views.clear();
-                    active.polling = false;
-                    return;
-                }
-                sources
-            };
-            let recheck = tokio::time::Instant::now() >= reconcile;
-            if recheck {
-                reconcile = tokio::time::Instant::now() + CONTROL_RECONCILIATION;
+    fn poll(&self, recheck: bool) -> bool {
+        let sources = {
+            let mut active = self.inner.lock().unwrap();
+            let sources: Vec<_> = active.views.values().filter_map(Weak::upgrade).collect();
+            if sources.is_empty() {
+                active.views.clear();
+                active.polling = false;
+                return false;
             }
-            for source in sources {
-                let mut dirty = recheck;
-                for watch in source.watches.lock().unwrap().iter_mut().flatten() {
-                    // A lost watch invalidates the view as well. Actual reads
-                    // and their errors always come from the original source.
-                    dirty |= watch.take().unwrap_or(true);
-                }
-                if dirty {
-                    source.source.invalidate();
-                }
+            sources
+        };
+        for source in sources {
+            let mut dirty = recheck;
+            for watch in source.watches.lock().unwrap().iter_mut().flatten() {
+                // A lost watch invalidates the view as well. Actual reads
+                // and their errors always come from the original source.
+                dirty |= watch.take().unwrap_or(true);
+            }
+            if dirty {
+                source.source.invalidate();
             }
         }
+        true
     }
 
     pub(crate) fn changed(&self, workspace: &str, registration_changed: bool) {

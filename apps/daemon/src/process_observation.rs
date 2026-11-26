@@ -9,7 +9,7 @@ use genet_native::process_exit::ProcessExit;
 #[cfg(target_family = "wasm")]
 use genet_wasi::process_exit::ProcessExit;
 
-use crate::fs_observe::FileObservation;
+use crate::fs_observe::{watch_while, FileObservation};
 use crate::processes::Processes;
 
 /// One watcher per observed OS lifetime. The projection, including ownership,
@@ -38,8 +38,24 @@ impl ObservedProcesses {
         *slot = Arc::downgrade(&current);
         let source = slot.clone();
         let owner = Arc::downgrade(owner);
-        let registry = FileObservation::open(registry_dir, false).ok();
-        tokio::spawn(observe(source, owner, registry));
+        let mut registry = FileObservation::open(registry_dir, false).ok();
+        // Native exit observations are precise; external agents can fork without an event.
+        tokio::spawn(watch_while(Duration::from_millis(250), Duration::from_secs(30), move |recheck| {
+            let (Some(source), Some(owner)) = (source.upgrade(), owner.upgrade()) else {
+                return false;
+            };
+            let mut changed = source.changed() || recheck;
+            if let Some(result) = registry.as_mut().map(FileObservation::take) {
+                changed |= result.unwrap_or_else(|_| {
+                    registry = None;
+                    true
+                });
+            }
+            if changed {
+                owner.projection.invalidate();
+            }
+            true
+        }));
         current
     }
 }
@@ -89,38 +105,5 @@ impl Observation {
             }
         }
         dirty
-    }
-}
-
-async fn observe(
-    source: Weak<Observation>,
-    owner: Weak<Processes>,
-    mut registry: Option<FileObservation>,
-) {
-    let mut reconcile = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let (Some(source), Some(owner)) = (source.upgrade(), owner.upgrade()) else {
-            return;
-        };
-        let mut changed = source.changed();
-        if let Some(watch) = registry.as_mut() {
-            match watch.take() {
-                Ok(dirty) => changed |= dirty,
-                Err(_) => {
-                    registry = None;
-                    changed = true;
-                }
-            }
-        }
-        // Native exit observations are precise; newly forked descendants
-        // can appear without any event from a third-party Agent adapter.
-        if tokio::time::Instant::now() >= reconcile {
-            reconcile = tokio::time::Instant::now() + Duration::from_secs(30);
-            changed = true;
-        }
-        if changed {
-            owner.projection.invalidate();
-        }
     }
 }
