@@ -13,7 +13,6 @@ fn row(pid: u32, parent: u32, group: u32, command: &str) -> Row {
 fn agent(pid: u32) -> Agent {
     Agent {
         pid,
-        group: pid,
         watched_at: std::time::Instant::now(),
     }
 }

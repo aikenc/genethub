@@ -42,8 +42,8 @@ const CENSUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// The agent whose descendants are being watched, for one session.
 #[derive(Debug, Clone, Copy)]
 struct Agent {
+    /// The Agent starts as a session leader, so this is also its group ID.
     pid: u32,
-    group: u32,
     /// When this pid was learned, so that it can be told apart from a later
     /// process wearing the same number.
     watched_at: std::time::Instant,
@@ -74,9 +74,7 @@ const CLOCK_SLACK: u64 = 5;
 
 /// Which session each running agent belongs to.
 ///
-/// Deliberately thin: it holds the two numbers needed to ask the operating
-/// system a question, and nothing that could disagree with the operating
-/// system's answer.
+/// Live ownership comes from a fresh OS census of the watched Agent.
 #[derive(Default)]
 pub struct Processes {
     agents: RwLock<HashMap<String, Agent>>,
@@ -104,7 +102,6 @@ impl Processes {
             session_id.to_string(),
             Agent {
                 pid,
-                group: pid,
                 watched_at: std::time::Instant::now(),
             },
         );
@@ -264,6 +261,10 @@ impl Processes {
 
     /// Cancellation must distinguish an empty census from an unavailable one.
     pub(crate) async fn stop_all_checked(&self, session_id: &str) -> anyhow::Result<usize> {
+        self.stop_session(session_id, true).await
+    }
+
+    async fn stop_session(&self, session_id: &str, verify: bool) -> anyhow::Result<usize> {
         let Some(agent) = self.agents.read().await.get(session_id).copied() else {
             return Ok(0);
         };
@@ -274,7 +275,10 @@ impl Processes {
         // Signal each verified pid, never its whole group: a row still in the
         // Agent's group must not take the Agent down before its own abort
         // protocol runs.
-        self.terminate(&claimed).await;
+        let stopped = self.terminate(&claimed).await;
+        if !verify {
+            return Ok(if stopped { claimed.len() } else { 0 });
+        }
         let after = census()
             .await
             .ok_or_else(|| anyhow::anyhow!("process cleanup could not be verified"))?;
@@ -310,7 +314,7 @@ impl Processes {
             owned.extend(
                 claimed_by(&census, agent, agent.watched_at.elapsed().as_secs())
                     .into_iter()
-                    .filter(|row| row.group != agent.group),
+                    .filter(|row| row.group != agent.pid),
             );
         }
         let _ = terminate_snapshot(&owned).await;
@@ -331,14 +335,14 @@ impl Processes {
             // Recheck that the group still exists before aiming a SIGKILL at
             // the number. A group id outlives its leader only while members
             // remain; a reused number with no matching group is skipped.
-            let present = census.iter().any(|row| row.group == agent.group);
+            let present = census.iter().any(|row| row.group == agent.pid);
             if !present {
                 continue;
             }
-            match crate::process::kill_group(agent.group).await {
+            match crate::process::kill_group(agent.pid).await {
                 Ok(()) => stopped += 1,
                 Err(error) => {
-                    tracing::warn!(group = agent.group, %error, "forced group kill failed");
+                    tracing::warn!(group = agent.pid, %error, "forced group kill failed");
                 }
             }
         }
@@ -347,19 +351,10 @@ impl Processes {
 
     /// Ends everything a session left running, but not the agent itself.
     pub async fn stop_all(&self, session_id: &str) -> usize {
-        let Some(agent) = self.agents.read().await.get(session_id).copied() else {
-            return 0;
-        };
-        let Some(census) = census().await else {
-            tracing::warn!(session = %session_id, "cannot end what a session left running: the operating system did not answer");
-            return 0;
-        };
-        let claimed = claimed_by(&census, agent, agent.watched_at.elapsed().as_secs());
-        if self.terminate(&claimed).await {
-            claimed.len()
-        } else {
+        self.stop_session(session_id, false).await.unwrap_or_else(|error| {
+            tracing::warn!(session = %session_id, %error, "cannot end what a session left running");
             0
-        }
+        })
     }
 
     async fn owners(&self, session_ids: &[String]) -> Vec<Agent> {
@@ -441,7 +436,7 @@ fn claimed_by(census: &[Row], agent: Agent, watched_for: u64) -> Vec<&Row> {
     census
         .iter()
         .filter(|row| row.pid != agent.pid)
-        .filter(|row| row.group == agent.group || descendants.contains(&row.pid))
+        .filter(|row| row.group == agent.pid || descendants.contains(&row.pid))
         .collect()
 }
 
