@@ -5,6 +5,7 @@
 //! reloads, so a Live update swaps the binary under a running conversation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -335,6 +336,28 @@ struct Handover {
     live: Arc<Live>,
     id: u64,
     complete: bool,
+}
+
+impl Handover {
+    async fn run<T>(
+        live: &Arc<Live>, execution: &Execution,
+        action: impl Future<Output = Result<T>>,
+        stopped: &str, expired: impl FnOnce() -> String,
+    ) -> Result<T> {
+        let mut owner = Self { live: live.clone(), id: execution.id, complete: false };
+        let mut cancel = execution.cancel.subscribe();
+        let result = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|canceled| *canceled) => Err(anyhow!("{stopped}")),
+            result = tokio::time::timeout(HANDOVER_BUDGET, action) =>
+                result.unwrap_or_else(|_| Err(anyhow!(expired()))),
+        };
+        if let Err(error) = &result {
+            retire_execution(live, execution.id, Some(error.to_string()), false).await?;
+        }
+        owner.complete = true;
+        result
+    }
 }
 
 impl Drop for Handover {
@@ -2600,29 +2623,13 @@ impl SessionManager {
                     .map(|decision| decision.request.id.clone());
             }
         }
-        let mut handover = Handover {
-            live: live.clone(),
-            id: execution.id,
-            complete: false,
-        };
-        let mut cancel = execution.cancel.subscribe();
-        let started = tokio::select! {
-            biased;
-            _ = cancel.wait_for(|canceled| *canceled) => Err(anyhow!("the execution was stopped during handover")),
-            result = tokio::time::timeout(HANDOVER_BUDGET, self.start_turn(
-                &live, session_id, text, attachments, providers,
-                additional_system_prompt, continues_round, execution.id, prepared, origin,
-                host_paths,
-            )) => result.unwrap_or_else(|_| Err(anyhow!(
-                "the agent did not take this message within {}s; delivery may be unknown",
-                HANDOVER_BUDGET.as_secs()
-            ))),
-        };
-        if let Err(error) = &started {
-            retire_execution(&live, execution.id, Some(error.to_string()), false).await?;
-        }
-        handover.complete = true;
-        started
+        Handover::run(&live, &execution, self.start_turn(
+            &live, session_id, text, attachments, providers,
+            additional_system_prompt, continues_round, execution.id, prepared, origin, host_paths,
+        ), "the execution was stopped during handover", || format!(
+            "the agent did not take this message within {}s; delivery may be unknown",
+            HANDOVER_BUDGET.as_secs()
+        )).await
     }
 
     // These are the already-separated protocol fields for one handoff; wrapping
@@ -2666,18 +2673,7 @@ impl SessionManager {
                 .is_some_and(|continuation| continuation.elevated),
             None => false,
         };
-        let mode_override = if elevated {
-            let agent_id = live.meta.lock().await.agent_id.clone();
-            self.registry
-                .require(&agent_id)?
-                .catalog(providers)
-                .await
-                .default_mode
-        } else {
-            None
-        };
-        self.ensure_started_in_mode(live, providers, mode_override)
-            .await?;
+        self.ensure_started_with_permission(live, providers, elevated).await?;
 
         let seed_owner = {
             let meta = live.meta.lock().await;
@@ -2864,7 +2860,7 @@ impl SessionManager {
     /// Lazily, on first send: creating a session should not cost a process, or
     /// clicking through the sidebar would spawn one per session.
     async fn ensure_started(&self, live: &Arc<Live>, providers: &ProviderMap) -> Result<()> {
-        self.ensure_started_in_mode(live, providers, None).await
+        self.ensure_started_with_permission(live, providers, false).await
     }
 
     /// The saved handle names a store the current adapter cannot read (Cursor
@@ -2894,14 +2890,13 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Starts a stopped native session with an optional one-turn mode override.
-    /// Permission recovery uses the Agent's default (highest) mode without
-    /// rewriting the user's explicit lower-mode choice in session metadata.
-    async fn ensure_started_in_mode(
+    /// A stopped Agent may need its default mode to resume a Human-approved
+    /// action. The saved mode remains the user's choice for future starts.
+    async fn ensure_started_with_permission(
         &self,
         live: &Arc<Live>,
         providers: &ProviderMap,
-        mode_override: Option<String>,
+        elevated: bool,
     ) -> Result<()> {
         if live.agent.lock().await.is_some() {
             return Ok(());
@@ -2913,6 +2908,7 @@ impl SessionManager {
         );
         let adapter = self.registry.require(&meta.agent_id)?;
         let offered = adapter.catalog(providers).await;
+        let mode_override = if elevated { offered.default_mode.clone() } else { None };
         {
             // Pin the selected default unless a seed requires the original binding.
             let mut shared = live.meta.lock().await;
@@ -3795,25 +3791,8 @@ impl SessionManager {
         if let Some(current) = live.execution.lock().await.as_mut() {
             current.human_request_id = human_request_id;
         }
-        let mut ownership = Handover {
-            live: live.clone(),
-            id: execution.id,
-            complete: false,
-        };
-        let mut cancel = execution.cancel.subscribe();
         let handover = async {
-            let mode_override = if continuation.elevated {
-                let agent_id = live.meta.lock().await.agent_id.clone();
-                self.registry
-                    .require(&agent_id)?
-                    .catalog(providers)
-                    .await
-                    .default_mode
-            } else {
-                None
-            };
-            self.ensure_started_in_mode(live, providers, mode_override)
-                .await?;
+            self.ensure_started_with_permission(live, providers, continuation.elevated).await?;
             let agent = live
                 .agent()
                 .await
@@ -3838,19 +3817,9 @@ impl SessionManager {
             current.ready.send_replace(true);
             Ok::<_, anyhow::Error>(())
         };
-        let sent = tokio::select! {
-            biased;
-            _ = cancel.wait_for(|canceled| *canceled) => Err(anyhow!("continuation stopped during handover")),
-            result = tokio::time::timeout(HANDOVER_BUDGET, handover) =>
-                result.unwrap_or_else(|_| Err(anyhow!("continuation handover timed out; delivery may be unknown"))),
-        };
-        if let Err(error) = sent {
-            retire_execution(live, execution.id, Some(error.to_string()), false).await?;
-            ownership.complete = true;
-            return Err(error);
-        }
-        ownership.complete = true;
-        Ok(true)
+        Handover::run(live, &execution, handover, "continuation stopped during handover",
+            || "continuation handover timed out; delivery may be unknown".into(),
+        ).await.map(|()| true)
     }
 
     /// Persist and stop before exposing the Human card. The CLI is a submission,
