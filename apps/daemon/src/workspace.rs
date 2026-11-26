@@ -1124,13 +1124,15 @@ impl Workspaces {
                     })
                 })
                 .unwrap_or_else(|| root.to_string_lossy().into_owned());
+            let portable = crate::guest_paths::guest_path(Path::new(&absolute.replace('\\', "/")));
+            anyhow::ensure!(portable.canonicalize()? == root, "workspace root cannot be represented in its saved definition");
             let mut document: serde_json::Value = json5::from_str(&original)?;
             document.get_mut("folders").and_then(serde_json::Value::as_array_mut)
                 .ok_or_else(|| anyhow!("workspace folders must be an array"))?
                 .push(serde_json::json!({"path": absolute}));
             let body = format!("{}\n", serde_json::to_string_pretty(&document)?);
             anyhow::ensure!(body.len() as u64 <= MAX_WORKSPACE_FILE_BYTES, "workspace file exceeds size limit");
-            updated = parse_code_workspace(path, &body)?;
+            updated.folders.push(folder_entry(workspace_folder_name(None, &root)?, root));
             crate::config::replace_workspace_file(path, &original, &body)?;
             Some(body)
         };
@@ -1141,6 +1143,9 @@ impl Workspaces {
             folder.root_handle = next.ensure_workspace_root(&folder.root);
         }
         let catalog_changed = updated != existing;
+        if body.is_none() && !catalog_changed {
+            return Ok(self.describe_with_space(&existing, &config));
+        }
         let committed = self.commit_project(&mut config, next, updated, catalog_changed);
         if let (Err(_), Some(body)) = (&committed, body) {
             crate::config::replace_workspace_file(path, &body, &original)
@@ -1671,11 +1676,7 @@ async fn descriptor_workspace(
         if parsed.uri.is_some() {
             return None;
         }
-        folders.push(WorkspaceFolderEntry {
-            name: workspace_folder_name(parsed.name.as_deref(), &root).ok()?,
-            root,
-            root_handle: String::new(),
-        });
+        folders.push(folder_entry(workspace_folder_name(parsed.name.as_deref(), &root).ok()?, root));
         if folders.len() == MAX_WORKSPACE_FOLDERS {
             break;
         }
@@ -1695,7 +1696,7 @@ async fn descriptor_workspace(
 
 fn folder_workspace(root: PathBuf, name: Option<String>) -> WorkspaceEntry {
     let folder_name = path_label(&root);
-    let folders = vec![WorkspaceFolderEntry { name: folder_name.clone(), root, root_handle: String::new() }];
+    let folders = vec![folder_entry(folder_name.clone(), root)];
     project_candidate(name.unwrap_or(folder_name), folders, None, None)
 }
 
@@ -1776,12 +1777,7 @@ fn parse_code_workspace(path: &Path, source: &str) -> Result<WorkspaceEntry> {
         if !roots.insert(root.clone()) {
             anyhow::bail!("workspace file contains the same folder more than once");
         }
-        let name = workspace_folder_name(folder.name.as_deref(), &root)?;
-        folders.push(WorkspaceFolderEntry {
-            name,
-            root,
-            root_handle: String::new(),
-        });
+        folders.push(folder_entry(workspace_folder_name(folder.name.as_deref(), &root)?, root));
     }
 
     let name = path
@@ -1815,6 +1811,10 @@ fn project_candidate(
 
 fn path_label(path: &Path) -> String {
     path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
+fn folder_entry(name: String, root: PathBuf) -> WorkspaceFolderEntry {
+    WorkspaceFolderEntry { name, root, root_handle: String::new() }
 }
 
 fn workspace_folder_name(configured: Option<&str>, root: &Path) -> Result<String> {
@@ -2672,8 +2672,41 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
         }
-        let document: serde_json::Value = json5::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let confirmed = std::fs::read_to_string(&file).unwrap();
+        let repeated = spaces.add_root(&opened.id, &extra).await.unwrap();
+        assert_eq!(repeated.folders, saved.folders);
+        assert_eq!(spaces.projection.revision(), version + 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), confirmed);
+        let document: serde_json::Value = json5::from_str(&confirmed).unwrap();
         assert_eq!(document["settings"]["editor.tabSize"], 3);
+
+        std::fs::create_dir(dir.path().join("external")).unwrap();
+        let external = "{ folders: [{ path: 'primary' }, { path: 'extra' }, { path: 'external' }] }";
+        std::fs::write(&file, external).unwrap();
+        let reconciled = spaces.add_root(&opened.id, &extra).await.unwrap();
+        assert_eq!(reconciled.folders.len(), 3);
+        assert_eq!(spaces.projection.revision(), version + 2);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), external);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn add_root_rejects_a_saved_spelling_that_addresses_another_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let ambiguous = dir.path().join(r"one	wo");
+        std::fs::create_dir(&ambiguous).unwrap();
+        std::fs::create_dir_all(dir.path().join("one/two")).unwrap();
+        std::fs::create_dir(dir.path().join("primary")).unwrap();
+        let file = dir.path().join("project.code-workspace");
+        let original = "{ folders: [{ path: 'primary' }] }";
+        std::fs::write(&file, original).unwrap();
+        let spaces = workspaces(dir.path()).await;
+        let opened = spaces.open(&file, None).await.unwrap();
+        let version = spaces.projection.revision();
+
+        assert!(spaces.add_root(&opened.id, &ambiguous).await.is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert_eq!(spaces.projection.revision(), version);
     }
 
     #[tokio::test]
