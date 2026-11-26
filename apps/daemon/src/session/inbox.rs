@@ -191,7 +191,7 @@ impl SessionManager {
         }
         if let Some(existing) = live.items.lock().await.get(&message_id) {
             anyhow::ensure!(
-                matches!(existing, TimelineItem::UserMessage {
+                matches!(existing.as_ref(), TimelineItem::UserMessage {
                     id, text: candidate, attachments: files, origin: sender,
                 } if id == &message_id && candidate == &text && files == &attachments
                     && (sender == &origin || legacy_digest.is_some() && sender.is_none())),
@@ -271,7 +271,7 @@ impl SessionManager {
         {
             let mut items = live.items.lock().await;
             if items.get(&message_id).is_none() {
-                items.append(message_id.clone(), item.clone());
+                items.append(message_id.clone(), Arc::new(item.clone()));
             }
         }
         {
@@ -504,7 +504,7 @@ impl SessionManager {
                     attachments,
                     origin,
                     ..
-                }) = items.get(&entry.message_id)
+                }) = items.get(&entry.message_id).map(Arc::as_ref)
                 else {
                     return Ok(false);
                 };
@@ -636,7 +636,7 @@ impl SessionManager {
             let items = live.items.lock().await;
             let queued = queued_ids.iter().filter_map(|id| items.get(*id));
             crate::agent_routing::media_tags_for_mimes(
-                queued.flat_map(|item| match item {
+                queued.flat_map(|item| match item.as_ref() {
                     TimelineItem::UserMessage { attachments, .. } => attachments.as_slice(),
                     _ => &[],
                 }).map(|attachment| attachment.mime.as_str()),
@@ -671,7 +671,7 @@ impl SessionManager {
         let mut anchor = None;
         let mut agent_written = false;
         for entry in pending {
-            let item = items.get(&entry.message_id).ok_or_else(|| {
+            let item = items.get(&entry.message_id).map(Arc::as_ref).ok_or_else(|| {
                 anyhow!("accepted message {} has no readable original body", entry.message_id)
             })?;
             if let TimelineItem::UserMessage {

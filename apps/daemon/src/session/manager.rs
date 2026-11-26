@@ -506,19 +506,19 @@ struct OpenTrunk {
     hints: HashMap<String, rounds::BlobSearchHint>,
 }
 
-type TimelineRows = ObjectRows<String, u64, TimelineItem>;
+type TimelineRows = ObjectRows<String, u64, Arc<TimelineItem>>;
 
 fn timeline_rows(items: Vec<TimelineItem>) -> TimelineRows {
     let mut rows = TimelineRows::default();
     for item in items {
-        rows.append(item.id().to_owned(), item);
+        rows.append(item.id().to_owned(), Arc::new(item));
     }
     rows
 }
 
 struct SessionReadView {
-    meta: SessionMeta,
-    items: Vec<TimelineItem>,
+    agent_id: String,
+    items: Vec<Arc<TimelineItem>>,
     rounds: Vec<RoundSummary>,
     source: SessionReadSource,
     coverage: HistoryCoverage,
@@ -924,7 +924,7 @@ impl SessionManager {
 
         let (items, checkpoint) = {
             let items = source.items.lock().await;
-            fork_history(items.ordered(), turn_id, busy)?
+            fork_history(items.ordered().map(Arc::as_ref), turn_id, busy)?
         };
 
         let explicit_target = target.is_some() || source_meta.history_only;
@@ -1098,7 +1098,7 @@ impl SessionManager {
         let meta = source.meta.lock().await.clone();
         let source_round_id = source.round_for_turn(turn_id).await;
         let items = source.items.lock().await;
-        let (history, _) = fork_history(items.ordered(), turn_id, busy)?;
+        let (history, _) = fork_history(items.ordered().map(Arc::as_ref), turn_id, busy)?;
         let through_boundary = history.len();
         let portable = history.into_iter().map(portable_fork_item).collect();
         let (selected, omitted, altered) = bound_imported_items(portable);
@@ -1633,7 +1633,7 @@ impl SessionManager {
         let live = self.live(session_id).await?;
         let meta = live.meta.lock().await.clone();
         let items = live.items.lock().await;
-        let historical = crate::agent_routing::media_tags_for_timeline(items.ordered());
+        let historical = crate::agent_routing::media_tags_for_timeline(items.ordered().map(Arc::as_ref));
         let enabled =
             meta.tag_routing || !meta.routing_tags.is_empty() || !meta.media_tags.is_empty();
         let media_tags =
@@ -2155,7 +2155,7 @@ impl SessionManager {
         let _owner = live.execution.lock().await;
         let mut snapshot = live.snapshot_fields().await;
         let Some(limit) = recent_rounds else {
-            snapshot.items = live.items.lock().await.ordered().cloned().collect();
+            snapshot.items = live.items.lock().await.ordered().map(Arc::as_ref).cloned().collect();
             return Ok(snapshot);
         };
         // The conversation CLI only needs the current status and live cut.
@@ -2191,7 +2191,7 @@ impl SessionManager {
         let start = boundaries.nth(rounds_limit - 1).filter(|_| boundaries.next().is_some());
         let visible = |item: &&TimelineItem| !store::is_work_item(item);
         let mut page: Vec<_> = items
-            .window(end)
+            .window(end).map(Arc::as_ref)
             .filter(visible)
             .take_while(|item| start.is_none_or(|start| items.sort_key(item.id()).is_some_and(|pos| *pos >= start)))
             .take(item_limit)
@@ -2200,7 +2200,7 @@ impl SessionManager {
         page.reverse();
         snapshot.history_before = page.first().and_then(|item| {
             let first = position(item.id())?;
-            items.window(Some(first)).find(visible).map(|_| item.id().to_owned())
+            items.window(Some(first)).map(Arc::as_ref).find(visible).map(|_| item.id().to_owned())
         });
         let included: HashSet<_> = page.iter().map(TimelineItem::id).collect();
         snapshot.rounds = Some(views.iter().map(|view| &view.summary)
@@ -2246,47 +2246,37 @@ impl SessionManager {
         through_round_id: Option<&str>,
     ) -> Result<SessionReadView> {
         let live = self.live(session_id).await?;
-        let meta = live.meta.lock().await.clone();
+        let owner = live.execution.lock().await;
         let views = self.round_views(&live).await;
-        let boundary = match through_round_id {
-            Some(round_id) => Some(
-                views
-                    .iter()
-                    .position(|view| view.summary.round_id == round_id)
-                    .ok_or_else(|| anyhow!("no such round: {round_id}"))?,
-            ),
-            None => views.len().checked_sub(1),
-        };
-        let selected_views = boundary.map(|index| &views[..=index]).unwrap_or(&[]);
-        let rounds: Vec<RoundSummary> = selected_views.iter().map(|view| view.summary.clone()).collect();
-
-        // The next round's user item is a stronger boundary than an adapter
-        // turn id: imported and stitched rounds can contain a different number
-        // of adapter turns, while every round begins with at most one stable
-        // user narrative item.
-        let items: Vec<TimelineItem> = {
+        let through = through_round_id.map(|id| {
+            views.iter().position(|view| view.summary.round_id == id)
+                .map(|index| index + 1).ok_or_else(|| anyhow!("no such round: {id}"))
+        }).transpose()?.unwrap_or(views.len());
+        let rounds: Vec<_> = views[..through].iter().map(|view| view.summary.clone()).collect();
+        // The next round's prompt, rather than the adapter turn count, bounds
+        // historical reads from stitched and imported conversations.
+        let items: Vec<_> = {
             let items = live.items.lock().await;
-            let end = boundary.and_then(|index| views.get(index + 1))
-                .and_then(|next| items.sort_key(next.summary.user_item_id.as_deref()?)).copied();
+            let end = views.get(through).and_then(|next| items.sort_key(next.summary.user_item_id.as_deref()?)).copied();
             items.window(end).rev().filter(|item| !store::is_work_item(item)).cloned().collect()
         };
-
-        let mut hasher = Sha256::new();
-        serde_json::to_writer(&mut hasher, &(&items, &rounds))?;
-        let digest = format!("sha256:{:x}", hasher.finalize());
-        let through_round_id = boundary.map(|index| views[index].summary.round_id.clone());
+        let meta = live.meta.lock().await;
+        let agent_id = meta.agent_id.clone();
         let coverage = coverage_for_meta(&meta, items.len());
+        drop(meta);
+        drop(owner);
+        let mut hasher = Sha256::new();
+        let narrative: Vec<_> = items.iter().map(Arc::as_ref).collect();
+        serde_json::to_writer(&mut hasher, &(&narrative, &rounds))?;
         Ok(SessionReadView {
-            meta,
-            items,
-            rounds,
+            agent_id, items, coverage,
             source: SessionReadSource {
-                session_id: session_id.to_string(),
-                through_round_id,
-                digest,
+                session_id: session_id.to_owned(),
+                through_round_id: rounds.last().map(|round| round.round_id.clone()),
+                digest: format!("sha256:{:x}", hasher.finalize()),
                 untrusted: true,
             },
-            coverage,
+            rounds,
         })
     }
 
@@ -2332,7 +2322,7 @@ impl SessionManager {
         };
         Ok(SessionNarrativePage {
             source: view.source,
-            items,
+            items: items.into_iter().map(Arc::unwrap_or_clone).collect(),
             next_cursor,
         })
     }
@@ -2370,8 +2360,8 @@ impl SessionManager {
             session_id,
             &boundary,
             view.source.through_round_id.as_deref(),
-            &view.meta.agent_id,
-            &view.items,
+            &view.agent_id,
+            &view.items.into_iter().map(Arc::unwrap_or_clone).collect::<Vec<_>>(),
             token_budget
                 .unwrap_or(super::context_seed::DEFAULT_SEED_TOKEN_BUDGET)
                 .clamp(2_048, 64_000),
@@ -2415,7 +2405,7 @@ impl SessionManager {
                     .items
                     .lock()
                     .await
-                    .ordered()
+                    .ordered().map(Arc::as_ref)
                     .filter_map(|item| {
                         if let TimelineItem::TurnSummary { stats, .. } = item {
                             Some(stats.turn_id.clone())
@@ -2923,7 +2913,7 @@ impl SessionManager {
                 live.commit_meta(&mut meta, next)
             };
             // The prompt is durable even when publishing its metadata failed.
-            live.items.lock().await.append(item.id().into(), item.clone());
+            live.items.lock().await.append(item.id().into(), Arc::new(item.clone()));
             saved?;
             item
         };
@@ -3021,7 +3011,7 @@ impl SessionManager {
         meta: &mut SessionMeta,
         catalog: &Catalog,
     ) -> Result<()> {
-        let items = migration_seed_history(meta, live.items.lock().await.ordered());
+        let items = migration_seed_history(meta, live.items.lock().await.ordered().map(Arc::as_ref));
         if !items.is_empty() {
             let (last_turn, source_round_id) = live.seed_boundary(&items).await;
             let context_window = meta
@@ -3605,7 +3595,7 @@ impl SessionManager {
             bail!("the selected Agent runtime is no longer available; refresh the Agent list");
         }
 
-        let items = migration_seed_history(&source_meta, live.items.lock().await.ordered());
+        let items = migration_seed_history(&source_meta, live.items.lock().await.ordered().map(Arc::as_ref));
         let (last_turn, source_round_id) = live.seed_boundary(&items).await;
         let target_seed = if items.is_empty() {
             None
@@ -5106,7 +5096,7 @@ impl Live {
         let round = active.as_ref().filter(|round| round.round_id == expected_round)?;
         let items = self.items.lock().await;
         let open = self.open_trunk.lock().await;
-        let projected: Vec<_> = open.items.iter().filter_map(|id| items.get(id).cloned()).collect();
+        let projected: Vec<_> = open.items.iter().filter_map(|id| items.get(id).map(|item| item.as_ref().clone())).collect();
         if projected.is_empty() {
             return None;
         }
@@ -5170,7 +5160,7 @@ impl Live {
         {
             let mut items = self.items.lock().await;
             for id in &ids {
-                if items.get(id).is_some_and(store::is_work_item) {
+                if items.get(id).is_some_and(|item| store::is_work_item(item)) {
                     items.evict(id);
                 }
             }
@@ -5192,7 +5182,7 @@ impl Live {
     async fn turn_narrative(&self, ids: &[String]) -> Vec<TimelineItem> {
         let items = self.items.lock().await;
         ids.iter()
-            .filter_map(|id| items.get(id))
+            .filter_map(|id| items.get(id).map(Arc::as_ref))
             .filter(|item| !matches!(item, TimelineItem::UserMessage { .. }))
             .cloned()
             .collect()
@@ -5373,7 +5363,7 @@ impl Live {
     /// list the session layer answers from. Last write per round wins in both.
     async fn record_round(&self, round: &ActiveRound) {
         let user_preview = if let Some(user_id) = round.user_item_id.as_deref() {
-            match self.items.lock().await.get(user_id) {
+            match self.items.lock().await.get(user_id).map(Arc::as_ref) {
                 Some(TimelineItem::UserMessage { text, .. }) => {
                     let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
                     (!single.is_empty()).then(|| overview::clip(&single, 100))
@@ -5927,7 +5917,7 @@ async fn cancel_open_tools(live: &Arc<Live>) {
         .lock()
         .await
         .ordered()
-        .filter_map(|item| match item {
+        .filter_map(|item| match item.as_ref() {
             TimelineItem::ToolCall {
                 id,
                 status: ToolStatus::Pending | ToolStatus::Running,
@@ -6708,7 +6698,7 @@ async fn publish_turn_summary(
     let meta = live.meta.lock().await;
     let (agent, model) = (Some(meta.agent_id.clone()), meta.model_id.clone());
     drop(meta);
-    let stats = turn_summary(event, turns, usage, live.items.lock().await.ordered(), agent, model);
+    let stats = turn_summary(event, turns, usage, live.items.lock().await.ordered().map(Arc::as_ref), agent, model);
     if let Some(stats) = stats {
         let summary = SessionEvent::Item {
             turn_id: stats.turn_id.clone(),
@@ -6852,12 +6842,12 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
     match &mut event {
         SessionEvent::Item { item, .. } => {
             let mut items = live.items.lock().await;
-            let previous = items.get(item.id());
+            let previous = items.get(item.id()).map(Arc::as_ref);
             item.merge_tool_update(previous);
             let observed_at = now_ms();
             item.inherit_and_stamp_tool_times(previous, observed_at);
             item.inherit_and_stamp_received_at(previous, observed_at);
-            items.append(item.id().into(), item.clone());
+            items.append(item.id().into(), Arc::new(item.clone()));
             // Dropped explicitly, not just left to fall out of scope at the
             // end of this match arm: `record_round_item` can re-lock
             // `live.items` itself (`resolve_monologue_text`), and
@@ -6878,6 +6868,7 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
             let Some(item) = items.edit(item_id) else {
                 return Some(event);
             };
+            let item = Arc::make_mut(item);
             apply_item_delta(item, delta);
             if matches!(delta, ItemDelta::ToolStatus { .. }) {
                 item.stamp_tool_times(now_ms());
@@ -9260,7 +9251,7 @@ mod tests {
             .lock()
             .await
             .ordered()
-            .any(|item| matches!(item, TimelineItem::Error { message, .. } if message.contains("Amnesiac")));
+            .any(|item| matches!(item.as_ref(), TimelineItem::Error { message, .. } if message.contains("Amnesiac")));
         assert!(
             told,
             "the agent answers with no memory of the conversation above and nothing says why"
@@ -9967,7 +9958,7 @@ mod tests {
 
         let items = live.items.lock().await;
         assert_eq!(items.len(), 1);
-        match items.ordered().next().unwrap() {
+        match items.ordered().next().unwrap().as_ref() {
             TimelineItem::AssistantMessage {
                 id,
                 text,
@@ -10031,7 +10022,7 @@ mod tests {
 
         let items = live.items.lock().await;
         assert_eq!(items.len(), 1);
-        match items.ordered().next().unwrap() {
+        match items.ordered().next().unwrap().as_ref() {
             TimelineItem::ToolCall { name, detail, .. } => {
                 assert_eq!(name, "Read File");
                 assert_eq!(
@@ -10072,7 +10063,7 @@ mod tests {
             .await;
         }
         let items = live.items.lock().await;
-        match items.ordered().next().unwrap() {
+        match items.ordered().next().unwrap().as_ref() {
             TimelineItem::AssistantMessage {
                 id,
                 text,
@@ -10137,7 +10128,7 @@ mod tests {
             },
         )
         .await;
-        let settled = live.items.lock().await.ordered().next().unwrap().clone();
+        let settled = live.items.lock().await.ordered().next().unwrap().as_ref().clone();
         match &settled {
             TimelineItem::ToolCall { status, detail, .. } => {
                 assert_eq!(*status, ToolStatus::Running);
@@ -10462,12 +10453,12 @@ mod tests {
                 });
             sessions.store.save_meta(&record).unwrap();
             let live = Arc::new(Live::new(record, sessions.store.clone()));
-            live.items.lock().await.append("m_more".into(), TimelineItem::UserMessage {
+            live.items.lock().await.append("m_more".into(), Arc::new(TimelineItem::UserMessage {
                 origin: None,
                 id: "m_more".into(),
                 text: "also cover the docs".into(),
                 attachments: Vec::new(),
-            });
+            }));
             let mut execution = live.claim_execution(false).await.unwrap();
             execution.turn_id = Some("t_running".into());
             execution.phase = ExecutionPhase::Running;
