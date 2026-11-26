@@ -223,7 +223,7 @@ impl SessionManager {
                     return Ok(());
                 }
             } else {
-                let mut next = meta.clone();
+                let (_, mut next) = meta.editing(&live.store);
                 if conversational(source) {
                     retire_failed_human_inputs(&mut next.inbox);
                 }
@@ -267,7 +267,7 @@ impl SessionManager {
         }
         {
             let mut meta = live.meta.lock().await;
-            let mut next = meta.clone();
+            let (_, mut next) = meta.editing(&live.store);
             let entry = next
                 .inbox
                 .entries

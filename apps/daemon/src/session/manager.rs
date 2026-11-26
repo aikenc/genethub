@@ -189,7 +189,9 @@ impl std::ops::DerefMut for LiveMeta {
 
 impl LiveMeta {
     /// Preserve live execution fields while preparing an edit to durable user facts.
-    fn editing(&self, confirmed: &SessionMeta) -> SessionMeta {
+    fn editing(&self, store: &Store) -> (Option<Arc<SessionMeta>>, SessionMeta) {
+        let published = store.confirmed_metadata(&self.catalog_ref());
+        let confirmed = published.as_deref().unwrap_or(self);
         let mut next = self.value.clone();
         next.title.clone_from(&confirmed.title);
         next.title_locked = confirmed.title_locked;
@@ -197,7 +199,7 @@ impl LiveMeta {
         next.labels.clone_from(&confirmed.labels);
         next.description.clone_from(&confirmed.description);
         next.drafts.clone_from(&confirmed.drafts);
-        next
+        (published, next)
     }
 
     fn save(&mut self, store: &Store) -> Result<()> {
@@ -2753,15 +2755,11 @@ impl SessionManager {
                 self.store.append_chat_items(
                     &meta.workspace_id, session_id, std::slice::from_ref(&item),
                 )?;
-                let mut next = meta.clone();
+                let (_, mut next) = meta.editing(&self.store);
                 next.message_preview = visible_message_preview(std::slice::from_ref(&item));
-                // A Human's name remains authoritative over prompt and Agent titles.
-                let title = if next.title.is_none()
-                    || !next.title_locked && next.title.as_deref().is_some_and(is_catalog_noise_title)
-                {
-                    prompt_title(&text)
-                } else {
-                    None
+                let title = match next.title.as_deref() {
+                    Some(current) if next.title_locked || !is_catalog_noise_title(current) => None,
+                    _ => prompt_title(&text),
                 };
                 if let Some(title) = title {
                     next.title = Some(title);
@@ -3205,9 +3203,8 @@ impl SessionManager {
     pub(crate) async fn edit_drafts(&self, session_id: &str, change: SessionDraftEdit) -> Result<()> {
         let live = self.live(session_id).await?;
         let mut current = live.meta.lock().await;
-        let confirmed = self.store.confirmed_metadata(&current.catalog_ref());
+        let (confirmed, mut next) = current.editing(&self.store);
         let known = confirmed.as_deref().unwrap_or(&current);
-        let mut next = current.editing(known);
         match change {
             SessionDraftEdit::Save { draft, version, name_session } => {
                 ensure!(!draft.id.trim().is_empty(), "draft ids must be non-empty");
@@ -4128,9 +4125,8 @@ impl SessionManager {
         let live = self.live(session_id).await?;
         Ok({
             let mut meta = live.meta.lock().await;
-            let confirmed = self.store.confirmed_metadata(&meta.catalog_ref());
+            let (confirmed, mut next) = meta.editing(&self.store);
             let known = confirmed.as_deref().unwrap_or(&meta);
-            let mut next = meta.editing(known);
             if patch.add.is_some() || patch.remove.is_some() {
                 next.labels = super::store::apply_session_labels(
                     &next.labels,
@@ -4559,7 +4555,7 @@ impl Live {
     /// staged fields become visible only after the durable write succeeds.
     async fn edit_meta<T>(&self, edit: impl FnOnce(&mut SessionMeta) -> T) -> Result<T> {
         let mut current = self.meta.lock().await;
-        let mut next = current.clone();
+        let (_, mut next) = current.editing(&self.store);
         let result = edit(&mut next);
         self.commit_meta(&mut current, next)?;
         Ok(result)
@@ -6714,14 +6710,14 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
         SessionEvent::TitleChanged { title } => {
             let title = normalize_session_title(title)?;
             let mut meta = live.meta.lock().await;
-            if meta.title_locked
-                || meta.title.as_deref() == Some(title.as_str())
+            let (_, mut next) = meta.editing(&live.store);
+            if next.title_locked
+                || next.title.as_deref() == Some(title.as_str())
                 || is_catalog_noise_title(&title)
-                || !agent_title_fits_current(meta.title.as_deref(), &title)
+                || !agent_title_fits_current(next.title.as_deref(), &title)
             {
                 return None;
             }
-            let mut next = meta.clone();
             next.title = Some(title);
             next.updated_at_ms = now_ms();
             if let Err(error) = live.commit_meta(&mut meta, next) {
@@ -9269,6 +9265,23 @@ mod tests {
             !live.meta.lock().await.title_locked,
             "an extracted title must stay replaceable by a later extraction"
         );
+
+        // A confirmed Human title can arrive while the producer still has its
+        // previous provisional title. Automatic writes must use the confirmed one.
+        let mut renamed = live.store.load_meta("w1", "s1").unwrap();
+        renamed.title = Some("Human confirmed title".into());
+        renamed.title_locked = true;
+        live.store.save_meta(&renamed).unwrap();
+        live.apply_update(SessionEvent::TitleChanged {
+            title: "新的自动标题".into(),
+        }).await;
+        assert_eq!(live.store.load_meta("w1", "s1").unwrap().title, renamed.title);
+
+        live.edit_meta(|next| next.effort_id = Some("high".into())).await.unwrap();
+        let saved = live.store.load_meta("w1", "s1").unwrap();
+        assert_eq!(saved.title, renamed.title);
+        assert!(saved.title_locked);
+        assert_eq!(saved.effort_id.as_deref(), Some("high"));
     }
 
     #[tokio::test]
