@@ -706,71 +706,6 @@ impl SessionManager {
         self.processes.clone()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create(
-        &self,
-        workspace_id: &str,
-        cwd: PathBuf,
-        agent_id: &str,
-        model_id: Option<String>,
-        effort_id: Option<String>,
-        fast: Option<bool>,
-        mode_id: Option<String>,
-        runtime_values: std::collections::BTreeMap<String, String>,
-        title: Option<String>,
-    ) -> Result<SessionSummary> {
-        self.create_durable(
-            workspace_id,
-            cwd,
-            agent_id,
-            model_id,
-            effort_id,
-            fast,
-            mode_id,
-            runtime_values,
-            title,
-            None,
-            None,
-            serde_json::Value::Null,
-        )
-        .await
-    }
-
-    /// Creates an ordinary Session from a tag-router result and records only
-    /// the intent tags, never a sticky resolved route.
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn create_routed(
-        &self,
-        workspace_id: &str,
-        cwd: PathBuf,
-        agent_id: &str,
-        model_id: Option<String>,
-        effort_id: Option<String>,
-        fast: Option<bool>,
-        mode_id: Option<String>,
-        runtime_values: std::collections::BTreeMap<String, String>,
-        title: Option<String>,
-        routing_tags: Vec<String>,
-        media_tags: Vec<String>,
-    ) -> Result<SessionSummary> {
-        self.create_durable(
-            workspace_id,
-            cwd,
-            agent_id,
-            model_id,
-            effort_id,
-            fast,
-            mode_id,
-            runtime_values,
-            title,
-            None,
-            Some((routing_tags, media_tags)),
-            serde_json::Value::Null,
-        )
-        .await
-    }
-
     /// A committed creation is a read even if its former execution route was
     /// disabled. Do not claim a writer lock or reapply the creation.
     pub(crate) async fn creation_receipt(
@@ -788,45 +723,28 @@ impl SessionManager {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_durable(
         &self,
         workspace_id: &str,
         cwd: PathBuf,
-        agent_id: &str,
-        model_id: Option<String>,
-        effort_id: Option<String>,
-        fast: Option<bool>,
-        mode_id: Option<String>,
-        runtime_values: std::collections::BTreeMap<String, String>,
+        target: SessionAgentTarget,
         title: Option<String>,
-        creation_id: Option<String>,
         routing: Option<(Vec<String>, Vec<String>)>,
-        parameters: serde_json::Value,
+        receipt: Option<(&str, &serde_json::Value)>,
     ) -> Result<SessionSummary> {
+        let SessionAgentTarget { agent_id, model_id, effort_id, fast, mode_id, runtime_values } = target;
         // Fail before creating anything if the agent is not real.
-        self.registry.require(agent_id)?;
+        self.registry.require(&agent_id)?;
 
-        let _creation = if creation_id.is_some() {
+        let _creation = if receipt.is_some() {
             Some(self.creation_gate.lock().await)
         } else {
             None
         };
-        let id = if let Some(operation) = creation_id.as_deref() {
-            let (id, existing) =
-                self.store
-                    .reserve_creation(workspace_id, operation, &parameters)?;
+        let id = if let Some((operation, parameters)) = receipt {
+            let (id, existing) = self.store.reserve_creation(workspace_id, operation, parameters)?;
             if let Some(meta) = existing {
-                // A retry never resets labels, runtime, history or archived state.
-                if let Some(live) = self.sessions.read().await.get(&id).cloned() {
-                    let current = live.meta.lock().await;
-                    return Ok(current.summary(*live.status.lock().await));
-                }
-                return Ok(meta.summary(if meta.execution_retired {
-                    SessionStatus::Closed
-                } else {
-                    SessionStatus::Idle
-                }));
+                return Ok(self.project_meta(&meta).await);
             }
             id
         } else {
@@ -847,7 +765,7 @@ impl SessionManager {
             title,
             model_id,
             mode_id,
-            ..SessionMeta::initial(id, workspace_id.to_string(), agent_id.to_string(), cwd, now)
+            ..SessionMeta::initial(id, workspace_id.to_string(), agent_id, cwd, now)
         };
         self.store.save_meta(&meta)?;
         // On a Windows host the guest spelling of the cwd is what every
@@ -7273,8 +7191,14 @@ mod tests {
         ));
     }
 
-    /// A store whose single workspace, `w1`, is a throwaway directory. Sessions
-    /// live inside their workspace, so a test has to say which one that is.
+    fn test_target(agent_id: &str, model_id: Option<String>) -> SessionAgentTarget {
+        SessionAgentTarget {
+            agent_id: agent_id.into(), model_id, mode_id: None, effort_id: None, fast: None,
+            runtime_values: Default::default(),
+        }
+    }
+
+    /// A store whose single workspace, `w1`, is a throwaway directory.
     fn test_store(workspace_root: &std::path::Path) -> Store {
         let homes = crate::session::WorkspaceHomes::default();
         homes.attach("w1", workspace_root);
@@ -8080,18 +8004,13 @@ mod tests {
             })])),
         );
         let created = sessions
-            .create_routed(
+            .create_durable(
                 "w1",
                 workspace.path().to_path_buf(),
-                "source",
-                Some("model".into()),
+                test_target("source", Some("model".into())),
                 None,
+                Some((vec!["Flash".into()], Vec::new())),
                 None,
-                None,
-                Default::default(),
-                None,
-                vec!["Flash".into()],
-                Vec::new(),
             )
             .await
             .unwrap();
@@ -8174,18 +8093,13 @@ mod tests {
             }))])),
         );
         let created = sessions
-            .create_routed(
+            .create_durable(
                 "w1",
                 workspace.path().to_path_buf(),
-                "cursor",
-                Some("model".into()),
+                test_target("cursor", Some("model".into())),
                 None,
+                Some((Vec::new(), Vec::new())),
                 None,
-                None,
-                Default::default(),
-                None,
-                Vec::new(),
-                Vec::new(),
             )
             .await
             .unwrap();
@@ -8251,15 +8165,12 @@ mod tests {
             })])),
         );
         let summary = source
-            .create(
+            .create_durable(
                 "w1",
                 source_dir.path().to_path_buf(),
-                "source",
+                test_target("source", None),
                 None,
                 None,
-                None,
-                None,
-                Default::default(),
                 None,
             )
             .await
@@ -8398,16 +8309,13 @@ mod tests {
             ])),
         );
         let source = sessions
-            .create(
+            .create_durable(
                 "w1",
                 dir.path().to_path_buf(),
-                "source",
-                None,
-                None,
-                None,
-                None,
-                Default::default(),
+                test_target("source", None),
                 Some("Deploy".into()),
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -8568,16 +8476,13 @@ mod tests {
             })])),
         );
         let summary = source
-            .create(
+            .create_durable(
                 "w1",
                 source_dir.path().to_path_buf(),
-                "source",
-                None,
-                None,
-                None,
-                None,
-                Default::default(),
+                test_target("source", None),
                 Some("Portable".into()),
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -8706,15 +8611,12 @@ mod tests {
             })])),
         );
         let source = sessions
-            .create(
+            .create_durable(
                 "w1",
                 dir.path().to_path_buf(),
-                "source",
-                Some("model".into()),
+                test_target("source", Some("model".into())),
                 None,
                 None,
-                None,
-                Default::default(),
                 None,
             )
             .await
@@ -8759,15 +8661,12 @@ mod tests {
             })])),
         );
         let source = holder
-            .create(
+            .create_durable(
                 "w1",
                 dir.path().to_path_buf(),
-                "source",
-                Some("model".into()),
+                test_target("source", Some("model".into())),
                 None,
                 None,
-                None,
-                Default::default(),
                 None,
             )
             .await
@@ -8819,15 +8718,12 @@ mod tests {
             })])),
         );
         let source = sessions
-            .create(
+            .create_durable(
                 "w1",
                 dir.path().to_path_buf(),
-                "source",
-                Some("model".into()),
+                test_target("source", Some("model".into())),
                 None,
                 None,
-                None,
-                Default::default(),
                 None,
             )
             .await
@@ -8880,15 +8776,12 @@ mod tests {
             })])),
         );
         let source = sessions
-            .create(
+            .create_durable(
                 "w1",
                 dir.path().to_path_buf(),
-                "cursor",
-                Some("model".into()),
+                test_target("cursor", Some("model".into())),
                 None,
                 None,
-                None,
-                Default::default(),
                 None,
             )
             .await
@@ -8943,15 +8836,12 @@ mod tests {
             })])),
         );
         let source = sessions
-            .create(
+            .create_durable(
                 "w1",
                 dir.path().to_path_buf(),
-                "source",
-                Some("model".into()),
+                test_target("source", Some("model".into())),
                 None,
                 None,
-                None,
-                Default::default(),
                 None,
             )
             .await
@@ -9008,15 +8898,12 @@ mod tests {
             })])),
         );
         let source = sessions
-            .create(
+            .create_durable(
                 "w1",
                 dir.path().to_path_buf(),
-                "cursor",
-                Some("model".into()),
+                test_target("cursor", Some("model".into())),
                 None,
                 None,
-                None,
-                Default::default(),
                 None,
             )
             .await
@@ -13108,15 +12995,12 @@ mod tests {
             Arc::new(Registry::of(vec![Arc::new(Amnesiac)])),
         );
         let summary = sessions
-            .create(
+            .create_durable(
                 "w1",
                 dir.path().to_path_buf(),
-                "amnesiac",
+                test_target("amnesiac", None),
                 None,
                 None,
-                None,
-                None,
-                Default::default(),
                 None,
             )
             .await
@@ -13303,18 +13187,13 @@ mod tests {
             ])),
         );
         let created = sessions
-            .create_routed(
+            .create_durable(
                 "w1",
                 workspace.path().to_path_buf(),
-                "source",
-                Some("model".into()),
+                test_target("source", Some("model".into())),
                 None,
+                Some((vec!["Flash".into()], Vec::new())),
                 None,
-                None,
-                Default::default(),
-                None,
-                vec!["Flash".into()],
-                Vec::new(),
             )
             .await
             .unwrap();
@@ -13402,18 +13281,13 @@ mod tests {
             })])),
         );
         let created = sessions
-            .create_routed(
+            .create_durable(
                 "w1",
                 workspace.path().to_path_buf(),
-                "source",
-                Some("model".into()),
+                test_target("source", Some("model".into())),
                 None,
+                Some((vec!["Flash".into()], Vec::new())),
                 None,
-                None,
-                Default::default(),
-                None,
-                vec!["Flash".into()],
-                Vec::new(),
             )
             .await
             .unwrap();

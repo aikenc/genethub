@@ -4,7 +4,7 @@
 //! caller reads `Config::agent_preferences` again at dispatch time, so a Human
 //! cost edit affects the very next turn or Workflow activity.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 
 use anyhow::{anyhow, Result};
@@ -39,19 +39,9 @@ impl fmt::Display for RouteUnavailable {
 
 impl std::error::Error for RouteUnavailable {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ResolvedAgentRoute {
-    pub agent_id: String,
-    pub model_id: Option<String>,
-    pub effort_id: Option<String>,
-    pub fast: Option<bool>,
-    pub mode_id: Option<String>,
-    pub runtime_values: BTreeMap<String, String>,
-}
-
 #[derive(Debug, Clone)]
 struct Candidate {
-    route: ResolvedAgentRoute,
+    route: SessionAgentTarget,
     tags: Vec<String>,
     cost: AgentCostLevel,
 }
@@ -200,7 +190,7 @@ pub(crate) fn select_tag_route(
     required_tags: &[String],
     agents: &[AgentInfo],
     registry: &Registry,
-) -> Result<ResolvedAgentRoute> {
+) -> Result<SessionAgentTarget> {
     select_tag_route_excluding(
         preferences,
         required_tags,
@@ -221,7 +211,7 @@ pub(crate) fn select_tag_route_excluding(
     agents: &[AgentInfo],
     registry: &Registry,
     excluded: &BTreeSet<(String, Option<String>)>,
-) -> Result<ResolvedAgentRoute> {
+) -> Result<SessionAgentTarget> {
     let required = normalize_tags(required_tags.iter().cloned());
     let mut candidates = collect_candidates(preferences, agents, registry);
     let mut dropped = Vec::new();
@@ -402,7 +392,7 @@ fn is_auto_model(model: &ModelInfo) -> bool {
 pub(crate) async fn resolve_live_route(
     state: &Shared,
     required_tags: &[String],
-) -> Result<(ResolvedAgentRoute, ProviderMap)> {
+) -> Result<(SessionAgentTarget, ProviderMap)> {
     resolve_live_route_excluding(state, required_tags, &BTreeSet::new()).await
 }
 
@@ -410,7 +400,7 @@ pub(crate) async fn resolve_live_route_excluding(
     state: &Shared,
     required_tags: &[String],
     excluded: &BTreeSet<(String, Option<String>)>,
-) -> Result<(ResolvedAgentRoute, ProviderMap)> {
+) -> Result<(SessionAgentTarget, ProviderMap)> {
     let providers = state.providers().await;
     let agents = state.registry.list(&providers).await;
     // Read after catalog lookup: a cost changed while the catalog was being
@@ -693,14 +683,7 @@ pub(crate) async fn route_session(
         .sessions
         .switch_agent_routed(
             session_id,
-            SessionAgentTarget {
-                agent_id: route.agent_id,
-                model_id: route.model_id,
-                mode_id: route.mode_id,
-                effort_id: route.effort_id,
-                fast: None,
-                runtime_values: route.runtime_values,
-            },
+            SessionAgentTarget { fast: None, ..route },
             &providers,
             routing_tags,
             media_tags,
@@ -788,7 +771,7 @@ fn candidate_for(
         .collect();
 
     Candidate {
-        route: ResolvedAgentRoute {
+        route: SessionAgentTarget {
             agent_id: agent.id.clone(),
             model_id: model.map(|model| model.id.clone()),
             effort_id,

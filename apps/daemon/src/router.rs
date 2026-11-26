@@ -382,17 +382,7 @@ async fn create_session(
             let (route, _) = resolve_live_route(state, &required)
                 .await
                 .map_err(protocol_failure)?;
-            (
-                SessionAgentTarget {
-                    agent_id: route.agent_id,
-                    model_id: route.model_id,
-                    effort_id: route.effort_id,
-                    fast: route.fast,
-                    mode_id: route.mode_id,
-                    runtime_values: route.runtime_values,
-                },
-                Some((routing_tags, media_tags)),
-            )
+            (route, Some((routing_tags, media_tags)))
         }
     };
     let summary = state
@@ -400,16 +390,10 @@ async fn create_session(
         .create_durable(
             &workspace_id,
             start_in,
-            &target.agent_id,
-            target.model_id,
-            target.effort_id,
-            target.fast,
-            target.mode_id,
-            target.runtime_values,
+            target,
             title,
-            creation_id,
             tags,
-            parameters,
+            creation_id.as_deref().map(|id| (id, &parameters)),
         )
         .await
         .map_err(protocol_failure)?;
