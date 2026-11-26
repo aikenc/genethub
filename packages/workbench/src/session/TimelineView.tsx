@@ -1334,19 +1334,10 @@ function turnNarrativeItems(
   layerReady: boolean,
   absorbedCompactions: ReadonlySet<string> = new Set(),
 ): TimelineItem[] {
-  if (layerReady) {
-    return turn.items.filter(
-      (item) =>
-        item.type !== "reasoning" &&
-        item.type !== "toolCall" &&
-        (!hasRound || item.type !== "assistantMessage") &&
-        (item.type !== "compaction" || !absorbedCompactions.has(item.id)),
-    );
-  }
-  if (isRequestTurn(turn)) {
-    return turn.items.filter((item) => !isProcessItem(item));
-  }
-  return turn.items;
+  if (!layerReady && !isRequestTurn(turn)) return turn.items;
+  return turn.items.filter(item => !isProcessItem(item) && (!layerReady ||
+    ((!hasRound || item.type !== "assistantMessage") &&
+      (item.type !== "compaction" || !absorbedCompactions.has(item.id)))));
 }
 
 function turnBlocks(items: TimelineItem[]): TurnBlock[] {
@@ -1389,26 +1380,29 @@ function contextualizeTurns(
   items: TimelineItem[],
 ): ContextualTurn[] {
   const positions = new Map(items.map((item, index) => [item.id, index]));
-  const positionedRounds = rounds
-    .flatMap((round) => {
-      const position = round.userItemId ? positions.get(round.userItemId) : undefined;
-      return position === undefined ? [] : [{ round, position }];
-    })
-    .sort((left, right) => left.position - right.position);
+  const openingRounds = new Map<string, { round: RoundSummary; order: number }[]>();
+  const positionedRounds = rounds.flatMap((round, order) => {
+    const id = round.userItemId;
+    const position = id ? positions.get(id) : undefined;
+    if (!id || position === undefined) return [];
+    const entries = openingRounds.get(id) ?? [];
+    entries.push({ round, order });
+    openingRounds.set(id, entries);
+    return [{ round, position }];
+  }).sort((left, right) => left.position - right.position);
   const finals = new Map<string, Extract<TimelineItem, { type: "assistantMessage" }>>();
   positionedRounds.forEach(({ round, position }, index) => {
     if (round.outcome === "running") return;
     const end = positionedRounds[index + 1]?.position ?? items.length;
-    const final = finalAssistantMessage(items.slice(position, end));
+    const final = lastAssistantMessage(items, position, end, true);
     if (final) finals.set(round.roundId, final);
   });
 
   let currentRound: RoundSummary | undefined;
   return turns.map((turn) => {
     const itemIds = new Set(turn.items.map((item) => item.id));
-    const startedRounds = rounds.filter(
-      (round) => round.userItemId && itemIds.has(round.userItemId),
-    );
+    const startedRounds = [...itemIds].flatMap(id => openingRounds.get(id) ?? [])
+      .sort((a, b) => a.order - b.order).map(({ round }) => round);
     const opensNewRequest = turn.items.some((item) => item.type === "userMessage");
     if (startedRounds.length > 0) {
       currentRound = startedRounds[startedRounds.length - 1];
@@ -2078,29 +2072,13 @@ function Diff({ text }: { text: string }) {
   );
 }
 
-function finalAssistantMessage(
-  items: TimelineItem[],
-): Extract<TimelineItem, { type: "assistantMessage" }> | undefined {
-  let final: Extract<TimelineItem, { type: "assistantMessage" }> | undefined;
-  let finalIndex = -1;
-  let lastWorkIndex = -1;
-  items.forEach((item, index) => {
-    if (item.type === "assistantMessage") {
-      final = item;
-      finalIndex = index;
-    } else if (item.type === "reasoning" || item.type === "toolCall") {
-      lastWorkIndex = index;
-    }
-  });
-  return finalIndex > lastWorkIndex ? final : undefined;
-}
-
 function lastAssistantMessage(
-  items: TimelineItem[],
+  items: TimelineItem[], start = 0, end = items.length, afterProcess = false,
 ): Extract<TimelineItem, { type: "assistantMessage" }> | undefined {
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    const item = items[index];
-    if (item?.type === "assistantMessage" && item.text.length > 0) return item;
+  for (let index = end - 1; index >= start; index--) {
+    const item = items[index]!;
+    if (afterProcess && isProcessItem(item)) return;
+    if (item.type === "assistantMessage" && (afterProcess || item.text.length > 0)) return item;
   }
   return undefined;
 }
