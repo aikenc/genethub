@@ -178,16 +178,10 @@ impl Rpc {
                 RpcError::Transport(message) => ConnectError::Unavailable(message),
                 RpcError::Protocol(message) => ConnectError::Protocol(message),
             })?;
-        let version: genehub_proto::ProtocolIdentity =
-            serde_json::from_slice(&identity).map_err(|error| ConnectError::Protocol(error.to_string()))?;
-        if !web_protocol_supported(version.web_protocol) {
-            return Err(web_protocol_mismatch("the remote daemon", version.web_protocol));
-        }
         Ok(Self {
             endpoint: data,
             transport_monitor: monitor,
-            hello: serde_json::from_slice(&identity)
-                .map_err(|error| ConnectError::Protocol(format!("invalid peer identity: {error}")))?,
+            hello: decode_identity(&identity)?,
             live_allowed: true,
         })
     }
@@ -499,6 +493,23 @@ fn fresh_nonce() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+fn decode_identity(identity: &[u8]) -> Result<HelloResult, ConnectError> {
+    // Report an upgrade for an older or newer peer even if its other fields
+    // cannot be decoded by this generation of the CLI.
+    let version: genehub_proto::ProtocolIdentity = serde_json::from_slice(identity)
+        .map_err(|error| ConnectError::Protocol(error.to_string()))?;
+    let advertised = version.web_protocol;
+    let required = genehub_proto::WEB_PROTOCOL_VERSION;
+    if advertised != required {
+        let upgrade = if advertised > required { "CLI" } else { "App" };
+        return Err(ConnectError::Protocol(format!(
+            "the remote daemon uses WebProtocol v{advertised}; this CLI requires v{required}. Upgrade the {upgrade}."
+        )));
+    }
+    serde_json::from_slice(identity)
+        .map_err(|error| ConnectError::Protocol(format!("invalid peer identity: {error}")))
+}
+
 /// Checks that the machine that answered is the one that was called.
 ///
 /// A mutually authenticated identity withholds the machine's public fields —
@@ -508,12 +519,6 @@ fn verify_remote_identity(
     hello: &HelloResult,
     machine: &PairedMachine,
 ) -> Result<(), ConnectError> {
-    if !web_protocol_supported(hello.web_protocol) {
-        return Err(web_protocol_mismatch(
-            &machine.machine_id,
-            hello.web_protocol,
-        ));
-    }
     if !hello.machine_id.is_empty() && hello.machine_id != machine.machine_id {
         return Err(ConnectError::Protocol(format!(
             "expected {}, but {} answered",
@@ -645,23 +650,6 @@ fn decode_sync_snapshot(mut body: &[u8]) -> anyhow::Result<HashMap<String, Value
     Ok(objects)
 }
 
-fn web_protocol_supported(version: u32) -> bool {
-    version == genehub_proto::WEB_PROTOCOL_VERSION
-}
-
-fn web_protocol_mismatch(peer: &str, advertised: u32) -> ConnectError {
-    let latest = genehub_proto::WEB_PROTOCOL_VERSION;
-    if advertised > latest {
-        ConnectError::Protocol(format!(
-            "{peer} uses WebProtocol v{advertised}; this CLI requires v{latest}. Upgrade the CLI."
-        ))
-    } else {
-        ConnectError::Protocol(format!(
-            "{peer} uses WebProtocol v{advertised}; this CLI requires v{latest}. Upgrade the App."
-        ))
-    }
-}
-
 fn error_code_name(code: genehub_proto::ErrorCode) -> &'static str {
     use genehub_proto::ErrorCode::*;
     match code {
@@ -721,16 +709,15 @@ mod tests {
 
     #[test]
     fn advertised_web_protocol_must_match() {
-        let (machine, mut hello) = paired_contract();
         for advertised in [
             genehub_proto::WEB_PROTOCOL_VERSION - 1,
             genehub_proto::WEB_PROTOCOL_VERSION + 1,
         ] {
-            hello.web_protocol = advertised;
-            let problem = verify_remote_identity(&hello, &machine)
-                .unwrap_err()
-                .to_string();
+            let identity = serde_json::to_vec(&json!({ "webProtocol": advertised })).unwrap();
+            let problem = decode_identity(&identity).unwrap_err().to_string();
+            let upgrade = if advertised > genehub_proto::WEB_PROTOCOL_VERSION { "CLI" } else { "App" };
             assert!(problem.contains("WebProtocol"), "{problem}");
+            assert!(problem.ends_with(&format!("Upgrade the {upgrade}.")), "{problem}");
             assert!(!problem.contains("speaks data plane"), "{problem}");
         }
     }
