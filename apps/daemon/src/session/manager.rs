@@ -767,35 +767,13 @@ impl SessionManager {
             mode_id,
             ..SessionMeta::initial(id, workspace_id.to_string(), agent_id, cwd, now)
         };
-        self.store.save_meta(&meta)?;
-        // On a Windows host the guest spelling of the cwd is what every
-        // adapter payload had been leaking (fb_M5CQD86STboK); log both forms
-        // so the next path bug is diagnosable from the daemon log alone. The
-        // host form only differs there, so Unix logs stay quiet.
-        {
-            let cwd_guest = meta.cwd.to_string_lossy();
-            let cwd_host = crate::guest_paths::host_form(&cwd_guest);
-            if cwd_host == cwd_guest {
-                tracing::info!(
-                    session = %meta.id,
-                    agent = %meta.agent_id,
-                    cwd = %cwd_guest,
-                    "session created"
-                );
-            } else {
-                tracing::info!(
-                    session = %meta.id,
-                    agent = %meta.agent_id,
-                    cwd = %cwd_guest,
-                    cwd_host = %cwd_host,
-                    "session created"
-                );
-            }
-        }
-        let summary = meta.summary(SessionStatus::Idle);
-        self.sessions.write().await.insert(
-            meta.id.clone(),
-            Arc::new(Live::new(meta, self.store.clone())),
+        let cwd = meta.cwd.to_string_lossy().into_owned();
+        let summary = self.commit_new_session(&mut *self.sessions.write().await, meta, Vec::new())?;
+        let host = crate::guest_paths::host_form(&cwd);
+        // Windows callers sometimes need both spellings to diagnose adapter paths.
+        tracing::info!(
+            session = %summary.id, agent = %summary.agent_id, cwd = %cwd,
+            cwd_host = (cwd.as_str() != &*host).then_some(&*host), "session created"
         );
         Ok(summary)
     }
@@ -1357,29 +1335,35 @@ impl SessionManager {
         seed: Option<&ContextSeed>,
         blob_appendix: &[BlobOverview],
     ) -> Result<SessionSummary> {
-        let workspace = &meta.workspace_id;
-        let id = &meta.id;
-        let write = || -> Result<()> {
-            self.store.save_meta(&meta)?;
-            // Inherited conversation items are local. Source rounds remain
-            // addressable through lineage.
-            self.store.append_chat_items(workspace, id, &items)?;
+        // No cancellation point between staging the body and publishing it.
+        let mut sessions = self.sessions.write().await;
+        let owner = meta.catalog_ref();
+        let result = (|| {
+            self.store.append_chat_items(&owner.workspace_id, &owner.id, &items)?;
             if let Some(seed) = seed {
-                self.store.save_seed(workspace, id, seed)?;
+                self.store.save_seed(&owner.workspace_id, &owner.id, seed)?;
             }
             if !blob_appendix.is_empty() {
-                self.store.save_fork_appendix(workspace, id, blob_appendix)?;
+                self.store.save_fork_appendix(&owner.workspace_id, &owner.id, blob_appendix)?;
             }
-            Ok(())
-        };
-        if let Err(error) = write() {
-            let _ = self.store.delete(workspace, id);
-            return Err(error);
+            self.commit_new_session(&mut sessions, meta, items)
+        })();
+        if result.is_err() {
+            let _ = self.store.delete(&owner.workspace_id, &owner.id);
         }
+        result
+    }
+
+    /// The caller holds the session map write guard through publication,
+    /// fencing concurrent rehydration against the new in-memory session.
+    fn commit_new_session(
+        &self, sessions: &mut HashMap<String, Arc<Live>>, meta: SessionMeta, items: Vec<TimelineItem>,
+    ) -> Result<SessionSummary> {
+        self.store.save_meta(&meta)?;
         let summary = meta.summary(SessionStatus::Idle);
-        let live = Arc::new(Live::new(meta, self.store.clone()));
-        *live.items.lock().await = timeline_rows(items);
-        self.sessions.write().await.insert(summary.id.clone(), live);
+        let mut live = Live::new(meta, self.store.clone());
+        *live.items.get_mut() = timeline_rows(items);
+        sessions.insert(summary.id.clone(), Arc::new(live));
         Ok(summary)
     }
 
@@ -7190,6 +7174,27 @@ mod tests {
     /// registry anything, so an empty one is enough to exercise both.
     fn manager(root: &std::path::Path) -> SessionManager {
         SessionManager::new(test_store(root), Arc::new(Registry::builtin_only()))
+    }
+
+    #[tokio::test]
+    async fn restored_history_is_not_published_before_its_body_is_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path());
+        let meta = SessionMeta::initial("s_restored".into(), "w1".into(), "genet".into(), dir.path().into(), 1);
+        let session_dir = manager.store.session_dir("w1", &meta.id).unwrap();
+        std::fs::create_dir_all(session_dir.join("chat.jsonl")).unwrap();
+        let before = manager.summary_source().revision();
+        let items = vec![TimelineItem::UserMessage {
+            id: "u_restored".into(), text: "original".into(), attachments: vec![], origin: None,
+        }];
+
+        assert!(manager.commit_restored_session(meta, items, None, &[]).await.is_err());
+        assert_eq!(manager.summary_source().revision(), before + 1, "only the cleanup tombstone may publish");
+        assert!(manager.store.confirmed_metadata(&genehub_proto::CatalogSessionRef {
+            workspace_id: "w1".into(), id: "s_restored".into(),
+        }).is_none());
+        assert!(manager.sessions.read().await.is_empty());
+        assert!(!session_dir.exists());
     }
 
     #[tokio::test]
