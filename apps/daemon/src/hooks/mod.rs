@@ -406,24 +406,7 @@ impl Hooks {
             let Some(mut guard) = guard else {
                 return Ok(None);
             };
-            let mut timestamp = Vec::new();
-            guard.file.read_to_end(&mut timestamp)?;
-            let (previous, finished) = match timestamp.len() {
-                0 => (0, 0),
-                8 => (
-                    i64::from_le_bytes(timestamp[..8].try_into().expect("eight bytes")),
-                    0,
-                ),
-                16 => (
-                    i64::from_le_bytes(timestamp[..8].try_into().expect("eight bytes")),
-                    i64::from_le_bytes(timestamp[8..].try_into().expect("eight bytes")),
-                ),
-                _ => {
-                    return Err(std::io::Error::other(
-                        "invalid hook execution timestamps; inspect the lock file",
-                    ));
-                }
-            };
+            let (previous, finished) = read_timestamps(&mut guard.file)?;
             let now = now_ms();
             if spec.schedule == file::Schedule::FixedDelay && previous > 0 && finished == 0 {
                 // The old owner disappeared without recording completion (or
@@ -775,6 +758,18 @@ fn write_status_file(workspace_id: &str, project_root: &Path, runs: &HashMap<Key
     }
 }
 
+fn read_timestamps(file: impl Read) -> std::io::Result<(i64, i64)> {
+    let mut bytes = Vec::with_capacity(17);
+    file.take(17).read_to_end(&mut bytes)?;
+    if !matches!(bytes.len(), 0 | 8 | 16) {
+        return Err(std::io::Error::other("invalid hook execution timestamps; inspect the lock file"));
+    }
+    // Missing timestamps are zero, including legacy files with only a start.
+    bytes.resize(16, 0);
+    let parse = |row: &[u8]| i64::from_le_bytes(row.try_into().expect("eight bytes"));
+    Ok((parse(&bytes[..8]), parse(&bytes[8..])))
+}
+
 fn write_timestamps(file: &mut std::fs::File, offset: u64, stamps: &[i64]) -> std::io::Result<()> {
     file.seek(SeekFrom::Start(offset))?;
     for stamp in stamps {
@@ -873,6 +868,21 @@ mod tests {
     use super::*;
 
     const HOOK: &str = r#"{"event":"timer","every":"5s","exec":["true"]}"#;
+
+    #[test]
+    fn hook_timestamps_keep_legacy_and_two_stamp_files_bounded() {
+        assert_eq!(read_timestamps([].as_slice()).unwrap(), (0, 0));
+        let started = 1000_i64.to_le_bytes();
+        assert_eq!(read_timestamps(started.as_slice()).unwrap(), (1000, 0));
+        let finished = 3000_i64.to_le_bytes();
+        assert_eq!(read_timestamps([started, finished].concat().as_slice()).unwrap(), (1000, 3000));
+        assert!(read_timestamps(&started[..7]).is_err());
+
+        let bytes = [0_u8; 2048];
+        let mut corrupted = bytes.as_slice();
+        assert!(read_timestamps(&mut corrupted).is_err());
+        assert_eq!(corrupted.len(), 2048 - 17);
+    }
 
     fn come_due(hooks: &Hooks) {
         let now = std::time::Instant::now();
