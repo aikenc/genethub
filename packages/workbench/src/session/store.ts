@@ -1275,7 +1275,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     );
   },
 
-  setModel: modelId => configureRuntime(get, set, "modelId", modelId),
+  setModel: modelId => configureRuntime(get, set, { field: "modelId", value: modelId }),
 
   async setAgentTarget(target, filterTags) {
     const state = get();
@@ -1300,11 +1300,11 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
       for (const key of ["modelId", "modeId", "effortId"] as const) {
         const value = target[key];
         if (!current()) return;
-        if (value != null && value !== session[key]) await configureRuntime(get, set, key, value, false);
+        if (value != null && value !== session[key]) await configureRuntime(get, set, { field: key, value }, false);
       }
       for (const [axisId, valueId] of Object.entries(runtime.runtimeValues)) {
         if (!current()) return;
-        if (session.runtimeValues?.[axisId] !== valueId) await configureAxis(get, set, axisId, valueId, false);
+        if (session.runtimeValues?.[axisId] !== valueId) await configureRuntime(get, set, { axisId, value: valueId }, false);
       }
       if (current()) await get().setAgentPreferences(remembered);
       return;
@@ -1351,11 +1351,11 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     return reply !== undefined;
   },
 
-  setMode: modeId => configureRuntime(get, set, "modeId", modeId),
-  setEffort: effortId => configureRuntime(get, set, "effortId", effortId),
-  setFast: fast => configureRuntime(get, set, "fast", fast),
+  setMode: modeId => configureRuntime(get, set, { field: "modeId", value: modeId }),
+  setEffort: effortId => configureRuntime(get, set, { field: "effortId", value: effortId }),
+  setFast: fast => configureRuntime(get, set, { field: "fast", value: fast }),
 
-  setRuntimeAxis: (axisId, valueId) => configureAxis(get, set, axisId, valueId),
+  setRuntimeAxis: (axisId, valueId) => configureRuntime(get, set, { axisId, value: valueId }),
 
   async renameSession(sessionId, title) {
     title = title.trim();
@@ -2014,70 +2014,47 @@ function onDraft(get: () => WorkbenchState, set: Setter, change: Partial<Draft>)
   set({ draft: next });
 }
 
-/**
- * Show a choice immediately. The session summary confirms it after the durable
- * write. A refusal restores the previous value while this choice is still current.
- */
-async function configureRuntime<K extends "modelId" | "modeId" | "effortId" | "fast">(
-  get: () => WorkbenchState, set: Setter, key: K, value: TimelineState[K], remember = true,
-): Promise<void> {
-  const { activeSessionId: sessionId } = get();
-  const change = { [key]: value };
-  if (!sessionId) onDraft(get, set, change);
-  else if (!await switchRuntime(get, set, { sessionId, ...change } as ActionArgs<"session.configure">, {
-    value,
-    read: timeline => timeline[key],
-    write: (_timeline, next) => ({ [key]: next }),
-  })) return;
-  if (remember && key !== "modelId") await rememberMachineRuntime(get, change);
-}
+type RuntimeField = "modelId" | "modeId" | "effortId" | "fast";
+type RuntimeChoice =
+  | { field: Exclude<RuntimeField, "fast">; value: string | null }
+  | { field: "fast"; value: boolean | null }
+  | { axisId: string; value: string };
 
-async function configureAxis(
-  get: () => WorkbenchState, set: Setter, axisId: string, valueId: string, remember = true,
+/** The confirmed summary settles both built-in fields and advertised runtime axes. */
+async function configureRuntime(
+  get: () => WorkbenchState, set: Setter, choice: RuntimeChoice, remember = true,
 ): Promise<void> {
-  const { activeSessionId: sessionId, draft } = get();
-  const change = { runtimeValues: { [axisId]: valueId } };
+  const { activeSessionId: sessionId, client, draft } = get();
+  const { value } = choice;
+  const preferences = "axisId" in choice ? { runtimeValues: { [choice.axisId]: choice.value } } : { [choice.field]: value };
+  const read = (timeline: TimelineState) => "axisId" in choice ? timeline.runtimeValues[choice.axisId] : timeline[choice.field];
+  const write = ({ runtimeValues }: Pick<TimelineState, "runtimeValues">, next: typeof value | undefined) =>
+    "axisId" in choice
+      ? { runtimeValues: typeof next === "string" ? { ...runtimeValues, [choice.axisId]: next } : omit(runtimeValues, choice.axisId) }
+      : { [choice.field]: next };
+
   if (!sessionId) {
     if (!draft) return;
-    onDraft(get, set, { runtimeValues: { ...draft.runtimeValues, ...change.runtimeValues } });
-  } else if (!await switchRuntime<string | undefined>(get, set, { sessionId, axisId, valueId }, {
-    value: valueId,
-    read: timeline => timeline.runtimeValues[axisId],
-    write: (timeline, value) => ({
-      runtimeValues: value === undefined
-        ? omit(timeline.runtimeValues, axisId)
-        : { ...timeline.runtimeValues, [axisId]: value },
-    }),
-  })) return;
-  if (remember) await rememberMachineRuntime(get, change);
-}
-
-async function switchRuntime<T>(
-  get: () => WorkbenchState, set: Setter, request: ActionArgs<"session.configure">,
-  choice: {
-    value: T;
-    read(timeline: TimelineState): T;
-    write(timeline: TimelineState, value: T): Partial<TimelineState>;
-  },
-): Promise<boolean> {
-  const { sessionId } = request;
-  const { client } = get();
-  const { value, read, write } = choice;
-  const before = read(timelineOf(get(), sessionId));
-  patchTimeline(sessionId, set, timeline => write(timeline, value));
-  try {
-    await require_(client).act("session.configure", request);
-    const state = get();
-    return state.client === client && state.activeSessionId === sessionId &&
-      read(timelineOf(state, sessionId)) === value;
-  } catch (error) {
-    const state = get();
-    if (state.client !== client) return false;
-    const current = state.sessionTimelines[sessionId];
-    if (current && read(current) === value) patchTimeline(sessionId, set, timeline => write(timeline, before));
-    reportError(set, error);
-    return false;
+    onDraft(get, set, write(draft, value));
+  } else {
+    const before = read(timelineOf(get(), sessionId));
+    patchTimeline(sessionId, set, timeline => write(timeline, value));
+    const request = "axisId" in choice ? { sessionId, axisId: choice.axisId, valueId: choice.value }
+      : { sessionId, [choice.field]: value } as ActionArgs<"session.configure">;
+    try {
+      await require_(client).act("session.configure", request);
+      const state = get();
+      if (state.client !== client || state.activeSessionId !== sessionId || read(timelineOf(state, sessionId)) !== value) return;
+    } catch (error) {
+      const state = get();
+      if (state.client !== client) return;
+      const current = state.sessionTimelines[sessionId];
+      if (current && read(current) === value) patchTimeline(sessionId, set, timeline => write(timeline, before));
+      reportError(set, error);
+      return;
+    }
   }
+  if (remember && !("field" in choice && choice.field === "modelId")) await rememberMachineRuntime(get, preferences);
 }
 
 /** Persists compact runtime choices once for the whole machine. */
