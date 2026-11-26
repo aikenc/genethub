@@ -55,9 +55,7 @@ async fn list(
     workspace: Option<String>,
 ) -> Result<serde_json::Value, CliFailure> {
     let rpc = query::connect_selected(selection).await?;
-    let workspace_id = resolve_workspace(&rpc, workspace).await?;
+    let workspace = resolve_workspace(&rpc, workspace).await?;
     let state = super::local_state().map_err(CliFailure::daemon_unavailable)?;
-    let entry = state.workspaces.get(&workspace_id).await
-        .map_err(|_| CliFailure::target_not_found("workspace", &workspace_id))?;
-    Ok(json!(state.hooks.list(&workspace_id, &entry.root)))
+    Ok(json!(state.hooks.list(&workspace.id, std::path::Path::new(&workspace.root))))
 }

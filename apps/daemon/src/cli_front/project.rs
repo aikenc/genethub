@@ -1,12 +1,13 @@
 use super::{output::CliFailure, query, rpc::Rpc};
+use genehub_proto::WorkspaceInfo;
 use serde_json::json;
 
 pub(super) async fn resolve_workspace(
     rpc: &Rpc,
     explicit: Option<String>,
-) -> Result<String, CliFailure> {
+) -> Result<WorkspaceInfo, CliFailure> {
     if let Some(workspace_id) = explicit {
-        return Ok(query::require_workspace(rpc, &workspace_id).await?.id);
+        return query::require_workspace(rpc, &workspace_id).await;
     }
     // A Session's AgentSpace identity is stronger than cwd containment. A
     // Coder/Reviewer Space normally mounts the project root as an additional
@@ -21,14 +22,15 @@ pub(super) async fn resolve_workspace(
             .map_err(|error| CliFailure::business(
                 "projectBindingUnavailable", format!("无法读取当前会话：{error:#}"), None,
             ))?;
-        return state.workspaces.project_root(&workspace).await.map_err(|error| {
+        let root = state.workspaces.project_root(&workspace).await.map_err(|error| {
             CliFailure::business("projectBindingUnavailable", format!("无法解析所属项目：{error:#}"), None)
-        });
+        })?;
+        return query::require_workspace(rpc, &root).await;
     }
     let cwd = super::caller_cwd();
     let known = query::list_workspaces(rpc).await?;
     super::place::deepest_containing(&known, &cwd, true)
-        .map(|workspace| workspace.id.clone())
+        .cloned()
         .ok_or_else(|| {
             CliFailure::business(
                 "targetNotFound",

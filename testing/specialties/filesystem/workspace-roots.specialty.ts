@@ -4,8 +4,10 @@ import { fileTreeFromSync } from "@genehub/workbench/client";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
+  cliEnvelope,
   defineSpecialty,
   runGenet,
+  runGenetAsync,
 } from "../../framework/public.ts";
 
 defineSpecialty(
@@ -35,8 +37,8 @@ defineSpecialty(
       browser: 0,
       pool: "standard",
     },
-    surfaces: ["daemon", "workbench-client"],
-    productInterfaces: ["workspace.addRoot", "workspace.open", "file.tree"],
+    surfaces: ["daemon", "workbench-client", "genet-cli"],
+    productInterfaces: ["workspace.addRoot", "workspace.open", "file.tree", "genet preview"],
   },
   async (t) => {
     const opened = await t.flows.main.openWorkspace({
@@ -64,6 +66,21 @@ defineSpecialty(
       if (!plain) throw new Error("plain folder did not open");
       const id = before.id,
         firstHandle = before.folders[0]!.rootHandle;
+      writeFileSync(path.join(first, "pin.md"), "# Project entry");
+      const cli = (args: string[]) => runGenetAsync(opened.daemon.genet, args, opened.daemon.env, { cwd: first });
+      const addedPin = await cli(["preview", "add", "--workspace", id, "--title", "Project entry", "--entry", "pin.md", "--id", "root-pin"]);
+      const savedPin = cliEnvelope(addedPin.stdout);
+      t.assertions.assert(addedPin.code === 0 && savedPin?.type === "preview.add" &&
+        savedPin.data?.workspaceId === id && savedPin.data?.projectRoot === opened.workspaceRoot,
+        "preview add did not use the confirmed code-workspace owner");
+      const listedPin = await cli(["preview", "list"]);
+      const pins = cliEnvelope(listedPin.stdout);
+      t.assertions.assert(listedPin.code === 0 && pins?.type === "preview.list" && pins.data?.workspaceId === id &&
+        JSON.stringify(pins.data?.entries) === JSON.stringify([savedPin?.data?.entry]),
+        "implicit preview list did not resolve the same project and disk entry");
+      const removedPin = await cli(["preview", "remove", "root-pin", "--workspace", id]);
+      t.assertions.assert(removedPin.code === 0 && cliEnvelope(removedPin.stdout)?.data?.total === 0,
+        "preview removal did not confirm deletion of the same pin");
       let watched: FileNode | undefined;
       const stopWatching = opened.client.watchScope("file-tree", {
         query: { workspaceId: id, path: null, depth: 1 },

@@ -49,22 +49,18 @@ async fn workspace(
     explicit: Option<String>,
 ) -> Result<WorkspaceInfo, CliFailure> {
     let rpc = query::connect_selected(selection).await?;
-    let workspace_id = super::project::resolve_workspace(&rpc, explicit).await?;
-    query::require_workspace(&rpc, &workspace_id).await
+    super::project::resolve_workspace(&rpc, explicit).await
 }
 
-fn project_root(info: &WorkspaceInfo) -> PathBuf {
+fn project_root(info: &WorkspaceInfo) -> &Path {
     info.workspace_file
         .as_deref()
         .and_then(|file| Path::new(file).parent())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(&info.root))
+        .unwrap_or_else(|| Path::new(&info.root))
 }
 
-fn entries_path(info: &WorkspaceInfo) -> PathBuf {
-    project_root(info)
-        .join(".genethub")
-        .join("preview-entries.json")
+fn entries_path(project_root: &Path) -> PathBuf {
+    project_root.join(".genethub").join("preview-entries.json")
 }
 
 fn read_entries(path: &Path) -> Result<Vec<Value>, CliFailure> {
@@ -82,15 +78,14 @@ fn read_entries(path: &Path) -> Result<Vec<Value>, CliFailure> {
         .unwrap_or_default())
 }
 
-fn write_entries(info: &WorkspaceInfo, entries: &[Value]) -> Result<(), CliFailure> {
-    let path = entries_path(info);
+fn write_entries(path: &Path, entries: &[Value]) -> Result<(), CliFailure> {
     let directory = path
         .parent()
         .ok_or_else(|| business("入口清单没有父目录"))?;
     std::fs::create_dir_all(directory)
         .map_err(|error| business(format!("创建 .genethub 失败：{error}")))?;
     let body = json!({"schema": "genet.preview-entries.v1", "entries": entries});
-    crate::config::save_private(&path, body.to_string().as_bytes())
+    crate::config::save_private(path, body.to_string().as_bytes())
         .map_err(|error| business(format!("写入入口清单失败：{error}")))
 }
 
@@ -109,12 +104,13 @@ async fn list(args: &[String], selection: &Selection) -> Result<(&'static str, V
     let values: PreviewArgs = command_arguments("preview.list", args)?;
     let workspace_id = values.workspace_id;
     let info = workspace(selection, workspace_id).await?;
-    let entries = read_entries(&entries_path(&info))?;
+    let root = project_root(&info);
+    let entries = read_entries(&entries_path(root))?;
     Ok((
         "preview.list",
         json!({
             "workspaceId": info.id,
-            "projectRoot": project_root(&info).display().to_string(),
+            "projectRoot": root.display().to_string(),
             "entries": entries,
         }),
     ))
@@ -148,7 +144,8 @@ async fn add(args: &[String], selection: &Selection) -> Result<(&'static str, Va
         .map_err(|error| business(format!("项目目录不可用：{error}")))?;
     crate::workspace::check_preview_entry(&root, &relative)
         .map_err(|error| business(error.to_string()))?;
-    let path = entries_path(&info);
+    let project = project_root(&info);
+    let path = entries_path(project);
     let mut entries = read_entries(&path)?;
     if entries
         .iter()
@@ -158,6 +155,8 @@ async fn add(args: &[String], selection: &Selection) -> Result<(&'static str, Va
             "这个入口文件已经固定过了；用 preview remove 后再改",
         ));
     }
+    let used: std::collections::HashSet<_> = entries.iter()
+        .filter_map(|existing| existing.get("id").and_then(Value::as_str)).collect();
     let id = match id {
         Some(id) => {
             if id.is_empty()
@@ -185,19 +184,14 @@ async fn add(args: &[String], selection: &Selection) -> Result<(&'static str, Va
             };
             let mut candidate = base.clone();
             let mut suffix = 2;
-            while entries.iter().any(|existing| {
-                existing.get("id").and_then(Value::as_str) == Some(candidate.as_str())
-            }) {
+            while used.contains(candidate.as_str()) {
                 candidate = format!("{base}-{suffix}");
                 suffix += 1;
             }
             candidate
         }
     };
-    if entries
-        .iter()
-        .any(|existing| existing.get("id").and_then(Value::as_str) == Some(id.as_str()))
-    {
+    if used.contains(id.as_str()) {
         return Err(business("这个入口 id 已经存在"));
     }
     entries.push(json!({
@@ -207,12 +201,12 @@ async fn add(args: &[String], selection: &Selection) -> Result<(&'static str, Va
         "openMode": open_mode,
         "kind": kind,
     }));
-    write_entries(&info, &entries)?;
+    write_entries(&path, &entries)?;
     Ok((
         "preview.add",
         json!({
             "workspaceId": info.id,
-            "projectRoot": project_root(&info).display().to_string(),
+            "projectRoot": project.display().to_string(),
             "entry": entries.last().cloned().unwrap_or(Value::Null),
             "total": entries.len(),
         }),
@@ -227,14 +221,14 @@ async fn remove(
     let id = values.id.expect("required preview id");
     let workspace_id = values.workspace_id;
     let info = workspace(selection, workspace_id).await?;
-    let path = entries_path(&info);
+    let path = entries_path(project_root(&info));
     let mut entries = read_entries(&path)?;
     let before = entries.len();
     entries.retain(|entry| entry.get("id").and_then(Value::as_str) != Some(id.as_str()));
     if entries.len() == before {
         return Err(CliFailure::target_not_found("preview entry", &id));
     }
-    write_entries(&info, &entries)?;
+    write_entries(&path, &entries)?;
     Ok((
         "preview.remove",
         json!({

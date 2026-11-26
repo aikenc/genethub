@@ -48,11 +48,11 @@ async fn execute(rpc: &Rpc, command: Command) -> Result<i32, CliFailure> {
             Ok(EXIT_OK)
         }
         Command::Read { workspace_id, children } => {
-            let id = resolve_workspace(rpc, workspace_id).await?;
+            let space = resolve_workspace(rpc, workspace_id).await?;
             if !children {
-                let space = query::require_workspace(rpc, &id).await?;
                 return Ok(output::succeed("space.inspect", space_summary(&space)));
             }
+            let id = space.id;
             let children: Vec<WorkspaceInfo> = rpc
                 .read_data("space-children", Some(json!({"workspaceId": id})))
                 .await.map_err(query::rpc_error)?;
@@ -62,15 +62,9 @@ async fn execute(rpc: &Rpc, command: Command) -> Result<i32, CliFailure> {
         }
         Command::Configure { options, operation } => {
             let ChangeOptions { workspace: workspace_id, revision, plan, plan_digest, action_id, .. } = *options;
-            let workspace_id = resolve_workspace(rpc, workspace_id).await?;
-            let expected_revision = match revision {
-                Some(revision) => revision,
-                None => query::require_workspace(rpc, &workspace_id)
-                    .await?
-                    .agent_space
-                    .map_or(0, |space| space.revision),
-            };
-            let mut args = json!({"workspaceId": workspace_id, "expectedRevision": expected_revision, "operation": operation});
+            let space = resolve_workspace(rpc, workspace_id).await?;
+            let expected_revision = revision.unwrap_or_else(|| space.agent_space.map_or(0, |space| space.revision));
+            let mut args = json!({"workspaceId": space.id, "expectedRevision": expected_revision, "operation": operation});
             if plan {
                 let plan = rpc
                     .read_object("agentSpace.changePlan", Some(args))
