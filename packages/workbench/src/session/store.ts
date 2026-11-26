@@ -51,7 +51,6 @@ import { resolveFileMime, stagedFileName } from "./attachments";
 import { canStartAgent } from "../presentation/catalog/resolve";
 import {
   configuredMediaInputSupport,
-  definedRuntimeValues,
   IMAGE_TAG,
   normalizeGroupedTags,
   normalizeAgentPreferences,
@@ -814,51 +813,30 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     const state = get();
     const localId = options?.localId ?? crypto.randomUUID();
     const cachedDraft = state.client?.identity ? draftIdentities(state.client.identity.machineId).find(item => item.localId === localId) : undefined;
-    const normalizedPreferences = preferencesFor(state);
-    const tags = normalizeGroupedTags(
-      options?.tags?.length
-        ? options.tags
-        : cachedDraft?.tags?.length
-          ? cachedDraft.tags
-          : normalizedPreferences.selectedTags ?? ["Flash"],
-      normalizedPreferences,
-    );
-    const explicitTarget = options?.target;
-    const preferences = normalizedPreferences;
+    const preferences = preferencesFor(state);
+    const explicitTags = options?.tags?.length ? options.tags : undefined;
+    const recalledTags = cachedDraft?.tags?.length ? cachedDraft.tags : undefined;
+    const tags = normalizeGroupedTags(explicitTags ?? recalledTags ?? preferences.selectedTags ?? ["Flash"], preferences);
+    const explicit = options?.target;
     const agents = readAgents(state.client);
-    const resolvedRoute = resolveTagRoute(preferences, tags, agents);
-    const chosenAgentId = explicitTarget?.agentId ?? agentId ?? cachedDraft?.agentId ?? resolvedRoute?.agent.id ?? null;
-    const chosenAgent = agents.find((candidate) => candidate.id === chosenAgentId);
-    const resolvedRuntime =
-      chosenAgent && chosenAgent.id === resolvedRoute?.agent.id
-        ? resolvedRoute
-        : chosenAgent
-          ? resolveAgentRuntime(preferences, chosenAgent, cachedDraft?.modelId)
-          : null;
-    const draftRuntime = explicitTarget
-      ? {
-          modelId: explicitTarget.modelId ?? null,
-          modeId: explicitTarget.modeId ?? null,
-          effortId: explicitTarget.effortId ?? null,
-          fast: explicitTarget.fast ?? null,
-          runtimeValues: definedRuntimeValues(explicitTarget.runtimeValues),
-        }
-      : cachedDraft
-      ? {
-          modelId: cachedDraft.modelId ?? resolvedRuntime?.modelId ?? null,
-          modeId: cachedDraft.modeId ?? resolvedRuntime?.modeId ?? null,
-          effortId: cachedDraft.effortId ?? resolvedRuntime?.effortId ?? null,
-          fast: cachedDraft.fast ?? resolvedRuntime?.fast ?? null,
-          runtimeValues: cachedDraft.runtimeValues ?? resolvedRuntime?.runtimeValues ?? {},
-        }
-      : {
-          modelId: resolvedRuntime?.modelId ?? null,
-          modeId: resolvedRuntime?.modeId ?? null,
-          effortId: resolvedRuntime?.effortId ?? null,
-          fast: resolvedRuntime?.fast ?? null,
-          runtimeValues: resolvedRuntime?.runtimeValues ?? {},
-        };
-    if (state.client?.identity) rememberDraftIdentity(state.client.identity.machineId, {localId, workspaceId: target, tags, agentId: chosenAgentId, title: "新会话草稿", modelId:draftRuntime.modelId, modeId:draftRuntime.modeId, effortId:draftRuntime.effortId, fast:draftRuntime.fast, runtimeValues:draftRuntime.runtimeValues});
+    const route = resolveTagRoute(preferences, tags, agents);
+    const agentIdForDraft = explicit?.agentId ?? agentId ?? cachedDraft?.agentId ?? route?.agent.id ?? null;
+    const chosen = agents.find(agent => agent.id === agentIdForDraft);
+    const inferred = chosen?.id === route?.agent.id ? route :
+      chosen && resolveAgentRuntime(preferences, chosen, cachedDraft?.modelId);
+    const draft: Draft = {
+      localId, workspaceId: target, tags, agentId: agentIdForDraft,
+      ...runtimeFields(explicit ?? {
+        modelId: cachedDraft?.modelId ?? inferred?.modelId ?? null,
+        modeId: cachedDraft?.modeId ?? inferred?.modeId ?? null,
+        effortId: cachedDraft?.effortId ?? inferred?.effortId ?? null,
+        fast: cachedDraft?.fast ?? inferred?.fast ?? null,
+        runtimeValues: cachedDraft?.runtimeValues ?? inferred?.runtimeValues ?? {},
+      }),
+    };
+    if (state.client?.identity) {
+      rememberDraftIdentity(state.client.identity.machineId, { ...draft, localId, title: "新会话草稿" });
+    }
     const opened = state.tabs.some((tab) => tab.id === DRAFT_TAB)
       ? state.tabs
       : [
@@ -872,17 +850,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
         ];
     set({
       ...retainTabs(state, opened, DRAFT_TAB, true),
-      draft: {
-        localId,
-        workspaceId: target,
-        tags,
-        agentId: chosenAgentId,
-        modelId: draftRuntime.modelId,
-        modeId: draftRuntime.modeId,
-        effortId: draftRuntime.effortId,
-        fast: draftRuntime.fast,
-        runtimeValues: draftRuntime.runtimeValues,
-      },
+      draft,
       activeWorkspaceId: target,
       activeSessionId: null,
 
