@@ -1225,8 +1225,18 @@ fn validate_context(context: &SpeechContextPack) -> Result<()> {
 }
 
 fn validate_runtime_candidates(candidates: &[SpeechCandidate]) -> Result<&SpeechCandidate> {
+    validate_candidates(candidates, [
+        "candidate count is out of range",
+        "candidate identity, text, score or terms are invalid",
+        "candidate ranks must be contiguous from 1",
+    ])
+}
+
+fn validate_candidates<'a>(
+    candidates: &'a [SpeechCandidate], [count, row, ranks_error]: [&str; 3],
+) -> Result<&'a SpeechCandidate> {
     if candidates.is_empty() || candidates.len() > MAX_SPEECH_CANDIDATES {
-        anyhow::bail!("candidate count is out of range");
+        anyhow::bail!("{count}");
     }
     let mut ids = HashSet::new();
     let mut ranks = HashSet::new();
@@ -1251,11 +1261,11 @@ fn validate_runtime_candidates(candidates: &[SpeechCandidate]) -> Result<&Speech
                     || !candidate.text.contains(term)
             })
         {
-            anyhow::bail!("candidate identity, text, score or terms are invalid");
+            anyhow::bail!("{row}");
         }
     }
     if !(1..=candidates.len()).all(|rank| ranks.contains(&(rank as u8))) {
-        anyhow::bail!("candidate ranks must be contiguous from 1");
+        anyhow::bail!("{ranks_error}");
     }
     candidates
         .iter()

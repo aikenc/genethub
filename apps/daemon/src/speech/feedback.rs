@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use genehub_proto::{
     SpeechCandidate, SpeechFeedbackLevel, SpeechFeedbackReceipt, SpeechFeedbackScope,
-    SpeechRuntimeDescriptor, SpeechScoreKind, MAX_SPEECH_CANDIDATES, MAX_SPEECH_TRANSCRIPT_CHARS,
+    SpeechRuntimeDescriptor, SpeechScoreKind, MAX_SPEECH_TRANSCRIPT_CHARS,
 };
 use sha2::{Digest, Sha256};
 
@@ -330,42 +330,16 @@ fn validate(
     {
         anyhow::bail!("invalid Qwen3 preference identity");
     }
-    if candidates.is_empty() || candidates.len() > MAX_SPEECH_CANDIDATES {
-        anyhow::bail!("Qwen3 preference candidate count is invalid");
-    }
-    let mut ids = HashSet::new();
-    let mut ranks = HashSet::new();
-    let mut texts = HashSet::new();
-    for candidate in candidates {
-        if candidate.candidate_id.is_empty()
-            || candidate.candidate_id.len() > 128
-            || candidate.candidate_id.chars().any(char::is_control)
-            || !ids.insert(candidate.candidate_id.as_str())
-            || candidate.rank == 0
-            || candidate.rank as usize > MAX_SPEECH_CANDIDATES
-            || !ranks.insert(candidate.rank)
-            || candidate.text.trim().is_empty()
-            || candidate.text.chars().count() > MAX_SPEECH_TRANSCRIPT_CHARS
-            || !texts.insert(candidate.text.trim())
-            || !candidate.score.is_finite()
-            || candidate.matched_terms.len() > 20
-            || candidate.matched_terms.iter().any(|term| {
-                term.trim().is_empty()
-                    || term.chars().count() > 64
-                    || term.chars().any(char::is_control)
-                    || !candidate.text.contains(term)
-            })
-        {
-            anyhow::bail!("Qwen3 preference candidate is invalid");
-        }
-    }
-    if !(1..=candidates.len()).all(|rank| ranks.contains(&(rank as u8))) {
-        anyhow::bail!("Qwen3 preference candidate ranks are not contiguous");
-    }
-    if !ids.contains(selected_candidate_id) {
+    super::validate_candidates(candidates, [
+        "Qwen3 preference candidate count is invalid",
+        "Qwen3 preference candidate is invalid",
+        "Qwen3 preference candidate ranks are not contiguous",
+    ])?;
+    let includes = |id: &str| candidates.iter().any(|candidate| candidate.candidate_id == id);
+    if !includes(selected_candidate_id) {
         anyhow::bail!("selected Qwen3 candidate does not exist");
     }
-    if rejected_candidate_id.is_some_and(|id| id == selected_candidate_id || !ids.contains(id)) {
+    if rejected_candidate_id.is_some_and(|id| id == selected_candidate_id || !includes(id)) {
         anyhow::bail!("rejected Qwen3 candidate is invalid");
     }
     if let Some(scope) = scope {
