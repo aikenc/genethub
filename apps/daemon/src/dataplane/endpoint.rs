@@ -298,7 +298,40 @@ impl ServerStream {
         }
     }
 
-    pub(crate) async fn respond(&mut self, head: &ExchangeResponseHead) -> Result<()> {
+    pub(crate) async fn respond_data(
+        &mut self,
+        status: u16,
+        metadata: serde_json::Value,
+        body_length: Option<u64>,
+    ) -> Result<()> {
+        self.respond(&ExchangeResponseHead {
+            status,
+            metadata,
+            body_length,
+            error: None,
+        })
+        .await
+    }
+
+    pub(super) async fn send_body(
+        &mut self,
+        status: u16,
+        metadata: serde_json::Value,
+        body: &[u8],
+    ) -> Result<()> {
+        use super::logical_connection::WriteClass;
+        self.respond_data(status, metadata, Some(body.len() as u64)).await?;
+        // Small RPC replies must progress while this same peer's preview is busy.
+        let class = if self.head.method == CALL_METHOD && body.len() <= genehub_proto::MAX_EXCHANGE_HEAD_BYTES {
+            WriteClass::Control
+        } else {
+            WriteClass::Ordinary
+        };
+        self.write_inner(body, None, class).await?;
+        self.finish().await
+    }
+
+    async fn respond(&mut self, head: &ExchangeResponseHead) -> Result<()> {
         if self.local_head_sent || self.local_finished {
             anyhow::bail!("response head was already sent");
         }
@@ -1065,7 +1098,7 @@ async fn handle_protocol_identity(
         let identity = router::peer_identity(&services.state, services.access.transport).await;
         serde_json::to_vec(&identity)?
     };
-    send_success_body(stream, &body).await
+    stream.send_body(200, serde_json::Value::Null, &body).await
 }
 
 async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
@@ -1084,7 +1117,7 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
             .await;
         }
     };
-    stream.diagnostic_operation = diagnostic_operation(&stream.head.metadata);
+    stream.diagnostic_operation = diagnostic_field(&stream.head.metadata, "operation", 128);
     tracing::debug!(
         target: "diagnostic",
         operation = stream.diagnostic_operation.as_deref().unwrap_or("rpc"),
@@ -1167,10 +1200,6 @@ pub(super) fn diagnostic_id(metadata: &serde_json::Value) -> Option<String> {
     diagnostic_field(metadata, "diagnosticId", 96)
 }
 
-fn diagnostic_operation(metadata: &serde_json::Value) -> Option<String> {
-    diagnostic_field(metadata, "operation", 128)
-}
-
 fn diagnostic_field(metadata: &serde_json::Value, key: &str, limit: usize) -> Option<String> {
     let value = metadata.get(key)?.as_str()?;
     (!value.is_empty()
@@ -1188,14 +1217,11 @@ fn support_stream_operation(method: &str) -> Option<&'static str> {
 }
 
 fn support_status_code(status: Option<u16>, transport_error: bool) -> Option<&'static str> {
-    if transport_error {
-        Some("transport")
-    } else {
-        match status {
-            Some(400..=499) => Some("clientError"),
-            Some(500..=599) => Some("serverError"),
-            _ => None,
-        }
+    match (transport_error, status) {
+        (true, _) => Some("transport"),
+        (_, Some(400..=499)) => Some("clientError"),
+        (_, Some(500..=599)) => Some("serverError"),
+        _ => None,
     }
 }
 
@@ -1211,29 +1237,7 @@ pub(super) async fn send_reply(stream: &mut ServerStream, reply: Result<Vec<u8>,
         response_bytes = body.len(),
         "RPC response prepared"
     );
-    send_success_body(stream, &body).await
-}
-
-async fn send_success_body(stream: &mut ServerStream, body: &[u8]) -> Result<()> {
-    stream
-        .respond(&ExchangeResponseHead {
-            status: 200,
-            metadata: serde_json::Value::Null,
-            body_length: Some(body.len() as u64),
-            error: None,
-        })
-        .await?;
-    // Small RPC replies must progress even while this same peer's preview
-    // is busy. Control priority applies before the physical write and still
-    // uses locally owned byte permits.
-    if stream.head.method == CALL_METHOD && body.len() <= genehub_proto::MAX_EXCHANGE_HEAD_BYTES {
-        stream
-            .write_inner(body, None, super::logical_connection::WriteClass::Control)
-            .await?;
-    } else {
-        stream.write(body).await?;
-    }
-    stream.finish().await
+    stream.send_body(200, serde_json::Value::Null, &body).await
 }
 
 pub(super) async fn send_protocol_error(
@@ -1391,11 +1395,11 @@ mod tests {
     #[test]
     fn diagnostic_metadata_accepts_only_bounded_opaque_labels() {
         assert_eq!(
-            diagnostic_operation(&serde_json::json!({ "operation": "file.tree" })).as_deref(),
+            diagnostic_field(&serde_json::json!({ "operation": "file.tree" }), "operation", 128).as_deref(),
             Some("file.tree")
         );
         assert_eq!(
-            diagnostic_operation(&serde_json::json!({ "operation": "settings/get?token=x" })),
+            diagnostic_field(&serde_json::json!({ "operation": "settings/get?token=x" }), "operation", 128),
             None
         );
     }

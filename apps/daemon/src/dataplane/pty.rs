@@ -1,6 +1,6 @@
 use anyhow::Result;
 use genehub_proto::{
-    ErrorCode, ExchangeResponseHead, ProtocolError, PtyAttach, PtyFrame, PtyInput,
+    ErrorCode, ProtocolError, PtyAttach, PtyFrame, PtyInput,
     MAX_PTY_MESSAGE_BYTES,
 };
 use serde_json::json;
@@ -54,12 +54,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         },
     };
     stream
-        .respond(&ExchangeResponseHead {
-            status: 200,
-            metadata: json!({ "codec": "json-u32be", "ptyId": pty_id }),
-            body_length: None,
-            error: None,
-        })
+        .respond_data(200, json!({ "codec": "json-u32be", "ptyId": pty_id }), None)
         .await?;
 
     let allowed =

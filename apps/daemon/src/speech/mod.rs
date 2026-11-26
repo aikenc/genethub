@@ -811,16 +811,7 @@ pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         .await;
     }
 
-    stream
-        .respond(&genehub_proto::ExchangeResponseHead {
-            status: 200,
-            metadata: serde_json::json!({
-                "codec": "genehub-speech-v2",
-            }),
-            body_length: None,
-            error: None,
-        })
-        .await?;
+    stream.respond_data(200, serde_json::json!({"codec": "genehub-speech-v2"}), None).await?;
 
     let Ok(_slot) = services.state.speech.slots.clone().try_acquire_owned() else {
         write_failure(

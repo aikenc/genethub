@@ -3,7 +3,6 @@
 use super::endpoint::{PeerServices, ServerStream, StreamInput};
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
-use genehub_proto::ExchangeResponseHead;
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -323,15 +322,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         anyhow::bail!("unknown preview operation");
     }
     let Some(run) = load(services, &req).await? else {
-        stream
-            .respond(&ExchangeResponseHead {
-                status: 404,
-                metadata: Value::Null,
-                body_length: Some(0),
-                error: None,
-            })
-            .await?;
-        return stream.finish().await;
+        return stream.send_body(404, Value::Null, &[]).await;
     };
     if req.run_id.as_ref().is_some_and(|id| id != &run.run_id) {
         anyhow::bail!("service run changed; reopen preview");
@@ -345,16 +336,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         socket.close(None).await?;
         let value = media_ice(&services.state, &run, req.allow_turn).await?;
         let body = serde_json::to_vec(&value)?;
-        stream
-            .respond(&ExchangeResponseHead {
-                status: 200,
-                metadata: Value::Null,
-                body_length: Some(body.len() as u64),
-                error: None,
-            })
-            .await?;
-        stream.write(&body).await?;
-        return stream.finish().await;
+        return stream.send_body(200, Value::Null, &body).await;
     }
     if req.operation == "describe" {
         if !stream.read_body(0).await?.is_empty() {
@@ -365,16 +347,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         let body = serde_json::to_vec(
             &json!({"version":1,"runId":run.run_id,"name":run.name,"routes":run.routes,"media":run.media,"iceServers":run.ice_servers,"dataPolicy":run.data_policy}),
         )?;
-        stream
-            .respond(&ExchangeResponseHead {
-                status: 200,
-                metadata: Value::Null,
-                body_length: Some(body.len() as u64),
-                error: None,
-            })
-            .await?;
-        stream.write(&body).await?;
-        return stream.finish().await;
+        return stream.send_body(200, Value::Null, &body).await;
     }
     if req.run_id.as_deref() != Some(&run.run_id) {
         anyhow::bail!("run identity required");
@@ -391,12 +364,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         .try_acquire_owned()?;
     let mut socket = tokio::time::timeout(Duration::from_secs(5), connect(&run)).await??;
     stream
-        .respond(&ExchangeResponseHead {
-            status: 200,
-            metadata: Value::Null,
-            body_length: None,
-            error: None,
-        })
+        .respond_data(200, Value::Null, None)
         .await?;
     let mut pending = Vec::new();
     let lifetime = tokio::time::sleep(Duration::from_secs(3600));

@@ -9,7 +9,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use anyhow::Result;
-use genehub_proto::{ErrorCode, ExchangeResponseHead};
+use genehub_proto::{ErrorCode};
 
 use super::endpoint::{send_error, PeerServices, ServerStream};
 use crate::transfer::{digest, wire::{FileIdentity, FileReadHead, FileReadRequest}, READ_STEP_BYTES};
@@ -158,16 +158,15 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
         (identity.size - request.offset, None)
     };
     stream
-        .respond(&ExchangeResponseHead {
-            status: 200,
-            metadata: serde_json::to_value(&FileReadHead { identity, sha256 })?,
+        .respond_data(
+            200,
+            serde_json::to_value(&FileReadHead { identity, sha256 })?,
             // Large files use the existing streaming envelope; the receiver
             // still checks the advertised file identity, final size and hash.
             // Keep the finite-exchange limit for bounded response heads.
-            body_length: (remaining <= genehub_proto::MAX_FINITE_EXCHANGE_BODY_BYTES as u64)
+            (remaining <= genehub_proto::MAX_FINITE_EXCHANGE_BODY_BYTES as u64)
                 .then_some(remaining),
-            error: None,
-        })
+        )
         .await?;
     if remaining == 0 {
         return stream.finish().await;

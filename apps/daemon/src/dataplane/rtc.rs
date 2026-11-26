@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
-    ErrorCode, ExchangeResponseHead, RtcNegotiationRequest, RtcNegotiationResponse, TransportKind,
+    ErrorCode, RtcNegotiationRequest, RtcNegotiationResponse, TransportKind,
 };
 use tokio::sync::Semaphore;
 
@@ -97,7 +97,7 @@ async fn negotiate(stream: &mut ServerStream, services: &PeerServices) -> Result
         capability_id,
         secret,
     };
-    respond(stream, serde_json::to_vec(&answer)?, metadata).await
+    stream.send_body(200, metadata, &serde_json::to_vec(&answer)?).await
 }
 
 pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
@@ -150,23 +150,6 @@ async fn gathering_config(services: &PeerServices) -> (Vec<String>, u64) {
     (ice, started.elapsed().as_millis() as u64)
 }
 
-async fn respond(
-    stream: &mut ServerStream,
-    body: Vec<u8>,
-    metadata: serde_json::Value,
-) -> Result<()> {
-    stream
-        .respond(&ExchangeResponseHead {
-            status: 200,
-            metadata,
-            body_length: Some(body.len() as u64),
-            error: None,
-        })
-        .await?;
-    stream.write(&body).await?;
-    stream.finish().await
-}
-
 /// Channel-selected STUN, or explicit self-hosted local configuration. No public
 /// third-party server is silently substituted when configuration is unavailable.
 pub(crate) async fn ice_config(state: &crate::state::Shared) -> serde_json::Value {
@@ -217,5 +200,5 @@ pub(super) async fn config_handle(
     let body = serde_json::to_vec(
         &serde_json::json!({"version":1,"iceServers":stun_urls(&value).into_iter().map(|url|serde_json::json!({"urls":[url]})).collect::<Vec<_>>()}),
     )?;
-    respond(stream, body, serde_json::Value::Null).await
+    stream.send_body(200, serde_json::Value::Null, &body).await
 }

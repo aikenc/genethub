@@ -17,7 +17,7 @@
 //! become a second command on the way.
 
 use anyhow::Result;
-use genehub_proto::{ErrorCode, ExchangeResponseHead, ProtocolError, ShellFrame, ShellRunRequest};
+use genehub_proto::{ErrorCode, ProtocolError, ShellFrame, ShellRunRequest};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
@@ -263,16 +263,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         }
     };
 
-    stream
-        .respond(&ExchangeResponseHead {
-            status: 200,
-            metadata: serde_json::json!({
-                "codec": "json-u32be",
-            }),
-            body_length: None,
-            error: None,
-        })
-        .await?;
+    stream.respond_data(200, serde_json::json!({"codec": "json-u32be"}), None).await?;
     while let Some(frame) = started.frames.recv().await {
         stream.write_message(&frame).await?;
     }

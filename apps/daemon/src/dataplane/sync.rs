@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::{Arc, Weak};
 
 use anyhow::Result;
-use genehub_proto::{ErrorCode, ExchangeResponseHead, SyncBatch, SyncOp, SyncRead};
+use genehub_proto::{ErrorCode, SyncBatch, SyncOp, SyncRead};
 use serde_json::{json, Value};
 use tokio::sync::{watch, Mutex};
 
@@ -474,12 +474,7 @@ async fn publish(
             send_revoked(stream).await?;
             return Ok(false);
         }
-        stream.respond(&ExchangeResponseHead {
-            status: 200,
-            metadata: json!({"codec": "json-u32be"}),
-            body_length: None,
-            error: None,
-        }).await?;
+        stream.respond_data(200, json!({"codec": "json-u32be"}), None).await?;
     }
     for body in frames {
         anyhow::ensure!(may_publish(services), "sync authorization revoked");

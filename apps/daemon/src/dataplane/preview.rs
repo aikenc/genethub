@@ -6,7 +6,7 @@ use std::time::Instant;
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
     AssetPreviewError, AssetPreviewKind, AssetPreviewMetadata, AssetPreviewRepresentation,
-    AssetPreviewRequest, ExchangeResponseHead,
+    AssetPreviewRequest,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -335,12 +335,7 @@ async fn send_image_bytes(
     let started = Instant::now();
     let source_bytes = metadata.source_bytes;
     stream
-        .respond(&ExchangeResponseHead {
-            status: 200,
-            metadata: serde_json::to_value(&metadata)?,
-            body_length: Some(bytes.len() as u64),
-            error: None,
-        })
+        .respond_data(200, serde_json::to_value(&metadata)?, Some(bytes.len() as u64))
         .await?;
     for chunk in bytes.chunks(PREVIEW_SEND_STEP_BYTES) {
         authorized
@@ -386,12 +381,7 @@ async fn send_file(
     };
     let measure_write = tracing::enabled!(tracing::Level::DEBUG);
     stream
-        .respond(&ExchangeResponseHead {
-            status: 200,
-            metadata: serde_json::to_value(&metadata)?,
-            body_length: Some(expected_bytes),
-            error: None,
-        })
+        .respond_data(200, serde_json::to_value(&metadata)?, Some(expected_bytes))
         .await?;
     let mut hasher = Sha256::new();
     let mut sent = 0u64;
@@ -488,16 +478,15 @@ async fn preview_error(
     source_bytes: Option<u64>,
 ) -> Result<()> {
     stream
-        .respond(&ExchangeResponseHead {
+        .respond_data(
             status,
-            metadata: serde_json::json!({
+            serde_json::json!({
                 "error": error,
                 "sourceBytes": source_bytes,
                 "limitBytes": genehub_proto::MAX_PREVIEW_SOURCE_BYTES,
             }),
-            body_length: Some(0),
-            error: None,
-        })
+            Some(0),
+        )
         .await?;
     stream.finish().await
 }

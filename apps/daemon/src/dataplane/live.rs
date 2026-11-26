@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use genehub_proto::{ErrorCode, ExchangeResponseHead, ItemDelta, LiveOpen, SessionEvent};
+use genehub_proto::{ErrorCode, ItemDelta, LiveOpen, SessionEvent};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -181,12 +181,11 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     }
 
     stream
-        .respond(&ExchangeResponseHead {
-            status: 200,
-            metadata: json!({"codec": "json-u32be", "baseRevision": base, "sessionId": open.session_id}),
-            body_length: None,
-            error: None,
-        })
+        .respond_data(
+            200,
+            json!({"codec": "json-u32be", "baseRevision": base, "sessionId": open.session_id}),
+            None,
+        )
         .await?;
     while let Some(update) = receiver.recv().await {
         if !allowed() {
