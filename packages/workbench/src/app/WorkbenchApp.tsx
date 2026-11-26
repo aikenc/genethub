@@ -37,7 +37,7 @@ import { PermissionCard } from "../session/Permission";
 import { ProviderConfigurationCard } from "../settings/ProviderConfigurationCard";
 import { TimelineView } from "../session/TimelineView";
 import { InputDelivery } from "../session/InputDelivery";
-import { humanController } from "../session/attention";
+import { canHandleInteraction } from "../session/attention";
 import { sessionCreateArgs } from "../session/timeline";
 import type {
   ForkController,
@@ -297,7 +297,7 @@ export function App({
   const session = sessions.find(
     (item) => item.id === workbench.activeSessionId,
   );
-  const interactionController = session ? humanController(session, sessions) : undefined;
+  const interactionController = session && canHandleInteraction(session) ? session : undefined;
   // `activeTurn` is learned from the live `turnStarted` event and deliberately
   // is not part of a snapshot. The durable session status is: after leaving a
   // chat and coming back while either the built-in agent or a third-party

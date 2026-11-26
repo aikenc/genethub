@@ -3,11 +3,11 @@ import { Circle, CircleDashed, Hand, Inbox, Loader2, Pause, TriangleAlert, Users
 import { sessionAttention } from "../session/attention";
 
 /** Existing state priority is unchanged. Collaboration and unread are additional facts. */
-export function SessionStatusIcon({ session, sessions, showLabel = false, unread = false, stale = false, disconnected = false, observedAtMs = 0 }: {
-  session: SessionSummary; sessions?: readonly SessionSummary[]; showLabel?: boolean; unread?: boolean;
+export function SessionStatusIcon({ session, showLabel = false, unread = false, stale = false, disconnected = false, observedAtMs = 0 }: {
+  session: SessionSummary; showLabel?: boolean; unread?: boolean;
   stale?: boolean; disconnected?: boolean; observedAtMs?: number;
 }) {
-  const facts = sessionAttention(session, sessions);
+  const facts = sessionAttention(session);
   const kind = facts.kind || (stale ? "unknown" : null);
   const previous = facts.label || "空闲";
   const label = stale ? `${disconnected ? "连接中断 · " : ""}${observedAtMs ? `上次确认 ${new Date(observedAtMs).toLocaleTimeString()}：${previous}` : "尚未确认状态"}` : facts.label;
@@ -38,7 +38,7 @@ export function SessionStatusIcon({ session, sessions, showLabel = false, unread
 export function SessionActivityIcons({ sessions, partial = false, stale = false }: {
   sessions: readonly SessionSummary[]; partial?: boolean; stale?: boolean;
 }) {
-  const facts = sessions.map(s => sessionAttention(s, sessions));
+  const facts = sessions.map(sessionAttention);
   const counts = [facts.reduce((n, f) => n + f.pending, 0), facts.filter(f => f.kind === "blocked").length,
     facts.filter(f => f.kind === "running").length, facts.filter(f => f.kind === "task").length];
   const icons = [Hand, TriangleAlert, Loader2, Circle];

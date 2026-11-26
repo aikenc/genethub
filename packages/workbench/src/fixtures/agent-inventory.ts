@@ -72,7 +72,7 @@ export function publishCatalogFixture(
     ...updates,
   };
   if (updates.sessions && !updates.activeSessionKeys) {
-    row.activeSessionKeys = new Set(updates.sessions.filter(session => hasCurrentWork(session, updates.sessions)).map(session => sessionObject(session.workspaceId, session.id)));
+    row.activeSessionKeys = new Set(updates.sessions.filter(hasCurrentWork).map(session => sessionObject(session.workspaceId, session.id)));
   }
   catalogSources.set(client, {
     current: row,

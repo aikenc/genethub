@@ -9,31 +9,29 @@ export function canHandleInteraction(session: SessionSummary): boolean {
   return !session.unsupported && session.imported?.continuation !== "readOnly" && !session.historyOnly;
 }
 
-export function humanController(session: SessionSummary, _sessions: readonly SessionSummary[]): SessionSummary | undefined {
-  return canHandleInteraction(session) ? session : undefined;
+/** An actionable request belongs to the conversation that holds it. */
+function pendingCount(session: SessionSummary): number {
+  const count = session.interactionSummary?.count ?? 0;
+  return count > 0 && canHandleInteraction(session) ? count : 0;
 }
 
-/** Only actual, accessible requests count as Human work. References to a
- * managed read-only worker are an obligation for its controller instead. */
-export function pendingOwners(session: SessionSummary, _sessions: readonly SessionSummary[] = []): SessionSummary[] {
-  return canHandleInteraction(session) && (session.interactionSummary?.count ?? 0) > 0 ? [session] : [];
+export function pendingSessions(sources: readonly SessionSummary[]): SessionSummary[] {
+  return [...new Map(sources.filter(source => pendingCount(source) > 0).map(source => [source.id, source])).values()];
 }
 
-/** A task reference and its member's row lead to one actual request owner. */
-export function pendingSessions(sources: readonly SessionSummary[], _sessions: readonly SessionSummary[]): SessionSummary[] {
-  const owners = sources.flatMap(source => pendingOwners(source));
-  return [...new Map(owners.map(owner => [owner.id, owner])).values()];
-}
-
-export function sessionAttention(session: SessionSummary, sessions: readonly SessionSummary[] = []) {
-  const owners = pendingOwners(session, sessions);
-  const pending = owners.reduce((count, owner) => count + (owner.interactionSummary?.count ?? 0), 0);
+function sessionWork(session: SessionSummary) {
   const running = session.status === "running";
   const blocked = session.status === "failed";
   const coordination = session.coordination;
-  const paused = session.inputSummary?.paused === true;
   const coordinating = Boolean(coordination?.active || coordination?.pending || coordination?.ready || coordination?.unknown);
-  const inProgress = running || session.status === "waiting" || coordinating;
+  return { pending: pendingCount(session), running, blocked, inProgress: running || session.status === "waiting" || coordinating };
+}
+
+export function sessionAttention(session: SessionSummary) {
+  const facts = sessionWork(session);
+  const { pending, blocked, running, inProgress } = facts;
+  const { coordination } = session;
+  const paused = session.inputSummary?.paused === true;
   const collaboration = !coordination ? "" : coordination.stale || coordination.unknown > 0
     ? "协作状态待核对" : coordination.pending > 0 ? `等待协作 ${coordination.pending} 项`
     : coordination.ready > 0 ? "结果待处理" : coordination.active ? "任务待继续" : "";
@@ -45,19 +43,20 @@ export function sessionAttention(session: SessionSummary, sessions: readonly Ses
   const label = [attention, blocked ? "运行异常" : "", paused ? "已暂停" : "", activity, waiting, collaboration]
     .filter(Boolean).join(" · ");
   return {
-    pending, owners, running, inProgress, blocked,
+    ...facts,
     label,
     kind: pending ? "pending" : blocked ? "blocked" : running ? "running" : inProgress ? "task" : null,
   } as const;
 }
 
-export function matchesAttention(session: SessionSummary, filter: AttentionFilter, unread: boolean, sessions: readonly SessionSummary[] = []) {
-  const facts = sessionAttention(session, sessions);
-  return filter === "all" || (filter === "pending" ? facts.pending > 0
-    : filter === "running" ? facts.inProgress || facts.pending > 0 || facts.blocked : filter === "blocked" ? facts.blocked : unread);
+export function matchesAttention(session: SessionSummary, filter: AttentionFilter, unread: boolean) {
+  if (filter === "all") return true;
+  if (filter === "unread") return unread;
+  if (filter === "pending") return pendingCount(session) > 0;
+  return filter === "blocked" ? session.status === "failed" : hasCurrentWork(session);
 }
 
-export function hasCurrentWork(session: SessionSummary, sessions: readonly SessionSummary[] = []) {
-  const facts = sessionAttention(session, sessions);
-  return facts.inProgress || facts.pending > 0 || facts.blocked;
+export function hasCurrentWork(session: SessionSummary) {
+  const { inProgress, pending, blocked } = sessionWork(session);
+  return inProgress || pending > 0 || blocked;
 }

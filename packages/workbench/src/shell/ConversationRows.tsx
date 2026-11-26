@@ -9,7 +9,7 @@ import { markContentRead } from "../session/localConversation";
 import { sessionAttention } from "../session/attention";
 import { Hand, Loader2, Pin } from "lucide-react";
 import { pointCheckedAt } from "../workspace/directory";
-import { catalogUnavailable, useCatalog, useSessions, useWorkbench } from "../session/store";
+import { catalogUnavailable, useCatalog, useWorkbench } from "../session/store";
 import { sessionPinned, setSessionPinned, useSessionPreferences } from "../session/session-preferences";
 import { orderSessions, splitPinnedSessions } from "../session/session-order";
 import { SessionProcessesDialog } from "../processes/SessionProcessesDialog";
@@ -378,13 +378,12 @@ function SessionRow({
   const [editing, setEditing] = useState(false);
   const [labeling, setLabeling] = useState(false);
   const [processesOpen, setProcessesOpen] = useState(false);
-  const summaries = useSessions();
   const catalog = useCatalog();
   const observedAtMs = Math.max(Date.parse(catalog?.updatedAt ?? "") || 0, pointCheckedAt(catalog, session));
   const disconnected = useWorkbench(state => state.connection !== "ready");
   const failedAtMs = catalogUnavailable(catalog) ? Date.parse(catalog?.observedAt ?? "") || Date.now() : -Infinity;
   const stale = disconnected || observedAtMs <= failedAtMs;
-  const facts = sessionAttention(session, summaries);
+  const facts = sessionAttention(session);
   // Written by a newer build into this project's folder. Listed, so the
   // conversation does not appear to have vanished, but not openable here.
   const messageDate = new Date(
@@ -442,7 +441,7 @@ function SessionRow({
                 <span className="min-w-0 truncate"><time dateTime={messageDate.toISOString()}>{relativeTime(messageDate.getTime())}</time> · {projectPath}{session.draftCount ? ` · ${session.draftCount} 个草稿` : ""}{historyOnly ? " · 只读" : ""}{session.archived ? " · 已归档" : ""}{unsupported ? " · 需升级" : ""}</span>
               </span>
               <span className={`conversation-marks entity-secondary flex min-h-3.5 min-w-0 items-center gap-1 text-[10px] font-normal leading-[14px] ${!selection && !pick ? "conversation-row-meta" : ""}`}>
-                {(facts.kind || stale) && <SessionStatusIcon session={session} sessions={summaries} stale={stale} disconnected={disconnected} observedAtMs={observedAtMs} showLabel={stale} />}
+                {(facts.kind || stale) && <SessionStatusIcon session={session} stale={stale} disconnected={disconnected} observedAtMs={observedAtMs} showLabel={stale} />}
                 {session.labels?.filter(label => label !== "系统发起").map((label) => <span key={label} className="session-label shrink-0 rounded bg-accent/10 px-1 text-accent">{label}</span>)}
               </span>
             </span>

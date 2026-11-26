@@ -72,7 +72,7 @@ export function NewSessionPanel({ endpoint, surface = "sessions", onSurface, onB
     if (filter && view.filter !== filter) setView(old => ({...old, showAll: true, archived: false, historyQuery: "", filter}));
   }, [surface, workspace?.id]);
   const owned = (activity.sessions ?? []).filter(s => s.workspaceId === workspace?.id);
-  const candidates = filter === "pending" ? pendingSessions(owned, activity.sessions ?? []) : owned;
+  const candidates = filter === "pending" ? pendingSessions(owned) : owned;
   const fullHistory = showAll || archived || Boolean(historyQuery.trim());
   const [history, setHistory] = useState<"loading" | "ready" | "error">("loading");
   useEffect(() => {
@@ -86,8 +86,8 @@ export function NewSessionPanel({ endpoint, surface = "sessions", onSurface, onB
     return () => cancel.abort();
   }, [sessionSurface, workspace?.id, wb.client, sessionsLoaded, fullHistory]);
   const rows = candidates.filter((s) =>
-    ((filter === "pending" || filter === "running") && hasCurrentWork(s, activity.sessions) || s.archived === archived) &&
-    matchesAttention(s, filter, hasUnreadReply(machine, s), activity.sessions) &&
+    ((filter === "pending" || filter === "running") && hasCurrentWork(s) || s.archived === archived) &&
+    matchesAttention(s, filter, hasUnreadReply(machine, s)) &&
     `${s.title ?? ""} ${s.messagePreview?.text ?? ""}`.toLowerCase().includes(historyQuery.toLowerCase()))
     .sort((a, b) => (b.messagePreview?.atMs ?? b.updatedAtMs) - (a.messagePreview?.atMs ?? a.updatedAtMs) || a.id.localeCompare(b.id));
   const navigate = (id: string, child = false) => { setChoosing(false); environment?.onOverview?.(id, "sessions", child); };

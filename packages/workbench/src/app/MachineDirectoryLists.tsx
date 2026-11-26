@@ -151,8 +151,8 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   const q = query.trim().toLocaleLowerCase(), narrowed = Boolean(q || filter !== "all");
   const matches = (row: MachineSummary, s: SessionSummary) => {
     const workspace = buildAgentSpaceTree(row.workspaces).byId.get(s.workspaceId);
-    return (Boolean(s.archived) === includeArchived || !includeArchived && hasCurrentWork(s,row.sessions)) && `${s.title} ${s.description ?? ""} ${workspace?.name ?? ""}`.toLocaleLowerCase().includes(q)
-      && matchesAttention(s, filter, hasUnreadReply(row.target.deviceHandle ?? row.target.id, s), row.sessions);
+    return (Boolean(s.archived) === includeArchived || !includeArchived && hasCurrentWork(s)) && `${s.title} ${s.description ?? ""} ${workspace?.name ?? ""}`.toLocaleLowerCase().includes(q)
+      && matchesAttention(s, filter, hasUnreadReply(row.target.deviceHandle ?? row.target.id, s));
   };
   const rowFor = (id: string) => memberSource(sources, id);
   const references = new Set(sources.flatMap(row => row.workspaces.flatMap(workspace => (workspace.agentSpace?.members ?? []).flatMap(member => {
@@ -292,7 +292,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
           {pinned && <Pin size={11} aria-label="已置顶" className="shrink-0 text-accent" />}
           <time className="shrink-0 text-[10px] text-faint" dateTime={new Date(latest(session)).toISOString()}>{relativeTime(latest(session))}</time>
         </span><span className="mt-1 flex min-w-0 items-center gap-2 text-xs text-muted"><span className="min-w-0 flex-1 truncate">{workspace?.name ?? "Space"}{session.archived ? " · 已归档" : ""}{session.historyOnly ? " · 只读" : ""}</span>
-          <SessionStatusIcon session={session} sessions={row.sessions} stale={(Boolean(row.cached) || !fresh(row)) && !independentlyChecked} disconnected={!fresh(row) && !independentlyChecked} observedAtMs={Math.max(checkedAt,bodyObservedAt)} />
+          <SessionStatusIcon session={session} stale={(Boolean(row.cached) || !fresh(row)) && !independentlyChecked} disconnected={!fresh(row) && !independentlyChecked} observedAtMs={Math.max(checkedAt,bodyObservedAt)} />
         </span></span>
       </button>
     </li>;

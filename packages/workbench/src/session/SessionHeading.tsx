@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { AgentAvatar } from "../workspace/AgentAvatar";
 import { WorkspaceDetailsDialog } from "../workspace/WorkspaceDetailsDialog";
-import { useSessions, useAgents, useWorkbench, useWorkspaces } from "./store";
+import { useAgents, useWorkbench, useWorkspaces } from "./store";
 import { markContentRead } from "./localConversation";
 import { sessionPinned, setSessionPinned, useSessionPreferences } from "./session-preferences";
 import { SessionProcessesDialog } from "../processes/SessionProcessesDialog";
@@ -19,7 +19,7 @@ export function SessionHeading({ session, workspace, onOpenExpert, onReportSessi
   const machine = useWorkbench(s => s.client?.identity?.machineId ?? "");
   useSessionPreferences();
   const pinned = sessionPinned(machine, session.id);
-  const summaries = useSessions(), agents = useAgents();
+  const agents = useAgents();
   const [labels, setLabels] = useState(false), [processes, setProcesses] = useState(false), [deleting, setDeleting] = useState(false);
   const readOnly = Boolean(session.historyOnly || session.unsupported);
   const sessionAgent = agents.find(a => a.id === session.agentId);
@@ -57,13 +57,13 @@ export function SessionHeading({ session, workspace, onOpenExpert, onReportSessi
         <span className="truncate">{breadcrumb}</span><ChevronRight size={12} className="shrink-0" />
       </button>{session.labels?.filter(label => label !== "系统发起").map((label) => <span key={label} className="shrink-0 rounded bg-accent/10 px-1.5 py-0.5 text-[10px] font-normal text-accent">{label}</span>)}</div> : <p className="gh-session-expert text-muted">会话</p>}
     </div>
-    <SessionStatusIcon session={session} sessions={summaries} />
+    <SessionStatusIcon session={session} />
     <div ref={menu} className="relative shrink-0">
       <button ref={menuButton} type="button" aria-label="会话菜单" aria-expanded={menuOpen}
         className="flex h-11 w-11 items-center justify-center rounded-lg text-muted hover:bg-raised"
         onClick={() => { setError(""); setMenuOpen(open => !open); }}><MoreHorizontal size={20} /></button>
       {menuOpen && <div role="menu" aria-label="会话菜单" className="absolute right-0 top-full z-50 max-h-[70dvh] w-64 overflow-y-auto rounded-xl border border-line bg-surface p-1 shadow-lg">
-        <p className="border-b border-line px-3 py-2 text-xs leading-5 text-muted">{breadcrumb} · {machineName}<br />{sessionAgent?.label ?? session.agentId} · {session.modelId ?? "默认模型"}<br />{sessionAttention(session, summaries).label || "空闲"}</p>
+        <p className="border-b border-line px-3 py-2 text-xs leading-5 text-muted">{breadcrumb} · {machineName}<br />{sessionAgent?.label ?? session.agentId} · {session.modelId ?? "默认模型"}<br />{sessionAttention(session).label || "空闲"}</p>
         <button role="menuitem" className="min-h-11 w-full rounded px-3 text-left text-sm hover:bg-raised" onClick={() => { setSessionPinned(machine, session.id, !pinned); setMenuOpen(false); }}>{pinned ? "取消置顶" : "置顶会话"}</button>
         {!readOnly && <>
           <button role="menuitem" disabled={busy} className="min-h-11 w-full rounded px-3 text-left text-sm hover:bg-raised" onClick={() => { setMenuOpen(false); setTitle(session.title ?? ""); setEditing(true); }}>重命名</button>
