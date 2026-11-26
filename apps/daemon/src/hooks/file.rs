@@ -9,7 +9,7 @@
 //! see is a hook that quietly never fires.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -63,36 +63,42 @@ impl Entry {
     }
 }
 
+/// The directory is the membership source, including invalid definitions.
+fn members(dir: &Path) -> std::io::Result<impl Iterator<Item = (String, PathBuf)>> {
+    Ok(std::fs::read_dir(dir)?.flatten().filter_map(|item| {
+        let name = item.file_name();
+        let name = name.to_string_lossy();
+        let id = name.strip_suffix(SUFFIX)?;
+        (!id.is_empty() && !name.starts_with('.')).then(|| (id.to_owned(), item.path()))
+    }))
+}
+
+pub(super) fn present(dir: &Path) -> std::io::Result<impl Iterator<Item = String>> {
+    Ok(members(dir)?.map(|(id, _)| id))
+}
+
+pub(super) fn enabled(dir: &Path, id: &str) -> Option<Spec> {
+    let folded = id.to_lowercase();
+    let mut matching = members(dir).ok()?.filter(|(name, _)| name.to_lowercase() == folded);
+    let (name, path) = matching.next()?;
+    if name != id || matching.next().is_some() { return None; }
+    read(&path).ok().filter(|spec| spec.enabled)
+}
+
 /// Every hook file in `dir`, by id. A directory that is not there has no hooks.
 pub fn snapshot(dir: &Path) -> Vec<Entry> {
-    let reader = match std::fs::read_dir(dir) {
-        Ok(reader) => reader,
+    let members = match members(dir) {
+        Ok(members) => members,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(error) => {
-            return vec![Entry::Invalid {
-                id: ".".into(),
-                problem: format!("the hooks directory cannot be read: {error}"),
-            }]
-        }
+        Err(error) => return vec![Entry::Invalid {
+            id: ".".into(),
+            problem: format!("the hooks directory cannot be read: {error}"),
+        }],
     };
-    let mut entries = Vec::new();
-    for item in reader.flatten() {
-        let name = item.file_name().to_string_lossy().into_owned();
-        // Temporary files from an atomic write, editor backups and anything
-        // else that is not a hook file are not hooks.
-        if name.starts_with('.') || !name.ends_with(SUFFIX) {
-            continue;
-        }
-        let id = name[..name.len() - SUFFIX.len()].to_string();
-        if id.is_empty() {
-            continue;
-        }
-        let path = item.path();
-        entries.push(match read(&path) {
-            Ok(spec) => Entry::Valid { id, spec },
-            Err(problem) => Entry::Invalid { id, problem },
-        });
-    }
+    let mut entries: Vec<_> = members.map(|(id, path)| match read(&path) {
+        Ok(spec) => Entry::Valid { id, spec },
+        Err(problem) => Entry::Invalid { id, problem },
+    }).collect();
     entries.sort_by(|a, b| a.id().cmp(b.id()));
     refuse_duplicates(entries)
 }

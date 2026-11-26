@@ -369,16 +369,7 @@ impl Hooks {
     ) {
         // The task may have yielded after tick_project. Revalidate membership
         // and the current file before acquiring project execution ownership.
-        let current = file::snapshot(&hooks_dir(&project_root))
-            .into_iter()
-            .find_map(|entry| match entry {
-                file::Entry::Valid {
-                    id: current_id,
-                    spec,
-                } if current_id == id && spec.enabled => Some(spec),
-                _ => None,
-            });
-        let Some(spec) = current else {
+        let Some(spec) = file::enabled(&hooks_dir(&project_root), &id) else {
             if let Some(run) = self.runs.lock().expect("never poisoned").get_mut(&key) {
                 run.release();
             }
@@ -779,10 +770,7 @@ fn write_status_file(workspace_id: &str, project_root: &Path, runs: &HashMap<Key
             return Ok(());
         };
         let mut map = read_status_file(&directory);
-        let present: HashSet<String> = file::snapshot(&directory)
-            .into_iter()
-            .map(|entry| entry.id().to_string())
-            .collect();
+        let present: HashSet<_> = file::present(&directory)?.collect();
         map.retain(|id, _| present.contains(id));
         for ((workspace, id), run) in runs {
             if workspace != workspace_id {
@@ -977,6 +965,27 @@ mod tests {
         let persisted = &read_status_file(&directory)["team"];
         assert_eq!(persisted.runs, 4);
         assert_eq!(hooks.list("w", root.path()).hooks[0].status, *persisted);
+    }
+
+    #[test]
+    fn execution_rechecks_current_membership_and_definition() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = hooks_dir(root.path());
+        std::fs::create_dir_all(&directory).unwrap();
+        let hook = directory.join("team.genet.json");
+        std::fs::write(&hook, HOOK).unwrap();
+        assert!(file::enabled(&directory, "team").is_some());
+        assert!(file::enabled(&directory, "Team").is_none());
+        let duplicate = directory.join("TEAM.genet.json");
+        if !duplicate.exists() {
+            std::fs::write(&duplicate, "invalid definition still owns its filename").unwrap();
+            assert!(file::enabled(&directory, "team").is_none());
+            std::fs::remove_file(duplicate).unwrap();
+        }
+        std::fs::write(&hook, HOOK.replace("\"exec\"", "\"enabled\":false,\"exec\"")).unwrap();
+        assert!(file::enabled(&directory, "team").is_none());
+        std::fs::remove_file(&hook).unwrap();
+        assert!(file::enabled(&directory, "team").is_none());
     }
 
     #[test]
