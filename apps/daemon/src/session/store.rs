@@ -575,9 +575,7 @@ fn narrative_rows(items: &[TimelineItem]) -> impl Iterator<Item = ChatRow<&Timel
     items.iter().filter(|item| !is_work_item(item)).map(|item| ChatRow::Item { item })
 }
 
-fn write_chat_rows<'a>(
-    mut out: impl Write, rows: impl IntoIterator<Item = ChatRow<&'a TimelineItem, &'a RoundRecord>>,
-) -> Result<()> {
+fn write_history_rows(mut out: impl Write, rows: impl IntoIterator<Item = impl Serialize>) -> Result<()> {
     for row in rows {
         writeln!(out, "{}", serde_json::to_string(&row)?)?;
     }
@@ -601,27 +599,51 @@ fn open_history_file(path: &Path) -> Result<Option<File>> {
     }
 }
 
+/// Recover readable facts from settled history while propagating storage errors.
+fn read_history_rows<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<impl Iterator<Item = Result<T>> + '_>> {
+    Ok(open_history_file(path)?.map(|file| {
+        BufReader::new(file).lines().enumerate().filter_map(move |(index, line)| {
+            let line = match line {
+                Ok(line) if !line.trim().is_empty() => line,
+                Ok(_) => return None,
+                Err(error) => return Some(Err(error.into())),
+            };
+            match serde_json::from_str(&line) {
+                Ok(row) => Some(Ok(row)),
+                Err(error) => {
+                    tracing::warn!("skipping unreadable line {} of {}: {error}", index + 1, path.display());
+                    None
+                }
+            }
+        })
+    }))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "camelCase")]
-enum TrunkRow {
+enum TrunkRow<B = RoundBatchSummary, O = BlobOverview, T = String> {
     #[serde(rename_all = "camelCase")]
     Batch {
         #[serde(flatten)]
-        summary: RoundBatchSummary,
+        summary: B,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        round_id: Option<String>,
+        round_id: Option<T>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        monologue: Option<String>,
+        monologue: Option<T>,
     },
     Blob {
         #[serde(flatten)]
-        overview: BlobOverview,
+        overview: O,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        input: Option<String>,
+        input: Option<T>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        output: Option<String>,
+        output: Option<T>,
     },
 }
+
+type TrunkWriteRow<'a> = TrunkRow<&'a RoundBatchSummary, std::borrow::Cow<'a, BlobOverview>, &'a str>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2785,7 +2807,7 @@ impl Store {
         // Separate a previous interrupted append from this batch. Empty lines
         // are ignored on load; an incomplete JSON row must not swallow a retry.
         writeln!(file)?;
-        write_chat_rows(&mut file, rows)?;
+        write_history_rows(&mut file, rows)?;
         file.flush()?;
         file.sync_all()?;
         // As with save_private, directory syncing depends on the host OS
@@ -2803,26 +2825,14 @@ impl Store {
     /// from a newer version — must not make the whole conversation unopenable.
     pub fn load_chat(&self, workspace_id: &str, session_id: &str) -> Result<ChatLog> {
         let path = self.session_dir(workspace_id, session_id)?.join("chat.jsonl");
-        let Some(file) = open_history_file(&path)? else {
-            return Ok(ChatLog::default());
-        };
         let mut log = ChatLog::default();
-        let mut item_positions = HashMap::<String, usize>::new();
+        let mut item_positions = HashMap::new();
         let mut round_positions = HashMap::new();
-        for (index, line) in BufReader::new(file).lines().enumerate() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<ChatRow>(&line) {
-                // A retry can follow a partial append. Retain one fact per id in original order.
-                Ok(ChatRow::Item { item }) => replace_history_row(&mut item_positions, &mut log.items, item, TimelineItem::id),
-                Ok(ChatRow::Round { round }) => replace_history_row(&mut round_positions, &mut log.rounds, round, |round| &round.round_id),
-                Err(error) => tracing::warn!(
-                    "skipping unreadable line {} of {}: {error}",
-                    index + 1,
-                    path.display()
-                ),
+        for row in read_history_rows::<ChatRow>(&path)?.into_iter().flatten() {
+            // A retry can follow a partial append. Retain one fact per id in original order.
+            match row? {
+                ChatRow::Item { item } => replace_history_row(&mut item_positions, &mut log.items, item, TimelineItem::id),
+                ChatRow::Round { round } => replace_history_row(&mut round_positions, &mut log.rounds, round, |round| &round.round_id),
             }
         }
         log.rounds.sort_by_key(|round| round.ord);
@@ -2862,7 +2872,7 @@ impl Store {
             path.parent().expect("open-turn.jsonl always has a parent"),
         )?;
         let mut body = Vec::new();
-        write_chat_rows(&mut body, narrative_rows(items))?;
+        write_history_rows(&mut body, narrative_rows(items))?;
         crate::config::save_private(&path, &body)
     }
 
@@ -2948,35 +2958,29 @@ impl Store {
                 }
             }
         }
-        writeln!(index_body, "{}", serde_json::to_string(&value)?)?;
-        let mut body = Vec::new();
-        for batch in &trunk.batches {
-            writeln!(
-                body,
-                "{}",
-                serde_json::to_string(&TrunkRow::Batch {
-                    summary: batch.summary.clone(),
-                    round_id: round_id.map(str::to_string),
-                    monologue: batch.monologue.clone(),
-                })?
-            )?;
-            for blob in &batch.blobs {
+        write_history_rows(&mut index_body, [value])?;
+        let rows = trunk.batches.iter().flat_map(|batch| {
+            let header = TrunkWriteRow::Batch {
+                summary: &batch.summary,
+                round_id,
+                monologue: batch.monologue.as_deref(),
+            };
+            let blobs = batch.blobs.iter().map(|blob| {
                 let hint = blob_search_hints.get(&blob.item_id);
-                let mut overview = blob.clone();
+                let mut overview = std::borrow::Cow::Borrowed(blob);
                 if let Some(text) = hint.and_then(|hint| hint.overview.as_ref()) {
-                    overview.overview.clone_from(text);
+                    overview.to_mut().overview.clone_from(text);
                 }
-                writeln!(
-                    body,
-                    "{}",
-                    serde_json::to_string(&TrunkRow::Blob {
-                        overview,
-                        input: hint.and_then(|hint| hint.input.clone()),
-                        output: hint.and_then(|hint| hint.output.clone()),
-                    })?
-                )?;
-            }
-        }
+                TrunkWriteRow::Blob {
+                    overview,
+                    input: hint.and_then(|hint| hint.input.as_deref()),
+                    output: hint.and_then(|hint| hint.output.as_deref()),
+                }
+            });
+            std::iter::once(header).chain(blobs)
+        });
+        let mut body = Vec::new();
+        write_history_rows(&mut body, rows)?;
         let path = self.trunk_path(workspace_id, session_id, ord, trunk.summary.index)?;
         crate::config::save_private(&path, &body)?;
         crate::config::save_private(&index_path, &index_body)
@@ -2990,19 +2994,9 @@ impl Store {
         ord: u32,
     ) -> Result<Vec<RoundTrunkSummary>> {
         let path = self.trunk_index_path(workspace_id, session_id, ord)?;
-        let Some(file) = open_history_file(&path)? else {
-            return Ok(Vec::new());
-        };
         let mut summaries = BTreeMap::new();
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Ok(summary) = serde_json::from_str::<RoundTrunkSummary>(&line) else {
-                tracing::warn!("skipping unreadable trunk index line in {}", path.display());
-                continue;
-            };
+        for row in read_history_rows::<RoundTrunkSummary>(&path)?.into_iter().flatten() {
+            let summary = row?;
             summaries.insert(summary.index, summary);
         }
         Ok(summaries.into_values().collect())
@@ -3018,27 +3012,21 @@ impl Store {
         summary: &RoundTrunkSummary,
     ) -> Result<RoundTrunk> {
         let path = self.trunk_path(workspace_id, session_id, ord, summary.index)?;
-        let Some(file) = open_history_file(&path)? else {
+        let Some(rows) = read_history_rows::<TrunkRow>(&path)? else {
             return Ok(RoundTrunk {
                 summary: summary.clone(),
                 batches: Vec::new(),
             });
         };
         let mut batches: Vec<RoundBatch> = Vec::new();
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<TrunkRow>(&line) {
-                Ok(TrunkRow::Batch {
-                    summary, monologue, ..
-                }) => batches.push(RoundBatch {
+        for row in rows {
+            match row? {
+                TrunkRow::Batch { summary, monologue, .. } => batches.push(RoundBatch {
                     summary,
                     monologue,
                     blobs: Vec::new(),
                 }),
-                Ok(TrunkRow::Blob { overview, .. }) => {
+                TrunkRow::Blob { overview, .. } => {
                     // A blob row before any batch row means a truncated write.
                     // Attaching it to a synthetic batch keeps the content
                     // visible instead of silently dropping it.
@@ -3057,12 +3045,6 @@ impl Store {
                         });
                     }
                     batches.last_mut().expect("just ensured non-empty").blobs.push(overview);
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        "skipping unreadable trunk row in {}: {error}",
-                        path.display()
-                    )
                 }
             }
         }
