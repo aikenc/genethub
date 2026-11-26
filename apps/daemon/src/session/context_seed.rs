@@ -10,6 +10,7 @@ use genehub_proto::{
     TimelineItem,
 };
 use sha2::{Digest, Sha256};
+use std::borrow::Borrow;
 
 use super::store::{ContextSeed, ContextSeedState};
 
@@ -25,9 +26,9 @@ pub struct BuiltContextSeed {
     pub context: SessionContext,
 }
 
-struct ContextSeedOptions {
-    base_coverage: HistoryCoverage,
-    source_accessible: bool,
+pub(super) struct ContextSeedOptions {
+    pub(super) base_coverage: HistoryCoverage,
+    pub(super) source_accessible: bool,
 }
 
 /// Reserves most of the target model's window for the new conversation. A
@@ -41,58 +42,21 @@ pub fn seed_token_budget(context_window: Option<u64>) -> u64 {
         .unwrap_or(DEFAULT_SEED_TOKEN_BUDGET)
 }
 
-pub fn build_context_seed(
-    source_session_id: &str,
-    source_turn_id: &str,
-    source_round_id: Option<&str>,
-    source_agent_id: &str,
-    items: &[TimelineItem],
-    token_budget: u64,
-    base_coverage: HistoryCoverage,
-) -> BuiltContextSeed {
-    build_context_seed_with_source_access(
-        source_session_id,
-        source_turn_id,
-        source_round_id,
-        source_agent_id,
-        items,
-        token_budget,
-        ContextSeedOptions {
+impl From<HistoryCoverage> for ContextSeedOptions {
+    fn from(base_coverage: HistoryCoverage) -> Self {
+        Self {
             base_coverage,
             source_accessible: true,
-        },
-    )
+        }
+    }
 }
 
-pub fn build_portable_context_seed(
+pub(super) fn build_context_seed(
     source_session_id: &str,
     source_turn_id: &str,
     source_round_id: Option<&str>,
     source_agent_id: &str,
-    items: &[TimelineItem],
-    token_budget: u64,
-    base_coverage: HistoryCoverage,
-) -> BuiltContextSeed {
-    build_context_seed_with_source_access(
-        source_session_id,
-        source_turn_id,
-        source_round_id,
-        source_agent_id,
-        items,
-        token_budget,
-        ContextSeedOptions {
-            base_coverage,
-            source_accessible: false,
-        },
-    )
-}
-
-fn build_context_seed_with_source_access(
-    source_session_id: &str,
-    source_turn_id: &str,
-    source_round_id: Option<&str>,
-    source_agent_id: &str,
-    items: &[TimelineItem],
+    items: &[impl Borrow<TimelineItem> + serde::Serialize],
     token_budget: u64,
     options: ContextSeedOptions,
 ) -> BuiltContextSeed {
@@ -103,14 +67,11 @@ fn build_context_seed_with_source_access(
     let char_budget = usize::try_from(token_budget)
         .unwrap_or(usize::MAX / CHARS_PER_TOKEN)
         .saturating_mul(CHARS_PER_TOKEN);
-    let entries: Vec<RenderedItem> = items
+    let first_user = items
         .iter()
-        .enumerate()
-        .filter_map(|(index, item)| render_item(index, item))
-        .collect();
-    let first_user = entries
-        .iter()
-        .find(|entry| entry.kind == RenderedKind::User);
+        .map(Borrow::borrow)
+        .find(|item| matches!(item, TimelineItem::UserMessage { .. }))
+        .and_then(|item| Some((item.id(), render_item(item)?)));
 
     let retrieval_commands = if source_accessible {
         vec![
@@ -145,45 +106,43 @@ fn build_context_seed_with_source_access(
     );
     let footer = "\n</genehub-chat-history>";
     let mut fixed = header.clone();
-    if let Some(goal) = first_user {
+    if let Some((id, goal)) = &first_user {
         fixed.push_str(if base_coverage.omitted_item_count > 0 {
             "\n[task-state]\nEarliest retained user context:\n"
         } else {
             "\n[task-state]\nInitial user goal:\n"
         });
-        fixed.push_str(&clip(&goal.text, GOAL_MAX_CHARS));
+        fixed.push_str(&clip(goal, GOAL_MAX_CHARS));
         fixed.push_str(&format!(
             "\n[source-ref id=\"{}\"]",
-            reference_id(source_session_id, &goal.item_id)
+            reference_id(source_session_id, id)
         ));
         fixed.push_str("\n[/task-state]\n");
     }
 
-    let available = char_budget
+    let mut available = char_budget
         .saturating_sub(fixed.chars().count())
         .saturating_sub(footer.chars().count())
         .saturating_sub(320);
     let mut selected = Vec::new();
-    let mut used = 0usize;
-    // Exact recent history wins. The first user goal already has a bounded copy
-    // in the state card, so it need not crowd out the latest complete turns.
-    for entry in entries.iter().rev() {
-        let chars = entry.text.chars().count()
-            + reference_id(source_session_id, &entry.item_id)
-                .chars()
-                .count()
-            + "\n[source-ref id=\"\"]\n".chars().count();
-        if used.saturating_add(chars) > available {
+    // Exact recent history wins. Keep only entries that fit the context budget.
+    for item in items.iter().rev().map(Borrow::borrow) {
+        let Some(rendered) = render_item(item) else {
             continue;
+        };
+        let id = item.id();
+        let reference = reference_id(source_session_id, id);
+        let size = rendered.chars().count()
+            + reference.chars().count()
+            + "\n[source-ref id=\"\"]\n".chars().count();
+        if let Some(rest) = available.checked_sub(size) {
+            selected.push((id, reference, rendered));
+            available = rest;
         }
-        selected.push(entry);
-        used += chars;
     }
-    selected.sort_by_key(|entry| entry.index);
-
-    let included: std::collections::HashSet<usize> =
-        selected.iter().map(|entry| entry.index).collect();
-    let omitted_item_count = items.len().saturating_sub(included.len());
+    selected.reverse();
+    let included = selected.len();
+    let omitted_item_count = items.len().saturating_sub(included);
     let mut text = fixed;
     if omitted_item_count > 0 {
         text.push_str(&format!(
@@ -193,13 +152,9 @@ fn build_context_seed_with_source_access(
         ));
     }
     text.push_str("\n[recent-history]\n");
-    for entry in selected {
-        text.push_str(&entry.text);
-        text.push_str(&format!(
-            "\n[source-ref id=\"{}\"]",
-            reference_id(source_session_id, &entry.item_id)
-        ));
-        text.push('\n');
+    for (_, reference, rendered) in &selected {
+        text.push_str(rendered);
+        text.push_str(&format!("\n[source-ref id=\"{reference}\"]\n"));
     }
     text.push_str("[/recent-history]");
     text.push_str(footer);
@@ -219,35 +174,22 @@ fn build_context_seed_with_source_access(
 
     let estimated_tokens = estimate_tokens(&text);
     let digest = format!("sha256:{:x}", Sha256::digest(text.as_bytes()));
-    let source_digest = serde_json::to_vec(items)
-        .map(|encoded| format!("sha256:{:x}", Sha256::digest(encoded)))
+    let mut source_hash = Sha256::new();
+    let source_digest = serde_json::to_writer(&mut source_hash, items)
+        .map(|()| format!("sha256:{:x}", source_hash.finalize()))
         .unwrap_or_else(|_| "sha256:unavailable".into());
-    let mut referenced = Vec::new();
-    if let Some(goal) = first_user {
-        referenced.push(goal);
-    }
-    for entry in entries
+    let mut seen = std::collections::HashSet::new();
+    let references = first_user
         .iter()
-        .filter(|entry| included.contains(&entry.index))
-    {
-        if !referenced
-            .iter()
-            .any(|existing| existing.item_id == entry.item_id)
-        {
-            referenced.push(entry);
-        }
-    }
-    let references = referenced
-        .into_iter()
-        .map(|entry| SessionSourceRef {
-            id: reference_id(source_session_id, &entry.item_id),
+        .map(|(id, rendered)| (*id, rendered))
+        .chain(selected.iter().map(|(id, _, rendered)| (*id, rendered)))
+        .filter(|(id, _)| seen.insert(*id))
+        .map(|(id, rendered)| SessionSourceRef {
+            id: reference_id(source_session_id, id),
             session_id: source_session_id.to_string(),
-            item_id: Some(entry.item_id.clone()),
+            item_id: Some(id.to_string()),
             round_id: None,
-            digest: Some(format!(
-                "sha256:{:x}",
-                Sha256::digest(entry.text.as_bytes())
-            )),
+            digest: Some(format!("sha256:{:x}", Sha256::digest(rendered.as_bytes()))),
         })
         .collect();
     let source_total = base_coverage
@@ -255,9 +197,9 @@ fn build_context_seed_with_source_access(
         .unwrap_or_else(|| u64::try_from(items.len()).unwrap_or(u64::MAX));
     let combined_coverage = HistoryCoverage {
         source_item_count: Some(source_total),
-        retained_item_count: u64::try_from(included.len()).unwrap_or(u64::MAX),
+        retained_item_count: u64::try_from(included).unwrap_or(u64::MAX),
         omitted_item_count: source_total
-            .saturating_sub(u64::try_from(included.len()).unwrap_or(u64::MAX)),
+            .saturating_sub(u64::try_from(included).unwrap_or(u64::MAX)),
         retrieval: base_coverage.retrieval,
         reason: (omitted_item_count > 0 || base_coverage.omitted_item_count > 0).then(|| {
             "the bounded context retained the initial goal and recent visible history".into()
@@ -287,7 +229,7 @@ fn build_context_seed_with_source_access(
         },
         stats: ForkContextStats {
             source_item_count: u32::try_from(items.len()).unwrap_or(u32::MAX),
-            included_item_count: u32::try_from(included.len()).unwrap_or(u32::MAX),
+            included_item_count: u32::try_from(included).unwrap_or(u32::MAX),
             omitted_item_count: u32::try_from(omitted_item_count).unwrap_or(u32::MAX),
             estimated_tokens,
             token_budget,
@@ -321,83 +263,49 @@ fn clip(text: &str, max_chars: usize) -> String {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RenderedKind {
-    User,
-    Other,
-}
-
-struct RenderedItem {
-    index: usize,
-    item_id: String,
-    kind: RenderedKind,
-    text: String,
-}
-
-fn render_item(index: usize, item: &TimelineItem) -> Option<RenderedItem> {
-    let (kind, text) = match item {
-        // Another Agent's request stays marked as such in the history a fork
-        // reads; otherwise the next Agent would take it for the Human's.
+fn render_item(item: &TimelineItem) -> Option<String> {
+    Some(match item {
+        // Preserve the origin of requests sent by another Agent.
         TimelineItem::UserMessage {
             text,
-            origin: Some(origin),
+            origin,
             attachments,
             ..
-        } => (
-            RenderedKind::User,
+        } => {
+            let label = origin.as_ref().map_or_else(
+                || "user".into(),
+                |origin| {
+                    format!(
+                        "user origin=\"agent\" session=\"{}\" machine=\"{}\"",
+                        origin.session_id, origin.machine_id
+                    )
+                },
+            );
             format!(
-                "[user origin=\"agent\" session=\"{}\" machine=\"{}\"]\n{text}{}\n[/user]",
-                origin.session_id,
-                origin.machine_id,
+                "[{label}]\n{text}{}\n[/user]",
                 super::chat_files::history_note(attachments)
-            ),
+            )
+        }
+        TimelineItem::AssistantMessage { text, .. } => format!("[assistant]\n{text}\n[/assistant]"),
+        TimelineItem::Todo { items, .. } => format!(
+            "[task-list]\n{}\n[/task-list]",
+            items
+                .iter()
+                .map(|item| format!("- {:?}: {}", item.status, item.text))
+                .collect::<Vec<_>>()
+                .join("\n")
         ),
-        TimelineItem::UserMessage {
-            text, attachments, ..
-        } => (
-            RenderedKind::User,
-            format!(
-                "[user]\n{text}{}\n[/user]",
-                super::chat_files::history_note(attachments)
-            ),
+        TimelineItem::Compaction { reason, .. } => {
+            format!("[prior-compaction]\n{reason}\n[/prior-compaction]")
+        }
+        TimelineItem::TurnSummary { stats, .. } => format!(
+            "[turn id=\"{}\" outcome=\"{:?}\" tool-calls=\"{}\"]",
+            stats.turn_id, stats.outcome, stats.tool_calls
         ),
-        TimelineItem::AssistantMessage { text, .. } => (
-            RenderedKind::Other,
-            format!("[assistant]\n{text}\n[/assistant]"),
-        ),
-        TimelineItem::Todo { items, .. } => (
-            RenderedKind::Other,
-            format!(
-                "[task-list]\n{}\n[/task-list]",
-                items
-                    .iter()
-                    .map(|item| format!("- {:?}: {}", item.status, item.text))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ),
-        ),
-        TimelineItem::Compaction { reason, .. } => (
-            RenderedKind::Other,
-            format!("[prior-compaction]\n{reason}\n[/prior-compaction]"),
-        ),
-        TimelineItem::TurnSummary { stats, .. } => (
-            RenderedKind::Other,
-            format!(
-                "[turn id=\"{}\" outcome=\"{:?}\" tool-calls=\"{}\"]",
-                stats.turn_id, stats.outcome, stats.tool_calls
-            ),
-        ),
-        // Hidden reasoning, raw tool payloads and errors are not promoted into
-        // another Agent's user-level context.
+        // Private reasoning and raw tool data are outside the visible context.
         TimelineItem::Reasoning { .. }
         | TimelineItem::ToolCall { .. }
         | TimelineItem::Error { .. } => return None,
-    };
-    Some(RenderedItem {
-        index,
-        item_id: item.id().to_string(),
-        kind,
-        text,
     })
 }
 
@@ -477,7 +385,7 @@ mod tests {
             "codex",
             &items,
             2_048,
-            coverage(items.len()),
+            coverage(items.len()).into(),
         );
         assert!(built.seed.text.contains("Fix the deployment"));
         assert!(built.seed.text.contains("The focused tests pass"));
@@ -509,7 +417,7 @@ mod tests {
             "codex",
             &items,
             4_096,
-            coverage(items.len()),
+            coverage(items.len()).into(),
         );
         assert!(built.seed.text.contains("[user]\nhello\n[/user]"));
         assert!(built.seed.text.contains(
@@ -527,18 +435,24 @@ mod tests {
             "claude",
             &items,
             4_096,
-            coverage(items.len()),
+            coverage(items.len()).into(),
         );
         let right = build_context_seed(
             "s",
             "t",
             Some("round-t"),
             "claude",
-            &items,
+            &items.iter().collect::<Vec<_>>(),
             4_096,
-            coverage(items.len()),
+            coverage(items.len()).into(),
         );
         assert_eq!(left.stats.digest, right.stats.digest);
+        assert_eq!(left.context.source.digest, right.context.source.digest);
+        let encoded = serde_json::to_vec(&items).unwrap();
+        assert_eq!(
+            left.context.source.digest,
+            format!("sha256:{:x}", Sha256::digest(encoded))
+        );
         assert!(left
             .seed
             .text
@@ -565,16 +479,19 @@ mod tests {
     #[test]
     fn portable_seed_does_not_offer_source_machine_commands() {
         let items = vec![user("u", "hello"), assistant("a", "world"), turn("t")];
-        let built = build_portable_context_seed(
+        let built = build_context_seed(
             "source-on-another-machine",
             "t",
             None,
             "codex",
             &items,
             4_096,
-            HistoryCoverage {
-                retrieval: RetrievalCapability::Unavailable,
-                ..coverage(items.len())
+            ContextSeedOptions {
+                base_coverage: HistoryCoverage {
+                    retrieval: RetrievalCapability::Unavailable,
+                    ..coverage(items.len())
+                },
+                source_accessible: false,
             },
         );
 

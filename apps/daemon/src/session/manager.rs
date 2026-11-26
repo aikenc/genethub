@@ -31,7 +31,7 @@ use crate::dataplane::sync::Projection;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 use super::context_seed::{
-    build_context_seed, build_portable_context_seed, prompt_with_seed, seed_token_budget,
+    build_context_seed, prompt_with_seed, seed_token_budget, ContextSeedOptions,
 };
 use super::images;
 use super::overview;
@@ -520,8 +520,21 @@ struct SessionReadView {
     agent_id: String,
     items: Vec<Arc<TimelineItem>>,
     rounds: Vec<RoundSummary>,
-    source: SessionReadSource,
     coverage: HistoryCoverage,
+}
+
+impl SessionReadView {
+    fn source(&self, session_id: &str) -> Result<SessionReadSource> {
+        let mut hasher = Sha256::new();
+        let narrative: Vec<_> = self.items.iter().map(Arc::as_ref).collect();
+        serde_json::to_writer(&mut hasher, &(&narrative, &self.rounds))?;
+        Ok(SessionReadSource {
+            session_id: session_id.to_owned(),
+            through_round_id: self.rounds.last().map(|round| round.round_id.clone()),
+            digest: format!("sha256:{:x}", hasher.finalize()),
+            untrusted: true,
+        })
+    }
 }
 
 impl ActiveRound {
@@ -1034,7 +1047,7 @@ impl SessionManager {
                 &source_meta.agent_id,
                 &items,
                 seed_token_budget(context_window),
-                coverage_for_meta(&source_meta, items.len()),
+                coverage_for_meta(&source_meta, items.len()).into(),
             );
             (
                 None,
@@ -1204,27 +1217,18 @@ impl SessionManager {
             .as_deref()
             .and_then(|id| catalog.models.iter().find(|model| model.id == id))
             .and_then(|model| model.context_window);
-        let built = if source_accessible {
-            build_context_seed(
-                &transfer.source_session_id,
-                &transfer.source_turn_id,
-                transfer.source_round_id.as_deref(),
-                &transfer.source_agent_id,
-                &items,
-                seed_token_budget(context_window),
-                coverage,
-            )
-        } else {
-            build_portable_context_seed(
-                &transfer.source_session_id,
-                &transfer.source_turn_id,
-                transfer.source_round_id.as_deref(),
-                &transfer.source_agent_id,
-                &items,
-                seed_token_budget(context_window),
-                coverage,
-            )
-        };
+        let built = build_context_seed(
+            &transfer.source_session_id,
+            &transfer.source_turn_id,
+            transfer.source_round_id.as_deref(),
+            &transfer.source_agent_id,
+            &items,
+            seed_token_budget(context_window),
+            ContextSeedOptions {
+                base_coverage: coverage,
+                source_accessible,
+            },
+        );
         let now = now_ms();
         let tag_routing = routing.is_some();
         let (routing_tags, media_tags) = routing.unwrap_or_default();
@@ -2246,7 +2250,7 @@ impl SessionManager {
         through_round_id: Option<&str>,
     ) -> Result<SessionReadView> {
         let live = self.live(session_id).await?;
-        let owner = live.execution.lock().await;
+        let _owner = live.execution.lock().await;
         let views = self.round_views(&live).await;
         let through = through_round_id.map(|id| {
             views.iter().position(|view| view.summary.round_id == id)
@@ -2263,21 +2267,7 @@ impl SessionManager {
         let meta = live.meta.lock().await;
         let agent_id = meta.agent_id.clone();
         let coverage = coverage_for_meta(&meta, items.len());
-        drop(meta);
-        drop(owner);
-        let mut hasher = Sha256::new();
-        let narrative: Vec<_> = items.iter().map(Arc::as_ref).collect();
-        serde_json::to_writer(&mut hasher, &(&narrative, &rounds))?;
-        Ok(SessionReadView {
-            agent_id, items, coverage,
-            source: SessionReadSource {
-                session_id: session_id.to_owned(),
-                through_round_id: rounds.last().map(|round| round.round_id.clone()),
-                digest: format!("sha256:{:x}", hasher.finalize()),
-                untrusted: true,
-            },
-            rounds,
-        })
+        Ok(SessionReadView { agent_id, items, coverage, rounds })
     }
 
     pub async fn inspect(
@@ -2286,9 +2276,10 @@ impl SessionManager {
         through_round_id: Option<&str>,
     ) -> Result<SessionInspection> {
         let view = self.read_view(session_id, through_round_id).await?;
+        let source = view.source(session_id)?;
         Ok(SessionInspection {
             summary: self.metadata_summary(session_id).await?,
-            source: view.source,
+            source,
             narrative_item_count: u64::try_from(view.items.len()).unwrap_or(u64::MAX),
             round_count: u64::try_from(view.rounds.len()).unwrap_or(u64::MAX),
             latest_round_id: view.rounds.last().map(|round| round.round_id.clone()),
@@ -2312,6 +2303,7 @@ impl SessionManager {
         limit: Option<u32>,
     ) -> Result<SessionNarrativePage> {
         let view = self.read_view(session_id, through_round_id).await?;
+        let source = view.source(session_id)?;
         let (items, next_cursor) = if let Some(item_id) = item_id {
             ensure!(cursor.is_none(), "itemId and cursor are mutually exclusive");
             let item = view.items.into_iter().find(|item| item.id() == item_id)
@@ -2321,7 +2313,7 @@ impl SessionManager {
             crate::dataplane::sync::before_page(view.items, cursor, limit.unwrap_or(20))?
         };
         Ok(SessionNarrativePage {
-            source: view.source,
+            source,
             items: items.into_iter().map(Arc::unwrap_or_clone).collect(),
             next_cursor,
         })
@@ -2335,9 +2327,10 @@ impl SessionManager {
         limit: Option<u32>,
     ) -> Result<SessionRoundPage> {
         let view = self.read_view(session_id, through_round_id).await?;
+        let source = view.source(session_id)?;
         let (rounds, next_cursor) = crate::dataplane::sync::before_page(view.rounds, cursor, limit.unwrap_or(20))?;
         Ok(SessionRoundPage {
-            source: view.source,
+            source,
             rounds,
             next_cursor,
         })
@@ -2350,22 +2343,17 @@ impl SessionManager {
         token_budget: Option<u64>,
     ) -> Result<SessionContext> {
         let view = self.read_view(session_id, through_round_id).await?;
-        let boundary = view
-            .source
-            .through_round_id
-            .as_deref()
-            .unwrap_or("latest")
-            .to_string();
+        let through = view.rounds.last().map(|round| round.round_id.as_str());
         let built = build_context_seed(
             session_id,
-            &boundary,
-            view.source.through_round_id.as_deref(),
+            through.unwrap_or("latest"),
+            through,
             &view.agent_id,
-            &view.items.into_iter().map(Arc::unwrap_or_clone).collect::<Vec<_>>(),
+            &view.items.iter().map(Arc::as_ref).collect::<Vec<_>>(),
             token_budget
                 .unwrap_or(super::context_seed::DEFAULT_SEED_TOKEN_BUDGET)
                 .clamp(2_048, 64_000),
-            view.coverage,
+            view.coverage.into(),
         );
         Ok(built.context)
     }
@@ -3027,7 +3015,7 @@ impl SessionManager {
                 &meta.agent_id,
                 &items,
                 seed_token_budget(context_window),
-                coverage_for_meta(meta, items.len()),
+                coverage_for_meta(meta, items.len()).into(),
             )
             .seed;
             seed.target_agent_id = Some(meta.agent_id.clone());
@@ -3618,7 +3606,7 @@ impl SessionManager {
                 &source_meta.agent_id,
                 &items,
                 seed_token_budget(context_window),
-                coverage_for_meta(&source_meta, items.len()),
+                coverage_for_meta(&source_meta, items.len()).into(),
             )
             .seed;
             built.target_agent_id = Some(target.agent_id.clone());
