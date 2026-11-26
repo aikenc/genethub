@@ -361,7 +361,7 @@ impl JsonFrames {
         &mut self,
     ) -> anyhow::Result<Option<T>> {
         loop {
-            if let Some((frame, size)) = json_frame(&self.buffer, 3 * 1024 * 1024)? {
+            if let Some((frame, size)) = crate::dataplane::frame::json_message(&self.buffer, 3 * 1024 * 1024, "invalid JSON frame length")? {
                 self.buffer.drain(..size);
                 return Ok(Some(frame));
             }
@@ -645,18 +645,11 @@ fn check_status(head: &genehub_proto::ExchangeResponseHead) -> Result<(), RpcErr
     Ok(())
 }
 
-fn json_frame<T: serde::de::DeserializeOwned>(body: &[u8], limit: usize) -> anyhow::Result<Option<(T, usize)>> {
-    let Some((prefix, rest)) = body.split_at_checked(4) else { return Ok(None); };
-    let size = u32::from_be_bytes(prefix.try_into()?) as usize;
-    anyhow::ensure!((1..=limit).contains(&size), "invalid JSON frame length");
-    rest.get(..size).map(|payload| Ok((serde_json::from_slice(payload)?, size + 4))).transpose()
-}
-
 fn decode_sync_snapshot(mut body: &[u8]) -> anyhow::Result<HashMap<String, Value>> {
     let mut version = None;
     let mut objects = HashMap::new();
     loop {
-        let Some((batch, size)) = json_frame::<SyncBatch>(body, genehub_proto::MAX_SYNC_READ_BYTES)? else {
+        let Some((batch, size)) = crate::dataplane::frame::json_message::<SyncBatch>(body, genehub_proto::MAX_SYNC_READ_BYTES, "invalid JSON frame length")? else {
             anyhow::bail!(if body.len() < 4 { "missing sync length prefix" } else { "truncated sync snapshot" });
         };
         anyhow::ensure!(

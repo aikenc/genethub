@@ -375,12 +375,10 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             input = stream.next_input() => match input? {
                 StreamInput::Chunk(bytes) => {
                     pending.extend(bytes);
-                    if pending.len() > MAX_PACKET + 4 + 16*1024 { anyhow::bail!("service packet exceeds limit"); }
-                    while pending.len() >= 4 {
-                        let size=u32::from_be_bytes(pending[..4].try_into().unwrap()) as usize;
-                        if size==0 || size>MAX_PACKET { anyhow::bail!("invalid service packet length"); }
-                        if pending.len()<size+4 {break;}
-                        let packet=pending[4..size+4].to_vec(); pending.drain(..size+4);
+                    if pending.len() > MAX_PACKET + 4 + genehub_proto::MAX_DATA_FRAME_BYTES { anyhow::bail!("service packet exceeds limit"); }
+                    while let Some(payload) = super::frame::message_payload(&pending, MAX_PACKET, "invalid service packet length")? {
+                        let packet = payload.to_vec();
+                        pending.drain(..4 + packet.len());
                         tokio::time::timeout(Duration::from_secs(30), socket.send(Message::Binary(packet))).await??;
                     }
                 },

@@ -79,12 +79,8 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 let StreamInput::Chunk(chunk) = input? else { break; };
                 pending.extend_from_slice(&chunk);
                 let mut offset = 0;
-                while let Some(prefix) = pending.get(offset..offset + 4) {
-                    let size = u32::from_be_bytes(prefix.try_into()?) as usize;
-                    anyhow::ensure!(size > 0 && size <= MAX_PTY_MESSAGE_BYTES, "invalid terminal message length");
-                    let end = offset + 4 + size;
-                    let Some(message) = pending.get(offset + 4..end) else { break; };
-                    let input: PtyInput = serde_json::from_slice(message)?;
+                while let Some((input, size)) = super::frame::json_message::<PtyInput>(&pending[offset..], MAX_PTY_MESSAGE_BYTES, "invalid terminal message length")? {
+                    offset += size;
                     if !allowed() { return stream.finish().await; }
                     let (id, result) = match input {
                         PtyInput::Write { id, data } => (id, terminals.write(&pty_id, &data).await),
@@ -107,7 +103,6 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                         }
                     };
                     stream.write_message(&PtyFrame::Answer { id, error }).await?;
-                    offset = end;
                 }
                 pending.drain(..offset);
                 continue;

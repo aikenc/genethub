@@ -8,6 +8,20 @@ pub const MAX_PAYLOAD_BYTES: usize = genehub_proto::MAX_DATA_FRAME_BYTES
     - SECURE_RECORD_TAG_BYTES
     - HEADER_BYTES;
 
+/// A complete length-prefixed message, or a prefix waiting for more bytes.
+pub(crate) fn message_payload<'a>(input: &'a [u8], max: usize, error: &str) -> Result<Option<&'a [u8]>> {
+    let Some((prefix, payload)) = input.split_at_checked(4) else { return Ok(None); };
+    let length = u32::from_be_bytes(prefix.try_into()?) as usize;
+    anyhow::ensure!((1..=max).contains(&length), "{error}");
+    Ok(payload.get(..length))
+}
+
+pub(crate) fn json_message<T: serde::de::DeserializeOwned>(input: &[u8], max: usize, error: &str) -> Result<Option<(T, usize)>> {
+    message_payload(input, max, error)?
+        .map(|payload| Ok((serde_json::from_slice(payload)?, payload.len() + 4)))
+        .transpose()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Kind {
@@ -93,6 +107,19 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_message_framing_validates_length_before_waiting_for_payload() {
+        let bytes = [0, 0, 0, 2, b'a', b'b', 0, 0, 0, 1, b'c'];
+        for cut in 0..6 {
+            assert_eq!(message_payload(&bytes[..cut], 2, "invalid").unwrap(), None);
+        }
+        assert_eq!(message_payload(&bytes, 2, "invalid").unwrap(), Some(&b"ab"[..]));
+        assert_eq!(message_payload(&bytes[6..], 2, "invalid").unwrap(), Some(&b"c"[..]));
+        assert_eq!(message_payload(&bytes[..4], 1, "invalid").unwrap_err().to_string(), "invalid");
+        assert!(message_payload(&[0; 4], 2, "invalid").is_err());
+    }
+
 
     #[test]
     fn matches_the_web_binary_golden_vector() {
