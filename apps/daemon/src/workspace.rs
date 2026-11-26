@@ -666,10 +666,6 @@ impl Workspaces {
             .map(|entry| self.project_workspace(entry, &config, Some(&terminations)))
             .collect();
         drop(config);
-        let descriptors = self.descriptors.lock().expect("never poisoned");
-        for info in &mut out {
-            Self::apply_descriptor(info, &descriptors);
-        }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
@@ -864,6 +860,7 @@ impl Workspaces {
         }
         let preview_entries = read_preview_entries(entry);
         info.preview_entries = (!preview_entries.is_empty()).then_some(preview_entries);
+        Self::apply_descriptor(&mut info, &self.descriptors.lock().expect("never poisoned"));
         info
     }
 
@@ -1002,7 +999,6 @@ impl Workspaces {
         }
         let mut info = self.describe_with_space(&entry, &config);
         drop(config);
-        Self::apply_descriptor(&mut info, &self.descriptors.lock().expect("never poisoned"));
         // Another channel may have terminated it since the last scan. Only
         // the scan records that, because it is also what stops the project.
         if info.terminated_at_ms.is_none() {
@@ -2385,6 +2381,30 @@ mod tests {
                 .unwrap();
             assert_eq!(members[0].workspace_id, name);
         }
+    }
+
+    #[tokio::test]
+    async fn registration_receipts_and_catalog_share_the_confirmed_descriptor() {
+        let setup = tempfile::tempdir().unwrap();
+        let spaces = workspaces(setup.path()).await;
+        let project = setup.path().join("local");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join(crate::space_descriptor::FILE),
+            r#"{"name":"local","members":[{"machineId":"peer","workspaceId":"remote"}]}"#).unwrap();
+        let opened = spaces.open(&project, None).await.unwrap();
+        let expected = opened.agent_space.as_ref().unwrap().revision;
+        let operation = AgentSpaceOperation::SetLifecycle { lifecycle: "ephemeral".into() };
+        let action = || AgentSpaceAction::new("descriptor-receipt".into(), expected, &operation, None).unwrap();
+        let confirmed = spaces.configure_agent_space(
+            &opened.id, expected, &operation, Some(action()), std::future::ready(Ok(())),
+        ).await.unwrap();
+        let listed = spaces.list().await.into_iter().find(|project| project.id == opened.id).unwrap();
+        assert_eq!(confirmed.agent_space, listed.agent_space);
+        assert_eq!(confirmed.agent_space.as_ref().unwrap().members.as_ref().unwrap()[0].workspace_id, "remote");
+        let replay = spaces.configure_agent_space(
+            &opened.id, expected, &operation, Some(action()), std::future::ready(Err(anyhow!("should return the receipt before revalidating"))),
+        ).await.unwrap();
+        assert_eq!(replay.agent_space, confirmed.agent_space);
     }
 
     #[tokio::test]
