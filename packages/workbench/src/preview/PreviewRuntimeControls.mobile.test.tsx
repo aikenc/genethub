@@ -1,4 +1,5 @@
 import type React from "react";
+import { PreviewRuntimeLog } from "./PreviewRuntimeLog";
 
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -7,7 +8,6 @@ import { describe, expect, it, vi } from "vitest";
 import {
   PreviewRuntimeControls,
   type PreviewDomSnapshot,
-  type PreviewRuntimeEvent,
   type RuntimeArtifactSubmission,
 } from "./PreviewRuntimeControls";
 
@@ -27,9 +27,7 @@ describe("Preview runtime artifacts without display capture", () => {
       const frameRef = {
         current: document.createElement("iframe"),
       } as React.RefObject<HTMLIFrameElement>;
-      const eventsRef = {
-        current: [],
-      } as React.MutableRefObject<PreviewRuntimeEvent[]>;
+      const log = new PreviewRuntimeLog();
       const requestDomSnapshot = vi.fn(async (): Promise<PreviewDomSnapshot> => ({
         capturedAt: Date.now(),
         html: "<main>desktop live state</main>",
@@ -61,8 +59,7 @@ describe("Preview runtime artifacts without display capture", () => {
           frameRef={frameRef}
           ready
           entryPath="desktop/index.html"
-          eventsRef={eventsRef}
-          eventCount={0}
+          log={log}
           requestDomSnapshot={requestDomSnapshot}
           requestRenderedSnapshot={requestRenderedSnapshot}
           onSubmit={onSubmit}
@@ -89,15 +86,12 @@ describe("Preview runtime artifacts without display capture", () => {
     const frameRef = {
       current: document.createElement("iframe"),
     } as React.RefObject<HTMLIFrameElement>;
-    const eventsRef = {
-      current: [
-        {
+    const log = new PreviewRuntimeLog();
+    log.append({
           at: 1_700_000_000_000,
           kind: "console",
           detail: { level: "error", text: "boot failed before first render" },
-        },
-      ],
-    } as React.MutableRefObject<PreviewRuntimeEvent[]>;
+        });
     const submitted: RuntimeArtifactSubmission[] = [];
     const onSubmit = vi.fn(async (artifact: RuntimeArtifactSubmission) => {
       submitted.push(artifact);
@@ -115,8 +109,7 @@ describe("Preview runtime artifacts without display capture", () => {
         frameRef={frameRef}
         ready={false}
         entryPath="mobile/index.html"
-        eventsRef={eventsRef}
-        eventCount={1}
+        log={log}
         requestDomSnapshot={requestDomSnapshot}
         requestRenderedSnapshot={requestRenderedSnapshot}
         onSubmit={onSubmit}
@@ -149,15 +142,12 @@ describe("Preview runtime artifacts without display capture", () => {
     const frame = document.createElement("iframe");
     document.body.append(frame);
     const frameRef = { current: frame } as React.RefObject<HTMLIFrameElement>;
-    const eventsRef = {
-      current: [
-        {
+    const log = new PreviewRuntimeLog();
+    log.append({
           at: 1_700_000_000_000,
           kind: "console",
           detail: { level: "log", text: "mobile runtime log" },
-        },
-      ],
-    } as React.MutableRefObject<PreviewRuntimeEvent[]>;
+        });
     const requestDomSnapshot = vi.fn(async (): Promise<PreviewDomSnapshot> => ({
       capturedAt: Date.now(),
       html: "<main>mobile live state</main>",
@@ -193,8 +183,7 @@ describe("Preview runtime artifacts without display capture", () => {
         frameRef={frameRef}
         ready
         entryPath="mobile/index.html"
-        eventsRef={eventsRef}
-        eventCount={1}
+        log={log}
         requestDomSnapshot={requestDomSnapshot}
         requestRenderedSnapshot={requestRenderedSnapshot}
         onSubmit={onSubmit}

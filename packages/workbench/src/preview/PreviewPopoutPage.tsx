@@ -10,7 +10,8 @@ import { redeemPreviewShare, type PreviewShareCredential } from "./PreviewShareB
 import { AssetPreviewPage } from "./AssetPreviewPage";
 import { IndependentPreviewLaunch } from "./IndependentPreviewLaunch";
 import { PreviewReturn } from "./independentPreviewTab";
-import { PreviewProductFeedbackContext } from "./PreviewToolbar";
+import { PreviewTimeline, usePreviewTimeline } from "./PreviewTimeline";
+import { PreviewShell, PreviewProductFeedbackContext } from "./PreviewToolbar";
 import {
   createPreviewPopoutChannel,
   previewPopoutArtifact,
@@ -39,6 +40,8 @@ export function PreviewPopoutPage({
   onReportProduct?: (() => void) | null;
   independent?: boolean;
 }) {
+  const timeline = usePreviewTimeline();
+  const mark = timeline.mark;
   const channelRef = useRef<ReturnType<typeof createPreviewPopoutChannel> | null>(null);
   const [savedWorkspacePath, setSavedWorkspacePath] = useState<string | null>(null);
   const usesShare = independent && !!shareCredential;
@@ -75,14 +78,21 @@ export function PreviewPopoutPage({
       setPortable(null);
       return;
     }
+    const cancellation = new AbortController();
+    const { signal } = cancellation;
     let cancelled = false;
     let owned: Client | null = null;
     let unregisterDiagnosticClient: (() => void) | null = null;
     setPortable({ kind: "connecting" });
     void (async () => {
       try {
-        const shareDial = shareCredential ? await redeemPreviewShare(shareCredential) : null;
+        await Promise.resolve();
         if (cancelled) return;
+        if (shareCredential) mark("redeeming-share");
+        const shareDial = shareCredential ? await redeemPreviewShare(shareCredential, signal) : null;
+        if (cancelled) return;
+        if (shareCredential) mark("share-redeemed");
+        mark("connecting");
         owned = new Client({
           url: shareDial?.url ?? portableTicket!.url,
           fabricRouteTicket: shareDial?.fabricRouteTicket ?? portableTicket?.fabricRouteTicket,
@@ -105,11 +115,13 @@ export function PreviewPopoutPage({
           owned.close();
           return;
         }
+        mark("connected");
         setPortable({ kind: "ready", client: owned });
       } catch (error) {
         unregisterDiagnosticClient?.();
         owned?.close();
         if (!cancelled) {
+          mark("failed");
           const message = error instanceof Error ? error.message : "";
           setPortable({
             kind: "failed",
@@ -120,6 +132,7 @@ export function PreviewPopoutPage({
     })();
     return () => {
       cancelled = true;
+      cancellation.abort();
       unregisterDiagnosticClient?.();
       owned?.close();
     };
@@ -127,6 +140,7 @@ export function PreviewPopoutPage({
     portableTicket,
     shareCredential,
     sharedClient,
+    mark,
     source.deviceHandle,
   ]);
 
@@ -161,21 +175,23 @@ export function PreviewPopoutPage({
 
   const portableClient = portable?.kind === "ready" ? portable.client : null;
 
-  if (malformedShare) {
-    return <p role="alert" className="m-auto p-6 text-sm">分享链接无效</p>;
-  }
-  if ((portableTicket || shareCredential) && !sharedClient && portable?.kind !== "ready") {
-    return (
-      <p role="status" className="m-auto p-6 text-center text-sm text-muted">
-        {portable?.kind === "failed" ? portable.message : "正在连接资源所在的设备…"}
-      </p>
-    );
+  if (malformedShare || ((portableTicket || shareCredential) && !sharedClient && portable?.kind !== "ready")) {
+    const problem = malformedShare ? "分享链接无效" : portable?.kind === "failed" ? portable.message : null;
+    return <main className="flex h-full min-h-0 flex-col bg-bg text-fg">
+      <PreviewShell showFeedback={false} navigation={<PreviewReturn owner={!shareCredential && !malformedShare} />}
+        information={<PreviewTimeline previewId={timeline.previewId} events={timeline.events} />}>
+        <p role={problem ? "alert" : "status"} className="m-auto p-6 text-center text-sm text-muted">
+          {problem || "正在连接资源所在的设备…"}
+        </p>
+      </PreviewShell>
+    </main>;
   }
   if (independent) {
     return <IndependentPreviewLaunch
       source={source}
+      timeline={timeline}
       host={host}
-      client={shareCredential ? portableClient : sharedClient}
+      client={sharedClient ?? portableClient}
       staticOnly={new URLSearchParams(window.location.search).get("service") === "0"}
       review={new URLSearchParams(window.location.search).get("review") === "1"}
       feedbackScope={shareCredential ? shareStorageScope(shareCredential.token) : "owner"}
@@ -187,6 +203,7 @@ export function PreviewPopoutPage({
     <>
       <AssetPreviewPage
         source={source}
+        timeline={timeline}
         host={host}
         client={sharedClient ?? portableClient}
         runtimeSessionId={effectiveContext?.sessionId ?? null}

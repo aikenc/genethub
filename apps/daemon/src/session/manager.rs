@@ -8750,6 +8750,7 @@ mod tests {
             target: genehub_proto::PreviewAnnotationTarget::MarkdownLines {
                 start_line: 1,
                 end_line: 2,
+                column: None,
                 excerpt: "alpha".into(),
             },
             marker_no: None,

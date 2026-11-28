@@ -50,6 +50,30 @@
       parent.postMessage({ source: "genehub-preview-runtime", kind: kind, requestId: requestId, detail: detail || {} }, reviewParentOrigin);
     } catch (e) {}
   }
+  function observePreviewResources() {
+    var seen = new Set();
+    var summary = { requests: 0, transferredBytes: 0, repeatedBytes: 0, unmeasured: 0, lastCompletedMs: 0 };
+    var timer;
+    try {
+      new PerformanceObserver(function(list) {
+        for (const entry of list.getEntries()) {
+          if (!entry.name.startsWith(location.origin + "/") || entry.name.startsWith(location.origin + "/.well-known/")) continue;
+          summary.requests++;
+          summary.transferredBytes += entry.transferSize || 0;
+          if (!entry.transferSize) summary.unmeasured++;
+          if (seen.has(entry.name)) summary.repeatedBytes += entry.transferSize || 0;
+          else if (seen.size < 4096) seen.add(entry.name);
+          summary.lastCompletedMs = Math.max(summary.lastCompletedMs, Math.round(entry.responseEnd));
+        }
+        if (timer) return;
+        timer = setTimeout(function() {
+          timer = undefined;
+          sendRuntime("resource-summary", "", summary);
+        }, 500);
+      }).observe({ type: "resource", buffered: true });
+    } catch (e) { /* Resource Timing is optional. */ }
+  }
+  if (reviewParentOrigin !== "*") observePreviewResources();
   function text(value, limit){
     var rendered;
     if (typeof value === "string") rendered = value;
@@ -304,12 +328,18 @@
     if (annotationActive) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (annotationMoved && event.detail !== 0) return;
+      var selection = document.getSelection();
+      var selected = selection && !selection.isCollapsed ? selection.toString().trim() : "";
+      if (annotationMoved && event.detail !== 0 && !selected) return;
       var picked = event.target;
       if (picked && picked.nodeType !== 1) picked = picked.parentElement;
       if (!picked || picked === document.documentElement || picked === document.body) return;
       selectedElement = picked;
-      sendRuntime("hit-test", "annotation-pick", elementHit(picked));
+      var hit = elementHit(picked);
+      if (selected && picked.contains(selection.anchorNode) && picked.contains(selection.focusNode)) {
+        hit.excerpt = selected.replace(/\s+/g, " ").slice(0, 256);
+      }
+      sendRuntime("hit-test", "annotation-pick", hit);
       return;
     }
     var node = event.target;
@@ -396,7 +426,7 @@
         sendRuntime("hit-test", requestId, { error: "empty" });
         return;
       }
-      var excerpt = String(target.innerText || target.getAttribute("alt") || "").replace(/s+/g, " ").trim().slice(0, 256);
+      var excerpt = String(target.innerText || target.getAttribute("alt") || "").replace(/\s+/g, " ").trim().slice(0, 256);
       var fingerprint = target.tagName.toLowerCase() + ":" + excerpt.slice(0, 80);
       var hitBox = target.getBoundingClientRect();
       sendRuntime("hit-test", requestId, {

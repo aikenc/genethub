@@ -1,7 +1,8 @@
-import { ArrowLeft, ArrowRight, Info, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Info, MessageSquare, Share2, X } from "lucide-react";
 import { createContext, useContext, useId, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
+export const PreviewLogsVisibleContext = createContext(false);
 export const PreviewToolbarContext = createContext<HTMLElement | null>(null);
 export const PreviewFileFeedbackOpenContext = createContext<(() => void) | null>(null);
 export const PreviewProductFeedbackContext = createContext<(() => void) | null>(null);
@@ -31,7 +32,9 @@ export function PreviewNavigation({ back, forward }: { back?: () => void; forwar
 
 export function PreviewShareAction() {
   const share = useContext(PreviewShareOpenContext);
-  return share ? <PreviewToolbarPortal slot="share"><button type="button" className={`${previewTextButton} bg-accent text-white hover:opacity-90`} onClick={share}>分享</button></PreviewToolbarPortal> : null;
+  return share ? <PreviewToolbarPortal slot="share"><button type="button" className={`${previewTextButton} gh-preview-compact-action bg-accent text-white hover:opacity-90`} aria-label="分享" title="分享" onClick={share}>
+    <Share2 size={14} className="hidden max-[359px]:block" aria-hidden="true" /><span className="max-[359px]:hidden">分享</span>
+  </button></PreviewToolbarPortal> : null;
 }
 
 export function PreviewShell({
@@ -48,7 +51,7 @@ export function PreviewShell({
   const [tab, setTab] = useState<"feedback" | "logs">("feedback");
   const id = useId();
   const toggle = (name: NonNullable<typeof surface>) => setSurface(previous => previous === name ? null : name);
-  return <div ref={bindTools} className="relative flex min-h-0 flex-1 flex-col"
+  return <div ref={bindTools} className="relative flex min-h-0 min-w-0 flex-1 flex-col"
     onClick={event => {
       if (event.target instanceof Element && event.target.closest("[data-preview-dismiss]")) setSurface(null);
     }}
@@ -59,15 +62,19 @@ export function PreviewShell({
         event.currentTarget.querySelector<HTMLButtonElement>(`[aria-controls="${id}-${surface}"]`)?.focus();
       }
     }}>
-    <header aria-label="预览工具栏" className="gh-preview-toolbar relative z-30 flex h-11 shrink-0 items-center gap-0.5 border-b border-line bg-surface px-1 sm:gap-1 sm:px-2">
+    <header aria-label="预览工具栏" className="gh-preview-toolbar gh-preview-viewport relative z-30 flex h-11 shrink-0 items-center gap-0.5 border-b border-line bg-surface px-1 sm:gap-1 sm:px-2">
       {navigation}
       <div data-preview-slot="navigation" className="flex shrink-0 items-center" />
       <button type="button" className={previewIconButton} title="预览信息" aria-label="预览信息" aria-expanded={surface === "info"}
         aria-controls={id + "-info"} onClick={() => toggle("info")}><Info size={16} /></button>
       <div data-preview-slot="controls" className="flex min-w-0 flex-1 items-center gap-1" />
       <div data-preview-slot="selection" className="peer empty:hidden" />
-      {showFeedback ? <button type="button" className={`${previewTextButton} peer-[:not(:empty)]:hidden`} aria-expanded={surface === "feedback"} aria-controls={id + "-feedback"}
-        onClick={() => toggle("feedback")}>{readOnly ? "日志" : "反馈"}</button> : null}
+      {showFeedback ? <button type="button" className={`${previewTextButton} gh-preview-compact-action peer-[:not(:empty)]:hidden`}
+        aria-label={readOnly ? "日志" : "反馈"} title={readOnly ? "日志" : "反馈"}
+        aria-expanded={surface === "feedback"} aria-controls={id + "-feedback"} onClick={() => toggle("feedback")}>
+        <MessageSquare size={14} className="hidden max-[359px]:block" aria-hidden="true" />
+        <span className="max-[359px]:hidden">{readOnly ? "日志" : "反馈"}</span>
+      </button> : null}
       <div data-preview-slot="capture" className="flex shrink-0 items-center" />
       <div data-preview-slot="share" className="flex shrink-0 items-center" />
     </header>
@@ -79,7 +86,11 @@ export function PreviewShell({
         {information}
         <div data-preview-slot="information" />
       </aside>
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <PreviewLogsVisibleContext.Provider value={surface === "feedback" && (readOnly || tab === "logs")}>
+          {children}
+        </PreviewLogsVisibleContext.Provider>
+      </div>
       <aside id={id + "-feedback"} hidden={surface !== "feedback"} aria-label="反馈与日志"
         className="absolute inset-x-0 bottom-0 z-20 max-h-[60dvh] overflow-auto border-t border-line bg-surface p-3 text-xs shadow-lg sm:relative sm:inset-auto sm:max-h-none sm:w-72 sm:border-l sm:border-t-0 sm:shadow-none">
         <div className="mb-2 flex items-center gap-1 border-b border-line pb-1">
