@@ -38,7 +38,10 @@ function scopeRows(reply: PanelReply | undefined): ScopeObjects {
  * thing and put the answer somewhere a person can see it. A stub at the
  * protocol boundary tests exactly that and nothing about React.
  */
-function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: never) => PanelReply | undefined>>) {
+function stubDaemon(
+  answers: Partial<Record<PanelFixture["type"], (payload: never) => PanelReply | undefined>>,
+  beforeDiff?: () => Promise<void>,
+) {
   const calls: PanelFixture[] = [];
   const observed = new Set<() => void>();
   const settingsListeners = new Set<(data: unknown) => void>();
@@ -94,7 +97,10 @@ function stubDaemon(answers: Partial<Record<PanelFixture["type"], (payload: neve
       return {
         finish: async () => {},
         responseHead: Promise.resolve({ status: 200 }),
-        async *body() { yield new TextEncoder().encode(reply.data.diff); },
+        async *body() {
+          await beforeDiff?.();
+          yield new TextEncoder().encode(reply.data.diff);
+        },
         reset: () => {},
       };
     },
@@ -520,6 +526,33 @@ describe("the changes panel", () => {
     const diff = await screen.findByTestId("diff");
     expect(diff).toHaveTextContent("-old");
     expect(diff).toHaveTextContent("+new");
+  });
+
+  it("discards a delayed diff after leaving and returning to a workspace", async () => {
+    let release!: () => void;
+    const response = new Promise<void>(resolve => { release = resolve; });
+    const delayed = vi.fn(() => response);
+    const { client } = stubDaemon({
+      "git.status": () => ({
+        type: "gitStatus",
+        data: {
+          branch: "main",
+          clean: false,
+          changes: [{ path: "src/main.rs", kind: "modified", staged: false }],
+        },
+      }),
+      "git.diff": () => ({ type: "gitDiff", data: { diff: "@@ -1 +1 @@\n-old\n+new" } }),
+    }, delayed);
+    install(client);
+
+    const { rerender } = render(<ChangesPanel workspaceId="w1" />);
+    await userEvent.click(await screen.findByText("src/main.rs"));
+    await waitFor(() => expect(delayed).toHaveBeenCalledOnce());
+    rerender(<ChangesPanel workspaceId="w2" />);
+    rerender(<ChangesPanel workspaceId="w1" />);
+    await act(async () => { release(); await response; });
+
+    expect(screen.queryByTestId("diff")).toBeNull();
   });
 
   it("refuses to commit without a message", async () => {

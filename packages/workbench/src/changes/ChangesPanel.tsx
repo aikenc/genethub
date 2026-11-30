@@ -1,8 +1,9 @@
 import type { GitChangeKind } from "@genehub/proto";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { collectBody, finishRequest } from "../dataplane/exchange";
 import { MAX_RPC_BODY_BYTES, ProtocolError_ } from "../protocol/client";
+import { scopeReadFence, sourceScopeCache } from "../protocol/scope-cache";
 import { usePendingAction, useScopeHandle } from "../protocol/scopes";
 import { gitStatusFromSync } from "../protocol/sync";
 import { currentWorkspace, useWorkbench } from "../session/store";
@@ -19,9 +20,12 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const target = useWorkbench(state => workspaceId ?? currentWorkspace(state));
   const [diff, setDiff] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const owner = useRef({ client, target });
-  owner.current = { client, target };
-  const diffSequence = useRef(0);
+  const selection = useMemo(() => ({ diff: Symbol() }), [client, target]);
+  const owner = useRef(selection);
+  owner.current = selection;
+  const ownsSelection = () => owner.current === selection;
+  const sourceFence = (owns: () => boolean | symbol) =>
+    scopeReadFence(sourceScopeCache(client), "", client?.identity?.daemonInstanceId, owns);
   const [selected, setSelected] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const { busy, run } = usePendingAction();
@@ -36,7 +40,8 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
 
   const loadDiff = async (path?: string) => {
     if (!client || !target) return;
-    const sequence = ++diffSequence.current;
+    selection.diff = Symbol();
+    const current = sourceFence(() => ownsSelection() ? selection.diff : false);
     try {
       const stream = client.stream({ method: "git.diff", metadata: { workspaceId: target, path: path ?? null },
         bodyLength: 0, timeoutMs: 60_000 }, "bulk");
@@ -45,21 +50,25 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
         if (head.error) throw new ProtocolError_(head.error);
         if (head.status !== 200) throw new Error("读取文件差异失败");
         const data = await collectBody(stream.body(), MAX_RPC_BODY_BYTES);
-        if (owner.current.client === client && owner.current.target === target && sequence === diffSequence.current)
-          setDiff(new TextDecoder().decode(data));
+        if (current()) setDiff(new TextDecoder().decode(data));
       } finally { stream.reset(); }
     } catch (cause) {
-      if (owner.current.client === client && owner.current.target === target && sequence === diffSequence.current)
-        setError(String(cause));
+      if (current()) setError(String(cause));
     }
   };
 
   const commit = async (message: string) => {
     if (!client || !target) return;
-    await client.act("git.commit", { workspaceId: target, message, paths: [] });
-    if (owner.current.client === client && owner.current.target === target) {
-      diffSequence.current += 1;
+    const current = sourceFence(ownsSelection);
+    try {
+      await client.act("git.commit", { workspaceId: target, message, paths: [] });
+      if (!current()) return;
+      selection.diff = Symbol();
       setDiff(null);
+      setMessage("");
+      setSelected(null);
+    } catch (cause) {
+      if (current()) setError(String(cause));
     }
   };
 
@@ -114,11 +123,7 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
             type="button"
             className="mt-1 w-full rounded bg-accent px-3 py-1.5 text-xs text-white disabled:opacity-40"
             disabled={busy || message.trim().length === 0 || (git?.clean ?? true)}
-            onClick={() => run(async () => {
-              await commit(message.trim());
-              setMessage("");
-              setSelected(null);
-            }).catch(cause => setError(String(cause)))}
+            onClick={() => run(() => commit(message.trim()))}
           >
             {busy ? "提交中…" : "提交全部改动"}
           </button>
