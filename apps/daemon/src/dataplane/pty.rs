@@ -44,7 +44,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     stream.respond_messages(json!({ "ptyId": pty_id })).await?;
 
     let allowed = || services.stream_admitted(StreamMethod::Pty);
-    let mut pending = Vec::new();
+    let mut pending = bytes::BytesMut::new();
     loop {
         let frame = tokio::select! {
             update = output.recv() => {
@@ -63,9 +63,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 if !allowed() { break; }
                 let StreamInput::Chunk(chunk) = input? else { break; };
                 pending.extend_from_slice(&chunk);
-                let mut offset = 0;
-                while let Some((input, size)) = super::frame::json_message::<PtyInput>(&pending[offset..], MAX_PTY_MESSAGE_BYTES, "invalid terminal message length")? {
-                    offset += size;
+                while let Some(input) = super::frame::json_message::<PtyInput>(&mut pending, MAX_PTY_MESSAGE_BYTES, "invalid terminal message length")? {
                     if !allowed() { return stream.finish().await; }
                     let (id, result) = match input {
                         PtyInput::Write { id, data } => (id, terminals.write(&pty_id, &data).await),
@@ -89,7 +87,6 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                     };
                     stream.write_message(&PtyFrame::Answer { id, error }).await?;
                 }
-                pending.drain(..offset);
                 continue;
             }
         };

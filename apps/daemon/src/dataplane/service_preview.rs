@@ -369,7 +369,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         .try_acquire_owned()?;
     let mut socket = tokio::time::timeout(Duration::from_secs(5), connect(&run)).await??;
     stream.respond_data(200, Value::Null, None).await?;
-    let mut pending = Vec::new();
+    let mut pending = bytes::BytesMut::new();
     let lifetime = tokio::time::sleep(Duration::from_secs(3600));
     tokio::pin!(lifetime);
     loop {
@@ -377,11 +377,10 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             _ = &mut lifetime => { return Err(anyhow!("preview session expired")); }
             input = stream.next_input() => match input? {
                 StreamInput::Chunk(bytes) => {
-                    pending.extend(bytes);
-                    if pending.len() > MAX_PACKET + 4 + genehub_proto::MAX_DATA_FRAME_BYTES { anyhow::bail!("service packet exceeds limit"); }
-                    while let Some(payload) = super::frame::message_payload(&pending, MAX_PACKET, "invalid service packet length")? {
-                        let packet = payload.to_vec();
-                        pending.drain(..4 + packet.len());
+                    pending.extend_from_slice(&bytes);
+                    if pending.len() > MAX_PACKET + super::frame::MESSAGE_PREFIX_BYTES + genehub_proto::MAX_DATA_FRAME_BYTES { anyhow::bail!("service packet exceeds limit"); }
+                    let decode = |payload: &[u8]| Ok(payload.to_vec());
+                    while let Some(packet) = super::frame::take_message(&mut pending, MAX_PACKET, "invalid service packet length", decode)? {
                         tokio::time::timeout(Duration::from_secs(30), socket.send(Message::Binary(packet))).await??;
                     }
                 },

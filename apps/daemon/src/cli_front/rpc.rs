@@ -331,7 +331,7 @@ impl Rpc {
 
 pub(super) struct JsonFrames {
     stream: crate::dataplane::client::ClientStream,
-    buffer: Vec<u8>,
+    buffer: bytes::BytesMut,
     maximum: usize,
 }
 
@@ -339,7 +339,7 @@ impl JsonFrames {
     pub(super) fn new(stream: crate::dataplane::client::ClientStream) -> Self {
         Self {
             stream,
-            buffer: Vec::new(),
+            buffer: bytes::BytesMut::new(),
             maximum: 3 * 1024 * 1024,
         }
     }
@@ -352,12 +352,11 @@ impl JsonFrames {
         &mut self,
     ) -> anyhow::Result<Option<T>> {
         loop {
-            if let Some((frame, size)) = crate::dataplane::frame::json_message(
-                &self.buffer,
+            if let Some(frame) = crate::dataplane::frame::json_message(
+                &mut self.buffer,
                 self.maximum,
                 "invalid JSON frame length",
             )? {
-                self.buffer.drain(..size);
                 return Ok(Some(frame));
             }
             let Some(chunk) = self.chunk().await? else {
@@ -655,8 +654,8 @@ fn decode_sync_snapshot(mut body: &[u8]) -> anyhow::Result<HashMap<String, Value
     let mut version = None;
     let mut objects = HashMap::new();
     loop {
-        let Some((batch, size)) = crate::dataplane::frame::json_message::<SyncBatch>(
-            body,
+        let Some(batch) = crate::dataplane::frame::json_message::<SyncBatch>(
+            &mut body,
             genehub_proto::MAX_SYNC_READ_BYTES,
             "invalid JSON frame length",
         )?
@@ -678,7 +677,6 @@ fn decode_sync_snapshot(mut body: &[u8]) -> anyhow::Result<HashMap<String, Value
             };
             objects.insert(key, value);
         }
-        body = &body[size..];
         if batch.complete {
             anyhow::ensure!(body.is_empty(), "multiple sync snapshots");
             break;

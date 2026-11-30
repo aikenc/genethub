@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Context, Result};
+use bytes::Buf;
 
 pub use genehub_proto::{
     DataFrameKind as Kind, DATA_FRAME_HEADER_BYTES as HEADER_BYTES,
@@ -19,33 +20,34 @@ pub(crate) fn encode_message(message: &impl serde::Serialize) -> Result<Vec<u8>>
     Ok(wire)
 }
 
-/// A complete length-prefixed message, or a prefix waiting for more bytes.
-pub(crate) fn message_payload<'a>(
-    input: &'a [u8],
+/// Consume a complete message from contiguous storage (a slice or a BytesMut).
+pub(crate) fn take_message<T>(
+    input: &mut impl Buf,
     max: usize,
     error: &str,
-) -> Result<Option<&'a [u8]>> {
-    let Some((prefix, payload)) = input.split_at_checked(MESSAGE_PREFIX_BYTES) else {
+    decode: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<Option<T>> {
+    let Some((prefix, payload)) = input.chunk().split_at_checked(MESSAGE_PREFIX_BYTES) else {
         return Ok(None);
     };
     let length = u32::from_be_bytes(prefix.try_into()?) as usize;
     anyhow::ensure!((1..=max).contains(&length), "{error}");
-    Ok(payload.get(..length))
+    let Some(payload) = payload.get(..length) else {
+        return Ok(None);
+    };
+    let message = decode(payload)?;
+    input.advance(length + MESSAGE_PREFIX_BYTES);
+    Ok(Some(message))
 }
 
 pub(crate) fn json_message<T: serde::de::DeserializeOwned>(
-    input: &[u8],
+    input: &mut impl Buf,
     max: usize,
     error: &str,
-) -> Result<Option<(T, usize)>> {
-    message_payload(input, max, error)?
-        .map(|payload| {
-            Ok((
-                serde_json::from_slice(payload)?,
-                payload.len() + MESSAGE_PREFIX_BYTES,
-            ))
-        })
-        .transpose()
+) -> Result<Option<T>> {
+    take_message(input, max, error, |payload| {
+        serde_json::from_slice(payload).map_err(Into::into)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,24 +110,47 @@ mod tests {
     #[test]
     fn shared_message_framing_validates_length_before_waiting_for_payload() {
         let bytes = [0, 0, 0, 2, b'a', b'b', 0, 0, 0, 1, b'c'];
+        let decode = |payload: &[u8]| Ok(payload.to_vec());
         for cut in 0..6 {
-            assert_eq!(message_payload(&bytes[..cut], 2, "invalid").unwrap(), None);
+            assert_eq!(
+                take_message(&mut &bytes[..cut], 2, "invalid", decode).unwrap(),
+                None
+            );
         }
+        let mut input = bytes.as_slice();
         assert_eq!(
-            message_payload(&bytes, 2, "invalid").unwrap(),
-            Some(&b"ab"[..])
+            take_message(&mut input, 2, "invalid", decode).unwrap(),
+            Some(b"ab".to_vec())
         );
         assert_eq!(
-            message_payload(&bytes[6..], 2, "invalid").unwrap(),
-            Some(&b"c"[..])
+            take_message(&mut input, 2, "invalid", decode).unwrap(),
+            Some(b"c".to_vec())
         );
+        assert!(input.is_empty());
         assert_eq!(
-            message_payload(&bytes[..4], 1, "invalid")
+            take_message(&mut &bytes[..4], 1, "invalid", decode)
                 .unwrap_err()
                 .to_string(),
             "invalid"
         );
-        assert!(message_payload(&[0; 4], 2, "invalid").is_err());
+        assert!(take_message(&mut &[0; 4][..], 2, "invalid", decode).is_err());
+    }
+
+    #[test]
+    fn the_message_cursor_keeps_partial_or_invalid_frames_unconsumed() -> Result<()> {
+        let frame = encode_message(&23)?;
+        let mut pending = bytes::BytesMut::from(&frame[..5]);
+        assert_eq!(json_message::<u32>(&mut pending, 10, "invalid")?, None);
+        assert_eq!(pending.as_ref(), &frame[..5]);
+        pending.extend_from_slice(&frame[5..]);
+        pending.extend_from_slice(&frame);
+        assert!(json_message::<String>(&mut pending, 10, "invalid").is_err());
+        assert_eq!(pending.len(), frame.len() * 2);
+        assert_eq!(json_message::<u32>(&mut pending, 10, "invalid")?, Some(23));
+        assert_eq!(pending.as_ref(), frame.as_slice());
+        assert_eq!(json_message::<u32>(&mut pending, 10, "invalid")?, Some(23));
+        assert!(pending.is_empty());
+        Ok(())
     }
 
     #[test]
