@@ -3,7 +3,7 @@ import { DetailBackButton } from "../ui/ListLayout";
 import { WORKBENCH_SPLIT_WIDTH } from "../ui/breakpoints";
 import "../ui/entity-lists.css";
 import { usePageNavigation } from "./usePageNavigation";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type {
   HistoryCoverage,
   Settings,
@@ -290,20 +290,13 @@ export function App({
     state.detach(client);
     useWorkbench.setState({ notice: "此机器的访问授权已失效，请重新连接。", connection: "closed" });
   }), [connections]);
-  useEffect(() => {
-    const client = workbench.client;
-    if (!client) return;
-    const visibilityChanged = () => {
-      const state = useWorkbench.getState();
-      if (state.client !== client) return;
-      if (document.visibilityState === "hidden" || section !== "sessions" ||
-          !state.activeSessionId || state.activeTabId !== `chat:${state.activeSessionId}`) state.pauseSessionBody();
-      else state.resumeSessionBody();
-    };
-    document.addEventListener("visibilitychange", visibilityChanged);
-    visibilityChanged();
-    return () => document.removeEventListener("visibilitychange", visibilityChanged);
-  }, [workbench.client, section, workbench.activeSessionId, workbench.activeTabId, workbench.connection, sessionsLoaded]);
+  useLayoutEffect(() => {
+    const state = useWorkbench.getState();
+    if (!state.client || state.client !== workbench.client ||
+        state.activeSessionId !== sessionId || state.activeTabId !== workbench.activeTabId) return;
+    if (chatSource === state.client) state.resumeSessionBody();
+    else state.pauseSessionBody();
+  }, [workbench.client, chatSource, sessionId, workbench.activeTabId, workbench.connection, sessionsLoaded]);
   // A background initial draft must not pull the user out of Space browsing.
   // Explicit navigation here handles drafts; external session/tool jumps still
   // reveal their destination (for example Preview feedback or a deep link).
