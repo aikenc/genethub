@@ -1006,7 +1006,7 @@ impl Workspaces {
         relative: &str,
     ) -> Result<ResolvedWorkspacePath> {
         let entry = self.get(workspace_id).await?;
-        resolve_entry(&entry, relative)
+        resolve_entry(&entry, relative).map(|(path, _)| path)
     }
 
     pub async fn tree(
@@ -1016,58 +1016,43 @@ impl Workspaces {
         depth: u32,
     ) -> Result<FileNode> {
         let entry = self.get(workspace_id).await?;
-        let root_tree = |folder: &WorkspaceFolderEntry, depth| {
+        let tree = |folder: &WorkspaceFolderEntry, path: &Path, depth| {
             crate::files::tree_with_prefix(
                 &folder.root,
-                &folder.root,
+                path,
                 depth,
                 &folder.root_handle,
                 Some(&folder.name),
             )
         };
-        let Some(requested) = path else {
-            if entry.workspace_file.is_none() {
-                let folder = entry
-                    .folders
-                    .first()
-                    .ok_or_else(|| anyhow!("workspace has no folders"))?;
-                return root_tree(folder, depth);
-            }
-            let children = depth
-                .checked_sub(1)
-                .map(|depth| {
-                    entry
-                        .folders
-                        .iter()
-                        .map(|folder| root_tree(folder, depth))
-                        .collect::<Result<Vec<_>>>()
-                })
-                .transpose()?;
-            return Ok(FileNode {
-                name: entry.name,
-                path: String::new(),
-                is_dir: true,
-                size: None,
-                children,
-            });
-        };
-
-        let resolved = resolve_entry(&entry, requested)?;
-        crate::files::tree_with_prefix(
-            &resolved.root,
-            &resolved.absolute,
-            depth,
-            &resolved.root_handle,
-            if resolved.relative.as_os_str().is_empty() {
+        if let Some(requested) = path {
+            let (resolved, folder) = resolve_entry(&entry, requested)?;
+            return tree(folder, &resolved.absolute, depth);
+        }
+        if entry.workspace_file.is_none() {
+            let folder = entry
+                .folders
+                .first()
+                .ok_or_else(|| anyhow!("workspace has no folders"))?;
+            return tree(folder, &folder.root, depth);
+        }
+        let children = depth
+            .checked_sub(1)
+            .map(|depth| {
                 entry
                     .folders
                     .iter()
-                    .find(|folder| folder.root_handle == resolved.root_handle)
-                    .map(|folder| folder.name.as_str())
-            } else {
-                None
-            },
-        )
+                    .map(|folder| tree(folder, &folder.root, depth))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        Ok(FileNode {
+            name: entry.name,
+            path: String::new(),
+            is_dir: true,
+            size: None,
+            children,
+        })
     }
 
     /// Opens `root` (a directory, `.code-workspace`, or `agent-space.genet.json`)
@@ -2028,7 +2013,10 @@ fn is_space_descriptor_file(path: &Path) -> bool {
         .is_some_and(|name| name == crate::space_descriptor::FILE)
 }
 
-fn resolve_entry(entry: &WorkspaceEntry, virtual_path: &str) -> Result<ResolvedWorkspacePath> {
+fn resolve_entry<'a>(
+    entry: &'a WorkspaceEntry,
+    virtual_path: &str,
+) -> Result<(ResolvedWorkspacePath, &'a WorkspaceFolderEntry)> {
     if virtual_path.contains('\0') || virtual_path.contains('\\') {
         anyhow::bail!("workspace path is not canonical");
     }
@@ -2056,12 +2044,15 @@ fn resolve_entry(entry: &WorkspaceEntry, virtual_path: &str) -> Result<ResolvedW
     if relative.starts_with(std::path::Path::new(".genethub").join("sessions")) {
         anyhow::bail!("session state is not a workspace file");
     }
-    Ok(ResolvedWorkspacePath {
-        root: folder.root.clone(),
-        absolute,
-        relative,
-        root_handle: folder.root_handle.clone(),
-    })
+    Ok((
+        ResolvedWorkspacePath {
+            root: folder.root.clone(),
+            absolute,
+            relative,
+            root_handle: folder.root_handle.clone(),
+        },
+        folder,
+    ))
 }
 
 fn hydrate_entry(
@@ -3113,6 +3104,7 @@ mod tests {
             .tree(&opened.id, Some(&docs_handle), 1)
             .await
             .unwrap();
+        assert_eq!(docs_tree.name, "Docs");
         assert_eq!(docs_tree.path, docs_handle);
         assert_eq!(
             docs_tree.children.unwrap()[0].path,
