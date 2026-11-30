@@ -1165,13 +1165,14 @@ impl Workspaces {
     fn commit_project(
         &self,
         config: &mut Config,
-        mut next: Config,
-        entry: WorkspaceEntry,
-        catalog_changed: bool,
+        mut entry: WorkspaceEntry,
+        report_roots: bool,
         definition: Option<(&Path, &str, &str)>,
     ) -> Result<WorkspaceInfo> {
-        stage_project(&mut next, &entry, catalog_changed);
-        self.confirm_changes(config, next, definition)?;
+        let mut next = config.clone();
+        if stage_project(&mut next, &mut entry, report_roots) || definition.is_some() {
+            self.confirm_changes(config, next, definition)?;
+        }
         Ok(self.describe_with_space(&entry, config))
     }
 
@@ -1280,18 +1281,10 @@ impl Workspaces {
         };
         updated.id = existing.id.clone();
         updated.name = existing.name.clone();
-        let mut next = config.clone();
-        for folder in &mut updated.folders {
-            folder.root_handle = next.ensure_workspace_root(&folder.root);
-        }
-        let catalog_changed = updated != existing;
-        if body.is_none() && !catalog_changed {
-            return Ok(self.describe_with_space(&existing, &config));
-        }
         let definition = body
             .as_deref()
             .map(|body| (path.as_path(), original.as_str(), body));
-        self.commit_project(&mut config, next, updated, catalog_changed, definition)
+        self.commit_project(&mut config, updated, true, definition)
     }
 
     /// Snapshot the active registration subtree before checking session activity.
@@ -1415,8 +1408,7 @@ impl Workspaces {
         let mut updated = entry.clone();
         updated.name = name;
 
-        let next = config.clone();
-        self.commit_project(&mut config, next, updated, true, None)
+        self.commit_project(&mut config, updated, false, None)
     }
 
     /// One directory is one project. A leftover folder entry and a
@@ -1649,39 +1641,44 @@ fn stage_candidate(
             return Some((existing.clone(), false));
         }
     }
-    for folder in &mut candidate.folders {
-        folder.root_handle = config.ensure_workspace_root(&folder.root);
-    }
-    let catalog_changed = if let Some(existing) = existing {
+    if let Some(existing) = existing {
         candidate.id.clone_from(&existing.id);
         candidate.name = name.unwrap_or_else(|| existing.name.clone());
         candidate.removed = false;
-        if candidate == existing {
-            return Some((candidate, false));
-        }
-        existing.removed
-            || existing.name != candidate.name
-            || existing.is_git_repo != candidate.is_git_repo
-    } else {
-        true
-    };
-    stage_project(config, &candidate, catalog_changed);
-    Some((candidate, true))
+    }
+    let changed = stage_project(config, &mut candidate, false);
+    Some((candidate, changed))
 }
 
-fn stage_project(config: &mut Config, entry: &WorkspaceEntry, catalog_changed: bool) {
-    if let Some(saved) = config
+fn stage_project(config: &mut Config, entry: &mut WorkspaceEntry, report_roots: bool) -> bool {
+    for folder in &mut entry.folders {
+        if folder.root_handle.is_empty() {
+            folder.root_handle = config.ensure_workspace_root(&folder.root);
+        }
+    }
+    let catalog_changed = if let Some(saved) = config
         .workspaces
         .iter_mut()
         .find(|saved| saved.id == entry.id)
     {
+        if saved == entry {
+            return false;
+        }
+        // Explicit root updates retain their existing Hub refresh contract.
+        let changed = saved.removed
+            || saved.name != entry.name
+            || saved.is_git_repo != entry.is_git_repo
+            || report_roots;
         *saved = entry.clone();
+        changed
     } else {
         config.workspaces.push(entry.clone());
-    }
+        true
+    };
     if catalog_changed {
         config.workspace_catalog_revision = config.workspace_catalog_revision.saturating_add(1);
     }
+    true
 }
 
 fn record_agent_space(config: &mut Config, proposed: AgentSpaceEntry) {
@@ -3645,6 +3642,39 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+
+        let definition = dir.path().join("suite.code-workspace");
+        for folder in ["one", "two", "three"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+        }
+        std::fs::write(&definition, r#"{ folders: [{ path: "one" }] }"#).unwrap();
+        let suite = spaces.open(&definition, None).await.unwrap();
+        let registered = spaces.catalog_after(None).await.unwrap().unwrap();
+        std::fs::write(&definition, r#"{ folders: [{ path: "two" }] }"#).unwrap();
+        let refreshed = spaces.open(&definition, None).await.unwrap();
+        assert_eq!(refreshed.id, suite.id);
+        assert_eq!(refreshed.folders[0].name, "two");
+        assert!(spaces
+            .catalog_after(Some((&registered.generation, registered.revision)))
+            .await
+            .unwrap()
+            .is_none());
+        let expanded = spaces
+            .add_root(&suite.id, &dir.path().join("three"))
+            .await
+            .unwrap();
+        assert_eq!(expanded.folders.len(), 2);
+        let latest = spaces.catalog_after(None).await.unwrap().unwrap();
+        assert_eq!(latest.revision, registered.revision + 1);
+        spaces
+            .add_root(&suite.id, &dir.path().join("three"))
+            .await
+            .unwrap();
+        assert!(spaces
+            .catalog_after(Some((&latest.generation, latest.revision)))
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
