@@ -1055,6 +1055,17 @@ describe("directory state updates", () => {
     expect(readScope).toHaveBeenCalledTimes(1);
   });
 
+  it("does not treat an unconfirmed round page as complete history", async () => {
+    const sessionId = "s1", roundId = "wanted";
+    const wrong = { round: { roundId: "another", startedAtMs: 1, endedAtMs: 2, outcome: "completed" }, trunks: [] };
+    const readScope = vi.fn().mockResolvedValue(wrong);
+    const client = { readScope } as unknown as Client;
+
+    await expect(loadRoundTrunks(client, sessionId, roundId, () => true)).rejects.toThrow("轮次记录正在变化，请重试。");
+    expect(historyFor(client, sessionId).layers).toEqual({});
+    expect(readScope).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects a repeated cached round cursor before fetching it again", async () => {
     const sessionId = "s1", roundId = "round-1";
     const round = { roundId, startedAtMs: 1, endedAtMs: 2, outcome: "completed" };

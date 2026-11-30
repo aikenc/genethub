@@ -115,7 +115,7 @@ export function readNarrativeItem(client: Client, id: string, itemId: string, so
 export function confirmRoundPage(client: Client, sessionId: string, page: RoundLayer, { cursor, instance }: { cursor?: string; instance?: string } = {}) {
   const id = page.round.roundId;
   const cache = sourceScopeCache(client);
-  if (!matchesScopeInstance(cache, instance)) return;
+  if (!matchesScopeInstance(cache, instance)) return null;
   const queryKey = roundLayerKey(sessionId, id);
   const previous = readCachedRoundLayer(cache, queryKey);
   const prior = previous?.trunks ?? [];
@@ -128,7 +128,8 @@ export function confirmRoundPage(client: Client, sessionId: string, page: RoundL
   const puts: (readonly [string, unknown])[] = [[queryKey, { trunks: nextTrunks }]];
   if (cursor === undefined) puts.push(confirmedRoundEntry(cache, sessionId, page.round));
   if (body) puts.push([historyKey(sessionId, "trunks", `${id}:${body.summary.index}`), body]);
-  updateScopeObjects(cache, puts, [], { key: queryKey, expectedCursor: cursor, nextCursor: nextCursor ?? null });
+  const confirmed = updateScopeObjects(cache, puts, [], { key: queryKey, expectedCursor: cursor, nextCursor: nextCursor ?? null });
+  return confirmed ? { nextCursor } : null;
 }
 
 export function readRoundPage(client: Client, sessionId: string, roundId: string, current: () => boolean, cursor?: string, limit = 20) {
@@ -139,9 +140,7 @@ export function readRoundPage(client: Client, sessionId: string, roundId: string
     read: () => client.readScope<RoundLayer>("round.trunk.list", { sessionId, roundId, cursor, limit }),
     keyOf: page => page && (roundId === "latest" || page.round.roundId === roundId)
       ? roundLayerKey(sessionId, page.round.roundId) : null,
-    confirm: page => {
-      if (page) confirmRoundPage(client, sessionId, page, { cursor });
-    },
+    confirm: page => confirmRoundPage(client, sessionId, page, { cursor }),
   });
 }
 
@@ -153,9 +152,11 @@ export async function loadRoundTrunks(client: Client, sessionId: string, roundId
   const next = loaded ? scopeQueryCursor(cache, key) : undefined;
   if (loaded && !next) return;
   for await (const _page of readPages(async cursor => {
-    await readRoundPage(client, sessionId, roundId, current, cursor ?? undefined, 100);
-    if (current() && cache.objects.has(key)) return { nextCursor: scopeQueryCursor(cache, key) };
-  }, false, next)) { /* readRoundPage confirms each page in the source cache. */ }
+    const confirmed = await readRoundPage(client, sessionId, roundId, current, cursor ?? undefined, 100);
+    if (!current()) return;
+    if (!confirmed) throw new Error("轮次记录正在变化，请重试。");
+    return confirmed;
+  }, false, next)) { /* Each page was confirmed with its continuation. */ }
 }
 
 export function readTrunkObjects(client: Client, id: string, refs: TrunkLocator[], current: () => boolean, missingOnly = false) {
