@@ -6,7 +6,9 @@ use genehub_proto::{ErrorCode, ItemDelta, LiveOpen, SessionEvent};
 use serde_json::json;
 use tokio::sync::watch;
 
-use super::endpoint::{send_error, send_protocol_error, PeerServices, ServerStream};
+use super::endpoint::{
+    require_request, send_error, send_protocol_error, PeerServices, ServerStream,
+};
 use crate::authz::StreamMethod;
 
 /// Wire records carry only current execution output and handoff.
@@ -193,10 +195,9 @@ fn merge_text(previous: &mut Arc<SessionEvent>, update: &SessionEvent) -> bool {
 
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     let body = stream.read_body(8192).await?;
-    let open: LiveOpen = match serde_json::from_slice(&body) {
-        Ok(open) => open,
-        Err(_) => return send_error(stream, ErrorCode::BadRequest, "invalid live scope").await,
-    };
+    let open: LiveOpen = require_request!(stream, serde_json::from_slice(&body), _ => {
+        "invalid live scope"
+    });
     let (base, mut receiver) = match services.state.sessions.open_live(&open.session_id).await {
         Ok(events) => events,
         Err(error) => {

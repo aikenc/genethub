@@ -21,7 +21,7 @@ use genehub_proto::{ErrorCode, ProtocolError, ShellFrame, ShellRunRequest};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use super::endpoint::{send_error, send_protocol_error, PeerServices, ServerStream};
+use super::endpoint::{require_request, send_protocol_error, PeerServices, ServerStream};
 use crate::authz::Principal;
 use crate::state::Shared;
 use genet_frontdoor::MAX_STDIN_BYTES;
@@ -230,17 +230,9 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     // is known — a reader that reaches end-of-file early gets a different and
     // wrong answer.
     let stdin = stream.read_body(MAX_STDIN_BYTES).await?;
-    let request: ShellRunRequest = match serde_json::from_value(stream.head.metadata.clone()) {
-        Ok(request) => request,
-        Err(error) => {
-            return send_error(
-                stream,
-                ErrorCode::BadRequest,
-                format!("invalid shell.run metadata: {error}"),
-            )
-            .await
-        }
-    };
+    let request = require_request!(stream, stream.request_metadata(), error => format!(
+        "invalid shell.run metadata: {error}"
+    ));
     let caller = services.principal();
     let mut started = match start(&services.state, &caller, request, stdin).await {
         Ok(started) => started,

@@ -5,17 +5,14 @@ use genehub_proto::{
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::endpoint::{send_error, PeerServices, ServerStream, StreamInput};
+use super::endpoint::{require_request, send_error, PeerServices, ServerStream, StreamInput};
 use crate::authz::StreamMethod;
 use crate::pty::PtyMessage;
 
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    let attach: PtyAttach = match serde_json::from_value(stream.head.metadata.clone()) {
-        Ok(attach) => attach,
-        Err(_) => {
-            return send_error(stream, ErrorCode::BadRequest, "invalid terminal attachment").await
-        }
-    };
+    let attach = require_request!(stream, stream.request_metadata(), _ => {
+        "invalid terminal attachment"
+    });
     let terminals = &services.state.terminals;
     let (pty_id, mut output) = match attach {
         PtyAttach::Open {

@@ -11,7 +11,7 @@ use genehub_proto::{
 use serde_json::{json, Value};
 use tokio::sync::{watch, Mutex};
 
-use super::endpoint::{send_error, send_error_at, PeerServices, ServerStream};
+use super::endpoint::{require_request, send_error, send_error_at, PeerServices, ServerStream};
 use super::object_versions::{continuation, ChangePage, ObjectRows};
 use super::sync_publication::prepare_frames;
 use crate::authz::StreamMethod;
@@ -944,26 +944,24 @@ async fn send_revoked(stream: &mut ServerStream) -> Result<()> {
     send_error(stream, ErrorCode::Forbidden, message).await
 }
 
-async fn invalid_view(stream: &mut ServerStream, message: impl Into<String>) -> Result<()> {
-    send_error(stream, ErrorCode::BadRequest, message).await
-}
-
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     use genehub_proto::registry::{view_registration, ViewMode};
 
     let body = stream
         .read_body(genehub_proto::MAX_SYNC_MESSAGE_BYTES)
         .await?;
-    let Ok(mut request) = serde_json::from_slice::<SyncRead>(&body) else {
-        return invalid_view(stream, "invalid sync request").await;
-    };
+    let mut request: SyncRead = require_request!(stream, serde_json::from_slice(&body), _ => {
+        "invalid sync request"
+    });
     let Some(view) = view_registration(&request.scope) else {
         return send_error(stream, ErrorCode::NotFound, "unknown sync scope").await;
     };
     if request.watch
         && (!supports_watch(view) || view.mode == ViewMode::Processes && request.query.is_some())
     {
-        return invalid_view(stream, "invalid recovery hints for this scope").await;
+        return stream
+            .bad_request("invalid recovery hints for this scope")
+            .await;
     }
     let maximum = if view.bulk_read() {
         genehub_proto::MAX_SYNC_READ_BYTES
@@ -987,13 +985,15 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             let Ok(scope) = serde_json::from_value::<View>(
                 json!({"mode": view.mode, "query": request.query.take()}),
             ) else {
-                return invalid_view(stream, "invalid workspace view query").await;
+                return stream.bad_request("invalid workspace view query").await;
             };
             if request.known_items.is_some()
                 || (request.watch
                     && matches!(&scope, View::FileTree { depth, .. } if *depth != Some(1)))
             {
-                return invalid_view(stream, "invalid workspace observation scope").await;
+                return stream
+                    .bad_request("invalid workspace observation scope")
+                    .await;
             }
             let lease = if request.watch {
                 match state.workspaces.views.observe(state, &scope).await {
@@ -1007,7 +1007,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                         )
                         .await
                     }
-                    Err(error) => return invalid_view(stream, error.to_string()).await,
+                    Err(error) => return stream.bad_request(error.to_string()).await,
                 }
             } else {
                 state.workspaces.views.active(&scope)
@@ -1015,14 +1015,16 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             (Some((scope, lease)), None)
         }
         _ if !view.indexed && request.known_items.is_some() => {
-            return invalid_view(stream, "invalid recovery hints for this scope").await;
+            return stream
+                .bad_request("invalid recovery hints for this scope")
+                .await;
         }
         ViewMode::SessionWatch if request.watch => {
             // Observations are bound to the session; query-specific pages are finite reads.
             let Ok(query) = serde_json::from_value::<genehub_proto::SessionQuery>(
                 request.query.clone().unwrap_or_default(),
             ) else {
-                return invalid_view(stream, "invalid view query").await;
+                return stream.bad_request("invalid view query").await;
             };
             match state.sessions.session_source(&query.session_id).await {
                 Ok((key, source)) => {
@@ -1037,7 +1039,9 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         _ => {
             if view.indexed {
                 if !crate::router::views::valid_query(&request.scope, request.query.as_ref()) {
-                    return invalid_view(stream, "invalid recovery hints for this scope").await;
+                    return stream
+                        .bad_request("invalid recovery hints for this scope")
+                        .await;
                 }
                 if request.known_items.as_ref().is_some_and(|known| {
                     known.len() > 16_096
@@ -1045,7 +1049,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                             .iter()
                             .any(|(key, version)| key.len() > 900 || version.len() > 66)
                 }) {
-                    return invalid_view(stream, "invalid cached read set").await;
+                    return stream.bad_request("invalid cached read set").await;
                 }
             }
             (

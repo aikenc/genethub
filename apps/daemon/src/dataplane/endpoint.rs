@@ -241,7 +241,26 @@ pub(crate) enum StreamInput {
     Reset(u32),
 }
 
+/// End the exchange with the method's bad-request response when decoding fails.
+macro_rules! require_request {
+    ($stream:ident, $request:expr, $error:pat => $message:expr) => {
+        match $request {
+            Ok(request) => request,
+            Err($error) => return $stream.bad_request($message).await,
+        }
+    };
+}
+pub(super) use require_request;
+
 impl ServerStream {
+    pub(super) async fn bad_request(&mut self, message: impl Into<String>) -> Result<()> {
+        send_error(self, ErrorCode::BadRequest, message).await
+    }
+
+    pub(super) fn request_metadata<T: serde::de::DeserializeOwned>(&self) -> serde_json::Result<T> {
+        T::deserialize(&self.head.metadata)
+    }
+
     /// Moves one request chunk into the handler and releases local queue custody.
     pub(crate) async fn next_input(&mut self) -> Result<StreamInput> {
         match self.inbound.recv().await {
@@ -1093,19 +1112,15 @@ async fn serve_stream(
 }
 
 async fn append_artifact(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    let args = match serde_json::from_value::<genehub_proto::SessionArtifactChunk>(
-        stream.head.metadata.clone(),
-    ) {
-        Ok(args) if stream.head.body_length.is_some() => args,
-        _ => {
-            return send_error(
-                stream,
-                ErrorCode::BadRequest,
-                "invalid session artifact chunk target or length",
-            )
-            .await;
-        }
-    };
+    let args: genehub_proto::SessionArtifactChunk = require_request!(
+        stream,
+        stream
+            .request_metadata()
+            .ok()
+            .filter(|_| stream.head.body_length.is_some())
+            .ok_or(()),
+        _ => "invalid session artifact chunk target or length"
+    );
     let bytes = stream
         .read_body(crate::session::artifacts::MAX_ARTIFACT_CHUNK_BYTES as usize)
         .await?;
@@ -1132,9 +1147,8 @@ async fn content<Q: serde::de::DeserializeOwned, T: serde::Serialize>(
 ) -> Result<()> {
     stream.diagnostic_operation = Some(stream.head.method.clone());
     let body = stream.read_body(genehub_proto::MAX_RPC_BODY_BYTES).await?;
-    let Ok(query) = serde_json::from_slice(&body) else {
-        return send_error(stream, ErrorCode::BadRequest, "invalid content request").await;
-    };
+    let query =
+        require_request!(stream, serde_json::from_slice(&body), _ => "invalid content request");
     let rows = read(&services.state.sessions, query).await;
     let reply = services
         .require_admission("connection authorization expired or revoked")
@@ -1164,19 +1178,11 @@ async fn handle_protocol_identity(
 
 async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     let body = stream.read_body(MAX_RPC_BODY_BYTES).await?;
-    let call = match serde_json::from_slice::<genehub_proto::Call>(&body)
-        .and_then(genehub_proto::Call::decode)
-    {
-        Ok(request) => request,
-        Err(error) => {
-            return send_error(
-                stream,
-                ErrorCode::BadRequest,
-                format!("invalid call operation body: {error}"),
-            )
-            .await;
-        }
-    };
+    let call = require_request!(
+        stream,
+        serde_json::from_slice::<genehub_proto::Call>(&body).and_then(genehub_proto::Call::decode),
+        error => format!("invalid call operation body: {error}")
+    );
     stream.diagnostic_operation = diagnostic_field(&stream.head.metadata, "operation", 128);
     tracing::debug!(
         target: "diagnostic",

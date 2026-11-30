@@ -48,6 +48,17 @@ defineJourney(
       const after = gitStatusFromSync(await result.client.readScope("git-status", { workspaceId: result.workspaceId }));
       t.assertions.assert(after.clean, "tree dirty after commit");
       await writeFile(join(result.workspaceRoot, "result.txt"), "DONE\n修改已验证\n");
+      const malformed = result.client.stream({
+        method: "git.diff", metadata: { workspaceId: 17, path: "result.txt" },
+        bodyLength: 0, timeoutMs: 10_000,
+      });
+      try {
+        await malformed.finish();
+        const head = await malformed.responseHead;
+        t.assertions.assert(head.status === 400 && head.error?.code === "badRequest" &&
+          head.error.message.includes("expected a string"), "malformed git.diff metadata was not rejected as a bad request");
+      } finally { malformed.reset(); }
+
       const stream = result.client.stream({
         method: "git.diff", metadata: { workspaceId: result.workspaceId, path: "result.txt" },
         bodyLength: 0, timeoutMs: 10_000,

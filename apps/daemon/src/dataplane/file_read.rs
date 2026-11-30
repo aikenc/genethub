@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom};
 use anyhow::Result;
 use genehub_proto::ErrorCode;
 
-use super::endpoint::{send_error, send_error_at, PeerServices, ServerStream};
+use super::endpoint::{require_request, send_error, send_error_at, PeerServices, ServerStream};
 use crate::transfer::{
     digest,
     wire::{FileIdentity, FileReadHead, FileReadRequest},
@@ -27,12 +27,11 @@ struct WorkspaceFile {
 
 pub(super) async fn git_diff(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     stream.read_body(0).await?;
-    let query: WorkspaceFile = match serde_json::from_value(stream.head.metadata.clone()) {
-        Ok(query) => query,
-        Err(error) => {
-            return send_error(stream, ErrorCode::BadRequest, error.to_string()).await;
-        }
-    };
+    let query: WorkspaceFile = require_request!(
+        stream,
+        stream.request_metadata(),
+        error => error.to_string()
+    );
     let diff = async {
         let workspace = services.state.workspaces.get(&query.workspace_id).await?;
         crate::git::diff(&workspace.root, query.path.as_deref()).await
@@ -88,17 +87,9 @@ pub(super) async fn write(stream: &mut ServerStream, services: &PeerServices) ->
 
 pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) -> Result<()> {
     stream.read_body(0).await?;
-    let request: FileReadRequest = match serde_json::from_value(stream.head.metadata.clone()) {
-        Ok(request) => request,
-        Err(error) => {
-            return send_error(
-                stream,
-                ErrorCode::BadRequest,
-                format!("invalid file.read: {error}"),
-            )
-            .await;
-        }
-    };
+    let request: FileReadRequest = require_request!(stream, stream.request_metadata(), error => format!(
+        "invalid file.read: {error}"
+    ));
     let Some(path) = crate::guest_paths::inbound_absolute(&request.path) else {
         return send_error(
             stream,
