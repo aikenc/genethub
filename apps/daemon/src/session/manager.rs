@@ -1628,10 +1628,11 @@ impl SessionManager {
         bound: Option<&CatalogSessionRef>,
     ) -> Result<(Option<Arc<Live>>, Arc<SessionMeta>)> {
         let loaded = self.loaded_binding(session_id).await;
-        if let Some(key) = bound {
+        let owner = bound.or(loaded.as_ref().map(|(_, key)| key));
+        if let Some(key) = owner {
             self.require_bound_workspace(key)?;
         }
-        let meta = match bound.or(loaded.as_ref().map(|(_, key)| key)) {
+        let meta = match owner {
             Some(key) => match self.store.confirmed_metadata(key) {
                 Some(meta) => Some(meta),
                 None if bound.is_some() => self.store.find_bound_meta(key).await.map(Arc::new),
@@ -8311,6 +8312,18 @@ mod tests {
         homes.attach_project("w1", "first", first.path());
         sessions.bound_live("s1", Some(&bound)).await.unwrap();
         homes.detach("w1");
+        for owner in [Some(&bound), None] {
+            assert!(sessions
+                .metadata_summary("s1", owner)
+                .await
+                .err()
+                .is_some_and(|error| error.is::<SessionMissing>()));
+        }
+        assert!(sessions
+            .session_source("s1")
+            .await
+            .err()
+            .is_some_and(|error| error.is::<SessionMissing>()));
         assert!(sessions
             .read_round_layer("s1", Some(&bound), None, None, None)
             .await

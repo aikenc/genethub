@@ -617,6 +617,9 @@ def ownership_report(read_source):
     )
     reads_confirmed_details = "confirmed_metadata(" in details or (
         detail_delegates is not None and "confirmed_metadata(" in selected_metadata
+        and "let owner = bound.or(loaded.as_ref()" in selected_metadata
+        and re.search(r"if let Some\(key\) = owner \{\s*self\.require_bound_workspace\(key\)\?;",
+                      selected_metadata) is not None
     )
     changes = body(SESSION_MANAGER, "changes")
     save_entry = body(SESSION_STORE, "save_meta")

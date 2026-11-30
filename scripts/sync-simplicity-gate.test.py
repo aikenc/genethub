@@ -839,6 +839,10 @@ async fn metadata_summary() {
     Ok(self.project_summary(&meta, live.as_deref()).await)
 }
 async fn session_metadata() {
+    let owner = bound.or(loaded.as_ref().map(|(_, key)| key));
+    if let Some(key) = owner {
+        self.require_bound_workspace(key)?;
+    }
     self.store.confirmed_metadata(&key)
 }
 async fn changes() {
@@ -850,6 +854,7 @@ async fn changes() {
             (manager.replace(b"confirmed_metadata", b"load_meta"), False),
             (manager.replace(b"self.session_metadata(session_id)", b"live.meta.lock()"), False),
             (manager.replace(b"project_summary(&meta", b"project_summary(&unconfirmed"), False),
+            (manager.replace(b"if let Some(key) = owner", b"if let Some(key) = bound"), False),
         ):
             with self.subTest(expected=expected, candidate=candidate):
                 self.assertEqual(
