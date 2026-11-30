@@ -37,7 +37,7 @@ import {
 import type { AddressScope } from "../location/workbench";
 import type { ActionArgs, Client, ConnectionState, RegisteredAction, TimelineSnapshot } from "../protocol/client";
 import { clearHistory, confirmRoundPage, historyFor, lookupNarrativeItem, readBlobObjects, readEarlierHistory, readNarrativeItem, readRoundPage, readSessionPages, readTrunkObjects, timelineNarrative, useAction, useScope, useSourceCache } from "../protocol/scopes";
-import { historyPrefix, readPages, refreshScopeCell, scopeCellValue, scopeReadFence, sourceScopeCache, updateScopeCell } from "../protocol/scope-cache";
+import { historyPrefix, readPages, refreshScopeCell, scopeCellValue, scopeReadFence, settleScopeRead, sourceScopeCache, updateScopeCell } from "../protocol/scope-cache";
 import { catalogSession, catalogSourceSnapshot, catalogWorkspaceSessions, confirmSessionObservation, observeCatalogSource, readCatalogSource, type MachineSummary } from "../workspace/directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
@@ -1283,12 +1283,13 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     if (!current()) return;
     set({ notice: null });
     updateScopeCell(cache, updateCheckKey, { pending: true });
-    await Promise.all((["daemon", "app"] as const).map(async component => {
-      const result = await asked(set, () => client.act("update.check", component), current);
-      if (result && current()) {
-        updateScopeCell(cache, updateCheckKey, { ...updateCheck(client), pending: true, [component]: result });
-      }
-    }));
+    await Promise.all((["daemon", "app"] as const).map(component => settleScopeRead(
+      current, () => client.act("update.check", component),
+      result => {
+        if (result) updateScopeCell(cache, updateCheckKey, { ...updateCheck(client), pending: true, [component]: result });
+      },
+      error => reportError(set, error),
+    )));
     if (ownsCheck()) updateScopeCell(cache, updateCheckKey, { ...updateCheck(client), pending: false });
   },
 
@@ -2053,13 +2054,8 @@ function unattended(client: Client, get: () => WorkbenchState, set: Setter) {
 }
 
 /** Report user-initiated failures in the originating machine's UI. */
-async function asked<T>(set: Setter, run: () => Promise<T>, current = () => true): Promise<T | undefined> {
-  try {
-    return await run();
-  } catch (error) {
-    if (current()) reportError(set, error);
-    return undefined;
-  }
+function asked<T>(set: Setter, run: () => Promise<T>, current = () => true): Promise<T | undefined> {
+  return settleScopeRead(current, run, undefined, error => reportError(set, error));
 }
 
 export function agentRequestKey(agentId: string, requestId: string): string {
