@@ -49,7 +49,7 @@ export const OpenProject = forwardRef<
 ) {
   const openWorkspace = useWorkbench((state) => state.openWorkspace);
   const client = useWorkbench((state) => state.client);
-  const reads = useScopeReadLifetime(client);
+  const reads = useScopeReadLifetime(client, pickerStorageKey(endpoint));
   const workspaces = useWorkspaces();
   const activeWorkspaceId = useWorkbench((state) => state.activeWorkspaceId);
   const { busy, run } = usePendingAction();
@@ -93,31 +93,28 @@ export const OpenProject = forwardRef<
     }
   };
 
-  const open = async (root: string) => {
-    if (!root.trim()) return;
+  const open = async (selection: string | NonNullable<Host["pickDirectory"]>) => {
+    const current = reads.begin();
+    let operation = "workspace.pick";
+    setNativeChoice(false);
     setError(null);
     await run(async () => {
+      const root = typeof selection === "string" ? selection : await selection(startingDirectory());
+      if (!root?.trim() || !current()) return;
+      operation = directoryAction ? "workspace.addRoot" : "workspace.open";
       if (directoryAction) await directoryAction.onPick(root.trim());
       else await openWorkspace(root.trim());
+      if (!current()) return;
       rememberPickerDirectory(
         endpoint,
         isWorkspaceFile(root) ? (picker?.path ?? parentDirectory(root)) : root,
       );
       closePicker();
       onOpened?.();
-    }).catch(failure => setError(warnOp(directoryAction ? "workspace.addRoot" : "workspace.open", failure)));
+    }).catch(failure => { if (current()) setError(warnOp(operation, failure)); });
   };
 
   const canBrowseThisMachine = endpoint.via === "loopback" && host.pickDirectory;
-
-  const pickNative = async (pick: (initialDirectory?: string) => Promise<string | null>) => {
-    setNativeChoice(false);
-    setError(null);
-    await run(async () => {
-      const picked = await pick(startingDirectory());
-      if (picked) await open(picked);
-    }).catch(failure => setError(warnOp("workspace.pick", failure)));
-  };
 
   const browse = async (...paths: Array<string | undefined>) => {
     if (!client) { setError("设备尚未连接"); return; }
@@ -165,7 +162,7 @@ export const OpenProject = forwardRef<
         return;
       }
       if (host.pickDirectory) {
-        void pickNative(host.pickDirectory);
+        void open(host.pickDirectory);
         return;
       }
     }
@@ -246,7 +243,7 @@ export const OpenProject = forwardRef<
                     type="button"
                     className="rounded bg-accent px-3 py-2 text-sm text-white disabled:opacity-40"
                     disabled={busy}
-                    onClick={() => void pickNative(host.pickDirectory!)}
+                    onClick={() => void open(host.pickDirectory!)}
                   >
                     打开文件夹
                   </button>
@@ -254,7 +251,7 @@ export const OpenProject = forwardRef<
                     type="button"
                     className="rounded border border-line px-3 py-2 text-sm text-muted hover:bg-raised disabled:opacity-40"
                     disabled={busy}
-                    onClick={() => void pickNative(host.pickWorkspaceFile!)}
+                    onClick={() => void open(host.pickWorkspaceFile!)}
                   >
                     打开 .code-workspace
                   </button>

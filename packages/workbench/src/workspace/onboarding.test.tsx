@@ -396,6 +396,45 @@ describe("the first run", () => {
     expect(await screen.findByText("/current-visit")).toBeInTheDocument();
   });
 
+  it("discards a native picker result after switching machines", async () => {
+    let finish!: (path: string) => void;
+    const pickDirectory = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
+    const onPick = vi.fn(async () => {});
+    const host = hostWith({ pickDirectory });
+    const previous = { url: "ws://127.0.0.1/ws", via: "loopback" as const, label: "本机" };
+    const next = { url: "wss://relay.test", via: "relay" as const, label: "工作电脑" };
+    setWorkbenchFixture({ client: stubClient({}).client });
+    const { rerender } = render(<OpenProject host={host} endpoint={previous} directoryAction={{ onPick }} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "添加目录" }));
+    expect(pickDirectory).toHaveBeenCalledOnce();
+    act(() => setWorkbenchFixture({ client: stubClient({}).client }));
+    rerender(<OpenProject host={host} endpoint={next} directoryAction={{ onPick }} />);
+    await act(async () => finish("/only-on-previous-machine"));
+
+    expect(onPick).not.toHaveBeenCalled();
+  });
+
+  it("ignores a saved directory receipt after the user closes its picker", async () => {
+    const client = { readScope: vi.fn(async () => ({
+      path: "/project", parent: "/", directories: [], workspaceFiles: [], roots: false,
+    })) } as unknown as Client;
+    let confirm!: () => void;
+    const onPick = vi.fn(() => new Promise<void>(resolve => { confirm = resolve; }));
+    const onOpened = vi.fn();
+    setWorkbenchFixture({ client });
+    const endpoint = { url: "wss://relay.test", via: "relay" as const, label: "工作电脑" };
+    render(<OpenProject host={hostWith()} endpoint={endpoint} directoryAction={{ onPick }} onOpened={onOpened} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "添加目录" }));
+    await userEvent.click(await screen.findByRole("button", { name: "添加此目录" }));
+    expect(onPick).toHaveBeenCalledWith("/project");
+    await userEvent.click(screen.getByRole("button", { name: "取消" }));
+    await act(async () => confirm());
+
+    expect(onOpened).not.toHaveBeenCalled();
+  });
+
   it("starts the project browser at the selected workspace before an older remembered path", async () => {
     localStorage.setItem("genehub:project-picker:loopback:本机", "/srv/older");
     const { client, calls } = stubClient({
