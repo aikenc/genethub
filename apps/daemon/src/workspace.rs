@@ -733,7 +733,7 @@ impl Workspaces {
         summary
             .directory
             .get_or_try_init(|| async {
-                let mut snapshot = Snapshot::indexed(None);
+                let mut snapshot = Snapshot::default();
                 for workspace in &summary.workspaces {
                     let key = serde_json::to_string(&["workspace", &workspace.id])?;
                     let version = crate::dataplane::object_versions::object_version(workspace)?;

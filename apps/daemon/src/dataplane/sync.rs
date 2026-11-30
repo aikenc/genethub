@@ -877,13 +877,6 @@ impl Snapshot {
             .transpose()
     }
 
-    pub(crate) fn indexed(cursor: Option<u64>) -> Self {
-        Self {
-            cursor,
-            ..Self::default()
-        }
-    }
-
     pub(crate) fn put(
         &mut self,
         key: String,
@@ -1598,7 +1591,7 @@ mod tests {
             ("same".into(), ObjectProof::Version("unchanged".into())),
             ("changed".into(), ObjectProof::Version("old".into())),
         ]);
-        let mut selection = Snapshot::indexed(Some(3));
+        let mut selection = SourceRead::test_source("machine").directory(3);
         selection.retain("unreadable".into());
         selection
             .put("same".into(), Value::Null, "unchanged".into())

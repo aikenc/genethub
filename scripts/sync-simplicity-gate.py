@@ -887,6 +887,8 @@ def ownership_report(read_source):
                  workspace_rows,
              ) is not None
              and "in &summary.workspaces" in workspace_rows
+             and "Snapshot::default()" in workspace_rows
+             and "fn indexed(" not in production(OBJECT_STORE)
              and not re.search(r"\.(snapshot|reconcile_snapshot)\(", workspace_rows)
              and ".reconcile_snapshot(SUMMARY_SCOPE," in body(WORKSPACE_REGISTRY, "observe_summary")
              and "Ok(WorkspaceSummary {" in body(WORKSPACE_REGISTRY, "observe_summary")

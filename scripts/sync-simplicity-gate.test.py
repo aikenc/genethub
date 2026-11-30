@@ -719,6 +719,8 @@ async fn handle() {
              b".snapshot(\"directory.workspace-rows\", legacy_summary)"),
             (gate.WORKSPACE_REGISTRY, b"summary\n            .directory",
              b"self.projection.snapshot(\"directory.workspace-rows\", legacy_rows).await?"),
+            (gate.WORKSPACE_REGISTRY, b"let mut snapshot = Snapshot::default();",
+             b"let mut snapshot = Snapshot::indexed(Some(0));"),
             (gate.WORKSPACE_REGISTRY, b"for workspace in &summary.workspaces",
              b"for workspace in self.load_legacy_workspace_rows()"),
         )
