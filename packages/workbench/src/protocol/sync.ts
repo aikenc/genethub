@@ -47,7 +47,11 @@ export function scopeValue(scope: string, objects: ReadonlyMap<string, unknown>)
   return selected;
 }
 
-export function fileTreeFromSync(objects: ReadonlyMap<string, unknown>): FileNode {
+export function fileTreeFromSync(
+  objects: ReadonlyMap<string, unknown>,
+  expectedPath: string | null = null,
+  mismatch = "file view answered for another path",
+): FileNode {
   const seen = new Set<string>();
   function node(path: unknown): FileNode {
     if (typeof path !== "string" || seen.has(path)) throw new DataPlaneError("invalid file tree path");
@@ -59,7 +63,9 @@ export function fileTreeFromSync(objects: ReadonlyMap<string, unknown>): FileNod
     if (!Array.isArray(children)) throw new DataPlaneError("invalid file tree membership");
     return { ...value, children: children.map(node) };
   }
-  return node(objects.get("root"));
+  const tree = node(objects.get("root"));
+  if (expectedPath !== null && tree.path !== expectedPath) throw new Error(mismatch);
+  return tree;
 }
 
 export const isBulkRead = (scope: string): boolean => registry.bulkReads.includes(scope);

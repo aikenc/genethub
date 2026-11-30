@@ -14,9 +14,7 @@ export function useFileTree({ client, workspaceId, report }: FileTreeSource, pat
   const decoded = useMemo(() => {
     if (!objects) return { tree: null, problem: null };
     try {
-      const tree = fileTreeFromSync(objects);
-      if (path !== null && tree.path !== path) throw new Error("file view answered for another path");
-      return { tree, problem: null };
+      return { tree: fileTreeFromSync(objects, path), problem: null };
     } catch (error) {
       return { tree: null, problem: String(error) };
     }

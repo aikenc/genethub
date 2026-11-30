@@ -86,10 +86,19 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
 
   const targetDirectory = tree ? (focusPath && !focusIsDir ? parentPath(focusPath) : (focusPath || tree.path || null)) : null;
 
-  const run = (op: string, action: () => Promise<void>) => {
+  const run = <T,>(op: string, action: (workspaceId: string, client: Client) => Promise<T>, accepted: (value: T) => void) => {
     if (!client || !activeWorkspaceId) return;
+    const current = reads.current();
     setError(null);
-    return runPending(() => action().catch(failure => setError(warnOp(op, failure))));
+    return runPending(async () => {
+      try {
+        const value = await action(activeWorkspaceId, client);
+        if (current()) accepted(value);
+      } catch (failure) {
+        const message = warnOp(op, failure);
+        if (current()) setError(message);
+      }
+    });
   };
 
   const createFolder = async () => {
@@ -100,8 +109,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
       return;
     }
     const path = joinPath(directory, name);
-    await run("file.mkdir", async () => {
-      await editFile({ kind: "folder", workspaceId: activeWorkspaceId!, path });
+    await run("file.mkdir", workspaceId => editFile({ kind: "folder", workspaceId, path }), () => {
       setCreating(false);
       setNewFolderName("新建文件夹");
       setFocusPath(path);
@@ -123,21 +131,24 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
       }
     }
     const moveSource = clipboard.mode === "cut";
-    await run("file.edit", async () => {
-      const query = fileTreeQuery(activeWorkspaceId!, directory);
-      const snapshot = client!.watchScope("file-tree", { query }).snapshot();
-      const destination = tree?.path === directory ? tree
-        : fileTreeFromSync(snapshot ?? await client!.readScope("file-tree", query));
-      if (destination.path !== directory) throw new Error("文件树未返回目标文件夹");
+    await run("file.edit", async (workspaceId, sourceClient) => {
+      let destination = tree;
+      if (destination?.path !== directory) {
+        const query = fileTreeQuery(workspaceId, directory);
+        const snapshot = sourceClient.watchScope("file-tree", { query }).snapshot();
+        destination = fileTreeFromSync(snapshot ?? await sourceClient.readScope("file-tree", query), directory, "文件树未返回目标文件夹");
+      }
       const taken = new Set(destination.children?.map(child => child.name.toLowerCase()));
       let lastPath: string | null = null;
       for (const item of clipboard.items) {
         const to = uniqueChildPath(directory, item.name, taken);
-        await editFile({ kind: "transfer", workspaceId: activeWorkspaceId!, from: item.path, to, moveSource });
+        await editFile({ kind: "transfer", workspaceId, from: item.path, to, moveSource });
         taken.add(baseName(to).toLowerCase());
         lastPath = to;
       }
-      if (clipboard.mode === "cut") {
+      return lastPath;
+    }, lastPath => {
+      if (moveSource) {
         setClipboard(null);
         if (lastPath) {
           setFocusPath(lastPath);
@@ -167,8 +178,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     const label =
       paths.length === 1 ? `「${baseName(paths[0]!)}」` : `${paths.length} 个文件/文件夹`;
     if (!window.confirm(`确定删除${label}？此操作不可撤销。`)) return;
-    await run("file.delete", async () => {
-      await editFile({ kind: "remove", workspaceId: activeWorkspaceId!, paths });
+    await run("file.delete", workspaceId => editFile({ kind: "remove", workspaceId, paths }), () => {
       if (clipboard?.items.some((item) => paths.includes(item.path))) {
         setClipboard(null);
       }
